@@ -3940,7 +3940,7 @@ test("Guest night offers playback without personal writes or Radar enrollments",
   assert.equal(sent("/saved").length + sent("/watched").length + sent("/radar").length + sent("/playback/prefs").length, 0);
 });
 
-test("Release Radar stays opt-in, qualifies likely arrivals, and separates dismiss, stop and unsave", async () => {
+test("Release Radar stays opt-in, trusts profile-driven newly_ready, and separates dismiss, stop and unsave", async () => {
   let matches = [];
   const posted = [];
   const likelySummary = "1080p copy · Likely compatible. Some details are inferred.";
@@ -3951,13 +3951,11 @@ test("Release Radar stays opt-in, qualifies likely arrivals, and separates dismi
       posted.push({ body, viewer: init.headers["X-Velvet-Profile"] });
       if (body.mode === "stop") matches = [];
       else if (body.mode === "dismiss") matches = matches.map((row) => ({ ...row, newly_ready: false }));
-      else matches = [{ ...body, newly_ready: true, state: "ready", confidence: "likely", summary: likelySummary, checked_at: 1796918400 }];
+      // Exact profile: Likely match stays ungraduated (`newly_ready: false`) until Confirmed.
+      else matches = [{ ...body, newly_ready: false, state: "ready", confidence: "likely", summary: likelySummary, checked_at: 1796918400 }];
       return [200, { items: matches }];
     },
-    "GET /api/v1/home": () => [200, { rails: [
-      { id: "continue-movies", items: [MATRIX] },
-      { id: "newly_ready_movies", items: matches.some((m) => m.newly_ready) ? [MATRIX] : [] },
-    ] }],
+    "GET /api/v1/home": () => [200, { rails: [{ id: "continue-movies", items: [MATRIX] }] }],
   });
   const { connect, remote, node, sent } = fixture;
   await connect(ALEX_AUDIENCE);
@@ -3980,20 +3978,21 @@ test("Release Radar stays opt-in, qualifies likely arrivals, and separates dismi
   remote.api.setMode("browse");
   await settle();
   assert.equal(node("continue-rail").hidden, false);
-  assert.equal(node("ready-rail").hidden, true, "a likely match is not a confirmed Home arrival");
-  matches = matches.map((row) => ({ ...row, confidence: "confirmed", summary: "1080p copy · Confirmed for this TV." }));
+  assert.equal(node("browse-section-saved").dataset.hasReady, undefined, "ungraduated match does not light Saved dot");
+  matches = matches.map((row) => ({ ...row, newly_ready: true, confidence: "confirmed", summary: "1080p copy · Confirmed for this TV." }));
   remote.socket.receive({ type: "radar_changed", viewer_id: "household" });
   await settle();
   assert.equal(node("radar-dismiss").hidden, true);
-  assert.equal(node("ready-rail").hidden, true);
+  assert.equal(node("browse-section-saved").dataset.hasReady, undefined);
   remote.socket.receive({ type: "radar_changed", viewer_id: ALEX.id });
   await settle();
   assert.equal(node("radar-dismiss").hidden, false);
-  assert.equal(node("ready-track").children.length, 1);
-  assert.equal(node("ready-track").children[0].children[0].children.at(-1).textContent, "Confirmed");
+  assert.equal(node("browse-section-saved").dataset.hasReady, "true");
+  assert.equal(node("mode-browse").dataset.hasReady, "true");
   node("radar-dismiss").dispatch("click");
   await settle();
-  assert.equal(node("ready-rail").hidden, true);
+  assert.equal(node("browse-section-saved").dataset.hasReady, undefined);
+  assert.equal(node("mode-browse").dataset.hasReady, undefined);
   assert.equal(node("radar-stop").hidden, false);
   assert.equal(node("radar-dismiss").hidden, true);
   assert.equal(node("title-saved").dataset.saved, "true");
@@ -4008,7 +4007,7 @@ test("Release Radar stays opt-in, qualifies likely arrivals, and separates dismi
   remote.socket.receive({ type: "saved_changed", viewer_id: ALEX.id, media_id: MATRIX.id, saved: false });
   assert.equal(node("radar-summary").textContent, "Off");
   assert.equal(node("title-saved").dataset.saved, "false");
-  assert.equal(node("ready-rail").hidden, true);
+  assert.equal(node("browse-section-saved").dataset.hasReady, undefined);
 });
 
 test("Release Radar waits for a series target and preserves an enrollment across a late movie detail response", async () => {
@@ -4125,14 +4124,15 @@ const RIVER_READY = {
 test("Release Radar refreshes expired results on the first same-room list after reconnect", async () => {
   let current = RIVER_READY, stale;
   const { remote, node, connect, sent, setRoom } = profileFixture({
-    "GET /api/v1/home": () => [200, { rails: [{ id: "newly_ready_anime", items: [RIVER] }] }],
+    "GET /api/v1/home": () => [200, { rails: [] }],
     "GET /api/v1/radar": () => current ? [200, { items: [current] }]
       : new Promise((resolve) => { stale = () => resolve([200, { items: [RIVER_READY] }]); }),
   });
   await connect(ALEX_AUDIENCE);
   remote.api.setMode("browse");
   await settle();
-  assert.equal(node("ready-rail").hidden, false);
+  assert.equal(node("browse-section-saved").dataset.hasReady, "true");
+  assert.equal(node("mode-browse").dataset.hasReady, "true");
   current = null;
   remote.socket.receive({ type: "radar_changed", viewer_id: ALEX.id });
   remote.socket.listeners.get("close")();
@@ -4143,7 +4143,7 @@ test("Release Radar refreshes expired results on the first same-room list after 
   await settle();
   stale();
   await settle();
-  assert.equal(node("ready-rail").hidden, true);
+  assert.equal(node("browse-section-saved").dataset.hasReady, undefined);
   assert.equal(sent("/radar").length, 3);
   setRoom(ALEX_AUDIENCE);
   await settle();
@@ -4151,13 +4151,13 @@ test("Release Radar refreshes expired results on the first same-room list after 
   current = RIVER_READY;
   remote.socket.receive({ type: "radar_changed", viewer_id: ALEX.id });
   await settle();
-  assert.equal(node("ready-rail").hidden, false, "later pushes still refresh the rail");
+  assert.equal(node("browse-section-saved").dataset.hasReady, "true", "later pushes still light the Saved dot");
 });
 
-test("Release Radar opens Newly Ready on the exact work and unit through watched refresh, prints and Play", async () => {
+test("Release Radar opens Newly Ready from Saved on the exact work and unit through watched refresh, prints and Play", async () => {
   for (const id of ["al:987", "anime:123"]) {
     const { remote, node, connect, sent } = profileFixture({
-      "GET /api/v1/home": () => [200, { rails: [{ id: "newly_ready_anime", items: [{ ...RIVER, id, saved: true }] }] }],
+      "GET /api/v1/feed/saved_all": () => [200, { feed: "saved_all", page: 1, has_more: false, items: [{ ...RIVER, id, saved: true }] }],
       "GET /api/v1/radar": () => [200, { items: [RIVER_READY] }],
       [`GET /api/v1/works/by-media/${encodeURIComponent(id)}`]: () => [200, {
         ...RIVER_WORK, work_id: 10, item: { ...RIVER, id: "al:986", work_id: 10, title: "River" },
@@ -4168,8 +4168,10 @@ test("Release Radar opens Newly Ready on the exact work and unit through watched
     });
     await connect(ALEX_AUDIENCE);
     remote.api.setMode("browse");
+    remote.api.selectSection("saved", { force: true });
     await settle();
-    node("ready-track").children[0].children[0].dispatch("click");
+    assert.equal(node("browse-grid").children[0].dataset.radar, "ready");
+    node("browse-grid").children[0].children[0].dispatch("click");
     await settle();
     const checkTarget = () => {
       assert.equal(node("title-heading").textContent, "River II");
@@ -4204,7 +4206,7 @@ test("Release Radar opens Newly Ready on the exact work and unit through watched
 
 test("Release Radar keeps a Newly Ready full season on that season when Up Next is elsewhere", async () => {
   const { remote, node, connect } = profileFixture({
-    "GET /api/v1/home": () => [200, { rails: [{ id: "newly_ready_tv", items: [GOT] }] }],
+    "GET /api/v1/feed/saved_all": () => [200, { feed: "saved_all", page: 1, has_more: false, items: [{ ...GOT, saved: true }] }],
     "GET /api/v1/radar": () => [200, { items: [{
       ...RIVER_READY, media_id: GOT.id, kind: GOT.kind, title: GOT.title, work_id: null, mode: "season", season: 2, episode: null,
     }] }],
@@ -4213,8 +4215,9 @@ test("Release Radar keeps a Newly Ready full season on that season when Up Next 
   });
   await connect();
   remote.api.setMode("browse");
+  remote.api.selectSection("saved", { force: true });
   await settle();
-  node("ready-track").children[0].children[0].dispatch("click");
+  node("browse-grid").children[0].children[0].dispatch("click");
   await settle();
   remote.socket.receive({ type: "watched_changed", media_id: GOT.id, scope: "season" });
   await settle();
@@ -4227,9 +4230,9 @@ test("Release Radar keeps a Newly Ready full season on that season when Up Next 
 
 test("Newly Ready starts the followed season on the same first unwatched episode as the TV", async () => {
   for (const [homeSeason, expected] of [[2, 2], [1, 1]]) {
-    const card = { ...GOT, up_next: { season: homeSeason, episode: 2 } };
+    const card = { ...GOT, saved: true, up_next: { season: homeSeason, episode: 2 } };
     const { remote, node, connect, sent } = profileFixture({
-      "GET /api/v1/home": () => [200, { rails: [{ id: "newly_ready_tv", items: [card] }] }],
+      "GET /api/v1/feed/saved_all": () => [200, { feed: "saved_all", page: 1, has_more: false, items: [card] }],
       "GET /api/v1/radar": () => [200, { items: [{
         ...RIVER_READY, media_id: GOT.id, kind: GOT.kind, title: GOT.title, work_id: null, mode: "season", season: 2, episode: null,
       }] }],
@@ -4240,8 +4243,9 @@ test("Newly Ready starts the followed season on the same first unwatched episode
     });
     await connect();
     remote.api.setMode("browse");
+    remote.api.selectSection("saved", { force: true });
     await settle();
-    node("ready-track").children[0].children[0].dispatch("click");
+    node("browse-grid").children[0].children[0].dispatch("click");
     await settle();
     assert.equal(node("title-play-label").textContent, `Play on Living Room · S02 · E0${expected}`);
     node("title-sources").dispatch("click");
@@ -4290,7 +4294,7 @@ test("Release Radar reconciles Saved under the same work across TMDb and AniList
 
 test("Release Radar uses Brain's canonical Saved key when another phone removes a title by an unknown alias", async () => {
   const { remote, connect, node } = profileFixture({
-    "GET /api/v1/home": () => [200, { rails: [{ id: "newly_ready_anime", items: [{ ...RIVER, saved: true }] }] }],
+    "GET /api/v1/feed/saved_all": () => [200, { feed: "saved_all", page: 1, has_more: false, items: [{ ...RIVER, saved: true }] }],
     "GET /api/v1/radar": () => [200, { items: [RIVER_READY] }],
     "GET /api/v1/works/11": () => [200, {
       ...RIVER_WORK, active_work_id: 11, item: { ...RIVER_WORK.item, saved: true },
@@ -4298,14 +4302,65 @@ test("Release Radar uses Brain's canonical Saved key when another phone removes 
   });
   await connect();
   remote.api.setMode("browse");
+  remote.api.selectSection("saved", { force: true });
   await settle();
-  node("ready-track").children[0].children[0].dispatch("click");
+  node("browse-grid").children[0].children[0].dispatch("click");
   await settle();
   assert.equal(node("title-saved-label").textContent, "Saved");
   remote.socket.receive({ type: "saved_changed", media_id: "work:11", canonical_key: "al:987", saved: false });
   assert.equal(node("title-saved-label").textContent, "Save");
-  assert.equal(node("ready-rail").hidden, true);
+  assert.equal(node("browse-section-saved").dataset.hasReady, undefined);
   assert.equal(node("radar-summary").textContent, "Off");
+});
+
+test("Saved Radar shelf exposes media sub-filters and opening a graduated title auto-acknowledges on Detail", async () => {
+  let radarItems = [
+    { media_id: MATRIX.id, kind: "movie", title: MATRIX.title, mode: "copy", state: "ready", confidence: "likely", newly_ready: true, revision: "rev-m1", summary: "Likely match available" },
+    { media_id: GOT.id, kind: "series", title: GOT.title, mode: "season", season: 2, state: "waiting", confidence: "none", newly_ready: false, revision: "rev-g2", summary: "Waiting" },
+  ];
+  const dismissed = [];
+  const { remote, connect, node, sent } = profileFixture({
+    "GET /api/v1/radar": () => [200, { items: structuredClone(radarItems) }],
+    "POST /api/v1/radar": (body) => {
+      if (body.mode === "dismiss") {
+        dismissed.push(body);
+        radarItems = radarItems.map((r) => (r.media_id === body.media_id ? { ...r, newly_ready: false } : r));
+      }
+      return [200, { items: structuredClone(radarItems) }];
+    },
+    "GET /api/v1/feed/saved_all": () => [200, { feed: "saved_all", page: 1, has_more: false, items: [{ ...MATRIX, saved: true }] }],
+    "GET /api/v1/feed/radar_all": () => [200, { feed: "radar_all", page: 1, has_more: false, items: [{ ...GOT, saved: true }] }],
+    "GET /api/v1/feed/radar_tv": () => [200, { feed: "radar_tv", page: 1, has_more: false, items: [{ ...GOT, saved: true }] }],
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.api.setMode("browse");
+  remote.api.selectSection("saved", { force: true });
+  await settle();
+  // Saved groups: All, Movies, Series, Anime, Radar — and shelf-chips stays hidden on All.
+  assert.deepEqual(node("shelf-groups").children.map((n) => n.textContent), ["All", "Movies", "Series", "Anime", "Radar"]);
+  assert.equal(node("shelf-chips").hidden, true);
+  assert.equal(node("browse-section-saved").dataset.hasReady, "true");
+  assert.equal(node("browse-grid").children[0].dataset.radar, "ready");
+  // Clicking the graduated movie opens Detail, silently dismisses with revision, clears the Saved dot,
+  // and refreshes Saved when closing Detail.
+  node("browse-grid").children[0].children[0].dispatch("click");
+  await settle();
+  assert.deepEqual(dismissed, [{ mode: "dismiss", media_id: MATRIX.id, revision: "rev-m1" }]);
+  assert.equal(node("browse-section-saved").dataset.hasReady, undefined);
+  assert.equal(node("radar-summary").textContent, "Likely match");
+  const savedCallsBeforeClose = sent("/feed/saved_all").length;
+  node("title-sheet").close();
+  await settle();
+  assert.equal(sent("/feed/saved_all").length, savedCallsBeforeClose + 1);
+  // Selecting Radar reveals the secondary filter chips (All · Movies · Series · Anime) and dims waiting tiles.
+  node("shelf-groups").children.at(-1).dispatch("click");
+  await settle();
+  assert.equal(node("shelf-chips").hidden, false);
+  assert.deepEqual(node("shelf-chips").children.map((n) => n.textContent), ["All", "Movies", "Series", "Anime"]);
+  assert.equal(node("browse-grid").children[0].dataset.radar, "waiting");
+  node("shelf-chips").children[2].dispatch("click");
+  await settle();
+  assert.equal(sent("/feed/radar_tv").length, 1);
 });
 
 test("Release Radar preserves a fresh enrollment when an older unsave reply arrives last", async () => {
@@ -7654,11 +7709,11 @@ test("Saved: Browse Saved section loads All/Movies/Series/Anime, Detail toggles 
     },
   });
 
-  // Select Saved section in Browse: groups are All / Movies / Series / Anime and feed loads saved_all.
+  // Select Saved section in Browse: groups are All / Movies / Series / Anime / Radar and feed loads saved_all.
   remote.api.selectSection("saved", { force: true });
   await new Promise((r) => setTimeout(r, 10));
   const groupLabels = [...remote.elementById("shelf-groups").children].map((n) => n.textContent);
-  assert.deepEqual(groupLabels, ["All", "Movies", "Series", "Anime"]);
+  assert.deepEqual(groupLabels, ["All", "Movies", "Series", "Anime", "Radar"]);
   const grid = remote.elementById("browse-grid");
   assert.equal(grid.children.length, 2);
 

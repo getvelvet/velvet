@@ -1127,8 +1127,12 @@ pub const AppState = struct {
     history_spliced_dirty: bool = false,
     /// Deferred `history_*` reload after an in-place Undo while Detail is still open.
     history_needs_refresh_on_detail_close: bool = false,
-    /// Active filter tab inside the `Saved` left-drawer section (0=All, 1=Movies, 2=TV Shows, 3=Anime, 4=Wrestling).
+    /// Active filter tab inside the `Saved` left-drawer section (0=All, 1=Movies, 2=TV Shows, 3=Anime, [4=Wrestling], last=Radar).
     saved_tab_idx: usize = 0,
+    /// Active media-type sub-filter inside `Saved -> Radar` (0=All, 1=Movies, 2=TV Shows, 3=Anime).
+    radar_filter_idx: usize = 0,
+    /// Arrival status preserved for the duration of a Detail or Series Detail visit after silent acknowledgment.
+    acknowledged_arrival: ?personal.RadarItem = null,
     /// Set when an item was locally spliced out of an active `saved_*` feed so pagination reloads cleanly.
     saved_spliced_dirty: bool = false,
     /// Deferred `saved_*` reload on Detail close after saving/unsaving while viewing Saved.
@@ -2143,6 +2147,7 @@ pub const AppState = struct {
             self.feed_page = @max(self.feed_page, page.page);
             self.feed_has_more = page.has_more;
             self.feed_loading = false;
+            self.syncSavedArrivalFlags();
             if (dropped) self.topUpThinFeed();
             return;
         }
@@ -2168,6 +2173,7 @@ pub const AppState = struct {
         self.feed_loading = false;
         self.history_spliced_dirty = false;
         self.saved_spliced_dirty = false;
+        self.syncSavedArrivalFlags();
         self.clampSelection();
         self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
@@ -2175,12 +2181,25 @@ pub const AppState = struct {
         self.snapGridScroll(); // dataset replaced: never animate from a deep scroll into a short grid
     }
 
+    fn syncSavedArrivalFlags(self: *AppState) void {
+        const feed = if (self.feed) |*f| f else return;
+        if (!std.mem.startsWith(u8, feed.id, "saved_")) return;
+        for (feed.items) |*item| {
+            const is_arrival = item.isEpisodic() and item.up_next != null and self.household.arrivalFor(item.id) != null;
+            if (is_arrival) {
+                item.newly_ready_episode = true;
+                item.setProgress(item.progress);
+            }
+        }
+    }
+
     /// Whether Settings › Hide watched applies to `feed_id`: browse feeds only, never the
-    /// History or Saved lists (Continue Watching is a Home rail, not a feed).
+    /// History, Saved, or Radar lists (Continue Watching is a Home rail, not a feed).
     pub fn hidesWatchedIn(self: *const AppState, feed_id: []const u8) bool {
         return self.hide_watched and
             !std.mem.startsWith(u8, feed_id, "history_") and
-            !std.mem.startsWith(u8, feed_id, "saved_");
+            !std.mem.startsWith(u8, feed_id, "saved_") and
+            !std.mem.startsWith(u8, feed_id, "radar_");
     }
 
     /// The destination may start at the beginning of the incoming page. Each
@@ -2826,6 +2845,8 @@ pub const AppState = struct {
         self.history_spliced_dirty = false;
         self.history_needs_refresh_on_detail_close = false;
         self.saved_tab_idx = 0;
+        self.radar_filter_idx = 0;
+        self.acknowledged_arrival = null;
         self.initial_home_loaded = false;
         if (self.home) |*h| h.deinit(self.allocator);
         self.home = null;
@@ -2984,6 +3005,7 @@ pub const AppState = struct {
             // have replaced the one just dismissed. Trust the returned snapshot.
             if (mutation and (data.mode == .stop or data.mode == .dismiss) and h.arrivalFor(id) == null) self.removeArrival(id);
             if (mutation and (data.mode == .copy or data.mode == .season)) self.applyLocalSavedChange(id, true);
+            self.syncSavedArrivalFlags();
             if (h.menu == .radar) h.syncModes();
         }
         if (reply) {
@@ -4419,37 +4441,42 @@ pub const AppState = struct {
         };
     }
 
-    /// Same shape as Continue Watching, except the Brain omits an empty rail.
-    fn readyRail(self: *const AppState) ?*const types.HomeRail {
-        if (self.section == .saved or !self.section.isBrowsable() or !self.household.canMonitor()) return null;
-        const home = &(self.home orelse return null);
-        for (home.rails) |*rail| {
-            if (rail.items.len > 0 and std.mem.startsWith(u8, rail.id, "newly_ready_") and
-                std.mem.eql(u8, rail.section, self.section.railSectionKey())) return rail;
-        }
+    /// Separate `Newly Ready` Home rails are retired; arrivals graduate straight into `Saved`.
+    fn readyRail(_: *const AppState) ?*const types.HomeRail {
         return null;
     }
 
-    pub fn topTabCount(self: *const AppState) usize {
-        if (self.section == .saved) return if (self.wrestling_enabled) 5 else 4;
-        return types.FilterTab.count - @as(usize, @intFromBool(self.readyRail() == null));
+    pub fn savedRadarTabIndex(self: *const AppState) ?usize {
+        if (!self.household.canMonitor()) return null;
+        return if (self.wrestling_enabled) 5 else 4;
     }
 
-    /// Stable wire tag, optional position between Continue Watching and Trending.
-    pub fn tabAt(self: *const AppState, idx: usize) types.FilterTab {
-        const with_ready = self.readyRail() != null;
-        if (with_ready and idx == 1) return .newly_ready;
-        return @fromBackingInt(idx - @as(usize, @intFromBool(with_ready and idx > 1)));
+    pub fn isSavedRadarTab(self: *const AppState) bool {
+        return self.section == .saved and self.savedRadarTabIndex() == self.saved_tab_idx;
+    }
+
+    pub fn topTabCount(self: *const AppState) usize {
+        if (self.section == .saved) {
+            const base: usize = if (self.wrestling_enabled) 5 else 4;
+            return base + @as(usize, @intFromBool(self.household.canMonitor()));
+        }
+        return types.FilterTab.count - 1;
+    }
+
+    /// Stable wire tag for non-Saved sections (Continue Watching through History).
+    pub fn tabAt(_: *const AppState, idx: usize) types.FilterTab {
+        return @fromBackingInt(idx);
     }
 
     pub fn activeTopTabIndex(self: *const AppState) usize {
         if (self.section == .saved) return @min(self.saved_tab_idx, self.topTabCount() - 1);
-        if (self.tab == .newly_ready) return 1;
-        return @backingInt(self.tab) + @as(usize, @intFromBool(self.tab != .continue_watching and self.readyRail() != null));
+        if (self.tab == .newly_ready) return 0;
+        return @backingInt(self.tab);
     }
 
     pub fn topTabLabelAt(self: *const AppState, idx: usize) []const u8 {
         if (self.section == .saved) {
+            if (self.savedRadarTabIndex() == idx) return "Radar";
             return switch (idx) {
                 0 => "All",
                 1 => "Movies",
@@ -4479,6 +4506,14 @@ pub const AppState = struct {
     }
 
     pub fn savedEmptyHeadline(self: *const AppState) []const u8 {
+        if (self.isSavedRadarTab()) {
+            return switch (self.radar_filter_idx) {
+                1 => "No movies on Release Radar",
+                2 => "No shows on Release Radar",
+                3 => "No anime on Release Radar",
+                else => "Nothing waiting on Release Radar",
+            };
+        }
         return switch (self.saved_tab_idx) {
             1 => "No saved movies yet",
             2 => "No saved shows yet",
@@ -4503,7 +4538,7 @@ pub const AppState = struct {
     }
 
     pub fn tabHasCategoryStrip(self: *const AppState, tab: types.FilterTab) bool {
-        if (self.section == .saved) return false;
+        if (self.section == .saved) return self.isSavedRadarTab();
         return tab.hasCategoryStrip() or self.activeTabPromotion(tab) != null;
     }
 
@@ -4556,6 +4591,13 @@ pub const AppState = struct {
     }
 
     pub fn browseCopy(self: *const AppState, tab: types.FilterTab) BrowseCopy {
+        if (self.isSavedRadarTab()) {
+            return .{
+                .switch_hint = "Left / Right  Filter Radar",
+                .waiting_sub = "Checking Release Radar…",
+                .empty_sub = "Watch a title on Release Radar from its detail screen.",
+            };
+        }
         const fresh = "Fresh picks arrive from your Velvet Brain in a moment.";
         if (!self.tabHasCategoryStrip(tab)) {
             return .{ .switch_hint = "Left / Right  Switch category", .waiting_sub = fresh, .empty_sub = "Try another tab, genre or list." };
@@ -4583,7 +4625,9 @@ pub const AppState = struct {
     pub fn desiredFeedKey(self: *const AppState, buf: []u8) []const u8 {
         if (!self.section.isBrowsable()) return "";
         if (self.section == .saved) {
-            const key: []const u8 = switch (self.saved_tab_idx) {
+            const key: []const u8 = if (self.isSavedRadarTab())
+                (if (self.selectedCategory(self.tab)) |cat| cat.id else "radar_all")
+            else switch (self.saved_tab_idx) {
                 1 => "saved_movies",
                 2 => "saved_tv",
                 3 => "saved_anime",
@@ -4619,7 +4663,22 @@ pub const AppState = struct {
         return if (tab == .lists) "list" else "genre";
     }
 
+    const RADAR_FILTERS = [_]CategoryRef{
+        .{ .id = "radar_all", .label = "All" },
+        .{ .id = "radar_movies", .label = "Movies" },
+        .{ .id = "radar_tv", .label = "TV Shows" },
+        .{ .id = "radar_anime", .label = "Anime" },
+    };
+
     pub fn categories(self: *const AppState, tab: types.FilterTab) CategoryIterator {
+        if (self.isSavedRadarTab()) {
+            return .{
+                .discovered = &.{},
+                .static_items = &RADAR_FILTERS,
+                .section = "saved",
+                .group = "radar",
+            };
+        }
         const discovered = if (self.discovery) |d| d.categories else &.{};
         return .{
             .discovered = discovered,
@@ -4638,6 +4697,7 @@ pub const AppState = struct {
 
     pub const CategoryIterator = struct {
         discovered: []const types.DiscoveryCategory,
+        static_items: ?[]const CategoryRef = null,
         section: []const u8,
         group: []const u8,
         /// Lights out is Off: the Ends Before lens leaves the strip (Under 95 / Miniseries stay).
@@ -4645,6 +4705,12 @@ pub const AppState = struct {
         index: usize = 0,
 
         pub fn next(self: *CategoryIterator) ?CategoryRef {
+            if (self.static_items) |items| {
+                if (self.index >= items.len) return null;
+                const item = items[self.index];
+                self.index += 1;
+                return item;
+            }
             if (self.discovered.len > 0) {
                 while (self.index < self.discovered.len) {
                     const cat = self.discovered[self.index];
@@ -4681,6 +4747,7 @@ pub const AppState = struct {
     }
 
     pub fn categoryIndex(self: *const AppState, tab: types.FilterTab) usize {
+        if (self.section == .saved) return self.radar_filter_idx;
         return switch (tab) {
             .lists => self.list_idx,
             .trending => self.trending_strip_idx,
@@ -4915,6 +4982,7 @@ pub const AppState = struct {
         section: types.Section,
         tab: types.FilterTab,
         saved_tab_idx: usize,
+        radar_filter_idx: usize,
         household_index: usize,
         focus_zone: types.FocusZone,
         drawer_open: bool,
@@ -4957,6 +5025,7 @@ pub const AppState = struct {
             .section = self.section,
             .tab = self.tab,
             .saved_tab_idx = self.saved_tab_idx,
+            .radar_filter_idx = self.radar_filter_idx,
             .household_index = self.household.index,
             .focus_zone = self.focus_zone,
             .drawer_open = self.drawer.open,
@@ -5439,6 +5508,8 @@ pub const AppState = struct {
         }
         if (changed and !enabled and self.section == .saved and self.saved_tab_idx >= self.topTabCount()) {
             self.saved_tab_idx = 0;
+        self.radar_filter_idx = 0;
+        self.acknowledged_arrival = null;
             self.requestFeed(1, false);
         }
         if (self.drawer.open) {
@@ -5590,7 +5661,9 @@ pub const AppState = struct {
 
     fn handleCategoryStripDpad(self: *AppState, action: types.DpadAction) void {
         const count = self.categoryCount(self.tab);
-        const idx_ptr: *usize = switch (self.tab) {
+        const idx_ptr: *usize = if (self.section == .saved)
+            &self.radar_filter_idx
+        else switch (self.tab) {
             .lists => &self.list_idx,
             .trending => &self.trending_strip_idx,
             .popular => &self.popular_strip_idx,
@@ -6680,6 +6753,43 @@ pub const AppState = struct {
         self.openDetailEx(item, return_mode, false);
     }
 
+    fn emitSilentRadarDismiss(self: *AppState, item: *const types.MediaItem, revision: []const u8) void {
+        if (!self.household.canMonitor() or item.id.len == 0 or revision.len == 0) return;
+        var buf: [1024]u8 = undefined;
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
+        w.writeAll("{\"cmd\":\"set_radar\",\"media_id\":") catch return;
+        std.json.Stringify.encodeJsonString(item.id, .{}, w) catch return;
+        w.print(",\"kind\":\"{s}\",\"title\":", .{@tagName(item.kind)}) catch return;
+        std.json.Stringify.encodeJsonString(item.title[0..types.utf8FloorLen(item.title, 512)], .{}, w) catch return;
+        if (item.work_id) |wid| {
+            if (wid > 0) w.print(",\"work_id\":{d}", .{wid}) catch return;
+        }
+        w.writeAll(",\"revision\":") catch return;
+        std.json.Stringify.encodeJsonString(revision, .{}, w) catch return;
+        w.writeAll(",\"mode\":\"dismiss\"}") catch return;
+        self.pushCommand(fbs.buffered());
+    }
+
+    fn acknowledgeArrivalOnOpen(self: *AppState, item: *const types.MediaItem) void {
+        const arrival = self.household.arrivalFor(item.id) orelse return;
+        self.acknowledged_arrival = arrival.*;
+        if (arrival.revision.len > 0) {
+            self.emitSilentRadarDismiss(item, arrival.revision.get());
+        }
+        self.household.markDismissed(item.id);
+        self.saved_needs_refresh_on_detail_close = true;
+    }
+
+    pub fn activeRadarStatus(self: *const AppState, item: *const types.MediaItem) ?*const personal.RadarItem {
+        if (self.screen_mode == .detail or self.screen_mode == .series_detail) {
+            if (self.acknowledged_arrival) |*ack| {
+                if (mediaIdsMatch(ack.id.get(), item.id)) return ack;
+            }
+        }
+        return self.household.radarFor(item.id);
+    }
+
     fn openDetailEx(
         self: *AppState,
         item: *const types.MediaItem,
@@ -6687,7 +6797,11 @@ pub const AppState = struct {
         trailer_muted: bool,
     ) void {
         self.stopTrailerIfActive();
-        const copy = item.clone(self.allocator) catch return;
+        var copy = item.clone(self.allocator) catch return;
+        if (copy.isEpisodic() and copy.up_next != null and self.household.arrivalFor(copy.id) != null) {
+            copy.newly_ready_episode = true;
+        }
+        if (return_mode == .browse) self.acknowledgeArrivalOnOpen(&copy);
         if (self.detail_item) |*old| old.deinit(self.allocator);
         self.detail_item = copy;
         self.resetDetailHistory();
@@ -6738,6 +6852,7 @@ pub const AppState = struct {
             return;
         }
         self.screen_mode = .browse;
+        self.acknowledged_arrival = null;
         self.focus_zone = self.detail_return_zone;
         self.clampSelection();
         self.ensureValidBrowseFocus();
@@ -7770,7 +7885,7 @@ pub const AppState = struct {
         if (self.feed) |*f| {
             for (f.items) |*it| {
                 if (mediaIdsMatch(it.id, media_id)) {
-                    it.progress = prog;
+                    it.setProgress(prog);
                     it.watched = watched;
                 }
             }
@@ -8091,7 +8206,11 @@ pub const AppState = struct {
     // ---------------------------------------------------------------- Seasons & Episodes
     pub fn openSeries(self: *AppState, item: *const types.MediaItem, return_mode: types.ScreenMode) void {
         self.stopTrailerIfActive();
-        const copy = item.clone(self.allocator) catch return;
+        var copy = item.clone(self.allocator) catch return;
+        if (copy.isEpisodic() and copy.up_next != null and self.household.arrivalFor(copy.id) != null) {
+            copy.newly_ready_episode = true;
+        }
+        if (return_mode == .browse) self.acknowledgeArrivalOnOpen(&copy);
         self.series.clear(self.allocator);
         self.series.item = copy;
         const is_native_work = isNativeWorkId(item.id);
@@ -8099,7 +8218,7 @@ pub const AppState = struct {
         // Anime normally opens on the AniList franchise spine with a TMDb fallback.
         // A legacy arrival names an exact TMDb season. A franchise position
         // cannot stand in for that number.
-        const route_work = is_native_work or (item.kind == .anime and !item.newly_ready_episode);
+        const route_work = is_native_work or (item.kind == .anime and !copy.newly_ready_episode);
         self.series.tmdb_id = if (route_work) 0 else legacy_tmdb;
         self.series.fallback_tmdb_id = if (route_work and !is_native_work) legacy_tmdb else 0;
         self.series.work_id = item.work_id;
@@ -8166,6 +8285,7 @@ pub const AppState = struct {
             if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, self.trailer_muted, true);
         } else {
             self.screen_mode = .browse;
+            self.acknowledged_arrival = null;
             self.focus_zone = self.series_return_zone;
             self.reloadStaleBrowseFeed();
             if (self.saved_needs_refresh_on_detail_close and self.section == .saved) {

@@ -291,16 +291,18 @@ async function loadCore() {
   return host;
 }
 
-test("Play on Newly Ready resolves the followed episode and resumes its own bookmark", async () => {
+test("Play on graduated Saved arrival resolves the followed episode and resumes its own bookmark", async () => {
   const id = "series:42";
   const item = { id, title: "Story", kind: "series", overview: "", saved: true };
   const unit = { season: 2, episode: 2 };
   const home = { rails: [
     { id: "continue-tv", section: "tv", title: "Continue Watching", card_style: "landscape",
       items: [{ ...item, progress: { ...bookmark, media_id: id, season: 1, episode: 5 } }] },
-    { id: "newly_ready_tv", section: "tv", title: "Newly Ready", card_style: "poster",
-      items: [{ ...item, up_next: unit, progress: { ...bookmark, ...unit, media_id: id, position_secs: 315 } }] },
   ] };
+  const savedFeed = {
+    feed: "saved_tv", title: "Saved TV Shows", section: "tv", page: 1, has_more: false,
+    items: [{ ...item, up_next: unit, progress: { ...bookmark, ...unit, media_id: id, position_secs: 315 } }],
+  };
   const { state, brain, started, executeCommand } = shell();
   state.player.active = false;
   const host = state.core = await loadCore();
@@ -309,11 +311,22 @@ test("Play on Newly Ready resolves the followed episode and resumes its own book
   brain.resolveStreamsRaw = req => { requests.push([req.media_id, req.season, req.episode]); return resolve(req); };
   brain.playStream = req => { requests.push([req.media_id, req.season, req.episode]); return play(req); };
   const profiles = { action: "profiles", ok: true, active_id: "household", profiles: [{ id: "household", name: "Everyone" }] };
+  const radar = { action: "radar", ok: true, items: [{ media_id: id, mode: "season", season: 2, newly_ready: true }] };
   assert.equal(host.feed(ABI.FeedKind.history_action, JSON.stringify(profiles), 0), 0);
+  assert.equal(host.feed(ABI.FeedKind.history_action, JSON.stringify(radar), 0), 0);
   assert.equal(host.feed(ABI.FeedKind.home, brain._indexMediaFromRaw(JSON.stringify(home)), 0), 0);
   host.tick(1 / 60);
   host.drainCommands();
-  for (const key of ["left", "down", "select", "right", "down", "play_pause", "select"]) {
+  // Open drawer -> Saved -> TV Shows tab.
+  for (const key of ["left", "down", "down", "down", "select", "right", "right"]) {
+    host.dpad(ABI.DpadAction[key], false);
+    host.tick(1 / 60);
+  }
+  host.drainCommands();
+  assert.equal(host.feed(ABI.FeedKind.feed, brain._indexMediaFromRaw(JSON.stringify(savedFeed)), 0), 0);
+  host.tick(1 / 60);
+  host.drainCommands();
+  for (const key of ["down", "play_pause", "select"]) {
     host.dpad(ABI.DpadAction[key], false);
     host.tick(1 / 60);
     if (key === "play_pause") {
@@ -326,7 +339,8 @@ test("Play on Newly Ready resolves the followed episode and resumes its own book
   }
   await flush();
   const { tabs } = host.readSnapshot(1 << ABI.Region.browse).browse;
-  assert.equal(tabs[host.u32("tab")].label, "Newly Ready");
+  assert.equal(tabs[host.u32("tab")].label, "TV Shows");
+  assert.equal(tabs.at(-1).label, "Radar");
   assert.deepEqual(requests, [[id, 2, 2], [id, 2, 2]]);
   assert.deepEqual(started.map(o => [o.mediaId, o.season, o.episode, o.startSecs]), [[id, 2, 2, 315]]);
 });

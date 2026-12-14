@@ -18,9 +18,9 @@ use serde::Deserialize;
 use std::sync::Arc;
 use velvet_db::{canonical_history_key, viewer};
 use velvet_proto::{
-    CardStyle, HomeRail, MediaKind, SetSavedRequest,
-    profiles::{EVERYONE, GUEST, Profile},
-    radar::{Assessment, Mode, Radar, Request, State as Readiness},
+    MediaItem, MediaKind, SetSavedRequest,
+    profiles::{EVERYONE, GUEST, Profile, SourceMatching},
+    radar::{Assessment, Confidence, Entry, Mode, Radar, Request, State as Readiness},
 };
 pub(crate) use worker::Worker;
 
@@ -104,9 +104,17 @@ async fn update(
             let screen = current_device().unwrap_or_default();
             let prefs = preferences(&state, &actor).await.map_err(storage)?;
             let fingerprint = policy(&state, &prefs, &screen);
+            let min_conf = graduation_confidence(prefs.source_matching);
             if !state
                 .db
-                .radar_dismiss(&actor, &key, revision, &screen, &fingerprint)
+                .radar_dismiss_with_confidence(
+                    &actor,
+                    &key,
+                    revision,
+                    &screen,
+                    &fingerprint,
+                    min_conf,
+                )
                 .await
                 .map_err(storage)?
             {
@@ -250,16 +258,40 @@ fn policy(state: &BrainState, p: &Profile, device: &str) -> String {
     crate::sha256_hex(inputs.to_string().as_bytes())
 }
 
-async fn read(state: &BrainState, filter_titles: bool) -> anyhow::Result<Radar> {
+/// Profile-driven graduation threshold: Exact profiles wait for Confirmed
+/// streams; Balanced and Flexible profiles graduate on Likely or Confirmed.
+pub(crate) fn graduation_confidence(matching: SourceMatching) -> Confidence {
+    match matching {
+        SourceMatching::Exact => Confidence::Confirmed,
+        SourceMatching::Balanced | SourceMatching::Flexible => Confidence::Likely,
+    }
+}
+
+pub(crate) fn is_graduated(entry: &Entry, min_confidence: Confidence) -> bool {
+    entry.assessment.state == Readiness::Ready && entry.assessment.confidence >= min_confidence
+}
+
+pub(crate) async fn enrich_arrival_card(
+    state: &BrainState,
+    entry: &Entry,
+    item: MediaItem,
+) -> MediaItem {
+    progress::arrival_card(state, entry, item.clone())
+        .await
+        .unwrap_or(item)
+}
+
+async fn read(state: &BrainState, filter_titles: bool) -> anyhow::Result<(Radar, Confidence)> {
     let viewer = viewer::current();
     if viewer == GUEST || viewer.starts_with("viewer:") {
-        return Ok(Radar::default());
+        return Ok((Radar::default(), Confidence::Confirmed));
     }
     let screen = current_device().unwrap_or_default();
     let prefs = preferences(state, &viewer).await?;
+    let min_conf = graduation_confidence(prefs.source_matching);
     let mut items = state
         .db
-        .radar_entries(&screen, &policy(state, &prefs, &screen))
+        .radar_entries_with_confidence(&screen, &policy(state, &prefs, &screen), min_conf)
         .await?;
     if filter_titles && prefs.is_restricted() {
         let ids: Vec<_> = items
@@ -288,84 +320,17 @@ async fn read(state: &BrainState, filter_titles: bool) -> anyhow::Result<Radar> 
             };
         }
     }
-    Ok(Radar { items })
+    Ok((Radar { items }, min_conf))
+}
+
+pub(crate) async fn viewer_entries(state: &BrainState) -> anyhow::Result<(Vec<Entry>, Confidence)> {
+    let (radar, min_conf) = read(state, false).await?;
+    Ok((radar.items, min_conf))
 }
 
 async fn list(State(state): State<Arc<BrainState>>) -> Result<Json<Radar>, ApiError> {
-    read(&state, true).await.map(Json).map_err(storage)
-}
-
-pub(crate) async fn add_rails(state: &BrainState, rails: &mut Vec<HomeRail>) -> anyhow::Result<()> {
-    if current_device().is_none() || !state.db.has_monitors().await? {
-        return Ok(());
-    }
-    // Home batches all rails, including Newly Ready, together.
-    let entries = read(state, false).await?;
-    let mut wanted: std::collections::HashMap<_, _> = entries
-        .items
-        .iter()
-        .filter(|e| {
-            e.newly_ready && e.assessment.confidence == velvet_proto::radar::Confidence::Confirmed
-        })
-        .filter_map(|e| {
-            state
-                .db
-                .saved_key(&e.request.media_id, e.request.work_id)
-                .map(|key| (key, e))
-        })
-        .collect();
-    if wanted.is_empty() {
-        return Ok(());
-    }
-    let (items, _) = state
-        .db
-        .saved_items_filtered("all", 1, 256, |i| {
-            state
-                .db
-                .saved_key(&i.id, i.work_id)
-                .is_some_and(|key| wanted.contains_key(&key))
-        })
-        .await?;
-    let (mut movies, mut shows, mut anime) = (Vec::new(), Vec::new(), Vec::new());
-    for item in items {
-        let Some(entry) = state
-            .db
-            .saved_key(&item.id, item.work_id)
-            .and_then(|key| wanted.remove(&key))
-        else {
-            continue;
-        };
-        let cards = match entry.request.kind {
-            MediaKind::Movie => &mut movies,
-            MediaKind::Series => &mut shows,
-            MediaKind::Anime => &mut anime,
-        };
-        if cards.len() < 24
-            && let Some(card) = progress::arrival_card(state, entry, item).await
-        {
-            cards.push(card);
-        }
-    }
-    for (section, cards) in [("movies", movies), ("tv", shows), ("anime", anime)] {
-        if cards.is_empty() {
-            continue;
-        }
-        let position = rails
-            .iter()
-            .position(|r| r.id == format!("continue-{section}"))
-            .map(|p| p + 1)
-            .or_else(|| rails.iter().position(|r| r.section == section))
-            .unwrap_or(rails.len());
-        rails.insert(
-            position,
-            HomeRail {
-                id: format!("newly_ready_{section}"),
-                section: section.into(),
-                title: "Newly Ready".into(),
-                card_style: CardStyle::Poster,
-                items: cards,
-            },
-        );
-    }
-    Ok(())
+    read(&state, true)
+        .await
+        .map(|(radar, _)| Json(radar))
+        .map_err(storage)
 }

@@ -126,24 +126,56 @@ pub const RadarItem = struct {
     // Opaque arrival identity. Older Brains supply no revision.
     revision: Text(64) = .{},
     mode: Mode = .copy,
+    state: Text(16) = .{},
+    confidence: Text(16) = .{},
     summary: Text(320) = .{},
     newly_ready: bool = false,
     season: ?u16 = null,
+    episode: ?u16 = null,
+    found: u16 = 0,
+    total: u16 = 0,
 
     fn parse(r: *wire.Cursor) !RadarItem {
         var row = RadarItem{};
         var obj = wire.Object{};
         defer obj.deinit(r.a);
-        while (try r.field(enum { media_id, revision, mode, summary, newly_ready, season }, &obj)) |key| switch (key) {
+        while (try r.field(enum { media_id, revision, mode, state, confidence, summary, newly_ready, season, episode, found, total }, &obj)) |key| switch (key) {
             .media_id => try row.id.read(r),
             .revision => try row.revision.read(r),
             .mode => row.mode = try Mode.read(r) orelse return error.InvalidHouseholdValue,
+            .state => try row.state.read(r),
+            .confidence => try row.confidence.read(r),
             .summary => try row.summary.read(r),
             .newly_ready => row.newly_ready = try r.boolean() orelse false,
             .season => row.season = try r.uint(u16, 65535),
+            .episode => row.episode = try r.uint(u16, 65535),
+            .found => row.found = try r.uint(u16, 65535) orelse 0,
+            .total => row.total = try r.uint(u16, 65535) orelse 0,
         };
         if (row.id.len == 0) return error.InvalidHouseholdValue;
         return row;
+    }
+
+    pub fn badgeLabel(self: *const RadarItem, buf: []u8) []const u8 {
+        if (self.newly_ready) {
+            if (self.mode == .season) {
+                if (self.season) |sn| return std.fmt.bufPrint(buf, "S{d} Ready", .{sn}) catch "Newly Ready";
+            }
+            if (self.season) |sn| {
+                if (self.episode) |ep| return std.fmt.bufPrint(buf, "S{d} · E{d} Ready", .{ sn, ep }) catch "Newly Ready";
+            }
+            return "Newly Ready";
+        }
+        if (self.total > 0 and self.found > 0) {
+            return std.fmt.bufPrint(buf, "Radar · {d} of {d} found", .{ self.found, self.total }) catch "Radar · Waiting";
+        }
+        if (std.mem.eql(u8, self.confidence.get(), "likely")) {
+            return "Radar · Likely match";
+        }
+        if (self.mode == .season) {
+            if (self.season) |sn| return std.fmt.bufPrint(buf, "Radar · Watching S{d}", .{sn}) catch "Radar · Waiting";
+        }
+        return "Radar · Waiting";
     }
 };
 
@@ -505,6 +537,24 @@ pub const Household = struct {
     pub fn arrivalFor(self: *const Household, id: []const u8) ?*const RadarItem {
         const item = self.radarFor(id) orelse return null;
         return if (item.newly_ready) item else null;
+    }
+
+    pub fn hasNewlyReady(self: *const Household) bool {
+        if (!self.canMonitor()) return false;
+        for (self.items) |*item| {
+            if (item.id.len > 0 and item.newly_ready) return true;
+        }
+        return false;
+    }
+
+    /// Optimistically clears the `newly_ready` flag when the viewer enters Detail
+    /// so backing out to Saved immediately reflects acknowledgment while the
+    /// silent dismiss round-trip settles.
+    pub fn markDismissed(self: *Household, id: []const u8) void {
+        if (id.len == 0) return;
+        for (self.items) |*item| {
+            if (types.mediaIdsMatch(item.id.get(), id)) item.newly_ready = false;
+        }
     }
 
     /// Only a confirmed unsave removes monitoring. The next full refresh replaces

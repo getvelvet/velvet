@@ -510,87 +510,132 @@ test "franchise Radar follows the selected cour or film for actions and status" 
     try t.expect(!pointer.handle(&app, .click, .series_episodes, 65533));
 }
 
-test "Newly Ready is a section-local Home tab and disappears after the last arrival" {
+test "Newly Ready no longer adds a Home tab; Saved exposes Radar with media sub-filters and auto-acknowledges on Detail" {
     var app = App.init(t.allocator);
     defer app.deinit();
     try app.setHistoryActionJson(EVERYONE);
+    // Even if an older Brain sends a `newly_ready_*` rail, Home stays at the 6 standard tabs.
     try app.setHomeJson(
         \\{"rails":[{"id":"newly_ready_movies","title":"Newly Ready","section":"movies","card_style":"poster",
         \\"items":[{"id":"movie:1","kind":"movie","title":"Arrival","overview":""}]}]}
     );
-    try t.expectEqual(7, app.topTabCount());
-    try t.expectEqualStrings("Newly Ready", app.topTabLabelAt(1));
-    try t.expectEqualStrings("History", app.topTabLabelAt(6));
-    try t.expect(app.activeRail() == null);
-    app.onDpad(.right);
-    try t.expectEqual(.newly_ready, app.tab);
-    try t.expectEqualStrings("movie:1", app.gridItem(0).?.id);
-    try t.expect(!app.feed_loading and !app.isLandscapeMode());
-    app.onDpad(.right);
-    try t.expectEqual(.trending, app.tab);
-    try t.expect(app.activeRail() == null);
-    app.onDpad(.left);
-    try app.setHomeJson(HOME);
     try t.expectEqual(6, app.topTabCount());
-    try t.expectEqual(.continue_watching, app.tab);
-    try t.expectEqualStrings("movie:7", app.gridItem(0).?.id);
+    try t.expectEqualStrings("Trending", app.topTabLabelAt(1));
+    try t.expectEqualStrings("History", app.topTabLabelAt(5));
+
+    // Load a newly_ready arrival: drawer dot lights up via `hasNewlyReady()`.
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"items":[
+        \\{"media_id":"movie:7","mode":"copy","state":"ready","confidence":"likely","summary":"Likely match available","newly_ready":true,"revision":"rev-7"},
+        \\{"media_id":"movie:9","mode":"copy","state":"waiting","confidence":"none","summary":"Waiting for a copy","newly_ready":false,"revision":"rev-9"}]}
+    );
+    try t.expect(app.household.hasNewlyReady());
+
+    // Open Saved: All · Movies · TV Shows · Anime · Radar (5 tabs without Wrestling).
+    app.onDpad(.left); // drawer
+    app.onDpad(.down); // TV Shows
+    app.onDpad(.down); // Anime
+    app.onDpad(.down); // Saved
+    app.onDpad(.select);
+    try t.expectEqual(.saved, app.section);
+    try t.expectEqual(5, app.topTabCount());
+    try t.expectEqualStrings("All", app.topTabLabelAt(0));
+    try t.expectEqualStrings("Movies", app.topTabLabelAt(1));
+    try t.expectEqualStrings("TV Shows", app.topTabLabelAt(2));
+    try t.expectEqualStrings("Anime", app.topTabLabelAt(3));
+    try t.expectEqualStrings("Radar", app.topTabLabelAt(4));
+    try t.expect(!app.tabHasCategoryStrip(app.tab));
+
+    // Move to Saved -> Movies and load a graduated movie.
+    app.onDpad(.right);
+    try t.expectEqual(@as(usize, 1), app.saved_tab_idx);
+    try app.setFeedJson(
+        \\{"feed":"saved_movies","title":"Saved Movies","section":"movies","page":1,"has_more":false,
+        \\"items":[{"id":"movie:7","kind":"movie","title":"Seven","overview":"","saved":true}]}
+    , false);
+    while (app.popCommand()) |cmd| app.allocator.free(cmd);
+
+    // Entering Detail silently dismisses the arrival, keeps Ready visible during the visit,
+    // and refreshes Saved when backing out.
+    app.onDpad(.down); // content_grid
+    app.onDpad(.long_select); // openDetail
+    try t.expectEqual(.detail, app.screen_mode);
+    try t.expect(!app.household.hasNewlyReady());
+    try t.expect(app.activeRadarStatus(&app.detail_item.?).?.newly_ready);
+    var saw_dismiss = false;
+    while (app.popCommand()) |cmd| {
+        defer app.allocator.free(cmd);
+        if (std.mem.find(u8, cmd, "\"cmd\":\"set_radar\"") != null and
+            std.mem.find(u8, cmd, "\"mode\":\"dismiss\"") != null and
+            std.mem.find(u8, cmd, "\"revision\":\"rev-7\"") != null)
+        {
+            saw_dismiss = true;
+        }
+    }
+    try t.expect(saw_dismiss);
+    app.closeDetail();
+    try t.expectEqual(.browse, app.screen_mode);
+    try t.expect(app.acknowledged_arrival == null);
+    var saw_refresh = false;
+    while (app.popCommand()) |cmd| {
+        defer app.allocator.free(cmd);
+        if (std.mem.find(u8, cmd, "\"feed\":\"saved_movies\"") != null) saw_refresh = true;
+    }
+    try t.expect(saw_refresh);
+
+    // Move to Radar tab: secondary filter strip appears ONLY on Radar.
+    app.setTopTabIndex(4);
+    try t.expect(app.isSavedRadarTab());
+    try t.expect(app.tabHasCategoryStrip(app.tab));
+    try t.expectEqual(@as(usize, 4), app.categoryCount(app.tab));
+    var key_buf: [64]u8 = undefined;
+    try t.expectEqualStrings("radar_all", app.desiredFeedKey(&key_buf));
+    app.focus_zone = .top_tabs;
+    app.onDpad(.down);
+    try t.expectEqual(.category_strip, app.focus_zone);
+    app.onDpad(.right);
+    try t.expectEqualStrings("radar_movies", app.desiredFeedKey(&key_buf));
+    app.onDpad(.right);
+    try t.expectEqualStrings("radar_tv", app.desiredFeedKey(&key_buf));
+    app.onDpad(.right);
+    try t.expectEqualStrings("radar_anime", app.desiredFeedKey(&key_buf));
+
+    // Switching back to Movies hides the secondary strip again.
+    app.setTopTabIndex(1);
+    try t.expect(!app.isSavedRadarTab());
+    try t.expect(!app.tabHasCategoryStrip(app.tab));
 }
 
-test "a Radar refresh keeps the same arrival focused, then dismissal or unsave removes the last card immediately" {
-    const arrival_home =
-        \\{"rails":[{"id":"newly_ready_movies","title":"Newly Ready","section":"movies","card_style":"poster","items":[
-        \\{"id":"movie:7","kind":"movie","title":"Seven","overview":"","saved":true},
-        \\{"id":"movie:8","kind":"movie","title":"Eight","overview":"","saved":true}]}]}
-    ;
+test "Saved Radar tab shifts cleanly when Wrestling is toggled and hides for Guest" {
     var app = App.init(t.allocator);
     defer app.deinit();
     try app.setHistoryActionJson(EVERYONE);
-    try app.setHomeJson(arrival_home);
-    try app.setHistoryActionJson(
-        \\{"action":"radar","ok":true,"items":[{"media_id":"movie:7","mode":"copy","newly_ready":true},
-        \\{"media_id":"movie:8","mode":"copy","newly_ready":true}]}
-    );
-    app.onDpad(.right);
+    app.onDpad(.left);
     app.onDpad(.down);
-    app.onDpad(.right);
-    try t.expectEqualStrings("movie:8", app.focusedItem().?.id);
-    try app.setHistoryActionJson(
-        \\{"action":"radar","ok":true,"items":[{"media_id":"movie:8","mode":"copy","newly_ready":true}]}
-    );
-    try t.expectEqual(1, app.gridCount());
-    try t.expectEqual(0, app.focused_item_idx);
-    try t.expectEqualStrings("movie:8", app.focusedItem().?.id);
-    app.openDetail(app.focusedItem().?);
-    try app.setHistoryActionJson(
-        \\{"action":"radar","ok":false,"media_id":"movie:8","mode":"dismiss"}
-    );
-    try t.expectEqual(.newly_ready, app.tab);
-    // The mutation may acknowledge an earlier revision while the returned list
-    // already reports a different arrival for the same title.
-    try app.setHistoryActionJson(
-        \\{"action":"radar","ok":true,"media_id":"movie:8","mode":"dismiss","items":[
-        \\{"media_id":"movie:8","mode":"copy","newly_ready":true,"revision":"replacement"}]}
-    );
-    try t.expectEqual(.newly_ready, app.tab);
-    try app.setHistoryActionJson(
-        \\{"action":"radar","ok":true,"media_id":"movie:8","mode":"dismiss","items":[{"media_id":"movie:8","mode":"copy"}]}
-    );
-    try t.expect(app.detail_item.?.saved);
-    app.closeDetail();
-    try t.expectEqual(.continue_watching, app.tab);
-    try t.expectEqual(.top_tabs, app.focus_zone);
-    try t.expectEqual(6, app.topTabCount());
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try t.expectEqual(.saved, app.section);
+    try t.expectEqual(@as(usize, 5), app.topTabCount());
+    try t.expectEqualStrings("Radar", app.topTabLabelAt(4));
 
-    try app.setHomeJson(arrival_home);
-    app.onDpad(.right);
+    app.setWrestlingEnabled(true, false);
+    try t.expectEqual(@as(usize, 6), app.topTabCount());
+    try t.expectEqualStrings("Wrestling", app.topTabLabelAt(4));
+    try t.expectEqualStrings("Radar", app.topTabLabelAt(5));
+
     try app.setHistoryActionJson(
-        \\{"action":"external_saved","ok":true,"media_id":"movie:7","saved":false}
+        \\{"action":"profiles","ok":true,"active_id":"guest","profiles":[{"id":"household","name":"Everyone"},{"id":"guest","name":"Guest"}]}
     );
-    try t.expectEqualStrings("movie:8", app.gridItem(0).?.id);
-    try app.setHistoryActionJson(
-        \\{"action":"radar","ok":true,"media_id":"movie:8","mode":"stop","items":[]}
-    );
-    try t.expectEqual(.continue_watching, app.tab);
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try t.expectEqual(.saved, app.section);
+    try t.expectEqual(@as(usize, 5), app.topTabCount());
+    try t.expect(app.savedRadarTabIndex() == null);
 }
 
 // ---------------------------------------------------------------------------

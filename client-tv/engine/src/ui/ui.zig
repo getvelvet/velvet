@@ -835,10 +835,24 @@ pub const VelvetUi = struct {
                         }
                     }
                 }
-                if (!showed_history) {
+                if (!showed_history and !app.isSavedRadarTab()) {
                     var eb: [24]u8 = undefined;
                     if (!first) dot(theme.COLOR_PEWTER, size);
                     text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(item.remainingMins(), &eb)}), theme.FONT_MONO, theme.SIZE_TELEMETRY, theme.COLOR_INK, line_h);
+                    first = false;
+                }
+            }
+        }
+        if ((app.section == .saved or app.screen_mode == .detail) and app.activeRadarStatus(item) != null) {
+            const status = app.activeRadarStatus(item).?;
+            var rb: [48]u8 = undefined;
+            const badge = self.dupeStr(status.badgeLabel(&rb));
+            if (badge.len > 0) {
+                if (!first) dot(theme.COLOR_PEWTER, size);
+                if (status.newly_ready) {
+                    text(badge, theme.FONT_BOLD, size, theme.COLOR_LAMP, line_h);
+                } else {
+                    text(badge, theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);
                 }
             }
         }
@@ -1323,7 +1337,37 @@ pub const VelvetUi = struct {
                 const item = &items[idx];
                 const art = item.poster_path orelse item.landscape_path orelse item.id;
                 const prog: f32 = if (item.hasResume()) item.progress.?.percent / 100.0 else -1.0;
-                self.customBoxId(self.gridItemId(app, idx, item.title), card_w, card_h, posterCardElem(app, item, idx, cols, art, spec.fallback_px, prog));
+                var card = posterCardElem(app, item, idx, cols, art, spec.fallback_px, prog);
+                const is_ready_saved = app.section == .saved and !app.isSavedRadarTab() and app.household.arrivalFor(item.id) != null;
+                if (app.isSavedRadarTab()) {
+                    const is_focused = app.focus_zone == .content_grid and !app.drawerOpen() and idx == app.focused_item_idx;
+                    if (!is_focused) card.payload.media_card.luminance *= 0.80;
+                }
+                if (is_ready_saved) {
+                    open(.{
+                        .id = self.gridItemId(app, idx, item.title),
+                        .layout = .{
+                            .sizing = fixed(card_w, card_h),
+                            .padding = .{ .top = 12, .right = 12 },
+                            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_TOP },
+                        },
+                        .custom = .{ .customData = self.allocCustom(card) },
+                    });
+                    // Subtle Quiet Champagne lamplight jewel dot with a dark obsidian halo so it reads on bright posters.
+                    open(.{
+                        .layout = .{
+                            .sizing = fixed(16, 16),
+                            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+                        },
+                        .backgroundColor = theme.withAlpha(theme.COLOR_OBSIDIAN, 210),
+                        .cornerRadius = clay_wrap.cornerRadius(8),
+                    });
+                    rect(10, 10, theme.COLOR_LAMP, 5);
+                    close();
+                    close();
+                } else {
+                    self.customBoxId(self.gridItemId(app, idx, item.title), card_w, card_h, card);
+                }
             }
             close();
         }
@@ -1474,6 +1518,10 @@ pub const VelvetUi = struct {
             if (active) rect(8, 8, self.dyeLine(1.0), 4) else space(8, 8);
             const col = if (focused) self.dyeInk(1.0) else if (active) theme.COLOR_INK else theme.COLOR_STONE;
             text(sec.label(), if (major) theme.FONT_TITLE else theme.FONT_REGULAR, if (major) theme.SIZE_DRAWER_MAJOR else theme.SIZE_DRAWER_MINOR, col, if (major) 48 else 36);
+            if (sec == .saved and app.household.hasNewlyReady()) {
+                growX();
+                rect(8, 8, theme.COLOR_LAMP, 4);
+            }
             close();
             space(1, 6);
         }

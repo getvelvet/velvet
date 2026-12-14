@@ -3100,6 +3100,45 @@ button {
   overflow-wrap: anywhere;
 }
 .tile-meta { margin-top: -3px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.grid-item[data-radar="ready"] .tile-art::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2.5px;
+  background: var(--lamp);
+  pointer-events: none;
+  z-index: 2;
+}
+.grid-item[data-radar="ready"] .saved-radar { color: var(--lamp); font-weight: 600; }
+.grid-item[data-radar="waiting"] .tile-art { opacity: 0.78; transition: opacity var(--release) var(--ease-out), box-shadow var(--release) var(--ease-out); }
+.grid-item[data-radar="waiting"] .tile:focus-visible .tile-art,
+.grid-item[data-radar="waiting"] .tile:hover .tile-art { opacity: 1; }
+#browse-section-saved[data-has-ready="true"],
+#mode-browse[data-has-ready="true"] { position: relative; }
+#browse-section-saved[data-has-ready="true"]::after {
+  content: "";
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--lamp);
+  box-shadow: 0 0 6px rgb(233 218 187 / 0.45);
+  pointer-events: none;
+}
+#mode-browse[data-has-ready="true"]::after {
+  content: "";
+  position: absolute;
+  top: 9px;
+  right: calc(50% - 17px);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--lamp);
+  box-shadow: 0 0 6px rgb(233 218 187 / 0.45);
+  pointer-events: none;
+}
 .tile-progress {
   position: absolute;
   left: 0;

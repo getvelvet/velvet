@@ -2299,9 +2299,6 @@ impl BrainState {
             .db
             .build_home_snapshot_with(&self.config.name, |s| self.resolve_up_next(s, today))
             .await?;
-        if let Err(error) = radar::add_rails(self, &mut snapshot.rails).await {
-            tracing::debug!(%error,"omitting unavailable Radar rail");
-        }
         partition_wrestling_rails(&mut snapshot.rails, self.wrestling_enabled());
         for rail in &mut snapshot.rails {
             series::stamp_title_watched(self, &mut rail.items);

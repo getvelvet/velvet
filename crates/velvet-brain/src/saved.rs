@@ -120,25 +120,48 @@ async fn eligible_page(
         .await
 }
 
-/// Live household Saved feed page. Never written to `brain_kv` or
-/// `remember_feed_page` so saves and unsaves reflect immediately.
-pub(crate) async fn fetch_saved_feed_page(
-    state: &Arc<BrainState>,
-    feed: &str,
-    section: &str,
-    page: u32,
-) -> Result<FeedPageResponse> {
-    let page = page.max(1);
-    // Wrestling titles live only in `saved_wrestling` (and `saved_all` when enabled).
-    // Filter before slicing the page window so hidden/other-shelf rows never leave a short
-    // or empty page while `has_more` is true.
-    let include_wrestling = section == "all" && state.wrestling_enabled();
-    let (mut items, has_more) = eligible_page(state, section, page, |item| {
-        include_wrestling || !crate::wrestling::is_wrestling_item(item)
-    })
-    .await?;
+/// Returns true when a Radar-monitored title has nothing playable yet and should
+/// live strictly in the Radar waiting room rather than cluttering playable Saved.
+fn is_strictly_waiting(
+    entry: &velvet_proto::radar::Entry,
+    item: &MediaItem,
+    min_conf: velvet_proto::radar::Confidence,
+) -> bool {
+    if crate::radar::is_graduated(entry, min_conf) {
+        return false;
+    }
+    match entry.request.kind {
+        MediaKind::Movie => true,
+        MediaKind::Series | MediaKind::Anime => {
+            let first_season = entry.request.season.is_none_or(|s| s <= 1);
+            first_season && entry.assessment.found == 0 && item.progress.is_none()
+        }
+    }
+}
 
-    hydrate_saved_items(state, &mut items).await;
+async fn radar_map(
+    state: &BrainState,
+) -> (
+    std::collections::HashMap<String, velvet_proto::radar::Entry>,
+    velvet_proto::radar::Confidence,
+) {
+    let (entries, min_conf) = crate::radar::viewer_entries(state)
+        .await
+        .unwrap_or_else(|_| (Vec::new(), velvet_proto::radar::Confidence::Confirmed));
+    let map = entries
+        .into_iter()
+        .filter_map(|entry| {
+            state
+                .db
+                .saved_key(&entry.request.media_id, entry.request.work_id)
+                .map(|key| (key, entry))
+        })
+        .collect();
+    (map, min_conf)
+}
+
+async fn finish_saved_cards(state: &Arc<BrainState>, section: &str, items: &mut [MediaItem]) {
+    hydrate_saved_items(state, items).await;
 
     if matches!(section, "anime" | "all") {
         let mut anime_indices = Vec::new();
@@ -158,8 +181,129 @@ pub(crate) async fn fetch_saved_feed_page(
         }
     }
 
-    for item in &mut items {
+    for item in items.iter_mut() {
         item.saved = true;
+    }
+}
+
+/// Live household Saved feed page. Never written to `brain_kv` or
+/// `remember_feed_page` so saves and unsaves reflect immediately.
+///
+/// Titles strictly waiting on Release Radar are partitioned into `radar_*` so
+/// Saved only holds playable titles; freshly graduated titles promote to the top.
+pub(crate) async fn fetch_saved_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    section: &str,
+    page: u32,
+) -> Result<FeedPageResponse> {
+    let page = page.max(1);
+    let (radar_by_key, min_conf) = radar_map(state).await;
+    // Wrestling titles live only in `saved_wrestling` (and `saved_all` when enabled).
+    // Filter before slicing the page window so hidden/other-shelf rows never leave a short
+    // or empty page while `has_more` is true.
+    let include_wrestling = section == "all" && state.wrestling_enabled();
+    let has_ready = radar_by_key.values().any(|e| e.newly_ready);
+    let (mut items, has_more) = if !has_ready {
+        eligible_page(state, section, page, |item| {
+            if !include_wrestling && crate::wrestling::is_wrestling_item(item) {
+                return false;
+            }
+            if let Some(key) = state.db.saved_key(&item.id, item.work_id)
+                && let Some(entry) = radar_by_key.get(&key)
+                && is_strictly_waiting(entry, item, min_conf)
+            {
+                return false;
+            }
+            true
+        })
+        .await?
+    } else {
+        // Promote all eligible `newly_ready` titles ahead of regular saved items across
+        // page boundaries so an older saved title that just arrived always lands at the top
+        // of page 1 without duplicating onto later pages.
+        let profile = state
+            .content_profile()
+            .await
+            .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
+        let (mut ready_items, _) = state
+            .db
+            .saved_items_filtered(section, 1, 256, |item| {
+                if !include_wrestling && crate::wrestling::is_wrestling_item(item) {
+                    return false;
+                }
+                state
+                    .db
+                    .saved_key(&item.id, item.work_id)
+                    .and_then(|key| radar_by_key.get(&key))
+                    .is_some_and(|e| e.newly_ready)
+            })
+            .await?;
+        state
+            .filter_cards(&profile, vec![&mut ready_items])
+            .await
+            .map_err(|_| anyhow::anyhow!("saved eligibility unavailable"))?;
+
+        let start = (page as usize - 1) * SAVED_PAGE_SIZE;
+        let end = start + SAVED_PAGE_SIZE;
+        let ready_len = ready_items.len();
+
+        let mut page_items: Vec<MediaItem> = ready_items
+            .into_iter()
+            .skip(start)
+            .take(SAVED_PAGE_SIZE)
+            .collect();
+        let mut page_has_more = ready_len > end;
+
+        let need = SAVED_PAGE_SIZE - page_items.len();
+        let reg_start = start.saturating_sub(ready_len);
+        let reg_needed = need + usize::from(!page_has_more);
+        if reg_needed > 0 {
+            let mut reg_page = (reg_start / SAVED_PAGE_SIZE) as u32 + 1;
+            let mut reg_skip = reg_start % SAVED_PAGE_SIZE;
+            let mut regular = Vec::new();
+            while regular.len() < reg_needed {
+                let (batch, more) = eligible_page(state, section, reg_page, |item| {
+                    if !include_wrestling && crate::wrestling::is_wrestling_item(item) {
+                        return false;
+                    }
+                    if let Some(key) = state.db.saved_key(&item.id, item.work_id)
+                        && let Some(entry) = radar_by_key.get(&key)
+                        && (entry.newly_ready || is_strictly_waiting(entry, item, min_conf))
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .await?;
+                regular.extend(batch.into_iter().skip(reg_skip));
+                reg_skip = 0;
+                if !more {
+                    break;
+                }
+                reg_page += 1;
+            }
+            if regular.len() > need {
+                page_has_more = true;
+            }
+            page_items.extend(regular.into_iter().take(need));
+        }
+        (page_items, page_has_more)
+    };
+
+    finish_saved_cards(state, section, &mut items).await;
+
+    if has_ready {
+        for item in &mut items {
+            if let Some(key) = state.db.saved_key(&item.id, item.work_id)
+                && let Some(entry) = radar_by_key.get(&key)
+                && entry.newly_ready
+            {
+                let enriched = crate::radar::enrich_arrival_card(state, entry, item.clone()).await;
+                *item = enriched;
+                item.saved = true;
+            }
+        }
     }
 
     let title = match feed {
@@ -177,6 +321,59 @@ pub(crate) async fn fetch_saved_feed_page(
         } else {
             section.into()
         },
+        page,
+        has_more,
+        items,
+    })
+}
+
+/// Live Release Radar waiting-room feed page (`radar_{all,movies,tv,anime}`).
+/// Holds active Radar watches that have not yet graduated to the viewer's
+/// source-matching threshold.
+pub(crate) async fn fetch_radar_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    section: &str,
+    page: u32,
+) -> Result<FeedPageResponse> {
+    let page = page.max(1);
+    let (radar_by_key, min_conf) = radar_map(state).await;
+    if radar_by_key.is_empty() {
+        return Ok(FeedPageResponse {
+            feed: feed.into(),
+            title: "Radar".into(),
+            section: "saved".into(),
+            page,
+            has_more: false,
+            items: Vec::new(),
+        });
+    }
+    let include_wrestling = section == "all" && state.wrestling_enabled();
+    let (mut items, has_more) = eligible_page(state, section, page, |item| {
+        if !include_wrestling && crate::wrestling::is_wrestling_item(item) {
+            return false;
+        }
+        state
+            .db
+            .saved_key(&item.id, item.work_id)
+            .and_then(|key| radar_by_key.get(&key))
+            .is_some_and(|entry| !crate::radar::is_graduated(entry, min_conf))
+    })
+    .await?;
+
+    finish_saved_cards(state, section, &mut items).await;
+
+    let title = match feed {
+        "radar_movies" => "Radar Movies",
+        "radar_tv" => "Radar TV Shows",
+        "radar_anime" => "Radar Anime",
+        _ => "Radar",
+    };
+
+    Ok(FeedPageResponse {
+        feed: feed.into(),
+        title: title.into(),
+        section: "saved".into(),
         page,
         has_more,
         items,

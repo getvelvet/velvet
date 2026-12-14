@@ -521,10 +521,10 @@ async fn opt_in_to_one_movie_publish_by_screen_then_dismiss_refresh_and_unsave()
             .as_array()
             .unwrap()
             .iter()
-            .any(|r| r["id"] == "newly_ready_movies"),
-        "{home}"
+            .all(|r| r["id"] != "newly_ready_movies"),
+        "Newly Ready no longer injects a separate Home rail: {home}"
     );
-    let other = get("home", "cast")
+    let saved_fire = get("feed/saved_movies", "fire")
         .send()
         .await
         .unwrap()
@@ -534,11 +534,59 @@ async fn opt_in_to_one_movie_publish_by_screen_then_dismiss_refresh_and_unsave()
         .await
         .unwrap();
     assert!(
-        other["rails"]
+        saved_fire["items"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|r| r["id"] != "newly_ready_movies")
+            .any(|item| item["id"] == title),
+        "graduated movie should appear in Saved Movies on fire: {saved_fire}"
+    );
+    let radar_fire = get("feed/radar_movies", "fire")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        radar_fire["items"].as_array().unwrap().is_empty(),
+        "graduated movie leaves Radar waiting room on fire: {radar_fire}"
+    );
+    let saved_cast = get("feed/saved_movies", "cast")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        saved_cast["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["id"] != title),
+        "still-waiting movie stays out of Saved Movies on cast: {saved_cast}"
+    );
+    let radar_cast = get("feed/radar_movies", "cast")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        radar_cast["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == title),
+        "still-waiting movie stays in Radar waiting room on cast: {radar_cast}"
     );
     assert_eq!(
         post("radar", json!({"mode":"dismiss","media_id":title}))
@@ -932,8 +980,8 @@ async fn two_rooms_follow_the_same_show_for_different_episodes_and_languages() -
         single.newly_ready && season.newly_ready,
         "{single:?} {season:?}"
     );
-    // The two TV shells consume Home before the independent Radar request
-    // may have finished. Play and detail must already know the exact unit.
+    // Graduated arrivals surface in Saved TV with exact episode targeting
+    // rather than injecting a separate Home rail.
     let arrival = async |device: &str, profile: &str| -> anyhow::Result<velvet_proto::MediaItem> {
         let home = client
             .get(format!("{base}/home"))
@@ -944,14 +992,21 @@ async fn two_rooms_follow_the_same_show_for_different_episodes_and_languages() -
             .error_for_status()?
             .json::<velvet_proto::HomeSnapshot>()
             .await?;
-        let mut cards = home
-            .rails
-            .into_iter()
-            .find(|r| r.id == "newly_ready_tv")
-            .expect("TV arrival")
-            .items;
-        assert_eq!(cards.len(), 1);
-        Ok(cards.remove(0))
+        assert!(
+            home.rails.iter().all(|r| r.id != "newly_ready_tv"),
+            "Newly Ready no longer injects a separate Home rail"
+        );
+        let saved = client
+            .get(format!("{base}/feed/saved_tv"))
+            .header("x-velvet-device", device)
+            .header("x-velvet-profile", profile)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<velvet_proto::FeedPageResponse>()
+            .await?;
+        assert_eq!(saved.items.len(), 1);
+        Ok(saved.items.into_iter().next().unwrap())
     };
     let card = arrival("fire", &sam).await?;
     assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((1, 2)));
@@ -1213,4 +1268,223 @@ async fn closed_season_requires_every_file_and_recovers_without_reannouncing_aft
     let restored = entries().await.unwrap().remove(0);
     assert_eq!(restored.assessment.state, Readiness::Ready);
     assert!(!restored.newly_ready);
+}
+
+#[tokio::test]
+async fn graduation_threshold_respects_source_matching_and_partitions_saved_and_radar()
+-> anyhow::Result<()> {
+    let (_dir, state) = brain().await;
+    let screen = "fire";
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31(screen))
+    );
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}/api/v1", addr.local_addr()?);
+    let server = tokio::spawn(crate::http::serve(addr, state.clone()));
+    let client = reqwest::Client::new();
+    let fetch_ids = |feed: &str| {
+        let client = client.clone();
+        let url = format!("{base}/feed/{feed}");
+        async move {
+            let page = client
+                .get(url)
+                .header("x-velvet-device", screen)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<velvet_proto::FeedPageResponse>()
+                .await?;
+            Ok::<Vec<String>, anyhow::Error>(page.items.into_iter().map(|i| i.id).collect())
+        }
+    };
+
+    // Save an older playable movie, a waiting movie, a brand-new waiting series (S1),
+    // and an ongoing series (S2 on Radar while S1 is already playable).
+    let (m_wait_key, _) = state
+        .db
+        .set_saved("movie:9001", MediaKind::Movie, "Waiting Film", None, true)
+        .await?;
+    let (s_new_key, _) = state
+        .db
+        .set_saved(
+            "series:9002",
+            MediaKind::Series,
+            "Brand New Show",
+            None,
+            true,
+        )
+        .await?;
+    let (s_mix_key, _) = state
+        .db
+        .set_saved("series:9003", MediaKind::Series, "Ongoing Show", None, true)
+        .await?;
+    // Ensure a newer regular saved movie sits ahead of `movie:9001` in saved_at order.
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    state
+        .db
+        .set_saved("movie:9000", MediaKind::Movie, "Playable Film", None, true)
+        .await?;
+
+    state
+        .db
+        .monitor_title(
+            &m_wait_key,
+            &Request {
+                media_id: "movie:9001".into(),
+                title: "Waiting Film".into(),
+                kind: MediaKind::Movie,
+                mode: Mode::Copy,
+                season: None,
+                episode: None,
+                work_id: None,
+            },
+        )
+        .await?;
+    state
+        .db
+        .monitor_title(
+            &s_new_key,
+            &Request {
+                media_id: "series:9002".into(),
+                title: "Brand New Show".into(),
+                kind: MediaKind::Series,
+                mode: Mode::Season,
+                season: Some(1),
+                episode: None,
+                work_id: None,
+            },
+        )
+        .await?;
+    state
+        .db
+        .monitor_title(
+            &s_mix_key,
+            &Request {
+                media_id: "series:9003".into(),
+                title: "Ongoing Show".into(),
+                kind: MediaKind::Series,
+                mode: Mode::Season,
+                season: Some(2),
+                episode: None,
+                work_id: None,
+            },
+        )
+        .await?;
+
+    // Waiting state:
+    // - Waiting movie is strictly in radar_movies, excluded from saved_movies.
+    // - Brand-new S1 show (found == 0, no progress) is strictly in radar_tv, excluded from saved_tv.
+    // - Mixed-state S2 show appears in BOTH saved_tv and radar_tv.
+    assert_eq!(fetch_ids("saved_movies").await?, vec!["movie:9000"]);
+    assert_eq!(fetch_ids("radar_movies").await?, vec!["movie:9001"]);
+    assert_eq!(fetch_ids("saved_tv").await?, vec!["series:9003"]);
+    let radar_tv = fetch_ids("radar_tv").await?;
+    assert!(radar_tv.contains(&"series:9002".to_string()));
+    assert!(radar_tv.contains(&"series:9003".to_string()));
+
+    // Mark `movie:9001` as Ready with Likely confidence for Everyone's policy (Balanced).
+    let stored_balanced = crate::profiles::everyone(&state).await?;
+    assert_eq!(
+        stored_balanced.profile.source_matching,
+        SourceMatching::Balanced
+    );
+    let fp_balanced = policy(&state, &stored_balanced.profile, screen);
+    let watch = state
+        .db
+        .radar_due(Utc::now().timestamp() + 3600, 16)
+        .await?
+        .into_iter()
+        .find(|m| m.key == m_wait_key)
+        .expect("waiting movie monitor");
+    let rev = watch.revision.clone();
+    let likely = Assessment {
+        state: Readiness::Ready,
+        confidence: Confidence::Likely,
+        summary: "Likely match available".into(),
+        found: 1,
+        total: 1,
+        checked_at: Utc::now().timestamp(),
+    };
+    state
+        .db
+        .radar_publish(&watch, screen, &fp_balanced, &likely, None)
+        .await?;
+
+    // Under Balanced, Likely graduates: `movie:9001` leaves radar_movies and jumps to slot 0 of saved_movies!
+    assert!(fetch_ids("radar_movies").await?.is_empty());
+    assert_eq!(
+        fetch_ids("saved_movies").await?,
+        vec!["movie:9001", "movie:9000"]
+    );
+    let radar_res = client
+        .get(format!("{base}/radar"))
+        .header("x-velvet-device", screen)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<velvet_proto::radar::Radar>()
+        .await?;
+    let entry = radar_res
+        .items
+        .iter()
+        .find(|e| e.request.media_id == "movie:9001")
+        .unwrap();
+    assert!(
+        entry.newly_ready,
+        "Balanced should mark Likely as newly_ready"
+    );
+
+    // Under Exact, the same Likely result stays in Radar and does NOT graduate.
+    let mut stored_exact = stored_balanced.clone();
+    stored_exact.profile.source_matching = SourceMatching::Exact;
+    state.db.store_profile(&stored_exact).await?;
+    let fp_exact = policy(&state, &stored_exact.profile, screen);
+    state
+        .db
+        .radar_publish(&watch, screen, &fp_exact, &likely, None)
+        .await?;
+    assert_eq!(fetch_ids("radar_movies").await?, vec!["movie:9001"]);
+    assert_eq!(fetch_ids("saved_movies").await?, vec!["movie:9000"]);
+    let exact_res = client
+        .get(format!("{base}/radar"))
+        .header("x-velvet-device", screen)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<velvet_proto::radar::Radar>()
+        .await?;
+    assert!(
+        !exact_res
+            .items
+            .iter()
+            .find(|e| e.request.media_id == "movie:9001")
+            .unwrap()
+            .newly_ready,
+        "Exact must not graduate Likely"
+    );
+
+    // Switch back to Balanced (and re-publish for its policy) and dismiss the Likely arrival —
+    // clears newly_ready and restores normal order!
+    state.db.store_profile(&stored_balanced).await?;
+    state
+        .db
+        .radar_publish(&watch, screen, &fp_balanced, &likely, None)
+        .await?;
+    client
+        .post(format!("{base}/radar"))
+        .header("x-velvet-device", screen)
+        .json(&json!({"mode":"dismiss","media_id":"movie:9001","revision":rev}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        fetch_ids("saved_movies").await?,
+        vec!["movie:9000", "movie:9001"]
+    );
+    assert!(fetch_ids("radar_movies").await?.is_empty());
+
+    server.abort();
+    Ok(())
 }

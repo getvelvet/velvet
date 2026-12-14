@@ -501,9 +501,17 @@ impl BrainState {
             }
         };
         let Some(arrival) = pending else {
+            let min_conf = preferences(self, viewer)
+                .await
+                .map(|p| super::graduation_confidence(p.source_matching))
+                .unwrap_or(velvet_proto::radar::Confidence::Confirmed);
             let arrival = self
                 .db
-                .radar_play_arrival(progress, Utc::now().timestamp() - FRESH)
+                .radar_play_arrival_with_confidence(
+                    progress,
+                    Utc::now().timestamp() - FRESH,
+                    min_conf,
+                )
                 .await?;
             self.radar
                 .start_play(pid, viewer, progress, arrival, watched_secs);

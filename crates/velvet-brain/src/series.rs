@@ -325,6 +325,10 @@ pub fn feed_meta(feed: &str) -> (String, String) {
         "saved_movies" => return ("Saved Movies".into(), "movies".into()),
         "saved_tv" => return ("Saved TV Shows".into(), "tv".into()),
         "saved_anime" => return ("Saved Anime".into(), "anime".into()),
+        "radar_all" => return ("Radar".into(), "all".into()),
+        "radar_movies" => return ("Radar Movies".into(), "movies".into()),
+        "radar_tv" => return ("Radar TV Shows".into(), "tv".into()),
+        "radar_anime" => return ("Radar Anime".into(), "anime".into()),
         _ => {}
     }
     if let Some(c) = discovery_catalog().categories.iter().find(|c| c.id == feed) {
@@ -364,6 +368,12 @@ pub async fn fetch_feed_page(
         "saved_all" | "saved_movies" | "saved_tv" | "saved_anime"
     ) {
         return crate::saved::fetch_saved_feed_page(state, feed, &section, page).await;
+    }
+    if matches!(
+        feed,
+        "radar_all" | "radar_movies" | "radar_tv" | "radar_anime"
+    ) {
+        return crate::saved::fetch_radar_feed_page(state, feed, &section, page).await;
     }
     let is_boxoffice = feed.eq_ignore_ascii_case("boxoffice_movies");
     // Box office is a single top-10 list: later pages would repeat page 1.

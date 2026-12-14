@@ -436,13 +436,7 @@ fn writeBrowse(s: *const AppState, w: anytype) !void {
         try w.writeByte('}');
     }
     try w.writeAll("],\"strip_idx\":");
-    const strip_idx: usize = switch (s.tab) {
-        .genres => s.genre_idx,
-        .lists => s.list_idx,
-        .trending => s.trending_strip_idx,
-        .popular => s.popular_strip_idx,
-        else => 0,
-    };
+    const strip_idx = s.categoryIndex(s.tab);
     try w.print("{d},\"strip\":[", .{strip_idx});
     const cat_count = s.categoryCount(s.tab);
     for (0..cat_count) |i| {

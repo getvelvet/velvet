@@ -142,7 +142,9 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             const count = s.categoryCount(s.tab);
             if (index >= count) return false;
             s.focus_zone = .category_strip;
-            if (s.tab == .genres) {
+            if (s.section == .saved) {
+                s.radar_filter_idx = index;
+            } else if (s.tab == .genres) {
                 s.genre_idx = index;
             } else if (s.tab == .lists) {
                 s.list_idx = index;

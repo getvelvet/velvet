@@ -4572,6 +4572,8 @@
       workAudioMode: null,
       activeWorkId: null,
       radarEpisode: null,
+      acknowledgedRadar: null,
+      refreshSavedOnClose: false,
       savedOverride: null,
       printsKey: null,
       hint: {
@@ -4606,8 +4608,15 @@
     renderTitleConnections([]);
     renderTitleWorkControls();
     $("title-radar").open = false;
+    const existingRadar = canUseRadar() ? radarEntry(mediaId, detail.hint.workId || title.workId) : null;
+    let acknowledgedWithServer = false;
+    if (existingRadar?.newly_ready) {
+      detail.acknowledgedRadar = { ...existingRadar };
+      detail.refreshSavedOnClose = Boolean(browse.feed?.startsWith("saved_"));
+      acknowledgedWithServer = acknowledgeRadarOnOpen(existingRadar);
+    }
     renderTitleRadar();
-    loadRadar();
+    if (!acknowledgedWithServer) loadRadar();
     openSheet(titleSheet);
     const body = titleSheet.querySelector(".sheet-body");
     body.scrollTop = 0;
@@ -5491,12 +5500,64 @@
     };
   }
 
+  function hasNewlyReadyRadar() {
+    return canUseRadar() && radar.items.some((row) => Boolean(row?.newly_ready));
+  }
+
+  function savedRadarLabel(row) {
+    if (!row) return "";
+    if (row.newly_ready) {
+      if (row.mode === "season" && positiveInt(row.season)) return `S${row.season} Ready`;
+      if (positiveInt(row.season) && positiveInt(row.episode)) return `${formatEpisodeTag(row.season, row.episode)} Ready`;
+      return "Newly Ready";
+    }
+    return radarLabel(row);
+  }
+
+  function arrivalHintFor(item, row) {
+    if (!row?.newly_ready) return null;
+    const next = item?.up_next;
+    return row.mode === "season" && next && next.season === row.season
+      && item.id === row.media_id && (!row.work_id || item.work_id === row.work_id)
+      ? { ...row, episode: positiveInt(next.episode) } : row;
+  }
+
+  function acknowledgeRadarOnOpen(row) {
+    if (!row?.newly_ready) return false;
+    radar.items = radar.items.map((item) => (item === row ? { ...item, newly_ready: false } : item));
+    renderRadarIndicators();
+    if (!row.revision) return false;
+    const body = { mode: "dismiss", media_id: row.media_id, revision: row.revision };
+    if (row.work_id) body.work_id = row.work_id;
+    apiJson("/api/v1/radar", { method: "POST", body, includeSetupToken: false }).then((data) => {
+      if (Array.isArray(data?.items)) applyRadar(data);
+    }).catch(() => {});
+    return true;
+  }
+
+  function renderRadarIndicators() {
+    const hasReady = hasNewlyReadyRadar();
+    for (const el of [$("browse-section-saved"), $("mode-browse")]) {
+      if (!el?.dataset) continue;
+      if (hasReady) el.dataset.hasReady = "true";
+      else delete el.dataset.hasReady;
+    }
+  }
+
   function renderTitleRadar() {
     const panel = $("title-radar");
     const target = radarTarget();
     panel.hidden = !target || !canUseRadar() || (!radar.supported && !radar.error);
     if (panel.hidden) return;
-    const row = radarEntry(target.media_id, target.work_id);
+    const liveRow = radarEntry(target.media_id, target.work_id);
+    const ack = detail.acknowledgedRadar;
+    const ackMatches = ack && (
+      (target.work_id && ack.work_id === target.work_id)
+      || ((!target.work_id || !ack.work_id) && canonicalTitleKey(ack.media_id) === canonicalTitleKey(target.media_id))
+    );
+    const row = liveRow
+      ? (ackMatches && !liveRow.newly_ready && ack.revision === liveRow.revision ? { ...liveRow, state: ack.state || liveRow.state, confidence: ack.confidence || liveRow.confidence, summary: liveRow.summary || ack.summary } : liveRow)
+      : (ackMatches ? ack : null);
     const part = detail.seasons.find((s) => s.key === detail.seasonKey);
     const movie = target.kind === "movie";
     const special = part?.season === 0 || part?.optional;
@@ -5535,42 +5596,22 @@
     $("radar-season").hidden = Boolean(row || movie || special || radar.error || !part || !target.season);
     setText($("radar-season"), target.kind === "anime" ? `Wait for full season · ${part?.label || "This cour"}` : `Wait for full season · Season ${target.season}`);
     $("radar-stop").hidden = !row || radar.error;
-    $("radar-dismiss").hidden = !row?.newly_ready || row.confidence !== "confirmed" || radar.error;
+    $("radar-dismiss").hidden = !liveRow?.newly_ready || radar.error;
     $("radar-retry").hidden = !radar.error;
     for (const id of ["radar-copy", "radar-season", "radar-stop", "radar-dismiss", "radar-episode"]) $(id).disabled = Boolean(radar.writing);
   }
 
-  function renderReadyRail() {
-    const nodes = [];
-    const seen = new Set();
-    for (const item of radar.home) {
-      const title = titleFromItem(item);
-      if (!title || seen.has(title.mediaId)) continue;
-      const row = radarEntry(title.mediaId, title.workId);
-      if (!row?.newly_ready || row.confidence !== "confirmed") continue;
-      // Use Home's first unwatched episode only for the same run. The
-      // independent Radar refresh may already point to a different season.
-      const next = item.up_next;
-      const target = row.mode === "season" && next && next.season === row.season
-        && item.id === row.media_id && (!row.work_id || item.work_id === row.work_id)
-        ? { ...row, episode: positiveInt(next.episode) } : row;
-      seen.add(title.mediaId);
-      const node = gridTile(title, radarLabel(row) || null, target);
-      node.className = "rail-item";
-      nodes.push(node);
-    }
-    $("ready-rail").hidden = !nodes.length;
-    $("ready-track").replaceChildren(...nodes);
-  }
-
   function renderRadar() {
     if (titleSheet.open) renderTitleRadar();
-    renderReadyRail();
-    if (browse.feed?.startsWith("saved_")) {
+    renderRadarIndicators();
+    if (browse.feed?.startsWith("saved_") || browse.feed?.startsWith("radar_")) {
       for (const node of $("browse-grid").children) {
+        const row = radarEntry(node.dataset.id, Number(node.dataset.workId));
+        if (row) node.dataset.radar = row.newly_ready ? "ready" : "waiting";
+        else delete node.dataset.radar;
         const tag = node.querySelector?.(".saved-radar");
         if (tag) {
-          const label = radarLabel(radarEntry(node.dataset.id, Number(node.dataset.workId)));
+          const label = savedRadarLabel(row);
           tag.hidden = !label;
           setText(tag, label);
         }
@@ -5600,7 +5641,12 @@
     radar.reading++;
     radar.pending = null;
     const read = loadRadar();
-    if (app.dataset.mode === "browse") loadContinue({ refreshRadar: false });
+    if (app.dataset.mode === "browse") {
+      loadContinue({ refreshRadar: false });
+      if (browse.feed?.startsWith("saved_") || browse.feed?.startsWith("radar_")) {
+        loadFeed(browse.feed);
+      }
+    }
     return read;
   }
 
@@ -5634,7 +5680,9 @@
     // observed during this write, so unrelated enrollments can still finish.
     if (radar.writing) radar.writing.removed.push(matches);
     radar.items = radar.items.filter((row) => !matches(row.media_id, row.work_id));
-    radar.home = radar.home.filter((item) => !matches(item.id || item.media_id, item.work_id));
+    if (detail.acknowledgedRadar && matches(detail.acknowledgedRadar.media_id, detail.acknowledgedRadar.work_id)) {
+      detail.acknowledgedRadar = null;
+    }
     renderRadar();
     if (reading) loadRadar();
   }
@@ -6513,6 +6561,11 @@
     detail.seasonAbort?.abort();
     invalidatePrints();
     detail.gen++;
+    detail.acknowledgedRadar = null;
+    if (detail.refreshSavedOnClose) {
+      detail.refreshSavedOnClose = false;
+      if (browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
+    }
   });
   radioKeys($("season-pills"));
   {
@@ -6792,6 +6845,20 @@
         { key: "anime", label: "Anime", chips: [], feed: "saved_anime" },
       ];
       if (wrestling.enabled) groups.push({ key: "wrestling", label: "Wrestling", chips: [], feed: "saved_wrestling" });
+      if (canUseRadar()) {
+        groups.push({
+          key: "radar",
+          label: "Radar",
+          chipsLabel: "Radar",
+          chips: [
+            { id: "radar_all", label: "All" },
+            { id: "radar_movies", label: "Movies" },
+            { id: "radar_tv", label: "Series" },
+            { id: "radar_anime", label: "Anime" },
+          ],
+          defaultChip: "radar_all",
+        });
+      }
       return groups;
     }
     const cats = (Array.isArray(categories) ? categories : [])
@@ -7054,10 +7121,7 @@
     try {
       const home = await getJson("/api/v1/home", abort.signal);
       if (gen !== continueGen) return;
-      radar.home = !canUseRadar() ? [] : (Array.isArray(home?.rails) ? home.rails : [])
-        .filter((rail) => typeof rail?.id === "string" && rail.id.startsWith("newly_ready_"))
-        .flatMap((rail) => Array.isArray(rail.items) ? rail.items : []);
-      renderReadyRail();
+      renderRadarIndicators();
       const seen = new Set();
       const items = (Array.isArray(home?.rails) ? home.rails : [])
         .filter((rail) => typeof rail?.id === "string" && rail.id.startsWith("continue-"))
@@ -7071,8 +7135,7 @@
     } catch {
       if (gen !== continueGen || abort.signal.aborted) return;
       rail.hidden = true;
-      radar.home = [];
-      renderReadyRail();
+      renderRadarIndicators();
     }
   }
 
@@ -7142,6 +7205,7 @@
     const remembered = browse.selection.get(section);
     const group = groups.find((g) => g.key === remembered?.groupKey) || groups[0];
     renderShelfGroups(groups);
+    if (section === "saved" && canUseRadar()) loadRadar();
     if (group) selectGroup(group, remembered?.groupKey === group.key ? remembered.chipId : null);
   }
 
@@ -7442,7 +7506,7 @@
       if (gen !== browse.gen) return;
       const seen = new Set(append ? [...grid.children].map((li) => li.dataset.id) : []);
       const nowMins = minutesOfDay(new Date());
-      const filterWatched = hideWatched && !feed.startsWith("history_") && !feed.startsWith("saved_");
+      const filterWatched = hideWatched && !feed.startsWith("history_") && !feed.startsWith("saved_") && !feed.startsWith("radar_");
       const rawItems = (Array.isArray(res?.items) ? res.items : [])
         .map((item) => ({ item, title: titleFromItem(item) }))
         .filter(({ title }) => title && !removed?.some((matches) => matches(title.mediaId, title.workId))
@@ -7455,7 +7519,9 @@
           return tiles.some(({ title }) => matches(title.mediaId, title.workId));
         });
       }
-      const nodes = tiles.map(({ item, title }) => gridTile(title, tonightReason(feed, item, nowMins), null, feed.startsWith("saved_")));
+      const isSavedOrRadar = feed.startsWith("saved_") || feed.startsWith("radar_");
+      const nodes = tiles.map(({ item, title }) =>
+        gridTile(title, tonightReason(feed, item, nowMins), null, isSavedOrRadar, item));
       if (append) grid.append(...nodes);
       else grid.replaceChildren(...nodes);
       browse.page = page;
@@ -7467,6 +7533,7 @@
       else if (hiddenByWatched) setText($("browse-status"), "Everything on this shelf is watched. Turn off Hide watched in Settings to show them.");
       else if (feed.startsWith("tonight:fits:")) showTonightEmpty(savedLightsOut());
       else if (feed.startsWith("history_")) setText($("browse-status"), "Nothing watched here yet.");
+      else if (feed.startsWith("radar_")) setText($("browse-status"), "Nothing waiting on Release Radar yet. Tap Release Radar on any title to watch for it.");
       else if (feed.startsWith("saved_")) setText($("browse-status"), "Nothing saved here yet. Tap Save on any title to keep it here.");
       else setText($("browse-status"), "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
     } catch (error) {
@@ -7495,7 +7562,7 @@
   }
 
   /** A poster tile; on Tonight shelves its one meta line is the reason it fits tonight. */
-  function gridTile(title, reason = null, hint = null, saved = false) {
+  function gridTile(title, reason = null, hint = null, saved = false, item = null) {
     const li = element("li", "grid-item");
     li.dataset.id = title.mediaId;
     if (title.workId) li.dataset.workId = String(title.workId);
@@ -7507,14 +7574,17 @@
     if (reason) open.append(element("span", "tile-meta tile-reason", reason));
     else if (title.year) open.append(element("span", "tile-meta", String(title.year)));
     if (saved) {
-      const label = radarLabel(radarEntry(title.mediaId, title.workId));
+      const row = radarEntry(title.mediaId, title.workId);
+      if (row) li.dataset.radar = row.newly_ready ? "ready" : "waiting";
+      const label = savedRadarLabel(row);
       const tag = element("span", "tile-meta saved-radar", label);
       tag.hidden = !label;
       open.append(tag);
     }
     open.addEventListener("click", () => {
       haptic();
-      openTitle(title, hint || {});
+      const liveHint = hint || (saved ? arrivalHintFor(item, radarEntry(title.mediaId, title.workId)) : null);
+      openTitle(title, liveHint || {});
     });
     li.append(open);
     return li;

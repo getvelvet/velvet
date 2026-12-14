@@ -243,6 +243,16 @@ impl VelvetDb {
     }
 
     pub async fn radar_entries(&self, screen: &str, policy: &str) -> Result<Vec<Entry>> {
+        self.radar_entries_with_confidence(screen, policy, Confidence::Confirmed)
+            .await
+    }
+
+    pub async fn radar_entries_with_confidence(
+        &self,
+        screen: &str,
+        policy: &str,
+        min_confidence: Confidence,
+    ) -> Result<Vec<Entry>> {
         let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
@@ -269,7 +279,7 @@ impl VelvetDb {
                 Some(s) => serde_json::from_str(&s)?,
             };
             let newly_ready = assessment.state == State::Ready
-                && assessment.confidence == Confidence::Confirmed
+                && assessment.confidence >= min_confidence
                 && row.get::<Option<i64>>(2)? == Some(0);
             out.push(Entry {
                 request,
@@ -515,11 +525,24 @@ impl VelvetDb {
         screen: &str,
         policy: &str,
     ) -> Result<bool> {
+        self.radar_dismiss_with_confidence(id, key, revision, screen, policy, Confidence::Confirmed)
+            .await
+    }
+
+    pub async fn radar_dismiss_with_confidence(
+        &self,
+        id: &str,
+        key: &str,
+        revision: &str,
+        screen: &str,
+        policy: &str,
+        min_confidence: Confidence,
+    ) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
         let now = chrono::Utc::now().timestamp();
-        let changed = conn
-            .execute(
-                "UPDATE radar_requests SET acknowledged=1
+        let allow_likely = min_confidence <= Confidence::Likely;
+        let sql = if allow_likely {
+            "UPDATE radar_requests SET acknowledged=1
              WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0
              AND EXISTS (SELECT 1 FROM radar_results s
                  WHERE s.viewer_id=?1 AND s.title_key=?2 AND s.revision=?3
@@ -527,7 +550,21 @@ impl VelvetDb {
                    AND s.device_id=?4 AND s.policy=?5
                    AND json_extract(s.result,'$.checked_at') BETWEEN ?6 AND ?7
                    AND json_extract(s.result,'$.state')='ready'
-                   AND json_extract(s.result,'$.confidence')='confirmed')",
+                   AND json_extract(s.result,'$.confidence') IN ('confirmed','likely'))"
+        } else {
+            "UPDATE radar_requests SET acknowledged=1
+             WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0
+             AND EXISTS (SELECT 1 FROM radar_results s
+                 WHERE s.viewer_id=?1 AND s.title_key=?2 AND s.revision=?3
+                   AND s.generation=radar_requests.generation
+                   AND s.device_id=?4 AND s.policy=?5
+                   AND json_extract(s.result,'$.checked_at') BETWEEN ?6 AND ?7
+                   AND json_extract(s.result,'$.state')='ready'
+                   AND json_extract(s.result,'$.confidence')='confirmed')"
+        };
+        let changed = conn
+            .execute(
+                sql,
                 (id, key, revision, screen, policy, now - FRESH_SECS, now),
             )
             .await?;
@@ -542,23 +579,43 @@ impl VelvetDb {
         progress: &WatchProgress,
         fresh_after: i64,
     ) -> Result<Option<Arrival>> {
+        self.radar_play_arrival_with_confidence(progress, fresh_after, Confidence::Confirmed)
+            .await
+    }
+
+    pub async fn radar_play_arrival_with_confidence(
+        &self,
+        progress: &WatchProgress,
+        fresh_after: i64,
+        min_confidence: Confidence,
+    ) -> Result<Option<Arrival>> {
         let id = viewer::current();
         let Some(key) = self.saved_key(&progress.media_id, None) else {
             return Ok(None);
         };
         let conn = self.lock_conn().await?;
-        let mut rows = conn
-            .query(
-                "SELECT r.revision,r.request,s.result FROM radar_requests r
+        let allow_likely = min_confidence <= Confidence::Likely;
+        let sql = if allow_likely {
+            "SELECT r.revision,r.request,s.result FROM radar_requests r
+             JOIN radar_results s ON s.viewer_id=r.viewer_id AND s.title_key=r.title_key
+                AND s.revision=r.revision
+             WHERE r.viewer_id=?1 AND r.title_key=?2 AND r.acknowledged=0
+               AND json_extract(s.result,'$.state')='ready'
+               AND json_extract(s.result,'$.confidence') IN ('confirmed','likely')
+               AND json_extract(s.result,'$.checked_at')>=?3
+             ORDER BY s.generation DESC LIMIT 1"
+        } else {
+            "SELECT r.revision,r.request,s.result FROM radar_requests r
              JOIN radar_results s ON s.viewer_id=r.viewer_id AND s.title_key=r.title_key
                 AND s.revision=r.revision
              WHERE r.viewer_id=?1 AND r.title_key=?2 AND r.acknowledged=0
                AND json_extract(s.result,'$.state')='ready'
                AND json_extract(s.result,'$.confidence')='confirmed'
                AND json_extract(s.result,'$.checked_at')>=?3
-             ORDER BY s.generation DESC LIMIT 1",
-                (id.as_str(), key.as_str(), fresh_after),
-            )
+             ORDER BY s.generation DESC LIMIT 1"
+        };
+        let mut rows = conn
+            .query(sql, (id.as_str(), key.as_str(), fresh_after))
             .await?;
         let Some(row) = rows.next().await? else {
             return Ok(None);

@@ -46,11 +46,17 @@ test "Newly Ready detail names Resume and the requested episode is visibly focus
     try app.setHistoryActionJson(
         \\{"action":"profiles","ok":true,"active_id":"household","profiles":[{"id":"household","name":"Everyone"}]}
     );
-    try app.setHomeJson(
-        \\{"rails":[{"id":"newly_ready_tv","section":"tv","items":[{"id":"series:30","kind":"series","title":"Field Notes",
-        \\"up_next":{"season":2,"episode":8},"progress":{"season":2,"episode":8,"position_secs":400,"percent":25}}]}]}
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"items":[{"media_id":"series:30","mode":"season","season":2,"newly_ready":true}]}
     );
-    for ([_]core.DpadAction{ .left, .down, .select, .right, .down, .long_select }) |key| app.onDpad(key);
+    // Navigate to Saved -> TV Shows and load the graduated show card.
+    for ([_]core.DpadAction{ .left, .down, .down, .down, .select, .right, .right }) |key| app.onDpad(key);
+    try app.setFeedJson(
+        \\{"feed":"saved_tv","title":"Saved TV Shows","section":"tv","page":1,"has_more":false,
+        \\"items":[{"id":"series:30","kind":"series","title":"Field Notes","saved":true,
+        \\"up_next":{"season":2,"episode":8},"progress":{"season":2,"episode":8,"position_secs":400,"percent":25}}]}
+    , false);
+    for ([_]core.DpadAction{ .down, .long_select }) |key| app.onDpad(key);
     cpu.driver.stepOne();
     try expectEqualStrings("Resume", (try node(cpu, "detail.action.play")).label);
     app.onDpad(.back);

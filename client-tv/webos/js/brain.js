@@ -1533,7 +1533,7 @@
     var index = this._progressRead();
     var q = page > 0 ? ("?page=" + encodeURIComponent(String(page))) : "";
     var cacheKey = "feed:" + feedKey + ":" + String(page || 0);
-    var cacheable = !/^(history|saved|newly_ready)(_|$)/.test(feedKey);
+    var cacheable = !/^(history|saved|radar|newly_ready)(_|$)/.test(feedKey);
     if (cacheable) {
       var hit = this._cacheGet(cacheKey);
       if (hit) {
