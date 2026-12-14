@@ -306,7 +306,6 @@ const CARD_VARYINGS =
     \\flat VARYING highp vec4 vDecor;
     \\flat VARYING mediump int vTexture;
     \\flat VARYING mediump float vWatched;
-    \\flat VARYING mediump float vBlur;
     \\
 ;
 
@@ -316,7 +315,7 @@ pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#defin
     \\layout(location=2) in vec4 aLight;    // luminance, halo, breathing enabled, scrim
     \\layout(location=3) in vec3 aAccent;
     \\layout(location=4) in vec4 aDecor;    // progress, hairline, inset, alpha
-    \\layout(location=5) in vec3 aTexture;   // texture slot, watched badge, spoiler blur
+    \\layout(location=5) in vec2 aTexture;  // texture slot, watched badge
     \\uniform vec2 uVirtualRes;
     \\uniform float uHaloBreath;
     \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
@@ -330,7 +329,6 @@ pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#defin
     \\    vDecor = aDecor;
     \\    vTexture = int(aTexture.x);
     \\    vWatched = aTexture.y;
-    \\    vBlur = aTexture.z;
     \\}
 ;
 
@@ -345,145 +343,156 @@ const CARD_SAMPLE = blk: {
     break :blk src ++ "default: return vec3(0.0); }\nreturn vec3(0.0);\n}\n";
 };
 
+fn mediaCardFragSrc(comptime spoiler_blur: bool) []const u8 {
+    const sample_block = if (spoiler_blur)
+        \\    if (cardMask > 0.001) {
+        \\        // 13-tap dual-ring aspect-corrected Gaussian spoiler veil with mip softening (isolated from sharp card batches).
+        \\        highp float aspect = uBoxSize.x / max(uBoxSize.y, 1.0);
+        \\        highp vec2 r1 = vec2(0.045, 0.045 * aspect);
+        \\        highp vec2 r2 = vec2(0.095, 0.095 * aspect);
+        \\        highp vec2 bdx = dx * 4.0;
+        \\        highp vec2 bdy = dy * 4.0;
+        \\        vec3 acc = sampleCard(cardUv, bdx, bdy) * 0.16;
+        \\        acc += sampleCard(clamp(cardUv + vec2( r1.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.11;
+        \\        acc += sampleCard(clamp(cardUv + vec2(-r1.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.11;
+        \\        acc += sampleCard(clamp(cardUv + vec2(0.0,  r1.y), 0.02, 0.98), bdx, bdy) * 0.11;
+        \\        acc += sampleCard(clamp(cardUv + vec2(0.0, -r1.y), 0.02, 0.98), bdx, bdy) * 0.11;
+        \\        acc += sampleCard(clamp(cardUv + vec2( r2.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.05;
+        \\        acc += sampleCard(clamp(cardUv + vec2(-r2.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.05;
+        \\        acc += sampleCard(clamp(cardUv + vec2(0.0,  r2.y), 0.02, 0.98), bdx, bdy) * 0.05;
+        \\        acc += sampleCard(clamp(cardUv + vec2(0.0, -r2.y), 0.02, 0.98), bdx, bdy) * 0.05;
+        \\        acc += sampleCard(clamp(cardUv + vec2( r2.x * 0.707,  r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
+        \\        acc += sampleCard(clamp(cardUv + vec2(-r2.x * 0.707,  r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
+        \\        acc += sampleCard(clamp(cardUv + vec2( r2.x * 0.707, -r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
+        \\        acc += sampleCard(clamp(cardUv + vec2(-r2.x * 0.707, -r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
+        \\        rgb = mix(acc * 0.84, CANVAS, 0.14) * uLuminance;
+        \\    }
+    else
+        \\    if (cardMask > 0.001) {
+        \\        rgb = sampleCard(cardUv, dx, dy) * uLuminance;
+        \\    }
+    ;
+    return withDither("#define VARYING in\n" ++ CARD_VARYINGS ++ CARD_SAMPLE ++
+        \\#define uBoxSize vGeometry.xy
+        \\#define uGlowMargin vGeometry.z
+        \\#define uRadius vGeometry.w
+        \\#define uLuminance vLight.x
+        \\#define uHalo vLight.y
+        \\#define uBreath vLight.z
+        \\#define uBottomScrim vLight.w
+        \\#define uProgress vDecor.x
+        \\#define uHairline vDecor.y
+        \\#define uBarInset vDecor.z
+        \\#define uAlpha vDecor.w
+        \\#define uFocusRgb vAccent
+        \\
+        \\out vec4 fragColor;
+        \\
+        \\const vec3 INK = vec3(242.0, 239.0, 234.0) / 255.0;
+        \\const vec3 CANVAS = vec3(10.0, 9.0, 8.0) / 255.0;
+        \\
+        \\highp float sdRound(highp vec2 p, highp vec2 b, highp float r) {
+        \\    highp vec2 q = abs(p) - b + vec2(r);
+        \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+        \\}
+        \\
+        \\highp float sdSeg(highp vec2 p, highp vec2 a, highp vec2 b) {
+        \\    highp vec2 pa = p - a, ba = b - a;
+        \\    highp float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+        \\    return length(pa - ba * h);
+        \\}
+        \\
+        \\void main() {
+        \\    highp vec2 halfSize = uBoxSize * 0.5;
+        \\    highp vec2 center = vec2(uGlowMargin) + halfSize;
+        \\    highp vec2 p = vLocalPx - center;
+        \\    highp float d = sdRound(p, halfSize, uRadius);
+        \\    float aa = 1.0;
+        \\    float cardMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+        \\
+        \\    highp vec2 local = vLocalPx - vec2(uGlowMargin);
+        \\    highp vec2 cardUv = clamp(local / max(uBoxSize, vec2(1.0)), 0.0, 1.0);
+        \\    // Derivatives must be taken before branching on coverage. Scale them to retain the -0.5 mip bias.
+        \\    highp vec2 dx = dFdx(cardUv) * 0.70710678;
+        \\    highp vec2 dy = dFdy(cardUv) * 0.70710678;
+        \\    vec3 rgb = vec3(0.0);
+        ++ sample_block ++ "\n" ++
+        \\
+        \\    if (uBottomScrim > 0.001) {
+        \\        float s = smoothstep(0.34, 1.0, cardUv.y);
+        \\        s = pow(s, 1.35);
+        \\        rgb = mix(rgb, CANVAS, s * uBottomScrim);
+        \\    }
+        \\
+        \\    // Inset 3px Warm Ivory progress pill, 14px above the bottom edge (neutral on artwork)
+        \\    if (uProgress >= 0.0) {
+        \\        float barW = max(uBoxSize.x - uBarInset * 2.0, 8.0);
+        \\        vec2 bc = vec2(uBarInset + barW * 0.5, uBoxSize.y - 14.0 - 1.5);
+        \\        float db = sdRound(local - bc, vec2(barW * 0.5, 1.5), 1.5);
+        \\        float barMask = 1.0 - smoothstep(-0.6, 0.6, db);
+        \\        float fillX = uBarInset + barW * clamp(uProgress, 0.0, 1.0);
+        \\        float filled = 1.0 - smoothstep(fillX - 0.6, fillX + 0.6, local.x);
+        \\        vec3 track = mix(rgb * 0.35, INK, 0.16);
+        \\        vec3 barCol = mix(track, INK, filled);
+        \\        rgb = mix(rgb, barCol, barMask * mix(0.82, 1.0, filled));
+        \\    }
+        \\
+        \\    // Quiet "seen it" mark, top-right: obsidian disc, faint ivory rim, ivory check
+        \\    // (the same vocabulary as the Seasons & Episodes watched check).
+        \\    if (vWatched > 0.5) {
+        \\        float br = 13.0;
+        \\        highp vec2 q = local - vec2(uBoxSize.x - 12.0 - br, 12.0 + br);
+        \\        float dd = length(q) - br;
+        \\        float disc = 1.0 - smoothstep(-0.7, 0.7, dd);
+        \\        rgb = mix(rgb, CANVAS, disc * 0.78);
+        \\        float rim = 1.0 - smoothstep(0.35, 1.05, abs(dd + 0.6));
+        \\        rgb = mix(rgb, INK, rim * 0.22);
+        \\        float dc = min(sdSeg(q, vec2(-5.2, 0.4), vec2(-1.6, 4.0)), sdSeg(q, vec2(-1.6, 4.0), vec2(5.4, -3.6)));
+        \\        float tick = 1.0 - smoothstep(0.55, 1.45, dc);
+        \\        rgb = mix(rgb, INK, tick * disc * 0.92);
+        \\    }
+        \\
+        \\    vec4 col = vec4(rgb, cardMask);
+        \\
+        \\    // Quiet ivory hairline rim on unfocused artwork
+        \\    if (uHairline > 0.5) {
+        \\        float rim = clamp(cardMask - (1.0 - smoothstep(-1.5, -0.5, d)), 0.0, 1.0);
+        \\        col.rgb = mix(col.rgb, INK, rim * 0.10 * (1.0 - uHalo));
+        \\    }
+        \\
+        \\    if (uHalo > 0.01) {
+        \\        // 0..3px Obsidian keyline separating bright posters, then 3..6px Warm Ivory focus ring
+        \\        float keyline = smoothstep(-0.3, 0.5, d) * (1.0 - smoothstep(2.6, 3.3, d));
+        \\        float ring = smoothstep(2.6, 3.3, d) * (1.0 - smoothstep(5.6, 6.4, d));
+        \\        // Quiet Swatch Book sheen bloom beyond the ivory ring (2AM OLED calm)
+        \\        float bloom = exp(-max(d - 6.0, 0.0) / (uGlowMargin * 0.32)) * (1.0 - smoothstep(uGlowMargin * 0.6, uGlowMargin * 1.0, d)) * step(6.0, d);
+        \\        float outside = 1.0 - cardMask;
+        \\        float ka = keyline * 0.92 * uHalo * outside;
+        \\        float ra = ring * 0.98 * uHalo * outside;
+        \\        float ba = bloom * 0.30 * uBreath * uHalo * outside * (1.0 - ring) * (1.0 - keyline);
+        \\        float ga = ka + ra + ba;
+        \\        vec3 glowRgb = (CANVAS * ka + INK * ra + uFocusRgb * ba) / max(ga, 0.0001);
+        \\        vec3 outRgb = (col.rgb * col.a + glowRgb * ga) / max(col.a + ga, 0.0001);
+        \\        col = vec4(outRgb, clamp(col.a + ga, 0.0, 1.0));
+        \\    }
+        \\
+        \\    col.a *= uAlpha;
+        \\    if (col.a < 0.002) {
+        \\        fragColor = vec4(0.0);
+        \\        return;
+        \\    }
+        \\    col.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(col.a, 0.25);
+        \\    fragColor = col;
+        \\}
+    );
+}
+
 /// 3. Instanced textured media card with luminance, palette halo and optional progress pill.
-pub const MEDIA_CARD_FRAG_SRC = withDither("#define VARYING in\n" ++ CARD_VARYINGS ++ CARD_SAMPLE ++
-    \\#define uBoxSize vGeometry.xy
-    \\#define uGlowMargin vGeometry.z
-    \\#define uRadius vGeometry.w
-    \\#define uLuminance vLight.x
-    \\#define uHalo vLight.y
-    \\#define uBreath vLight.z
-    \\#define uBottomScrim vLight.w
-    \\#define uProgress vDecor.x
-    \\#define uHairline vDecor.y
-    \\#define uBarInset vDecor.z
-    \\#define uAlpha vDecor.w
-    \\#define uFocusRgb vAccent
-    \\
-    \\out vec4 fragColor;
-    \\
-    \\const vec3 INK = vec3(242.0, 239.0, 234.0) / 255.0;
-    \\const vec3 CANVAS = vec3(10.0, 9.0, 8.0) / 255.0;
-    \\
-    \\highp float sdRound(highp vec2 p, highp vec2 b, highp float r) {
-    \\    highp vec2 q = abs(p) - b + vec2(r);
-    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
-    \\}
-    \\
-    \\highp float sdSeg(highp vec2 p, highp vec2 a, highp vec2 b) {
-    \\    highp vec2 pa = p - a, ba = b - a;
-    \\    highp float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
-    \\    return length(pa - ba * h);
-    \\}
-    \\
-    \\void main() {
-    \\    highp vec2 halfSize = uBoxSize * 0.5;
-    \\    highp vec2 center = vec2(uGlowMargin) + halfSize;
-    \\    highp vec2 p = vLocalPx - center;
-    \\    highp float d = sdRound(p, halfSize, uRadius);
-    \\    float aa = 1.0;
-    \\    float cardMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
-    \\
-    \\    highp vec2 local = vLocalPx - vec2(uGlowMargin);
-    \\    highp vec2 cardUv = clamp(local / max(uBoxSize, vec2(1.0)), 0.0, 1.0);
-    \\    // Derivatives must be taken before branching on coverage. Scale them to retain the -0.5 mip bias.
-    \\    highp vec2 dx = dFdx(cardUv) * 0.70710678;
-    \\    highp vec2 dy = dFdy(cardUv) * 0.70710678;
-    \\    vec3 rgb = vec3(0.0);
-    \\    if (cardMask > 0.001) {
-    \\        if (vBlur > 0.5) {
-    \\            // 13-tap dual-ring aspect-corrected Gaussian spoiler veil with mip softening (zero cost on sharp cards).
-    \\            highp float aspect = uBoxSize.x / max(uBoxSize.y, 1.0);
-    \\            highp vec2 r1 = vec2(0.045, 0.045 * aspect);
-    \\            highp vec2 r2 = vec2(0.095, 0.095 * aspect);
-    \\            highp vec2 bdx = dx * 4.0;
-    \\            highp vec2 bdy = dy * 4.0;
-    \\            vec3 acc = sampleCard(cardUv, bdx, bdy) * 0.16;
-    \\            acc += sampleCard(clamp(cardUv + vec2( r1.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.11;
-    \\            acc += sampleCard(clamp(cardUv + vec2(-r1.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.11;
-    \\            acc += sampleCard(clamp(cardUv + vec2(0.0,  r1.y), 0.02, 0.98), bdx, bdy) * 0.11;
-    \\            acc += sampleCard(clamp(cardUv + vec2(0.0, -r1.y), 0.02, 0.98), bdx, bdy) * 0.11;
-    \\            acc += sampleCard(clamp(cardUv + vec2( r2.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.05;
-    \\            acc += sampleCard(clamp(cardUv + vec2(-r2.x, 0.0), 0.02, 0.98), bdx, bdy) * 0.05;
-    \\            acc += sampleCard(clamp(cardUv + vec2(0.0,  r2.y), 0.02, 0.98), bdx, bdy) * 0.05;
-    \\            acc += sampleCard(clamp(cardUv + vec2(0.0, -r2.y), 0.02, 0.98), bdx, bdy) * 0.05;
-    \\            acc += sampleCard(clamp(cardUv + vec2( r2.x * 0.707,  r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
-    \\            acc += sampleCard(clamp(cardUv + vec2(-r2.x * 0.707,  r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
-    \\            acc += sampleCard(clamp(cardUv + vec2( r2.x * 0.707, -r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
-    \\            acc += sampleCard(clamp(cardUv + vec2(-r2.x * 0.707, -r2.y * 0.707), 0.02, 0.98), bdx, bdy) * 0.05;
-    \\            rgb = mix(acc * 0.84, CANVAS, 0.14) * uLuminance;
-    \\        } else {
-    \\            rgb = sampleCard(cardUv, dx, dy) * uLuminance;
-    \\        }
-    \\    }
-    \\
-    \\    if (uBottomScrim > 0.001) {
-    \\        float s = smoothstep(0.34, 1.0, cardUv.y);
-    \\        s = pow(s, 1.35);
-    \\        rgb = mix(rgb, CANVAS, s * uBottomScrim);
-    \\    }
-    \\
-    \\    // Inset 3px Warm Ivory progress pill, 14px above the bottom edge (neutral on artwork)
-    \\    if (uProgress >= 0.0) {
-    \\        float barW = max(uBoxSize.x - uBarInset * 2.0, 8.0);
-    \\        vec2 bc = vec2(uBarInset + barW * 0.5, uBoxSize.y - 14.0 - 1.5);
-    \\        float db = sdRound(local - bc, vec2(barW * 0.5, 1.5), 1.5);
-    \\        float barMask = 1.0 - smoothstep(-0.6, 0.6, db);
-    \\        float fillX = uBarInset + barW * clamp(uProgress, 0.0, 1.0);
-    \\        float filled = 1.0 - smoothstep(fillX - 0.6, fillX + 0.6, local.x);
-    \\        vec3 track = mix(rgb * 0.35, INK, 0.16);
-    \\        vec3 barCol = mix(track, INK, filled);
-    \\        rgb = mix(rgb, barCol, barMask * mix(0.82, 1.0, filled));
-    \\    }
-    \\
-    \\    // Quiet "seen it" mark, top-right: obsidian disc, faint ivory rim, ivory check
-    \\    // (the same vocabulary as the Seasons & Episodes watched check).
-    \\    if (vWatched > 0.5) {
-    \\        float br = 13.0;
-    \\        highp vec2 q = local - vec2(uBoxSize.x - 12.0 - br, 12.0 + br);
-    \\        float dd = length(q) - br;
-    \\        float disc = 1.0 - smoothstep(-0.7, 0.7, dd);
-    \\        rgb = mix(rgb, CANVAS, disc * 0.78);
-    \\        float rim = 1.0 - smoothstep(0.35, 1.05, abs(dd + 0.6));
-    \\        rgb = mix(rgb, INK, rim * 0.22);
-    \\        float dc = min(sdSeg(q, vec2(-5.2, 0.4), vec2(-1.6, 4.0)), sdSeg(q, vec2(-1.6, 4.0), vec2(5.4, -3.6)));
-    \\        float tick = 1.0 - smoothstep(0.55, 1.45, dc);
-    \\        rgb = mix(rgb, INK, tick * disc * 0.92);
-    \\    }
-    \\
-    \\    vec4 col = vec4(rgb, cardMask);
-    \\
-    \\    // Quiet ivory hairline rim on unfocused artwork
-    \\    if (uHairline > 0.5) {
-    \\        float rim = clamp(cardMask - (1.0 - smoothstep(-1.5, -0.5, d)), 0.0, 1.0);
-    \\        col.rgb = mix(col.rgb, INK, rim * 0.10 * (1.0 - uHalo));
-    \\    }
-    \\
-    \\    if (uHalo > 0.01) {
-    \\        // 0..3px Obsidian keyline separating bright posters, then 3..6px Warm Ivory focus ring
-    \\        float keyline = smoothstep(-0.3, 0.5, d) * (1.0 - smoothstep(2.6, 3.3, d));
-    \\        float ring = smoothstep(2.6, 3.3, d) * (1.0 - smoothstep(5.6, 6.4, d));
-    \\        // Quiet Swatch Book sheen bloom beyond the ivory ring (2AM OLED calm)
-    \\        float bloom = exp(-max(d - 6.0, 0.0) / (uGlowMargin * 0.32)) * (1.0 - smoothstep(uGlowMargin * 0.6, uGlowMargin * 1.0, d)) * step(6.0, d);
-    \\        float outside = 1.0 - cardMask;
-    \\        float ka = keyline * 0.92 * uHalo * outside;
-    \\        float ra = ring * 0.98 * uHalo * outside;
-    \\        float ba = bloom * 0.30 * uBreath * uHalo * outside * (1.0 - ring) * (1.0 - keyline);
-    \\        float ga = ka + ra + ba;
-    \\        vec3 glowRgb = (CANVAS * ka + INK * ra + uFocusRgb * ba) / max(ga, 0.0001);
-    \\        vec3 outRgb = (col.rgb * col.a + glowRgb * ga) / max(col.a + ga, 0.0001);
-    \\        col = vec4(outRgb, clamp(col.a + ga, 0.0, 1.0));
-    \\    }
-    \\
-    \\    col.a *= uAlpha;
-    \\    if (col.a < 0.002) {
-    \\        fragColor = vec4(0.0);
-    \\        return;
-    \\    }
-    \\    col.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(col.a, 0.25);
-    \\    fragColor = col;
-    \\}
-);
+/// Sharp path stays strictly single-tap with zero spoiler-blur branch overhead.
+pub const MEDIA_CARD_FRAG_SRC = mediaCardFragSrc(false);
+
+/// 3b. Dedicated instanced media card shader for spoiler-blurred unwatched episode stills.
+pub const MEDIA_CARD_BLUR_FRAG_SRC = mediaCardFragSrc(true);
 
 /// 4. Quiet circular watched check / in-progress ring (Fable episodes & seasons)
 pub const RADIAL_PIE_FRAG_SRC =

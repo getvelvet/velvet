@@ -2117,8 +2117,19 @@ pub const VelvetUi = struct {
         }
         close();
 
-        if (total_h > S.SETTINGS_LIST_HEIGHT + 2.0) {
-            self.peekFade(SET_TOP + S.SETTINGS_LIST_HEIGHT - 84.0, SET_TOP + S.SETTINGS_LIST_HEIGHT);
+        if (max_scroll - scroll > 2.0) {
+            const fade_top = SET_TOP + S.SETTINGS_LIST_HEIGHT - 84.0 + 18.0;
+            const fade_bot = SET_TOP + S.SETTINGS_LIST_HEIGHT;
+            self.scrim(
+                SET_LIST_X - list_pad_x,
+                fade_top,
+                SET_LIST_W + list_pad_x * 2.0,
+                fade_bot - fade_top + 1.0,
+                .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 },
+                .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 },
+                false,
+                11,
+            );
         }
 
         // ---- Column 3: Open Contextual Inspector / Live Stage (no card, no jumping edges)
@@ -4069,7 +4080,10 @@ pub const VelvetUi = struct {
                         }) else .{},
                         .layout = .{
                             .sizing = fixed(card_w, card_h),
-                            .padding = .{ .top = 12, .right = 12 },
+                            .padding = .{
+                                .top = if (item.watched) 19 else 12,
+                                .right = if (item.watched) 46 else 12,
+                            },
                             .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT },
                         },
                         .custom = .{ .customData = self.allocCustom(card) },
@@ -7641,4 +7655,135 @@ test "post-episode slate blurs unwatched next-episode preview still and uses sho
         }
     }
     try std.testing.expect(saw_sharp_preview);
+}
+
+test "sharp card shader stays single-tap while blur shader stays isolated" {
+    const shaders = @import("../render/shaders.zig");
+    const render_mod = @import("../render/render.zig");
+
+    // Normal sharp path keeps the original single-tap shader with zero blur branch or vBlur varying.
+    try std.testing.expect(std.mem.indexOf(u8, shaders.MEDIA_CARD_VERT_SRC, "vBlur") == null);
+    try std.testing.expect(std.mem.indexOf(u8, shaders.MEDIA_CARD_FRAG_SRC, "vBlur") == null);
+    var sharp_taps: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, shaders.MEDIA_CARD_FRAG_SRC, pos, "sampleCard(")) |idx| {
+        sharp_taps += 1;
+        pos = idx + 1;
+    }
+    // 1 function definition + 1 single-tap call site in main()
+    try std.testing.expectEqual(@as(usize, 2), sharp_taps);
+
+    // Dedicated spoiler blur shader contains the 13-tap Gaussian veil.
+    try std.testing.expect(std.mem.indexOf(u8, shaders.MEDIA_CARD_BLUR_FRAG_SRC, "13-tap") != null);
+    try std.testing.expectEqual([2]f32, @FieldType(render_mod.CardInstance, "texture"));
+}
+
+test "native settings peekFade hides at max scroll so Reset Settings stays unobstructed" {
+    const alloc = std.testing.allocator;
+    const atlas = try @import("../render/text.zig").initAtlas(alloc, false, true);
+    defer atlas.deinit();
+    const ui = try VelvetUi.init(alloc, atlas);
+    defer ui.deinit();
+
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    app.section = .settings;
+    app.settings_tab = .system;
+    app.focus_zone = .content_grid;
+    app.settings_idx = 0;
+    app.settings_scroll_y.snap(0.0);
+
+    // At top of scrollable System tab, list-scoped bottom fade is rendered without covering the inspector.
+    try std.testing.expect(app.settingsContentHeight() > S.SETTINGS_LIST_HEIGHT + 2.0);
+    const cmds_top = ui.layout(&app);
+    var top_fades: usize = 0;
+    for (0..@intCast(cmds_top.length)) |i| {
+        const cmd = cmds_top.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            if (elem.kind == .scrim_gradient and !elem.payload.scrim_gradient.horizontal and
+                elem.payload.scrim_gradient.color_top[3] == 0.0 and elem.payload.scrim_gradient.color_bottom[3] == 1.0)
+            {
+                // Scoped to the settings list column (never full-width 1920 over inspector/footer).
+                try std.testing.expect(cmd.boundingBox.width < 700.0);
+                top_fades += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), top_fades);
+
+    // At max scroll (Reset Settings row), bottom fade is hidden.
+    const max_scroll = @max(0.0, app.settingsContentHeight() - S.SETTINGS_LIST_HEIGHT);
+    app.settings_scroll_y.snap(max_scroll);
+    const cmds_bot = ui.layout(&app);
+    var bot_fades: usize = 0;
+    for (0..@intCast(cmds_bot.length)) |i| {
+        const cmd = cmds_bot.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            if (elem.kind == .scrim_gradient and !elem.payload.scrim_gradient.horizontal and
+                elem.payload.scrim_gradient.color_top[3] == 0.0 and elem.payload.scrim_gradient.color_bottom[3] == 1.0)
+            {
+                bot_fades += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bot_fades);
+}
+
+test "marking an unwatched episode watched unblurs its still in the series episode list" {
+    const alloc = std.testing.allocator;
+    const atlas = try @import("../render/text.zig").initAtlas(alloc, false, true);
+    defer atlas.deinit();
+    const ui = try VelvetUi.init(alloc, atlas);
+    defer ui.deinit();
+
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    app.blur_unwatched_episodes = true;
+    app.screen_mode = .series_detail;
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:42","kind":"series","title":"Glass Coast","year":2025,"backdrop_path":"/backdrop/show.jpg"},
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":2}],
+        \\"episodes":[
+        \\  {"season":1,"episode":1,"title":"Pilot","still_path":"/still/e1.jpg","progress":{"watched":true,"percent":100}},
+        \\  {"season":1,"episode":2,"title":"Twist","still_path":"/still/e2.jpg","progress":{"watched":false,"percent":0}}
+        \\]}
+    );
+
+    // Before marking watched, E1 is sharp and E2 is blurred.
+    const cmds_before = ui.layout(&app);
+    var e1_blur_before: ?bool = null;
+    var e2_blur_before: ?bool = null;
+    for (0..@intCast(cmds_before.length)) |i| {
+        const cmd = cmds_before.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            if (elem.kind == .media_card) {
+                if (std.mem.eql(u8, elem.payload.media_card.art_key, "/still/e1.jpg")) e1_blur_before = elem.payload.media_card.blur;
+                if (std.mem.eql(u8, elem.payload.media_card.art_key, "/still/e2.jpg")) e2_blur_before = elem.payload.media_card.blur;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(?bool, false), e1_blur_before);
+    try std.testing.expectEqual(@as(?bool, true), e2_blur_before);
+
+    // Mark E2 watched and verify E2 immediately unblurs.
+    app.series.episodes[1].progress = .{ .watched = true, .percent = 100.0 };
+    const cmds_after = ui.layout(&app);
+    var e2_blur_after: ?bool = null;
+    for (0..@intCast(cmds_after.length)) |i| {
+        const cmd = cmds_after.internalArray[i];
+        if (cmd.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
+            const ptr = cmd.renderData.custom.customData orelse continue;
+            const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+            if (elem.kind == .media_card and std.mem.eql(u8, elem.payload.media_card.art_key, "/still/e2.jpg")) {
+                e2_blur_after = elem.payload.media_card.blur;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(?bool, false), e2_blur_after);
 }

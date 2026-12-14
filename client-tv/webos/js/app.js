@@ -2496,6 +2496,7 @@
     var sizes = ABI.LAYOUT.POSTER_SIZES || null;
     var next = (sizes && sizes[size]) ? size : (size === "compact" ? "compact" : "regular");
     if (state.posterSize === next) return;
+    var prevFocus = state.focusIdx;
     state.posterSize = next;
     state.focusIdx = -1;
     state.lampSize = "";
@@ -2514,7 +2515,7 @@
       }
     }
     if (state.gridArt && state.gridArt.length) {
-      updateArtWindow(Math.max(0, state.focusIdx), true);
+      updateArtWindow(prevFocus >= 0 ? prevFocus : 0, true);
     }
   }
 
@@ -3197,13 +3198,16 @@
         ? ("Play Next · " + Math.max(0, un.countdown) + "s · Back Dismiss")
         : "OK Play Next · Back Dismiss";
       var stillEl = $("up-next-still");
+      var thumbWrap = $("up-next-thumb-wrap");
       if (un.still) {
         stillEl.src = state.brain.resolveArtUrl(un.still, "backdrop");
         stillEl.classList.toggle("spoiler-blur", !!(pb.blur_unwatched && !un.watched));
         stillEl.hidden = false;
+        if (thumbWrap) thumbWrap.hidden = false;
       } else {
         stillEl.classList.remove("spoiler-blur");
         stillEl.hidden = true;
+        if (thumbWrap) thumbWrap.hidden = true;
       }
       var frac = un.countdown_active ? Math.min(1, Math.max(0, 1 - (un.countdown / 8))) : 0;
       $("up-next-bar-fill").style.transform = "scaleX(" + frac.toFixed(3) + ")";
@@ -3299,8 +3303,15 @@
       var blurPost = !!(pb.blur_unwatched && pe.has_next && pe.still_is_next && !pe.next_watched);
       var pArt = blurPost ? (pe.backdrop || pe.still) : (pe.still || pe.backdrop);
       var postBackdrop = $("post-ep-backdrop");
-      if (pArt) postBackdrop.src = state.brain.resolveArtUrl(pArt, "backdrop");
-      postBackdrop.classList.toggle("spoiler-blur", !!(blurPost && !pe.backdrop && pe.still));
+      var resolvedUrl = pArt ? state.brain.resolveArtUrl(pArt, "backdrop") : "";
+      if (resolvedUrl) {
+        postBackdrop.src = resolvedUrl;
+        postBackdrop.hidden = false;
+      } else {
+        postBackdrop.removeAttribute("src");
+        postBackdrop.hidden = true;
+      }
+      postBackdrop.classList.toggle("spoiler-blur", !!(resolvedUrl && blurPost && !pe.backdrop && pe.still));
       $("post-ep-eyebrow").textContent = pe.has_next ? "UP NEXT" : "EPISODE FINISHED";
       $("post-ep-title").textContent = pe.has_next ? ("S" + pe.next_season + " · E" + pe.next_episode + " — " + pe.next_title) : pe.show_title;
       $("post-ep-sub").textContent = pe.show_title + " · Finished S" + pe.completed_season + " · E" + pe.completed_episode;
@@ -3649,8 +3660,11 @@
         scrim.appendChild(makeEl("div", "card-title", it.title));
         card.appendChild(scrim);
       }
+      if (it.watched) {
+        card.appendChild(makeEl("div", "card-watched"));
+      }
       if (w.origin_id && it.id === w.origin_id) {
-        card.appendChild(makeEl("div", "wall-origin-dot"));
+        card.appendChild(makeEl("div", "wall-origin-dot" + (it.watched ? " beside-watched" : "")));
       }
       container.appendChild(card);
     }
@@ -3754,14 +3768,33 @@
     sub_size: "default", sub_position: "default", sub_stream_styling: "velvet", sub_speaker_sfx: true
   };
 
+  function writeBlurFallback(vid, val) {
+    if (!vid || vid === "guest") return;
+    try {
+      var fbMap = JSON.parse(localStorage.getItem("velvet_tv_blur_fallback_v1") || "{}") || {};
+      if (val) {
+        fbMap[vid] = true;
+        localStorage.setItem("velvet_tv_blur_fallback_v1", JSON.stringify(fbMap));
+      } else if (Object.prototype.hasOwnProperty.call(fbMap, vid)) {
+        delete fbMap[vid];
+        if (Object.keys(fbMap).length) {
+          localStorage.setItem("velvet_tv_blur_fallback_v1", JSON.stringify(fbMap));
+        } else {
+          localStorage.removeItem("velvet_tv_blur_fallback_v1");
+        }
+      }
+    } catch (_) {}
+  }
+
   function editViewerPrefs(patch, reset) {
     if (!state.playbackPrefs) return;
     var store = persistentViewer(state.brain.viewer.id);
     for (var key in patch) {
       if (!VIEWER_FIELDS[key] || (!reset && state.playbackPrefs[key] === patch[key])) continue;
       state.playbackPrefs[key] = patch[key];
-      if (state.prefsRev >= 0 && state.confirmedPrefs && !state.serverPrefKeys[key]) {
-        // Older profile-aware Brains omit newer fields; keep local confirmed value aligned.
+      if (state.confirmedPrefs && (!store || (state.prefsRev >= 0 && !state.serverPrefKeys[key]))) {
+        // Keep Guest edits sticky in-memory, and on older profile-aware Brains keep
+        // unacknowledged newer fields aligned so reconcile() never snaps them back.
         state.confirmedPrefs[key] = patch[key];
       }
       if (store) state.prefsQueued[key] = patch[key];
@@ -3780,6 +3813,18 @@
       if (state.prefsWriting !== patch) return;
       state.prefsWriting = null;
       if (!reply) showToast("Couldn’t save playback settings");
+      if (reply && Number.isSafeInteger(reply.rev) && state.confirmedPrefs) {
+        var vid = (state.brain && state.brain.viewer && state.brain.viewer.id) || "household";
+        for (var pk in patch) {
+          if (!VIEWER_FIELDS[pk]) continue;
+          var wireKey = VIEWER_FIELDS[pk];
+          if (typeof reply[wireKey] !== typeof VIEWER_DEFAULTS[pk] && !state.serverPrefKeys[pk]) {
+            // Older profile-aware Brain accepted the POST (returned rev) but omitted this newer field.
+            state.confirmedPrefs[pk] = patch[pk];
+            if (pk === "blur_unwatched_episodes") writeBlurFallback(vid, !!patch[pk]);
+          }
+        }
+      }
       applyPlaybackPrefs(reply || {});
       sendViewerPrefs();
     }
@@ -3797,11 +3842,7 @@
         if (!state.playbackPrefs || !VIEWER_FIELDS[k]) {
           cur[k] = patch[k];
         } else if (k === "blur_unwatched_episodes" && state.prefsRev >= 0 && !state.serverPrefKeys[k]) {
-          try {
-            var map = JSON.parse(localStorage.getItem("velvet_tv_blur_fallback_v1") || "{}") || {};
-            map[state.brain.viewer.id || "household"] = !!patch[k];
-            localStorage.setItem("velvet_tv_blur_fallback_v1", JSON.stringify(map));
-          } catch (_) {}
+          writeBlurFallback((state.brain && state.brain.viewer && state.brain.viewer.id) || "household", !!patch[k]);
         }
       }
       localStorage.setItem(LOCAL_TV_PREFS_KEY, JSON.stringify(cur));
@@ -3813,6 +3854,7 @@
     applyPosterSize("regular");
     if (state.brain && state.brain.viewer.id === "guest") return;
     try { localStorage.removeItem(LOCAL_TV_PREFS_KEY); } catch (_) {}
+    writeBlurFallback((state.brain && state.brain.viewer && state.brain.viewer.id) || "household", false);
   }
 
   var DYE_NAMES = [];
@@ -4567,7 +4609,7 @@
       try {
         var fbMap = JSON.parse(localStorage.getItem("velvet_tv_blur_fallback_v1") || "{}") || {};
         var vid = (state.brain && state.brain.viewer && state.brain.viewer.id) || "household";
-        if (typeof fbMap[vid] === "boolean") base.blur_unwatched_episodes = fbMap[vid];
+        if (vid !== "guest" && typeof fbMap[vid] === "boolean") base.blur_unwatched_episodes = fbMap[vid];
       } catch (_) {}
     }
     if (ev.rev == null || ev.rev >= state.prefsRev) {
@@ -4577,6 +4619,9 @@
         if (typeof value === typeof VIEWER_DEFAULTS[key]) {
           state.serverPrefKeys[key] = true;
           base[key] = value;
+          if (key === "blur_unwatched_episodes") {
+            writeBlurFallback((state.brain && state.brain.viewer && state.brain.viewer.id) || "household", false);
+          }
         }
       }
     }

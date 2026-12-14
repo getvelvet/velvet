@@ -136,13 +136,13 @@ const FeltInstance = extern struct {
 };
 
 /// Instanced MediaCard payload (matches `shaders.MEDIA_CARD_VERT_SRC`).
-const CardInstance = extern struct {
+pub const CardInstance = extern struct {
     rect: [4]f32,
     geometry: [4]f32,
     light: [4]f32,
     accent: [3]f32,
     decor: [4]f32,
-    texture: [3]f32, // slot, watched badge, spoiler blur
+    texture: [2]f32, // slot, watched badge
 };
 
 const CardTexEntry = struct {
@@ -189,6 +189,7 @@ pub const GlesRenderer = struct {
     prog_blur: gl.GLuint = 0,
     prog_backdrop: gl.GLuint = 0,
     prog_card: gl.GLuint = 0,
+    prog_card_blur: gl.GLuint = 0,
     prog_pie: gl.GLuint = 0,
     prog_scrub: gl.GLuint = 0,
     prog_icon: gl.GLuint = 0,
@@ -206,6 +207,7 @@ pub const GlesRenderer = struct {
     loc_glass: GlassLocs = .{},
     loc_swatch: SwatchLocs = .{},
     loc_card_breath: gl.GLint = -1,
+    loc_card_blur_breath: gl.GLint = -1,
 
     // Instanced VAOs for Velvet CustomPasses (`kiln.quad_vao` serves unit-quad draws).
     felt_vao: gl.GLuint = 0,
@@ -214,6 +216,7 @@ pub const GlesRenderer = struct {
     // Long-lived Kiln CustomPass descriptors (stable heap addresses inside `GlesRenderer`).
     felt_pass: kiln_pass.CustomPass = undefined,
     card_passes: [2]kiln_pass.CustomPass = undefined,
+    card_blur_passes: [2]kiln_pass.CustomPass = undefined,
     caption_pass: kiln_pass.CustomPass = undefined,
     logo_pass: kiln_pass.CustomPass = undefined,
 
@@ -227,6 +230,7 @@ pub const GlesRenderer = struct {
     cur_card_group: [CARD_TEXTURE_UNITS]gl.GLuint = @splat(0),
     cur_card_group_count: usize = 0,
     cur_card_pass_idx: usize = 0,
+    cur_card_blur: bool = false,
 
     // Per-frame uploaded clearlogo draw queue + replay draw cursor.
     logo_draws: std.ArrayList(LogoDraw),
@@ -343,6 +347,15 @@ pub const GlesRenderer = struct {
                 .retention = .retained,
             };
         }
+        for (&self.card_blur_passes) |*cp| {
+            cp.* = .{
+                .ctx = self,
+                .instance_stride = @sizeOf(CardInstance),
+                .emit = cardEmit,
+                .draw = cardBlurDraw,
+                .retention = .retained,
+            };
+        }
         self.caption_pass = .{
             .ctx = self,
             .instance_stride = 0,
@@ -372,6 +385,7 @@ pub const GlesRenderer = struct {
         self.prog_blur = try pcache.linkQuad(shaders.BLUR_FRAG_SRC);
         self.prog_backdrop = try pcache.linkQuad(shaders.BACKDROP_COMP_FRAG_SRC);
         self.prog_card = try pcache.link(shaders.MEDIA_CARD_VERT_SRC, shaders.MEDIA_CARD_FRAG_SRC);
+        self.prog_card_blur = try pcache.link(shaders.MEDIA_CARD_VERT_SRC, shaders.MEDIA_CARD_BLUR_FRAG_SRC);
         self.prog_pie = try pcache.linkQuad(shaders.RADIAL_PIE_FRAG_SRC);
         self.prog_scrub = try pcache.linkQuad(shaders.SCRUB_BAR_FRAG_SRC);
         self.prog_icon = try pcache.linkQuad(shaders.ICON_FRAG_SRC);
@@ -431,10 +445,10 @@ pub const GlesRenderer = struct {
     pub fn deinitEx(self: *GlesRenderer, gl_valid: bool) void {
         if (gl_valid) {
             const progs = [_]gl.GLuint{
-                self.prog_felt,   self.prog_blur, self.prog_backdrop,
-                self.prog_card,   self.prog_pie,  self.prog_scrub,
-                self.prog_icon,   self.prog_logo, self.prog_glass,
-                self.prog_swatch,
+                self.prog_felt,      self.prog_blur, self.prog_backdrop,
+                self.prog_card,      self.prog_card_blur, self.prog_pie,
+                self.prog_scrub,     self.prog_icon, self.prog_logo,
+                self.prog_glass,     self.prog_swatch,
             };
             for (progs) |p| {
                 if (p != 0) gl.glDeleteProgram(p);
@@ -503,6 +517,7 @@ pub const GlesRenderer = struct {
         self.card_draw_cursor = 0;
         self.cur_card_group_count = 0;
         self.cur_card_pass_idx = 0;
+        self.cur_card_blur = false;
         self.logo_draws.clearRetainingCapacity();
         self.logo_draw_cursor = 0;
         self.translated_cmds.clearRetainingCapacity();
@@ -835,9 +850,12 @@ pub const GlesRenderer = struct {
         const show_title = !tex.is_uploaded and card.fallback_title_size > 0 and card.fallback_title.len > 0;
         const scrim = if (show_title and !card.slate) @max(card.bottom_scrim, 0.62) else card.bottom_scrim;
 
-        // If Kiln flushed the active pass batch (scissor/overlap/other pass), all 8 texture slots are free again.
-        if (r.pass_batch_pass != &self.card_passes[self.cur_card_pass_idx]) {
+        // Keep sharp and spoiler-blurred cards on separate CustomPasses so sharp
+        // batches execute the single-tap `prog_card` shader with zero blur overhead.
+        const active_passes = if (card.blur) &self.card_blur_passes else &self.card_passes;
+        if (card.blur != self.cur_card_blur or r.pass_batch_pass != &active_passes[self.cur_card_pass_idx]) {
             self.cur_card_group_count = 0;
+            self.cur_card_blur = card.blur;
         }
         // Assign texture slot 0..7; flip alternating CustomPass pointer when a 9th distinct
         // texture arrives so Kiln splits a fresh PassRun with guaranteed unique slot->tex mapping.
@@ -860,14 +878,14 @@ pub const GlesRenderer = struct {
             .light = .{ card.luminance, card.halo, if (breathing) 1.0 else 0.0, scrim },
             .accent = .{ card.focus_rgb.r, card.focus_rgb.g, card.focus_rgb.b },
             .decor = .{ card.progress, if (card.hairline) 1.0 else 0.0, card.bar_inset, card.alpha },
-            .texture = .{ @floatFromInt(slot), if (card.watched) 1.0 else 0.0, if (card.blur) 1.0 else 0.0 },
+            .texture = .{ @floatFromInt(slot), if (card.watched) 1.0 else 0.0 },
         };
 
         // Pre-reserve before queueing so an OOM can never desync `card_draw_cursor` from `PassRun`.
         self.card_tex_entries.ensureUnusedCapacity(self.allocator, 1) catch return;
         const before_len = r.pass_bytes.items.len;
         r.queuePassInstance(
-            &self.card_passes[self.cur_card_pass_idx],
+            &active_passes[self.cur_card_pass_idx],
             .{ .x = rect[0], .y = rect[1], .w = rect[2], .h = rect[3] },
             std.mem.asBytes(&inst),
         );
@@ -929,13 +947,22 @@ pub const GlesRenderer = struct {
 
     fn cardDraw(ctx: *anyopaque, run: kiln_pass.PassRun, frame: *const kiln_pass.PassFrame) void {
         const self: *GlesRenderer = @ptrCast(@alignCast(ctx));
+        self.drawCardRun(self.prog_card, self.loc_card_breath, run, frame);
+    }
+
+    fn cardBlurDraw(ctx: *anyopaque, run: kiln_pass.PassRun, frame: *const kiln_pass.PassFrame) void {
+        const self: *GlesRenderer = @ptrCast(@alignCast(ctx));
+        self.drawCardRun(self.prog_card_blur, self.loc_card_blur_breath, run, frame);
+    }
+
+    fn drawCardRun(self: *GlesRenderer, prog: gl.GLuint, loc_breath: gl.GLint, run: kiln_pass.PassRun, frame: *const kiln_pass.PassFrame) void {
         const start = self.card_draw_cursor;
         const count: usize = run.instance_count;
         self.card_draw_cursor += count;
 
-        gl.glUseProgram(self.prog_card);
+        gl.glUseProgram(prog);
         if (self.animated_halo) {
-            setLoc1f(self.loc_card_breath, 0.94 + 0.06 * @sin(self.current_elapsed_secs * 2.0));
+            setLoc1f(loc_breath, 0.94 + 0.06 * @sin(self.current_elapsed_secs * 2.0));
         }
 
         var bound_mask: u8 = 0;
@@ -1458,6 +1485,7 @@ pub const GlesRenderer = struct {
 
     fn cacheUniformLocations(self: *GlesRenderer) void {
         self.loc_card_breath = gl.glGetUniformLocation(self.prog_card, "uHaloBreath");
+        self.loc_card_blur_breath = gl.glGetUniformLocation(self.prog_card_blur, "uHaloBreath");
         self.loc_blur = resolveLocs(BlurLocs, self.prog_blur);
         self.loc_backdrop = resolveLocs(BackdropLocs, self.prog_backdrop);
         self.loc_logo = resolveLocs(LogoLocs, self.prog_logo);
@@ -1467,8 +1495,9 @@ pub const GlesRenderer = struct {
         self.loc_icon = resolveLocs(IconLocs, self.prog_icon);
         self.loc_swatch = resolveLocs(SwatchLocs, self.prog_swatch);
         for ([_]gl.GLuint{
-            self.prog_felt,   self.prog_backdrop, self.prog_card, self.prog_pie,
-            self.prog_scrub,  self.prog_icon,     self.prog_logo, self.prog_glass,
+            self.prog_felt,      self.prog_backdrop, self.prog_card,
+            self.prog_card_blur, self.prog_pie,      self.prog_scrub,
+            self.prog_icon,      self.prog_logo,     self.prog_glass,
             self.prog_swatch,
         }) |program| {
             gl.glUseProgram(program);
@@ -1485,13 +1514,15 @@ pub const GlesRenderer = struct {
         setLoc1i(gl.glGetUniformLocation(self.prog_backdrop, "uBlurTex1"), 1);
         setLoc1i(gl.glGetUniformLocation(self.prog_backdrop, "uSharpTex0"), 2);
         setLoc1i(gl.glGetUniformLocation(self.prog_backdrop, "uSharpTex1"), 3);
-        gl.glUseProgram(self.prog_card);
         const card_units = comptime blk: {
             var units: [CARD_TEXTURE_UNITS]gl.GLint = undefined;
             for (&units, 0..) |*unit, i| unit.* = @intCast(i);
             break :blk units;
         };
+        gl.glUseProgram(self.prog_card);
         gl.glUniform1iv(gl.glGetUniformLocation(self.prog_card, "uCards[0]"), CARD_TEXTURE_UNITS, &card_units);
+        gl.glUseProgram(self.prog_card_blur);
+        gl.glUniform1iv(gl.glGetUniformLocation(self.prog_card_blur, "uCards[0]"), CARD_TEXTURE_UNITS, &card_units);
         gl.glUseProgram(self.prog_logo);
         setLoc1i(gl.glGetUniformLocation(self.prog_logo, "uTex"), 0);
         gl.glUseProgram(self.prog_glass);

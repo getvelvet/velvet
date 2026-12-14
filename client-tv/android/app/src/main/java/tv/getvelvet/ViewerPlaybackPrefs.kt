@@ -73,7 +73,16 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
     fun finish(patch: JSONObject, reply: JSONObject?) {
         if (sending !== patch) return
         sending = null
-        if (reply != null) adopt(reply)
+        if (reply != null) {
+            adopt(reply)
+            if (revision >= 0) {
+                for (key in patch.keys()) {
+                    if (key !in serverSupportedKeys && confirmed.has(key)) {
+                        confirmed.put(key, patch.get(key))
+                    }
+                }
+            }
+        }
         reconcile()
     }
 
@@ -122,4 +131,19 @@ internal class ViewerPlaybackPrefs(playback: PlaybackSettings, captions: Caption
         .put("subtitle_position", c.position.wire)
         .put("subtitle_stream_styling", c.streamStyling.wire)
         .put("subtitle_speaker_sfx", c.speakerSfxStyling)
+
+    companion object {
+        const val BLUR_FIELD = "blur_unwatched_episodes"
+        private const val BLUR_FALLBACK_PREFIX = "blur_unwatched_episodes_fallback_"
+
+        /**
+         * Viewer-scoped local fallback key for older profile-aware Brains that omit
+         * `blur_unwatched_episodes`. Returns null for Guest or pre-profiles scopes.
+         */
+        fun blurFallbackPrefKey(scope: ViewerScope?): String? {
+            if (scope == null || scope.profileId == null) return null
+            val cacheKey = scope.cacheKey ?: return null
+            return "$BLUR_FALLBACK_PREFIX$cacheKey"
+        }
+    }
 }

@@ -814,8 +814,10 @@ class MainActivity :
                 .putBoolean(PREF_BLUR_UNWATCHED_EPISODES, settings.blurUnwatchedEpisodes)
         } else {
             personal.change(settings)
-            if (personal.hasReply && !personal.isServerSupported("blur_unwatched_episodes")) {
-                editor.putBoolean(PREF_BLUR_UNWATCHED_EPISODES, settings.blurUnwatchedEpisodes)
+            if (personal.hasReply && !personal.isServerSupported(ViewerPlaybackPrefs.BLUR_FIELD)) {
+                ViewerPlaybackPrefs.blurFallbackPrefKey(brain.viewer)?.let { key ->
+                    editor.putBoolean(key, settings.blurUnwatchedEpisodes)
+                }
             }
             sendViewerPreferences(personal)
         }
@@ -835,8 +837,18 @@ class MainActivity :
             // onViewerLeaving clears the old viewer. A same-room reconnect may keep using
             // its settings while we reconcile any write whose acknowledgement was lost.
             val keep = viewerPlaybackPrefs != null || household
+            var initialPlayback = if (keep) loadPlaybackSettings() else PlaybackSettings()
+            if (viewerPlaybackPrefs == null) {
+                val blurFallbackKey = ViewerPlaybackPrefs.blurFallbackPrefKey(scope)
+                val fallbackBlur = if (blurFallbackKey != null && preferences().contains(blurFallbackKey)) {
+                    preferences().getBoolean(blurFallbackKey, false)
+                } else {
+                    false
+                }
+                initialPlayback = initialPlayback.copy(blurUnwatchedEpisodes = fallbackBlur)
+            }
             viewerPlaybackPrefs = ViewerPlaybackPrefs(
-                if (keep) loadPlaybackSettings() else PlaybackSettings(),
+                initialPlayback,
                 if (keep) loadCaptionSettings() else CaptionSettings(),
                 scope.guest,
             )
@@ -853,7 +865,17 @@ class MainActivity :
             if (prefs !== viewerPlaybackPrefs) return@postPlaybackPrefs
             val before = prefs.effectiveLanguages
             val usedLocale = prefs.deviceAudioConfirmed
-            prefs.finish(patch, result.getOrNull())
+            val reply = result.getOrNull()
+            prefs.finish(patch, reply)
+            if (reply != null && prefs.hasReply && patch.has(ViewerPlaybackPrefs.BLUR_FIELD)) {
+                ViewerPlaybackPrefs.blurFallbackPrefKey(brain.viewer)?.let { key ->
+                    if (prefs.isServerSupported(ViewerPlaybackPrefs.BLUR_FIELD)) {
+                        preferences().edit().remove(key).apply()
+                    } else {
+                        preferences().edit().putBoolean(key, patch.optBoolean(ViewerPlaybackPrefs.BLUR_FIELD)).apply()
+                    }
+                }
+            }
             if (before != prefs.effectiveLanguages || usedLocale != prefs.deviceAudioConfirmed) onPlaybackPolicyChanged()
             applyViewerPreferences()
             sendViewerPreferences(prefs)
@@ -864,6 +886,13 @@ class MainActivity :
         val prefs = viewerPlaybackPrefs ?: return
         val before = prefs.effectiveLanguages.takeIf { prefs.hasReply }
         prefs.adopt(reply)
+        if (prefs.isServerSupported(ViewerPlaybackPrefs.BLUR_FIELD)) {
+            ViewerPlaybackPrefs.blurFallbackPrefKey(brain.viewer)?.let { key ->
+                if (preferences().contains(key)) {
+                    preferences().edit().remove(key).apply()
+                }
+            }
+        }
         if (before != null && before != prefs.effectiveLanguages) onPlaybackPolicyChanged()
         applyViewerPreferences()
     }
@@ -2420,6 +2449,11 @@ class MainActivity :
         playback.setForcedOverlayEnabled(defaultCaptions.translateForeign)
         // The Brain address is not a preference: a reset keeps a manual address and its source.
         applyPlaybackSettings(defaultPlayback)
+        ViewerPlaybackPrefs.blurFallbackPrefKey(brain.viewer)?.let { key ->
+            if (preferences().contains(key)) {
+                preferences().edit().remove(key).apply()
+            }
+        }
         showNotice("Settings restored to defaults")
     }
 

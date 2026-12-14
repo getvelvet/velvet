@@ -35,12 +35,13 @@ function element() {
         if (on) set.add(key); else set.delete(key);
         this.className = [...set].join(" ");
       };
-      return { toggle, add: k => toggle(k, true), remove: k => toggle(k, false) };
+      return { toggle, add: k => toggle(k, true), remove: k => toggle(k, false), contains: k => set.has(k) };
     },
     querySelectorAll(cls) { return this.children.filter(child => child.className.split(" ").includes(cls.slice(1))); },
     querySelector(cls) { return this.querySelectorAll(cls)[0] ?? null; },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
     setAttribute(k, v) { this.attributes[k] = v; },
-    removeAttribute(k) { delete this.attributes[k]; },
+    removeAttribute(k) { delete this.attributes[k]; if (k === "src") delete this.src; },
     appendChild(child) { child.parentElement = this; this.children.push(child); },
     removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
     addEventListener(name, cb) { this[name + "Handler"] = cb; },
@@ -95,7 +96,7 @@ function shell(active = "household", language, WebSocket) {
   context.module = { exports: {} };
   vm.runInContext(read("../js/app.js").replace("module.exports = {", `
     module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock, applySnapshots, tryNextFallback,
-      renderChrome, renderOverlays, renderPlayback, renderDetail, renderSeries, renderBrowse, renderHero,
+      renderChrome, renderOverlays, renderPlayback, renderDetail, renderSeries, renderBrowse, renderHero, renderWall, applyPosterSize,
   `), context);
   const api = context.module.exports;
   const { state } = api;
@@ -2565,4 +2566,197 @@ test("older profile-aware Brains that omit blur_unwatched_episodes do not revert
   assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.settings).at(-1).data.blur_unwatched_episodes, true);
   const stored = JSON.parse(storage.get("velvet_tv_blur_fallback_v1"));
   assert.equal(stored[sam], true);
+});
+
+test("post-episode slate hides and clears stale backdrop art when next slate has no artwork and restores on valid art", async () => {
+  const { start, el, renderPlayback } = shell(sam);
+  await start();
+  const backdrop = el("post-ep-backdrop");
+
+  // First slate shows blurred next-episode still (no show backdrop).
+  renderPlayback({
+    blur_unwatched: true,
+    post_episode: {
+      has_next: true,
+      still_is_next: true,
+      next_watched: false,
+      backdrop: "",
+      still: "/still/next-spoiler.jpg",
+      show_title: "Show A",
+      next_season: 1,
+      next_episode: 2,
+      next_title: "Spoiler Ep",
+      completed_season: 1,
+      completed_episode: 1,
+      action_idx: 0,
+    },
+  });
+  assert.equal(backdrop.hidden, false);
+  assert.match(backdrop.src, /next-spoiler\.jpg/);
+  assert.equal(backdrop.classList.contains("spoiler-blur"), true);
+
+  // Next slate has NO artwork: must clear stale src and hide backdrop rather than unblurring the old still.
+  renderPlayback({
+    blur_unwatched: true,
+    post_episode: {
+      has_next: false,
+      still_is_next: false,
+      next_watched: false,
+      backdrop: "",
+      still: "",
+      show_title: "Show B",
+      completed_season: 1,
+      completed_episode: 10,
+      action_idx: 1,
+    },
+  });
+  assert.equal(backdrop.hidden, true);
+  assert.equal(backdrop.getAttribute("src"), null);
+  assert.equal(backdrop.classList.contains("spoiler-blur"), false);
+
+  // Valid artwork on a subsequent slate restores visibility cleanly.
+  renderPlayback({
+    blur_unwatched: true,
+    post_episode: {
+      has_next: true,
+      still_is_next: true,
+      next_watched: true,
+      backdrop: "/backdrop/show-c.jpg",
+      still: "/still/watched.jpg",
+      show_title: "Show C",
+      next_season: 2,
+      next_episode: 1,
+      next_title: "Return",
+      completed_season: 1,
+      completed_episode: 8,
+      action_idx: 0,
+    },
+  });
+  assert.equal(backdrop.hidden, false);
+  assert.match(backdrop.src, /watched\.jpg/);
+  assert.equal(backdrop.classList.contains("spoiler-blur"), false);
+});
+
+test("reset_settings clears only the active viewer's older-Brain blur fallback so reconnect keeps defaults while preserving other profiles", async () => {
+  const { start, server, state, storage, executeCommand } = shell(sam);
+  server.route = req => {
+    if (req.path === "playback/prefs") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: req.method === "POST" ? 4 : 3 });
+    }
+  };
+  // Pre-seed another profile's fallback entry alongside Sam's.
+  storage.set("velvet_tv_blur_fallback_v1", JSON.stringify({ [sam]: true, household: true }));
+  await start();
+  assert.equal(state.playbackPrefs.blur_unwatched_episodes, true);
+
+  executeCommand({ cmd: "reset_settings" });
+  await flush();
+  assert.equal(state.playbackPrefs.blur_unwatched_episodes, false);
+  const storedAfterReset = JSON.parse(storage.get("velvet_tv_blur_fallback_v1"));
+  assert.equal(Object.prototype.hasOwnProperty.call(storedAfterReset, sam), false);
+  assert.equal(storedAfterReset.household, true);
+});
+
+test("older-Brain blur fallback handles early toggle before GET, failed GET, explicit server override, and Guest leave", async () => {
+  // 1. Toggle before first GET finishes (older rev-only Brain): stays true and persists fallback.
+  const pendingGet = Promise.withResolvers();
+  const s1 = shell(sam);
+  s1.server.route = req => {
+    if (req.path === "playback/prefs" && req.method === "GET") return pendingGet.promise;
+    if (req.path === "playback/prefs" && req.method === "POST") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: 2 });
+    }
+  };
+  await s1.start();
+  s1.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(s1.state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(JSON.parse(s1.storage.get("velvet_tv_blur_fallback_v1"))[sam], true);
+  // Late GET reply from older Brain (rev 1 < 2) cannot revert it.
+  pendingGet.resolve(response({ audio_lang: "original", subtitle_lang: "en", rev: 1 }));
+  await flush();
+  assert.equal(s1.state.playbackPrefs.blur_unwatched_episodes, true);
+
+  // 2. Toggle after failed GET (503) followed by older rev-only POST reply: sticks and persists fallback.
+  const s2 = shell(sam);
+  s2.server.route = req => {
+    if (req.path === "playback/prefs" && req.method === "GET") return response({}, 503);
+    if (req.path === "playback/prefs" && req.method === "POST") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: 3 });
+    }
+  };
+  await s2.start();
+  s2.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(s2.state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(JSON.parse(s2.storage.get("velvet_tv_blur_fallback_v1"))[sam], true);
+
+  // 3. Explicit server value overrides any stale local fallback and clears it.
+  const s3 = shell(sam);
+  s3.storage.set("velvet_tv_blur_fallback_v1", JSON.stringify({ [sam]: true }));
+  s3.server.route = req => {
+    if (req.path === "playback/prefs") {
+      return response({ audio_lang: "original", subtitle_lang: "en", blur_unwatched_episodes: false, rev: 5 });
+    }
+  };
+  await s3.start();
+  assert.equal(s3.state.playbackPrefs.blur_unwatched_episodes, false);
+  assert.equal(s3.storage.get("velvet_tv_blur_fallback_v1"), undefined);
+
+  // 4. Guest toggle stays in-memory only and does not leak when leaving Guest.
+  const s4 = shell("guest");
+  s4.server.route = req => {
+    if (req.path === "playback/prefs") {
+      return response({ audio_lang: "original", subtitle_lang: "en", rev: 1 });
+    }
+  };
+  await s4.start();
+  s4.executeCommand({ cmd: "set_playback_settings", blur_unwatched_episodes: true });
+  await flush();
+  assert.equal(s4.state.playbackPrefs.blur_unwatched_episodes, true);
+  assert.equal(s4.storage.get("velvet_tv_blur_fallback_v1"), undefined);
+  await s4.executeCommand(select("household", "guest"));
+  await flush();
+  assert.equal(s4.state.playbackPrefs.blur_unwatched_episodes, false);
+});
+
+test("renderWall shows watched badge and offsets origin dot beside it without overlap", async () => {
+  const { start, el, renderWall } = shell(sam);
+  await start();
+  renderWall({
+    has_data: true,
+    origin_id: "movie:1",
+    items: [
+      { id: "movie:1", title: "Watched Origin", poster: "/p1.jpg", poster_has_title: true, watched: true },
+      { id: "movie:2", title: "Watched Other", poster: "/p2.jpg", poster_has_title: true, watched: true },
+      { id: "movie:3", title: "Unwatched", poster: "/p3.jpg", poster_has_title: true, watched: false },
+    ],
+  });
+  const cards = el("wall-items").children;
+  assert.equal(cards.length, 3);
+  assert.ok(cards[0].querySelector(".card-watched"), "origin card renders watched badge");
+  const originDot = cards[0].querySelector(".wall-origin-dot");
+  assert.ok(originDot, "origin card renders origin dot");
+  assert.equal(originDot.classList.contains("beside-watched"), true, "origin dot shifts beside watched badge");
+  assert.ok(cards[1].querySelector(".card-watched"), "non-origin watched card renders watched badge");
+  assert.equal(cards[2].querySelector(".card-watched"), null, "unwatched card omits watched badge");
+});
+
+test("applyPosterSize keeps previous valid focus index when refreshing the artwork window", async () => {
+  const { start, state, applyPosterSize } = shell(sam);
+  await start();
+  // Populate 48 portrait grid cards and focus index 40 (row 5 in compact 8-col, far from row 0).
+  state.gridLandscape = false;
+  state.gridArt = Array.from({ length: 48 }, (_, i) => ({
+    img: element(),
+    url: `http://brain.local/art/${i}.jpg`,
+    state: 0,
+  }));
+  state.focusIdx = 40;
+  applyPosterSize("compact");
+  // Index 40's neighborhood loads immediately; row 0 (index 0) must NOT be eagerly fetched.
+  assert.equal(state.gridArt[40].state, 2);
+  assert.equal(state.gridArt[40].img.src, "http://brain.local/art/40.jpg");
+  assert.notEqual(state.gridArt[0].state, 2);
+  assert.equal(state.gridArt[0].img.src, undefined);
 });

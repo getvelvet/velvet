@@ -809,12 +809,14 @@ impl BrainState {
 
     /// Background best-effort refresher that keeps a signed-in Trakt OAuth
     /// access token fresh ahead of expiry during normal Brain operation.
+    /// Checks expiry immediately on launch so a restarted Brain with an expired
+    /// token does not wait 30 minutes before rotating.
     pub fn spawn_trakt_token_refresher(self: &Arc<Self>) -> tokio::task::AbortHandle {
         let state = Arc::clone(self);
         tokio::spawn(async move {
             loop {
+                let _ = state.refresh_trakt_token_if_needed(None).await;
                 tokio::time::sleep(Duration::from_secs(30 * 60)).await;
-                let _ = state.refresh_trakt_token_if_needed(false).await;
             }
         })
         .abort_handle()
@@ -1292,24 +1294,34 @@ impl BrainState {
         value: Option<String>,
         persist: bool,
     ) -> Result<()> {
-        let res = self.change_secrets(persist, |secrets| {
-            config::set_secret_slot(secrets, slot, value.clone())
-        });
-        if res.is_ok() && slot == "trakt" {
-            self.device_auth.clear_trakt_sessions();
-        }
-        res
+        self.try_change_secrets(
+            persist,
+            false,
+            |_| true,
+            |secrets| config::set_secret_slot(secrets, slot, value.clone()),
+            || {
+                if slot == "trakt" {
+                    self.device_auth.clear_trakt_sessions();
+                }
+            },
+        )?;
+        Ok(())
     }
 
     pub fn clear_trakt_session(&self, persist: bool) -> Result<()> {
-        let res = self.change_secrets(persist, |secrets| {
-            config::clear_trakt_session(secrets);
-            Ok(())
-        });
-        if res.is_ok() {
-            self.device_auth.clear_trakt_sessions();
-        }
-        res
+        self.try_change_secrets(
+            persist,
+            false,
+            |_| true,
+            |secrets| {
+                config::clear_trakt_session(secrets);
+                Ok(())
+            },
+            || {
+                self.device_auth.clear_trakt_sessions();
+            },
+        )?;
+        Ok(())
     }
 
     fn change_secrets(
@@ -1317,6 +1329,23 @@ impl BrainState {
         persist: bool,
         change: impl Fn(&mut SecretConfig) -> Result<()>,
     ) -> Result<()> {
+        self.try_change_secrets(persist, false, |_| true, change, || {})?;
+        Ok(())
+    }
+
+    /// Serialized conditional secret update. Returns `Ok(false)` without disk
+    /// writes or cache invalidation when `check` rejects a stale operation.
+    /// When `metadata_only` is true (e.g. OAuth-only Trakt token rotation),
+    /// active credentials and plugins update without flushing unrelated
+    /// playback memo, resolve, seasons, or Radar caches.
+    pub(crate) fn try_change_secrets(
+        &self,
+        persist: bool,
+        metadata_only: bool,
+        check: impl FnOnce(&SecretConfig) -> bool,
+        change: impl Fn(&mut SecretConfig) -> Result<()>,
+        on_commit: impl FnOnce(),
+    ) -> Result<bool> {
         let _update = self
             .secret_updates
             .lock()
@@ -1326,6 +1355,9 @@ impl BrainState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if !check(&effective) {
+            return Ok(false);
+        }
         change(&mut effective)?;
         if persist {
             // Keep unrelated volatile and environment credentials out of the file.
@@ -1334,8 +1366,32 @@ impl BrainState {
             change(&mut persisted)?;
             config::write_secrets_atomic(&self.config.secrets_path, &persisted)?;
         }
-        self.publish_secrets(effective);
-        Ok(())
+        if metadata_only {
+            self.publish_trakt_token_rotation(effective);
+        } else {
+            self.publish_secrets(effective);
+        }
+        on_commit();
+        Ok(true)
+    }
+
+    /// Publishes an OAuth-only Trakt access/refresh token rotation without
+    /// bumping plugin provider/account generations or flushing unrelated debrid
+    /// memo, resolve, seasons, or Radar caches.
+    fn publish_trakt_token_rotation(&self, secrets: SecretConfig) {
+        let mut current = self.secrets.write().unwrap_or_else(|e| e.into_inner());
+        self.plugins
+            .update_secrets_preserving_generation(secrets.clone());
+        if let Some(next_fp) = setup::trakt_fingerprint_from_secrets(&secrets) {
+            let mut cached = self
+                .trakt_account
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cached.as_mut() {
+                entry.fingerprint = next_fp;
+            }
+        }
+        *current = secrets;
     }
 
     /// The effective configuration of one custom addon (file + env).

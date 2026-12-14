@@ -1841,8 +1841,8 @@
   const ADAPTIVE_COLOR_KEY = "velvet.adaptiveColor";
   const POSTER_SIZE_PREF_KEY = "velvet.posterSize";
   const POSTER_SIZE_SPECS = Object.freeze({
-    regular: Object.freeze({ label: "Regular", detail: "Standard browsing grid" }),
-    compact: Object.freeze({ label: "Compact", detail: "Smaller posters · more titles at once" }),
+    regular: Object.freeze({ label: "Regular", detail: "Standard browsing grid on this phone" }),
+    compact: Object.freeze({ label: "Compact", detail: "Smaller posters on this phone · more titles at once" }),
   });
 
   function normalizePosterSize(size) {

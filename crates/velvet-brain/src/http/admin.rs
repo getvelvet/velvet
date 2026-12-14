@@ -657,32 +657,20 @@ async fn diagnostics(
         async move {
             let (status, account) = match probe {
                 Some((key, token)) => {
-                    let (mut key, mut token) = if spec.name == "trakt" && token.is_some() {
-                        match state.refresh_trakt_token_if_needed(false).await {
-                            Some((k, t)) => (k, Some(t)),
-                            None => (key, token),
-                        }
-                    } else {
-                        (key, token)
-                    };
-                    let base = (spec.name == "trakt").then(|| state.trakt_api_base());
-                    let (mut status, mut acct) = providers::validate_with_account(
-                        http,
-                        spec.name,
-                        &key,
-                        token.as_deref(),
-                        base.as_deref(),
-                    )
-                    .await;
-                    if spec.name == "trakt"
-                        && status == ProviderStatus::Invalid
-                        && let Some(ref prev_tok) = token
-                        && let Some((k2, t2)) = state.refresh_trakt_token_if_needed(true).await
-                        && &t2 != prev_tok
-                    {
-                        key = k2;
-                        token = Some(t2);
-                        let retry = providers::validate_with_account(
+                    let probe_fut = async {
+                        let initial_token = token.clone();
+                        let (mut key, mut token) = if spec.name == "trakt" && token.is_some() {
+                            match state.refresh_trakt_token_if_needed(None).await {
+                                Some((k, t)) => (k, Some(t)),
+                                None => (key, token),
+                            }
+                        } else {
+                            (key, token)
+                        };
+                        let already_rotated =
+                            spec.name == "trakt" && token.is_some() && token != initial_token;
+                        let base = (spec.name == "trakt").then(|| state.trakt_api_base());
+                        let (mut status, mut acct) = providers::validate_with_account(
                             http,
                             spec.name,
                             &key,
@@ -690,27 +678,57 @@ async fn diagnostics(
                             base.as_deref(),
                         )
                         .await;
-                        status = retry.0;
-                        acct = retry.1;
-                    }
-                    if spec.name == "trakt"
-                        && status == ProviderStatus::Ok
-                        && let Some(ref tok) = token
-                        && let Some(ref acct) = acct
-                    {
-                        let fp = crate::setup::trakt_session_fingerprint(&key, tok);
-                        state
-                            .set_trakt_account_for_session(Some(&fp), Some(acct.clone()))
+                        if spec.name == "trakt"
+                            && !already_rotated
+                            && status == ProviderStatus::Invalid
+                            && let Some(ref prev_tok) = token
+                            && let Some((k2, t2)) =
+                                state.refresh_trakt_token_if_needed(Some(prev_tok)).await
+                            && &t2 != prev_tok
+                        {
+                            key = k2;
+                            token = Some(t2);
+                            let retry = providers::validate_with_account(
+                                http,
+                                spec.name,
+                                &key,
+                                token.as_deref(),
+                                base.as_deref(),
+                            )
                             .await;
+                            status = retry.0;
+                            acct = retry.1;
+                        }
+                        if spec.name == "trakt"
+                            && status == ProviderStatus::Ok
+                            && let Some(ref tok) = token
+                            && let Some(ref acct) = acct
+                        {
+                            let fp = crate::setup::trakt_session_fingerprint(&key, tok);
+                            state
+                                .set_trakt_account_for_session(Some(&fp), Some(acct.clone()))
+                                .await;
+                        }
+                        (
+                            status,
+                            acct.or_else(|| {
+                                (spec.name == "trakt" && token.is_some())
+                                    .then(|| state.cached_trakt_account())
+                                    .flatten()
+                            }),
+                        )
+                    };
+                    // Bound total Trakt probe + refresh retry within CLI `doctor --probe` 10s budget.
+                    if spec.name == "trakt" {
+                        match tokio::time::timeout(std::time::Duration::from_secs(7), probe_fut)
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => (ProviderStatus::Unreachable, state.cached_trakt_account()),
+                        }
+                    } else {
+                        probe_fut.await
                     }
-                    (
-                        status,
-                        acct.or_else(|| {
-                            (spec.name == "trakt" && token.is_some())
-                                .then(|| state.cached_trakt_account())
-                                .flatten()
-                        }),
-                    )
                 }
                 None if configured => (
                     ProviderStatus::Unchecked,
@@ -974,14 +992,27 @@ async fn validate_secret(
     let request = payload_body(payload)?;
     check_slot(&request.slot)?;
     let using_stored = request.value.is_none();
+    let mut already_rotated = false;
     let (mut value, mut token) = match request.value {
         Some(key) => (Some(key), None),
         None => {
-            if request.slot == "trakt"
-                && let Some((client_id, access_token)) =
-                    state.refresh_trakt_token_if_needed(false).await
-            {
-                (Some(client_id), Some(access_token))
+            if request.slot == "trakt" {
+                let prev_tok = {
+                    let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
+                    configured_trakt_token("trakt", &secrets)
+                };
+                if let Some((client_id, access_token)) =
+                    state.refresh_trakt_token_if_needed(None).await
+                {
+                    already_rotated = prev_tok.as_deref() != Some(access_token.as_str());
+                    (Some(client_id), Some(access_token))
+                } else {
+                    let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
+                    (
+                        secret_for_slot(&request.slot, &secrets).map(str::to_owned),
+                        configured_trakt_token(&request.slot, &secrets),
+                    )
+                }
             } else {
                 let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
                 (
@@ -1007,10 +1038,11 @@ async fn validate_secret(
         None => (ProviderStatus::Missing, None),
     };
     if using_stored
+        && !already_rotated
         && request.slot == "trakt"
         && status == ProviderStatus::Invalid
         && let Some(ref prev_tok) = token
-        && let Some((cid2, tok2)) = state.refresh_trakt_token_if_needed(true).await
+        && let Some((cid2, tok2)) = state.refresh_trakt_token_if_needed(Some(prev_tok)).await
         && &tok2 != prev_tok
     {
         value = Some(cid2);

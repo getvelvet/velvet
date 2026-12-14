@@ -4499,6 +4499,78 @@ class ShellSeamTest {
         assertTrue(engine.playbackStates.none { it.playing })
     }
 
+    @Test
+    fun olderBrainBlurFallbackScopesPerViewerAcrossHouseholdAndGuestWithoutLeakingOrLosing() {
+        val room = withProfiles(active = "profile:a")
+        // Simulate an older profile-aware Brain whose GET/POST replies omit blur_unwatched_episodes.
+        room.intercept = { call ->
+            when (call.route) {
+                "GET /api/v1/playback/prefs" -> {
+                    val lang = if (call.viewer == "profile:a") "ja" else "fr"
+                    json("""{"rev":1,"audio_lang":"$lang","subtitle_lang":"es"}""")
+                }
+                "POST /api/v1/playback/prefs" -> {
+                    val lang = if (call.viewer == "profile:a") "ja" else "fr"
+                    json("""{"rev":2,"audio_lang":"$lang","subtitle_lang":"es"}""")
+                }
+                else -> null
+            }
+        }
+        val prefsStore = RuntimeEnvironment.getApplication()
+            .getSharedPreferences(MainActivity.PREFS, android.content.Context.MODE_PRIVATE)
+
+        // Enable blur on profile:a and verify it sticks despite the rev-only reply.
+        command("""{"cmd":"set_playback_settings","blur_unwatched_episodes":true}""")
+        await("profile:a blur post") {
+            room.log.any { it.viewer == "profile:a" && it.route == "POST /api/v1/playback/prefs" }
+        }
+        settle()
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+
+        // Switch profile:a -> household: household must NOT inherit profile:a's blur toggle.
+        selectProfile(from = "profile:a", to = "household")
+        awaitViewer("household")
+        assertEquals(false, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+
+        // Switch household -> profile:a: profile:a must restore its own blur toggle.
+        selectProfile(from = "household", to = "profile:a")
+        awaitViewer("profile:a")
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+
+        // Guest toggle stays in-memory only and never persists to SharedPreferences.
+        val keysBeforeGuest = prefsStore.all.keys.filter { it.startsWith("blur_unwatched_episodes_fallback_") }.toSet()
+        selectProfile(from = "profile:a", to = "guest")
+        awaitViewer("guest")
+        assertEquals(false, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+        command("""{"cmd":"set_playback_settings","blur_unwatched_episodes":true}""")
+        settle()
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+        val keysAfterGuest = prefsStore.all.keys.filter { it.startsWith("blur_unwatched_episodes_fallback_") }.toSet()
+        assertEquals(keysBeforeGuest, keysAfterGuest)
+
+        // Enable blur on household too, then reset profile:a: only profile:a's fallback clears.
+        selectProfile(from = "guest", to = "household")
+        awaitViewer("household")
+        assertEquals(false, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+        command("""{"cmd":"set_playback_settings","blur_unwatched_episodes":true}""")
+        await("household blur post") {
+            room.log.any { it.viewer == "household" && it.route == "POST /api/v1/playback/prefs" }
+        }
+        settle()
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+
+        selectProfile(from = "household", to = "profile:a")
+        awaitViewer("profile:a")
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+        command("""{"cmd":"reset_settings"}""")
+        settle()
+        assertEquals(false, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+
+        selectProfile(from = "profile:a", to = "household")
+        awaitViewer("household")
+        assertEquals(true, activity.currentPlaybackSettings.blurUnwatchedEpisodes)
+    }
+
     private companion object {
         const val HOME = """{"brain_name":"b","rails":[{"id":"popular","section":"movies","title":"Popular","items":[]}]}"""
         const val SERIES = """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show"},
