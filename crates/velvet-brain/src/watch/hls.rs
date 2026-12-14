@@ -89,10 +89,19 @@ pub fn vod_playlist_from(segments: &[Segment], query: &str, start_secs: f64) -> 
         "#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:0\n"
     ));
     if start_secs.is_finite() && start_secs > 0.0 && !segments.is_empty() {
-        let total = segments.last().map(|s| s.start + s.duration).unwrap_or(0.0);
+        let base = segments[0].start;
+        let total: f64 = segments.iter().map(|s| s.duration).sum();
         let idx = segment_at(segments, start_secs);
-        if idx > 0 || start_secs >= 0.5 {
-            let offset = start_secs.min((total - 0.25).max(0.0));
+        let rel = (start_secs - base).max(0.0);
+        if idx > 0 || rel >= 0.5 {
+            // Snap to segment boundary if within 10 ms so AVPlayer doesn't fetch two segments.
+            let seg_rel = (segments[idx].start - base).max(0.0);
+            let chosen = if (rel - seg_rel).abs() <= 0.01 {
+                seg_rel
+            } else {
+                rel
+            };
+            let offset = chosen.min((total - 0.25).max(0.0));
             if offset > 0.0 {
                 out.push_str(&format!(
                     "#EXT-X-START:TIME-OFFSET={offset:.3},PRECISE=YES\n"

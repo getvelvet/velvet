@@ -1381,6 +1381,37 @@ test("Chromium prefers MSE despite a native HLS maybe, while Apple Safari keeps 
   }
 });
 
+test("iOS 17.1+ Safari with ManagedMediaSource unlocks MSE /stream.mp4 while legacy iOS stays native HLS", () => {
+  const video = { canPlayType: (type) => type === "application/vnd.apple.mpegurl" ? "maybe" : "" };
+  const remux = {
+    ...SESSION,
+    lane: "remux",
+    mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+    stream_url: "/api/v1/watch/s1/stream.mp4?c=cap&v=1",
+  };
+  class ManagedMediaSource {
+    static isTypeSupported(type) {
+      return [remux.mime, 'video/mp4; codecs="hvc1.1.6.L120.90"', 'audio/mp4; codecs="ec-3"'].includes(type);
+    }
+  }
+  const modern = loadRemoteHelpers({ navigator: IPHONE, globals: { ManagedMediaSource } });
+  const mCaps = modern.api.screenCaps(video);
+  assert.equal(mCaps.native_hls, true);
+  assert.equal(mCaps.mse, true);
+  assert.equal(mCaps.prefer_native_hls, false);
+  assert.equal(mCaps.audio_decode.includes("eac3"), true);
+  const mLane = modern.api.watchLaneFor(remux, mCaps);
+  assert.equal(mLane.kind, "mse");
+  assert.equal(mLane.streamUrl, remux.stream_url);
+
+  const legacy = loadRemoteHelpers({ navigator: IPHONE, globals: {} });
+  const lCaps = legacy.api.screenCaps(video);
+  assert.equal(lCaps.native_hls, true);
+  assert.equal(lCaps.mse, false);
+  assert.equal(lCaps.prefer_native_hls, true);
+  assert.equal(legacy.api.watchLaneFor(remux, lCaps).kind, "native");
+});
+
 test("Wave 3B contract fixtures: a thrown start, the playhead moving and tonight's audience", async () => {
   const events = JSON.parse(fs.readFileSync(path.join(ROOT, "testdata/contract/remote_events.json"), "utf8"));
   const thrown = events.findLast((e) => e.type === "play_media");

@@ -618,6 +618,9 @@ pub(crate) const WATCH_REMUX_PREFETCH_LEN: u64 = 4_608 * 1024;
 /// Maximum prefetch span size for Watch Here direct MP4 startup (1 MiB).
 pub(crate) const WATCH_DIRECT_PREFETCH_LEN: u64 = 1024 * 1024;
 
+/// Unadopted speculative probe-span TTL (if a candidate is rejected or never admitted).
+const UNADOPTED_SPAN_TTL: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WatchSpanProgress {
     bytes_ready: u64,
@@ -627,22 +630,26 @@ struct WatchSpanProgress {
 
 struct WatchSpanBuf {
     chunks: Vec<Bytes>,
+    /// Cumulative end byte offset of each entry in `chunks` for O(log N) lookup.
+    chunk_ends: Vec<u64>,
     bytes_ready: u64,
     done: bool,
     failed: bool,
 }
 
 /// Cut-through, offset-addressed byte span populated incrementally by an upstream HTTP Range fetch.
-struct WatchSpan {
+pub(crate) struct WatchSpan {
     start: u64,
     max_len: u64,
+    created: Instant,
+    adopted: std::sync::atomic::AtomicBool,
     buf: Mutex<WatchSpanBuf>,
     progress_tx: tokio::sync::watch::Sender<WatchSpanProgress>,
     cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl WatchSpan {
-    fn new(start: u64, max_len: u64) -> Arc<Self> {
+    fn new(start: u64, max_len: u64, adopted: bool) -> Arc<Self> {
         let initial = WatchSpanProgress {
             bytes_ready: 0,
             done: false,
@@ -651,8 +658,11 @@ impl WatchSpan {
         Arc::new(Self {
             start,
             max_len,
+            created: Instant::now(),
+            adopted: std::sync::atomic::AtomicBool::new(adopted),
             buf: Mutex::new(WatchSpanBuf {
                 chunks: Vec::new(),
+                chunk_ends: Vec::new(),
                 bytes_ready: 0,
                 done: false,
                 failed: false,
@@ -660,6 +670,84 @@ impl WatchSpan {
             progress_tx: tokio::sync::watch::channel(initial).0,
             cancel_tx: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    /// Hand an already-open byte-0 probe `reqwest::Response` directly into a live `WatchSpan`
+    /// without closing the upstream connection or paying a second WAN TTFB.
+    pub(crate) fn spawn_from_live_response(
+        start: u64,
+        max_len: u64,
+        initial_bytes: Vec<u8>,
+        upstream: reqwest::Response,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Arc<Self> {
+        let span = Self::new(start, max_len, false);
+        if !initial_bytes.is_empty() {
+            span.push_chunk(Bytes::from(initial_bytes));
+        }
+        if span.progress().bytes_ready >= span.max_len {
+            span.finish(false);
+            return span;
+        }
+        let pump_span = span.clone();
+        tokio::spawn(async move {
+            let mut shutdown = shutdown;
+            let mut span_cancel = pump_span.cancel_tx.subscribe();
+            let mut upstream = upstream;
+            loop {
+                if !pump_span.adopted.load(std::sync::atomic::Ordering::Acquire)
+                    && pump_span.created.elapsed() > UNADOPTED_SPAN_TTL
+                {
+                    pump_span.finish(false);
+                    return;
+                }
+                let wait_dur = if pump_span.adopted.load(std::sync::atomic::Ordering::Acquire) {
+                    RELAY_IDLE
+                } else {
+                    UNADOPTED_SPAN_TTL
+                        .saturating_sub(pump_span.created.elapsed())
+                        .max(Duration::from_millis(50))
+                };
+                let next = tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|s| *s) => { pump_span.finish(false); return; }
+                    _ = span_cancel.wait_for(|s| *s) => { pump_span.finish(false); return; }
+                    chunk = tokio::time::timeout(wait_dur, upstream.chunk()) => chunk,
+                };
+                match next {
+                    Ok(Ok(Some(bytes))) => {
+                        pump_span.push_chunk(bytes);
+                        if pump_span.progress().bytes_ready >= pump_span.max_len {
+                            pump_span.finish(false);
+                            return;
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        pump_span.finish(false);
+                        return;
+                    }
+                    Err(_) if !pump_span.adopted.load(std::sync::atomic::Ordering::Acquire) => {
+                        pump_span.finish(false);
+                        return;
+                    }
+                    _ => {
+                        pump_span.finish(pump_span.progress().bytes_ready == 0);
+                        return;
+                    }
+                }
+            }
+        });
+        span
+    }
+
+    pub(crate) fn mark_adopted(&self) {
+        self.adopted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_expired_unadopted(&self) -> bool {
+        !self.adopted.load(std::sync::atomic::Ordering::Acquire)
+            && self.created.elapsed() > UNADOPTED_SPAN_TTL
     }
 
     fn push_chunk(&self, chunk: Bytes) {
@@ -678,7 +766,9 @@ impl WatchSpan {
                 chunk
             };
             g.bytes_ready += slice.len() as u64;
+            let end = g.bytes_ready;
             g.chunks.push(slice);
+            g.chunk_ends.push(end);
             WatchSpanProgress {
                 bytes_ready: g.bytes_ready,
                 done: g.done,
@@ -704,12 +794,14 @@ impl WatchSpan {
         self.progress_tx.send_replace(snap);
     }
 
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.cancel_tx.send_replace(true);
         let snap = {
             let mut g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
             g.chunks.clear();
             g.chunks.shrink_to_fit();
+            g.chunk_ends.clear();
+            g.chunk_ends.shrink_to_fit();
             g.bytes_ready = 0;
             g.done = true;
             g.failed = true;
@@ -726,27 +818,63 @@ impl WatchSpan {
         *self.progress_tx.borrow()
     }
 
-    /// Return up to `max_bytes` starting at `rel_start` (relative to `self.start`).
+    /// Return up to `max_bytes` starting at `rel_start` (relative to `self.start`), in O(log N).
     fn copy_slice(&self, rel_start: u64, max_bytes: u64) -> Bytes {
         if max_bytes == 0 {
             return Bytes::new();
         }
         let g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        if rel_start >= g.bytes_ready {
+        if rel_start >= g.bytes_ready || g.chunks.is_empty() {
             return Bytes::new();
         }
-        let mut offset = 0u64;
-        for chunk in &g.chunks {
-            let clen = chunk.len() as u64;
-            let cend = offset + clen;
-            if rel_start < cend {
-                let in_chunk = (rel_start - offset) as usize;
-                let take = ((cend - rel_start).min(max_bytes)) as usize;
-                return chunk.slice(in_chunk..in_chunk + take);
+        let idx = g.chunk_ends.partition_point(|&end| end <= rel_start);
+        let Some(chunk) = g.chunks.get(idx) else {
+            return Bytes::new();
+        };
+        let chunk_start = if idx == 0 { 0 } else { g.chunk_ends[idx - 1] };
+        let chunk_end = g.chunk_ends[idx];
+        let in_chunk = (rel_start - chunk_start) as usize;
+        let take = ((chunk_end - rel_start).min(max_bytes)) as usize;
+        chunk.slice(in_chunk..in_chunk + take)
+    }
+}
+
+/// Validate that a `206` / `200` upstream response matches the requested `expected_start`
+/// offset and has no transparent content-encoding that would shift byte offsets.
+fn valid_range_response(resp: &reqwest::Response, expected_start: u64) -> bool {
+    if resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+    {
+        return false;
+    }
+    match resp.status() {
+        reqwest::StatusCode::PARTIAL_CONTENT => {
+            let Some(raw) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return false;
+            };
+            let Some(rest) = raw.trim().strip_prefix("bytes ") else {
+                return false;
+            };
+            let Some((range_part, _)) = rest.split_once('/') else {
+                return false;
+            };
+            let Some((a, b)) = range_part.split_once('-') else {
+                return false;
+            };
+            match (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
+                (Ok(start), Ok(end)) => start == expected_start && end >= start,
+                _ => false,
             }
-            offset = cend;
         }
-        Bytes::new()
+        reqwest::StatusCode::OK => expected_start == 0,
+        _ => false,
     }
 }
 
@@ -768,8 +896,54 @@ impl WatchReadCache {
         }
     }
 
-    pub(crate) fn is_expired(&self) -> bool {
-        self.created.elapsed() > READ_CACHE_TTL
+    /// Drop expired spans and (once past `READ_CACHE_TTL` with no live spans) release probed bytes,
+    /// without nuking freshly created seek spans.
+    pub(crate) fn prune_expired(&self) {
+        let mut expired = Vec::new();
+        {
+            let mut spans = self.spans.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < spans.len() {
+                if spans[i].created.elapsed() > READ_CACHE_TTL || spans[i].progress().failed {
+                    expired.push(spans.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for span in expired {
+            span.clear();
+        }
+        if self.created.elapsed() > READ_CACHE_TTL {
+            let has_spans = !self
+                .spans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if !has_spans {
+                *self.probed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+
+    /// Adopt an already-streaming byte-0 probe span into this session's read cache.
+    pub(crate) fn adopt_span(&self, span: Arc<WatchSpan>) {
+        if span.progress().failed {
+            return;
+        }
+        span.mark_adopted();
+        let evicted = {
+            let mut spans = self.spans.lock().unwrap_or_else(|e| e.into_inner());
+            let mut old = Vec::new();
+            while spans.len() >= 2 {
+                old.push(spans.remove(0));
+            }
+            spans.push(span);
+            old
+        };
+        for s in evicted {
+            s.clear();
+        }
     }
 
     /// Drop cached probe bytes and cancel/clear all cut-through spans.
@@ -831,21 +1005,37 @@ impl WatchReadCache {
         {
             return;
         }
-        let span = {
+        let (span, evicted) = {
             let mut spans = self.spans.lock().unwrap_or_else(|e| e.into_inner());
-            if spans.len() >= 2
-                || spans.iter().any(|s| {
-                    !s.progress().failed
-                        && s.start <= start
-                        && start < s.start.saturating_add(s.max_len)
-                })
-            {
+            let mut evicted = Vec::new();
+            let mut i = 0;
+            while i < spans.len() {
+                if spans[i].progress().failed || spans[i].created.elapsed() > READ_CACHE_TTL {
+                    evicted.push(spans.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            if spans.iter().any(|s| {
+                !s.progress().failed
+                    && s.start <= start
+                    && start < s.start.saturating_add(s.max_len)
+            }) {
+                for s in evicted {
+                    s.clear();
+                }
                 return;
             }
-            let span = WatchSpan::new(start, max_len);
+            while spans.len() >= 2 {
+                evicted.push(spans.remove(0));
+            }
+            let span = WatchSpan::new(start, max_len, true);
             spans.push(span.clone());
-            span
+            (span, evicted)
         };
+        for s in evicted {
+            s.clear();
+        }
         let end = start + max_len - 1;
         tokio::spawn(async move {
             let _lease = lease_hold;
@@ -876,9 +1066,7 @@ impl WatchReadCache {
                     _ => { span.finish(true); return; }
                 },
             };
-            let ok_status = upstream.status() == reqwest::StatusCode::PARTIAL_CONTENT
-                || (start == 0 && upstream.status() == reqwest::StatusCode::OK);
-            if !ok_status {
+            if !valid_range_response(&upstream, start) {
                 span.finish(true);
                 return;
             }
@@ -931,6 +1119,7 @@ pub(crate) async fn relay_cached(
     head: bool,
     content_type: &'static str,
     grace_after_probed: bool,
+    superseded: Option<tokio::sync::watch::Receiver<u64>>,
     on_bytes: impl Fn(u64) + Send + Sync + 'static,
 ) -> Response {
     if head {
@@ -1008,6 +1197,7 @@ pub(crate) async fn relay_cached(
         _lease_hold: Option<Arc<super::DebridLease>>,
         grace_after_probed: bool,
         served_from_probed: bool,
+        superseded: Option<tokio::sync::watch::Receiver<u64>>,
         on_bytes: F,
     }
 
@@ -1027,6 +1217,7 @@ pub(crate) async fn relay_cached(
         _lease_hold: lease_hold,
         grace_after_probed,
         served_from_probed: false,
+        superseded,
         on_bytes,
     };
 
@@ -1138,11 +1329,24 @@ pub(crate) async fn relay_cached(
             // 4. Reader advanced past RAM cache & prefetch span: lazily splice to upstream!
             if st.grace_after_probed && st.served_from_probed {
                 st.served_from_probed = false;
-                tokio::select! {
-                    biased;
-                    _ = st.shutdown.wait_for(|s| *s) => return None,
-                    _ = st.session_cancel.wait_for(|s| *s) => return None,
-                    _ = tokio::time::sleep(Duration::from_millis(12)) => {}
+                if let Some(sup) = st.superseded.as_mut() {
+                    if sup.has_changed().unwrap_or(false) {
+                        return None;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = st.shutdown.wait_for(|s| *s) => return None,
+                        _ = st.session_cancel.wait_for(|s| *s) => return None,
+                        _ = sup.changed() => return None,
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = st.shutdown.wait_for(|s| *s) => return None,
+                        _ = st.session_cancel.wait_for(|s| *s) => return None,
+                        _ = tokio::time::sleep(Duration::from_millis(12)) => {}
+                    }
                 }
             }
             let Ok(validated) = validate_upstream(&st.url, st.allow_private).await else {
@@ -1168,10 +1372,7 @@ pub(crate) async fn relay_cached(
                 sent = tokio::time::timeout(HEADER_WAIT, req.send()) => sent,
             };
             match sent {
-                Ok(Ok(resp))
-                    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
-                        || (st.cursor == 0 && resp.status() == reqwest::StatusCode::OK) =>
-                {
+                Ok(Ok(resp)) if valid_range_response(&resp, st.cursor) => {
                     st.upstream = Some(resp);
                 }
                 _ => {

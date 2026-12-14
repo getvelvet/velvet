@@ -47,6 +47,7 @@ struct StreamRing {
 pub(crate) struct StreamPipe {
     /// Key matching the start position (VOD segment index, or quantized start seconds for Event).
     pub start_key: u64,
+    created: Instant,
     ring: Mutex<StreamRing>,
     progress_tx: watch::Sender<StreamProgress>,
     cancel_tx: watch::Sender<bool>,
@@ -74,6 +75,7 @@ impl StreamPipe {
         };
         let pipe = Arc::new(Self {
             start_key,
+            created: Instant::now(),
             ring: Mutex::new(StreamRing {
                 init: None,
                 fragments: VecDeque::new(),
@@ -114,6 +116,11 @@ impl StreamPipe {
 
     pub(crate) fn claim_reader(&self) {
         self.reader_attached.store(true, Ordering::Release);
+    }
+
+    /// True when a pre-ignited pipe was never claimed by an HTTP reader and has sat idle past `ttl`.
+    pub(crate) fn is_unclaimed_stale(&self, ttl: Duration) -> bool {
+        !self.reader_attached.load(Ordering::Acquire) && self.created.elapsed() > ttl
     }
 
     /// Read chunk `seq` (`0` = init `ftyp+moov`, `1..` = media fragment `moof+mdat`).
@@ -181,10 +188,18 @@ impl StreamPipe {
         if let Some(child) = self.child.lock().await.take() {
             child.terminate().await;
         }
-        let mut g = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-        g.fragments.clear();
-        g.buffered_bytes = 0;
-        g.done = true;
+        let snap = {
+            let mut g = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+            g.fragments.clear();
+            g.buffered_bytes = 0;
+            g.done = true;
+            StreamProgress {
+                next_seq: if g.init.is_some() { g.base_seq } else { 0 },
+                done: true,
+                failed: g.failed,
+            }
+        };
+        self.progress_tx.send_replace(snap);
     }
 
     async fn pump_stdout(
@@ -199,6 +214,7 @@ impl StreamPipe {
         let mut read_tmp = vec![0u8; 64 * 1024];
         let mut pending_init = Vec::<u8>::new();
         let mut init_emitted = false;
+        let mut frags_emitted: usize = 0;
         let mut pending_frag = Vec::<u8>::new();
         let mut saw_moof = false;
 
@@ -242,12 +258,25 @@ impl StreamPipe {
                             Bytes::from(std::mem::take(&mut pending_frag)),
                             &pace_cb,
                         );
+                        frags_emitted += 1;
                     }
-                    self.finish(!init_emitted);
+                    // Reap the exiting child promptly so its global MAX_FFMPEG permit is
+                    // released and mid-stream failures (non-zero exit) are never masked as
+                    // clean EOF.
+                    let child_ok = match self.child.lock().await.take() {
+                        Some(child) => child.wait_exit_ok(Duration::from_millis(500)).await,
+                        None => true,
+                    };
+                    pace_cb(false);
+                    self.finish(!init_emitted || frags_emitted == 0 || !child_ok);
                     break;
                 }
                 Ok(n) => n,
                 Err(_) => {
+                    if let Some(child) = self.child.lock().await.take() {
+                        child.terminate().await;
+                    }
+                    pace_cb(false);
                     self.finish(true);
                     break;
                 }
@@ -256,60 +285,77 @@ impl StreamPipe {
 
             // Drain all complete top-level ISO-BMFF boxes from `buf`.
             let mut offset = 0usize;
-            while let Some((box_len, box_type)) = peek_bmff_box(&buf[offset..]) {
-                if offset + box_len > buf.len() {
-                    break;
-                }
-                let box_slice = &buf[offset..offset + box_len];
-                offset += box_len;
+            let mut malformed = false;
+            loop {
+                match peek_bmff_box_checked(&buf[offset..]) {
+                    BmffPeek::NeedMore => break,
+                    BmffPeek::Malformed => {
+                        malformed = true;
+                        break;
+                    }
+                    BmffPeek::Box(box_len, box_type) => {
+                        if offset + box_len > buf.len() {
+                            break;
+                        }
+                        let box_slice = &buf[offset..offset + box_len];
+                        offset += box_len;
 
-                if !init_emitted {
-                    pending_init.extend_from_slice(box_slice);
-                    if &box_type == b"moov" {
-                        self.push_init(Bytes::from(std::mem::take(&mut pending_init)));
-                        init_emitted = true;
-                    }
-                } else {
-                    match &box_type {
-                        b"moof" => {
-                            if saw_moof && !pending_frag.is_empty() {
-                                self.push_fragment(
-                                    Bytes::from(std::mem::take(&mut pending_frag)),
-                                    &pace_cb,
-                                );
+                        if !init_emitted {
+                            pending_init.extend_from_slice(box_slice);
+                            if &box_type == b"moov" {
+                                self.push_init(Bytes::from(std::mem::take(&mut pending_init)));
+                                init_emitted = true;
                             }
-                            pending_frag.extend_from_slice(box_slice);
-                            saw_moof = true;
-                        }
-                        b"mdat" => {
-                            pending_frag.extend_from_slice(box_slice);
-                            if saw_moof {
-                                self.push_fragment(
-                                    Bytes::from(std::mem::take(&mut pending_frag)),
-                                    &pace_cb,
-                                );
-                                saw_moof = false;
+                        } else {
+                            match &box_type {
+                                b"moof" => {
+                                    if saw_moof && !pending_frag.is_empty() {
+                                        self.push_fragment(
+                                            Bytes::from(std::mem::take(&mut pending_frag)),
+                                            &pace_cb,
+                                        );
+                                        frags_emitted += 1;
+                                    }
+                                    pending_frag.extend_from_slice(box_slice);
+                                    saw_moof = true;
+                                }
+                                b"mdat" => {
+                                    pending_frag.extend_from_slice(box_slice);
+                                    if saw_moof {
+                                        self.push_fragment(
+                                            Bytes::from(std::mem::take(&mut pending_frag)),
+                                            &pace_cb,
+                                        );
+                                        frags_emitted += 1;
+                                        saw_moof = false;
+                                    }
+                                }
+                                b"mfra" => {
+                                    // Trailing movie fragment random access box: skip.
+                                }
+                                _ => {
+                                    pending_frag.extend_from_slice(box_slice);
+                                }
                             }
-                        }
-                        b"mfra" => {
-                            // Trailing movie fragment random access box: skip.
-                        }
-                        _ => {
-                            pending_frag.extend_from_slice(box_slice);
                         }
                     }
                 }
+            }
+            if malformed {
+                if let Some(child) = self.child.lock().await.take() {
+                    child.terminate().await;
+                }
+                pace_cb(false);
+                self.finish(true);
+                break;
             }
             if offset > 0 {
                 buf.drain(..offset);
             }
         }
-        // Release the global FFmpeg semaphore slot promptly when ffmpeg exits cleanly.
-        let mut child_guard = self.child.lock().await;
-        if let Some(child) = child_guard.as_mut()
-            && child.exited()
-        {
-            child_guard.take();
+        // Release the global FFmpeg semaphore slot promptly if we exited via cancel/shutdown.
+        if let Some(child) = self.child.lock().await.take() {
+            child.terminate().await;
             pace_cb(false);
         }
     }
@@ -371,29 +417,47 @@ impl StreamPipe {
     }
 }
 
-/// Inspect the leading ISO-BMFF box header in `data`, returning `(total_box_len, fourcc)`
-/// once the 8-byte (or 16-byte extended) header is readable. Returns `None` if more bytes
-/// are needed or the header is malformed.
-pub(crate) fn peek_bmff_box(data: &[u8]) -> Option<(usize, [u8; 4])> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BmffPeek {
+    NeedMore,
+    Malformed,
+    Box(usize, [u8; 4]),
+}
+
+fn peek_bmff_box_checked(data: &[u8]) -> BmffPeek {
     if data.len() < 8 {
-        return None;
+        return BmffPeek::NeedMore;
     }
     let size32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     let box_type = [data[4], data[5], data[6], data[7]];
-    let len = if size32 == 1 {
+    if size32 == 1 {
         if data.len() < 16 {
-            return None;
+            return BmffPeek::NeedMore;
         }
         let size64 = u64::from_be_bytes([
             data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
         ]);
-        usize::try_from(size64).ok().filter(|&n| n >= 16)?
+        match usize::try_from(size64).ok().filter(|&n| n >= 16) {
+            Some(len) => BmffPeek::Box(len, box_type),
+            None => BmffPeek::Malformed,
+        }
     } else if size32 >= 8 {
-        size32 as usize
+        BmffPeek::Box(size32 as usize, box_type)
     } else {
-        return None;
-    };
-    Some((len, box_type))
+        // size32 == 0 (unbounded to EOF) or 2..=7 is invalid in fragmented streaming MP4.
+        BmffPeek::Malformed
+    }
+}
+
+/// Inspect the leading ISO-BMFF box header in `data`, returning `(total_box_len, fourcc)`
+/// once the 8-byte (or 16-byte extended) header is readable. Returns `None` if more bytes
+/// are needed or the header is malformed.
+#[cfg(test)]
+pub(crate) fn peek_bmff_box(data: &[u8]) -> Option<(usize, [u8; 4])> {
+    match peek_bmff_box_checked(data) {
+        BmffPeek::Box(len, fourcc) => Some((len, fourcc)),
+        BmffPeek::NeedMore | BmffPeek::Malformed => None,
+    }
 }
 
 #[cfg(test)]
@@ -415,5 +479,15 @@ mod tests {
         ext_box.extend_from_slice(&32u64.to_be_bytes());
         assert_eq!(peek_bmff_box(&ext_box), Some((32, *b"mdat")));
         assert_eq!(peek_bmff_box(&ext_box[..12]), None);
+
+        let mut zero_box = Vec::new();
+        zero_box.extend_from_slice(&0u32.to_be_bytes());
+        zero_box.extend_from_slice(b"mdat");
+        assert_eq!(peek_bmff_box_checked(&zero_box), BmffPeek::Malformed);
+
+        let mut tiny_box = Vec::new();
+        tiny_box.extend_from_slice(&4u32.to_be_bytes());
+        tiny_box.extend_from_slice(b"free");
+        assert_eq!(peek_bmff_box_checked(&tiny_box), BmffPeek::Malformed);
     }
 }

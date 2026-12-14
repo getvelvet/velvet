@@ -1217,19 +1217,58 @@ pub async fn download_capped(
     Ok(body)
 }
 
-/// Public-IP-only DNS resolver backed by [`velvet_proto::net::is_public_ip`].
+/// Public-IP-only DNS resolver backed by [`velvet_proto::net::is_public_ip`] with a short
+/// validated TTL cache so repeated probes, prefetches, and splices to the same Debrid CDN
+/// hostname skip redundant blocking `lookup_host` syscalls while preserving SSRF guarantees.
 struct PublicOnlyResolver;
+
+const PUBLIC_DNS_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+const PUBLIC_DNS_MAX_ENTRIES: usize = 128;
+
+type PublicDnsEntry = (std::time::Instant, Vec<std::net::SocketAddr>);
+type PublicDnsMap = std::collections::HashMap<String, PublicDnsEntry>;
+
+fn public_dns_cache() -> &'static std::sync::Mutex<PublicDnsMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PublicDnsMap>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
 
 impl reqwest::dns::Resolve for PublicOnlyResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
+            let key = host.to_ascii_lowercase();
+            if let Some(cached) = public_dns_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .filter(|(at, _)| at.elapsed() < PUBLIC_DNS_TTL)
+                .map(|(_, addrs)| addrs.clone())
+            {
+                let safe: Vec<std::net::SocketAddr> = cached
+                    .into_iter()
+                    .filter(|addr| is_public_ip(addr.ip()))
+                    .collect();
+                if !safe.is_empty() {
+                    return Ok(Box::new(safe.into_iter()) as reqwest::dns::Addrs);
+                }
+            }
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
                 .filter(|addr| is_public_ip(addr.ip()))
                 .collect();
             if addrs.is_empty() {
                 return Err(format!("{host} resolved only to non-public addresses").into());
+            }
+            {
+                let mut cache = public_dns_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= PUBLIC_DNS_MAX_ENTRIES {
+                    cache.retain(|_, (at, _)| at.elapsed() < PUBLIC_DNS_TTL);
+                    if cache.len() >= PUBLIC_DNS_MAX_ENTRIES {
+                        cache.clear();
+                    }
+                }
+                cache.insert(key, (std::time::Instant::now(), addrs.clone()));
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })

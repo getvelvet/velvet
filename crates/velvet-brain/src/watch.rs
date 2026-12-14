@@ -921,6 +921,9 @@ pub struct Session {
     addon_hold: Mutex<Option<velvet_plugins::RelayHold>>,
     /// Per-session startup RAM cache (probed header/Cues + cut-through prefetch spans).
     pub(crate) read_cache: Arc<proxy::WatchReadCache>,
+    /// Monotonic counter incremented on every `/src/{sid}` loopback GET so a superseded
+    /// `ffmpeg` probe socket cancels its pre-splice grace window before opening a phantom WAN fetch.
+    loopback_seq: tokio::sync::watch::Sender<u64>,
     /// Ensures deferred embedded subtitle prewarm fires at most once after first media delivery.
     pub(crate) sub_prewarmed: AtomicBool,
 }
@@ -1051,6 +1054,14 @@ impl Session {
 
     pub(crate) fn pace_rx(&self) -> tokio::sync::watch::Receiver<bool> {
         self.paced.subscribe()
+    }
+
+    /// Register a new `/src/{sid}` loopback GET, notifying any previous loopback stream that
+    /// `ffmpeg` has moved on to a new byte range.
+    pub(crate) fn begin_loopback_read(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.loopback_seq
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
+        self.loopback_seq.subscribe()
     }
 
     pub(crate) fn debrid_lease_handle(&self) -> Option<Arc<DebridLease>> {
@@ -1455,6 +1466,79 @@ struct RecentPlay {
     legacy_tv: Option<(String, String, String)>, // (unit digest, device, viewer digest)
 }
 
+/// Maximum total buffered bytes retained across `WatchService::probed_bytes`.
+const MAX_PROBED_BYTES_TOTAL: usize = 16 * 1024 * 1024;
+/// Maximum number of parked speculative byte-0 probe spans awaiting session admission.
+const MAX_PROBED_SPANS: usize = 8;
+/// Reap an unclaimed pre-ignited `StreamPipe` after this duration.
+const UNCLAIMED_STREAM_TTL: Duration = Duration::from_secs(15);
+
+/// Runtime-configurable mobile TTFF tuning flags. Production uses [`WatchTuning::default`]
+/// (all optimizations enabled); benchmarks toggle individual arms for controlled A/B testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchTuning {
+    /// Team B: cap `ffmpeg`'s pre-seek `avformat_find_stream_info` pass (`-probesize 32768
+    /// -analyzeduration 50000 -fpsprobesize 0`) and remove the 12 ms `grace_after_probed` stall.
+    pub fast_ffmpeg_probe: bool,
+    /// Team B: target fragment duration in microseconds for `/stream.mp4` (`80_000` vs `200_000`).
+    pub stream_frag_duration_us: u32,
+    /// Team B: keep the byte-0 probe HTTP response alive and hand it straight into `WatchSpan(0..)`.
+    pub fuse_probe_span: bool,
+    /// Team A: fetch a bounded speculative MKV tail concurrently with the byte-0 head probe.
+    pub parallel_mkv_tail_probe: bool,
+    /// Team A: reuse probe facts + sparse head/Cues across taps keyed by `(url, size_bytes)`.
+    pub content_addressed_probe_cache: bool,
+}
+
+impl Default for WatchTuning {
+    fn default() -> Self {
+        Self {
+            fast_ffmpeg_probe: true,
+            stream_frag_duration_us: 80_000,
+            fuse_probe_span: true,
+            parallel_mkv_tail_probe: true,
+            content_addressed_probe_cache: true,
+        }
+    }
+}
+
+impl WatchTuning {
+    /// Post-Wave-2 (`021fe43a`) behavior for apples-to-apples A/B baselines.
+    pub fn r2_baseline() -> Self {
+        Self {
+            fast_ffmpeg_probe: false,
+            stream_frag_duration_us: 200_000,
+            fuse_probe_span: false,
+            parallel_mkv_tail_probe: false,
+            content_addressed_probe_cache: false,
+        }
+    }
+
+    /// Team B (Iterate & Deepen) arm only.
+    pub fn team_b() -> Self {
+        Self {
+            fast_ffmpeg_probe: true,
+            stream_frag_duration_us: 80_000,
+            fuse_probe_span: true,
+            parallel_mkv_tail_probe: false,
+            content_addressed_probe_cache: false,
+        }
+    }
+
+    /// Team A (Net-New / Orthogonal) arm only.
+    pub fn team_a() -> Self {
+        Self {
+            fast_ffmpeg_probe: false,
+            stream_frag_duration_us: 200_000,
+            fuse_probe_span: false,
+            parallel_mkv_tail_probe: true,
+            content_addressed_probe_cache: true,
+        }
+    }
+}
+
+type ContentProbeEntry = (Instant, Arc<ProbedSource>, Option<Arc<SparseBytes>>);
+
 pub struct WatchService {
     root: PathBuf,
     /// [`STARTUP_DEADLINE`], and [`ADDON_STARTUP_DEADLINE`] for a relayed
@@ -1465,7 +1549,10 @@ pub struct WatchService {
     sources: Mutex<HashMap<String, SourceRecord>>,
     recent_plays: Mutex<HashMap<String, RecentPlay>>,
     probed: Mutex<HashMap<String, Arc<ProbedSource>>>,
-    probed_bytes: Mutex<HashMap<String, Arc<SparseBytes>>>,
+    probed_bytes: Mutex<HashMap<String, (Instant, Arc<SparseBytes>)>>,
+    probed_spans: Mutex<HashMap<String, Arc<proxy::WatchSpan>>>,
+    probed_by_content: Mutex<HashMap<String, ContentProbeEntry>>,
+    tuning: Mutex<WatchTuning>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     candidates: Mutex<CandidateCache>,
     start_keys: StartKeysMap,
@@ -1499,6 +1586,9 @@ impl WatchService {
             recent_plays: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
             probed_bytes: Mutex::new(HashMap::new()),
+            probed_spans: Mutex::new(HashMap::new()),
+            probed_by_content: Mutex::new(HashMap::new()),
+            tuning: Mutex::new(WatchTuning::default()),
             sessions: Mutex::new(HashMap::new()),
             candidates: Mutex::default(),
             start_keys: Arc::new(Mutex::new(HashMap::new())),
@@ -1884,21 +1974,121 @@ impl WatchService {
         probe
     }
 
-    pub(crate) fn remember_probed_bytes(&self, source_id: &str, sparse: SparseBytes) {
+    pub fn tuning(&self) -> WatchTuning {
+        *self.tuning.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_tuning(&self, tuning: WatchTuning) {
+        *self.tuning.lock().unwrap_or_else(|e| e.into_inner()) = tuning;
+    }
+
+    pub(crate) fn remember_probed_bytes_arc(&self, source_id: &str, sparse: Arc<SparseBytes>) {
         if sparse.buffered_bytes() == 0 {
             return;
         }
         let mut map = self.probed_bytes.lock().unwrap();
-        if map.len() >= MAX_SOURCES {
-            let live: std::collections::HashSet<String> =
-                self.sources.lock().unwrap().keys().cloned().collect();
-            map.retain(|k, _| live.contains(k));
+        let now = Instant::now();
+        map.insert(source_id.to_string(), (now, sparse));
+        let mut total_bytes: usize = map.values().map(|(_, s)| s.buffered_bytes() as usize).sum();
+        while (map.len() > MAX_SOURCES || total_bytes > MAX_PROBED_BYTES_TOTAL) && map.len() > 1 {
+            let oldest = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != source_id)
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone());
+            let Some(oldest) = oldest else { break };
+            if let Some((_, removed)) = map.remove(&oldest) {
+                total_bytes = total_bytes.saturating_sub(removed.buffered_bytes() as usize);
+            }
         }
-        map.insert(source_id.to_string(), Arc::new(sparse));
     }
 
     pub(crate) fn probed_bytes(&self, source_id: &str) -> Option<Arc<SparseBytes>> {
-        self.probed_bytes.lock().unwrap().get(source_id).cloned()
+        self.probed_bytes
+            .lock()
+            .unwrap()
+            .get(source_id)
+            .map(|(_, s)| s.clone())
+    }
+
+    pub(crate) fn remember_probed_span(&self, source_id: &str, span: Arc<proxy::WatchSpan>) {
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.probed_spans.lock().unwrap();
+            map.retain(|_, s| !s.is_expired_unadopted());
+            if let Some(prev) = map.insert(source_id.to_string(), span) {
+                evicted.push(prev);
+            }
+            while map.len() > MAX_PROBED_SPANS {
+                if let Some(k) = map.keys().find(|k| k.as_str() != source_id).cloned() {
+                    if let Some(old) = map.remove(&k) {
+                        evicted.push(old);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        for s in evicted {
+            s.clear();
+        }
+    }
+
+    pub(crate) fn take_probed_span(&self, source_id: &str) -> Option<Arc<proxy::WatchSpan>> {
+        self.probed_spans.lock().unwrap().remove(source_id)
+    }
+
+    pub(crate) fn discard_probed_span(&self, source_id: &str) {
+        if let Some(span) = self.probed_spans.lock().unwrap().remove(source_id) {
+            span.clear();
+        }
+    }
+
+    fn content_probe_key(url: &str, size_bytes: Option<u64>) -> String {
+        format!("{url}\0{}", size_bytes.unwrap_or(0))
+    }
+
+    pub(crate) fn probed_by_content(
+        &self,
+        url: &str,
+        size_bytes: Option<u64>,
+    ) -> Option<(Arc<ProbedSource>, Option<Arc<SparseBytes>>)> {
+        if !self.tuning().content_addressed_probe_cache {
+            return None;
+        }
+        let key = Self::content_probe_key(url, size_bytes);
+        let map = self.probed_by_content.lock().unwrap();
+        let (at, probed, bytes) = map.get(&key)?;
+        if at.elapsed() > SOURCE_TTL {
+            return None;
+        }
+        Some((probed.clone(), bytes.clone()))
+    }
+
+    pub(crate) fn remember_probed_content(
+        &self,
+        url: &str,
+        size_bytes: Option<u64>,
+        probed: Arc<ProbedSource>,
+        bytes: Option<Arc<SparseBytes>>,
+    ) {
+        if !self.tuning().content_addressed_probe_cache {
+            return;
+        }
+        let key = Self::content_probe_key(url, size_bytes);
+        let mut map = self.probed_by_content.lock().unwrap();
+        if map.len() >= 32 && !map.contains_key(&key) {
+            map.retain(|_, (at, _, _)| at.elapsed() <= SOURCE_TTL);
+            if map.len() >= 32
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (at, _, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, (Instant::now(), probed, bytes));
     }
 
     pub fn source(&self, source_id: &str) -> Option<SourceRecord> {
@@ -2256,6 +2446,10 @@ impl WatchService {
         };
         let seeded_subs = seed_embedded_subtitles(new.cue_index.as_deref());
         let probed_bytes = self.probed_bytes(&new.source.source_id);
+        let read_cache = Arc::new(proxy::WatchReadCache::new(probed_bytes));
+        if let Some(span) = self.take_probed_span(&new.source.source_id) {
+            read_cache.adopt_span(span);
+        }
         let session = Arc::new(Session {
             sid: sid.clone(),
             cap: random_token(),
@@ -2293,7 +2487,8 @@ impl WatchService {
             paced: tokio::sync::watch::channel(false).0,
             debrid_lease: Mutex::new(new.debrid_lease.map(Arc::new)),
             addon_hold: Mutex::new(new.addon_hold),
-            read_cache: Arc::new(proxy::WatchReadCache::new(probed_bytes)),
+            read_cache,
+            loopback_seq: tokio::sync::watch::channel(0).0,
             sub_prewarmed: AtomicBool::new(false),
         });
         if session.meta.audience.viewer_id().is_none() {
@@ -2543,9 +2738,7 @@ impl WatchService {
             // changed, the file turned out to be another one, its six hours
             // are up) can play nothing more: its streams stopped with the
             // relay, and the session goes too, child and hold with it.
-            if session.read_cache.is_expired() {
-                session.read_cache.clear();
-            }
+            session.read_cache.prune_expired();
             if session.last_seen.lock().unwrap().elapsed() > SESSION_TTL
                 || session.addon_relay_over()
             {
@@ -2581,6 +2774,14 @@ impl WatchService {
                 session.set_paced(false);
                 let _ = tokio::fs::remove_dir_all(&session.dir).await;
             } else if let Ok(mut slot) = session.slot.try_lock() {
+                if slot
+                    .stream
+                    .as_ref()
+                    .is_some_and(|p| p.is_unclaimed_stale(UNCLAIMED_STREAM_TTL))
+                {
+                    discard_generation(&mut slot).await;
+                    session.set_paced(false);
+                }
                 if let Some(segments) = session.segments() {
                     pace_generation(Some(segments), &session, &mut slot);
                 } else if session.is_event() {
@@ -3102,13 +3303,39 @@ impl WatchService {
             None => target_secs.round().max(0.0) as u64,
         };
         let deadline = Instant::now() + self.startup_deadline(session);
+        let pipe = match self
+            .open_stream_attempt(session, target_secs, start_key, revision, deadline, true)
+            .await
+        {
+            Ok(pipe) => Ok(pipe),
+            Err(WatchError::Failed) if self.tuning().fast_ffmpeg_probe => {
+                // Fast-probe fallback: if `-probesize 32768` wasn't enough for an unusual
+                // stream's codec headers, retry once with FFmpeg's default analysis window.
+                self.open_stream_attempt(session, target_secs, start_key, revision, deadline, false)
+                    .await
+            }
+            Err(err) => Err(err),
+        }?;
+        Ok(pipe)
+    }
+
+    async fn open_stream_attempt(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        target_secs: f64,
+        start_key: u64,
+        revision: u32,
+        deadline: Instant,
+        allow_fast_probe: bool,
+    ) -> Result<Arc<stream::StreamPipe>, WatchError> {
         let pipe = {
             let mut slot = lock_slot_until(&session.slot, deadline).await?;
             if session.revision() != revision || session.is_closed() {
                 return Err(WatchError::NotFound);
             }
             session.parked.store(false, Ordering::SeqCst);
-            if let Some(existing) = slot.stream.as_ref()
+            if allow_fast_probe
+                && let Some(existing) = slot.stream.as_ref()
                 && existing.can_serve_from_start(start_key)
             {
                 existing.claim_reader();
@@ -3116,7 +3343,7 @@ impl WatchService {
             } else {
                 self.prefetch_for_position(session, target_secs);
                 let pipe = self
-                    .spawn_stream(session, &mut slot, target_secs, deadline)
+                    .spawn_stream_inner(session, &mut slot, target_secs, deadline, allow_fast_probe)
                     .await?;
                 pipe.claim_reader();
                 pipe
@@ -3155,6 +3382,18 @@ impl WatchService {
         target_secs: f64,
         due: Instant,
     ) -> Result<Arc<stream::StreamPipe>, WatchError> {
+        self.spawn_stream_inner(session, slot, target_secs, due, true)
+            .await
+    }
+
+    async fn spawn_stream_inner(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        slot: &mut GenSlot,
+        target_secs: f64,
+        due: Instant,
+        allow_fast_probe: bool,
+    ) -> Result<Arc<stream::StreamPipe>, WatchError> {
         let info = self.ffmpeg().await.cloned().ok_or(WatchError::Failed)?;
         let (lane, audio_index, audio_channels) = {
             let plan = session.plan.lock().unwrap();
@@ -3192,6 +3431,7 @@ impl WatchService {
                 (Some(offset).filter(|o| *o > 0.0), offset.round() as u64)
             }
         };
+        let tuning = self.tuning();
         let args = RemuxArgs {
             input_url: format!("http://{addr}/src/{}?k={}", session.sid, session.loop_token),
             container: session.source.container(),
@@ -3204,6 +3444,8 @@ impl WatchService {
             playlist,
             out_dir: PathBuf::from("."),
             pace_readrate: info.supports_readrate_initial_burst,
+            fast_probe: allow_fast_probe && tuning.fast_ffmpeg_probe,
+            stream_frag_duration_us: tuning.stream_frag_duration_us,
             rw_timeout: match session.source.origin() {
                 SourceOrigin::Addon { .. } => supervisor::ADDON_RW_TIMEOUT,
                 SourceOrigin::Http { .. }
@@ -3312,6 +3554,7 @@ impl WatchService {
                 (Some(offset).filter(|o| *o > 0.0), 0)
             }
         };
+        let tuning = self.tuning();
         let args = RemuxArgs {
             input_url: format!("http://{addr}/src/{}?k={}", session.sid, session.loop_token),
             container: session.source.container(),
@@ -3326,6 +3569,8 @@ impl WatchService {
             // Repeating a relative data_dir here would nest it inside itself.
             out_dir: PathBuf::from("."),
             pace_readrate: info.supports_readrate_initial_burst,
+            fast_probe: tuning.fast_ffmpeg_probe,
+            stream_frag_duration_us: tuning.stream_frag_duration_us,
             rw_timeout: match session.source.origin() {
                 SourceOrigin::Addon { .. } => supervisor::ADDON_RW_TIMEOUT,
                 SourceOrigin::Http { .. }

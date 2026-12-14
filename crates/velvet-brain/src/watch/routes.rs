@@ -417,38 +417,41 @@ async fn event_segment(
     }
 }
 
+/// Media type for single-RTT inline framed control + sub-GOP fMP4 streaming responses.
+/// Wire format: `[u32 BE json_len][b"vlvt"][JSON control payload]` followed directly by
+/// `[ftyp+moov][moof+mdat]...` boxes from [`super::stream::StreamPipe`].
+pub const WATCH_STREAM_MIME: &str = "application/vnd.velvet.watch-stream";
+
+/// True when the client opts into a single-RTT inline framed control + fMP4 stream response.
+pub(crate) fn accepts_framed_watch_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| {
+            accept.split(',').any(|part| {
+                part.split(';')
+                    .next()
+                    .is_some_and(|m| m.trim().eq_ignore_ascii_case(WATCH_STREAM_MIME))
+            })
+        })
+}
+
 /// True when this screen will play a Remux lane via the browser MSE streaming feeder
-/// (Android Chrome, desktop Chrome/Firefox/Edge) rather than native HLS (iOS/macOS Safari).
+/// (Android Chrome, desktop Chrome/Firefox/Edge, iOS 17.1+ ManagedMediaSource) rather
+/// than legacy native HLS.
 pub(crate) fn screen_prefers_mse_stream(screen: &ScreenCaps) -> bool {
     !(screen.native_hls && screen.prefer_native_hls) && screen.mse
 }
 
-/// Zero-disk sub-GOP streaming fMP4 route for MSE clients (`/api/v1/watch/{sid}/stream.mp4`).
-async fn remux_stream(
-    State(state): State<Arc<BrainState>>,
-    Path(sid): Path<String>,
-    RawQuery(query): RawQuery,
-    headers: HeaderMap,
-) -> Response {
-    let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    if !matches!(session.lane(), Lane::Remux { .. }) {
-        return not_found();
-    }
-    let from_secs = query_param(query.as_deref(), "from")
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0);
-    let pipe = match state.watch.open_stream(&session, from_secs, revision).await {
-        Ok(pipe) => pipe,
-        Err(err) => return error_reply(err),
-    };
+fn pipe_body_stream(
+    pipe: Arc<super::stream::StreamPipe>,
+    watch_svc: Arc<WatchService>,
+    session: Arc<Session>,
+    revision: u32,
+) -> impl futures::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static {
     let rx = pipe.subscribe();
-    let shutdown = state.watch.shutdown_rx();
+    let shutdown = watch_svc.shutdown_rx();
     let cancel = session.cancel_rx();
-    let watch_svc = state.watch.clone();
-    let sess = session.clone();
 
     struct StreamBodyState {
         pipe: Arc<super::stream::StreamPipe>,
@@ -467,14 +470,14 @@ async fn remux_stream(
         rx,
         seq: 0,
         watch_svc,
-        session: sess,
+        session,
         revision,
         shutdown,
         cancel,
         prewarmed_subs: false,
     };
 
-    let body_stream = futures::stream::unfold(body_state, |mut st| async move {
+    futures::stream::unfold(body_state, |mut st| async move {
         loop {
             if *st.shutdown.borrow()
                 || *st.cancel.borrow()
@@ -519,14 +522,139 @@ async fn remux_stream(
                 _ => return None,
             }
         }
-    });
+    })
+}
 
-    (
+/// Single-RTT inline framed response: flushes `[u32 BE len][b"vlvt"][JSON]` immediately at
+/// session creation, then streams `[ftyp+moov][moof+mdat]...` directly from `StreamPipe` on
+/// the same HTTP response body, skipping the second client↔Brain RTT.
+pub(crate) fn framed_watch_stream_response<T: serde::Serialize>(
+    state: &Arc<BrainState>,
+    session: &Arc<Session>,
+    control_payload: &T,
+) -> Response {
+    let Ok(json_bytes) = serde_json::to_vec(control_payload) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(len32) = u32::try_from(json_bytes.len()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut header_frame = Vec::with_capacity(8 + json_bytes.len());
+    header_frame.extend_from_slice(&len32.to_be_bytes());
+    header_frame.extend_from_slice(b"vlvt");
+    header_frame.extend_from_slice(&json_bytes);
+    let first_chunk = axum::body::Bytes::from(header_frame);
+
+    let watch_svc = state.watch.clone();
+    let sess = session.clone();
+    let revision = session.revision();
+
+    enum Phase {
+        Header(Option<axum::body::Bytes>),
+        Opening,
+        Streaming(
+            std::pin::Pin<
+                Box<dyn futures::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>,
+            >,
+        ),
+        Done,
+    }
+
+    let body_stream = futures::stream::unfold(
+        (Phase::Header(Some(first_chunk)), watch_svc, sess, revision),
+        |(mut phase, watch_svc, sess, revision)| async move {
+            loop {
+                match phase {
+                    Phase::Header(Some(chunk)) => {
+                        return Some((
+                            Ok::<_, std::io::Error>(chunk),
+                            (Phase::Opening, watch_svc, sess, revision),
+                        ));
+                    }
+                    Phase::Header(None) => phase = Phase::Opening,
+                    Phase::Opening => match watch_svc.open_stream(&sess, None, revision).await {
+                        Ok(pipe) => {
+                            let inner = Box::pin(pipe_body_stream(
+                                pipe,
+                                watch_svc.clone(),
+                                sess.clone(),
+                                revision,
+                            ));
+                            phase = Phase::Streaming(inner);
+                        }
+                        Err(_) => return None,
+                    },
+                    Phase::Streaming(mut inner) => {
+                        use futures::StreamExt;
+                        match inner.next().await {
+                            Some(item) => {
+                                return Some((
+                                    item,
+                                    (Phase::Streaming(inner), watch_svc, sess, revision),
+                                ));
+                            }
+                            None => {
+                                phase = Phase::Done;
+                            }
+                        }
+                    }
+                    Phase::Done => return None,
+                }
+            }
+        },
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(WATCH_STREAM_MIME),
+    );
+    proxy::private_headers(&mut headers);
+    let mut resp = (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "video/mp4")],
+        headers,
         axum::body::Body::from_stream(body_stream),
     )
-        .into_response()
+        .into_response();
+    resp.extensions_mut()
+        .insert(crate::http::payload::Negotiated);
+    resp
+}
+
+/// Zero-disk sub-GOP streaming fMP4 route for MSE clients (`/api/v1/watch/{sid}/stream.mp4`).
+async fn remux_stream(
+    State(state): State<Arc<BrainState>>,
+    Path(sid): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
+        Ok(found) => found,
+        Err(reply) => return reply,
+    };
+    if !matches!(session.lane(), Lane::Remux { .. }) {
+        return not_found();
+    }
+    let from_secs = query_param(query.as_deref(), "from")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let pipe = match state.watch.open_stream(&session, from_secs, revision).await {
+        Ok(pipe) => pipe,
+        Err(err) => return error_reply(err),
+    };
+    let body_stream = pipe_body_stream(pipe, state.watch.clone(), session, revision);
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    proxy::private_headers(&mut resp_headers);
+    let mut resp = (
+        StatusCode::OK,
+        resp_headers,
+        axum::body::Body::from_stream(body_stream),
+    )
+        .into_response();
+    resp.extensions_mut()
+        .insert(crate::http::payload::Negotiated);
+    resp
 }
 
 /// The original bytes, ranged (Direct lane, and external players with a ticket).
@@ -559,6 +687,7 @@ async fn original_file(
         head,
         content_type,
         false,
+        None,
         move |n| tracker.touch_media(n),
     )
     .await;
@@ -1858,11 +1987,12 @@ async fn start_for_viewer(
                 crate::plans::probe_source_by(&state, &source, Some(answer_by)).await
             }
         } else {
-            crate::plans::probe_source(&state, &source).await
+            crate::plans::probe_source_for_watch(&state, &source, start_secs <= 0.5).await
         };
         if let (Some(requirements), Some(probe)) = (&automatic_tracks, &probed)
             && requirements.conflicts(&state, &source, &probe.facts).await
         {
+            state.watch.discard_probed_span(&source.source_id);
             skipped_language_conflict = true;
             if relayed {
                 break;
@@ -1925,6 +2055,9 @@ async fn start_for_viewer(
             winner = Some(candidate_plan);
             break;
         }
+        state
+            .watch
+            .discard_probed_span(&candidate_plan.source.source_id);
         let upgrades_to_ffmpeg_missing = fallback_handoff.as_ref().is_some_and(|prev| {
             prev.plan.handoff_reason != Some(velvet_proto::HandoffReason::FfmpegMissing)
                 && candidate_plan.plan.handoff_reason
@@ -2003,6 +2136,7 @@ async fn start_for_viewer(
     // A defect can be reported while probing this file or trying another
     // browser lane. Recheck the actual winner before creating a session.
     if let Err(err) = chosen.admission.check(&state).await {
+        state.watch.discard_probed_span(&source.source_id);
         return err.into_response();
     }
     // Commit the debrid lease BEFORE publishing the session so eviction or shutdown can never miss it.
@@ -2058,13 +2192,19 @@ async fn start_for_viewer(
     };
     session.set_sync_peer(sync_peer);
     state.watch.spawn_reaper();
-    state
-        .watch
-        .preignite(&session, screen_prefers_mse_stream(&request.screen));
+    let prefer_stream = screen_prefers_mse_stream(&request.screen);
+    state.watch.preignite(&session, prefer_stream);
     if let Some(guard) = idem_guard {
         guard.finish(session.sid.clone());
     }
-    Json(session.wire()).into_response()
+    let wire = session.wire();
+    if accepts_framed_watch_stream(&headers)
+        && prefer_stream
+        && matches!(session.lane(), Lane::Remux { .. })
+    {
+        return framed_watch_stream_response(&state, &session, &wire);
+    }
+    Json(wire).into_response()
 }
 
 async fn session_info(
@@ -2258,6 +2398,8 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
                     };
                     // ffmpeg's reads are not viewer consumption: no idle renewal here.
                     let head = method == Method::HEAD;
+                    let superseded = (!head && service.tuning().fast_ffmpeg_probe)
+                        .then(|| session.begin_loopback_read());
                     let grace_after_probed = session.start_secs() > 0.5;
                     let response = proxy::relay_cached(
                         proxy::RelayCtx {
@@ -2270,6 +2412,7 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
                         head,
                         "application/octet-stream",
                         grace_after_probed,
+                        superseded,
                         |_| {},
                     )
                     .await;

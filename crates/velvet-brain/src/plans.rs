@@ -459,7 +459,17 @@ pub(crate) async fn probe_source(
     state: &BrainState,
     source: &SourceRecord,
 ) -> Option<Arc<ProbedSource>> {
-    probe_source_by(state, source, None).await
+    probe_source_opts(state, source, None, false).await
+}
+
+/// [`probe_source`] for cold Watch Here starts: optionally keeps the byte-0 probe HTTP
+/// response open and hands it straight into a live `WatchSpan` (`allow_fused_span = true`).
+pub(crate) async fn probe_source_for_watch(
+    state: &BrainState,
+    source: &SourceRecord,
+    allow_fused_span: bool,
+) -> Option<Arc<ProbedSource>> {
+    probe_source_opts(state, source, None, allow_fused_span).await
 }
 
 /// [`probe_source`], for a caller that has to answer by `wait_until`. Only
@@ -471,6 +481,22 @@ pub(crate) async fn probe_source_by(
     source: &SourceRecord,
     wait_until: Option<tokio::time::Instant>,
 ) -> Option<Arc<ProbedSource>> {
+    probe_source_opts(state, source, wait_until, false).await
+}
+
+fn looks_like_mp4_filename(name: Option<&str>) -> bool {
+    let Some(name) = name else { return false };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".mp4") || lower.ends_with(".m4v") || lower.ends_with(".mov")
+}
+
+async fn probe_source_opts(
+    state: &BrainState,
+    source: &SourceRecord,
+    wait_until: Option<tokio::time::Instant>,
+    allow_fused_span: bool,
+) -> Option<Arc<ProbedSource>> {
+    let mut http_content_key = None;
     let (facts, cue_index, cache) = match source.origin() {
         SourceOrigin::Adapter {
             source: adapter,
@@ -506,17 +532,60 @@ pub(crate) async fn probe_source_by(
             if let Some(cached) = state.watch.probed(&source.source_id) {
                 return Some(cached);
             }
-            let (report, cues, sparse) = state
+            if let Some((cached, cached_bytes)) =
+                state.watch.probed_by_content(url, source.size_bytes)
+            {
+                if let Some(bytes) = cached_bytes {
+                    state
+                        .watch
+                        .remember_probed_bytes_arc(&source.source_id, bytes);
+                }
+                return Some(cached);
+            }
+            let tuning = state.watch.tuning();
+            let is_mp4_hint = looks_like_mp4_filename(source.filename.as_deref());
+            let stream_len = if allow_fused_span && tuning.fuse_probe_span {
+                Some(if is_mp4_hint {
+                    crate::watch::proxy::WATCH_DIRECT_PREFETCH_LEN
+                } else {
+                    2 * 1024 * 1024
+                })
+            } else {
+                None
+            };
+            let speculative_tail_size = if tuning.parallel_mkv_tail_probe && !is_mp4_hint {
+                source.size_bytes
+            } else {
+                None
+            };
+            let opts = crate::preflight::WatchProbeOpts {
+                stream_len,
+                stream_client: stream_len.map(|_| state.watch.client().clone()),
+                shutdown: stream_len.map(|_| state.watch.shutdown_rx()),
+                speculative_tail_size,
+            };
+            let (report, cues, sparse, live_span) = state
                 .preflight
                 .prober()
-                .probe_for_watch(url, headers, PROBE_BUDGET)
+                .probe_for_watch(url, headers, PROBE_BUDGET, opts)
                 .await
                 .ok()?;
-            state.watch.remember_probed_bytes(&source.source_id, sparse);
+            let sparse_arc = Arc::new(sparse);
+            state
+                .watch
+                .remember_probed_bytes_arc(&source.source_id, sparse_arc.clone());
+            if let Some(span) = live_span {
+                state.watch.remember_probed_span(&source.source_id, span);
+            }
             let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
             let cue_index = cues.map(|read| Arc::new(read.index));
             let cache =
                 report.facts.cues != crate::preflight::CuesState::Present || cue_index.is_some();
+            http_content_key = Some((
+                url,
+                source.size_bytes.or(report.facts.size_bytes),
+                Some(sparse_arc),
+            ));
             (facts, cue_index, cache)
         }
     };
@@ -529,11 +598,17 @@ pub(crate) async fn probe_source_by(
         keyframes_ms,
         cue_index,
     };
-    Some(if cache {
+    let stored = if cache {
         state.watch.remember_probe(&source.source_id, probed)
     } else {
         Arc::new(probed)
-    })
+    };
+    if cache && let Some((url, size_bytes, sparse_arc)) = http_content_key {
+        state
+            .watch
+            .remember_probed_content(url, size_bytes, stored.clone(), sparse_arc);
+    }
+    Some(stored)
 }
 
 async fn probe_remembered_adapter(
@@ -1210,6 +1285,7 @@ pub(crate) async fn commit_plan(
 ) -> Response {
     let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
     let sync_peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
+    let wants_framed_stream = crate::watch::routes::accepts_framed_watch_stream(&headers);
     let commit = body.map(|Json(b)| b).unwrap_or_default();
     let record = match readable_plan(&state, &principal, &plan_id).await {
         Ok((_, record)) => record,
@@ -1231,7 +1307,16 @@ pub(crate) async fn commit_plan(
     let task = tokio::spawn({
         let state = state.clone();
         velvet_db::viewer::scope(crate::profiles::viewer_for(&record.audience), async move {
-            commit_and_dispatch(&state, principal, sync_peer, plan_id, commit, record).await
+            commit_and_dispatch(
+                &state,
+                principal,
+                sync_peer,
+                plan_id,
+                commit,
+                record,
+                wants_framed_stream,
+            )
+            .await
         })
     });
     match task.await {
@@ -1275,6 +1360,7 @@ async fn commit_and_dispatch(
     plan_id: String,
     commit: CommitRequest,
     record: PlanRecord,
+    wants_framed_stream: bool,
 ) -> Response {
     // One commit at a time per TV: a second plan for the same room re-checks it only once
     // the first one's dispatch settled (so two plans made on one snapshot never both act).
@@ -1339,6 +1425,17 @@ async fn commit_and_dispatch(
         Ok(CommitDecision::Committed(plan)) => {
             let response = dispatch(state, &principal, sync_peer, &plan, record).await;
             drop(guard);
+            if wants_framed_stream
+                && response.state == CommitState::Confirmed
+                && let Some(watch_wire) = &response.watch
+                && watch_wire.stream_url.is_some()
+                && let Some(session) = state.watch.session(&watch_wire.sid)
+                && matches!(session.lane(), Lane::Remux { .. })
+            {
+                return crate::watch::routes::framed_watch_stream_response(
+                    state, &session, &response,
+                );
+            }
             Json(response).into_response()
         }
         Ok(CommitDecision::Replay(plan)) => {

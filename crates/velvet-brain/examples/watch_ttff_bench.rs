@@ -26,8 +26,8 @@ use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 use velvet_brain::BrainState;
 use velvet_brain::config::BrainConfig;
-use velvet_brain::watch::SourceRecord;
 use velvet_brain::watch::proxy::{self, ByteRange};
+use velvet_brain::watch::{SourceRecord, WatchTuning};
 use velvet_plugins::SecretConfig;
 use velvet_proto::{
     DeviceProfile, MediaKind, NowPlayingState, ParsedRelease, RemoteEvent, StreamCandidate,
@@ -35,6 +35,42 @@ use velvet_proto::{
 
 const FIXTURE_VERSION: &str = "v1";
 const CHUNK_SIZE: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BenchArm {
+    R2,
+    TeamB,
+    TeamA,
+    Combined,
+}
+
+impl BenchArm {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::R2 => "r2",
+            Self::TeamB => "team-b",
+            Self::TeamA => "team-a",
+            Self::Combined => "combined",
+        }
+    }
+
+    fn tuning(self) -> WatchTuning {
+        match self {
+            Self::R2 => WatchTuning::r2_baseline(),
+            Self::TeamB => WatchTuning::team_b(),
+            Self::TeamA => WatchTuning::team_a(),
+            Self::Combined => WatchTuning::default(),
+        }
+    }
+
+    fn uses_inline_stream(self) -> bool {
+        matches!(self, Self::TeamA | Self::Combined)
+    }
+
+    fn uses_ios_mms_extra(self) -> bool {
+        matches!(self, Self::TeamA | Self::Combined)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct BenchConfig {
@@ -45,6 +81,7 @@ struct BenchConfig {
     parallel_mse_fetch: bool,
     reuse_catch_plan: bool,
     use_stream_fmp4: bool,
+    arm: BenchArm,
     json_out: bool,
 }
 
@@ -58,6 +95,7 @@ impl Default for BenchConfig {
             parallel_mse_fetch: false,
             reuse_catch_plan: false,
             use_stream_fmp4: false,
+            arm: BenchArm::Combined,
             json_out: false,
         }
     }
@@ -91,6 +129,16 @@ fn parse_args() -> BenchConfig {
             "--parallel-mse" => cfg.parallel_mse_fetch = true,
             "--reuse-catch-plan" => cfg.reuse_catch_plan = true,
             "--stream-fmp4" => cfg.use_stream_fmp4 = true,
+            "--arm" => {
+                if let Some(v) = args.next() {
+                    cfg.arm = match v.as_str() {
+                        "r2" => BenchArm::R2,
+                        "team-b" | "b" => BenchArm::TeamB,
+                        "team-a" | "a" => BenchArm::TeamA,
+                        _ => BenchArm::Combined,
+                    };
+                }
+            }
             "--json" => cfg.json_out = true,
             _ => {}
         }
@@ -577,6 +625,25 @@ fn ios_safari_screen() -> Value {
     })
 }
 
+fn ios_safari_mms_screen() -> Value {
+    json!({
+        "device_class": "browser",
+        "form": "phone",
+        "native_hls": true,
+        "mse": true,
+        "prefer_native_hls": false,
+        "apple": true,
+        "hevc": true,
+        "hevc_10": true,
+        "av1": false,
+        "av1_10": false,
+        "hdr_display": true,
+        "audio_decode": ["aac", "ac3", "eac3"],
+        "containers": ["mp4", "hls_fmp4"],
+        "max_height": 1170
+    })
+}
+
 fn candidate_for(
     id: &str,
     url: &str,
@@ -704,30 +771,20 @@ async fn http_get_bytes(client: &reqwest::Client, url: &str, cfg: BenchConfig) -
     resp.bytes().await.unwrap().len()
 }
 
-/// Read `/stream.mp4` until a complete `[ftyp+moov]` init AND the first complete
-/// `[moof+mdat]` IDR fragment have arrived, returning `(init_ms, first_frag_ms, init_bytes, frag_bytes)`.
-async fn http_stream_first_fragment(
-    client: &reqwest::Client,
-    url: &str,
-    cfg: BenchConfig,
+/// Read an ISO-BMFF fragment stream (starting with any leftover bytes already read) until
+/// `[ftyp+moov]` AND the first complete `[moof+mdat]` arrive.
+async fn read_bmff_first_fragment(
+    mut resp: reqwest::Response,
+    mut buf: Vec<u8>,
+    t_base: Instant,
 ) -> (f64, f64, usize, usize) {
-    let t0 = Instant::now();
-    client_rtt(cfg).await;
-    let mut resp = client.get(url).send().await.unwrap();
-    assert!(
-        resp.status().is_success(),
-        "GET {url} failed: {}",
-        resp.status()
-    );
-    let mut buf = Vec::<u8>::with_capacity(256 * 1024);
     let mut saw_moov = false;
     let mut saw_moof = false;
     let mut init_ms = 0.0;
     let mut init_bytes = 0usize;
     let mut frag_bytes = 0usize;
 
-    while let Some(chunk) = resp.chunk().await.unwrap() {
-        buf.extend_from_slice(&chunk);
+    loop {
         let mut off = 0usize;
         while buf.len().saturating_sub(off) >= 8 {
             let size32 = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
@@ -757,14 +814,14 @@ async fn http_stream_first_fragment(
                 init_bytes += box_len;
                 if &fourcc == b"moov" {
                     saw_moov = true;
-                    init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    init_ms = t_base.elapsed().as_secs_f64() * 1000.0;
                 }
             } else {
                 frag_bytes += box_len;
                 if &fourcc == b"moof" {
                     saw_moof = true;
                 } else if &fourcc == b"mdat" && saw_moof {
-                    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let total_ms = t_base.elapsed().as_secs_f64() * 1000.0;
                     return (init_ms, total_ms - init_ms, init_bytes, frag_bytes);
                 }
             }
@@ -772,8 +829,63 @@ async fn http_stream_first_fragment(
         if off > 0 {
             buf.drain(..off);
         }
+        let Some(chunk) = resp.chunk().await.unwrap() else {
+            panic!("stream ended before first moof+mdat fragment arrived");
+        };
+        buf.extend_from_slice(&chunk);
     }
-    panic!("stream ended before first moof+mdat fragment arrived");
+}
+
+/// Read a single-RTT inline framed `application/vnd.velvet.watch-stream` response:
+/// `[u32 BE json_len][b"vlvt"][JSON]` followed by `[ftyp+moov][moof+mdat]`.
+async fn read_framed_watch_stream(
+    mut resp: reqwest::Response,
+    t0: Instant,
+) -> (Value, f64, f64, f64, usize, usize) {
+    let mut buf = Vec::<u8>::with_capacity(256 * 1024);
+    while buf.len() < 8 {
+        let chunk = resp
+            .chunk()
+            .await
+            .unwrap()
+            .expect("framed stream ended before header");
+        buf.extend_from_slice(&chunk);
+    }
+    let json_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    assert_eq!(&buf[4..8], b"vlvt", "bad watch stream frame magic");
+    while buf.len() < 8 + json_len {
+        let chunk = resp
+            .chunk()
+            .await
+            .unwrap()
+            .expect("framed stream ended before json");
+        buf.extend_from_slice(&chunk);
+    }
+    let payload: Value = serde_json::from_slice(&buf[8..8 + json_len]).unwrap();
+    let ctrl_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let leftover = buf.split_off(8 + json_len);
+    let t_media = Instant::now();
+    let (init_ms, seg_ms, init_bytes, frag_bytes) =
+        read_bmff_first_fragment(resp, leftover, t_media).await;
+    (payload, ctrl_ms, init_ms, seg_ms, init_bytes, frag_bytes)
+}
+
+/// Read `/stream.mp4` until a complete `[ftyp+moov]` init AND the first complete
+/// `[moof+mdat]` IDR fragment have arrived, returning `(init_ms, first_frag_ms, init_bytes, frag_bytes)`.
+async fn http_stream_first_fragment(
+    client: &reqwest::Client,
+    url: &str,
+    cfg: BenchConfig,
+) -> (f64, f64, usize, usize) {
+    let t0 = Instant::now();
+    client_rtt(cfg).await;
+    let resp = client.get(url).send().await.unwrap();
+    assert!(
+        resp.status().is_success(),
+        "GET {url} failed: {}",
+        resp.status()
+    );
+    read_bmff_first_fragment(resp, Vec::with_capacity(256 * 1024), t0).await
 }
 
 #[derive(Clone, Debug)]
@@ -807,6 +919,7 @@ async fn run_direct_watch_mse(
     start_secs: f64,
 ) -> RunSample {
     let (base, state, dir) = start_brain().await;
+    state.watch.set_tuning(cfg.arm.tuning());
     let client = reqwest::Client::new();
     let size = std::fs::metadata(fixture_dir.join(filename)).unwrap().len();
     let url = format!("{cdn_base}/{filename}");
@@ -827,22 +940,59 @@ async fn run_direct_watch_mse(
 
     // 1. POST /api/v1/watch
     client_rtt(cfg).await;
-    let resp = client
-        .post(format!("{base}/api/v1/watch"))
-        .json(&json!({
-            "media": { "media_id": media_id, "stream_id": stream_id, "title": "Bench Film" },
-            "screen": chrome_screen(),
-            "start_secs": start_secs,
-            "idempotency_key": Uuid::new_v4().to_string(),
-        }))
-        .send()
-        .await
-        .unwrap();
+    let mut req = client.post(format!("{base}/api/v1/watch")).json(&json!({
+        "media": { "media_id": media_id, "stream_id": stream_id, "title": "Bench Film" },
+        "screen": chrome_screen(),
+        "start_secs": start_secs,
+        "idempotency_key": Uuid::new_v4().to_string(),
+    }));
+    if cfg.use_stream_fmp4 && cfg.arm.uses_inline_stream() {
+        req = req.header(
+            header::ACCEPT,
+            "application/vnd.velvet.watch-stream, application/json",
+        );
+    }
+    let resp = req.send().await.unwrap();
     assert!(
         resp.status().is_success(),
         "watch start failed: {}",
         resp.status()
     );
+    let is_framed = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("application/vnd.velvet.watch-stream"));
+    if is_framed {
+        let (session, ctrl_ms, init_ms, seg_ms, init_bytes, frag_bytes) =
+            read_framed_watch_stream(resp, t0).await;
+        let ttff_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let sid = session["sid"].as_str().unwrap().to_string();
+        let lane = format!(
+            "{}/{}+inline",
+            session["lane"].as_str().unwrap_or("?"),
+            session["playlist"].as_str().unwrap_or("-")
+        );
+        let (cdn_reqs, cdn_bytes) = cdn_stats.snapshot();
+        end_session(&client, &base, &sid).await;
+        state.watch.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        return RunSample {
+            ttff_ms,
+            control_ms: ctrl_ms,
+            playlist_ms: 0.0,
+            init_ms,
+            seg_ms,
+            extra_ms: 0.0,
+            cdn_reqs,
+            cdn_kib: cdn_bytes / 1024,
+            lane,
+            notes: format!(
+                "1rtt-inline init={init_bytes}B frag0={}KiB",
+                frag_bytes / 1024
+            ),
+        };
+    }
     let session: Value = resp.json().await.unwrap();
     let t_control = t0.elapsed();
 
@@ -967,6 +1117,7 @@ async fn run_direct_watch_mse(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_catch_mid_movie(
     cfg: BenchConfig,
     cdn_base: &str,
@@ -974,9 +1125,11 @@ async fn run_catch_mid_movie(
     fixture_dir: &Path,
     filename: &str,
     ios_safari: bool,
+    ios_mms: bool,
     tv_pos_secs: f64,
 ) -> RunSample {
     let (base, state, dir) = start_brain().await;
+    state.watch.set_tuning(cfg.arm.tuning());
     let client = reqwest::Client::new();
     let size = std::fs::metadata(fixture_dir.join(filename)).unwrap().len();
     let url = format!("{cdn_base}/{filename}");
@@ -1029,7 +1182,9 @@ async fn run_catch_mid_movie(
         },
     );
 
-    let screen = if ios_safari {
+    let screen = if ios_mms {
+        ios_safari_mms_screen()
+    } else if ios_safari {
         ios_safari_screen()
     } else {
         chrome_screen()
@@ -1085,15 +1240,59 @@ async fn run_catch_mid_movie(
     } else {
         json!({ "idempotency_key": key })
     };
-    let commit: Value = client
+    let mut commit_req = client
         .post(format!("{base}/api/v1/plans/{plan_id}/commit"))
-        .json(&commit_body)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .json(&commit_body);
+    if (!ios_safari || ios_mms) && cfg.use_stream_fmp4 && cfg.arm.uses_inline_stream() {
+        commit_req = commit_req.header(
+            header::ACCEPT,
+            "application/vnd.velvet.watch-stream, application/json",
+        );
+    }
+    let commit_resp = commit_req.send().await.unwrap();
+    assert!(
+        commit_resp.status().is_success(),
+        "commit failed: {}",
+        commit_resp.status()
+    );
+    let is_framed = commit_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("application/vnd.velvet.watch-stream"));
+    if is_framed {
+        let (commit, ctrl_ms, init_ms, seg_ms, init_bytes, frag_bytes) =
+            read_framed_watch_stream(commit_resp, t0).await;
+        let ttff_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let session = &commit["watch"];
+        let sid = session["sid"].as_str().unwrap().to_string();
+        let start_secs = session["start_secs"].as_f64().unwrap_or(0.0);
+        let lane = format!(
+            "{}/{}+inline",
+            session["lane"].as_str().unwrap_or("?"),
+            session["playlist"].as_str().unwrap_or("-")
+        );
+        let (cdn_reqs, cdn_bytes) = cdn_stats.snapshot();
+        end_session(&client, &base, &sid).await;
+        state.watch.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        return RunSample {
+            ttff_ms,
+            control_ms: ctrl_ms,
+            playlist_ms: 0.0,
+            init_ms,
+            seg_ms,
+            extra_ms: 0.0,
+            cdn_reqs,
+            cdn_kib: cdn_bytes / 1024,
+            lane,
+            notes: format!(
+                "1rtt-inline@{start_secs:.0}s init={init_bytes}B frag0={}KiB",
+                frag_bytes / 1024
+            ),
+        };
+    }
+    let commit: Value = commit_resp.json().await.unwrap();
     let t_control = t0.elapsed();
 
     let session = &commit["watch"];
@@ -1106,7 +1305,7 @@ async fn run_catch_mid_movie(
     );
     let media_url = format!("{base}{}", session["url"].as_str().unwrap());
 
-    if !ios_safari
+    if (!ios_safari || ios_mms)
         && cfg.use_stream_fmp4
         && let Some(stream_rel) = session["stream_url"].as_str()
     {
@@ -1292,6 +1491,7 @@ async fn main() {
                         &fixtures.dir,
                         &fixtures.mkv_2s_gop,
                         true,
+                        false,
                         35.0,
                     )
                     .await,
@@ -1309,6 +1509,7 @@ async fn main() {
                         &cdn_stats,
                         &fixtures.dir,
                         &fixtures.mkv_2s_gop,
+                        false,
                         false,
                         35.0,
                     )
@@ -1360,13 +1561,15 @@ async fn main() {
 
     if !cfg.json_out {
         println!(
-            "=== Velvet Mobile Watch Here TTFF Benchmark (runs={}, WAN={}ms/{}Mbps, client_rtt={}ms, parallel_mse={}, reuse_plan={}) ===",
+            "=== Velvet Mobile Watch Here TTFF Benchmark (arm={}, runs={}, WAN={}ms/{}Mbps, client_rtt={}ms, parallel_mse={}, reuse_plan={}, stream_fmp4={}) ===",
+            cfg.arm.as_str(),
             cfg.runs,
             cfg.wan_ttfb_ms,
             cfg.wan_mbps,
             cfg.client_rtt_ms,
             cfg.parallel_mse_fetch,
-            cfg.reuse_catch_plan
+            cfg.reuse_catch_plan,
+            cfg.use_stream_fmp4
         );
         println!(
             "{:<24} {:>8} {:>8} {:>7} {:>8} {:>8} {:>8} {:>5} {:>7}  Notes",
@@ -1422,18 +1625,69 @@ async fn main() {
         (medians.iter().map(|v| v.max(1.0).ln()).sum::<f64>() / medians.len() as f64).exp();
     let sum_ms: f64 = medians.iter().sum();
 
+    let ios_mms_sample = if cfg.arm.uses_ios_mms_extra() && cfg.use_stream_fmp4 {
+        let mut v = Vec::new();
+        for _ in 0..cfg.runs {
+            v.push(
+                run_catch_mid_movie(
+                    cfg,
+                    &cdn_base,
+                    &cdn_stats,
+                    &fixtures.dir,
+                    &fixtures.mkv_2s_gop,
+                    true,
+                    true,
+                    35.0,
+                )
+                .await,
+            );
+        }
+        Some(median_sample(v))
+    } else {
+        None
+    };
+
     if cfg.json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
+                "arm": cfg.arm.as_str(),
                 "geomean_ttff_ms": geomean,
                 "sum_ttff_ms": sum_ms,
                 "scenarios": json_rows,
+                "ios_mms_ttff_ms": ios_mms_sample.as_ref().map(|s| s.ttff_ms),
             }))
             .unwrap()
         );
     } else {
         println!("{}", "-".repeat(120));
-        println!("Composite Geometric Mean TTFF: {geomean:.1} ms  |  Sum: {sum_ms:.1} ms");
+        println!(
+            "Composite Geometric Mean TTFF (S1-S6, legacy iOS HLS): {geomean:.1} ms  |  Sum: {sum_ms:.1} ms"
+        );
+        if let Some(mms) = ios_mms_sample {
+            println!(
+                "{:<24} {:>8.1} {:>8.1} {:>7.1} {:>8.1} {:>8.1} {:>8.1} {:>5} {:>7}  [{}] {}",
+                "S3b_ios17_mms_catch",
+                mms.ttff_ms,
+                mms.control_ms,
+                mms.playlist_ms,
+                mms.init_ms,
+                mms.seg_ms,
+                mms.extra_ms,
+                mms.cdn_reqs,
+                mms.cdn_kib,
+                mms.lane,
+                mms.notes
+            );
+            let mut mms_medians = medians.clone();
+            mms_medians[2] = mms.ttff_ms;
+            let mms_geomean = (mms_medians.iter().map(|v| v.max(1.0).ln()).sum::<f64>()
+                / mms_medians.len() as f64)
+                .exp();
+            let mms_sum: f64 = mms_medians.iter().sum();
+            println!(
+                "Composite Geometric Mean TTFF (S1-S6, iOS 17.1+ MMS): {mms_geomean:.1} ms  |  Sum: {mms_sum:.1} ms"
+            );
+        }
     }
 }

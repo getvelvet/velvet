@@ -122,6 +122,12 @@ pub struct RemuxArgs {
     /// binary (FFmpeg 6.1+). When false (e.g. Debian Bookworm FFmpeg 5.1), omit both flags
     /// so startup bursts immediately while the loopback relay enforces closed-loop pacing.
     pub pace_readrate: bool,
+    /// Cap `ffmpeg`'s pre-seek `avformat_find_stream_info` pass (`-probesize 32768
+    /// -analyzeduration 50000 -fpsprobesize 0`) when the brain already parsed container & track
+    /// metadata, keeping startup reads inside the 64 KiB probed RAM head.
+    pub fast_probe: bool,
+    /// Target fragment duration in microseconds for `remux_stream_argv` (e.g. `80_000` = 80 ms).
+    pub stream_frag_duration_us: u32,
     /// `-rw_timeout`: [`RW_TIMEOUT`], or [`ADDON_RW_TIMEOUT`] for a relayed addon stream.
     pub rw_timeout: Duration,
 }
@@ -167,6 +173,16 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
             "2".into(),
             "-readrate_initial_burst".into(),
             "36".into(),
+        ]);
+    }
+    if args.fast_probe {
+        argv.extend([
+            "-probesize".into(),
+            "32768".into(),
+            "-analyzeduration".into(),
+            "50000".into(),
+            "-fpsprobesize".into(),
+            "0".into(),
         ]);
     }
     if let Some(seek) = args.seek_secs.filter(|s| *s > 0.0) {
@@ -291,6 +307,16 @@ pub fn remux_stream_argv(args: &RemuxArgs) -> Vec<String> {
             "36".into(),
         ]);
     }
+    if args.fast_probe {
+        argv.extend([
+            "-probesize".into(),
+            "32768".into(),
+            "-analyzeduration".into(),
+            "50000".into(),
+            "-fpsprobesize".into(),
+            "0".into(),
+        ]);
+    }
     if let Some(seek) = args.seek_secs.filter(|s| *s > 0.0) {
         argv.extend([
             "-noaccurate_seek".into(),
@@ -352,23 +378,20 @@ pub fn remux_stream_argv(args: &RemuxArgs) -> Vec<String> {
     } else {
         argv.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
     }
-    argv.extend(
-        [
-            "-max_muxing_queue_size",
-            "2048",
-            "-f",
-            "mp4",
-            "-movflags",
-            "+delay_moov+default_base_moof+frag_keyframe+frag_discont",
-            "-frag_duration",
-            "200000",
-            "-flush_packets",
-            "1",
-            "pipe:1",
-        ]
-        .iter()
-        .map(|s| (*s).to_string()),
-    );
+    let frag_us = args.stream_frag_duration_us.max(40_000).to_string();
+    argv.extend([
+        "-max_muxing_queue_size".into(),
+        "2048".into(),
+        "-f".into(),
+        "mp4".into(),
+        "-movflags".into(),
+        "+delay_moov+default_base_moof+frag_keyframe+frag_discont".into(),
+        "-frag_duration".into(),
+        frag_us,
+        "-flush_packets".into(),
+        "1".into(),
+        "pipe:1".into(),
+    ]);
     argv
 }
 
@@ -387,6 +410,19 @@ impl Supervised {
     /// Exited already?
     pub fn exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    /// Wait up to `grace` for an exiting child to finish and report whether it succeeded,
+    /// terminating and reaping it if it hangs past `grace`.
+    pub async fn wait_exit_ok(mut self, grace: Duration) -> bool {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return status.success();
+        }
+        if let Ok(Ok(status)) = tokio::time::timeout(grace, self.child.wait()).await {
+            return status.success();
+        }
+        self.terminate().await;
+        false
     }
 
     /// `SIGTERM`, [`TERM_GRACE`], `SIGKILL`, `wait` — always reaped. (Off Unix there is
@@ -504,6 +540,8 @@ mod tests {
             playlist: PlaylistKind::Vod,
             out_dir: PathBuf::from("/data/watch/s1/gen-2"),
             pace_readrate: true,
+            fast_probe: true,
+            stream_frag_duration_us: 80_000,
             rw_timeout: RW_TIMEOUT,
         }
     }
@@ -623,7 +661,8 @@ mod tests {
             "-bsf:v filter_units=remove_types=62|63",
             "-f mp4",
             "-movflags +delay_moov+default_base_moof+frag_keyframe+frag_discont",
-            "-frag_duration 200000",
+            "-frag_duration 80000",
+            "-probesize 32768 -analyzeduration 50000 -fpsprobesize 0",
             "-flush_packets 1",
             "pipe:1",
         ] {

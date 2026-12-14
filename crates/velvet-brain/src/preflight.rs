@@ -69,8 +69,26 @@ const PROBE_FALLBACK: Duration = Duration::from_millis(1500);
 const MAX_DEFERRED_PROBES: usize = 32;
 /// OpenSubtitles hashes need distinct head and tail windows.
 const OS_HASH_MIN_SIZE: u64 = 128 * 1024;
+/// Bounded tail window fetched concurrently with the head probe for known-size MKVs so
+/// trailing `Cues` land in the same WAN RTT as `Info`/`Tracks`.
+const SPECULATIVE_TAIL_LEN: u64 = 16 * 1024;
 /// Header names a debrid resolve may ask us to forward on a probe.
 const FORWARDED_HEADERS: &[&str] = &["authorization", "cookie", "referer", "user-agent"];
+
+/// Optional fast-path parameters for [`Prober::probe_for_watch`].
+#[derive(Default)]
+pub(crate) struct WatchProbeOpts {
+    /// When `Some(len)`, keep the byte-0 probe HTTP response open for up to `len` bytes and
+    /// hand the live stream straight into a [`crate::watch::proxy::WatchSpan`] (zero 2nd TTFB).
+    pub stream_len: Option<u64>,
+    /// Client without a short total-body timeout to use when `stream_len` is `Some`.
+    pub stream_client: Option<reqwest::Client>,
+    /// Brain shutdown signal forwarded to any spawned live `WatchSpan`.
+    pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    /// When `Some(total_size)` for a known-size MKV candidate, fire a bounded tail fetch
+    /// concurrently with the byte-0 head fetch so trailing `Cues` resolve in 1 WAN RTT.
+    pub speculative_tail_size: Option<u64>,
+}
 
 /// What one probe learned.
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +126,15 @@ struct RangeReply {
     /// The server honoured `Range` (206). A 200 reply is only a prefix.
     partial: bool,
     validator: Option<String>,
+    /// Final URL after any redirects (pinned for subsequent windows in the same probe).
+    final_url: Option<String>,
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(ua), Ok(ub)) => ua.origin() == ub.origin(),
+        _ => false,
+    }
 }
 
 impl RangeReply {
@@ -227,9 +254,17 @@ impl Prober {
     /// Probe one stream URL. Errors are expected (unsupported containers,
     /// slow CDNs, servers that ignore `Range`) and never reach the viewer.
     pub async fn probe(&self, url: &str, headers: &[(String, String)]) -> Result<ProbeReport> {
-        self.probe_inner(url, headers, self.budget, false, false, true)
-            .await
-            .map(|(report, _, _)| report)
+        self.probe_inner(
+            url,
+            headers,
+            self.budget,
+            false,
+            false,
+            true,
+            WatchProbeOpts::default(),
+        )
+        .await
+        .map(|(report, _, _, _)| report)
     }
 
     #[allow(dead_code)]
@@ -239,24 +274,40 @@ impl Prober {
         headers: &[(String, String)],
         budget: Duration,
     ) -> Result<(ProbeReport, Option<CueRead>)> {
-        self.probe_inner(url, headers, budget, true, false, true)
-            .await
-            .map(|(report, cues, _)| (report, cues))
+        self.probe_inner(
+            url,
+            headers,
+            budget,
+            true,
+            false,
+            true,
+            WatchProbeOpts::default(),
+        )
+        .await
+        .map(|(report, cues, _, _)| (report, cues))
     }
 
     /// Watch Here probe: skips the unused OpenSubtitles tail hash fetch, widens standalone
-    /// Matroska `Cues` header reads into a single RTT, and retains the fetched `SparseBytes`
-    /// (head + `Cues`) so the Watch Here loopback/direct relay can serve them from RAM.
+    /// Matroska `Cues` header reads into a single RTT, optionally fuses the byte-0 response
+    /// directly into a live `WatchSpan`, optionally fetches a bounded MKV tail concurrently,
+    /// and retains the fetched `SparseBytes` (head + `Cues`) in RAM.
     pub(crate) async fn probe_for_watch(
         &self,
         url: &str,
         headers: &[(String, String)],
         budget: Duration,
-    ) -> Result<(ProbeReport, Option<CueRead>, SparseBytes)> {
-        self.probe_inner(url, headers, budget, true, false, false)
+        opts: WatchProbeOpts,
+    ) -> Result<(
+        ProbeReport,
+        Option<CueRead>,
+        SparseBytes,
+        Option<Arc<crate::watch::proxy::WatchSpan>>,
+    )> {
+        self.probe_inner(url, headers, budget, true, false, false, opts)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn probe_inner(
         &self,
         url: &str,
@@ -265,7 +316,13 @@ impl Prober {
         include_cues: bool,
         background: bool,
         include_os_hash: bool,
-    ) -> Result<(ProbeReport, Option<CueRead>, SparseBytes)> {
+        opts: WatchProbeOpts,
+    ) -> Result<(
+        ProbeReport,
+        Option<CueRead>,
+        SparseBytes,
+        Option<Arc<crate::watch::proxy::WatchSpan>>,
+    )> {
         let started = Instant::now();
         let deadline = started + budget;
         if !self.allow_private {
@@ -284,7 +341,49 @@ impl Prober {
                 .context("preflight closed")?
         };
 
-        let head = self.fetch(url, headers, 0, HEAD_WINDOW, deadline).await?;
+        let tail_spec = opts
+            .speculative_tail_size
+            .filter(|&size| include_cues && size >= 2 * HEAD_WINDOW)
+            .map(|size| (size - SPECULATIVE_TAIL_LEN, SPECULATIVE_TAIL_LEN));
+        let (head_res, spec_tail_res) = match tail_spec {
+            Some((tail_off, tail_len)) => {
+                let (h, t) = tokio::join!(
+                    self.fetch_head_streaming(
+                        url,
+                        headers,
+                        opts.stream_len,
+                        opts.stream_client.as_ref(),
+                        opts.shutdown.clone(),
+                        deadline,
+                    ),
+                    self.fetch(url, headers, tail_off, tail_len, deadline),
+                );
+                (h, Some(t))
+            }
+            None => (
+                self.fetch_head_streaming(
+                    url,
+                    headers,
+                    opts.stream_len,
+                    opts.stream_client.as_ref(),
+                    opts.shutdown.clone(),
+                    deadline,
+                )
+                .await,
+                None,
+            ),
+        };
+        let (head, mut live_span) = head_res?;
+        // Pin any redirect destination from the head probe so subsequent range windows
+        // don't re-walk 302 addon -> debrid redirect chains. Drop custom headers if the
+        // redirect crossed origins.
+        let pinned_url = head.final_url.as_deref().unwrap_or(url);
+        let pinned_headers: &[(String, String)] = if same_origin(url, pinned_url) {
+            headers
+        } else {
+            &[]
+        };
+
         let mut sparse = SparseBytes::new(head.total);
         let partial_ok = head.partial;
         let mut validator = head.validator;
@@ -293,10 +392,20 @@ impl Prober {
         let mut windows = 1;
 
         let container = sniff(sparse.available_from(0));
+        if let Some(Ok(tail_reply)) = spec_tail_res
+            && container == Container::Mkv
+            && tail_reply.consistent_with(total, &mut validator)
+        {
+            sparse.insert(tail_reply.offset, tail_reply.bytes);
+            windows += 1;
+        }
         let partial = match container {
             Container::Mkv => mkv::parse_mkv_partial,
             Container::Mp4 => mp4::parse_mp4_partial,
             other => {
+                if let Some(span) = live_span.take() {
+                    span.clear();
+                }
                 let facts = ContainerFacts {
                     container: other,
                     size_bytes: total,
@@ -311,6 +420,7 @@ impl Prober {
                     },
                     None,
                     sparse,
+                    None,
                 ));
             }
         };
@@ -394,7 +504,9 @@ impl Prober {
                 };
             }
             windows += batch.ranges.len();
-            let replies = self.fetch_batch(url, headers, &batch, deadline).await;
+            let replies = self
+                .fetch_batch(pinned_url, pinned_headers, &batch, deadline)
+                .await;
             let mut fetch_error = None;
             let mut inserted_parser = false;
             for ((offset, _), reply) in batch.ranges.into_iter().zip(replies) {
@@ -441,8 +553,8 @@ impl Prober {
         facts.size_bytes = facts.size_bytes.or(total);
         let cue_read = if include_cues && partial_ok && facts.cues == CuesState::Present {
             self.read_cues_from_sparse(
-                url,
-                headers,
+                pinned_url,
+                pinned_headers,
                 deadline,
                 &mut sparse,
                 validator,
@@ -463,6 +575,7 @@ impl Prober {
             },
             cue_read,
             sparse,
+            live_span,
         ))
     }
 
@@ -656,13 +769,134 @@ impl Prober {
         if partial && bytes.len() as u64 != expected {
             bail!("range body ended after {} of {expected} bytes", bytes.len());
         }
+        let final_url = Some(response.url().as_str().to_owned());
         Ok(RangeReply {
             offset: start,
             bytes,
             total,
             partial,
             validator,
+            final_url,
         })
+    }
+
+    /// Fetch byte `0..HEAD_WINDOW` for probing, optionally issuing a larger Range request
+    /// (`stream_len`) and handing the still-open `reqwest::Response` directly into a live
+    /// [`crate::watch::proxy::WatchSpan`] once the first 64 KiB arrive.
+    async fn fetch_head_streaming(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        stream_len: Option<u64>,
+        stream_client: Option<&reqwest::Client>,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        deadline: Instant,
+    ) -> Result<(RangeReply, Option<Arc<crate::watch::proxy::WatchSpan>>)> {
+        let Some((want_len, shutdown)) = stream_len.filter(|&l| l > HEAD_WINDOW).zip(shutdown)
+        else {
+            let reply = self.fetch(url, headers, 0, HEAD_WINDOW, deadline).await?;
+            return Ok((reply, None));
+        };
+        let client = stream_client.unwrap_or(&self.http);
+        let end = want_len - 1;
+        let mut request = client
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes=0-{end}"))
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        for (name, value) in headers {
+            if FORWARDED_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+                request = request.header(name.as_str(), value.as_str());
+            }
+        }
+        let mut response = tokio::time::timeout_at(deadline, request.send())
+            .await
+            .map_err(|_| anyhow!("range request timed out"))?
+            .context("range request failed")?;
+        if response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+        {
+            bail!("encoded range responses cannot be mapped to file offsets");
+        }
+        let final_url = Some(response.url().as_str().to_owned());
+        let validator = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .or_else(|| response.headers().get(reqwest::header::LAST_MODIFIED))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let (expected_total_span, total, partial) = match response.status().as_u16() {
+            206 => {
+                let range = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range)
+                    .ok_or_else(|| anyhow!("206 without a usable Content-Range"))?;
+                if range.0 != 0 || range.1 > end {
+                    bail!("server returned bytes {}-{} for 0-{end}", range.0, range.1);
+                }
+                (range.1 - range.0 + 1, range.2, true)
+            }
+            200 => {
+                let cap = response
+                    .content_length()
+                    .map_or(want_len, |cl| cl.min(want_len));
+                (cap, response.content_length(), false)
+            }
+            status => bail!("range request returned HTTP {status}"),
+        };
+        let head_target = expected_total_span.min(HEAD_WINDOW) as usize;
+        let mut collected = Vec::with_capacity(head_target);
+        let mut hit_eof = false;
+        while collected.len() < head_target {
+            let chunk = tokio::time::timeout_at(deadline, response.chunk())
+                .await
+                .map_err(|_| anyhow!("range body timed out"))?
+                .context("range body failed")?;
+            let Some(chunk) = chunk else {
+                hit_eof = true;
+                break;
+            };
+            let room = (expected_total_span as usize).saturating_sub(collected.len());
+            if room == 0 {
+                break;
+            }
+            collected.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        if partial && hit_eof && (collected.len() as u64) < head_target as u64 {
+            bail!(
+                "range body ended after {} of {head_target} head bytes",
+                collected.len()
+            );
+        }
+        let head_bytes = collected[..collected.len().min(HEAD_WINDOW as usize)].to_vec();
+        let span = if (!hit_eof && expected_total_span > HEAD_WINDOW)
+            || collected.len() > HEAD_WINDOW as usize
+        {
+            Some(crate::watch::proxy::WatchSpan::spawn_from_live_response(
+                0,
+                expected_total_span,
+                collected,
+                response,
+                shutdown,
+            ))
+        } else {
+            None
+        };
+        Ok((
+            RangeReply {
+                offset: 0,
+                bytes: head_bytes,
+                total,
+                partial,
+                validator,
+                final_url,
+            },
+            span,
+        ))
     }
 }
 
@@ -2238,9 +2472,9 @@ impl PreflightService {
             let report = tokio::select! {
                 biased;
                 _ = signal.wait_for(|v| *v == ProbeSignal::Cancelled) => return,
-                result = prober.probe_inner(&job.url, &job.headers, prober.budget, false, true, true) => result,
+                result = prober.probe_inner(&job.url, &job.headers, prober.budget, false, true, true, WatchProbeOpts::default()) => result,
             };
-            let (report, _, _) = match report {
+            let (report, _, _, _) = match report {
                 Ok(result) => result,
                 Err(error) => {
                     tracing::debug!(%error, "preflight probe skipped");
