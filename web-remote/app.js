@@ -965,7 +965,7 @@
   // Only attach a viewer to personal Brain routes. Setup, artwork, provider URLs
   // and an already-issued Watch Here lease must never inherit a new room.
   const PERSONAL_PATH = /^\/api\/v1\/(?:home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
-  const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/(?:audience|profile))?(?:\?|$)/;
+  const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|diagnostics|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/(?:audience|profile))?(?:\?|$)/;
   const SETUP_PIN_RETRY_PATH = /^\/api\/v1\/(?:setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/profile)?(?:\?|$)/;
 
   function parseRetryAfterSecs(data, headers) {
@@ -13766,9 +13766,9 @@
       }
       lanTelemetryData = lanRes;
       seasonData = plans;
-      if (probe) diagnosticsProbed = true;
+      if (probe && !setupNeedsParentalPin()) diagnosticsProbed = true;
       if (setupToken) setupTokenPromptReason = null;
-      if (setupStatus) setupStatus.setup_unlocked = true;
+      if (setupStatus && !setupNeedsParentalPin()) setupStatus.setup_unlocked = true;
       $("diag-loading").hidden = true;
       updateBrainSubtitle(data);
       updateTokenGate();
@@ -17919,12 +17919,24 @@
       src.error = null;
     }
     resetSourceForms();
+    setupStatusReqId += 1;
     setupStatus = null;
+    diagnosticsReqId += 1;
     diagnosticsData = null;
+    diagnosticsProbed = false;
+    if (diagnosticsProbing) {
+      diagnosticsProbing = false;
+      const probeBtn = $("diag-probe");
+      if (probeBtn) {
+        probeBtn.disabled = false;
+        probeBtn.removeAttribute("aria-busy");
+      }
+      setText($("diag-probe-label"), "Run live provider checks");
+    }
+    $("diag-content")?.replaceChildren();
     if (setupSheet?.open) {
       renderInlineAlert($("setup-error"), null);
       renderInlineAlert($("diag-error"), null);
-      $("diag-content")?.replaceChildren();
       renderSetupTab();
       updateTokenGate();
       if (activeSetupTab === "diagnostics") {

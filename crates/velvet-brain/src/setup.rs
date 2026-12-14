@@ -766,6 +766,11 @@ impl DeviceAuth {
         trimmed.strip_suffix("/oauth").unwrap_or(trimmed).to_owned()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_trakt_base(&mut self, base: String) {
+        self.trakt = base;
+    }
+
     pub(crate) fn trakt_generation(&self) -> u64 {
         self.trakt_generation
             .load(std::sync::atomic::Ordering::SeqCst)

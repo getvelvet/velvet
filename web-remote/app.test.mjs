@@ -10334,3 +10334,104 @@ test("Trakt Setup card shows app credentials when missing, upgrades Client-ID-on
   const accountBlock = css.slice(css.indexOf(".slot-account {"), css.indexOf("/* ---------- Connections:"));
   assert.doesNotMatch(accountBlock, /var\(--(ink|stone|surface-2|border-subtle)\b/);
 });
+
+test("Issue #39: Diagnostics sends Guardian token when unlocked and clears cached Trakt account and in-flight replies on lock", async () => {
+  const sessionMap = new Map([["velvet.parental_token", "tok-guardian-diag"]]);
+  const sessionMock = {
+    getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+    setItem: (k, v) => sessionMap.set(k, String(v)),
+    removeItem: (k) => sessionMap.delete(k),
+  };
+  let pendingUnlockedDiag = null;
+  const diagHeaders = [];
+  const { connect, remote, node, roster } = profileFixture({
+    "POST /api/v1/profiles/lock": () => [200, { ok: true }],
+    "GET /api/v1/setup/status": (_body, _calls, init) => {
+      const unlocked = Boolean(init.headers?.["X-Velvet-Parental-Token"]);
+      return [200, {
+        brain_name: "Living Room Brain",
+        needs_setup: false,
+        setup_token_required: true,
+        setup_unlocked: unlocked,
+        slots: [
+          {
+            slot: "trakt",
+            label: "Trakt",
+            role: "scrobble",
+            configured: true,
+            signed_in: true,
+            account: unlocked ? { username: "privateuser", name: "Private User" } : null,
+          },
+        ],
+      }];
+    },
+    "GET /api/v1/diagnostics": (_body, _calls, init) => {
+      const tok = init.headers?.["X-Velvet-Parental-Token"] || null;
+      diagHeaders.push(tok);
+      const reply = {
+        version: "0.4.0",
+        brain_name: "Living Room Brain",
+        uptime_secs: 42,
+        require_auth: false,
+        needs_setup: false,
+        ranker: "v2",
+        plugins: [],
+        devices: [],
+        recent_resolves: [],
+        builtin_scrapers: true,
+        addons: [],
+        adapters: [],
+        slots: [
+          {
+            slot: "trakt",
+            label: "Trakt",
+            role: "scrobble",
+            configured: true,
+            status: "unchecked",
+            account: tok ? { username: "privateuser", name: "Private User" } : null,
+          },
+        ],
+      };
+      if (tok && diagHeaders.length === 2) {
+        return new Promise((resolve) => {
+          pendingUnlockedDiag = () => resolve([200, reply]);
+        });
+      }
+      return [200, reply];
+    },
+    "GET /api/v1/streams/lan/telemetry": () => [200, {}],
+    "GET /api/v1/season-plans": () => [200, {}],
+  }, { globals: { sessionStorage: sessionMock } });
+
+  roster.parental_pin_configured = true;
+  roster.parental_pin_length = 4;
+  await connect();
+
+  const textOf = (root) => {
+    if (!root) return "";
+    let out = root.textContent || "";
+    for (const child of root.children || []) out += " " + textOf(child);
+    return out;
+  };
+
+  // Open Setup -> Diagnostics while unlocked: token is attached and @privateuser renders.
+  remote.api.openSetupSheet("diagnostics");
+  await settle();
+  assert.equal(diagHeaders[0], "tok-guardian-diag");
+  assert.match(textOf(node("diag-content")), /@privateuser/);
+
+  // Start a second unlocked probe, then lock before it resolves: stale unlocked reply must be discarded
+  // and the locked Diagnostics reload must omit @privateuser without falsely unlocking Setup.
+  node("diag-probe").dispatch("click");
+  await settle();
+  assert.ok(pendingUnlockedDiag, "second unlocked diagnostics request is in flight");
+
+  await remote.api.lockParentalControls();
+  await settle();
+  pendingUnlockedDiag();
+  await settle();
+
+  assert.equal(diagHeaders.at(-1), null, "locked Diagnostics reload must not attach Guardian token");
+  assert.doesNotMatch(textOf(node("diag-content")), /@privateuser/, "locked Diagnostics UI must omit Trakt account");
+  assert.equal(node("setup-parental-gate").hidden, false, "locked Diagnostics load must keep Setup Guardian gate visible");
+});

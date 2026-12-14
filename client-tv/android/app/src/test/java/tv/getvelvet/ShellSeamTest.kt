@@ -4784,6 +4784,71 @@ class ShellSeamTest {
         }
     }
 
+    @Test
+    fun sameViewerPolicyRevEditRetiresInFlightPostPlaybackSeriesRefresh() {
+        val room = withProfiles("profile:a")
+        val policyRev = AtomicInteger(1)
+        val profileReads = AtomicInteger(0)
+        val seriesHits = AtomicInteger(0)
+        val refreshGate = CountDownLatch(1)
+
+        room.intercept = { call ->
+            when (call.route) {
+                "GET /api/v1/profiles" -> {
+                    profileReads.incrementAndGet()
+                    val rows = room.roster.joinToString(",") { (id, name) ->
+                        val rev = if (id == "profile:a") policyRev.get() else 0
+                        """{"id":"$id","name":"$name","avatar":"moon","policy_rev":$rev}"""
+                    }
+                    json("""{"profiles":[$rows],"active_id":"${room.active}","default_id":"household"}""")
+                }
+                "GET /api/v1/series/7" -> {
+                    val hit = seriesHits.incrementAndGet()
+                    if (hit == 1) {
+                        json(SERIES)
+                    } else {
+                        check(refreshGate.await(15, TimeUnit.SECONDS))
+                        json("""{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"Stale Refresh Show"},"seasons":[],"active_season":1,"episodes":[{"season":1,"episode":1,"title":"Stale Ep"}],"next_up":null}""")
+                    }
+                }
+                else -> null
+            }
+        }
+
+        val initProfiles = profileReads.get()
+        remoteWire("""{"type":"profiles_changed"}""")
+        await("initial policy_rev=1 sync") { profileReads.get() > initProfiles }
+        settle()
+
+        command("""{"cmd":"load_series","tmdb_id":7,"media_id":"series:7"}""")
+        await("initial series loaded") { engine.series.size == 1 }
+        engine.series.clear()
+
+        try {
+            resolveReply = ::playableResolve
+            command("""{"cmd":"play_media","media_id":"series:7","season":1,"episode":1}""")
+            await("episode playing") { playback.mode == VelvetPlaybackController.Mode.MEDIA && playback.session != null }
+            activity.onMediaClosing(playback.session!!, 600.0, 1200.0, ended = false)
+            await("post-playback refresh in flight") { seriesHits.get() == 2 }
+
+            val readsBeforeBump = profileReads.get()
+            policyRev.set(2)
+            remoteWire("""{"type":"profiles_changed"}""")
+            await("policy_rev=2 synced") { profileReads.get() > readsBeforeBump }
+            settle()
+
+            refreshGate.countDown()
+            settle()
+            assertTrue(
+                "stale post-playback refresh reply must be retired on same-viewer policy_rev change",
+                engine.series.none { it.contains("Stale Refresh Show") },
+            )
+            assertEquals(2, seriesHits.get())
+        } finally {
+            refreshGate.countDown()
+        }
+    }
+
     private companion object {
         const val HOME = """{"brain_name":"b","rails":[{"id":"popular","section":"movies","title":"Popular","items":[]}]}"""
         const val SERIES = """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show"},

@@ -36,6 +36,12 @@ pub enum UnratedPolicy {
     Block,
 }
 
+impl UnratedPolicy {
+    pub fn is_allow(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
 /// An omitted list permits all libraries. An empty list permits none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -80,19 +86,19 @@ pub struct Profile {
     pub audio_language: Option<String>,
     #[serde(default)]
     pub subtitle_language: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_kids: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_maturity: Option<MaturityCeiling>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "UnratedPolicy::is_allow")]
     pub unrated_policy: UnratedPolicy,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "SourcePolicy::is_unrestricted")]
     pub source_policy: SourcePolicy,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pin_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_length: Option<u8>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::is_zero_u64")]
     pub policy_rev: u64,
 }
 
@@ -252,5 +258,107 @@ mod tests {
             serde_json::from_str(r#"{"kind":"viewer","name":"Sam"}"#).unwrap();
         assert_eq!(old.viewer_id().as_deref(), Some("viewer:sam"));
         assert_eq!(Profile::guest().audience().viewer_id(), None);
+    }
+
+    #[test]
+    fn default_parental_fields_omit_on_wire_while_restrictions_and_nonzero_rev_roundtrip() {
+        // 1. Default unrestricted profile omits all new parental fields and round-trips identically.
+        let everyone = Profile::everyone();
+        let everyone_json = serde_json::to_value(&everyone).unwrap();
+        let obj = everyone_json.as_object().unwrap();
+        for omitted in [
+            "is_kids",
+            "max_maturity",
+            "unrated_policy",
+            "source_policy",
+            "pin_required",
+            "pin_length",
+            "policy_rev",
+        ] {
+            assert!(
+                !obj.contains_key(omitted),
+                "expected {omitted} omitted on default profile"
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<Profile>(everyone_json).unwrap(),
+            everyone
+        );
+
+        // 2. Explicit restrictions (including empty library allow-list) serialize and round-trip.
+        let restricted = Profile {
+            id: "profile:kid".into(),
+            name: "Robin".into(),
+            is_kids: true,
+            max_maturity: Some(MaturityCeiling::Pg),
+            unrated_policy: UnratedPolicy::Block,
+            source_policy: SourcePolicy {
+                allow_external_sources: true,
+                allow_catalog_search: true,
+                allowed_local_libraries: Some(vec![]),
+                allowed_adapter_libraries: None,
+            },
+            pin_required: true,
+            pin_length: Some(4),
+            policy_rev: 2,
+            ..Profile::everyone()
+        };
+        let restricted_json = serde_json::to_value(&restricted).unwrap();
+        assert_eq!(restricted_json["is_kids"], true);
+        assert_eq!(restricted_json["max_maturity"], "pg");
+        assert_eq!(restricted_json["unrated_policy"], "block");
+        assert_eq!(
+            restricted_json["source_policy"]["allowed_local_libraries"],
+            serde_json::json!([])
+        );
+        assert_eq!(restricted_json["pin_required"], true);
+        assert_eq!(restricted_json["pin_length"], 4);
+        assert_eq!(restricted_json["policy_rev"], 2);
+        assert_eq!(
+            serde_json::from_value::<Profile>(restricted_json).unwrap(),
+            restricted
+        );
+
+        // 3. Relaxed profile with nonzero policy_rev keeps policy_rev on the wire while omitting defaults.
+        let relaxed = Profile {
+            id: "profile:kid".into(),
+            name: "Robin".into(),
+            policy_rev: 3,
+            ..Profile::everyone()
+        };
+        let relaxed_json = serde_json::to_value(&relaxed).unwrap();
+        let relaxed_obj = relaxed_json.as_object().unwrap();
+        for omitted in [
+            "is_kids",
+            "max_maturity",
+            "unrated_policy",
+            "source_policy",
+            "pin_required",
+            "pin_length",
+        ] {
+            assert!(
+                !relaxed_obj.contains_key(omitted),
+                "expected {omitted} omitted on relaxed profile"
+            );
+        }
+        assert_eq!(relaxed_json["policy_rev"], 3);
+        assert_eq!(
+            serde_json::from_value::<Profile>(relaxed_json).unwrap(),
+            relaxed
+        );
+
+        // 4. Roster capability flags remain explicitly serialized on Profiles.
+        let roster = Profiles {
+            profiles: vec![Profile::everyone(), Profile::guest()],
+            active_id: EVERYONE.into(),
+            default_id: EVERYONE.into(),
+            room_rev: None,
+            parental_pin_configured: false,
+            parental_pin_length: None,
+            active_restricted: false,
+        };
+        let roster_json = serde_json::to_value(&roster).unwrap();
+        assert_eq!(roster_json["parental_pin_configured"], false);
+        assert_eq!(roster_json["active_restricted"], false);
     }
 }

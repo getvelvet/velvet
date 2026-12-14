@@ -2632,6 +2632,7 @@ class MainActivity :
         animeDiscoveryInterrupted = false
         lastDiscoveryJson = null
         wrestlingCategories = null
+        seriesRefreshGeneration++
         loadDiscovery()
         fetchWrestlingDiscovery()
     }
