@@ -128,7 +128,7 @@
     editing: null, confirm: null, busy: false, dirty: false,
     sources: null, sourcesPending: null, pinMode: null,
   };
-  const radar = { items: [], home: [], supported: null, error: false, reading: 0, pending: null, writing: null, dirty: false };
+  const radar = { items: [], home: [], coverage: "", supported: null, error: false, reading: 0, pending: null, writing: null, dirty: false };
 
   /* ---------- Small helpers ---------- */
 
@@ -4572,6 +4572,7 @@
       workAudioMode: null,
       activeWorkId: null,
       radarEpisode: null,
+      radarNote: "",
       acknowledgedRadar: null,
       refreshSavedOnClose: false,
       savedOverride: null,
@@ -4610,7 +4611,7 @@
     $("title-radar").open = false;
     const existingRadar = canUseRadar() ? radarEntry(mediaId, detail.hint.workId || title.workId) : null;
     let acknowledgedWithServer = false;
-    if (existingRadar?.newly_ready) {
+    if (isRadarArrival(existingRadar)) {
       detail.acknowledgedRadar = { ...existingRadar };
       detail.refreshSavedOnClose = Boolean(browse.feed?.startsWith("saved_"));
       acknowledgedWithServer = acknowledgeRadarOnOpen(existingRadar);
@@ -5070,6 +5071,7 @@
     detail.seasonKey = key;
     detail.episodes = [];
     detail.radarEpisode = null;
+    detail.radarNote = "";
     renderTitleRadar();
     detail.unitsNext = null;
     markSeasonPills();
@@ -5500,8 +5502,26 @@
     };
   }
 
+  // An arrival is unacknowledged: Ready, or the earlier Source found milestone.
+  function isRadarArrival(row) {
+    return Boolean(row?.newly_ready || row?.newly_found);
+  }
+
   function hasNewlyReadyRadar() {
-    return canUseRadar() && radar.items.some((row) => Boolean(row?.newly_ready));
+    return canUseRadar() && radar.items.some(isRadarArrival);
+  }
+
+  function radarTone(row) {
+    if (!row) return "";
+    if (row.newly_ready || row.state === "ready") return "ready";
+    if (row.newly_found || row.state === "found") return "found";
+    return row.state === "waiting" ? "waiting" : "";
+  }
+
+  function decorateRadar(node, row) {
+    const tone = radarTone(row);
+    if (tone) node.dataset.radar = tone;
+    else delete node.dataset.radar;
   }
 
   function savedRadarLabel(row) {
@@ -5511,11 +5531,12 @@
       if (positiveInt(row.season) && positiveInt(row.episode)) return `${formatEpisodeTag(row.season, row.episode)} Ready`;
       return "Newly Ready";
     }
+    if (row.newly_found) return row.mode === "season" && positiveInt(row.season) ? `S${row.season} Found` : "Source found";
     return radarLabel(row);
   }
 
   function arrivalHintFor(item, row) {
-    if (!row?.newly_ready) return null;
+    if (!isRadarArrival(row)) return null;
     const next = item?.up_next;
     return row.mode === "season" && next && next.season === row.season
       && item.id === row.media_id && (!row.work_id || item.work_id === row.work_id)
@@ -5523,8 +5544,8 @@
   }
 
   function acknowledgeRadarOnOpen(row) {
-    if (!row?.newly_ready) return false;
-    radar.items = radar.items.map((item) => (item === row ? { ...item, newly_ready: false } : item));
+    if (!isRadarArrival(row)) return false;
+    radar.items = radar.items.map((item) => (item === row ? { ...item, newly_ready: false, newly_found: false } : item));
     renderRadarIndicators();
     if (!row.revision) return false;
     const body = { mode: "dismiss", media_id: row.media_id, revision: row.revision };
@@ -5556,7 +5577,7 @@
       || ((!target.work_id || !ack.work_id) && canonicalTitleKey(ack.media_id) === canonicalTitleKey(target.media_id))
     );
     const row = liveRow
-      ? (ackMatches && !liveRow.newly_ready && ack.revision === liveRow.revision ? { ...liveRow, state: ack.state || liveRow.state, confidence: ack.confidence || liveRow.confidence, summary: liveRow.summary || ack.summary } : liveRow)
+      ? (ackMatches && !isRadarArrival(liveRow) && ack.revision === liveRow.revision ? { ...liveRow, state: ack.state || liveRow.state, confidence: ack.confidence || liveRow.confidence, summary: liveRow.summary || ack.summary } : liveRow)
       : (ackMatches ? ack : null);
     const part = detail.seasons.find((s) => s.key === detail.seasonKey);
     const movie = target.kind === "movie";
@@ -5564,8 +5585,9 @@
     const tag = row?.episode ? formatEpisodeTag(row.season, row.episode) : row?.season ? `Season ${row.season}` : "";
     panel.dataset.state = row?.state || "idle";
     setText($("radar-summary"), radar.error ? "Check again" : radarLabel(row) || "Off");
-    let explanation = row ? [tag, row.summary || radarLabel(row)].filter(Boolean).join(" · ")
-      : "Velvet saves this title and checks for a match in the background.";
+    const found = row?.state === "found" && row.mode !== "season" ? "Source found · Choose Source to play" : radarLabel(row);
+    let explanation = row ? [tag, row.summary || found].filter(Boolean).join(" · ")
+      : detail.radarNote || "Velvet saves this title and checks for a match in the background.";
     if (row?.confidence === "likely" && row.state === "ready" && !explanation.includes("Some details are inferred.")) {
       explanation += /[.!?]$/.test(explanation) ? " Some details are inferred." : ". Some details are inferred.";
     }
@@ -5579,6 +5601,9 @@
     if (!row && !movie && !part) explanation = "Season details are needed to check for a release.";
     if (!row && special) explanation = "Choose a regular season for Release Radar.";
     setText($("radar-status"), radar.error ? "Couldn’t refresh Release Radar." : explanation);
+    const coverage = row || radar.error ? "" : radar.coverage;
+    $("radar-coverage").hidden = !coverage;
+    setText($("radar-coverage"), coverage);
     const select = $("radar-episode");
     const showEpisodes = !movie && !row && !radar.error && !special && detail.episodes.length > 0;
     $("radar-target").hidden = !showEpisodes;
@@ -5596,7 +5621,8 @@
     $("radar-season").hidden = Boolean(row || movie || special || radar.error || !part || !target.season);
     setText($("radar-season"), target.kind === "anime" ? `Wait for full season · ${part?.label || "This cour"}` : `Wait for full season · Season ${target.season}`);
     $("radar-stop").hidden = !row || radar.error;
-    $("radar-dismiss").hidden = !liveRow?.newly_ready || radar.error;
+    $("radar-dismiss").hidden = !isRadarArrival(liveRow) || radar.error;
+    setText($("radar-dismiss"), liveRow?.newly_found ? "Dismiss this arrival" : "Dismiss from Newly Ready");
     $("radar-retry").hidden = !radar.error;
     for (const id of ["radar-copy", "radar-season", "radar-stop", "radar-dismiss", "radar-episode"]) $(id).disabled = Boolean(radar.writing);
   }
@@ -5607,8 +5633,7 @@
     if (browse.feed?.startsWith("saved_") || browse.feed?.startsWith("radar_")) {
       for (const node of $("browse-grid").children) {
         const row = radarEntry(node.dataset.id, Number(node.dataset.workId));
-        if (row) node.dataset.radar = row.newly_ready ? "ready" : "waiting";
-        else delete node.dataset.radar;
+        decorateRadar(node, row);
         const tag = node.querySelector?.(".saved-radar");
         if (tag) {
           const label = savedRadarLabel(row);
@@ -5623,6 +5648,8 @@
     if (!Array.isArray(data?.items)) return false;
     radar.items = data.items.filter((row) => cleanString(row?.media_id)
       && !removed.some((matches) => matches(row.media_id, row.work_id)));
+    const coverage = cleanString(data.coverage?.summary);
+    if (coverage) radar.coverage = coverage;
     radar.supported = true;
     radar.error = false;
     renderRadar();
@@ -5706,6 +5733,11 @@
     radar.pending = null;
     radar.writing = { removed };
     $("title-saved").disabled = true;
+    detail.radarNote = "";
+    if (mode === "dismiss") {
+      radar.items = radar.items.map((item) => (item === existing ? { ...item, newly_ready: false, newly_found: false } : item));
+      renderRadarIndicators();
+    }
     renderTitleRadar();
     haptic();
     try {
@@ -5718,6 +5750,12 @@
       if (!applyRadar(data, removed)) throw new Error("Missing Radar list");
       const enrolled = start && radarEntry(body.media_id, body.work_id);
       if (enrolled) applySavedChanged({ ...enrolled, saved: true });
+      else if (start && data.outcome === "already_available") {
+        // A copy is already playable, so Brain saved the title without monitoring.
+        applySavedChanged({ ...body, saved: true });
+        if (detail.title === title) detail.radarNote = "Already available · Saved";
+        toast("Already available · Saved");
+      }
       if (mode === "stop" || mode === "dismiss") {
         const matches = savedMatcher(body);
         radar.home = radar.home.filter((item) => !matches(item.id || item.media_id, item.work_id));
@@ -5726,8 +5764,8 @@
       if (app.dataset.mode === "browse") loadContinue({ refreshRadar: false });
     } catch (err) {
       if (epoch !== profiles.epoch) return;
+      if (mode === "dismiss") radar.dirty = true;
       if (mode === "dismiss" && err.status === 409) {
-        radar.dirty = true;
         toast("This release changed. Check Release Radar again.");
       } else toast(err.status === 400 ? "Choose a regular episode or season." : "Couldn’t update Release Radar.");
     } finally {
@@ -7579,7 +7617,7 @@
     else if (title.year) open.append(element("span", "tile-meta", String(title.year)));
     if (saved) {
       const row = radarEntry(title.mediaId, title.workId);
-      if (row) li.dataset.radar = row.newly_ready ? "ready" : "waiting";
+      decorateRadar(li, row);
       const label = savedRadarLabel(row);
       const tag = element("span", "tile-meta saved-radar", label);
       tag.hidden = !label;
@@ -18641,6 +18679,7 @@
     }
     radar.items = [];
     radar.home = [];
+    radar.coverage = "";
     radar.reading++;
     browse.abort?.abort();
     browse.gen++;

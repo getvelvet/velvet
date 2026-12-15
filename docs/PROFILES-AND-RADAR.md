@@ -119,6 +119,9 @@ title. **Save** alone never starts monitoring.
 
 - **Watch for a copy** follows one movie or episode. Pick an episode on the
   phone or let Velvet select the next unwatched one when monitoring starts.
+  If a copy is already playable, Velvet saves the title and tells you it’s
+  **Already available** instead of starting a monitor with nothing to wait
+  for.
 - **Wait for full season** follows the selected season or anime cour. Velvet
   needs evidence that the run has ended and every episode has aired.
 
@@ -147,8 +150,27 @@ When two plans meet your matching setting, Velvet favors a confirmed plan
 over one with inferred details. Among equally reliable plans it favors a
 single release.
 
-Only confirmed matches for this viewer and TV appear in **Newly Ready** on
-Home. Open an episode to pick up where you left off in that episode. A
+Source matching decides which matches arrive in **Newly Ready** on Home for
+this viewer and TV. **Exact** needs a **Confirmed** match. **Balanced** and
+**Flexible** also accept a **Likely** one. Arrivals move the title out of the
+Radar waiting room and into **Saved**, and it stays there if a later check
+goes stale or the TV is offline.
+
+Some sources can’t be verified automatically. Those arrive one step
+earlier as **Source found**: a cached copy turned up, or the release date
+passed and it’s time to look. Use **Choose Source** to play it. If Velvet
+later verifies the same title, it arrives again as **Ready**.
+
+How far Radar gets on its own depends on what the household has connected.
+The Release Radar panel on the phone shows which applies to you.
+
+| Coverage | Sources | What Radar does |
+| --- | --- | --- |
+| Confirms | Owned libraries (local, Jellyfin, Plex) and WebDAV | Measures the actual files, so matches can reach **Confirmed**. |
+| Detects | TorBox and Premiumize | Sees a cached copy without fetching it and reports **Source found**. |
+| Reminds | Real-Debrid, AIOStreams and Usenet | Can’t check availability in the background. Radar reminds you when the release is out. |
+
+Open an episode to pick up where you left off in that episode. A
 whole season opens at its first unwatched episode, or episode one if
 you’ve finished the season. Your latest bookmark in another season stays
 in **Continue Watching**.

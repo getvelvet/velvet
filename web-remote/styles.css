@@ -3100,7 +3100,8 @@ button {
   overflow-wrap: anywhere;
 }
 .tile-meta { margin-top: -3px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.grid-item[data-radar="ready"] .tile-art::after {
+.grid-item[data-radar="ready"] .tile-art::after,
+.grid-item[data-radar="found"] .tile-art::after {
   content: "";
   position: absolute;
   inset: 0 0 auto 0;
@@ -3110,6 +3111,9 @@ button {
   z-index: 2;
 }
 .grid-item[data-radar="ready"] .saved-radar { color: var(--lamp); font-weight: 600; }
+/* Source found sits a step below Ready: a dimmer filament and a dye label. */
+.grid-item[data-radar="found"] .tile-art::after { background: var(--lamp-rim); }
+.grid-item[data-radar="found"] .saved-radar { color: var(--accent-text); font-weight: 600; }
 .grid-item[data-radar="waiting"] .tile-art { opacity: 0.78; transition: opacity var(--release) var(--ease-out), box-shadow var(--release) var(--ease-out); }
 .grid-item[data-radar="waiting"] .tile:focus-visible .tile-art,
 .grid-item[data-radar="waiting"] .tile:hover .tile-art { opacity: 1; }
@@ -4062,7 +4066,8 @@ button {
 .title-radar summary .icon { flex: none; width: 18px; height: 18px; color: var(--muted); }
 .title-radar[open] summary .icon { transform: rotate(180deg); }
 .radar-summary { margin-left: auto; text-align: right; color: var(--muted); font: 500 13px/1.4 var(--font-body); }
-.title-radar[data-state="ready"] .radar-summary { color: var(--accent-text); }
+.title-radar[data-state="ready"] .radar-summary,
+.title-radar[data-state="found"] .radar-summary { color: var(--accent-text); }
 .radar-body { gap: 10px; padding-bottom: 12px; }
 .radar-body button { min-height: 44px; white-space: normal; }
 

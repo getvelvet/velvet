@@ -4364,6 +4364,126 @@ test("Saved Radar shelf exposes media sub-filters and opening a graduated title 
   assert.equal(sent("/feed/radar_tv").length, 1);
 });
 
+test("Release Radar treats Source found as an arrival and keeps an acknowledged Ready lit", async () => {
+  const foundSummary = "Copy found on Premiumize · Choose Source to play";
+  let radarItems = [
+    { media_id: MATRIX.id, kind: "movie", title: MATRIX.title, mode: "copy", state: "found", confidence: "unknown", newly_ready: false, newly_found: true, arrived: true, revision: "rev-f1", summary: foundSummary },
+    { media_id: GOT.id, kind: "series", title: GOT.title, mode: "season", season: 2, state: "found", confidence: "unknown", found: 10, total: 10, newly_ready: false, newly_found: true, arrived: true, revision: "rev-g2" },
+  ];
+  const dismissed = [];
+  const { remote, connect, node } = profileFixture({
+    "GET /api/v1/radar": () => [200, { items: structuredClone(radarItems) }],
+    "POST /api/v1/radar": (body) => {
+      dismissed.push(body);
+      radarItems = radarItems.map((r) => (r.media_id === body.media_id ? { ...r, newly_ready: false, newly_found: false } : r));
+      return [200, { items: structuredClone(radarItems) }];
+    },
+    "GET /api/v1/feed/saved_all": () => [200, { feed: "saved_all", page: 1, has_more: false, items: [{ ...MATRIX, saved: true }, { ...GOT, saved: true }] }],
+  });
+  const tile = (index) => node("browse-grid").children[index];
+  const label = (index) => tile(index).children[0].children.at(-1).textContent;
+  await connect(ALEX_AUDIENCE);
+  remote.api.setMode("browse");
+  remote.api.selectSection("saved", { force: true });
+  await settle();
+  assert.equal(node("browse-section-saved").dataset.hasReady, "true", "Source found lights the Saved dot");
+  assert.equal(node("mode-browse").dataset.hasReady, "true");
+  assert.deepEqual([tile(0).dataset.radar, label(0)], ["found", "Source found"]);
+  assert.deepEqual([tile(1).dataset.radar, label(1)], ["found", "S2 Found"]);
+  // The season is later verified and acknowledged elsewhere: Ready, never dimmed as Waiting.
+  radarItems = radarItems.map((r) => (r.media_id === GOT.id ? { ...r, state: "ready", confidence: "confirmed", newly_found: false } : r));
+  remote.socket.receive({ type: "radar_changed", viewer_id: ALEX.id });
+  await settle();
+  assert.deepEqual([tile(1).dataset.radar, label(1)], ["ready", "Confirmed"]);
+  assert.equal(node("browse-section-saved").dataset.hasReady, "true");
+  // Opening the found title acknowledges that milestone only.
+  tile(0).children[0].dispatch("click");
+  await settle();
+  assert.deepEqual(dismissed, [{ mode: "dismiss", media_id: MATRIX.id, revision: "rev-f1" }]);
+  assert.equal(node("browse-section-saved").dataset.hasReady, undefined);
+  assert.equal(node("title-radar").dataset.state, "found");
+  assert.equal(node("radar-summary").textContent, "Source found");
+  assert.equal(node("radar-status").textContent, foundSummary);
+  assert.equal(node("radar-dismiss").hidden, true);
+  assert.equal(tile(0).dataset.radar, "found", "an acknowledged found row keeps its state");
+  // A later verified match arrives again as Ready.
+  radarItems = radarItems.map((r) => (r.media_id === MATRIX.id ? { ...r, state: "ready", confidence: "confirmed", newly_ready: true, revision: "rev-r1" } : r));
+  remote.socket.receive({ type: "radar_changed", viewer_id: ALEX.id });
+  await settle();
+  assert.equal(node("browse-section-saved").dataset.hasReady, "true");
+  assert.deepEqual([tile(0).dataset.radar, label(0)], ["ready", "Newly Ready"]);
+  assert.equal(node("radar-dismiss").hidden, false);
+  assert.equal(node("radar-dismiss").textContent, "Dismiss from Newly Ready");
+});
+
+test("Release Radar dismisses a Source found arrival optimistically from the title", async () => {
+  let radarItems = [];
+  let finish;
+  const posted = [];
+  const { remote, connect, node } = profileFixture({
+    "GET /api/v1/radar": () => [200, { items: structuredClone(radarItems) }],
+    "POST /api/v1/radar": (body) => {
+      posted.push(body);
+      radarItems = radarItems.map((r) => ({ ...r, newly_found: false }));
+      return new Promise((resolve) => { finish = () => resolve([200, { items: structuredClone(radarItems) }]); });
+    },
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle();
+  radarItems = [{ media_id: MATRIX.id, kind: "movie", title: MATRIX.title, mode: "copy", state: "found", confidence: "unknown", newly_ready: false, newly_found: true, revision: "rev-f1", summary: "" }];
+  remote.socket.receive({ type: "radar_changed", viewer_id: ALEX.id });
+  await settle();
+  assert.equal(node("mode-browse").dataset.hasReady, "true");
+  assert.equal(node("radar-status").textContent, "Source found · Choose Source to play");
+  assert.equal(node("radar-dismiss").hidden, false);
+  assert.equal(node("radar-dismiss").textContent, "Dismiss this arrival");
+  node("radar-dismiss").dispatch("click");
+  await settle();
+  assert.deepEqual(posted, [{ mode: "dismiss", media_id: MATRIX.id, kind: "movie", title: MATRIX.title, revision: "rev-f1" }]);
+  assert.equal(node("mode-browse").dataset.hasReady, undefined, "cleared before the reply");
+  assert.equal(node("radar-dismiss").hidden, true);
+  finish();
+  await settle();
+  assert.equal(node("mode-browse").dataset.hasReady, undefined);
+  assert.equal(node("radar-summary").textContent, "Source found");
+  assert.equal(node("radar-stop").hidden, false);
+});
+
+test("Release Radar shows household coverage and saves without monitoring when a copy is already available", async () => {
+  const coverage = { tier: "detect", summary: "Premiumize can spot a cached copy. Other sources send a release reminder." };
+  let available = true;
+  const { remote, connect, node, sent } = profileFixture({
+    "GET /api/v1/radar": () => [200, { items: [], coverage }],
+    "POST /api/v1/radar": (body) => (available
+      ? [200, { items: [], outcome: "already_available" }]
+      : [200, { items: [{ ...body, state: "waiting", confidence: "unknown", newly_ready: false, revision: "rev-w1", summary: "Waiting for a copy" }] }]),
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle();
+  assert.equal(node("radar-coverage").hidden, false);
+  assert.equal(node("radar-coverage").textContent, coverage.summary);
+  assert.notEqual(node("title-saved").dataset.saved, "true");
+  node("radar-copy").dispatch("click");
+  await settle();
+  assert.equal(node("title-saved").dataset.saved, "true");
+  assert.equal(sent("/saved").length, 0, "Brain saved it with the Radar request");
+  assert.equal(node("radar-summary").textContent, "Off");
+  assert.equal(node("radar-status").textContent, "Already available · Saved");
+  assert.equal(node("toast-text").textContent, "Already available · Saved");
+  assert.equal(node("radar-copy").hidden, false);
+  assert.equal(node("radar-stop").hidden, true);
+  assert.equal(node("radar-coverage").textContent, coverage.summary, "a reply without coverage keeps the last one");
+  // Once monitored, the row's own summary replaces the household note.
+  available = false;
+  node("radar-copy").dispatch("click");
+  await settle();
+  assert.equal(node("radar-summary").textContent, "Waiting");
+  assert.equal(node("radar-status").textContent, "Waiting for a copy");
+  assert.equal(node("radar-coverage").hidden, true);
+});
+
 test("Release Radar preserves a fresh enrollment when an older unsave reply arrives last", async () => {
   let finish;
   const { remote, node, connect } = profileFixture({
