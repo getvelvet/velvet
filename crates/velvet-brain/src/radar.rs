@@ -320,7 +320,13 @@ async fn read(state: &BrainState, filter_titles: bool) -> anyhow::Result<(Radar,
             };
         }
     }
-    Ok((Radar { items }, min_conf))
+    Ok((
+        Radar {
+            items,
+            ..Default::default()
+        },
+        min_conf,
+    ))
 }
 
 pub(crate) async fn viewer_entries(state: &BrainState) -> anyhow::Result<(Vec<Entry>, Confidence)> {

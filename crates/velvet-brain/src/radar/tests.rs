@@ -1086,6 +1086,8 @@ async fn arrival_chooses_the_followed_season_and_only_its_own_resume_point() -> 
         },
         revision: "first".into(),
         newly_ready: true,
+        newly_found: false,
+        arrived: true,
     };
     let card = progress::arrival_card(&state, &arrival, item.clone())
         .await
@@ -1163,6 +1165,8 @@ async fn native_arrival_uses_the_monitored_cour_over_the_saved_parent() -> anyho
             },
             revision: "cour-2".into(),
             newly_ready: true,
+            newly_found: false,
+            arrived: true,
         };
         let card = progress::arrival_card(&state, &arrival, item.clone())
             .await

@@ -53,6 +53,14 @@ pub struct Assessment {
     pub checked_at: i64,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Coverage {
+    /// Highest automatic verification tier this household's sources support:
+    /// `"confirm"`, `"detect"`, or `"remind"`.
+    pub tier: String,
+    pub summary: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
     #[serde(flatten)]
@@ -62,9 +70,25 @@ pub struct Entry {
     #[serde(flatten)]
     pub assessment: Assessment,
     pub newly_ready: bool,
+    /// Actionable "Source found" or "Out now" arrival not yet acknowledged at
+    /// the found milestone. Always false when `newly_ready` is true.
+    #[serde(default)]
+    pub newly_found: bool,
+    /// Durable flag: true once this monitor has ever reached an arrival (`Ready`
+    /// or actionable `Found`). Keeps titles from bouncing back out of Saved on
+    /// transient staleness, disconnected TVs, or preference changes.
+    #[serde(default)]
+    pub arrived: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Radar {
     pub items: Vec<Entry>,
+    /// Optional mutation outcome (e.g. `"already_available"` when Copy-mode
+    /// enrollment short-circuits and saves without monitoring).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// Household-wide Release Radar capability summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
 }
