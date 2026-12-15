@@ -379,6 +379,7 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         && addons_ok
         && adapters_ok;
     let has_verifiable_debrid = scraper_plugin_installed
+        && debrid_plugin_installed
         && diagnostics.builtin_scrapers
         && diagnostics.slots.iter().any(|slot| {
             slot.role == "debrid"

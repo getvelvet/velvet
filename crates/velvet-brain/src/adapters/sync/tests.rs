@@ -1944,3 +1944,73 @@ async fn webdav_probe_failures_leave_facts_empty_without_failing_sync() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn webdav_probe_failures_back_off_so_later_files_are_not_starved() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mp4 = crate::preflight::mp4::local_fixture();
+    let mp4_len = mp4.len();
+    // Fill the entire LAN per-sync budget (24) with permanently failing files
+    // ahead of one valid MP4. Sync 1 hits the budget and records backoff; sync 2
+    // skips the backed-off revisions and probes file #25.
+    const BROKEN_NAMES: [&str; 24] = [
+        "Broken.01.2001.mkv",
+        "Broken.02.2001.mkv",
+        "Broken.03.2001.mkv",
+        "Broken.04.2001.mkv",
+        "Broken.05.2001.mkv",
+        "Broken.06.2001.mkv",
+        "Broken.07.2001.mkv",
+        "Broken.08.2001.mkv",
+        "Broken.09.2001.mkv",
+        "Broken.10.2001.mkv",
+        "Broken.11.2001.mkv",
+        "Broken.12.2001.mkv",
+        "Broken.13.2001.mkv",
+        "Broken.14.2001.mkv",
+        "Broken.15.2001.mkv",
+        "Broken.16.2001.mkv",
+        "Broken.17.2001.mkv",
+        "Broken.18.2001.mkv",
+        "Broken.19.2001.mkv",
+        "Broken.20.2001.mkv",
+        "Broken.21.2001.mkv",
+        "Broken.22.2001.mkv",
+        "Broken.23.2001.mkv",
+        "Broken.24.2001.mkv",
+    ];
+    let mut fixture_refs: Vec<(&'static str, Option<Vec<u8>>, usize)> = BROKEN_NAMES
+        .iter()
+        .map(|&name| (name, None, 4096))
+        .collect();
+    fixture_refs.push(("Heat.1995.720p.mp4", Some(mp4), mp4_len));
+    let (addr, gets, server) = webdav_fixture(fixture_refs).await;
+    let (_dir, state) = brain().await;
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), webdav_secret(addr))].into());
+
+    let first = sync_adapter(&state, ADAPTER).await.unwrap();
+    assert_eq!(first.state, AdapterSyncState::Ok);
+    assert_eq!(first.scanned, 25);
+    assert!(
+        webdav_facts(&state, "Heat.1995.720p.mp4").await.is_none(),
+        "file #25 was beyond sync 1's 24-probe cap"
+    );
+
+    gets.store(0, SeqCst);
+    let second = sync_adapter(&state, ADAPTER).await.unwrap();
+    assert_eq!(second.state, AdapterSyncState::Ok);
+    assert!(
+        webdav_facts(&state, "Heat.1995.720p.mp4").await.is_some(),
+        "sync 2 skipped the 24 backed-off failures and probed file #25"
+    );
+    assert!(
+        gets.load(SeqCst) <= 4,
+        "only file #25 should have issued Range GETs on sync 2, got {}",
+        gets.load(SeqCst)
+    );
+
+    server.abort();
+}

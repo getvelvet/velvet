@@ -1691,7 +1691,7 @@ async fn source_found_arrival_and_progress_keep_movies_in_saved_without_stalenes
     client
         .post(format!("{base}/radar"))
         .header("x-velvet-device", screen)
-        .json(&json!({"mode":"dismiss","media_id":"movie:9102","revision":watch.revision}))
+        .json(&json!({"mode":"dismiss","media_id":"movie:9102","revision":watch.revision,"milestone":"found"}))
         .send()
         .await?
         .error_for_status()?;
@@ -1716,6 +1716,202 @@ async fn source_found_arrival_and_progress_keep_movies_in_saved_without_stalenes
             .contains(&"movie:9102".to_string())
     );
 
+    // Another TV ("cast") whose live verdict is a non-actionable Found does NOT
+    // inherit fire's durable `arrived_at` into saved_movies.
+    let cast_fp = policy(&state, &profile, "cast");
+    let non_actionable = Assessment {
+        state: Readiness::Found,
+        confidence: Confidence::Unknown,
+        summary: "Waiting for a playable copy for this TV.".into(),
+        found: 1,
+        total: 1,
+        checked_at: Utc::now().timestamp(),
+    };
+    state
+        .db
+        .radar_publish_with_sources(
+            &watch,
+            "cast",
+            &cast_fp,
+            &non_actionable,
+            None,
+            velvet_db::radar::Sources::default(),
+        )
+        .await?;
+    assert!(
+        !fetch_ids("saved_movies", "cast")
+            .await?
+            .contains(&"movie:9102".to_string()),
+        "TV with non-actionable Found must not inherit another TV's arrival"
+    );
+
+    // Same-revision Ready upgrade racing an unacknowledged Found-milestone HTTP dismiss
+    // preserves newly_ready (while acknowledging only found_acknowledged).
+    let (race_key, _) = state
+        .db
+        .set_saved("movie:9103", MediaKind::Movie, "Race Film", None, true)
+        .await?;
+    state
+        .db
+        .monitor_title(
+            &race_key,
+            &Request {
+                media_id: "movie:9103".into(),
+                title: "Race Film".into(),
+                kind: MediaKind::Movie,
+                mode: Mode::Copy,
+                season: None,
+                episode: None,
+                work_id: None,
+            },
+        )
+        .await?;
+    let race_watch = state
+        .db
+        .radar_due(Utc::now().timestamp() + 3600, 16)
+        .await?
+        .into_iter()
+        .find(|m| m.key == race_key)
+        .expect("race monitor");
+    state
+        .db
+        .radar_publish_with_sources(
+            &race_watch,
+            screen,
+            &fp,
+            &found,
+            None,
+            velvet_db::radar::Sources {
+                actionable_found: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let ready = Assessment {
+        state: Readiness::Ready,
+        confidence: Confidence::Confirmed,
+        summary: "1080p copy · Confirmed for this TV.".into(),
+        found: 1,
+        total: 1,
+        checked_at: Utc::now().timestamp(),
+    };
+    state
+        .db
+        .radar_publish(&race_watch, screen, &fp, &ready, None)
+        .await?;
+    client
+        .post(format!("{base}/radar"))
+        .header("x-velvet-device", screen)
+        .json(&json!({"mode":"dismiss","media_id":"movie:9103","revision":race_watch.revision,"milestone":"found"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let after_race: Radar = client
+        .get(format!("{base}/radar"))
+        .header("x-velvet-device", screen)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let raced = after_race
+        .items
+        .iter()
+        .find(|e| e.request.media_id == "movie:9103")
+        .unwrap();
+    assert!(
+        raced.newly_ready,
+        "found-milestone dismiss must not swallow a Ready arrival on the same revision"
+    );
+
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn already_available_copy_stops_existing_monitor_for_same_title() -> anyhow::Result<()> {
+    let (_dir, state) = brain().await;
+    let screen = "fire";
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31(screen))
+    );
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}/api/v1", addr.local_addr()?);
+    let server = tokio::spawn(crate::http::serve(addr, state.clone()));
+    let client = reqwest::Client::new();
+
+    // Start a Season monitor for a series whose S01E01 is already owned locally.
+    dated_season(&state, "Story").await;
+    publish(&state, &[disk(1)]).await;
+    let (key, _) = state
+        .db
+        .set_saved("series:4321", MediaKind::Series, "Story", None, true)
+        .await?;
+    state
+        .db
+        .monitor_title(
+            &key,
+            &Request {
+                media_id: "series:4321".into(),
+                title: "Story".into(),
+                kind: MediaKind::Series,
+                mode: Mode::Season,
+                season: Some(1),
+                episode: None,
+                work_id: None,
+            },
+        )
+        .await?;
+
+    // Request Copy mode for S01E01: already_available must stop the old Season monitor.
+    let reply: Radar = client
+        .post(format!("{base}/radar"))
+        .header("x-velvet-device", screen)
+        .json(&json!({
+            "mode": "copy",
+            "media_id": "series:4321",
+            "title": "Story",
+            "kind": "series",
+            "season": 1,
+            "episode": 1
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(reply.outcome.as_deref(), Some("already_available"));
+    assert!(
+        reply
+            .items
+            .iter()
+            .all(|e| e.request.media_id != "series:4321"),
+        "existing Season monitor should have been stopped by already_available Copy"
+    );
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_or_current_year_without_premiere_is_not_treated_as_digitally_released()
+-> anyhow::Result<()> {
+    let (_dir, state) = brain().await;
+    let req = Request {
+        media_id: "movie:98765".into(),
+        title: "Undated Film".into(),
+        kind: MediaKind::Movie,
+        mode: Mode::Copy,
+        season: None,
+        episode: None,
+        work_id: None,
+    };
+    let undated = schedule::cached_target(&state, &req).await.unwrap();
+    assert!(
+        !undated.digital_released,
+        "unknown year and missing premiere must not presume digital release"
+    );
     Ok(())
 }

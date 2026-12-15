@@ -1967,3 +1967,159 @@ async fn every_three_episode_coverage_pattern_respects_the_policy_and_the_exact_
         }
     }
 }
+
+#[tokio::test]
+async fn foreign_original_implicit_subtitle_and_foreign_only_copies_do_not_falsely_arrive() {
+    let (_dir, b) = brain().await;
+    // Foreign-original movie (Korean) for an English viewer in Original mode
+    // requires English subtitles, so an unprobed file must hold at Found rather
+    // than graduating to metadata Likely on Balanced/Flexible.
+    let mut ko = request(0);
+    ko.original_language = Some("ko".into());
+    ko.preferred_subtitle_lang = Some("en".into());
+    let mut o_ko = observe(&b, &ko, &[0], Mode::Copy).await.unwrap();
+    add(&b, &mut o_ko, &ko, HASH, &inventory(&[0])).await;
+    let dec = evaluate(&b, &o_ko, &ko, Balanced).await.unwrap();
+    assert_eq!(dec.active.state, State::Found);
+    assert!(dec.sources.actionable_found);
+
+    // Foreign-only dub copy for an English viewer must NOT become actionable Found.
+    let en = request(0);
+    let mut o_fr = observe(&b, &en, &[0], Mode::Copy).await.unwrap();
+    let fr_inv = TorrentInventory {
+        cache: CacheAnswer::Ready,
+        complete: true,
+        files: vec![InventoryFile {
+            file_idx: Some(0),
+            file_path: "Story.2024.1080p.FRENCH.WEB-DL.H264-GRP.mkv".into(),
+            byte_length: 4_000_000_000,
+            provider_file_id: Some("f0".into()),
+        }],
+    };
+    add(&b, &mut o_fr, &en, HASH, &fr_inv).await;
+    let dec_fr = evaluate(&b, &o_fr, &en, Balanced).await.unwrap();
+    assert_eq!(dec_fr.active.state, State::Found);
+    assert!(
+        !dec_fr.sources.actionable_found,
+        "foreign-only copy must not trigger an actionable Source found arrival"
+    );
+    assert_eq!(
+        dec_fr.active.summary,
+        "Waiting for the requested audio or subtitles."
+    );
+}
+
+#[tokio::test]
+async fn low_bitrate_fake_and_cam_releases_fail_metadata_likely() {
+    let (_dir, b) = brain().await;
+    let r = request(0);
+    let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    let tiny_inv = TorrentInventory {
+        cache: CacheAnswer::Ready,
+        complete: true,
+        files: vec![InventoryFile {
+            file_idx: Some(0),
+            file_path: "Story.2024.1080p.WEB-DL.H264-GRP.mkv".into(),
+            byte_length: 10_000_000, // ~10 MB fake movie
+            provider_file_id: Some("f0".into()),
+        }],
+    };
+    add(&b, &mut o, &r, HASH, &tiny_inv).await;
+    let dec = evaluate(&b, &o, &r, Flexible).await.unwrap();
+    assert_eq!(
+        dec.active.state,
+        State::Found,
+        "10 MB 1080p fake movie must not graduate to metadata Likely"
+    );
+
+    // Title containing "CamRip" is vetoed to Waiting, and a title containing the
+    // word "Web" without an actual digital release tag stays at Found (not Ready).
+    let mut o_cam = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    let cam_inv = TorrentInventory {
+        cache: CacheAnswer::Ready,
+        complete: true,
+        files: vec![InventoryFile {
+            file_idx: Some(0),
+            file_path: "Story.2024.1080p.CamRip.WEB-DL.H264.mkv".into(),
+            byte_length: 3_000_000_000,
+            provider_file_id: Some("f0".into()),
+        }],
+    };
+    add(&b, &mut o_cam, &r, OTHER, &cam_inv).await;
+    let dec_cam = evaluate(&b, &o_cam, &r, Flexible).await.unwrap();
+    assert_eq!(dec_cam.active.state, State::Waiting);
+
+    let mut web_title = request(0);
+    web_title.title = "Story Web".into();
+    let mut o_web = observe(&b, &web_title, &[0], Mode::Copy).await.unwrap();
+    let web_inv = TorrentInventory {
+        cache: CacheAnswer::Ready,
+        complete: true,
+        files: vec![InventoryFile {
+            file_idx: Some(0),
+            file_path: "Story.Web.2024.1080p.H264-GRP.mkv".into(),
+            byte_length: 3_000_000_000,
+            provider_file_id: Some("f0".into()),
+        }],
+    };
+    add(&b, &mut o_web, &web_title, OTHER, &web_inv).await;
+    let dec_web = evaluate(&b, &o_web, &web_title, Flexible).await.unwrap();
+    assert_eq!(
+        dec_web.active.state,
+        State::Found,
+        "bare 'Web' in title without WEB-DL/WEBRip/BluRay must not graduate to Likely"
+    );
+}
+
+#[tokio::test]
+async fn season_cache_only_and_release_detected_do_not_claim_full_season_arrival() {
+    let (_dir, b) = brain().await;
+    let r = request(1);
+    let mut o = observe(&b, &r, &[1, 2, 3], Mode::Season).await.unwrap();
+    o.cache_only_hits.push(CacheOnlyHit {
+        provider: "premiumize".into(),
+        hash: HASH.into(),
+    });
+    let dec = evaluate(&b, &o, &r, Balanced).await.unwrap();
+    assert_eq!(dec.active.state, State::Waiting);
+    assert!(
+        !dec.sources.actionable_found,
+        "single uninspected cache hit must not trigger full-season arrival"
+    );
+    assert!(
+        dec.active
+            .summary
+            .contains("Season sources found on Premiumize")
+    );
+
+    o.cache_only_hits.clear();
+    o.release_detected = true;
+    let dec_rd = evaluate(&b, &o, &r, Balanced).await.unwrap();
+    assert_eq!(dec_rd.active.state, State::Waiting);
+    assert!(!dec_rd.sources.actionable_found);
+    assert!(dec_rd.active.summary.contains("Season sources detected"));
+}
+
+#[tokio::test]
+async fn restricted_profile_with_external_disabled_does_not_emit_out_now_reminder() {
+    let (_dir, b) = brain().await;
+    let r = request(0);
+    let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    o.can_verify_sources = false;
+    o.release_detected = true;
+    o.cache_only_hits.push(CacheOnlyHit {
+        provider: "premiumize".into(),
+        hash: HASH.into(),
+    });
+    let mut restricted = velvet_proto::profiles::Profile::everyone();
+    restricted.source_policy.allow_external_sources = false;
+    o.restrict_to(&b, &restricted).await.unwrap();
+    let dec = evaluate(&b, &o, &r, Balanced).await.unwrap();
+    assert_eq!(dec.active.state, State::Waiting);
+    assert!(!dec.sources.actionable_found);
+    assert!(
+        !dec.active.summary.contains("Out now"),
+        "unexpected reminder on restricted profile: {}",
+        dec.active.summary
+    );
+}

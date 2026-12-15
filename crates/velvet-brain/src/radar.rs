@@ -46,6 +46,7 @@ struct Change {
     mode: Action,
     media_id: String,
     revision: Option<String>,
+    milestone: Option<String>,
     kind: Option<MediaKind>,
     #[serde(default)]
     title: String,
@@ -101,19 +102,26 @@ async fn update(
                 .as_deref()
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| bad("dismiss requires a Radar revision"))?;
+            let milestone = match change.milestone.as_deref().map(str::trim) {
+                None | Some("") => velvet_db::radar::DismissMilestone::Any,
+                Some("ready") => velvet_db::radar::DismissMilestone::Ready,
+                Some("found") => velvet_db::radar::DismissMilestone::Found,
+                Some(_) => return Err(bad("invalid Radar dismiss milestone")),
+            };
             let screen = current_device().unwrap_or_default();
             let prefs = preferences(&state, &actor).await.map_err(storage)?;
             let fingerprint = policy(&state, &prefs, &screen);
             let min_conf = graduation_confidence(prefs.source_matching);
             if !state
                 .db
-                .radar_dismiss_with_confidence(
+                .radar_dismiss_milestone(
                     &actor,
                     &key,
                     revision,
                     &screen,
                     &fingerprint,
                     min_conf,
+                    milestone,
                 )
                 .await
                 .map_err(storage)?
@@ -201,11 +209,19 @@ async fn update(
                 crate::saved::SavedError::Internal(err) => storage(err),
             })?;
             // Zero-network availability check for Copy mode: if a compatible
-            // local/adapter copy is already graduated for the current TV, keep
-            // the title in Saved and skip monitoring so watchable titles never
-            // get pushed into the Radar waiting room.
+            // local/adapter copy is already graduated for the current TV, stop
+            // any replaced monitor for this title, keep it in Saved, and return
+            // `already_available`.
             if mode == Mode::Copy && already_available_locally(&state, &actor, &request).await {
-                state.hub.radar_changed(&actor);
+                let had_monitor = state
+                    .db
+                    .stop_monitor(&saved.canonical_key)
+                    .await
+                    .map_err(storage)?;
+                state.radar.discard(&actor, &saved.canonical_key);
+                if had_monitor {
+                    state.hub.radar_changed(&actor);
+                }
                 let mut response = read(&state, true).await.map_err(storage)?.0;
                 response.outcome = Some("already_available".into());
                 return Ok(Json(response));
@@ -293,15 +309,22 @@ async fn already_available_locally(state: &Arc<BrainState>, actor: &str, req: &R
     let Ok(target) = schedule::cached_target(state, req).await else {
         return false;
     };
-    let Ok(mut obs) =
+    let Ok(mut obs) = (if prefs.is_restricted() {
+        crate::season::radar::observe_for_profile(
+            state,
+            &target.stream,
+            &target.units,
+            req.mode,
+            false,
+            &prefs,
+        )
+        .await
+    } else {
         crate::season::radar::observe_local(state, &target.stream, &target.units, req.mode).await
-    else {
+    }) else {
         return false;
     };
     obs.set_digital_released(target.digital_released);
-    if prefs.is_restricted() && obs.restrict_to(state, &prefs).await.is_err() {
-        return false;
-    }
     if obs.file_count() == 0 {
         return false;
     }

@@ -5545,14 +5545,23 @@
 
   function acknowledgeRadarOnOpen(row) {
     if (!isRadarArrival(row)) return false;
+    const milestone = row.newly_ready ? "ready" : "found";
     radar.items = radar.items.map((item) => (item === row ? { ...item, newly_ready: false, newly_found: false } : item));
     renderRadarIndicators();
     if (!row.revision) return false;
-    const body = { mode: "dismiss", media_id: row.media_id, revision: row.revision };
+    const epoch = profiles.epoch;
+    const serial = ++radar.reading;
+    radar.pending = null;
+    const body = { mode: "dismiss", media_id: row.media_id, revision: row.revision, milestone };
     if (row.work_id) body.work_id = row.work_id;
     apiJson("/api/v1/radar", { method: "POST", body, includeSetupToken: false }).then((data) => {
+      if (epoch !== profiles.epoch || radar.writing || serial !== radar.reading) return;
       if (Array.isArray(data?.items)) applyRadar(data);
-    }).catch(() => {});
+    }).catch(() => {
+      if (epoch !== profiles.epoch) return;
+      radar.dirty = true;
+      if (!radar.writing) onRadarChanged();
+    });
     return true;
   }
 
@@ -5725,7 +5734,10 @@
     const body = start ? { ...target, mode } : { media_id: existing.media_id, kind: existing.kind, title: existing.title, mode };
     if (mode === "copy" && chosen?.target.episode) body.episode = chosen.target.episode;
     if (!start && existing.work_id) body.work_id = existing.work_id;
-    if (mode === "dismiss" && typeof existing.revision === "string") body.revision = existing.revision;
+    if (mode === "dismiss") {
+      if (typeof existing.revision === "string") body.revision = existing.revision;
+      body.milestone = existing.newly_ready ? "ready" : "found";
+    }
     const epoch = profiles.epoch;
     const title = detail.title;
     const removed = [];

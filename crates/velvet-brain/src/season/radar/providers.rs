@@ -232,12 +232,16 @@ pub(super) async fn available(
                     obs.lost.insert((provider.clone(), hash));
                 }
                 Some(CacheAnswer::Pending) => obs.deferred = true,
-                // A typed provider answering `Unknown` (e.g. Real-Debrid after
-                // `/instantAvailability` removal) is a completed check, not a
-                // transient outage: record release detection without looping
-                // hourly via `deferred`.
+                // Real-Debrid disabled `/instantAvailability`, so its `Unknown`
+                // reply is a completed check (not an outage): record release
+                // detection without looping hourly via `deferred`. For every
+                // other provider (including v1 guests), `Unknown` stays deferred.
                 Some(CacheAnswer::Unknown) => {
-                    obs.release_detected = true;
+                    if provider.eq_ignore_ascii_case("realdebrid") {
+                        obs.release_detected = true;
+                    } else {
+                        obs.deferred = true;
+                    }
                     uncertain.insert(hash);
                 }
                 None => {
@@ -516,6 +520,10 @@ impl Observation {
         if !external {
             self.cache_only_hits.clear();
             self.release_detected = false;
+            // Restricted profiles with external streaming disabled only use
+            // their permitted local/adapter libraries and must never receive
+            // external "Out now · Check sources to play" reminders.
+            self.can_verify_sources = true;
         }
         Ok(())
     }

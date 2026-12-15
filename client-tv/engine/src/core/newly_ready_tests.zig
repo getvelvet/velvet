@@ -573,7 +573,7 @@ test "a found season lights Saved and dismisses by revision without claiming epi
     var dismissed = false;
     while (app.popCommand()) |cmd| {
         defer app.allocator.free(cmd);
-        if (std.mem.find(u8, cmd, "\"revision\":\"found-2\",\"mode\":\"dismiss\"") != null) dismissed = true;
+        if (std.mem.find(u8, cmd, "\"revision\":\"found-2\",\"milestone\":\"found\",\"mode\":\"dismiss\"") != null) dismissed = true;
     }
     try t.expect(dismissed);
 }

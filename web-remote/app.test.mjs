@@ -4345,7 +4345,7 @@ test("Saved Radar shelf exposes media sub-filters and opening a graduated title 
   // and refreshes Saved when closing Detail.
   node("browse-grid").children[0].children[0].dispatch("click");
   await settle();
-  assert.deepEqual(dismissed, [{ mode: "dismiss", media_id: MATRIX.id, revision: "rev-m1" }]);
+  assert.deepEqual(dismissed, [{ mode: "dismiss", media_id: MATRIX.id, revision: "rev-m1", milestone: "ready" }]);
   assert.equal(node("browse-section-saved").dataset.hasReady, undefined);
   assert.equal(node("radar-summary").textContent, "Likely match");
   const savedCallsBeforeClose = sent("/feed/saved_all").length;
@@ -4399,15 +4399,15 @@ test("Release Radar treats Source found as an arrival and keeps an acknowledged 
   // Opening the found title acknowledges that milestone only.
   tile(0).children[0].dispatch("click");
   await settle();
-  assert.deepEqual(dismissed, [{ mode: "dismiss", media_id: MATRIX.id, revision: "rev-f1" }]);
+  assert.deepEqual(dismissed, [{ mode: "dismiss", media_id: MATRIX.id, revision: "rev-f1", milestone: "found" }]);
   assert.equal(node("browse-section-saved").dataset.hasReady, undefined);
   assert.equal(node("title-radar").dataset.state, "found");
   assert.equal(node("radar-summary").textContent, "Source found");
   assert.equal(node("radar-status").textContent, foundSummary);
   assert.equal(node("radar-dismiss").hidden, true);
   assert.equal(tile(0).dataset.radar, "found", "an acknowledged found row keeps its state");
-  // A later verified match arrives again as Ready.
-  radarItems = radarItems.map((r) => (r.media_id === MATRIX.id ? { ...r, state: "ready", confidence: "confirmed", newly_ready: true, revision: "rev-r1" } : r));
+  // A later verified match arrives again as Ready on the same monitor revision.
+  radarItems = radarItems.map((r) => (r.media_id === MATRIX.id ? { ...r, state: "ready", confidence: "confirmed", newly_ready: true } : r));
   remote.socket.receive({ type: "radar_changed", viewer_id: ALEX.id });
   await settle();
   assert.equal(node("browse-section-saved").dataset.hasReady, "true");
@@ -4440,7 +4440,7 @@ test("Release Radar dismisses a Source found arrival optimistically from the tit
   assert.equal(node("radar-dismiss").textContent, "Dismiss this arrival");
   node("radar-dismiss").dispatch("click");
   await settle();
-  assert.deepEqual(posted, [{ mode: "dismiss", media_id: MATRIX.id, kind: "movie", title: MATRIX.title, revision: "rev-f1" }]);
+  assert.deepEqual(posted, [{ mode: "dismiss", media_id: MATRIX.id, kind: "movie", title: MATRIX.title, revision: "rev-f1", milestone: "found" }]);
   assert.equal(node("mode-browse").dataset.hasReady, undefined, "cleared before the reply");
   assert.equal(node("radar-dismiss").hidden, true);
   finish();

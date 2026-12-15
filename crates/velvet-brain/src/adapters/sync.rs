@@ -860,9 +860,24 @@ async fn webdav_byte_truth(
         .map(|((hash, _), row)| (hash, row))
         .collect();
     let budget = webdav::probe_budget(secret);
+    let now = Instant::now();
+    const WEBDAV_PROBE_BACKOFF: Duration = Duration::from_secs(24 * 3600);
+    const MAX_WEBDAV_PROBE_BACKOFF: usize = 2048;
+    let backed_off = |hash: &str| {
+        let mut map = state
+            .adapters
+            .webdav_probe_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, &mut until| until > now);
+        map.contains_key(hash)
+    };
     let pending: Vec<_> = sources
         .into_iter()
-        .filter(|s| !facts.contains_key(&crate::preflight::normalize_hash(&s.facts_hash)))
+        .filter(|s| {
+            let norm = crate::preflight::normalize_hash(&s.facts_hash);
+            !facts.contains_key(&norm) && !backed_off(&norm)
+        })
         .take(budget.probes)
         .collect();
     let pass_deadline = tokio::time::Instant::now() + WEBDAV_PROBE_PASS;
@@ -870,34 +885,50 @@ async fn webdav_byte_truth(
     let probed: Vec<_> = futures::stream::iter(0..pending.len())
         .map(|i| async move {
             let source = &pending[i];
+            let norm = crate::preflight::normalize_hash(&source.facts_hash);
             let deadline = pass_deadline.min(tokio::time::Instant::now() + WEBDAV_PROBE_TIMEOUT);
-            let truth = tokio::time::timeout_at(
+            let row = tokio::time::timeout_at(
                 deadline,
                 state.adapters.byte_truth.probe(&state.adapters, source),
             )
             .await
             .ok()
-            .flatten()?;
-            let f = &truth.facts;
-            (f.vcodec.is_some() || !f.audio_tracks.is_empty()).then(|| {
-                let report = crate::preflight::ProbeReport {
-                    facts: truth.facts.clone(),
-                    os_file_hash: None,
-                    windows: 0,
-                    elapsed: Duration::ZERO,
-                };
-                crate::preflight::facts_row(&source.facts_hash, 0, &report)
-            })
+            .flatten()
+            .and_then(|truth| {
+                let f = &truth.facts;
+                (f.vcodec.is_some() || !f.audio_tracks.is_empty()).then(|| {
+                    let report = crate::preflight::ProbeReport {
+                        facts: truth.facts.clone(),
+                        os_file_hash: None,
+                        windows: 0,
+                        elapsed: Duration::ZERO,
+                    };
+                    crate::preflight::facts_row(&source.facts_hash, 0, &report)
+                })
+            });
+            (norm, row)
         })
         .buffer_unordered(budget.concurrency.max(1))
         .collect()
         .await;
-    facts.extend(
-        probed
-            .into_iter()
-            .flatten()
-            .map(|row| (row.info_hash.clone(), row)),
-    );
+    {
+        let mut backoff = state
+            .adapters
+            .webdav_probe_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (norm, row) in probed {
+            if let Some(row) = row {
+                backoff.remove(&norm);
+                facts.insert(row.info_hash.clone(), row);
+            } else {
+                if backoff.len() >= MAX_WEBDAV_PROBE_BACKOFF {
+                    backoff.clear();
+                }
+                backoff.insert(norm, Instant::now() + WEBDAV_PROBE_BACKOFF);
+            }
+        }
+    }
     facts
 }
 

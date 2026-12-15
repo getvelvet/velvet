@@ -1030,7 +1030,10 @@
         else state.radarQueued = true;
       }
       var repeated = cmd && state.radarWrites.some(function (write) {
-        return write.cmd.media_id === cmd.media_id && write.cmd.mode === cmd.mode && write.cmd.season === cmd.season;
+        return write.cmd.media_id === cmd.media_id
+          && write.cmd.mode === cmd.mode
+          && write.cmd.season === cmd.season
+          && write.cmd.milestone === cmd.milestone;
       });
       if (!repeated && (cmd || reply.ok)) historyAction(reply);
       if (state.radarWrites.length) {

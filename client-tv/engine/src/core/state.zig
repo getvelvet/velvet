@@ -5486,6 +5486,8 @@ pub const AppState = struct {
                     try w.writeAll(",\"revision\":");
                     try std.json.Stringify.encodeJsonString(arrival.revision.get(), .{}, w);
                 }
+                const milestone: []const u8 = if (arrival.newly_ready) "ready" else "found";
+                try w.print(",\"milestone\":\"{s}\"", .{milestone});
             }
             try w.print(",\"mode\":\"{s}\"}}", .{@tagName(mode)});
         } else {
@@ -6781,7 +6783,7 @@ pub const AppState = struct {
         self.openDetailEx(item, return_mode, false);
     }
 
-    fn emitSilentRadarDismiss(self: *AppState, item: *const types.MediaItem, revision: []const u8) void {
+    fn emitSilentRadarDismiss(self: *AppState, item: *const types.MediaItem, revision: []const u8, milestone: []const u8) void {
         if (!self.household.canMonitor() or item.id.len == 0 or revision.len == 0) return;
         var buf: [1024]u8 = undefined;
         var fbs: std.Io.Writer = .fixed(&buf);
@@ -6795,7 +6797,7 @@ pub const AppState = struct {
         }
         w.writeAll(",\"revision\":") catch return;
         std.json.Stringify.encodeJsonString(revision, .{}, w) catch return;
-        w.writeAll(",\"mode\":\"dismiss\"}") catch return;
+        w.print(",\"milestone\":\"{s}\",\"mode\":\"dismiss\"}}", .{milestone}) catch return;
         self.pushCommand(fbs.buffered());
     }
 
@@ -6803,7 +6805,8 @@ pub const AppState = struct {
         const arrival = self.household.arrivalFor(item.id) orelse return;
         self.acknowledged_arrival = arrival.*;
         if (arrival.revision.len > 0) {
-            self.emitSilentRadarDismiss(item, arrival.revision.get());
+            const milestone: []const u8 = if (arrival.newly_ready) "ready" else "found";
+            self.emitSilentRadarDismiss(item, arrival.revision.get(), milestone);
         }
         self.household.markDismissed(item.id);
         self.saved_needs_refresh_on_detail_close = true;

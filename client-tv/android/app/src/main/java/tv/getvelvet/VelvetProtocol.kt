@@ -371,6 +371,7 @@ sealed interface EngineCommand {
         val workId: Long? = null,
         val season: Int? = null,
         val revision: String? = null,
+        val milestone: String? = null,
     ) : EngineCommand {
         fun requestBody(): JSONObject = JSONObject()
             .put("media_id", mediaId).put("kind", kind).put("title", title).put("mode", mode)
@@ -378,6 +379,7 @@ sealed interface EngineCommand {
                 workId?.let { put("work_id", it) }
                 season?.let { put("season", it) }
                 revision?.let { put("revision", it) }
+                milestone?.let { put("milestone", it) }
             }
     }
     /** Detail opened: fetch its Connection Strip. */
@@ -671,6 +673,11 @@ sealed interface EngineCommand {
                     workId = o.optLong("work_id", 0L).takeIf { it > 0L },
                     season = season?.takeIf { it >= 0 },
                     revision = if (o.isNull("revision")) null else o.opt("revision") as? String ?: return null,
+                    milestone = if (!o.has("milestone") || o.isNull("milestone")) {
+                        null
+                    } else {
+                        (o.opt("milestone") as? String)?.takeIf { it == "found" || it == "ready" } ?: return null
+                    },
                 )
                 "load_connections" -> o.str("media_id")?.takeIf { it.isNotEmpty() }?.let { LoadConnections(it) }
                 "open_connection" -> {

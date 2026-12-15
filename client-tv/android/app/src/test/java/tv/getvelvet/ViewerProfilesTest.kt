@@ -236,6 +236,13 @@ class ViewerProfilesTest {
         action.put("revision", row.getString("revision"))
         val dismiss = EngineCommand.parse(action.toString()) as EngineCommand.SetRadar
         assertEquals(revision, dismiss.requestBody().getString("revision"))
+        assertFalse(dismiss.requestBody().has("milestone"))
+        val foundDismiss = EngineCommand.parse(
+            JSONObject(action.toString()).put("milestone", "found").toString(),
+        ) as EngineCommand.SetRadar
+        assertEquals("found", foundDismiss.requestBody().getString("milestone"))
+        assertNull(EngineCommand.parse(JSONObject(action.toString()).put("milestone", "bogus").toString()))
+        assertNull(EngineCommand.parse(JSONObject(action.toString()).put("milestone", 42).toString()))
         assertNull(EngineCommand.parse(action.put("revision", 123).toString()))
     }
 

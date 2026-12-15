@@ -189,7 +189,22 @@ pub(super) fn choose(
             .map(|r| r.file.hint.unit)
             .collect::<HashSet<_>>()
             .len();
+        let plausible_units = rows
+            .iter()
+            .filter(|r| r.unmeasured_plausible || r.confidence != Confidence::Unknown)
+            .map(|r| r.file.hint.unit)
+            .collect::<HashSet<_>>()
+            .len();
         if found >= total && eligible_units < total {
+            if plausible_units < total {
+                return incomplete(
+                    obs,
+                    found,
+                    "Waiting for the requested audio or subtitles.",
+                    tags,
+                    false,
+                );
+            }
             // Complete inspected/owned files found, just not yet byte-measured
             // (e.g. TorBox on Exact, unstarted season, or explicit language check).
             let summary = if obs.mode == Mode::Season {
@@ -204,14 +219,19 @@ pub(super) fn choose(
             tags.extend(cache_only_tags(obs));
             tags.sort_unstable();
             tags.dedup();
-            let reported_found = if obs.mode == Mode::Copy { 1 } else { found };
+            if obs.mode == Mode::Season {
+                let summary = format!(
+                    "Season sources found on {provider} · Choose Source to check episodes."
+                );
+                return incomplete(obs, found, &summary, tags, false);
+            }
             if obs.digital_released {
                 let summary =
                     format!("Copy found on {provider} · Audio and picture checked when you play.");
-                return incomplete(obs, reported_found, &summary, tags, true);
+                return incomplete(obs, 1, &summary, tags, true);
             }
             let summary = format!("Found on {provider} · Waiting for digital release.");
-            return incomplete(obs, reported_found, &summary, tags, false);
+            return incomplete(obs, 1, &summary, tags, false);
         }
         if found < total
             && obs.release_detected
@@ -219,6 +239,15 @@ pub(super) fn choose(
             && !blocked.tracks
             && !blocked.playback
         {
+            if obs.mode == Mode::Season {
+                return incomplete(
+                    obs,
+                    found,
+                    "Season sources detected · Choose Source to check episodes.",
+                    tags,
+                    false,
+                );
+            }
             return incomplete(
                 obs,
                 found,

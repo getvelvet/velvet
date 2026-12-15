@@ -148,6 +148,20 @@ fn has_arrived_for_saved(
     {
         return false;
     }
+    if entry.assessment.state == velvet_proto::radar::State::Found
+        && (entry.assessment.summary.starts_with("Waiting for")
+            || entry
+                .assessment
+                .summary
+                .starts_with("Source found · Details unavailable")
+            || entry
+                .assessment
+                .summary
+                .contains("Waiting for digital release")
+            || entry.assessment.summary.starts_with("Season sources "))
+    {
+        return false;
+    }
     entry.arrived
 }
 

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use axum::extract::rejection::JsonRejection;
@@ -439,6 +439,9 @@ pub struct AdaptersService {
     sync_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
     publish_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     sync_receipts: Mutex<HashMap<String, AdapterSyncReceipt>>,
+    /// Per-revision WebDAV probe failure backoff (24h TTL, bounded) so failing
+    /// or unparseable files cannot starve the rest of the library across syncs.
+    webdav_probe_backoff: Mutex<HashMap<String, Instant>>,
     scrobble_tx: RwLock<Option<mpsc::Sender<ScrobbleEvent>>>,
 }
 
@@ -513,6 +516,7 @@ impl AdaptersService {
             sync_slots: Mutex::new(HashMap::new()),
             publish_locks: Mutex::new(HashMap::new()),
             sync_receipts: Mutex::new(HashMap::new()),
+            webdav_probe_backoff: Mutex::new(HashMap::new()),
             scrobble_tx: RwLock::new(None),
         });
         service.replace_configs(initial);

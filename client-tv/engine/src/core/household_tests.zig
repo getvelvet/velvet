@@ -428,7 +428,7 @@ test "dismiss sends the matching arrival revision from a refresh or a mutation r
     app.onDpad(.down);
     app.onDpad(.select);
     try expectCommand(&app,
-        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","revision":"CaFE0134-3fc6-4be5-a054-057ed7177Be0","mode":"dismiss"}
+        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","revision":"CaFE0134-3fc6-4be5-a054-057ed7177Be0","milestone":"ready","mode":"dismiss"}
     );
     try app.setHistoryActionJson(
         \\{"action":"radar","ok":true,"media_id":"series:4","mode":"dismiss","items":[
@@ -437,7 +437,7 @@ test "dismiss sends the matching arrival revision from a refresh or a mutation r
     app.onDpad(.select);
     try t.expect(pointer.handle(&app, .click, .household, 2));
     try expectCommand(&app,
-        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","revision":"next-arrival","mode":"dismiss"}
+        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","revision":"next-arrival","milestone":"ready","mode":"dismiss"}
     );
     app.onDpad(.back);
     app.onDpad(.select);
@@ -486,7 +486,7 @@ test "franchise Radar follows the selected cour or film for actions and status" 
     app.onDpad(.down);
     app.onDpad(.select);
     try expectCommand(&app,
-        \\{"cmd":"set_radar","media_id":"al:102","kind":"anime","title":"Night Returns","work_id":52,"mode":"dismiss"}
+        \\{"cmd":"set_radar","media_id":"al:102","kind":"anime","title":"Night Returns","work_id":52,"milestone":"ready","mode":"dismiss"}
     );
     app.onDpad(.back);
     try t.expect(pointer.handle(&app, .click, .series_episodes, 65533));
@@ -1054,4 +1054,27 @@ test "found badges precede counts, support dismissal and retain durable arrival"
     h.syncModes();
     try t.expectEqualStrings("Stop monitoring", h.row(1).label);
     try t.expect(row.arrived and !h.hasNewlyReady());
+}
+
+test "silent and manual dismiss of Source found send milestone found" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(EVERYONE);
+    try app.setHomeJson(HOME);
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"items":[{"media_id":"movie:7","mode":"copy","newly_found":true,"arrived":true,"revision":"rev-f7"}]}
+    );
+    app.openDetail(app.focusedItem().?);
+    var saw_found = false;
+    while (app.popCommand()) |cmd| {
+        defer app.allocator.free(cmd);
+        if (std.mem.find(u8, cmd, "\"cmd\":\"set_radar\"") != null and
+            std.mem.find(u8, cmd, "\"mode\":\"dismiss\"") != null and
+            std.mem.find(u8, cmd, "\"revision\":\"rev-f7\"") != null and
+            std.mem.find(u8, cmd, "\"milestone\":\"found\"") != null)
+        {
+            saw_found = true;
+        }
+    }
+    try t.expect(saw_found);
 }

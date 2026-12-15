@@ -303,8 +303,8 @@ async fn resolve_target(
         let digital_released = match digital_date {
             Some(day) => day <= today,
             None => match premiere {
-                Some(p) => today.signed_duration_since(p).num_days() >= 30,
-                None => stream.year.is_none_or(|y| i32::from(y) <= today.year()),
+                Some(p) => today.signed_duration_since(p).num_days() >= 45,
+                None => stream.year.is_some_and(|y| i32::from(y) < today.year()),
             },
         };
         return Ok(Target {
