@@ -863,50 +863,83 @@ async fn webdav_byte_truth(
     let now = Instant::now();
     const WEBDAV_PROBE_BACKOFF: Duration = Duration::from_secs(24 * 3600);
     const MAX_WEBDAV_PROBE_BACKOFF: usize = 2048;
-    let backed_off = |hash: &str| {
-        let mut map = state
+    // Prune expired entries once per sync instead of once per source.
+    let mut eligible: Vec<_> = {
+        let mut backoff = state
             .adapters
             .webdav_probe_backoff
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, &mut until| until > now);
-        map.contains_key(hash)
+        backoff.retain(|_, &mut until| until > now);
+        sources
+            .into_iter()
+            .filter(|s| {
+                let norm = crate::preflight::normalize_hash(&s.facts_hash);
+                !facts.contains_key(&norm) && !backoff.contains_key(&(s.adapter_id.clone(), norm))
+            })
+            .collect()
     };
-    let pending: Vec<_> = sources
-        .into_iter()
-        .filter(|s| {
-            let norm = crate::preflight::normalize_hash(&s.facts_hash);
-            !facts.contains_key(&norm) && !backed_off(&norm)
-        })
-        .take(budget.probes)
-        .collect();
+    // Rotate starting offset per adapter so a failing prefix can never starve
+    // later files even after the 24h backoff TTL expires.
+    if !eligible.is_empty() && budget.probes > 0 {
+        let mut cursors = state
+            .adapters
+            .webdav_probe_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cursor = cursors.entry(adapter_id.to_owned()).or_insert(0);
+        let offset = *cursor % eligible.len();
+        eligible.rotate_left(offset);
+        *cursor = offset.saturating_add(budget.probes.min(eligible.len()));
+    }
+    let pending: Vec<_> = eligible.into_iter().take(budget.probes).collect();
     let pass_deadline = tokio::time::Instant::now() + WEBDAV_PROBE_PASS;
     let pending = &pending;
+    enum SyncProbe {
+        Probed(Box<velvet_db::ReleaseFactsRow>),
+        Failed,
+        Skipped,
+    }
     let probed: Vec<_> = futures::stream::iter(0..pending.len())
         .map(|i| async move {
             let source = &pending[i];
             let norm = crate::preflight::normalize_hash(&source.facts_hash);
-            let deadline = pass_deadline.min(tokio::time::Instant::now() + WEBDAV_PROBE_TIMEOUT);
-            let row = tokio::time::timeout_at(
+            let now_tokio = tokio::time::Instant::now();
+            if now_tokio >= pass_deadline {
+                return (source.adapter_id.clone(), norm, SyncProbe::Skipped);
+            }
+            let deadline = pass_deadline.min(now_tokio + WEBDAV_PROBE_TIMEOUT);
+            let outcome = match tokio::time::timeout_at(
                 deadline,
-                state.adapters.byte_truth.probe(&state.adapters, source),
+                state
+                    .adapters
+                    .byte_truth
+                    .probe_detailed(&state.adapters, source),
             )
             .await
-            .ok()
-            .flatten()
-            .and_then(|truth| {
-                let f = &truth.facts;
-                (f.vcodec.is_some() || !f.audio_tracks.is_empty()).then(|| {
-                    let report = crate::preflight::ProbeReport {
-                        facts: truth.facts.clone(),
-                        os_file_hash: None,
-                        windows: 0,
-                        elapsed: Duration::ZERO,
-                    };
-                    crate::preflight::facts_row(&source.facts_hash, 0, &report)
-                })
-            });
-            (norm, row)
+            {
+                Ok(super::byte_truth::ProbeOutcome::Probed(truth)) => {
+                    let f = &truth.facts;
+                    if f.vcodec.is_some() || !f.audio_tracks.is_empty() {
+                        let report = crate::preflight::ProbeReport {
+                            facts: truth.facts.clone(),
+                            os_file_hash: None,
+                            windows: 0,
+                            elapsed: Duration::ZERO,
+                        };
+                        SyncProbe::Probed(Box::new(crate::preflight::facts_row(
+                            &source.facts_hash,
+                            0,
+                            &report,
+                        )))
+                    } else {
+                        SyncProbe::Failed
+                    }
+                }
+                Ok(super::byte_truth::ProbeOutcome::Skipped) => SyncProbe::Skipped,
+                Ok(super::byte_truth::ProbeOutcome::Failed) | Err(_) => SyncProbe::Failed,
+            };
+            (source.adapter_id.clone(), norm, outcome)
         })
         .buffer_unordered(budget.concurrency.max(1))
         .collect()
@@ -917,15 +950,26 @@ async fn webdav_byte_truth(
             .webdav_probe_backoff
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (norm, row) in probed {
-            if let Some(row) = row {
-                backoff.remove(&norm);
-                facts.insert(row.info_hash.clone(), row);
-            } else {
-                if backoff.len() >= MAX_WEBDAV_PROBE_BACKOFF {
-                    backoff.clear();
+        for (aid, norm, outcome) in probed {
+            let key = (aid, norm);
+            match outcome {
+                SyncProbe::Probed(row) => {
+                    backoff.remove(&key);
+                    facts.insert(row.info_hash.clone(), *row);
                 }
-                backoff.insert(norm, Instant::now() + WEBDAV_PROBE_BACKOFF);
+                SyncProbe::Failed => {
+                    if backoff.len() >= MAX_WEBDAV_PROBE_BACKOFF
+                        && !backoff.contains_key(&key)
+                        && let Some(evict) = backoff
+                            .iter()
+                            .min_by_key(|(_, until)| **until)
+                            .map(|(k, _)| k.clone())
+                    {
+                        backoff.remove(&evict);
+                    }
+                    backoff.insert(key, Instant::now() + WEBDAV_PROBE_BACKOFF);
+                }
+                SyncProbe::Skipped => {}
             }
         }
     }

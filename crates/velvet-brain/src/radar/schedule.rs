@@ -14,7 +14,7 @@ pub(super) struct Target {
     pub stream: StreamResolveRequest,
     pub units: Vec<u16>,
     /// True once a movie's digital/physical release date has passed (or
-    /// theatrical premiere + 30 days fallback), and always true for aired
+    /// theatrical premiere + 45 days fallback), and always true for aired
     /// episodes or closed seasons. Gates metadata-only `Likely` graduation
     /// and release reminders so early theatrical CAMs never graduate.
     pub digital_released: bool,

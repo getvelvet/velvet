@@ -150,8 +150,8 @@ When two plans meet your matching setting, Velvet favors a confirmed plan
 over one with inferred details. Among equally reliable plans it favors a
 single release.
 
-Source matching decides which matches arrive in **Newly Ready** on Home for
-this viewer and TV. **Exact** needs a **Confirmed** match. **Balanced** and
+Source matching decides which matches arrive as **Newly Ready** in **Saved**
+for this viewer and TV. **Exact** needs a **Confirmed** match. **Balanced** and
 **Flexible** also accept a **Likely** one. Arrivals move the title out of the
 Radar waiting room and into **Saved**, and it stays there if a later check
 goes stale or the TV is offline.
@@ -159,7 +159,8 @@ goes stale or the TV is offline.
 Some sources can’t be verified automatically. Those arrive one step
 earlier as **Source found**: a cached copy turned up, or the release date
 passed and it’s time to look. Use **Choose Source** to play it. If Velvet
-later verifies the same title, it arrives again as **Ready**.
+later verifies the same title, it arrives again as **Ready** unless you’ve
+already played it.
 
 How far Radar gets on its own depends on what the household has connected.
 The Release Radar panel on the phone shows which applies to you.
@@ -167,7 +168,7 @@ The Release Radar panel on the phone shows which applies to you.
 | Coverage | Sources | What Radar does |
 | --- | --- | --- |
 | Confirms | Owned libraries (local, Jellyfin, Plex) and WebDAV | Measures the actual files, so matches can reach **Confirmed**. |
-| Detects | TorBox and Premiumize | Sees a cached copy without fetching it and reports **Source found**. |
+| Detects | TorBox and Premiumize | Sees cached copies without fetching them (reporting **Source found**, or **Likely** on Balanced/Flexible when TorBox exposes clean release details). |
 | Reminds | Real-Debrid, AIOStreams and Usenet | Can’t check availability in the background. Radar reminds you when the release is out. |
 
 Open an episode to pick up where you left off in that episode. A

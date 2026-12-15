@@ -387,30 +387,7 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
                 && !slot.slot.eq_ignore_ascii_case("realdebrid")
         });
     let has_libraries = config.has_local_libraries() || adapter_configured;
-    let radar_coverage = if has_libraries && has_verifiable_debrid {
-        velvet_proto::radar::Coverage {
-            tier: "confirm".into(),
-            summary: "Confirms library copies for each TV and detects cached releases.".into(),
-        }
-    } else if has_libraries {
-        velvet_proto::radar::Coverage {
-            tier: "confirm".into(),
-            summary: "Confirms library copies for each TV.".into(),
-        }
-    } else if has_verifiable_debrid {
-        velvet_proto::radar::Coverage {
-            tier: "detect".into(),
-            summary:
-                "Detects cached releases automatically. Compatibility is checked when you play."
-                    .into(),
-        }
-    } else {
-        velvet_proto::radar::Coverage {
-            tier: "remind".into(),
-            summary: "Release-date reminders only. Your sources check availability when you play."
-                .into(),
-        }
-    };
+    let radar_coverage = crate::radar::coverage_for(has_libraries, has_verifiable_debrid);
     Output::new(Doctor {
         diagnostics,
         brain_reachable,

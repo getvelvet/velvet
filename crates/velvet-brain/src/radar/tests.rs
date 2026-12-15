@@ -1716,15 +1716,15 @@ async fn source_found_arrival_and_progress_keep_movies_in_saved_without_stalenes
             .contains(&"movie:9102".to_string())
     );
 
-    // Another TV ("cast") whose live verdict is a non-actionable Found does NOT
-    // inherit fire's durable `arrived_at` into saved_movies.
+    // Another TV ("cast") whose live verdict is a non-actionable Found (including
+    // prefixed partial-season summaries) does NOT inherit fire's durable `arrived_at`.
     let cast_fp = policy(&state, &profile, "cast");
     let non_actionable = Assessment {
         state: Readiness::Found,
         confidence: Confidence::Unknown,
-        summary: "Waiting for a playable copy for this TV.".into(),
-        found: 1,
-        total: 1,
+        summary: "5 of 8 episodes found · Waiting for a playable copy for this TV.".into(),
+        found: 5,
+        total: 8,
         checked_at: Utc::now().timestamp(),
     };
     state

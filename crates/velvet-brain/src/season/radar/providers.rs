@@ -177,6 +177,7 @@ pub(super) async fn available(
     obs: &mut Observation,
     suppliers: &[String],
     hashes: &[String],
+    candidates: &HashMap<String, &StreamCandidate>,
 ) -> Result<Vec<Pack>> {
     let fresh = state
         .debrid_cache
@@ -239,6 +240,21 @@ pub(super) async fn available(
                 Some(CacheAnswer::Unknown) => {
                     if provider.eq_ignore_ascii_case("realdebrid") {
                         obs.release_detected = true;
+                        if let Some(c) = candidates.get(&hash) {
+                            let episode_identified = obs.request.kind == MediaKind::Movie
+                                || c.file_idx.is_some()
+                                || !crate::episode_markers(
+                                    c.raw_title.lines().next().unwrap_or_default(),
+                                )
+                                .is_empty();
+                            if obs.release_detected_hits.len() < PROVIDER_READS {
+                                obs.release_detected_hits.push(super::ReleaseHit {
+                                    label: c.raw_title.clone(),
+                                    filename: c.filename.clone(),
+                                    episode_identified,
+                                });
+                            }
+                        }
                     } else {
                         obs.deferred = true;
                     }
@@ -282,9 +298,24 @@ pub(super) async fn available(
             // read-only `inspect` (e.g. Premiumize) for actionable "Source
             // found" arrivals instead of discarding them.
             if obs.cache_only_hits.len() < PROVIDER_READS {
+                let (label, filename, episode_identified) = candidates
+                    .get(hash)
+                    .map(|c| {
+                        let ep_id = obs.request.kind == MediaKind::Movie
+                            || c.file_idx.is_some()
+                            || !crate::episode_markers(
+                                c.raw_title.lines().next().unwrap_or_default(),
+                            )
+                            .is_empty();
+                        (c.raw_title.clone(), c.filename.clone(), ep_id)
+                    })
+                    .unwrap_or_else(|| (String::new(), None, true));
                 obs.cache_only_hits.push(super::CacheOnlyHit {
                     provider: provider.clone(),
                     hash: hash.clone(),
+                    label,
+                    filename,
+                    episode_identified,
                 });
             }
             obs.unknown = true;
@@ -520,6 +551,7 @@ impl Observation {
         if !external {
             self.cache_only_hits.clear();
             self.release_detected = false;
+            self.release_detected_hits.clear();
             // Restricted profiles with external streaming disabled only use
             // their permitted local/adapter libraries and must never receive
             // external "Out now · Check sources to play" reminders.
@@ -620,7 +652,7 @@ pub(super) async fn gather(
     if hashes.is_empty() {
         return Ok(());
     }
-    let packs = available(state, obs, &suppliers, &hashes).await?;
+    let packs = available(state, obs, &suppliers, &hashes, &candidates).await?;
     let flights = packs
         .iter()
         .filter_map(|p| {

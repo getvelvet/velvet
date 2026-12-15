@@ -5545,14 +5545,15 @@
 
   function acknowledgeRadarOnOpen(row) {
     if (!isRadarArrival(row)) return false;
-    const milestone = row.newly_ready ? "ready" : "found";
+    const foundOnly = !row.newly_ready;
     radar.items = radar.items.map((item) => (item === row ? { ...item, newly_ready: false, newly_found: false } : item));
     renderRadarIndicators();
     if (!row.revision) return false;
     const epoch = profiles.epoch;
     const serial = ++radar.reading;
     radar.pending = null;
-    const body = { mode: "dismiss", media_id: row.media_id, revision: row.revision, milestone };
+    const body = { mode: "dismiss", media_id: row.media_id, revision: row.revision };
+    if (foundOnly) body.milestone = "found";
     if (row.work_id) body.work_id = row.work_id;
     apiJson("/api/v1/radar", { method: "POST", body, includeSetupToken: false }).then((data) => {
       if (epoch !== profiles.epoch || radar.writing || serial !== radar.reading) return;
@@ -5657,6 +5658,13 @@
     if (!Array.isArray(data?.items)) return false;
     radar.items = data.items.filter((row) => cleanString(row?.media_id)
       && !removed.some((matches) => matches(row.media_id, row.work_id)));
+    if (detail.acknowledgedRadar) {
+      const ack = detail.acknowledgedRadar;
+      const live = radarEntry(ack.media_id, ack.work_id);
+      if (!live || (ack.revision && live.revision && live.revision !== ack.revision)) {
+        detail.acknowledgedRadar = null;
+      }
+    }
     const coverage = cleanString(data.coverage?.summary);
     if (coverage) radar.coverage = coverage;
     radar.supported = true;
@@ -5736,7 +5744,7 @@
     if (!start && existing.work_id) body.work_id = existing.work_id;
     if (mode === "dismiss") {
       if (typeof existing.revision === "string") body.revision = existing.revision;
-      body.milestone = existing.newly_ready ? "ready" : "found";
+      if (!existing.newly_ready) body.milestone = "found";
     }
     const epoch = profiles.epoch;
     const title = detail.title;
@@ -5769,6 +5777,7 @@
         toast("Already available · Saved");
       }
       if (mode === "stop" || mode === "dismiss") {
+        if (mode === "stop") detail.acknowledgedRadar = null;
         const matches = savedMatcher(body);
         radar.home = radar.home.filter((item) => !matches(item.id || item.media_id, item.work_id));
         toast(mode === "stop" ? "Radar stopped. Still in Saved." : "Dismissed. Still in Saved.");

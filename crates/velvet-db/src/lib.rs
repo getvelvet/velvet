@@ -118,7 +118,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// positive signed 32-bit SQLite `user_version`.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x5609;
+const SCHEMA_EPOCH: i64 = 0x560A;
 const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 
 /// Number of pre-migration database snapshots (`<db>.pre-<epoch>`) retained

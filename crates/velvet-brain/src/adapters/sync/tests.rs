@@ -2012,5 +2012,19 @@ async fn webdav_probe_failures_back_off_so_later_files_are_not_starved() {
         gets.load(SeqCst)
     );
 
+    // Reconfiguring the adapter clears its failure backoff so previously failed
+    // files are eligible for probing immediately on the next sync.
+    let mut updated = webdav_secret(addr);
+    updated.username = Some("reconfigured".into());
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), updated)].into());
+    gets.store(0, SeqCst);
+    sync_adapter(&state, ADAPTER).await.unwrap();
+    assert!(
+        gets.load(SeqCst) > 0,
+        "reconfigured WebDAV adapter must clear probe failure backoff"
+    );
+
     server.abort();
 }

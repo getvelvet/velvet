@@ -428,7 +428,7 @@ test "dismiss sends the matching arrival revision from a refresh or a mutation r
     app.onDpad(.down);
     app.onDpad(.select);
     try expectCommand(&app,
-        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","revision":"CaFE0134-3fc6-4be5-a054-057ed7177Be0","milestone":"ready","mode":"dismiss"}
+        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","revision":"CaFE0134-3fc6-4be5-a054-057ed7177Be0","mode":"dismiss"}
     );
     try app.setHistoryActionJson(
         \\{"action":"radar","ok":true,"media_id":"series:4","mode":"dismiss","items":[
@@ -437,7 +437,7 @@ test "dismiss sends the matching arrival revision from a refresh or a mutation r
     app.onDpad(.select);
     try t.expect(pointer.handle(&app, .click, .household, 2));
     try expectCommand(&app,
-        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","revision":"next-arrival","milestone":"ready","mode":"dismiss"}
+        \\{"cmd":"set_radar","media_id":"series:4","kind":"series","title":"Night","revision":"next-arrival","mode":"dismiss"}
     );
     app.onDpad(.back);
     app.onDpad(.select);
@@ -486,7 +486,7 @@ test "franchise Radar follows the selected cour or film for actions and status" 
     app.onDpad(.down);
     app.onDpad(.select);
     try expectCommand(&app,
-        \\{"cmd":"set_radar","media_id":"al:102","kind":"anime","title":"Night Returns","work_id":52,"milestone":"ready","mode":"dismiss"}
+        \\{"cmd":"set_radar","media_id":"al:102","kind":"anime","title":"Night Returns","work_id":52,"mode":"dismiss"}
     );
     app.onDpad(.back);
     try t.expect(pointer.handle(&app, .click, .series_episodes, 65533));

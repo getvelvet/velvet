@@ -3,13 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use velvet_proto::{
+    MediaKind,
     profiles::SourceMatching,
     radar::{Assessment, Confidence, Mode, State},
 };
 
 use super::{
     Hint, Observation,
-    fit::{Blocked, Fit},
+    fit::{Blocked, Fit, Viewer},
 };
 
 type Plan = (Assessment, Vec<Hint>, Vec<String>, bool);
@@ -114,6 +115,7 @@ enum Run {
 
 pub(super) fn choose(
     obs: &Observation,
+    viewer: &Viewer,
     rows: &[Fit<'_>],
     matching: SourceMatching,
     blocked: Blocked,
@@ -214,27 +216,51 @@ pub(super) fn choose(
             };
             return incomplete(obs, found, &summary, tags, obs.digital_released);
         }
+        let hit_plausible = |label: &str, filename: Option<&str>, episode_identified: bool| {
+            (obs.request.kind == MediaKind::Movie || episode_identified)
+                && !viewer.is_foreign_only(obs.request.kind, label, filename)
+        };
         if found < total && !obs.cache_only_hits.is_empty() {
-            let provider = provider_display_name(&obs.cache_only_hits[0].provider);
-            tags.extend(cache_only_tags(obs));
-            tags.sort_unstable();
-            tags.dedup();
-            if obs.mode == Mode::Season {
-                let summary = format!(
-                    "Season sources found on {provider} · Choose Source to check episodes."
-                );
-                return incomplete(obs, found, &summary, tags, false);
+            let plausible_hit = obs
+                .cache_only_hits
+                .iter()
+                .find(|h| hit_plausible(&h.label, h.filename.as_deref(), h.episode_identified));
+            if let Some(hit) = plausible_hit {
+                let provider = provider_display_name(&hit.provider);
+                tags.extend(cache_only_tags(obs));
+                tags.sort_unstable();
+                tags.dedup();
+                if obs.mode == Mode::Season {
+                    let summary = format!(
+                        "Season sources found on {provider} · Choose Source to check episodes."
+                    );
+                    return incomplete(obs, found, &summary, tags, false);
+                }
+                if obs.digital_released {
+                    let summary = format!(
+                        "Copy found on {provider} · Audio and picture checked when you play."
+                    );
+                    return incomplete(obs, 1, &summary, tags, true);
+                }
+                let summary = format!("Found on {provider} · Waiting for digital release.");
+                return incomplete(obs, 1, &summary, tags, false);
             }
-            if obs.digital_released {
-                let summary =
-                    format!("Copy found on {provider} · Audio and picture checked when you play.");
-                return incomplete(obs, 1, &summary, tags, true);
-            }
-            let summary = format!("Found on {provider} · Waiting for digital release.");
-            return incomplete(obs, 1, &summary, tags, false);
+            return incomplete(
+                obs,
+                found,
+                "Waiting for the requested audio or subtitles.",
+                tags,
+                false,
+            );
         }
+        let has_plausible_release = obs.release_detected
+            && (obs.release_detected_hits.is_empty()
+                || obs
+                    .release_detected_hits
+                    .iter()
+                    .any(|h| hit_plausible(&h.label, h.filename.as_deref(), h.episode_identified)));
         if found < total
-            && obs.release_detected
+            && has_plausible_release
             && obs.digital_released
             && !blocked.tracks
             && !blocked.playback
@@ -257,6 +283,7 @@ pub(super) fn choose(
             );
         }
         if found < total
+            && obs.mode == Mode::Copy
             && obs.files.is_empty()
             && obs.cache_only_hits.is_empty()
             && !obs.can_verify_sources

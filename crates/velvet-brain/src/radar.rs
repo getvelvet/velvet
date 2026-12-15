@@ -342,24 +342,7 @@ async fn already_available_locally(state: &Arc<BrainState>, actor: &str, req: &R
     eval.active.state == Readiness::Ready && eval.active.confidence >= min_conf
 }
 
-/// Summarize the highest automatic Release Radar tier this household's enabled
-/// sources can honestly support.
-pub(crate) async fn coverage(state: &BrainState) -> Coverage {
-    let has_libraries = state.has_local_libraries()
-        || state
-            .adapters
-            .available_inventory(&state.db)
-            .await
-            .is_ok_and(|active| !active.is_empty());
-    let has_verifiable_debrid = state.plugins.builtin_scrapers_enabled()
-        && state.plugins.builtin_scraper_count() > 0
-        && state.plugins.debrid_provider_ids().into_iter().any(|id| {
-            state
-                .plugins
-                .debrid_capabilities(&id)
-                .is_some_and(|c| c.typed)
-                && !id.eq_ignore_ascii_case("realdebrid")
-        });
+pub(crate) fn coverage_for(has_libraries: bool, has_verifiable_debrid: bool) -> Coverage {
     if has_libraries && has_verifiable_debrid {
         Coverage {
             tier: "confirm".into(),
@@ -384,6 +367,27 @@ pub(crate) async fn coverage(state: &BrainState) -> Coverage {
                 .into(),
         }
     }
+}
+
+/// Summarize the highest automatic Release Radar tier this household's enabled
+/// sources can honestly support.
+pub(crate) async fn coverage(state: &BrainState) -> Coverage {
+    let has_libraries = state.has_local_libraries()
+        || state
+            .adapters
+            .available_inventory(&state.db)
+            .await
+            .is_ok_and(|active| !active.is_empty());
+    let has_verifiable_debrid = state.plugins.builtin_scrapers_enabled()
+        && state.plugins.builtin_scraper_count() > 0
+        && state.plugins.debrid_provider_ids().into_iter().any(|id| {
+            state
+                .plugins
+                .debrid_capabilities(&id)
+                .is_some_and(|c| c.typed)
+                && !id.eq_ignore_ascii_case("realdebrid")
+        });
+    coverage_for(has_libraries, has_verifiable_debrid)
 }
 
 pub(crate) async fn enrich_arrival_card(

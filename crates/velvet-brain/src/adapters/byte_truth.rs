@@ -40,6 +40,13 @@ impl From<&AdapterSource> for Key {
 }
 
 #[derive(Debug)]
+pub(crate) enum ProbeOutcome {
+    Probed(Arc<Truth>),
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug)]
 pub(crate) struct Truth {
     pub facts: ContainerFacts,
     pub cues: Option<Arc<cues::CueIndex>>,
@@ -243,8 +250,19 @@ impl ByteTruthCache {
         adapters: &AdaptersService,
         source: &AdapterSource,
     ) -> Option<Arc<Truth>> {
+        match self.probe_detailed(adapters, source).await {
+            ProbeOutcome::Probed(truth) => Some(truth),
+            ProbeOutcome::Failed | ProbeOutcome::Skipped => None,
+        }
+    }
+
+    pub(crate) async fn probe_detailed(
+        &self,
+        adapters: &AdaptersService,
+        source: &AdapterSource,
+    ) -> ProbeOutcome {
         if !adapters.is_generation_live(&source.adapter_id, source.generation) {
-            return None;
+            return ProbeOutcome::Skipped;
         }
         let key = Key::from(source);
         let deadline = Instant::now() + PROBE_BUDGET;
@@ -254,7 +272,7 @@ impl ByteTruthCache {
                 Access::Wait(flight.subscribe())
             } else {
                 if state.flights.len() >= MAX_FLIGHTS {
-                    return None;
+                    return ProbeOutcome::Skipped;
                 }
                 let cached = state.entries.get(&key).map(|entry| entry.truth.clone());
                 let (sender, _) = watch::channel(FlightResult::Pending);
@@ -272,16 +290,16 @@ impl ByteTruthCache {
         };
         match access {
             Access::Wait(mut receiver) => {
-                let result = tokio::time::timeout_at(
+                let Ok(Ok(done)) = tokio::time::timeout_at(
                     deadline,
                     receiver.wait_for(|v| matches!(v, FlightResult::Done(..))),
                 )
                 .await
-                .ok()?
-                .ok()?
-                .clone();
-                let FlightResult::Done(truth, revision) = result else {
-                    return None;
+                else {
+                    return ProbeOutcome::Skipped;
+                };
+                let FlightResult::Done(truth, revision) = done.clone() else {
+                    return ProbeOutcome::Skipped;
                 };
                 let current = {
                     let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,10 +309,16 @@ impl ByteTruthCache {
                             .zip(state.entries.get(&key))
                             .is_some_and(|(result, entry)| Arc::ptr_eq(result, &entry.truth))
                 };
-                if current && adapters.is_generation_live(&source.adapter_id, source.generation) {
-                    return truth;
+                if !adapters.is_generation_live(&source.adapter_id, source.generation) {
+                    return ProbeOutcome::Skipped;
                 }
-                None
+                if current {
+                    truth
+                        .map(ProbeOutcome::Probed)
+                        .unwrap_or(ProbeOutcome::Failed)
+                } else {
+                    ProbeOutcome::Skipped
+                }
             }
             Access::Lead(leader, cached) => {
                 let checked = probe_ranges(adapters, source, cached.as_deref(), deadline, || {
@@ -319,7 +343,7 @@ impl ByteTruthCache {
                         .get(&leader.key)
                         .is_some_and(|s| Arc::ptr_eq(s, &leader.sender))
                 {
-                    return None;
+                    return ProbeOutcome::Skipped;
                 }
                 let result = match checked {
                     Ok(Probe::Hit) => {
@@ -352,6 +376,8 @@ impl ByteTruthCache {
                     .sender
                     .send_replace(FlightResult::Done(result.clone(), state.invalidation));
                 result
+                    .map(ProbeOutcome::Probed)
+                    .unwrap_or(ProbeOutcome::Failed)
             }
         }
     }

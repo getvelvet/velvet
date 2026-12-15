@@ -156,9 +156,15 @@ async fn oracle_miss_withdraws_an_arrival_and_radar_consumes_cached_losses_witho
     wait_for_row(&b, CacheState::Unavailable).await;
 
     let mut o = observe(&b, &request(0), &[0], Mode::Copy).await.unwrap();
-    let packs = providers::available(&b, &mut o, &["torbox".into()], &[HASH.into(), OTHER.into()])
-        .await
-        .unwrap();
+    let packs = providers::available(
+        &b,
+        &mut o,
+        &["torbox".into()],
+        &[HASH.into(), OTHER.into()],
+        &Default::default(),
+    )
+    .await
+    .unwrap();
     assert!(packs.is_empty());
     assert!(!o.deferred());
     assert_eq!(
@@ -208,7 +214,7 @@ async fn switched_account_and_replaced_component_ignore_both_kinds_of_fresh_rows
     crate::plugin_install::reload_live(&b, None).await.unwrap();
     replies.ready.store(false, Ordering::Relaxed);
     let mut o = observe(&b, &request(0), &[0], Mode::Copy).await.unwrap();
-    let packs = providers::available(&b, &mut o, &["torbox".into()], &hashes)
+    let packs = providers::available(&b, &mut o, &["torbox".into()], &hashes, &Default::default())
         .await
         .unwrap();
     assert!(packs.is_empty());

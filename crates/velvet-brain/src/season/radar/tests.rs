@@ -1041,6 +1041,9 @@ async fn cache_only_hit_release_detected_and_reminder_floor_produce_actionable_f
     obs.cache_only_hits.push(CacheOnlyHit {
         provider: "premiumize".into(),
         hash: HASH.into(),
+        label: "Story.2024.1080p.WEB-DL.H264.mkv".into(),
+        filename: None,
+        episode_identified: true,
     });
     obs.unknown = true;
     obs.set_digital_released(false);
@@ -2079,6 +2082,9 @@ async fn season_cache_only_and_release_detected_do_not_claim_full_season_arrival
     o.cache_only_hits.push(CacheOnlyHit {
         provider: "premiumize".into(),
         hash: HASH.into(),
+        label: "Story.S01E01.1080p.WEB-DL.mkv".into(),
+        filename: None,
+        episode_identified: true,
     });
     let dec = evaluate(&b, &o, &r, Balanced).await.unwrap();
     assert_eq!(dec.active.state, State::Waiting);
@@ -2098,6 +2104,62 @@ async fn season_cache_only_and_release_detected_do_not_claim_full_season_arrival
     assert_eq!(dec_rd.active.state, State::Waiting);
     assert!(!dec_rd.sources.actionable_found);
     assert!(dec_rd.active.summary.contains("Season sources detected"));
+
+    // Addon-only season reminder must also stay non-actionable (never inverted vs detected).
+    o.release_detected = false;
+    o.can_verify_sources = false;
+    o.set_digital_released(true);
+    let dec_rem = evaluate(&b, &o, &r, Balanced).await.unwrap();
+    assert_eq!(dec_rem.active.state, State::Waiting);
+    assert!(!dec_rem.sources.actionable_found);
+}
+
+#[tokio::test]
+async fn foreign_only_and_unidentified_cache_only_or_rd_hits_do_not_announce_found() {
+    let (_dir, b) = brain().await;
+    let r = request(0);
+    // Foreign-only Premiumize hit for an English viewer.
+    let mut pm = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    pm.cache_only_hits.push(CacheOnlyHit {
+        provider: "premiumize".into(),
+        hash: HASH.into(),
+        label: "Story.2024.1080p.FRENCH.WEB-DL.H264.mkv".into(),
+        filename: None,
+        episode_identified: true,
+    });
+    pm.set_digital_released(true);
+    let pm_dec = evaluate(&b, &pm, &r, Balanced).await.unwrap();
+    assert!(!pm_dec.sources.actionable_found);
+    assert_eq!(
+        pm_dec.active.summary,
+        "Waiting for the requested audio or subtitles."
+    );
+
+    // Foreign-only Real-Debrid hit.
+    let mut rd = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    rd.release_detected = true;
+    rd.release_detected_hits.push(ReleaseHit {
+        label: "Story.2024.1080p.FRENCH.WEB-DL.H264.mkv".into(),
+        filename: None,
+        episode_identified: true,
+    });
+    rd.set_digital_released(true);
+    let rd_dec = evaluate(&b, &rd, &r, Balanced).await.unwrap();
+    assert!(!rd_dec.sources.actionable_found);
+
+    // Unidentified episodic cache-only hit (no file_idx and no S/E marker).
+    let ep = request(1);
+    let mut ep_pm = observe(&b, &ep, &[1], Mode::Copy).await.unwrap();
+    ep_pm.cache_only_hits.push(CacheOnlyHit {
+        provider: "premiumize".into(),
+        hash: HASH.into(),
+        label: "Story.Complete.1080p.WEB-DL".into(),
+        filename: None,
+        episode_identified: false,
+    });
+    ep_pm.set_digital_released(true);
+    let ep_dec = evaluate(&b, &ep_pm, &ep, Balanced).await.unwrap();
+    assert!(!ep_dec.sources.actionable_found);
 }
 
 #[tokio::test]
@@ -2110,6 +2172,9 @@ async fn restricted_profile_with_external_disabled_does_not_emit_out_now_reminde
     o.cache_only_hits.push(CacheOnlyHit {
         provider: "premiumize".into(),
         hash: HASH.into(),
+        label: "Story.2024.1080p.WEB-DL.mkv".into(),
+        filename: None,
+        episode_identified: true,
     });
     let mut restricted = velvet_proto::profiles::Profile::everyone();
     restricted.source_policy.allow_external_sources = false;

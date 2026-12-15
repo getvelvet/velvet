@@ -5486,8 +5486,12 @@ pub const AppState = struct {
                     try w.writeAll(",\"revision\":");
                     try std.json.Stringify.encodeJsonString(arrival.revision.get(), .{}, w);
                 }
-                const milestone: []const u8 = if (arrival.newly_ready) "ready" else "found";
-                try w.print(",\"milestone\":\"{s}\"", .{milestone});
+                // Send `milestone:"found"` only for Source found arrivals (which
+                // only new Brains emit); omit for Ready to stay compatible with
+                // older Brains using `deny_unknown_fields`.
+                if (!arrival.newly_ready) {
+                    try w.writeAll(",\"milestone\":\"found\"");
+                }
             }
             try w.print(",\"mode\":\"{s}\"}}", .{@tagName(mode)});
         } else {
@@ -6783,7 +6787,7 @@ pub const AppState = struct {
         self.openDetailEx(item, return_mode, false);
     }
 
-    fn emitSilentRadarDismiss(self: *AppState, item: *const types.MediaItem, revision: []const u8, milestone: []const u8) void {
+    fn emitSilentRadarDismiss(self: *AppState, item: *const types.MediaItem, revision: []const u8, found_only: bool) void {
         if (!self.household.canMonitor() or item.id.len == 0 or revision.len == 0) return;
         var buf: [1024]u8 = undefined;
         var fbs: std.Io.Writer = .fixed(&buf);
@@ -6797,7 +6801,10 @@ pub const AppState = struct {
         }
         w.writeAll(",\"revision\":") catch return;
         std.json.Stringify.encodeJsonString(revision, .{}, w) catch return;
-        w.print(",\"milestone\":\"{s}\",\"mode\":\"dismiss\"}}", .{milestone}) catch return;
+        if (found_only) {
+            w.writeAll(",\"milestone\":\"found\"") catch return;
+        }
+        w.writeAll(",\"mode\":\"dismiss\"}") catch return;
         self.pushCommand(fbs.buffered());
     }
 
@@ -6805,8 +6812,7 @@ pub const AppState = struct {
         const arrival = self.household.arrivalFor(item.id) orelse return;
         self.acknowledged_arrival = arrival.*;
         if (arrival.revision.len > 0) {
-            const milestone: []const u8 = if (arrival.newly_ready) "ready" else "found";
-            self.emitSilentRadarDismiss(item, arrival.revision.get(), milestone);
+            self.emitSilentRadarDismiss(item, arrival.revision.get(), !arrival.newly_ready);
         }
         self.household.markDismissed(item.id);
         self.saved_needs_refresh_on_detail_close = true;

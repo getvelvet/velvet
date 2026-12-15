@@ -547,39 +547,41 @@ impl VelvetDb {
             decoder_tags: sources.decoder,
             actionable_found,
         })?;
-        let conn = self.lock_write_conn().await?;
-        let count = conn
-            .execute(
-                "INSERT INTO radar_results(viewer_id,title_key,revision,device_id,policy,result,generation)
-            SELECT viewer_id,title_key,revision,?4,?5,?6,generation FROM radar_requests
-            WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND generation=?7
-            ON CONFLICT(viewer_id,title_key,device_id) DO UPDATE SET
-                revision=excluded.revision,policy=excluded.policy,result=excluded.result,generation=excluded.generation",
-                (
-                    watch.viewer.as_str(),
-                    watch.key.as_str(),
-                    watch.revision.as_str(),
-                    screen,
-                    policy,
-                    payload,
-                    watch.generation,
-                ),
-            )
-            .await?;
-        if count == 1 && mark_arrived {
-            conn.execute(
-                "UPDATE radar_requests SET arrived_at=?1
-                 WHERE viewer_id=?2 AND title_key=?3 AND revision=?4 AND arrived_at=0",
-                (
-                    arrived_ts,
-                    watch.viewer.as_str(),
-                    watch.key.as_str(),
-                    watch.revision.as_str(),
-                ),
-            )
-            .await?;
-        }
-        Ok(count == 1)
+        self.write_tx("publish Radar assessment", async |conn| {
+            let count = conn
+                .execute(
+                    "INSERT INTO radar_results(viewer_id,title_key,revision,device_id,policy,result,generation)
+                SELECT viewer_id,title_key,revision,?4,?5,?6,generation FROM radar_requests
+                WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND generation=?7
+                ON CONFLICT(viewer_id,title_key,device_id) DO UPDATE SET
+                    revision=excluded.revision,policy=excluded.policy,result=excluded.result,generation=excluded.generation",
+                    (
+                        watch.viewer.as_str(),
+                        watch.key.as_str(),
+                        watch.revision.as_str(),
+                        screen,
+                        policy,
+                        payload.as_str(),
+                        watch.generation,
+                    ),
+                )
+                .await?;
+            if count == 1 && mark_arrived {
+                conn.execute(
+                    "UPDATE radar_requests SET arrived_at=?1
+                     WHERE viewer_id=?2 AND title_key=?3 AND revision=?4 AND arrived_at=0",
+                    (
+                        arrived_ts,
+                        watch.viewer.as_str(),
+                        watch.key.as_str(),
+                        watch.revision.as_str(),
+                    ),
+                )
+                .await?;
+            }
+            Ok(count == 1)
+        })
+        .await
     }
 
     /// Withdraw only the matching screen decisions. Missing decisions go
@@ -786,6 +788,9 @@ impl VelvetDb {
             Some(row) => Some((row, false)),
             None => {
                 drop(rows);
+                // Found arrivals are not gated on the 7h Ready freshness window
+                // (non-Ready monitors recheck every 6h-24h, and `newly_found` /
+                // Found dismiss do not expire after 7h either).
                 let mut found_rows = conn
                     .query(
                         "SELECT r.revision,r.request,s.result FROM radar_requests r
@@ -795,15 +800,14 @@ impl VelvetDb {
                            AND r.acknowledged=0 AND r.found_acknowledged=0
                            AND json_extract(s.result,'$.state')='found'
                            AND json_extract(s.result,'$.actionable_found')=1
-                           AND json_extract(s.result,'$.checked_at')>=?3
                          ORDER BY s.generation DESC LIMIT 1",
-                        (id.as_str(), key.as_str(), fresh_after),
+                        (id.as_str(), key.as_str()),
                     )
                     .await?;
                 found_rows.next().await?.map(|r| (r, true))
             }
         };
-        let Some((row, found_only)) = row else {
+        let Some((row, _found_only)) = row else {
             return Ok(None);
         };
         let req: Request = serde_json::from_str(&row.get::<String>(1)?)?;
@@ -822,9 +826,9 @@ impl VelvetDb {
             (_, Mode::Season) => {
                 req.season.is_some()
                     && req.season == progress.season
-                    && progress.episode.is_some_and(|unit| {
-                        (found_only && result.total == 0) || (1..=result.total).contains(&unit)
-                    })
+                    && progress
+                        .episode
+                        .is_some_and(|unit| (1..=result.total).contains(&unit))
             }
         };
         if !matches || req.kind != progress.kind {
@@ -1690,7 +1694,9 @@ mod tests {
                 .await
                 .unwrap()
         );
-        // Simulate pre-upgrade schema by dropping the two new columns and reopening.
+        // Simulate an intact pre-upgrade 0x5609 database: drop the two new
+        // columns and stamp user_version with 0x5609 plus the live schema cookie
+        // so the fast path would skip migration unless SCHEMA_EPOCH bumped.
         {
             let conn = db.lock_write_conn().await.unwrap();
             conn.execute_batch(
@@ -1699,13 +1705,100 @@ mod tests {
             )
             .await
             .unwrap();
+            let mut cookie_rows = conn.query("PRAGMA schema_version", ()).await.unwrap();
+            let cookie: i64 = cookie_rows.next().await.unwrap().unwrap().get(0).unwrap();
+            drop(cookie_rows);
+            let old_stamp = (0x5609_i64 << 16) | (cookie & 0xFFFF);
+            conn.execute(format!("PRAGMA user_version = {old_stamp}"), ())
+                .await
+                .unwrap();
         }
         drop(db);
         let reopened = VelvetDb::open(&path).await.unwrap();
         let entry = &reopened.radar_entries("tv", "en").await.unwrap()[0];
         assert!(
             entry.arrived,
-            "migration must backfill arrived_at from existing Ready results"
+            "0x5609 -> 0x560A migration must backfill arrived_at from existing Ready results"
+        );
+        // Verify a Found arrival checked more than 7 hours ago is still captured
+        // on play so sustained playback clears it reliably.
+        let found_req = Request {
+            media_id: "movie:998".into(),
+            kind: MediaKind::Movie,
+            title: "Older Found".into(),
+            mode: Mode::Copy,
+            work_id: None,
+            season: None,
+            episode: None,
+        };
+        let (fkey, _) = reopened
+            .set_saved(
+                &found_req.media_id,
+                found_req.kind,
+                &found_req.title,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(reopened.monitor_title(&fkey, &found_req).await.unwrap());
+        let fjob = reopened
+            .radar_due(0, 16)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.key == fkey)
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let old_found = Assessment {
+            state: State::Found,
+            confidence: Confidence::Unknown,
+            found: 1,
+            total: 1,
+            checked_at: now - 10 * 3600,
+            summary: "Copy found on Premiumize · Audio and picture checked when you play.".into(),
+        };
+        assert!(
+            reopened
+                .radar_publish_with_sources(
+                    &fjob,
+                    "tv",
+                    "en",
+                    &old_found,
+                    None,
+                    Sources {
+                        actionable_found: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+        );
+        let progress = WatchProgress {
+            media_id: "movie:998".into(),
+            kind: MediaKind::Movie,
+            title: "Older Found".into(),
+            season: None,
+            episode: None,
+            position_secs: 45.0,
+            duration_secs: Some(3600.0),
+            percent: 1.2,
+            watched: false,
+            last_played: chrono::Utc::now(),
+        };
+        let arrival = reopened
+            .radar_play_arrival_with_confidence(&progress, now - 7 * 3600, Confidence::Confirmed)
+            .await
+            .unwrap();
+        assert!(
+            arrival.is_some(),
+            "Found arrival older than 7h must still be acknowledged on play"
+        );
+        assert!(
+            reopened
+                .radar_acknowledge_play(&arrival.unwrap())
+                .await
+                .unwrap()
         );
         drop(reopened);
         std::fs::remove_dir_all(root).unwrap();

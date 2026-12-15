@@ -4345,7 +4345,7 @@ test("Saved Radar shelf exposes media sub-filters and opening a graduated title 
   // and refreshes Saved when closing Detail.
   node("browse-grid").children[0].children[0].dispatch("click");
   await settle();
-  assert.deepEqual(dismissed, [{ mode: "dismiss", media_id: MATRIX.id, revision: "rev-m1", milestone: "ready" }]);
+  assert.deepEqual(dismissed, [{ mode: "dismiss", media_id: MATRIX.id, revision: "rev-m1" }]);
   assert.equal(node("browse-section-saved").dataset.hasReady, undefined);
   assert.equal(node("radar-summary").textContent, "Likely match");
   const savedCallsBeforeClose = sent("/feed/saved_all").length;
@@ -4414,6 +4414,13 @@ test("Release Radar treats Source found as an arrival and keeps an acknowledged 
   assert.deepEqual([tile(0).dataset.radar, label(0)], ["ready", "Newly Ready"]);
   assert.equal(node("radar-dismiss").hidden, false);
   assert.equal(node("radar-dismiss").textContent, "Dismiss from Newly Ready");
+  // Stopping a previously acknowledged arrival clears the cached snapshot so
+  // Stop hides and enrollment buttons reappear immediately.
+  radarItems = [];
+  remote.socket.receive({ type: "radar_changed", viewer_id: ALEX.id });
+  await settle();
+  assert.equal(node("radar-stop").hidden, true);
+  assert.equal(node("radar-copy").hidden, false);
 });
 
 test("Release Radar dismisses a Source found arrival optimistically from the title", async () => {

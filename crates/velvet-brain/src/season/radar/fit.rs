@@ -40,6 +40,7 @@ impl Hint {
             files: Vec::new(),
             cache_only_hits: Vec::new(),
             release_detected: false,
+            release_detected_hits: Vec::new(),
             can_verify_sources: true,
             digital_released: true,
             unknown: false,
@@ -101,7 +102,7 @@ pub(super) struct Blocked {
     pub playback: bool,
 }
 
-struct Viewer {
+pub(super) struct Viewer {
     caps: DeviceCaps,
     room: RoomPrefs,
     langs: preflight::TrackLanguages,
@@ -165,6 +166,24 @@ fn passes_bitrate_floor(kind: MediaKind, bytes: u64, height: u16, duration_secs:
 impl Viewer {
     fn accepts(&self, truth: &ContainerTruth, tracks: preflight::VerifiedLanguage) -> bool {
         tracks.satisfies(&self.langs, self.room.audio_mode, truth, self.required)
+    }
+
+    pub(super) fn is_foreign_only(
+        &self,
+        kind: MediaKind,
+        label: &str,
+        filename: Option<&str>,
+    ) -> bool {
+        !label.is_empty()
+            && crate::is_foreign_only_release(
+                label,
+                filename,
+                kind,
+                &self.langs.subtitle,
+                self.langs.audio.as_deref(),
+                self.langs.original.as_deref(),
+                &self.title_tokens,
+            )
     }
 }
 
@@ -607,7 +626,7 @@ pub(super) async fn assess(
         // never be mistaken for independent observations by Balanced.
         corroborate(&mut rows[i], POLICIES[i], &disputed);
         let (assessment, plan, tags, actionable_found) =
-            select::choose(obs, &rows[i], POLICIES[i], blocked, i == selected);
+            select::choose(obs, &viewer, &rows[i], POLICIES[i], blocked, i == selected);
         if i == selected {
             hints = plan;
             sources.active = tags;

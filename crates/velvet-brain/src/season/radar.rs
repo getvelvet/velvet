@@ -57,6 +57,15 @@ impl From<&StreamResolveRequest> for RequestKey {
 pub(super) struct CacheOnlyHit {
     pub(super) provider: String,
     pub(super) hash: String,
+    pub(super) label: String,
+    pub(super) filename: Option<String>,
+    pub(super) episode_identified: bool,
+}
+
+pub(super) struct ReleaseHit {
+    pub(super) label: String,
+    pub(super) filename: Option<String>,
+    pub(super) episode_identified: bool,
 }
 
 pub(crate) struct Observation {
@@ -74,11 +83,14 @@ pub(crate) struct Observation {
     // Scrapers found a clean matching release whose cache state could not be
     // queried read-only (e.g. Real-Debrid after `/instantAvailability` removal).
     release_detected: bool,
+    // Candidate metadata for Real-Debrid `release_detected` hits so viewer
+    // language and episode-identity checks run before announcing an arrival.
+    release_detected_hits: Vec<ReleaseHit>,
     // True when at least one local library, media-server adapter, or typed
     // cache-checking debrid provider can verify availability automatically.
     // False for addon-only / cache-blind setups (activates release reminders).
     can_verify_sources: bool,
-    // True once a movie's digital release date (or theatrical + 30d fallback)
+    // True once a movie's digital release date (or theatrical + 45d fallback)
     // has passed; always true for aired episodes and closed seasons.
     digital_released: bool,
     // A plausible result was found, but availability or file identity could
@@ -521,6 +533,7 @@ async fn collect(
         files: Vec::new(),
         cache_only_hits: Vec::new(),
         release_detected: false,
+        release_detected_hits: Vec::new(),
         can_verify_sources: false,
         digital_released: true,
         unknown: false,
