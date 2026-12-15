@@ -219,43 +219,74 @@ pub(super) async fn available(
         }
     });
     let mut uncertain = HashSet::new();
+    let mut answered_known = false;
     for (provider, ask, answers) in join_all(checks).await {
         for (i, hash) in ask.into_iter().enumerate() {
             match answers.as_ref().and_then(|a| a.get(i)) {
                 Some(CacheAnswer::Ready) => {
+                    answered_known = true;
                     plan.cached.entry(hash).or_insert_with(|| provider.clone());
                 }
                 Some(CacheAnswer::Unavailable) => {
+                    answered_known = true;
                     obs.lost.insert((provider.clone(), hash));
                 }
                 Some(CacheAnswer::Pending) => obs.deferred = true,
-                Some(CacheAnswer::Unknown) | None => {
+                // A typed provider answering `Unknown` (e.g. Real-Debrid after
+                // `/instantAvailability` removal) is a completed check, not a
+                // transient outage: record release detection without looping
+                // hourly via `deferred`.
+                Some(CacheAnswer::Unknown) => {
+                    obs.release_detected = true;
+                    uncertain.insert(hash);
+                }
+                None => {
                     obs.deferred = true;
                     uncertain.insert(hash);
                 }
             }
         }
     }
-    obs.unknown |= uncertain.iter().any(|h| !plan.cached.contains_key(h));
+    if answered_known || !plan.cached.is_empty() || !unverified.cached.is_empty() {
+        obs.can_verify_sources = true;
+    }
+    obs.unknown |= uncertain
+        .iter()
+        .any(|h| !plan.cached.contains_key(h) && !unverified.cached.contains_key(h));
     let mut packs = Vec::new();
     for hash in hashes {
-        let Some(provider) = plan.cached.get(hash) else {
+        let provider = plan
+            .cached
+            .get(hash)
+            .or_else(|| unverified.cached.get(hash));
+        let Some(provider) = provider else {
             continue;
         };
-        if packs.len() >= PROVIDER_READS
-            || !state
-                .plugins
-                .debrid_capabilities(provider)
-                .is_some_and(|c| c.typed && c.inspect)
-        {
+        let caps = state.plugins.debrid_capabilities(provider);
+        if caps.is_some_and(|c| c.typed && c.inspect) {
+            if packs.len() >= PROVIDER_READS {
+                obs.unknown = true;
+                continue;
+            }
+            packs.push(Pack {
+                provider: provider.clone(),
+                hash: hash.clone(),
+                generation: obs.generation,
+            });
+        } else if caps.is_some_and(|c| c.typed) {
+            // Preserve definitive cache hits from typed providers without
+            // read-only `inspect` (e.g. Premiumize) for actionable "Source
+            // found" arrivals instead of discarding them.
+            if obs.cache_only_hits.len() < PROVIDER_READS {
+                obs.cache_only_hits.push(super::CacheOnlyHit {
+                    provider: provider.clone(),
+                    hash: hash.clone(),
+                });
+            }
             obs.unknown = true;
-            continue;
+        } else {
+            obs.unknown = true;
         }
-        packs.push(Pack {
-            provider: provider.clone(),
-            hash: hash.clone(),
-            generation: obs.generation,
-        });
     }
     Ok(packs)
 }
@@ -482,6 +513,10 @@ impl Observation {
             }
         }
         self.files = allowed;
+        if !external {
+            self.cache_only_hits.clear();
+            self.release_detected = false;
+        }
         Ok(())
     }
 }
@@ -518,6 +553,14 @@ pub(super) async fn gather(
     suppliers.truncate(PROVIDER_READS);
     if suppliers.is_empty() {
         return Ok(());
+    }
+    // Providers with a working read-only cache check (`inspect` or non-RD typed
+    // like Premiumize) can verify absence when scrapers return nothing.
+    if suppliers
+        .iter()
+        .any(|id| !id.eq_ignore_ascii_case("realdebrid"))
+    {
+        obs.can_verify_sources = true;
     }
     // Only the host knows which installed routes can use these identities.
     let q = query(state, obs, target).await?;

@@ -1617,6 +1617,68 @@ pub(crate) async fn tmdb_show_raw(state: &BrainState, tmdb_id: u64) -> Result<St
     .await
 }
 
+/// Earliest TMDb Digital (type 4) or Physical (type 5) release date for a movie.
+/// Uses `brain_kv` cache; when `local_only` is true, never issues a network call.
+pub(crate) async fn tmdb_movie_digital_release(
+    state: &BrainState,
+    tmdb_id: u64,
+    local_only: bool,
+) -> Option<chrono::NaiveDate> {
+    let key = format!("tmdb:movie:{tmdb_id}:release_dates");
+    let raw = if local_only {
+        state.db.kv_get(&key).await.ok().flatten()?
+    } else {
+        fetch_tmdb_cached(
+            state,
+            &key,
+            &format!("/movie/{tmdb_id}/release_dates"),
+            &[],
+            |body| {
+                let today = Utc::now().date_naive();
+                if parse_tmdb_digital_release(body).is_some_and(|d| d <= today) {
+                    TMDB_TTL_SETTLED_SECS
+                } else {
+                    TMDB_TTL_LIVE_SECS
+                }
+            },
+        )
+        .await
+        .ok()?
+    };
+    parse_tmdb_digital_release(&raw)
+}
+
+fn parse_tmdb_digital_release(raw: &str) -> Option<chrono::NaiveDate> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let results = v.get("results")?.as_array()?;
+    let mut earliest: Option<chrono::NaiveDate> = None;
+    for country in results {
+        let Some(entries) = country.get("release_dates").and_then(|r| r.as_array()) else {
+            continue;
+        };
+        for entry in entries {
+            let kind = entry.get("type").and_then(|t| t.as_u64()).unwrap_or(0);
+            if kind != 4 && kind != 5 {
+                continue;
+            }
+            let Some(date_str) = entry
+                .get("release_date")
+                .and_then(|d| d.as_str())
+                .and_then(|s| s.get(..10))
+            else {
+                continue;
+            };
+            if let Ok(day) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+                earliest = Some(match earliest {
+                    Some(prev) => prev.min(day),
+                    None => day,
+                });
+            }
+        }
+    }
+    earliest
+}
+
 /// Alternative titles already in `brain_kv` (fresh or stale), never fetched.
 pub(crate) async fn tmdb_alt_titles_cached(state: &BrainState, tmdb_id: u64) -> Option<String> {
     state

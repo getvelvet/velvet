@@ -38,6 +38,10 @@ impl Hint {
             generation: state.plugins.provider_generation(),
             checked_at: 0,
             files: Vec::new(),
+            cache_only_hits: Vec::new(),
+            release_detected: false,
+            can_verify_sources: true,
+            digital_released: true,
             unknown: false,
             deferred: false,
             lost: Default::default(),
@@ -99,6 +103,51 @@ struct Viewer {
     langs: preflight::TrackLanguages,
     required: (bool, bool),
     title_tokens: HashSet<String>,
+    duration_secs: u32,
+    obs_mode: velvet_proto::radar::Mode,
+    digital_released: bool,
+}
+
+/// Guardrail for metadata-only `Likely` graduation on single-unit inspected/owned
+/// files: requires a recognized digital/disc release tag and rejects CAM/TS/TC/HC.
+fn has_clean_digital_source(label: &str, path: &str) -> bool {
+    let mut saw_digital = false;
+    for raw in [label, path] {
+        for tok in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let lower = tok.to_ascii_lowercase();
+            match lower.as_str() {
+                "cam" | "hdcam" | "ts" | "hdts" | "telesync" | "tc" | "hdtc" | "telecine"
+                | "scr" | "screener" | "dvdscr" | "hc" | "hardcoded" | "korsub" => return false,
+                "webdl" | "webrip" | "web" | "bluray" | "bdrip" | "brrip" | "remux" => {
+                    saw_digital = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    saw_digital
+}
+
+/// Reject fake short clips and ultra-low-bitrate cam re-encodes before allowing
+/// metadata-only `Likely` graduation.
+fn passes_bitrate_floor(kind: MediaKind, bytes: u64, height: u16, duration_secs: u32) -> bool {
+    if duration_secs > 0 {
+        let bps = bytes / u64::from(duration_secs);
+        if height >= 2160 {
+            bps >= 900_000
+        } else if height >= 1080 {
+            bps >= 320_000
+        } else if height >= 720 {
+            bps >= 180_000
+        } else {
+            false
+        }
+    } else {
+        match kind {
+            MediaKind::Movie => bytes >= 500 * 1024 * 1024,
+            MediaKind::Series | MediaKind::Anime => bytes >= 80 * 1024 * 1024,
+        }
+    }
 }
 
 impl Viewer {
@@ -264,6 +313,27 @@ fn score<'a>(
         && fact.is_some_and(|f| f.evidence & preflight::EVIDENCE_TRACKS_COMPLETE == 0);
     let partial_picture_or_sub =
         codec.is_some() && quality.height != 0 && (confirmed_tracks || (measured && hinted_sub));
+    // Guarded metadata-only `Likely` for single-unit Copy-mode files whose
+    // identity is already proven (inspected TorBox/RD-account pack or owned
+    // file without facts). Preserves Exact=Confirmed and Season corroboration.
+    let explicit_unverified_lang = viewer.required.1
+        || (viewer.required.0 && viewer.langs.audio.as_deref() != viewer.langs.original.as_deref())
+        || (request.kind == MediaKind::Anime
+            && matches!(viewer.room.audio_mode, AudioMode::Sub | AudioMode::Dub));
+    let metadata_likely = fact.is_none()
+        && viewer.obs_mode == velvet_proto::radar::Mode::Copy
+        && viewer.digital_released
+        && !foreign
+        && !explicit_unverified_lang
+        && codec.is_some()
+        && quality.height >= 720
+        && has_clean_digital_source(&file.label, name)
+        && passes_bitrate_floor(
+            request.kind,
+            file.hint.bytes,
+            quality.height,
+            viewer.duration_secs,
+        );
     Some(POLICIES.map(|policy| Fit {
         file,
         score: scored.key,
@@ -272,7 +342,10 @@ fn score<'a>(
             Confidence::Confirmed
         } else if foreign || policy == SourceMatching::Exact {
             Confidence::Unknown
-        } else if partial_tracks || (policy == SourceMatching::Flexible && partial_picture_or_sub) {
+        } else if partial_tracks
+            || metadata_likely
+            || (policy == SourceMatching::Flexible && partial_picture_or_sub)
+        {
             Confidence::Likely
         } else {
             Confidence::Unknown
@@ -382,13 +455,14 @@ pub(super) async fn assess(
         None => None,
     };
     let Some(device) = device.filter(|d| d.device_class.is_tv()) else {
-        let (active, hints, tags) = select::no_tv(obs);
+        let (active, hints, tags, actionable_found) = select::no_tv(obs);
         return Ok(Evaluation {
             policies: POLICIES.map(|_| active.clone()),
             active,
             hints,
             sources: Sources {
                 active: tags,
+                actionable_found,
                 ..Default::default()
             },
         });
@@ -423,6 +497,9 @@ pub(super) async fn assess(
             request.preferred_subtitle_lang.is_some(),
         ),
         title_tokens: crate::release_tokens(&request.title).collect(),
+        duration_secs: duration.0,
+        obs_mode: obs.mode,
+        digital_released: obs.digital_released,
     };
     let keys: Vec<_> = obs
         .files
@@ -508,11 +585,12 @@ pub(super) async fn assess(
         // Corroboration mutates its own rows. Inferences from Flexible must
         // never be mistaken for independent observations by Balanced.
         corroborate(&mut rows[i], POLICIES[i], &disputed);
-        let (assessment, plan, tags) =
+        let (assessment, plan, tags, actionable_found) =
             select::choose(obs, &rows[i], POLICIES[i], blocked, i == selected);
         if i == selected {
             hints = plan;
             sources.active = tags;
+            sources.actionable_found = actionable_found;
         } else {
             sources.comparison.extend(tags);
         }

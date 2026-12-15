@@ -122,6 +122,7 @@ struct Doctor {
     scraper_plugin_installed: bool,
     debrid_plugin_installed: bool,
     custom_addon_configured: bool,
+    radar_coverage: velvet_proto::radar::Coverage,
     readahead: ReadAheadDoctorStatus,
     tailscale: TailscaleDoctorStatus,
     host: HostDiagnostics,
@@ -377,6 +378,38 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         && probe_ok
         && addons_ok
         && adapters_ok;
+    let has_verifiable_debrid = scraper_plugin_installed
+        && diagnostics.builtin_scrapers
+        && diagnostics.slots.iter().any(|slot| {
+            slot.role == "debrid"
+                && slot.configured
+                && !slot.slot.eq_ignore_ascii_case("realdebrid")
+        });
+    let has_libraries = config.has_local_libraries() || adapter_configured;
+    let radar_coverage = if has_libraries && has_verifiable_debrid {
+        velvet_proto::radar::Coverage {
+            tier: "confirm".into(),
+            summary: "Confirms library copies for each TV and detects cached releases.".into(),
+        }
+    } else if has_libraries {
+        velvet_proto::radar::Coverage {
+            tier: "confirm".into(),
+            summary: "Confirms library copies for each TV.".into(),
+        }
+    } else if has_verifiable_debrid {
+        velvet_proto::radar::Coverage {
+            tier: "detect".into(),
+            summary:
+                "Detects cached releases automatically. Compatibility is checked when you play."
+                    .into(),
+        }
+    } else {
+        velvet_proto::radar::Coverage {
+            tier: "remind".into(),
+            summary: "Release-date reminders only. Your sources check availability when you play."
+                .into(),
+        }
+    };
     Output::new(Doctor {
         diagnostics,
         brain_reachable,
@@ -389,6 +422,7 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         scraper_plugin_installed,
         debrid_plugin_installed,
         custom_addon_configured,
+        radar_coverage,
         readahead: ReadAheadDoctorStatus {
             mode: config.readahead.mode,
             source: config.readahead.source,

@@ -79,6 +79,9 @@ pub(super) async fn gather(
         HashSet::new()
     };
     let active = state.adapters.available_inventory(&state.db).await?;
+    if state.has_local_libraries() || !active.is_empty() {
+        obs.can_verify_sources = true;
+    }
     if local_roots.is_empty() && active.is_empty() {
         return Ok(());
     }

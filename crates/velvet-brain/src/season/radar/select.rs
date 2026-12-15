@@ -12,7 +12,26 @@ use super::{
     fit::{Blocked, Fit},
 };
 
-type Plan = (Assessment, Vec<Hint>, Vec<String>);
+type Plan = (Assessment, Vec<Hint>, Vec<String>, bool);
+
+fn provider_display_name(provider: &str) -> &str {
+    match provider {
+        "premiumize" => "Premiumize",
+        "torbox" => "TorBox",
+        "realdebrid" => "Real-Debrid",
+        "alldebrid" => "AllDebrid",
+        other => other,
+    }
+}
+
+fn cache_only_tags(obs: &Observation) -> Vec<String> {
+    obs.cache_only_hits
+        .iter()
+        .map(|h| super::source_tag(&h.provider, &h.hash))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
 
 /// Record only the files which establish the count or win the plan. A
 /// rejected pack sharing the same title cannot revoke a usable local copy.
@@ -34,7 +53,13 @@ fn sources<'a>(files: impl Iterator<Item = &'a Hint>) -> Vec<String> {
         .collect()
 }
 
-fn incomplete(obs: &Observation, found: usize, reason: &str, tags: Vec<String>) -> Plan {
+fn incomplete(
+    obs: &Observation,
+    found: usize,
+    reason: &str,
+    tags: Vec<String>,
+    actionable_found: bool,
+) -> Plan {
     let total = obs.units.len();
     let summary = if obs.mode == Mode::Season && found > 0 && found < total {
         format!("{found} of {total} episodes found · {reason}")
@@ -43,7 +68,7 @@ fn incomplete(obs: &Observation, found: usize, reason: &str, tags: Vec<String>) 
     };
     (
         Assessment {
-            state: if found > 0 || obs.unknown {
+            state: if actionable_found || found > 0 || obs.unknown {
                 State::Found
             } else {
                 State::Waiting
@@ -56,6 +81,7 @@ fn incomplete(obs: &Observation, found: usize, reason: &str, tags: Vec<String>) 
         },
         Vec::new(),
         tags,
+        actionable_found,
     )
 }
 
@@ -66,11 +92,16 @@ pub(super) fn no_tv(obs: &Observation) -> Plan {
         .map(|f| f.hint.unit)
         .collect::<HashSet<_>>()
         .len();
+    let mut tags = sources(obs.files.iter().map(|f| &f.hint));
+    tags.extend(cache_only_tags(obs));
+    tags.sort_unstable();
+    tags.dedup();
     incomplete(
         obs,
         found,
         "Choose a TV to check compatibility.",
-        sources(obs.files.iter().map(|f| &f.hint)),
+        tags,
+        false,
     )
 }
 
@@ -153,36 +184,79 @@ pub(super) fn choose(
         })
         .max_by_key(|(rank, _)| *rank);
     let Some(((confidence, kind, _), run)) = best else {
+        let mut tags = sources(rows.iter().map(|r| &r.file.hint));
+        let eligible_units = eligible()
+            .map(|r| r.file.hint.unit)
+            .collect::<HashSet<_>>()
+            .len();
+        if found >= total && eligible_units < total {
+            // Complete inspected/owned files found, just not yet byte-measured
+            // (e.g. TorBox on Exact, unstarted season, or explicit language check).
+            let summary = if obs.mode == Mode::Season {
+                format!("All {total} episodes found · Play once to confirm for this TV.")
+            } else {
+                "Copy found · Play once to confirm for this TV.".to_owned()
+            };
+            return incomplete(obs, found, &summary, tags, obs.digital_released);
+        }
+        if found < total && !obs.cache_only_hits.is_empty() {
+            let provider = provider_display_name(&obs.cache_only_hits[0].provider);
+            tags.extend(cache_only_tags(obs));
+            tags.sort_unstable();
+            tags.dedup();
+            let reported_found = if obs.mode == Mode::Copy { 1 } else { found };
+            if obs.digital_released {
+                let summary =
+                    format!("Copy found on {provider} · Audio and picture checked when you play.");
+                return incomplete(obs, reported_found, &summary, tags, true);
+            }
+            let summary = format!("Found on {provider} · Waiting for digital release.");
+            return incomplete(obs, reported_found, &summary, tags, false);
+        }
+        if found < total
+            && obs.release_detected
+            && obs.digital_released
+            && !blocked.tracks
+            && !blocked.playback
+        {
+            return incomplete(
+                obs,
+                found,
+                "Release detected · Check sources to play.",
+                tags,
+                true,
+            );
+        }
+        if found < total
+            && obs.files.is_empty()
+            && obs.cache_only_hits.is_empty()
+            && !obs.can_verify_sources
+            && !obs.unknown
+            && !blocked.tracks
+            && !blocked.playback
+            && obs.digital_released
+            && !obs.deferred
+        {
+            return incomplete(obs, found, "Out now · Check sources to play.", tags, true);
+        }
         let reason = if found < total && blocked.tracks {
             "Waiting for the requested audio or subtitles."
         } else if found < total && blocked.playback {
             "Waiting for a playable copy for this TV."
         } else if found < total && obs.unknown {
-            "Checking availability and file details."
+            "Source found · Details unavailable until you play."
         } else if found < total {
             if obs.mode == Mode::Season {
                 "Waiting for the complete season."
             } else {
                 "Waiting for an available copy."
             }
-        } else if eligible()
-            .map(|r| r.file.hint.unit)
-            .collect::<HashSet<_>>()
-            .len()
-            < total
-        {
-            "Checking picture, audio and subtitles."
         } else if matching == SourceMatching::Exact {
             "Waiting for one consistent release."
         } else {
             "Waiting for matching quality across episodes."
         };
-        return incomplete(
-            obs,
-            found,
-            reason,
-            sources(rows.iter().map(|r| &r.file.hint)),
-        );
+        return incomplete(obs, found, reason, tags, false);
     };
     let first = run.first_key_value().unwrap().1;
     let picture = format!("{}p", first.quality.height);
@@ -221,5 +295,6 @@ pub(super) fn choose(
         },
         hints,
         sources(run.values().map(|r| &r.file.hint)),
+        false,
     )
 }

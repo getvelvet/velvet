@@ -270,12 +270,14 @@ impl Worker {
         drop(guard);
         // Never satisfy a later provider check from a local-only observation.
         if local_only {
-            return Ok(Arc::new(
-                evidence::observe_local(state, &target.stream, &target.units, mode).await?,
-            ));
+            let mut obs =
+                evidence::observe_local(state, &target.stream, &target.units, mode).await?;
+            obs.set_digital_released(target.digital_released);
+            return Ok(Arc::new(obs));
         }
         let generation = state.plugins.provider_generation();
         let mut scan = evidence::observe(state, &target.stream, &target.units, mode).await?;
+        scan.set_digital_released(target.digital_released);
         state
             .withdraw_discovery_losses(generation, scan.take_losses())
             .await?;
@@ -912,7 +914,7 @@ async fn check_group(
     };
     let observation = match (&target, profile) {
         (Ok(target), Some(profile)) => {
-            let observation = evidence::observe_for_profile(
+            let mut observation = evidence::observe_for_profile(
                 state,
                 &target.stream,
                 &target.units,
@@ -921,6 +923,7 @@ async fn check_group(
                 profile,
             )
             .await?;
+            observation.set_digital_released(target.digital_released);
             Some(Arc::new(observation))
         }
         (Ok(target), None) => Some(
@@ -1455,6 +1458,7 @@ mod tests {
         let mut target = schedule::Target {
             stream: request(0),
             units: vec![0],
+            digital_released: true,
         };
         let first = state
             .radar

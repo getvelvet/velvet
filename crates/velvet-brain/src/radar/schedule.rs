@@ -13,6 +13,11 @@ const MAX_UNITS: u16 = 200;
 pub(super) struct Target {
     pub stream: StreamResolveRequest,
     pub units: Vec<u16>,
+    /// True once a movie's digital/physical release date has passed (or
+    /// theatrical premiere + 30 days fallback), and always true for aired
+    /// episodes or closed seasons. Gates metadata-only `Likely` graduation
+    /// and release reminders so early theatrical CAMs never graduate.
+    pub digital_released: bool,
 }
 
 /// Copy watches one specific unit. Freeze the first unwatched unit when
@@ -290,9 +295,22 @@ async fn resolve_target(
         {
             return Err("Waiting for the movie to be released");
         }
+        let digital_date = if let Some(tmdb_id) = stream.ids.tmdb {
+            series::tmdb_movie_digital_release(state, tmdb_id, local_only).await
+        } else {
+            None
+        };
+        let digital_released = match digital_date {
+            Some(day) => day <= today,
+            None => match premiere {
+                Some(p) => today.signed_duration_since(p).num_days() >= 30,
+                None => stream.year.is_none_or(|y| i32::from(y) <= today.year()),
+            },
+        };
         return Ok(Target {
             stream,
             units: vec![0],
+            digital_released,
         });
     }
     let season = req.season.ok_or(WAIT_SCHEDULE)?;
@@ -381,7 +399,11 @@ async fn resolve_target(
                 vec![ep]
             }
         };
-        return Ok(Target { stream, units });
+        return Ok(Target {
+            stream,
+            units,
+            digital_released: true,
+        });
     }
     let show_id = stream.ids.tmdb.ok_or(WAIT_SCHEDULE)?;
     let show = if local_only {
@@ -433,7 +455,11 @@ async fn resolve_target(
             (1..=count).collect()
         }
     };
-    Ok(Target { stream, units })
+    Ok(Target {
+        stream,
+        units,
+        digital_released: true,
+    })
 }
 
 #[cfg(test)]

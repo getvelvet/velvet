@@ -1005,7 +1005,15 @@ async fn partial_video_or_track_evidence_is_distinct_from_a_confirmed_match() {
     let r = request(0);
     let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
     add(&b, &mut o, &r, HASH, &inventory(&[0])).await;
+    // Unprobed clean digital Copy-mode release: Exact holds at Found, while
+    // Balanced/Flexible can graduate via guarded metadata Likely once released.
+    check(&b, &o, &r, Exact, State::Found).await;
+    let (a, _) = check(&b, &o, &r, Flexible, State::Ready).await;
+    assert_eq!(a.confidence, Confidence::Likely);
+    // Before digital release, even Flexible holds at Found without facts.
+    o.set_digital_released(false);
     check(&b, &o, &r, Flexible, State::Found).await;
+    o.set_digital_released(true);
     let mut f = facts(HASH, 0, 0);
     f.evidence = 0;
     b.db.upsert_release_facts(&f).await.unwrap();
@@ -1021,6 +1029,61 @@ async fn partial_video_or_track_evidence_is_distinct_from_a_confirmed_match() {
     f.audio_tracks_json = "[1]".into();
     b.db.upsert_release_facts(&f).await.unwrap();
     check(&b, &o, &r, Flexible, State::Found).await;
+}
+
+#[tokio::test]
+async fn cache_only_hit_release_detected_and_reminder_floor_produce_actionable_found_milestones() {
+    let (_dir, b) = brain().await;
+    let r = request(0);
+
+    // 1. Premiumize cache-only hit (no inspect): actionable Source found after digital release.
+    let mut obs = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    obs.cache_only_hits.push(CacheOnlyHit {
+        provider: "premiumize".into(),
+        hash: HASH.into(),
+    });
+    obs.unknown = true;
+    obs.set_digital_released(false);
+    let pre = evaluate(&b, &obs, &r, Balanced).await.unwrap();
+    assert_eq!(pre.active.state, State::Found);
+    assert!(!pre.sources.actionable_found);
+    assert!(pre.active.summary.contains("Waiting for digital release"));
+
+    obs.set_digital_released(true);
+    let post = evaluate(&b, &obs, &r, Balanced).await.unwrap();
+    assert_eq!(post.active.state, State::Found);
+    assert!(post.sources.actionable_found);
+    assert!(post.active.summary.contains("Premiumize"));
+    assert_eq!(post.sources.active, vec![source_tag("premiumize", HASH)]);
+
+    // 2. Real-Debrid release detected (unknown cache, no deferred hourly loop).
+    let mut rd_obs = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    rd_obs.release_detected = true;
+    rd_obs.can_verify_sources = false;
+    rd_obs.set_digital_released(true);
+    let rd = evaluate(&b, &rd_obs, &r, Balanced).await.unwrap();
+    assert_eq!(rd.active.state, State::Found);
+    assert!(rd.sources.actionable_found);
+    assert!(rd.active.summary.contains("Release detected"));
+
+    // 3. Addon-only / Usenet household reminder floor when no verifiable source is configured.
+    let mut remind_obs = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    remind_obs.can_verify_sources = false;
+    remind_obs.deferred = false;
+    remind_obs.set_digital_released(true);
+    let remind = evaluate(&b, &remind_obs, &r, Balanced).await.unwrap();
+    assert_eq!(remind.active.state, State::Found);
+    assert!(remind.sources.actionable_found);
+    assert!(remind.active.summary.contains("Out now"));
+
+    // 4. Guarded metadata Likely rejects explicit subtitle requirements and low-bitrate fakes.
+    let mut req_sub = request(0);
+    req_sub.preferred_subtitle_lang = Some("en".into());
+    let mut sub_obs = observe(&b, &req_sub, &[0], Mode::Copy).await.unwrap();
+    add(&b, &mut sub_obs, &req_sub, HASH, &inventory(&[0])).await;
+    let sub_eval = evaluate(&b, &sub_obs, &req_sub, Balanced).await.unwrap();
+    assert_eq!(sub_eval.active.state, State::Found);
+    assert!(sub_eval.sources.actionable_found);
 }
 
 #[tokio::test]

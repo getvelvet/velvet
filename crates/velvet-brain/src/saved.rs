@@ -120,6 +120,37 @@ async fn eligible_page(
         .await
 }
 
+/// True when a Radar entry has reached an arrival milestone that belongs in
+/// playable Saved (`Ready` meeting the profile's confidence bar, or an
+/// actionable/durable `Found` arrival such as a Premiumize cache hit or
+/// release-date reminder). An explicit `Ready` whose confidence falls short of
+/// an `Exact` profile remains in the Radar waiting room.
+fn has_arrived_for_saved(
+    entry: &velvet_proto::radar::Entry,
+    min_conf: velvet_proto::radar::Confidence,
+) -> bool {
+    if crate::radar::is_graduated(entry, min_conf) {
+        return true;
+    }
+    if entry.newly_found {
+        return true;
+    }
+    // If this screen has an explicit live verdict that does not meet its bar
+    // (e.g. a TV that cannot decode AV1 -> Waiting, or Exact holding Likely),
+    // respect that screen's verdict instead of leaking another TV's arrival.
+    if entry.assessment.state == velvet_proto::radar::State::Ready
+        && entry.assessment.confidence < min_conf
+    {
+        return false;
+    }
+    if entry.assessment.state == velvet_proto::radar::State::Waiting
+        && entry.assessment.checked_at > 0
+    {
+        return false;
+    }
+    entry.arrived
+}
+
 /// Returns true when a Radar-monitored title has nothing playable yet and should
 /// live strictly in the Radar waiting room rather than cluttering playable Saved.
 fn is_strictly_waiting(
@@ -127,16 +158,20 @@ fn is_strictly_waiting(
     item: &MediaItem,
     min_conf: velvet_proto::radar::Confidence,
 ) -> bool {
-    if crate::radar::is_graduated(entry, min_conf) {
+    if has_arrived_for_saved(entry, min_conf) || item.progress.is_some() {
         return false;
     }
     match entry.request.kind {
         MediaKind::Movie => true,
         MediaKind::Series | MediaKind::Anime => {
             let first_season = entry.request.season.is_none_or(|s| s <= 1);
-            first_season && entry.assessment.found == 0 && item.progress.is_none()
+            first_season && entry.assessment.found == 0
         }
     }
+}
+
+fn is_promoted_arrival(entry: &velvet_proto::radar::Entry) -> bool {
+    entry.newly_ready || entry.newly_found
 }
 
 async fn radar_map(
@@ -203,7 +238,7 @@ pub(crate) async fn fetch_saved_feed_page(
     // Filter before slicing the page window so hidden/other-shelf rows never leave a short
     // or empty page while `has_more` is true.
     let include_wrestling = section == "all" && state.wrestling_enabled();
-    let has_ready = radar_by_key.values().any(|e| e.newly_ready);
+    let has_ready = radar_by_key.values().any(is_promoted_arrival);
     let (mut items, has_more) = if !has_ready {
         eligible_page(state, section, page, |item| {
             if !include_wrestling && crate::wrestling::is_wrestling_item(item) {
@@ -236,7 +271,7 @@ pub(crate) async fn fetch_saved_feed_page(
                     .db
                     .saved_key(&item.id, item.work_id)
                     .and_then(|key| radar_by_key.get(&key))
-                    .is_some_and(|e| e.newly_ready)
+                    .is_some_and(is_promoted_arrival)
             })
             .await?;
         state
@@ -269,7 +304,8 @@ pub(crate) async fn fetch_saved_feed_page(
                     }
                     if let Some(key) = state.db.saved_key(&item.id, item.work_id)
                         && let Some(entry) = radar_by_key.get(&key)
-                        && (entry.newly_ready || is_strictly_waiting(entry, item, min_conf))
+                        && (is_promoted_arrival(entry)
+                            || is_strictly_waiting(entry, item, min_conf))
                     {
                         return false;
                     }
@@ -297,7 +333,7 @@ pub(crate) async fn fetch_saved_feed_page(
         for item in &mut items {
             if let Some(key) = state.db.saved_key(&item.id, item.work_id)
                 && let Some(entry) = radar_by_key.get(&key)
-                && entry.newly_ready
+                && is_promoted_arrival(entry)
             {
                 let enriched = crate::radar::enrich_arrival_card(state, entry, item.clone()).await;
                 *item = enriched;
@@ -357,7 +393,7 @@ pub(crate) async fn fetch_radar_feed_page(
             .db
             .saved_key(&item.id, item.work_id)
             .and_then(|key| radar_by_key.get(&key))
-            .is_some_and(|entry| !crate::radar::is_graduated(entry, min_conf))
+            .is_some_and(|entry| !has_arrived_for_saved(entry, min_conf))
     })
     .await?;
 

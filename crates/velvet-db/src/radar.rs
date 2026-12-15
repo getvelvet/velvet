@@ -752,9 +752,9 @@ impl VelvetDb {
             (_, Mode::Season) => {
                 req.season.is_some()
                     && req.season == progress.season
-                    && progress.episode.is_some_and(|unit| {
-                        result.total == 0 || (1..=result.total).contains(&unit)
-                    })
+                    && progress
+                        .episode
+                        .is_some_and(|unit| result.total == 0 || (1..=result.total).contains(&unit))
             }
         };
         if !matches || req.kind != progress.kind {
@@ -1500,7 +1500,11 @@ mod tests {
             checked_at: now,
             summary: "1080p copy · Confirmed for this TV.".into(),
         };
-        assert!(db.radar_publish(&job, "tv", "en", &ready, None).await.unwrap());
+        assert!(
+            db.radar_publish(&job, "tv", "en", &ready, None)
+                .await
+                .unwrap()
+        );
         let upgraded = &db.radar_entries("tv", "en").await.unwrap()[0];
         assert!(upgraded.newly_ready);
         assert!(!upgraded.newly_found);

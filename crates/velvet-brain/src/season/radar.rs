@@ -54,6 +54,11 @@ impl From<&StreamResolveRequest> for RequestKey {
 
 // Never serialize or log an observation or a hint. Neither carries a URL,
 // playback token, provider file handle, device ID or viewer preference.
+pub(super) struct CacheOnlyHit {
+    pub(super) provider: String,
+    pub(super) hash: String,
+}
+
 pub(crate) struct Observation {
     request: RequestKey,
     mode: Mode,
@@ -62,6 +67,20 @@ pub(crate) struct Observation {
     generation: u64,
     checked_at: i64,
     files: Vec<File>,
+    // Positive read-only cache hits from typed providers without `inspect`
+    // (e.g. Premiumize). Kept for actionable "Source found" arrivals and
+    // supplier-loss withdrawal, never turned into automatic playback hints.
+    cache_only_hits: Vec<CacheOnlyHit>,
+    // Scrapers found a clean matching release whose cache state could not be
+    // queried read-only (e.g. Real-Debrid after `/instantAvailability` removal).
+    release_detected: bool,
+    // True when at least one local library, media-server adapter, or typed
+    // cache-checking debrid provider can verify availability automatically.
+    // False for addon-only / cache-blind setups (activates release reminders).
+    can_verify_sources: bool,
+    // True once a movie's digital release date (or theatrical + 30d fallback)
+    // has passed; always true for aired episodes and closed seasons.
+    digital_released: bool,
     // A plausible result was found, but availability or file identity could
     // not be established. This is different from a definitive cache miss.
     unknown: bool,
@@ -74,12 +93,20 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
+    pub(crate) fn set_digital_released(&mut self, released: bool) {
+        self.digital_released = released;
+    }
+
     pub(crate) fn take_losses(&mut self) -> std::collections::BTreeSet<(String, String)> {
         std::mem::take(&mut self.lost)
     }
 
     pub(crate) fn suppliers(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.files.iter().filter_map(|f| f.hint.supplier())
+        self.files.iter().filter_map(|f| f.hint.supplier()).chain(
+            self.cache_only_hits
+                .iter()
+                .map(|h| (h.provider.as_str(), h.hash.as_str())),
+        )
     }
 
     pub(crate) fn file_count(&self) -> usize {
@@ -492,6 +519,10 @@ async fn collect(
         generation,
         checked_at: 0,
         files: Vec::new(),
+        cache_only_hits: Vec::new(),
+        release_detected: false,
+        can_verify_sources: false,
+        digital_released: true,
         unknown: false,
         deferred: !include_providers,
         lost: Default::default(),

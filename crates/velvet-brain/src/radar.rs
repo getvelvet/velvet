@@ -20,7 +20,7 @@ use velvet_db::{canonical_history_key, viewer};
 use velvet_proto::{
     MediaItem, MediaKind, SetSavedRequest,
     profiles::{EVERYONE, GUEST, Profile, SourceMatching},
-    radar::{Assessment, Confidence, Entry, Mode, Radar, Request, State as Readiness},
+    radar::{Assessment, Confidence, Coverage, Entry, Mode, Radar, Request, State as Readiness},
 };
 pub(crate) use worker::Worker;
 
@@ -200,6 +200,16 @@ async fn update(
                 crate::saved::SavedError::BadRequest(message) => bad(&message),
                 crate::saved::SavedError::Internal(err) => storage(err),
             })?;
+            // Zero-network availability check for Copy mode: if a compatible
+            // local/adapter copy is already graduated for the current TV, keep
+            // the title in Saved and skip monitoring so watchable titles never
+            // get pushed into the Radar waiting room.
+            if mode == Mode::Copy && already_available_locally(&state, &actor, &request).await {
+                state.hub.radar_changed(&actor);
+                let mut response = read(&state, true).await.map_err(storage)?.0;
+                response.outcome = Some("already_available".into());
+                return Ok(Json(response));
+            }
             if !state
                 .db
                 .monitor_title(&saved.canonical_key, &request)
@@ -271,6 +281,88 @@ pub(crate) fn is_graduated(entry: &Entry, min_confidence: Confidence) -> bool {
     entry.assessment.state == Readiness::Ready && entry.assessment.confidence >= min_confidence
 }
 
+/// Zero-network check used during Copy-mode enrollment: returns true when a
+/// local or media-server copy is already graduated for the requesting TV.
+async fn already_available_locally(state: &Arc<BrainState>, actor: &str, req: &Request) -> bool {
+    let Some(screen) = current_device().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(prefs) = preferences(state, actor).await else {
+        return false;
+    };
+    let Ok(target) = schedule::cached_target(state, req).await else {
+        return false;
+    };
+    let Ok(mut obs) =
+        crate::season::radar::observe_local(state, &target.stream, &target.units, req.mode).await
+    else {
+        return false;
+    };
+    obs.set_digital_released(target.digital_released);
+    if prefs.is_restricted() && obs.restrict_to(state, &prefs).await.is_err() {
+        return false;
+    }
+    if obs.file_count() == 0 {
+        return false;
+    }
+    let mut stream = target.stream;
+    stream.device_id = Some(screen);
+    stream.preferred_audio_lang = prefs.audio_language.clone();
+    stream.preferred_subtitle_lang = prefs.subtitle_language.clone();
+    stream.audio_mode = audio_mode(state, &stream).await;
+    let Ok(eval) =
+        crate::season::radar::evaluate(state, &obs, &stream, prefs.source_matching).await
+    else {
+        return false;
+    };
+    let min_conf = graduation_confidence(prefs.source_matching);
+    eval.active.state == Readiness::Ready && eval.active.confidence >= min_conf
+}
+
+/// Summarize the highest automatic Release Radar tier this household's enabled
+/// sources can honestly support.
+pub(crate) async fn coverage(state: &BrainState) -> Coverage {
+    let has_libraries = state.has_local_libraries()
+        || state
+            .adapters
+            .available_inventory(&state.db)
+            .await
+            .is_ok_and(|active| !active.is_empty());
+    let has_verifiable_debrid = state.plugins.builtin_scrapers_enabled()
+        && state.plugins.builtin_scraper_count() > 0
+        && state.plugins.debrid_provider_ids().into_iter().any(|id| {
+            state
+                .plugins
+                .debrid_capabilities(&id)
+                .is_some_and(|c| c.typed)
+                && !id.eq_ignore_ascii_case("realdebrid")
+        });
+    if has_libraries && has_verifiable_debrid {
+        Coverage {
+            tier: "confirm".into(),
+            summary: "Confirms library copies for each TV and detects cached releases.".into(),
+        }
+    } else if has_libraries {
+        Coverage {
+            tier: "confirm".into(),
+            summary: "Confirms library copies for each TV.".into(),
+        }
+    } else if has_verifiable_debrid {
+        Coverage {
+            tier: "detect".into(),
+            summary:
+                "Detects cached releases automatically. Compatibility is checked when you play."
+                    .into(),
+        }
+    } else {
+        Coverage {
+            tier: "remind".into(),
+            summary: "Release-date reminders only. Your sources check availability when you play."
+                .into(),
+        }
+    }
+}
+
 pub(crate) async fn enrich_arrival_card(
     state: &BrainState,
     entry: &Entry,
@@ -310,6 +402,7 @@ async fn read(state: &BrainState, filter_titles: bool) -> anyhow::Result<(Radar,
             )
         {
             row.newly_ready = false;
+            row.newly_found = false;
             row.assessment = Assessment {
                 state: Readiness::Found,
                 summary: "Previously found · Availability needs a fresh check".into(),
@@ -320,10 +413,12 @@ async fn read(state: &BrainState, filter_titles: bool) -> anyhow::Result<(Radar,
             };
         }
     }
+    let cov = coverage(state).await;
     Ok((
         Radar {
             items,
-            ..Default::default()
+            outcome: None,
+            coverage: Some(cov),
         },
         min_conf,
     ))
