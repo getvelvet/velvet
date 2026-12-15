@@ -217,7 +217,7 @@ pub(super) fn choose(
             return incomplete(obs, found, &summary, tags, obs.digital_released);
         }
         let hit_plausible = |label: &str, filename: Option<&str>, episode_identified: bool| {
-            (obs.request.kind == MediaKind::Movie || episode_identified)
+            (obs.request.kind == MediaKind::Movie || obs.mode == Mode::Season || episode_identified)
                 && !viewer.is_foreign_only(obs.request.kind, label, filename)
         };
         if found < total && !obs.cache_only_hits.is_empty() {
@@ -245,13 +245,19 @@ pub(super) fn choose(
                 let summary = format!("Found on {provider} · Waiting for digital release.");
                 return incomplete(obs, 1, &summary, tags, false);
             }
-            return incomplete(
-                obs,
-                found,
-                "Waiting for the requested audio or subtitles.",
-                tags,
-                false,
-            );
+            let any_foreign = obs
+                .cache_only_hits
+                .iter()
+                .any(|h| viewer.is_foreign_only(obs.request.kind, &h.label, h.filename.as_deref()));
+            if any_foreign {
+                return incomplete(
+                    obs,
+                    found,
+                    "Waiting for the requested audio or subtitles.",
+                    tags,
+                    false,
+                );
+            }
         }
         let has_plausible_release = obs.release_detected
             && (obs.release_detected_hits.is_empty()

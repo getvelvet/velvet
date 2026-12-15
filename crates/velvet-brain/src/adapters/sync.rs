@@ -880,18 +880,21 @@ async fn webdav_byte_truth(
             .collect()
     };
     // Rotate starting offset per adapter so a failing prefix can never starve
-    // later files even after the 24h backoff TTL expires.
-    if !eligible.is_empty() && budget.probes > 0 {
-        let mut cursors = state
+    // later files even after the 24h backoff TTL expires. Advance the cursor
+    // only by actually attempted probes after the pass completes, so a 12s
+    // pass-deadline cutoff never wraps the cursor back to zero on the next sync.
+    let cursor_offset = if !eligible.is_empty() && budget.probes > 0 {
+        let cursors = state
             .adapters
             .webdav_probe_cursor
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let cursor = cursors.entry(adapter_id.to_owned()).or_insert(0);
-        let offset = *cursor % eligible.len();
+        let offset = cursors.get(adapter_id).copied().unwrap_or(0) % eligible.len();
         eligible.rotate_left(offset);
-        *cursor = offset.saturating_add(budget.probes.min(eligible.len()));
-    }
+        offset
+    } else {
+        0
+    };
     let pending: Vec<_> = eligible.into_iter().take(budget.probes).collect();
     let pass_deadline = tokio::time::Instant::now() + WEBDAV_PROBE_PASS;
     let pending = &pending;
@@ -937,13 +940,21 @@ async fn webdav_byte_truth(
                     }
                 }
                 Ok(super::byte_truth::ProbeOutcome::Skipped) => SyncProbe::Skipped,
-                Ok(super::byte_truth::ProbeOutcome::Failed) | Err(_) => SyncProbe::Failed,
+                Ok(super::byte_truth::ProbeOutcome::Failed) => SyncProbe::Failed,
+                Err(_) => {
+                    if tokio::time::Instant::now() >= pass_deadline {
+                        SyncProbe::Skipped
+                    } else {
+                        SyncProbe::Failed
+                    }
+                }
             };
             (source.adapter_id.clone(), norm, outcome)
         })
         .buffer_unordered(budget.concurrency.max(1))
         .collect()
         .await;
+    let mut attempted = 0usize;
     {
         let mut backoff = state
             .adapters
@@ -954,10 +965,12 @@ async fn webdav_byte_truth(
             let key = (aid, norm);
             match outcome {
                 SyncProbe::Probed(row) => {
+                    attempted += 1;
                     backoff.remove(&key);
                     facts.insert(row.info_hash.clone(), *row);
                 }
                 SyncProbe::Failed => {
+                    attempted += 1;
                     if backoff.len() >= MAX_WEBDAV_PROBE_BACKOFF
                         && !backoff.contains_key(&key)
                         && let Some(evict) = backoff
@@ -972,6 +985,17 @@ async fn webdav_byte_truth(
                 SyncProbe::Skipped => {}
             }
         }
+    }
+    if attempted > 0 {
+        let mut cursors = state
+            .adapters
+            .webdav_probe_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cursors.insert(
+            adapter_id.to_owned(),
+            cursor_offset.saturating_add(attempted),
+        );
     }
     facts
 }

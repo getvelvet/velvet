@@ -172,6 +172,31 @@ async fn cache(
         .cloned()
 }
 
+fn candidate_episode_identified(
+    kind: MediaKind,
+    season: Option<u16>,
+    episode: Option<u16>,
+    c: &StreamCandidate,
+) -> bool {
+    if kind == MediaKind::Movie {
+        return true;
+    }
+    let filename_markers = c
+        .filename
+        .as_deref()
+        .map(crate::episode_markers)
+        .unwrap_or_default();
+    if !filename_markers.is_empty()
+        && !season
+            .zip(episode)
+            .is_some_and(|anchor| filename_markers.contains(&anchor))
+    {
+        return false;
+    }
+    let label_markers = crate::episode_markers(c.raw_title.lines().next().unwrap_or_default());
+    c.file_idx.is_some() || !label_markers.is_empty() || !filename_markers.is_empty()
+}
+
 pub(super) async fn available(
     state: &BrainState,
     obs: &mut Observation,
@@ -241,12 +266,12 @@ pub(super) async fn available(
                     if provider.eq_ignore_ascii_case("realdebrid") {
                         obs.release_detected = true;
                         if let Some(c) = candidates.get(&hash) {
-                            let episode_identified = obs.request.kind == MediaKind::Movie
-                                || c.file_idx.is_some()
-                                || !crate::episode_markers(
-                                    c.raw_title.lines().next().unwrap_or_default(),
-                                )
-                                .is_empty();
+                            let episode_identified = candidate_episode_identified(
+                                obs.request.kind,
+                                obs.request.season,
+                                obs.request.episode,
+                                c,
+                            );
                             if obs.release_detected_hits.len() < PROVIDER_READS {
                                 obs.release_detected_hits.push(super::ReleaseHit {
                                     label: c.raw_title.clone(),
@@ -301,12 +326,12 @@ pub(super) async fn available(
                 let (label, filename, episode_identified) = candidates
                     .get(hash)
                     .map(|c| {
-                        let ep_id = obs.request.kind == MediaKind::Movie
-                            || c.file_idx.is_some()
-                            || !crate::episode_markers(
-                                c.raw_title.lines().next().unwrap_or_default(),
-                            )
-                            .is_empty();
+                        let ep_id = candidate_episode_identified(
+                            obs.request.kind,
+                            obs.request.season,
+                            obs.request.episode,
+                            c,
+                        );
                         (c.raw_title.clone(), c.filename.clone(), ep_id)
                     })
                     .unwrap_or_else(|| (String::new(), None, true));
@@ -695,4 +720,26 @@ fn language_slashes_in_scraper_labels_are_not_file_separators() {
     assert_eq!(source_hash(&release, &q), Some(hash));
     release.raw_title = "Different.2024.1080p.WEB-DL\nEN / FR".into();
     assert!(source_hash(&release, &q).is_none());
+}
+
+#[test]
+fn indexed_season_pack_filename_for_another_episode_is_not_identified_for_target() {
+    let hash = "c".repeat(40);
+    let mut wrong = super::tests::torrent(1, &hash);
+    wrong.raw_title = "Story.S01.Complete.1080p.WEB-DL".into();
+    wrong.file_idx = Some(1);
+    wrong.filename = Some("Story.S01E02.1080p.WEB-DL.mkv".into());
+    assert!(!candidate_episode_identified(
+        MediaKind::Series,
+        Some(1),
+        Some(1),
+        &wrong
+    ));
+    wrong.filename = Some("Story.S01E01.1080p.WEB-DL.mkv".into());
+    assert!(candidate_episode_identified(
+        MediaKind::Series,
+        Some(1),
+        Some(1),
+        &wrong
+    ));
 }

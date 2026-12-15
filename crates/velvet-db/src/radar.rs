@@ -790,14 +790,17 @@ impl VelvetDb {
                 drop(rows);
                 // Found arrivals are not gated on the 7h Ready freshness window
                 // (non-Ready monitors recheck every 6h-24h, and `newly_found` /
-                // Found dismiss do not expire after 7h either).
+                // Found dismiss do not expire after 7h either). Allow matching
+                // even after `found_acknowledged=1` (e.g. silent dismiss on
+                // opening Detail) so sustained playback still sets
+                // `acknowledged=1` and prevents a later Ready re-announcement.
                 let mut found_rows = conn
                     .query(
                         "SELECT r.revision,r.request,s.result FROM radar_requests r
                          JOIN radar_results s ON s.viewer_id=r.viewer_id AND s.title_key=r.title_key
                             AND s.revision=r.revision AND s.generation=r.generation
                          WHERE r.viewer_id=?1 AND r.title_key=?2
-                           AND r.acknowledged=0 AND r.found_acknowledged=0
+                           AND r.acknowledged=0
                            AND json_extract(s.result,'$.state')='found'
                            AND json_extract(s.result,'$.actionable_found')=1
                          ORDER BY s.generation DESC LIMIT 1",
@@ -1770,6 +1773,23 @@ mod tests {
                         actionable_found: true,
                         ..Default::default()
                     },
+                )
+                .await
+                .unwrap()
+        );
+        // Even after opening Detail silently dismisses `found_acknowledged`,
+        // sustained playback must still capture the arrival and set `acknowledged=1`
+        // so a later Ready upgrade never re-announces an already-watched title.
+        assert!(
+            reopened
+                .radar_dismiss_milestone(
+                    &fjob.viewer,
+                    &fkey,
+                    &fjob.revision,
+                    "tv",
+                    "en",
+                    Confidence::Confirmed,
+                    DismissMilestone::Found,
                 )
                 .await
                 .unwrap()
