@@ -273,6 +273,8 @@ internal object ReleaseRadar {
                     .put("mode", mode)
                     .put("summary", summary)
                     .put("newly_ready", item.optBoolean("newly_ready", false))
+                    .put("newly_found", item.optBoolean("newly_found", false))
+                    .put("arrived", item.optBoolean("arrived", false))
                     .putOpt("revision", item.opt("revision") as? String)
                     .put("season", season)
                     .putOpt("episode", episode)
@@ -282,12 +284,24 @@ internal object ReleaseRadar {
                     .putOpt("total", total),
             )
         }
-        return result(mutation, rows)
+        val outcome = (body.opt("outcome") as? String)?.takeIf { it.toByteArray().size <= 32 }
+        val coverage = body.optJSONObject("coverage")?.let {
+            val tier = it.opt("tier") as? String ?: return@let null
+            val summary = it.opt("summary") as? String ?: return@let null
+            if (tier.toByteArray().size > 16 || summary.toByteArray().size > 160) return@let null
+            JSONObject().put("tier", tier).put("summary", summary)
+        }
+        return result(mutation, rows, outcome, coverage)
     }
 
-    fun result(mutation: EngineCommand.SetRadar?, items: JSONArray? = null): String =
+    fun result(
+        mutation: EngineCommand.SetRadar?,
+        items: JSONArray? = null,
+        outcome: String? = null,
+        coverage: JSONObject? = null,
+    ): String =
         JSONObject().put("action", "radar").put("ok", items != null).apply {
-            if (items != null) put("items", items)
+            if (items != null) put("items", items).putOpt("outcome", outcome).putOpt("coverage", coverage)
             if (mutation != null) {
                 put("media_id", mutation.mediaId).put("mode", mutation.mode).putOpt("season", mutation.season)
             }

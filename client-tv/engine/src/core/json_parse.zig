@@ -220,11 +220,13 @@ pub fn parseHistoryAction(a: Allocator, bytes: []const u8) !types.HistoryActionP
     var action: ?types.HistoryActionKind = null;
     var obj = Object{};
     defer obj.deinit(a);
-    const Key = enum { action, ok, media_id, removal_id, removed_rows, restored_rows, latest_progress, watched, saved, scope, season, episode, profiles, items, active_id, mode, reset, confirm_stop, parental_pin_configured, parental_pin_length, active_restricted, pin_error, retry_after, attempts_left, pin_length };
+    const Key = enum { action, ok, media_id, removal_id, removed_rows, restored_rows, latest_progress, watched, saved, scope, season, episode, profiles, items, coverage, outcome, active_id, mode, reset, confirm_stop, parental_pin_configured, parental_pin_length, active_restricted, pin_error, retry_after, attempts_left, pin_length };
     while (try r.field(Key, &obj)) |key| switch (key) {
         .action => action = try optTag(&r, types.HistoryActionKind, types.HistoryActionKind.fromStr),
         .profiles => try out.household.readProfiles(&r),
         .items => try out.household.readItems(&r),
+        .coverage => try out.household.readCoverage(&r),
+        .outcome => try out.household.outcome.read(&r),
         .active_id => try out.household.active_id.read(&r),
         .mode => out.household.mode = try @import("household.zig").Mode.read(&r),
         .reset => out.household.reset = try r.boolean() orelse false,

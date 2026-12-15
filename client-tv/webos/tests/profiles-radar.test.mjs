@@ -3557,3 +3557,18 @@ test("syncRadar forwards episode, state, confidence, found, and total badge fiel
     revision: "rev-9",
   });
 });
+
+test("Radar keeps found milestones and bounded household copy on reads and writes", async () => {
+  const { start, server, actions, executeCommand } = shell(sam);
+  const item = { media_id: "movie:7", mode: "copy", newly_ready: false, newly_found: true, arrived: true };
+  const coverage = { tier: "detect", summary: "Release reminders only · Your sources check on play" };
+  server.route = req => req.path === "radar" && response(req.method === "POST"
+    ? { items: [], outcome: "already_available", coverage: { tier: "detect", summary: "é".repeat(81) } }
+    : { items: [item], coverage: { ...coverage, private: true } });
+  await start();
+  assert.deepEqual(actions().at(-1), { action: "radar", ok: true, items: [item], coverage });
+  await executeCommand({ cmd: "set_radar", media_id: "movie:8", mode: "copy" });
+  assert.deepEqual(actions().at(-1), {
+    action: "radar", ok: true, media_id: "movie:8", mode: "copy", items: [], outcome: "already_available",
+  });
+});

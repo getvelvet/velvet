@@ -550,6 +550,17 @@ pub const VelvetUi = struct {
         }
         if (app.household.open()) self.overlay(app, true, buildHouseholdMenu);
 
+        if (app.household.savedToast()) |message| {
+            open(.{
+                .floating = rootFloat(740, 930, 90),
+                .layout = .{ .sizing = fixed(440, 64), .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER } },
+                .backgroundColor = theme.COLOR_BASALT,
+                .cornerRadius = clay_wrap.cornerRadius(14),
+            });
+            text(message, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_INK, 36);
+            close();
+        }
+
         close(); // VelvetRoot
     }
 
@@ -849,7 +860,7 @@ pub const VelvetUi = struct {
             const badge = self.dupeStr(status.badgeLabel(&rb));
             if (badge.len > 0) {
                 if (!first) dot(theme.COLOR_PEWTER, size);
-                if (status.newly_ready) {
+                if (status.hasArrival()) {
                     text(badge, theme.FONT_BOLD, size, theme.COLOR_LAMP, line_h);
                 } else {
                     text(badge, theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);

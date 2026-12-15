@@ -376,6 +376,10 @@ fn writeChrome(s: *const AppState, w: anytype) !void {
     try jstr(w, brainName(s));
     try w.writeAll(",\"clock\":");
     try jstr(w, clock_str);
+    if (s.household.savedToast()) |message| {
+        try w.writeAll(",\"saved_toast\":");
+        try jstr(w, message);
+    }
     try w.writeAll(",\"drawer_open\":");
     try jbool(w, s.drawer.open);
     try w.writeAll(",\"drawer_idx\":");
@@ -391,7 +395,7 @@ fn writeChrome(s: *const AppState, w: anytype) !void {
     for (sections, 0..) |sec, i| {
         if (i > 0) try w.writeByte(',');
         try w.print("{{\"id\":{d},\"label\":", .{@backingInt(sec)});
-        try jstr(w, sec.label());
+        try jstr(w, if (sec == .saved and s.household.hasNewlyReady()) "Saved •" else sec.label());
         try w.writeAll(",\"active\":");
         try jbool(w, sec == s.section);
         try w.writeByte('}');

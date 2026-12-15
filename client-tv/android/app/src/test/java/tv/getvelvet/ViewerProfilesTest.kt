@@ -186,7 +186,11 @@ class ViewerProfilesTest {
         ))
         assertFalse(reply.has("media_id"))
         val item = reply.getJSONArray("items").getJSONObject(0)
-        assertEquals(5, item.length())
+        assertEquals(7, item.length())
+        assertFalse(item.getBoolean("newly_found"))
+        assertFalse(item.getBoolean("arrived"))
+        assertFalse(reply.has("coverage"))
+        assertFalse(reply.has("outcome"))
         assertTrue(item.getBoolean("newly_ready"))
         assertEquals("Ready", item.getString("summary"))
         assertEquals(2, item.getInt("season"))
@@ -200,6 +204,27 @@ class ViewerProfilesTest {
         assertEquals("likely", detailed.getString("confidence"))
         assertEquals(2, detailed.getInt("found"))
         assertEquals(6, detailed.getInt("total"))
+    }
+
+    @Test
+    fun radarForwardsArrivalAndBoundedHouseholdMetadata() {
+        val reply = JSONObject(ReleaseRadar.parse(
+            """{"items":[{"media_id":"movie:7","mode":"copy","newly_found":true,"arrived":true}],
+                "outcome":"already_available","coverage":{"tier":"detect","summary":"Source checks","private":true}}""",
+        ))
+        val item = reply.getJSONArray("items").getJSONObject(0)
+        assertTrue(item.getBoolean("newly_found"))
+        assertTrue(item.getBoolean("arrived"))
+        assertEquals("already_available", reply.getString("outcome"))
+        val coverage = reply.getJSONObject("coverage")
+        assertEquals(2, coverage.length())
+        assertEquals("detect", coverage.getString("tier"))
+        assertEquals("Source checks", coverage.getString("summary"))
+        val oversized = JSONObject(ReleaseRadar.parse(
+            """{"items":[],"coverage":{"tier":"detect","summary":"${"é".repeat(81)}"}}""",
+        ))
+        assertFalse(oversized.has("coverage"))
+        assertTrue(oversized.getBoolean("ok"))
     }
 
     @Test

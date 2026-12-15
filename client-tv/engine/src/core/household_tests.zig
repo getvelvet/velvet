@@ -1011,3 +1011,47 @@ test "holding a numeric key never repeats a PIN digit" {
     app.onDpadRepeat(.digit_9, false);
     try t.expectEqual(@as(u8, 2), h.pin_len);
 }
+
+test "Radar shows household coverage and treats an already available copy as saved" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(EVERYONE);
+    try app.setHomeJson(HOME);
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"coverage":{"tier":"remind","summary":"Release reminders only · Your sources check on play"},"items":[]}
+    );
+    app.openDetail(app.focusedItem().?);
+    try t.expect(pointer.handle(&app, .click, .detail_actions, 6));
+    try t.expectEqualStrings("remind", app.household.coverage_tier.get());
+    try t.expectEqualStrings("Release reminders only · Your sources check on play", app.household.subtitle());
+    app.onDpad(.select);
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"media_id":"movie:7","mode":"copy","outcome":"already_available","items":[]}
+    );
+    try t.expectEqual(.detail_actions, app.focus_zone);
+    try t.expect(!app.household.open() and app.detail_item.?.saved and app.focusedItem().?.saved);
+    try t.expect(app.radarSummary(&app.detail_item.?) == null);
+    try t.expectEqualStrings("Already available · Saved", app.household.savedToast().?);
+    for (0..4) |_| app.update(1);
+    try t.expect(app.household.savedToast() == null);
+}
+
+test "found badges precede counts, support dismissal and retain durable arrival" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(EVERYONE);
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"items":[{"media_id":"movie:7","mode":"copy","newly_found":true,"arrived":true,"revision":"r7"},{"media_id":"movie:8","mode":"copy"}]}
+    );
+    const h = &app.household;
+    var buf: [48]u8 = undefined;
+    const row = &h.items[0];
+    try t.expectEqualStrings("Source found", row.badgeLabel(&buf));
+    try t.expect(!h.items[1].arrived and !h.items[1].newly_found);
+    h.openRadar("movie:7", false, null, .detail_actions);
+    try t.expectEqualStrings("Dismiss arrival", h.row(1).label);
+    h.markDismissed("movie:7");
+    h.syncModes();
+    try t.expectEqualStrings("Stop monitoring", h.row(1).label);
+    try t.expect(row.arrived and !h.hasNewlyReady());
+}

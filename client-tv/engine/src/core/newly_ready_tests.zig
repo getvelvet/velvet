@@ -555,3 +555,25 @@ test "Unsaving splices from radar feeds and toggling Wrestling keeps Radar tab c
     try t.expect(!app.isSavedRadarTab());
     try expectCommand(&app, "\"feed\":\"saved_all\"");
 }
+
+test "a found season lights Saved and dismisses by revision without claiming episode readiness" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try enter(&app, season, .tv_shows, "series:7");
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"items":[{"media_id":"series:7","mode":"season","season":2,"found":1,"total":6,"newly_found":true,"arrived":true,"revision":"found-2"}]}
+    );
+    var buf: [48]u8 = undefined;
+    try t.expectEqualStrings("S2 Found", app.household.items[0].badgeLabel(&buf));
+    try t.expect(app.household.hasNewlyReady());
+    try t.expect(!app.focusedItem().?.newly_ready_episode);
+    app.openSeries(app.focusedItem().?, .browse);
+    try t.expect(!app.series.item.?.newly_ready_episode);
+    try t.expect(!app.household.hasNewlyReady());
+    var dismissed = false;
+    while (app.popCommand()) |cmd| {
+        defer app.allocator.free(cmd);
+        if (std.mem.find(u8, cmd, "\"revision\":\"found-2\",\"mode\":\"dismiss\"") != null) dismissed = true;
+    }
+    try t.expect(dismissed);
+}

@@ -969,6 +969,12 @@
     state.radarHomeStale = true;
   }
 
+  function radarText(value, limit) {
+    if (typeof value !== "string" || value.length > limit) return false;
+    try { return encodeURIComponent(value).replace(/%../g, "x").length <= limit; }
+    catch (_) { return false; }
+  }
+
   // A read started before a write cannot undo the write. Coalesce refreshes
   // arriving during a mutation, but always send its acknowledgement first.
   function syncRadar(cmd) {
@@ -997,8 +1003,15 @@
         return item && typeof item.media_id === "string" && typeof item.mode === "string";
       }) };
       if (reply.ok) {
+        if (radarText(data.outcome, 32)) reply.outcome = data.outcome;
+        var coverage = data.coverage;
+        if (coverage && radarText(coverage.tier, 16) && radarText(coverage.summary, 160)) {
+          reply.coverage = { tier: coverage.tier, summary: coverage.summary };
+        }
         reply.items = items.map(function (item) {
           var row = { media_id: item.media_id, mode: item.mode, summary: item.summary, newly_ready: !!item.newly_ready };
+          if (typeof item.newly_found === "boolean") row.newly_found = item.newly_found;
+          if (typeof item.arrived === "boolean") row.arrived = item.arrived;
           if (item.season != null) row.season = item.season;
           if (item.episode != null) row.episode = item.episode;
           if (typeof item.state === "string") row.state = item.state;
@@ -2190,6 +2203,9 @@
 
   // ---------------- Retained DOM Reconcilers (Zero innerHTML) ----------------
   function applySnapshots(patch) {
+    if (patch.chrome && patch.chrome.saved_toast && !(state.snapshots.chrome && state.snapshots.chrome.saved_toast)) {
+      showToast(patch.chrome.saved_toast);
+    }
     var wasChoosing = state.snapshots.overlays && state.snapshots.overlays.choice;
     for (var k in patch) {
       if (Object.prototype.hasOwnProperty.call(patch, k)) {
