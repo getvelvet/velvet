@@ -749,6 +749,46 @@ fn build_path_request(
     })
 }
 
+/// Byte-truth probes for one sync of an ordinary (LAN) WebDAV server.
+pub(super) const MAX_WEBDAV_PROBES_PER_SYNC: usize = 24;
+/// Debrid-backed or public WebDAV: every Range read costs a metered upstream fetch.
+pub(super) const MAX_DEBRID_WEBDAV_PROBES_PER_SYNC: usize = 4;
+const DEBRID_HOST_MARKERS: &[&str] = &["debrid", "torbox", "premiumize", "zurg"];
+
+/// Sync-time Range probing budget for `secret`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ProbeBudget {
+    pub probes: usize,
+    pub concurrency: usize,
+}
+
+/// Ordinary LAN WebDAV gets the full budget; debrid-backed hosts (Real-Debrid,
+/// AllDebrid, TorBox, Premiumize, zurg) and non-LAN endpoints get a token one.
+/// An unparseable URL probes nothing.
+pub(super) fn probe_budget(secret: &AdapterSecret) -> ProbeBudget {
+    let Ok(base) = AdapterUrl::parse(&secret.url, secret.scope()) else {
+        return ProbeBudget {
+            probes: 0,
+            concurrency: 1,
+        };
+    };
+    let debrid = url::Url::parse(&secret.url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| DEBRID_HOST_MARKERS.iter().any(|m| host.contains(m)));
+    if debrid || !base.is_lan_host() {
+        ProbeBudget {
+            probes: MAX_DEBRID_WEBDAV_PROBES_PER_SYNC,
+            concurrency: 1,
+        }
+    } else {
+        ProbeBudget {
+            probes: MAX_WEBDAV_PROBES_PER_SYNC,
+            concurrency: 2,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,5 +822,40 @@ mod tests {
         assert_eq!(extended[0].format, "srt");
         assert_eq!(extended[0].lang.as_deref(), Some("en"));
         assert!(extended[0].forced);
+    }
+
+    #[test]
+    fn debrid_and_public_webdav_get_the_strict_probe_budget() {
+        let budget = |url: &str, lan: bool| {
+            probe_budget(&AdapterSecret {
+                kind: AdapterKind::Webdav,
+                url: url.into(),
+                allow_private_network: lan,
+                enabled: true,
+                ..Default::default()
+            })
+        };
+        let strict = ProbeBudget {
+            probes: MAX_DEBRID_WEBDAV_PROBES_PER_SYNC,
+            concurrency: 1,
+        };
+        let full = ProbeBudget {
+            probes: MAX_WEBDAV_PROBES_PER_SYNC,
+            concurrency: 2,
+        };
+        const { assert!(MAX_DEBRID_WEBDAV_PROBES_PER_SYNC < MAX_WEBDAV_PROBES_PER_SYNC) };
+        assert_eq!(budget("http://192.168.1.20:8080/dav/", true), full);
+        assert_eq!(budget("http://nas.local/media/", true), full);
+        for debrid in [
+            "https://dav.real-debrid.com/",
+            "https://webdav.torbox.app/",
+            "https://webdav.alldebrid.com/",
+            "https://webdav.premiumize.me/",
+            "http://zurg:9999/dav/",
+            "http://ZURG.lan:9999/dav/",
+        ] {
+            assert_eq!(budget(debrid, true), strict, "{debrid}");
+        }
+        assert_eq!(budget("https://files.example.com/dav/", false), strict);
     }
 }

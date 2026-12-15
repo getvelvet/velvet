@@ -1674,7 +1674,11 @@ async fn webdav_sync_persists_top_level_folder_entries_and_item_library_keys() {
     use axum::{http::StatusCode, response::IntoResponse};
     use velvet_proto::profiles::AdapterLibraryEntry;
 
-    let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+    let app = axum::Router::new().fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+        if method == axum::http::Method::GET {
+            // Byte-truth probes: these fixtures have no media bytes.
+            return StatusCode::NOT_FOUND.into_response();
+        }
         let body = match uri.path() {
             "/dav/" => r#"<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:">
@@ -1752,6 +1756,191 @@ async fn webdav_sync_persists_top_level_folder_entries_and_item_library_keys() {
     let loose = state.db.adapter_item(&loose_uid).await.unwrap().unwrap();
     assert!(loose.library_keys.is_empty());
     assert_eq!(loose.certification, None);
+
+    server.abort();
+}
+
+/// A LAN WebDAV fixture: `files` are served by `PROPFIND` and Range `GET`;
+/// a `None` body answers every `GET` with 500. Counts Range `GET`s.
+async fn webdav_fixture(
+    files: Vec<(&'static str, Option<Vec<u8>>, usize)>,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+    use axum::response::IntoResponse;
+    use std::sync::atomic::AtomicUsize;
+
+    let gets = Arc::new(AtomicUsize::new(0));
+    let files = Arc::new(files);
+    let counter = gets.clone();
+    let app = axum::Router::new().fallback(
+        move |method: Method, uri: Uri, headers: HeaderMap| {
+            let files = files.clone();
+            let gets = counter.clone();
+            async move {
+                if method != Method::GET {
+                    let mut body = String::from(
+                        r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#,
+                    );
+                    for (name, _, len) in files.iter() {
+                        body.push_str(&format!(
+                            r#"<d:response><d:href>/dav/{name}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"{name}-v1"</d:getetag><d:getcontentlength>{len}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                        ));
+                    }
+                    body.push_str("</d:multistatus>");
+                    return (StatusCode::MULTI_STATUS, body).into_response();
+                }
+                gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let name = uri.path().trim_start_matches("/dav/");
+                let Some((_, Some(bytes), _)) = files.iter().find(|(n, _, _)| *n == name) else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                let (start, end) = headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("bytes="))
+                    .and_then(|v| v.split_once('-'))
+                    .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))
+                    .expect("probe reads are ranged");
+                let end = end.min(bytes.len() - 1);
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{}", bytes.len()),
+                    )],
+                    bytes[start..=end].to_vec(),
+                )
+                    .into_response()
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, gets, server)
+}
+
+fn webdav_secret(addr: std::net::SocketAddr) -> AdapterSecret {
+    AdapterSecret {
+        kind: AdapterKind::Webdav,
+        url: format!("http://{addr}/dav/"),
+        allow_private_network: true,
+        enabled: true,
+        ..Default::default()
+    }
+}
+
+async fn webdav_facts(state: &BrainState, name: &str) -> Option<velvet_db::ReleaseFactsRow> {
+    let variant_uid = state
+        .adapters
+        .mint_variant_uid(ADAPTER, "webdav_path", name);
+    let variant = state
+        .db
+        .adapter_variant(&variant_uid)
+        .await
+        .unwrap()
+        .unwrap()
+        .variant;
+    assert_eq!(
+        variant.facts_hash,
+        super::super::variant_facts_hash(&variant_uid, &variant.revision)
+    );
+    state
+        .db
+        .release_facts(&[(variant.facts_hash.clone(), 0)])
+        .await
+        .unwrap()
+        .into_values()
+        .next()
+}
+
+#[tokio::test]
+async fn webdav_sync_probes_byte_truth_once_per_revision() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mkv = crate::preflight::cues::indexed_fixture();
+    let mp4 = crate::preflight::mp4::local_fixture();
+    let (mkv_len, mp4_len) = (mkv.len(), mp4.len());
+    let (addr, gets, server) = webdav_fixture(vec![
+        ("Arrival.2016.2160p.mkv", Some(mkv), mkv_len),
+        ("Heat.1995.720p.mp4", Some(mp4), mp4_len),
+        ("Old.1950.avi", Some(vec![0; 64]), 64),
+    ])
+    .await;
+    let (_dir, state) = brain().await;
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), webdav_secret(addr))].into());
+
+    let receipt = sync_adapter(&state, ADAPTER).await.unwrap();
+    assert_eq!(receipt.scanned, 3);
+    assert!(
+        gets.load(SeqCst) >= 2,
+        "both supported containers were probed"
+    );
+
+    let mkv = webdav_facts(&state, "Arrival.2016.2160p.mkv")
+        .await
+        .unwrap();
+    assert_eq!(mkv.container, "mkv");
+    assert_eq!(mkv.vcodec.as_deref(), Some("hevc"));
+    assert_eq!(mkv.size_bytes, Some(mkv_len as i64));
+    assert!(
+        mkv.audio_tracks_json.contains("truehd"),
+        "{}",
+        mkv.audio_tracks_json
+    );
+    assert!(mkv.evidence & crate::preflight::EVIDENCE_TRACKS_COMPLETE != 0);
+
+    let mp4 = webdav_facts(&state, "Heat.1995.720p.mp4").await.unwrap();
+    assert_eq!(mp4.container, "mp4");
+    assert_eq!(mp4.vcodec.as_deref(), Some("avc"));
+    assert_eq!((mp4.width, mp4.height), (Some(1280), Some(720)));
+    assert_eq!(mp4.size_bytes, Some(mp4_len as i64));
+
+    assert!(webdav_facts(&state, "Old.1950.avi").await.is_none());
+
+    // Same revisions: settled facts are reused without a single Range request.
+    gets.store(0, SeqCst);
+    sync_adapter(&state, ADAPTER).await.unwrap();
+    assert_eq!(gets.load(SeqCst), 0);
+    assert_eq!(
+        webdav_facts(&state, "Arrival.2016.2160p.mkv")
+            .await
+            .unwrap()
+            .vcodec
+            .as_deref(),
+        Some("hevc")
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn webdav_probe_failures_leave_facts_empty_without_failing_sync() {
+    let mp4 = crate::preflight::mp4::local_fixture();
+    let mp4_len = mp4.len();
+    let (addr, _gets, server) = webdav_fixture(vec![
+        ("Broken.2001.mkv", None, 4096),
+        ("Junk.2002.mkv", Some(vec![0x5A; 128 * 1024]), 128 * 1024),
+        ("Heat.1995.720p.mp4", Some(mp4), mp4_len),
+    ])
+    .await;
+    let (_dir, state) = brain().await;
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), webdav_secret(addr))].into());
+
+    let receipt = sync_adapter(&state, ADAPTER).await.unwrap();
+    assert_eq!(receipt.state, AdapterSyncState::Ok);
+    assert_eq!(receipt.scanned, 3);
+    assert!(webdav_facts(&state, "Broken.2001.mkv").await.is_none());
+    assert!(webdav_facts(&state, "Junk.2002.mkv").await.is_none());
+    assert!(webdav_facts(&state, "Heat.1995.720p.mp4").await.is_some());
 
     server.abort();
 }

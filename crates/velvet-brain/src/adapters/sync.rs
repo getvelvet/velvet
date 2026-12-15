@@ -3,6 +3,7 @@
 //! outbound scrobble dispatch for media-server adapters.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,10 @@ const HEARTBEAT_THROTTLE: Duration = Duration::from_secs(30);
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const MAX_ART_FETCHES_PER_SYNC: usize = 200;
+/// Per-file WebDAV byte-truth deadline (the shared probe budget also applies).
+const WEBDAV_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Wall-clock cap on one sync's WebDAV probe pass; it overlaps identity and art.
+const WEBDAV_PROBE_PASS: Duration = Duration::from_secs(12);
 
 /// Evidence that this crawl reached the catalog. A URL alone cannot identify
 /// an unpinned server, or the Jellyfin user resolved from a token.
@@ -577,7 +582,19 @@ pub(crate) async fn sync_adapter_timed(
             .await;
         (fetched, ms_since(t))
     };
-    let ((identities, identity_ms), (fetched, art_ms)) = tokio::join!(identity_fut, art_fut);
+    let facts_fut = async {
+        if secret.kind == AdapterKind::Webdav {
+            let generation = publication.runtime.generation.load(Ordering::Acquire);
+            webdav_byte_truth(
+                state, adapter_id, generation, &secret, &raw_items, &item_uids,
+            )
+            .await
+        } else {
+            HashMap::new()
+        }
+    };
+    let ((identities, identity_ms), (fetched, art_ms), mut probed) =
+        tokio::join!(identity_fut, art_fut, facts_fut);
     times.identity_ms = identity_ms;
     times.art_ms = art_ms;
     let mut art: HashMap<usize, ItemArt> = HashMap::with_capacity(fetched.len());
@@ -617,10 +634,13 @@ pub(crate) async fn sync_adapter_timed(
                     .adapters
                     .mint_variant_uid(adapter_id, &rv.locator_kind, &rv.locator_value);
             let facts_hash = super::variant_facts_hash(&variant_uid, &rv.revision);
-            let facts = rv.facts.map(|mut f| {
-                f.info_hash = facts_hash.clone();
-                f
-            });
+            let facts = rv
+                .facts
+                .or_else(|| probed.remove(&facts_hash))
+                .map(|mut f| {
+                    f.info_hash = facts_hash.clone();
+                    f
+                });
             seen_variants.insert(variant_uid.clone());
             variant_updates.push(AdapterVariantUpdate {
                 variant: AdapterVariant {
@@ -785,6 +805,100 @@ pub(crate) async fn sync_adapter_timed(
         error: None,
     });
     Ok(receipt)
+}
+
+/// Byte truth for WebDAV variants, keyed by `facts_hash`. Revisions that
+/// already have a `release_facts` row are reused without a request (keeping
+/// the item digest stable); the rest are Range-probed through the adapter's
+/// own transport within [`webdav::probe_budget`]. A probe that fails, times
+/// out, or meets an unsupported container just leaves the variant unfacted.
+async fn webdav_byte_truth(
+    state: &BrainState,
+    adapter_id: &str,
+    generation: u64,
+    secret: &velvet_plugins::AdapterSecret,
+    raw_items: &[RawAdapterItem],
+    item_uids: &[String],
+) -> HashMap<String, velvet_db::ReleaseFactsRow> {
+    let mut sources = Vec::new();
+    for (raw, item_uid) in raw_items.iter().zip(item_uids) {
+        for rv in raw.variants.iter().filter(|rv| {
+            rv.facts.is_none() && matches!(rv.container.as_deref(), Some("mkv" | "mp4"))
+        }) {
+            let variant_uid =
+                state
+                    .adapters
+                    .mint_variant_uid(adapter_id, &rv.locator_kind, &rv.locator_value);
+            let facts_hash = super::variant_facts_hash(&variant_uid, &rv.revision);
+            sources.push(super::proxy::AdapterSource {
+                adapter_id: adapter_id.to_owned(),
+                kind: AdapterKind::Webdav,
+                variant_uid,
+                item_uid: item_uid.clone(),
+                upstream_id: raw.upstream_id.clone(),
+                locator_kind: rv.locator_kind.clone(),
+                locator_value: rv.locator_value.clone(),
+                filename: rv.filename.clone(),
+                container: rv.container.clone(),
+                size_bytes: rv.size_bytes,
+                revision: rv.revision.clone(),
+                facts_hash,
+                generation,
+            });
+        }
+    }
+    if sources.is_empty() {
+        return HashMap::new();
+    }
+    let keys: Vec<(String, i64)> = sources.iter().map(|s| (s.facts_hash.clone(), 0)).collect();
+    // Without the settled set, probing could re-fetch the whole library.
+    let Ok(settled) = state.db.release_facts(&keys).await else {
+        return HashMap::new();
+    };
+    let mut facts: HashMap<String, velvet_db::ReleaseFactsRow> = settled
+        .into_iter()
+        .map(|((hash, _), row)| (hash, row))
+        .collect();
+    let budget = webdav::probe_budget(secret);
+    let pending: Vec<_> = sources
+        .into_iter()
+        .filter(|s| !facts.contains_key(&crate::preflight::normalize_hash(&s.facts_hash)))
+        .take(budget.probes)
+        .collect();
+    let pass_deadline = tokio::time::Instant::now() + WEBDAV_PROBE_PASS;
+    let pending = &pending;
+    let probed: Vec<_> = futures::stream::iter(0..pending.len())
+        .map(|i| async move {
+            let source = &pending[i];
+            let deadline = pass_deadline.min(tokio::time::Instant::now() + WEBDAV_PROBE_TIMEOUT);
+            let truth = tokio::time::timeout_at(
+                deadline,
+                state.adapters.byte_truth.probe(&state.adapters, source),
+            )
+            .await
+            .ok()
+            .flatten()?;
+            let f = &truth.facts;
+            (f.vcodec.is_some() || !f.audio_tracks.is_empty()).then(|| {
+                let report = crate::preflight::ProbeReport {
+                    facts: truth.facts.clone(),
+                    os_file_hash: None,
+                    windows: 0,
+                    elapsed: Duration::ZERO,
+                };
+                crate::preflight::facts_row(&source.facts_hash, 0, &report)
+            })
+        })
+        .buffer_unordered(budget.concurrency.max(1))
+        .collect()
+        .await;
+    facts.extend(
+        probed
+            .into_iter()
+            .flatten()
+            .map(|row| (row.info_hash.clone(), row)),
+    );
+    facts
 }
 
 type Identity = (Option<i64>, Option<i64>, Option<String>, i64);
