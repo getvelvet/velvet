@@ -19,9 +19,24 @@ use crate::plugin_components;
 const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEY: &str = "torbox-test-api-key";
 const TORBOX_URL: &str = "https://torbox-cdn.example/episode.mkv";
+const TORBOX_TOKEN_CDN_BASE: &str = "https://nexus-042.cnam.tb-cdn.io/dld/abc123/Pack/E01.mkv";
 const PM_URL: &str = "https://pm-cdn.example/episode.mkv";
 const SECOND_FILM_URL: &str = "https://rd-cdn.example/film-2.mkv";
 const RD_URL: &str = "https://rd-cdn.example/episode.mkv";
+
+fn synthetic_mkv_bytes(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    // EBML header magic so container sniffing recognizes Matroska if invoked.
+    for (i, b) in [0x1Au8, 0x45, 0xDF, 0xA3].into_iter().enumerate() {
+        if i < bytes.len() {
+            bytes[i] = b;
+        }
+    }
+    for (i, b) in bytes.iter_mut().enumerate().skip(4) {
+        *b = ((i.wrapping_mul(31) ^ 0x5A) & 0xFF) as u8;
+    }
+    bytes
+}
 
 #[derive(Default)]
 struct Providers {
@@ -31,6 +46,9 @@ struct Providers {
     wrong_hash: AtomicBool,
     uncached: AtomicBool,
     leak: AtomicBool,
+    torbox_token_cdn: AtomicBool,
+    torbox_evil_token_host: AtomicBool,
+    torbox_rd_token: AtomicBool,
     monthly: AtomicBool,
     rate_link: AtomicBool,
     trilogy_pack: AtomicBool,
@@ -55,6 +73,30 @@ impl HttpTransport for Providers {
                 .map(|(_, value)| value.into_owned())
         };
         self.requests.lock().unwrap().push(path.to_string());
+        if req.url.host_str() == Some("nexus-042.cnam.tb-cdn.io")
+            && path == "/dld/abc123/Pack/E01.mkv"
+        {
+            let ok_token = query("token").as_deref() == Some(KEY);
+            let bytes = synthetic_mkv_bytes(500);
+            return Box::pin(async move {
+                if !ok_token {
+                    return Ok(OutboundResponse {
+                        status: 403,
+                        headers: vec![],
+                        body: b"forbidden".to_vec(),
+                    });
+                }
+                Ok(OutboundResponse {
+                    status: 206,
+                    headers: vec![
+                        ("content-type".into(), "video/x-matroska".into()),
+                        ("content-range".into(), "bytes 0-0/500".into()),
+                        ("etag".into(), "\"tb-e01-v1\"".into()),
+                    ],
+                    body: vec![bytes[0]],
+                })
+            });
+        }
         let trilogy = self.trilogy_pack.load(Ordering::Relaxed);
         let torbox_row = || {
             let files = if trilogy {
@@ -170,6 +212,16 @@ impl HttpTransport for Providers {
                 }
                 if self.leak.load(Ordering::Relaxed) {
                     torbox(json!(format!("{TORBOX_URL}?echo=%74{}", &KEY[1..])))
+                } else if self.torbox_evil_token_host.load(Ordering::Relaxed) {
+                    torbox(json!(format!(
+                        "https://evil.example/Pack/E01.mkv?token={KEY}"
+                    )))
+                } else if self.torbox_rd_token.load(Ordering::Relaxed) {
+                    torbox(json!(format!(
+                        "{TORBOX_TOKEN_CDN_BASE}?token=realdebrid-test-key"
+                    )))
+                } else if self.torbox_token_cdn.load(Ordering::Relaxed) {
+                    torbox(json!(format!("{TORBOX_TOKEN_CDN_BASE}?token={KEY}")))
                 } else if self.placeholder_link.load(Ordering::Relaxed) {
                     torbox(json!(
                         "https://torbox-cdn.example/pack/TORRENT_NOT_DOWNLOADED.MP4?other=1"
@@ -219,6 +271,59 @@ impl HttpTransport for Providers {
                 status,
                 headers: vec![],
                 body: serde_json::to_vec(&body).unwrap(),
+            })
+        })
+    }
+
+    fn open_stream(
+        &self,
+        req: velvet_plugins::StreamRequest,
+    ) -> BoxFuture<'static, Result<velvet_plugins::StreamResponse, velvet_plugins::StreamError>>
+    {
+        let url = req.url.clone();
+        let range = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+            .map(|(_, v)| v.clone());
+        Box::pin(async move {
+            if url.host_str() != Some("nexus-042.cnam.tb-cdn.io")
+                || url.path() != "/dld/abc123/Pack/E01.mkv"
+            {
+                return Err(velvet_plugins::StreamError::Blocked);
+            }
+            let ok_token = url.query_pairs().any(|(k, v)| k == "token" && v == KEY);
+            if !ok_token {
+                return Ok(velvet_plugins::StreamResponse {
+                    status: 403,
+                    headers: vec![],
+                    body: velvet_plugins::ByteStream::empty(),
+                    peer: None,
+                });
+            }
+            let all = synthetic_mkv_bytes(500);
+            let (first, last) = range
+                .as_deref()
+                .and_then(|r| r.strip_prefix("bytes="))
+                .and_then(|s| s.split_once('-'))
+                .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))
+                .unwrap_or((0, all.len() - 1));
+            let slice = all[first..=last].to_vec();
+            Ok(velvet_plugins::StreamResponse {
+                status: 206,
+                headers: vec![
+                    ("content-type".into(), "video/x-matroska".into()),
+                    (
+                        "content-range".into(),
+                        format!("bytes {first}-{last}/{}", all.len()),
+                    ),
+                    ("content-length".into(), slice.len().to_string()),
+                    ("etag".into(), "\"tb-e01-v1\"".into()),
+                ],
+                body: velvet_plugins::ByteStream::new(futures::stream::iter(vec![
+                    Ok(slice.into()),
+                ])),
+                peer: None,
             })
         })
     }
@@ -587,7 +692,7 @@ async fn a_cancelled_torbox_create_cleans_the_record_returned_after_cancellation
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(next.result.unwrap().direct_url, TORBOX_URL);
+    assert_eq!(next.result.unwrap().direct_url().unwrap(), TORBOX_URL);
     assert_eq!(
         &providers.take_requests()[..4],
         [
@@ -667,7 +772,7 @@ async fn torbox_creates_cache_only_and_rejects_hash_drift_and_credential_echoes(
     let mut ok = resolve().await;
     ok.retain_created();
     let file = ok.result.unwrap();
-    assert_eq!(file.direct_url, TORBOX_URL);
+    assert_eq!(file.direct_url().unwrap(), TORBOX_URL);
     assert!(file.expires_at_epoch.unwrap() > chrono::Utc::now().timestamp() as u64);
     assert!(!file.account_scoped);
     assert_eq!(ok.meter.requests, 4);
@@ -786,7 +891,7 @@ async fn core_v2_fixture_retains_typed_cache_inventory_and_account_references() 
         .result
         .unwrap();
     assert!(resolved.account_scoped);
-    assert_eq!(resolved.direct_url, TORBOX_URL);
+    assert_eq!(resolved.direct_url().unwrap(), TORBOX_URL);
     assert_eq!(
         providers.take_requests(),
         [
@@ -938,4 +1043,443 @@ async fn stock_providers_resolve_pins_by_full_path_and_size() {
         }
         task.abort();
     }
+}
+
+#[tokio::test]
+async fn torbox_live_token_cdn_link_is_sealed_relayed_and_never_leaks_to_clients() {
+    use velvet_plugins::FileSelector;
+
+    let dir = tempfile::tempdir().unwrap();
+    let providers = Arc::new(Providers::default());
+    providers.torbox_token_cdn.store(true, Ordering::Relaxed);
+    let Some(state) = brain(
+        dir.path(),
+        &providers,
+        &[("dist-test", "debrid-v2-fixture")],
+    )
+    .await
+    else {
+        return;
+    };
+
+    // 1. Direct plugin host resolve returns a sealed/relayed target, never a raw direct URL.
+    let selector = FileSelector::Exact {
+        file_idx: None,
+        provider_file_id: Some("29".into()),
+        file_path: Some("Pack/E01.mkv".into()),
+        byte_length: Some(500),
+    };
+    let resolved = state
+        .plugins
+        .resolve_debrid_on("torbox", HASH, &selector)
+        .await
+        .result
+        .expect("live TorBox ?token= CDN link should resolve as a protected relay");
+    assert!(
+        resolved.direct_url().is_none(),
+        "credential-bearing TorBox CDN link must never be exposed as direct_url"
+    );
+    assert!(resolved.relay().is_some());
+    let dbg = format!("{resolved:?}");
+    assert!(!dbg.contains(KEY) && !dbg.contains("tb-cdn.io"), "{dbg}");
+
+    // 2. End-to-end TV play (`POST /api/v1/streams/play`) returns a Brain media URL,
+    //    no `lan_stream_url`, empty headers, and zero credential/CDN exposure.
+    let (base, task) = serve(state.clone()).await;
+    let client = reqwest::Client::new();
+    let play_resp: Value = client
+        .post(format!("{base}/api/v1/streams/play"))
+        .json(&json!({
+            "info_hash": HASH,
+            "debrid_id": "torbox",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let raw_play_json = play_resp.to_string();
+    assert!(
+        !raw_play_json.contains(KEY) && !raw_play_json.contains("tb-cdn.io"),
+        "play JSON must not leak TorBox key or CDN URL: {raw_play_json}"
+    );
+    assert!(
+        play_resp.get("lan_stream_url").is_none(),
+        "relayed TorBox playback skips LAN ignition"
+    );
+    assert_eq!(play_resp["headers"], json!([]));
+    let media_url = play_resp["direct_url"].as_str().unwrap();
+    assert!(
+        media_url.starts_with(&format!("{base}/api/v1/addons/media/")) && media_url.contains("?t="),
+        "expected Brain media relay URL, got {media_url}"
+    );
+    let lease_id = play_resp["lease_id"]
+        .as_str()
+        .expect("relayed debrid play must return a lease_id")
+        .to_owned();
+
+    // 3. HEAD and ranged GET serve exact bytes with sandbox/private headers.
+    let head = client.head(media_url).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers().get("content-length").unwrap(), "500");
+    assert_eq!(
+        head.headers().get("content-security-policy").unwrap(),
+        "sandbox; default-src 'none'"
+    );
+    let part = client
+        .get(media_url)
+        .header("range", "bytes=0-99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(part.status(), 206);
+    let expected = synthetic_mkv_bytes(500);
+    assert_eq!(part.bytes().await.unwrap().as_ref(), &expected[0..100]);
+
+    let tail = client
+        .get(media_url)
+        .header("range", "bytes=100-499")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tail.status(), 206);
+    assert_eq!(tail.bytes().await.unwrap().as_ref(), &expected[100..500]);
+
+    // 4. Releasing the lease revokes the media grant immediately.
+    let rel = client
+        .post(format!("{base}/api/v1/streams/release"))
+        .json(&json!({ "lease_id": lease_id }))
+        .send()
+        .await
+        .unwrap();
+    assert!(rel.status().is_success());
+    let after_release = client.get(media_url).send().await.unwrap();
+    assert_eq!(after_release.status(), 404);
+
+    // 5. Print Pin resolve (`start` and staged `credits_window` -> `confirm_pre_resolved`)
+    //    never exposes the TorBox API key or tb-cdn.io URL.
+    let work = state
+        .db
+        .create_work(&WorkRecord::new(
+            EntityKind::Cour,
+            WorkDomain::Anime,
+            "TorBox pin test",
+        ))
+        .await
+        .unwrap();
+    let installed: velvet_proto::pins::PinUpsertResponse = client
+        .post(format!("{base}/api/v1/pins/{work}/upsert"))
+        .json(&json!({
+            "provider_id": "torbox",
+            "info_hash": HASH,
+            "numbering_scheme": "cour_relative",
+            "files": [{"file_idx": 0, "file_path": "Pack/E01.mkv", "byte_length": 500, "provider_file_id": "29"}],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pin_reply: Value = client
+        .post(format!("{base}/api/v1/pins/{work}/resolve"))
+        .json(&json!({
+            "intent": "start",
+            "target": {"unit_kind": "episode", "unit": 1},
+            "expected": installed.inventory.pin.revision,
+            "pin_playback_id": "9fcb6f72-679f-49de-8d22-ecc5ca55f86b",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let raw_pin_json = pin_reply.to_string();
+    assert!(
+        !raw_pin_json.contains(KEY) && !raw_pin_json.contains("tb-cdn.io"),
+        "pin resolve JSON leaked secret or CDN URL: {raw_pin_json}"
+    );
+    let pin_media_url = pin_reply["primary"]["direct_url"].as_str().unwrap();
+    assert!(pin_media_url.starts_with(&format!("{base}/api/v1/addons/media/")));
+    let pin_bytes = client
+        .get(pin_media_url)
+        .header("range", "bytes=0-31")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pin_bytes.status(), 206);
+    assert_eq!(pin_bytes.bytes().await.unwrap().as_ref(), &expected[0..32]);
+
+    // 6. Rotating credentials immediately retires active TorBox relays.
+    state.plugins.update_secrets(SecretConfig {
+        extra_slots: [("torbox".into(), "torbox-rotated-new-key".into())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    });
+    let after_rotate = client.get(pin_media_url).send().await.unwrap();
+    assert_eq!(after_rotate.status(), 404);
+
+    // Restore key and verify negative security cases stay rejected.
+    state.plugins.update_secrets(SecretConfig {
+        realdebrid_api_key: Some("realdebrid-test-key".into()),
+        extra_slots: [("torbox".into(), KEY.into())].into_iter().collect(),
+        ..Default::default()
+    });
+
+    providers.torbox_token_cdn.store(false, Ordering::Relaxed);
+    providers
+        .torbox_evil_token_host
+        .store(true, Ordering::Relaxed);
+    let evil_err = state
+        .plugins
+        .resolve_debrid_on("torbox", HASH, &selector)
+        .await
+        .result
+        .unwrap_err()
+        .to_string();
+    assert!(evil_err.contains("configured credential"), "{evil_err}");
+    assert!(!evil_err.contains(KEY));
+    providers
+        .torbox_evil_token_host
+        .store(false, Ordering::Relaxed);
+
+    providers.torbox_rd_token.store(true, Ordering::Relaxed);
+    let rd_err = state
+        .plugins
+        .resolve_debrid_on("torbox", HASH, &selector)
+        .await
+        .result
+        .unwrap_err()
+        .to_string();
+    assert!(rd_err.contains("configured credential"), "{rd_err}");
+    assert!(!rd_err.contains("realdebrid-test-key"));
+    providers.torbox_rd_token.store(false, Ordering::Relaxed);
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn aiostreams_torbox_cdn_redirect_plays_and_streams_through_brain() {
+    const TB_KEY: &str = "tb-aio-secret-0123456789abcdef";
+    const ADDON_CFG: &str = "SENTINELaioENCconfig0123456789";
+    const SIZE: usize = 2 * 1024 * 1024;
+    let tb_cdn_url =
+        format!("https://nexus-042.cnam.tb-cdn.io/dld/xyz/Movie.2024.mkv?token={TB_KEY}");
+
+    struct FakeAioTorBox {
+        tb_cdn_url: String,
+    }
+
+    impl HttpTransport for FakeAioTorBox {
+        fn send(
+            &self,
+            req: OutboundRequest,
+        ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+            let url = req.url.clone();
+            let tb_cdn_url = self.tb_cdn_url.clone();
+            Box::pin(async move {
+                if url.host_str() == Some("aio.example.com") {
+                    if url.path().ends_with("/manifest.json") {
+                        return Ok(OutboundResponse {
+                            status: 200,
+                            headers: vec![("content-type".into(), "application/json".into())],
+                            body: br#"{"id":"aio","name":"AIO","resources":["stream"],"types":["movie"]}"#.to_vec(),
+                        });
+                    }
+                    if url.path().ends_with("/stream/movie/tt0133093.json") {
+                        return Ok(OutboundResponse {
+                            status: 200,
+                            headers: vec![("content-type".into(), "application/json".into())],
+                            body: json!({
+                                "streams": [{
+                                    "name": "[TB+] AIO\n2160p",
+                                    "description": "📄 Movie.2024.2160p.mkv\n💾 2 MB",
+                                    "url": format!("https://aio.example.com/{ADDON_CFG}/api/v1/debrid/playback/1"),
+                                }]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        });
+                    }
+                    if url.path().ends_with("/api/v1/debrid/playback/1") {
+                        return Ok(OutboundResponse {
+                            status: 302,
+                            headers: vec![("location".into(), tb_cdn_url)],
+                            body: Vec::new(),
+                        });
+                    }
+                }
+                if url.as_str() == tb_cdn_url {
+                    let bytes = synthetic_mkv_bytes(64);
+                    return Ok(OutboundResponse {
+                        status: 206,
+                        headers: vec![
+                            ("content-type".into(), "video/x-matroska".into()),
+                            ("content-range".into(), format!("bytes 0-0/{SIZE}")),
+                            ("etag".into(), "\"aio-tb-v1\"".into()),
+                        ],
+                        body: vec![bytes[0]],
+                    });
+                }
+                Ok(OutboundResponse {
+                    status: 404,
+                    headers: vec![],
+                    body: vec![],
+                })
+            })
+        }
+
+        fn open_stream(
+            &self,
+            req: velvet_plugins::StreamRequest,
+        ) -> BoxFuture<'static, Result<velvet_plugins::StreamResponse, velvet_plugins::StreamError>>
+        {
+            let expected = self.tb_cdn_url.clone();
+            Box::pin(async move {
+                if req.url.as_str() != expected {
+                    return Err(velvet_plugins::StreamError::Blocked);
+                }
+                let range = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("bytes=0-63");
+                let (first, last) = range
+                    .strip_prefix("bytes=")
+                    .and_then(|s| s.split_once('-'))
+                    .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))
+                    .unwrap();
+                let len = last - first + 1;
+                let mut chunk = synthetic_mkv_bytes(first + len);
+                let slice = chunk.split_off(first);
+                Ok(velvet_plugins::StreamResponse {
+                    status: 206,
+                    headers: vec![
+                        ("content-type".into(), "video/x-matroska".into()),
+                        (
+                            "content-range".into(),
+                            format!("bytes {first}-{last}/{SIZE}"),
+                        ),
+                        ("content-length".into(), slice.len().to_string()),
+                        ("etag".into(), "\"aio-tb-v1\"".into()),
+                    ],
+                    body: velvet_plugins::ByteStream::new(futures::stream::iter(vec![Ok(
+                        slice.into()
+                    )])),
+                    peer: None,
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir(&plugins_dir).unwrap();
+    // Explicitly NO TorBox entry in secrets.toml (reproducing Issue #82 case 2).
+    let secrets = SecretConfig {
+        addons: [(
+            "aio".into(),
+            velvet_plugins::AddonSecret {
+                url: format!("https://aio.example.com/{ADDON_CFG}/manifest.json"),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let cfg = BrainConfig {
+        data_dir: dir.path().to_owned(),
+        plugins_dir,
+        ..Default::default()
+    };
+    let transport = Arc::new(FakeAioTorBox {
+        tb_cdn_url: tb_cdn_url.clone(),
+    });
+    let state = Arc::new(
+        BrainState::new_with_plugin_transport(cfg, secrets, transport)
+            .await
+            .unwrap(),
+    );
+    let (base, task) = serve(state.clone()).await;
+    let client = reqwest::Client::new();
+
+    // Scrape produces an opaque ticketed stream.
+    let resolved: Value = client
+        .post(format!("{base}/api/v1/streams/resolve"))
+        .json(&json!({
+            "media_id": "movie:603",
+            "ids": { "tmdb": 603, "imdb": "tt0133093" },
+            "kind": "movie",
+            "title": "The Matrix",
+            "year": 1999,
+            "season": null,
+            "episode": null,
+            "device_id": null,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stream_id = resolved["candidates"][0]["id"].as_str().unwrap().to_owned();
+    assert!(stream_id.starts_with("aio:play:"), "{stream_id}");
+
+    // Play returns a Brain media URL, never leaking TB_KEY or tb-cdn.io.
+    let play: Value = client
+        .post(format!("{base}/api/v1/streams/play"))
+        .json(&json!({ "stream_id": stream_id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let raw = play.to_string();
+    assert!(!raw.contains(TB_KEY) && !raw.contains("tb-cdn.io"), "{raw}");
+    assert!(play.get("lan_stream_url").is_none());
+    let media_url = play["direct_url"].as_str().unwrap();
+    assert!(media_url.starts_with(&format!("{base}/api/v1/addons/media/")));
+    let lease_id = play["lease_id"].as_str().unwrap();
+
+    // Streaming bytes through Brain works.
+    let resp = client
+        .get(media_url)
+        .header("range", "bytes=0-63")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 206);
+    assert_eq!(
+        resp.bytes().await.unwrap().as_ref(),
+        &synthetic_mkv_bytes(64)
+    );
+
+    // Releasing revokes the grant.
+    client
+        .post(format!("{base}/api/v1/streams/release"))
+        .json(&json!({ "lease_id": lease_id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(client.get(media_url).send().await.unwrap().status(), 404);
+
+    task.abort();
 }

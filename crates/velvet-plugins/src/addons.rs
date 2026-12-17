@@ -2936,8 +2936,16 @@ pub(crate) struct SelfServed {
     pub(crate) target: Url,
     pub(crate) identity: FileIdentity,
     pub(crate) via: ServedVia,
-    /// The address that answered, when the transport knows it.
+    /// Network scope for range requests to `target` (always `Public` for a
+    /// cross-origin CDN redirect, even when the addon itself is `PrivateOptIn`).
+    pub(crate) target_scope: NetworkScope,
+    /// The address that answered `target` (for same-origin `PrivateOptIn`
+    /// streams; `None` for public CDN targets).
     pub(crate) peer: Option<IpAddr>,
+    /// The address that answered the addon's playback link (kept separately so
+    /// a `PrivateOptIn` addon stays pinned to its own LAN address on refresh
+    /// even when `target` lives on a public CDN).
+    pub(crate) link_pin: Option<IpAddr>,
 }
 
 /// What must stay the same for two answers to be the same file.
@@ -2968,6 +2976,10 @@ pub(crate) enum ServedVia {
     /// The link redirected, inside the addon's origin, to where the video
     /// is.
     Redirect,
+    /// The link redirected to a validated credential-bearing CDN (such as
+    /// TorBox `*.tb-cdn.*`): probed on Public scope and relayed through the
+    /// Brain so `?token=` never leaves the plugin host.
+    CdnRedirect,
 }
 
 /// Prints no part of a URL: any of it can carry a key.
@@ -3152,6 +3164,9 @@ enum Hop {
     Follow(Url),
     /// Another host that may be handed to a client.
     Direct(Url),
+    /// A validated TorBox CDN target carrying `?token=`: never handed to a
+    /// client; probed once on Public scope and relayed through the Brain.
+    RelayCdn(Url),
 }
 
 /// What a redirect from `current` to `target` means. Rules in order; the
@@ -3195,6 +3210,15 @@ fn judge_redirect(
     // plays public https URLs besides the brain itself.
     if target.scheme() != "https" || check_host(&target, NetworkScope::Public).is_err() {
         return Err(PlaybackError::UnsafeTarget);
+    }
+    // TorBox's live CDN links (`*.tb-cdn.*`) carry `?token=<api_key>`. Never
+    // hand them directly to a player; admit them to the Brain's public-scope
+    // relay only when the rest of the URL leaks no secret.
+    if let Some(split) = crate::policy::split_torbox_cdn_url(&target) {
+        if leaks_secret(&addon.url.base, link, &split.scrubbed) {
+            return Err(PlaybackError::LeaksSecret);
+        }
+        return Ok(Hop::RelayCdn(target));
     }
     if leaks_secret(&addon.url.base, link, &target) {
         return Err(PlaybackError::LeaksSecret);
@@ -3333,16 +3357,13 @@ pub(crate) fn strong_etag(
     Ok(Some(Sha256::digest(value.as_bytes()).into()))
 }
 
-/// A `206` to the one-byte range request, answered by `current` (reached
-/// `via` the link itself or a redirect) from the address `peer`.
-fn classify_partial(
-    addon: &StremioAddon,
-    current: &Url,
+/// Validate the `206` headers shared by same-origin self-served streams and
+/// validated cross-origin CDN targets: seekable total size, identity encoding,
+/// plausible media type, size floors, and a readable validator.
+fn validate_partial_identity(
     headers: &[(String, String)],
     advertised_size: Option<u64>,
-    via: ServedVia,
-    peer: Option<IpAddr>,
-) -> Result<Classified, PlaybackError> {
+) -> Result<FileIdentity, PlaybackError> {
     let failed = PlaybackError::Refused(Refusal::Failed);
     let total = partial_total(headers).ok_or(failed)?;
     if !identity_encoded(headers) || !media_type_plausible(headers) {
@@ -3355,6 +3376,20 @@ fn classify_partial(
     {
         return Err(failed);
     }
+    // A relay is held to this validator for as long as it plays: one that
+    // cannot be read is no start for it.
+    let etag = strong_etag(headers).map_err(|_| failed)?;
+    Ok(FileIdentity { total, etag })
+}
+
+/// Validate a `206` answer from `current` on the addon's own origin.
+fn classify_partial_identity(
+    addon: &StremioAddon,
+    current: &Url,
+    headers: &[(String, String)],
+    advertised_size: Option<u64>,
+) -> Result<FileIdentity, PlaybackError> {
+    let identity = validate_partial_identity(headers, advertised_size)?;
     // Only the exact origin the addon was configured with may be relayed
     // later: otherwise a hostile addon could make the brain fetch any file
     // it names.
@@ -3371,15 +3406,84 @@ fn classify_partial(
     if aiostreams_route(current) == Some(AioRoute::Playback) {
         return Err(PlaybackError::Unsupported(Unsupported::SelfServed));
     }
-    // A relay is held to this validator for as long as it plays: one that
-    // cannot be read is no start for it.
-    let etag = strong_etag(headers).map_err(|_| failed)?;
-    Ok(Classified::SelfServed(SelfServed {
-        target: current.clone(),
-        identity: FileIdentity { total, etag },
-        via,
-        peer,
-    }))
+    Ok(identity)
+}
+
+/// Probe a validated direct-debrid CDN link (such as a sealed TorBox CDN URL)
+/// once with `Range: bytes=0-0` on Public scope before admitting it to the
+/// Brain relay. Never follows redirects and never echoes the URL.
+pub(crate) async fn probe_debrid_cdn(
+    public_transport: &dyn HttpTransport,
+    target: &Url,
+    expected_size: Option<u64>,
+    deadline: tokio::time::Instant,
+) -> Result<FileIdentity, crate::DebridFailure> {
+    if !link_reachable(target, NetworkScope::Public) {
+        return Err(crate::DebridFailure::Host(
+            "TorBox CDN target is not a reachable public HTTPS host".into(),
+        ));
+    }
+    let (response, _) = match probe_link(public_transport, target, None, deadline).await {
+        Ok(probed) => probed,
+        Err(Unanswered::NotSent) => {
+            return Err(crate::DebridFailure::Upstream(
+                "TorBox CDN probe timed out before dispatch".into(),
+            ));
+        }
+        Err(Unanswered::Failed(PlaybackError::Refused(Refusal::NotReady))) => {
+            return Err(crate::DebridFailure::Upstream(
+                "TorBox CDN probe timed out".into(),
+            ));
+        }
+        Err(Unanswered::Failed(PlaybackError::Addon(AddonError::Blocked))) => {
+            return Err(crate::DebridFailure::Host(
+                "TorBox CDN target blocked by public egress policy".into(),
+            ));
+        }
+        Err(Unanswered::Failed(_)) => {
+            return Err(crate::DebridFailure::Upstream(
+                "TorBox CDN probe failed".into(),
+            ));
+        }
+    };
+    match response.status {
+        206 => {
+            if !identity_encoded(&response.headers) || !media_type_plausible(&response.headers) {
+                return Err(crate::DebridFailure::Host(
+                    "TorBox CDN response is not a valid streamable video".into(),
+                ));
+            }
+            let total = partial_total(&response.headers).ok_or_else(|| {
+                crate::DebridFailure::Host(
+                    "TorBox CDN response is missing a valid Content-Range".into(),
+                )
+            })?;
+            if let Some(expected) = expected_size
+                && expected > 0
+                && total.get() != expected
+            {
+                return Err(crate::DebridFailure::SelectionMismatch);
+            }
+            let etag = strong_etag(&response.headers).map_err(|_| {
+                crate::DebridFailure::Host("TorBox CDN response has an unreadable ETag".into())
+            })?;
+            Ok(FileIdentity { total, etag })
+        }
+        401 | 403 => Err(crate::DebridFailure::AuthFailed),
+        404 | 410 => Err(crate::DebridFailure::NotCached),
+        429 => Err(crate::DebridFailure::RateLimited {
+            retry_after: retry_after(&response.headers),
+        }),
+        301 | 302 | 303 | 307 | 308 => Err(crate::DebridFailure::Host(
+            "TorBox CDN unexpectedly redirected".into(),
+        )),
+        200 => Err(crate::DebridFailure::Host(
+            "TorBox CDN stream is not seekable".into(),
+        )),
+        status => Err(crate::DebridFailure::Upstream(format!(
+            "TorBox CDN returned HTTP {status}"
+        ))),
+    }
 }
 
 /// A `200`: the range request was ignored, so the stream cannot seek. A
@@ -3474,6 +3578,7 @@ async fn probe_link(
 /// address that answered the first, or is not sent. `pin` names that
 /// address from the start: a relay's refresh is held to the one its range
 /// requests go to, first request included.
+#[cfg(test)]
 pub(crate) async fn classify_playback(
     transport: &dyn HttpTransport,
     addon: &StremioAddon,
@@ -3481,6 +3586,30 @@ pub(crate) async fn classify_playback(
     advertised_size: Option<u64>,
     pin: Option<IpAddr>,
     deadline: tokio::time::Instant,
+) -> Result<Classified, ClassifyFailure> {
+    classify_playback_with_cdn(
+        transport,
+        transport,
+        addon,
+        link,
+        advertised_size,
+        pin,
+        deadline,
+        |_| true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn classify_playback_with_cdn(
+    transport: &dyn HttpTransport,
+    public_transport: &dyn HttpTransport,
+    addon: &StremioAddon,
+    link: &Url,
+    advertised_size: Option<u64>,
+    pin: Option<IpAddr>,
+    deadline: tokio::time::Instant,
+    allow_cdn_target: impl Fn(&Url) -> bool,
 ) -> Result<Classified, ClassifyFailure> {
     let unasked = |error| ClassifyFailure {
         error,
@@ -3524,6 +3653,48 @@ pub(crate) async fn classify_playback(
                 let target = redirect_target(&current, &response.headers)?;
                 match judge_redirect(addon, link, &current, target, scope)? {
                     Hop::Direct(target) => return Ok(Classified::Direct(target)),
+                    Hop::RelayCdn(target) => {
+                        if !allow_cdn_target(&target) {
+                            return Err(PlaybackError::LeaksSecret.into());
+                        }
+                        if named && pin.is_none() {
+                            return Err(PlaybackError::Addon(AddonError::Network).into());
+                        }
+                        let (cdn_response, _) =
+                            match probe_link(public_transport, &target, None, deadline).await {
+                                Ok(probed) => probed,
+                                Err(Unanswered::NotSent) => {
+                                    return Err(PlaybackError::Refused(Refusal::NotReady).into());
+                                }
+                                Err(Unanswered::Failed(error)) => return Err(error.into()),
+                            };
+                        return match cdn_response.status {
+                            206 => {
+                                let identity = validate_partial_identity(
+                                    &cdn_response.headers,
+                                    advertised_size,
+                                )?;
+                                Ok(Classified::SelfServed(SelfServed {
+                                    target,
+                                    identity,
+                                    via: ServedVia::CdnRedirect,
+                                    target_scope: NetworkScope::Public,
+                                    peer: None,
+                                    link_pin: pin,
+                                }))
+                            }
+                            301 | 302 | 303 | 307 | 308 => Err(PlaybackError::UnsafeTarget.into()),
+                            200 => Err(classify_full(&cdn_response.headers).into()),
+                            429 => Err(ClassifyFailure {
+                                error: PlaybackError::Refused(Refusal::RateLimited),
+                                retry_after: retry_after(&cdn_response.headers),
+                                local: false,
+                                hold: None,
+                            }),
+                            401 | 403 => Err(PlaybackError::Refused(Refusal::Account).into()),
+                            status => Err(PlaybackError::Addon(AddonError::Status(status)).into()),
+                        };
+                    }
                     // The link says torrent and the redirect leads to the
                     // addon's own engine: following it is what would start
                     // the download. Both facts are in hand here, so the
@@ -3556,14 +3727,16 @@ pub(crate) async fn classify_playback(
                 } else {
                     ServedVia::Redirect
                 };
-                return Ok(classify_partial(
-                    addon,
-                    &current,
-                    &response.headers,
-                    advertised_size,
+                let identity =
+                    classify_partial_identity(addon, &current, &response.headers, advertised_size)?;
+                return Ok(Classified::SelfServed(SelfServed {
+                    target: current,
+                    identity,
                     via,
+                    target_scope: scope,
                     peer,
-                )?);
+                    link_pin: pin,
+                }));
             }
             200 => return Err(classify_full(&response.headers).into()),
             429 => {
@@ -6556,6 +6729,76 @@ mod tests {
         assert_eq!(
             AddonError::Timeout(5000).to_string(),
             "timed out after 5000 ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn private_addon_torbox_cdn_redirect_probes_cdn_on_public_transport_without_lan_pin() {
+        let lan_ip: IpAddr = "192.168.1.20".parse().unwrap();
+        let addon = torrentio_addon(
+            NetworkScope::PrivateOptIn,
+            "http://aio.local:3000/SENTINELaioCONFIG0123456789",
+        );
+        let link = Url::parse(
+            "http://aio.local:3000/SENTINELaioCONFIG0123456789/api/v1/debrid/playback/1",
+        )
+        .unwrap();
+        let tb_cdn = "https://nexus-042.cnam.tb-cdn.io/dld/abc123/Movie.2024.mkv?token=torbox-secret-key-123";
+
+        let private_transport = Script {
+            peer: Some(lan_ip),
+            ..Script::redirect(tb_cdn)
+        };
+        let total = 20 * GIB;
+        let range = format!("bytes 0-0/{total}");
+        let public_transport = Script {
+            peer: Some("203.0.113.10".parse().unwrap()),
+            ..Script::always(
+                206,
+                &[
+                    ("content-type", "video/x-matroska"),
+                    ("content-range", range.as_str()),
+                ],
+            )
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let found = classify_playback_with_cdn(
+            &private_transport,
+            &public_transport,
+            &addon,
+            &link,
+            Some(20 * GIB),
+            None,
+            deadline,
+            |_| true,
+        )
+        .await
+        .expect("TorBox CDN redirect should classify as relayed");
+
+        let Classified::SelfServed(served) = found else {
+            panic!("expected SelfServed relay, got {found:?}");
+        };
+        assert_eq!(served.via, ServedVia::CdnRedirect);
+        assert_eq!(served.target_scope, NetworkScope::Public);
+        assert_eq!(
+            served.peer, None,
+            "public CDN target must never inherit LAN pin"
+        );
+        assert_eq!(
+            served.link_pin,
+            Some(lan_ip),
+            "addon link keeps its LAN pin for refresh"
+        );
+        assert_eq!(private_transport.urls(), [link.as_str()]);
+        assert_eq!(public_transport.urls(), [tb_cdn]);
+        assert!(
+            public_transport
+                .pins
+                .lock()
+                .unwrap()
+                .iter()
+                .all(Option::is_none),
+            "public CDN probe must never receive the LAN addon pin"
         );
     }
 }

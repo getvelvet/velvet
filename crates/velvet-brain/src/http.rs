@@ -2377,7 +2377,11 @@ impl DebridPlay<'_> {
                 state
                     .preflight
                     .memo
-                    .resolve_guarded(key.clone(), start)
+                    .resolve_guarded_live(
+                        key.clone(),
+                        |playback| state.plugins.playback_is_live(playback),
+                        start,
+                    )
                     .await
             };
             if state.plugins.provider_generation() != generation {
@@ -2992,6 +2996,7 @@ async fn play_stream_inner(
             state,
             headers,
             owner,
+            principal.id.clone(),
             device_id,
             request,
             peer,
@@ -3129,10 +3134,14 @@ async fn play_stream_inner(
                 return addon_relay_play(&state, &headers, relay, hold, by, addon_deadline).await;
             }
         };
+        let direct_url = playback
+            .direct_url()
+            .ok_or_else(|| playback_error(velvet_plugins::PlaybackError::LeaksSecret))?
+            .to_owned();
         let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
         let unforwarded_loopback = peer.is_some_and(|ip| ip.is_loopback());
         let mut body = json!({
-            "direct_url": playback.direct_url,
+            "direct_url": direct_url,
             "filename": playback.filename,
             "size_bytes": playback.size_bytes,
             "headers": [],
@@ -3141,7 +3150,7 @@ async fn play_stream_inner(
             // A ticket can redirect to a CDN without naming a verified
             // debrid account. Never infer a provider from the TV's label.
             && let Some(path) = state.lan_ignition.register_with_hint(
-                playback.direct_url.clone(),
+                direct_url.clone(),
                 Vec::new(),
                 playback.filename.as_deref(),
                 playback.size_bytes,
@@ -3160,7 +3169,7 @@ async fn play_stream_inner(
             body,
             source: Some(crate::playhead::ResolvedSource {
                 origin: crate::watch::SourceOrigin::Http {
-                    url: playback.direct_url.clone(),
+                    url: direct_url,
                     headers: Vec::new(),
                 },
                 filename: playback.filename.clone(),
@@ -3262,6 +3271,7 @@ async fn play_stream_inner(
             state,
             headers,
             owner,
+            principal.id.clone(),
             device_id,
             request,
             peer,
@@ -3294,6 +3304,7 @@ async fn play_stream_inner(
         state,
         headers,
         owner,
+        principal.id.clone(),
         device_id,
         request,
         peer,
@@ -3423,6 +3434,7 @@ async fn finish_debrid_play(
     state: Arc<BrainState>,
     headers: HeaderMap,
     owner: Option<String>,
+    principal_id: String,
     device_id: Option<String>,
     request: StreamPlayRequest,
     peer: Option<IpAddr>,
@@ -3474,57 +3486,128 @@ async fn finish_debrid_play(
             owner.as_deref(),
         )
     });
-    let mut body = json!({
-        "direct_url": playback.direct_url,
-        "filename": playback.filename,
-        "size_bytes": playback.size_bytes,
-        "headers": playback.headers,
-        "playback_id": playback_id,
-        "lease_id": lease_id,
-    });
-    if let Some(id) = binding {
-        body["pin_playback_id"] = json!(id);
+    match playback.target {
+        velvet_plugins::PlaybackTarget::Relayed(relay) => {
+            let hold = match state.plugins.hold_relay(&relay) {
+                Some(hold) => hold,
+                None => {
+                    if let Some(id) = lease_id {
+                        state.preflight.debrid_routes.release(id);
+                    }
+                    return Err(playback_error(velvet_plugins::PlaybackError::Expired));
+                }
+            };
+            let by = crate::addon_media::PlayBy {
+                owner: owner.as_deref(),
+                device: &principal_id,
+            };
+            let deadline = tokio::time::Instant::now() + crate::addon_media::PLAY_DEADLINE;
+            let play = match state
+                .addon_media
+                .play_with_lease(&state.plugins, &relay, hold, by, lease_id, deadline)
+                .await
+            {
+                Ok(play) => play,
+                Err(err) => {
+                    if let Some(id) = lease_id {
+                        state.preflight.debrid_routes.release(id);
+                    }
+                    return Err(playback_error(err.for_remote()));
+                }
+            };
+            let filename = play
+                .media
+                .file_name(playback.filename.as_deref().or_else(|| relay.filename()));
+            let size = playback.size_bytes.unwrap_or_else(|| relay.size().get());
+            let url = format!("{}{}", local_media_origin(&state, &headers), play.path);
+            let mut body = json!({
+                "direct_url": url,
+                "filename": filename,
+                "size_bytes": size,
+                "headers": [],
+                "playback_id": playback_id,
+                "lease_id": play.lease_id,
+            });
+            if let Some(id) = binding {
+                body["pin_playback_id"] = json!(id);
+            }
+            if let Some(hit) = pin_hit {
+                body["pin_hit"] = json!(hit);
+            }
+            Ok(PlayOutcome {
+                body,
+                source: Some(crate::playhead::ResolvedSource {
+                    origin: crate::watch::SourceOrigin::Addon {
+                        relay,
+                        addons: state.addon_sources.clone(),
+                    },
+                    filename,
+                    size_bytes: Some(size),
+                    info_hash: Some(info_hash),
+                    file_key,
+                }),
+                addon_lease: Some(state.addon_media.pending_playback(&play)),
+            })
+        }
+        velvet_plugins::PlaybackTarget::Direct {
+            url: direct_url,
+            headers: upstream_headers,
+        } => {
+            let mut body = json!({
+                "direct_url": direct_url,
+                "filename": playback.filename,
+                "size_bytes": playback.size_bytes,
+                "headers": upstream_headers,
+                "playback_id": playback_id,
+                "lease_id": lease_id,
+            });
+            if let Some(id) = binding {
+                body["pin_playback_id"] = json!(id);
+            }
+            if let Some(hit) = pin_hit {
+                body["pin_hit"] = json!(hit);
+            }
+            let unforwarded_loopback =
+                !forwarded(&headers) && peer.is_some_and(|ip| ip.is_loopback());
+            let ignition_hint = crate::lan_ignition::IgnitionHint {
+                start_secs: request.start_secs,
+                skip_head_bytes: request.skip_head_bytes,
+                resume_byte_offset: request.resume_byte_offset,
+            };
+            let ignition_options = crate::lan_ignition::IgnitionOptions {
+                hint: ignition_hint,
+                provider: Some(resolved_provider),
+                avg_bitrate_bps: None,
+            };
+            if state.lan_ignition.eligible(lan, unforwarded_loopback)
+                && let Some(path) = state.lan_ignition.register_with_options(
+                    direct_url.clone(),
+                    upstream_headers.clone(),
+                    playback.filename.as_deref(),
+                    playback.size_bytes,
+                    state.preflight.prober().allows_private(),
+                    ignition_options,
+                )
+            {
+                body["lan_stream_url"] =
+                    json!(format!("{}{path}", local_media_origin(&state, &headers)));
+            }
+            Ok(PlayOutcome {
+                body,
+                source: Some(crate::playhead::ResolvedSource {
+                    origin: crate::watch::SourceOrigin::Http {
+                        url: direct_url,
+                        headers: upstream_headers,
+                    },
+                    filename: playback.filename.clone(),
+                    size_bytes: playback.size_bytes,
+                    info_hash: Some(info_hash),
+                    file_key,
+                }),
+                addon_lease: None,
+            })
+        }
     }
-    if let Some(hit) = pin_hit {
-        body["pin_hit"] = json!(hit);
-    }
-    let unforwarded_loopback = !forwarded(&headers) && peer.is_some_and(|ip| ip.is_loopback());
-    let ignition_hint = crate::lan_ignition::IgnitionHint {
-        start_secs: request.start_secs,
-        skip_head_bytes: request.skip_head_bytes,
-        resume_byte_offset: request.resume_byte_offset,
-    };
-    let ignition_options = crate::lan_ignition::IgnitionOptions {
-        hint: ignition_hint,
-        provider: Some(resolved_provider),
-        avg_bitrate_bps: None,
-    };
-    if state.lan_ignition.eligible(lan, unforwarded_loopback)
-        && let Some(path) = state.lan_ignition.register_with_options(
-            playback.direct_url.clone(),
-            playback.headers.clone(),
-            playback.filename.as_deref(),
-            playback.size_bytes,
-            state.preflight.prober().allows_private(),
-            ignition_options,
-        )
-    {
-        body["lan_stream_url"] = json!(format!("{}{path}", local_media_origin(&state, &headers)));
-    }
-    Ok(PlayOutcome {
-        body,
-        source: Some(crate::playhead::ResolvedSource {
-            origin: crate::watch::SourceOrigin::Http {
-                url: playback.direct_url.clone(),
-                headers: playback.headers.clone(),
-            },
-            filename: playback.filename.clone(),
-            size_bytes: playback.size_bytes,
-            info_hash: Some(info_hash.clone()),
-            file_key,
-        }),
-        addon_lease: None,
-    })
 }
 
 pub(crate) fn local_media_origin(state: &BrainState, headers: &HeaderMap) -> String {
@@ -3801,11 +3884,17 @@ pub(crate) async fn resolve_candidate_for_watch(
                 });
             }
         };
+        let direct_url = playback
+            .direct_url()
+            .ok_or_else(|| {
+                WatchResolveError::from(playback_error(velvet_plugins::PlaybackError::LeaksSecret))
+            })?
+            .to_owned();
         return Ok(WatchResolvedSource {
             admission: Admission::default(),
             source: crate::playhead::ResolvedSource {
                 origin: crate::watch::SourceOrigin::Http {
-                    url: playback.direct_url,
+                    url: direct_url,
                     headers: Vec::new(),
                 },
                 filename: playback.filename,
@@ -3903,21 +3992,43 @@ pub(crate) async fn resolve_candidate_for_watch(
         season,
         episode,
     ));
-    Ok(WatchResolvedSource {
-        admission,
-        source: crate::playhead::ResolvedSource {
-            origin: crate::watch::SourceOrigin::Http {
-                url: playback.direct_url,
-                headers: playback.headers,
+    match playback.target {
+        velvet_plugins::PlaybackTarget::Relayed(relay) => {
+            let hold = state.plugins.hold_relay(&relay).ok_or_else(|| {
+                WatchResolveError::from(playback_error(velvet_plugins::PlaybackError::Expired))
+            })?;
+            if let Some(ended) = state.addon_sources.ended(&relay) {
+                return Err(WatchResolveError::from(playback_error(ended.for_remote())));
+            }
+            Ok(WatchResolvedSource {
+                admission,
+                source: crate::playhead::ResolvedSource {
+                    origin: crate::watch::SourceOrigin::Addon {
+                        relay,
+                        addons: state.addon_sources.clone(),
+                    },
+                    filename: playback.filename,
+                    size_bytes: playback.size_bytes,
+                    info_hash: Some(info_hash.to_string()),
+                    file_key,
+                },
+                reservation,
+                addon_hold: Some(hold),
+            })
+        }
+        velvet_plugins::PlaybackTarget::Direct { url, headers } => Ok(WatchResolvedSource {
+            admission,
+            source: crate::playhead::ResolvedSource {
+                origin: crate::watch::SourceOrigin::Http { url, headers },
+                filename: playback.filename,
+                size_bytes: playback.size_bytes,
+                info_hash: Some(info_hash.to_string()),
+                file_key,
             },
-            filename: playback.filename,
-            size_bytes: playback.size_bytes,
-            info_hash: Some(info_hash.to_string()),
-            file_key,
-        },
-        reservation,
-        addon_hold: None,
-    })
+            reservation,
+            addon_hold: None,
+        }),
+    }
 }
 
 /// `(season, episode)` handed to debrid file selection.
@@ -4045,23 +4156,26 @@ async fn after_debrid_play(
             .register_attempt_with_id(id, info_hash, key, &model, owner)
     });
     // Probe only from the viewer's own network: a debrid sees one public IP,
-    // never the brain at home and a remote TV at once.
-    if local_peer {
+    // never the brain at home and a remote TV at once. Relayed debrid streams
+    // keep their upstream URL sealed inside `velvet-plugins`, so URL-based
+    // subsync/preflight probes are skipped (matching addon relays).
+    if local_peer && let velvet_plugins::PlaybackTarget::Direct { url, headers } = &playback.target
+    {
         // In memory only, for Cue-Clock subtitle auto-sync on this same play.
         state.subsync.remember_stream(
             &crate::preflight::normalize_hash(info_hash),
             key,
             peer,
-            &playback.direct_url,
-            &playback.headers,
+            url,
+            headers,
         );
         state
             .preflight
             .spawn_probe(
                 state.db.clone(),
                 crate::preflight::ProbeJob {
-                    url: playback.direct_url.clone(),
-                    headers: playback.headers.clone(),
+                    url: url.clone(),
+                    headers: headers.clone(),
                     info_hash: info_hash.to_owned(),
                     file_key: key,
                     attempt_id: attempt.clone(),

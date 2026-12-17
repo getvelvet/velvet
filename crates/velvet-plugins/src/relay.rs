@@ -31,9 +31,10 @@ use url::Url;
 
 use crate::addons::{
     AddonError, AioRoute, Classified, ClassifyFailure, FileIdentity, NetworkScope, PlaybackError,
-    Refusal, SelfServed, StremioAddon, TicketEntry, Unsupported, aiostreams_route, base64_decode,
-    content_range, declared_length, drain_map, drain_seq, lenient_visitor, link_reachable,
-    link_scope, percent_decode, range_redirect_refusal, scope_allows_ip, strong_etag,
+    Refusal, SelfServed, ServedVia, StremioAddon, TicketEntry, Unsupported, aiostreams_route,
+    base64_decode, content_range, declared_length, drain_map, drain_seq, lenient_visitor,
+    link_reachable, link_scope, percent_decode, range_redirect_refusal, scope_allows_ip,
+    strong_etag,
 };
 use crate::transport::{ByteStream, StreamError, StreamRequest, identity_encoded};
 use crate::{HostContext, Inner, ResolvedPlayback};
@@ -114,11 +115,20 @@ impl std::fmt::Debug for RelayId {
     }
 }
 
+/// Whether a relayed stream came from a Stremio addon or a credential-bearing
+/// direct debrid provider (such as TorBox's `?token=<api_key>` CDN).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelayKind {
+    Addon,
+    Debrid,
+}
+
 /// A handle to a stream the brain can relay. It holds no URL: the bytes
 /// are asked for with [`crate::PluginHost::open_relay`].
 #[derive(Clone)]
 pub struct AddonRelay {
     id: RelayId,
+    relay_kind: RelayKind,
     addon_id: String,
     incarnation: u64,
     size: NonZeroU64,
@@ -131,13 +141,17 @@ impl AddonRelay {
         self.id
     }
 
+    pub fn relay_kind(&self) -> RelayKind {
+        self.relay_kind
+    }
+
     pub fn addon_id(&self) -> &str {
         &self.addon_id
     }
 
-    /// The incarnation of the addon this relay was made under. The relay
-    /// is dead once the addon is removed, re-added, re-pointed or
-    /// re-scoped.
+    /// The incarnation of the addon (or account generation of the debrid
+    /// provider) this relay was made under. The relay is dead once the addon
+    /// is removed/changed or the debrid credentials rotate.
     pub fn incarnation(&self) -> u64 {
         self.incarnation
     }
@@ -176,6 +190,7 @@ impl AddonRelay {
 impl std::fmt::Debug for AddonRelay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AddonRelay")
+            .field("relay_kind", &self.relay_kind)
             .field("addon_id", &self.addon_id)
             .field("incarnation", &self.incarnation)
             .field("size", &self.size)
@@ -451,30 +466,75 @@ impl std::error::Error for RelayBodyError {}
 ///
 /// Locks are taken in the order registry, then state. The state lock is
 /// never held across an `await`, nor while the limits are locked.
+/// Source-specific provenance and refresh parameters for a relayed file.
+pub(crate) enum RelaySource {
+    Addon {
+        addon_id: String,
+        incarnation: u64,
+        /// Scope for asking `link` on refresh (may be `PrivateOptIn` even when
+        /// `entry.scope` is `Public` for a cross-origin CDN redirect).
+        link_scope: NetworkScope,
+        /// Pinned IP for asking `link` on refresh (for named `PrivateOptIn` addons).
+        link_pin: Option<IpAddr>,
+        /// The playback link the stream was resolved from. Only a refresh asks
+        /// it again; a seek never does.
+        link: Url,
+        /// What the link was listed as: the size it advertised, and the title
+        /// and addon base a refresh is charged to, like the play that came first.
+        advertised: Option<u64>,
+        title: Arc<str>,
+        addon_base: Arc<str>,
+        /// True when this relay serves a validated cross-origin CDN redirect
+        /// (e.g. TorBox `*.tb-cdn.*`) rather than same-origin addon media.
+        cdn_redirect: bool,
+    },
+    Debrid {
+        provider: String,
+        account_generation: u64,
+        /// Optional provider link expiry (Unix epoch seconds).
+        expires_at_epoch: Option<u64>,
+    },
+}
+
+impl RelaySource {
+    fn relay_kind(&self) -> RelayKind {
+        match self {
+            Self::Addon { .. } => RelayKind::Addon,
+            Self::Debrid { .. } => RelayKind::Debrid,
+        }
+    }
+
+    fn source_id(&self) -> &str {
+        match self {
+            Self::Addon { addon_id, .. } => addon_id,
+            Self::Debrid { provider, .. } => provider,
+        }
+    }
+
+    fn incarnation(&self) -> u64 {
+        match self {
+            Self::Addon { incarnation, .. } => *incarnation,
+            Self::Debrid {
+                account_generation, ..
+            } => *account_generation,
+        }
+    }
+}
+
 pub(crate) struct RelayEntry {
     id: RelayId,
-    addon_id: String,
-    incarnation: u64,
+    source: RelaySource,
     /// The scope its range requests are made under.
     scope: NetworkScope,
-    /// The playback link the stream was resolved from. Only a refresh asks
-    /// it again; a seek never does.
-    link: Url,
-    /// What the link was listed as: the size it advertised, and the title
-    /// and addon base a refresh is charged to, like the play that came
-    /// first.
-    advertised: Option<u64>,
-    title: Arc<str>,
-    addon_base: Arc<str>,
     /// The file's exact size, as the resolve found it. Every answer must
     /// carry it.
     total: NonZeroU64,
     /// Scrubbed of the credentials configured when play was pressed.
     filename: Option<String>,
     kind: SelfServedKind,
-    /// The one address this relay's requests may go to: the one that
-    /// answered the resolve, for an addon on a private network that is
-    /// named, not numbered. A name can be made to resolve elsewhere later.
+    /// The one address this relay's range requests may go to: the one that
+    /// answered the resolve, for a same-origin addon on a private network that
+    /// is named, not numbered. Always `None` for public CDN targets.
     pin: Option<IpAddr>,
     /// Until when a press of play on the ticket gets this relay again, and
     /// so until when the relay is kept with nobody holding it (rule 10).
@@ -552,8 +612,9 @@ impl RelayState {
 impl std::fmt::Debug for RelayEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RelayEntry")
-            .field("addon_id", &self.addon_id)
-            .field("incarnation", &self.incarnation)
+            .field("relay_kind", &self.source.relay_kind())
+            .field("source_id", &self.source.source_id())
+            .field("incarnation", &self.source.incarnation())
             .finish_non_exhaustive()
     }
 }
@@ -673,6 +734,56 @@ impl RelayEntry {
         }
     }
 
+    /// Whether `self` matches the caller-held `AddonRelay` handle.
+    fn matches_handle(&self, relay: &AddonRelay) -> bool {
+        self.source.relay_kind() == relay.relay_kind
+            && self.source.source_id() == relay.addon_id
+            && self.source.incarnation() == relay.incarnation
+    }
+
+    pub(crate) fn is_live_with_snapshot(
+        &self,
+        routes: &crate::PluginRoutes,
+        ctx: &HostContext,
+    ) -> bool {
+        match &self.source {
+            RelaySource::Addon {
+                addon_id,
+                incarnation,
+                cdn_redirect,
+                ..
+            } => {
+                if !routes
+                    .addons
+                    .iter()
+                    .any(|a| a.id == *addon_id && a.incarnation == *incarnation)
+                {
+                    return false;
+                }
+                if *cdn_redirect {
+                    let target = self.state().target.clone();
+                    return crate::addon_cdn_target_allowed_in_ctx(addon_id, ctx, &target);
+                }
+                true
+            }
+            RelaySource::Debrid {
+                provider,
+                account_generation,
+                expires_at_epoch,
+            } => crate::debrid_relay_live_in_ctx(
+                routes,
+                ctx,
+                provider,
+                *account_generation,
+                *expires_at_epoch,
+            ),
+        }
+    }
+
+    pub(crate) fn is_live_with(&self, inner: &Inner) -> bool {
+        self.is_live_with_snapshot(&inner.routes(), &inner.context())
+    }
+
     /// Hold what a refresh found against the relay (rules 1 and 3), and
     /// install it as the new target when it is the same file.
     fn commit_refresh(&self, served: SelfServed) -> RefreshCommit {
@@ -684,16 +795,27 @@ impl RelayEntry {
         if self.retired() {
             return RefreshCommit::Over(PlaybackError::AddonChanged);
         }
-        // The classifier only calls a stream self-served on the addon's own
-        // origin. What is left to show is that it is the same file: the
-        // same size, the same strong tag when both sides have one, and for
-        // a pinned relay the same address answering.
+        // A refresh must stay within the same source class (same-origin vs
+        // cross-origin CDN redirect) and match the same file identity.
+        let expect_cdn = matches!(
+            self.source,
+            RelaySource::Addon {
+                cdn_redirect: true,
+                ..
+            }
+        );
+        let is_cdn = served.via == ServedVia::CdnRedirect;
         let same_tag = match (state.etag, served.identity.etag) {
             (Some(pinned), Some(now)) => pinned == now,
             _ => true,
         };
         let same_address = self.pin.is_none() || self.pin == served.peer;
-        if served.identity.total != self.total || !same_tag || !same_address {
+        if expect_cdn != is_cdn
+            || served.target_scope != self.scope
+            || served.identity.total != self.total
+            || !same_tag
+            || !same_address
+        {
             state.end();
             return RefreshCommit::Ended;
         }
@@ -708,8 +830,9 @@ impl RelayEntry {
     fn handle(&self, current: &Arc<HostContext>) -> AddonRelay {
         AddonRelay {
             id: self.id,
-            addon_id: self.addon_id.clone(),
-            incarnation: self.incarnation,
+            relay_kind: self.source.relay_kind(),
+            addon_id: self.source.source_id().to_owned(),
+            incarnation: self.source.incarnation(),
             size: self.total,
             filename: self
                 .filename
@@ -776,13 +899,8 @@ impl std::ops::Deref for Activity {
 
 /// What a new relay is made from.
 struct NewRelay {
-    addon_id: String,
-    incarnation: u64,
+    source: RelaySource,
     scope: NetworkScope,
-    link: Url,
-    advertised: Option<u64>,
-    title: Arc<str>,
-    addon_base: Arc<str>,
     target: Url,
     identity: FileIdentity,
     filename: Option<String>,
@@ -883,13 +1001,8 @@ impl RelayRegistry {
             .ok_or(PlaybackError::Refused(Refusal::Failed))?;
         let entry = Arc::new(RelayEntry {
             id,
-            addon_id: new.addon_id,
-            incarnation: new.incarnation,
+            source: new.source,
             scope: new.scope,
-            link: new.link,
-            advertised: new.advertised,
-            title: new.title,
-            addon_base: new.addon_base,
             total: new.identity.total,
             filename: new.filename,
             kind: new.kind,
@@ -978,16 +1091,27 @@ impl RelayRegistry {
         }
     }
 
-    /// Retire the relays of addon incarnations that are gone: `live(addon
-    /// id, incarnation)` says which are still configured. Their bodies,
-    /// their pending opens and their refreshes stop.
-    pub(crate) fn retain(&mut self, live: impl Fn(&str, u64) -> bool) {
+    /// Retire any relay for which `live` returns false. Their bodies,
+    /// pending opens and refreshes stop immediately.
+    pub(crate) fn retain_entries(&mut self, live: impl Fn(&RelayEntry) -> bool) {
         self.entries.retain(|_, entry| {
-            let keep = live(&entry.addon_id, entry.incarnation);
+            let keep = live(entry);
             if !keep {
                 entry.retire();
             }
             keep
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain(&mut self, live: impl Fn(&str, u64) -> bool) {
+        self.retain_entries(|entry| match &entry.source {
+            RelaySource::Addon {
+                addon_id,
+                incarnation,
+                ..
+            } => live(addon_id, *incarnation),
+            RelaySource::Debrid { .. } => true,
         });
     }
 
@@ -1192,12 +1316,18 @@ impl Inner {
         admitted: &Arc<HostContext>,
         played: Instant,
     ) -> Result<RelayId, PlaybackError> {
-        let scope = link_scope(&addon.url, addon.scope, &served.target);
+        let cdn_redirect = served.via == ServedVia::CdnRedirect;
+        let scope = if cdn_redirect {
+            NetworkScope::Public
+        } else {
+            link_scope(&addon.url, addon.scope, &served.target)
+        };
+        let orig_link_scope = link_scope(&addon.url, addon.scope, &ticket.url);
         // A named host under the private-network opt-in can be made to
         // resolve to another machine on the home network later. Its range
         // requests go to the address that answered just now, or nowhere.
         let named = matches!(served.target.host(), Some(url::Host::Domain(_)));
-        let pin = if scope == NetworkScope::PrivateOptIn && named {
+        let pin = if !cdn_redirect && scope == NetworkScope::PrivateOptIn && named {
             let peer = served
                 .peer
                 .ok_or(PlaybackError::Addon(AddonError::Network))?;
@@ -1208,16 +1338,38 @@ impl Inner {
         } else {
             None
         };
+        let link_named = matches!(ticket.url.host(), Some(url::Host::Domain(_)));
+        let link_pin = if orig_link_scope == NetworkScope::PrivateOptIn && link_named {
+            let peer = served
+                .link_pin
+                .ok_or(PlaybackError::Addon(AddonError::Network))?;
+            if !scope_allows_ip(orig_link_scope, peer) {
+                return Err(PlaybackError::Addon(AddonError::Blocked));
+            }
+            Some(peer)
+        } else {
+            None
+        };
+        let kind = if cdn_redirect {
+            SelfServedKind::Cdn
+        } else {
+            self_served_kind(&ticket.url, &served.target)
+        };
         let current = self.context();
         let new = NewRelay {
-            addon_id: addon.id.clone(),
-            incarnation: addon.incarnation,
+            source: RelaySource::Addon {
+                addon_id: addon.id.clone(),
+                incarnation: addon.incarnation,
+                link_scope: orig_link_scope,
+                link_pin,
+                link: ticket.url.clone(),
+                advertised: ticket.size_bytes,
+                title: ticket.title.clone(),
+                addon_base: ticket.addon_base.clone(),
+                cdn_redirect,
+            },
             scope,
-            link: ticket.url.clone(),
-            advertised: ticket.size_bytes,
-            title: ticket.title.clone(),
-            addon_base: ticket.addon_base.clone(),
-            kind: self_served_kind(&ticket.url, &served.target),
+            kind,
             target: served.target,
             identity: served.identity,
             filename: ticket
@@ -1237,6 +1389,11 @@ impl Inner {
             }
             relays.admit(new, Instant::now())?
         };
+        let message = if cdn_redirect {
+            "addon redirected to credentialed CDN; relay ready"
+        } else {
+            "addon serves this stream itself; relay ready"
+        };
         tracing::info!(
             addon = %addon.id,
             total_bytes = entry.total.get(),
@@ -1244,18 +1401,71 @@ impl Inner {
             via = ?served.via,
             strong_etag = entry.state().etag.is_some(),
             pinned = entry.pin.is_some(),
-            "addon serves this stream itself; relay ready"
+            "{message}"
         );
         Ok(entry.id)
     }
 
+    /// Admit a sealed direct-debrid CDN link (such as TorBox's `?token=` CDN)
+    /// into the relay registry under Public scope so the credential-bearing URL
+    /// never leaves `velvet-plugins`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_debrid_relay(
+        &self,
+        provider: &str,
+        account_generation: u64,
+        target: Url,
+        identity: FileIdentity,
+        filename: Option<String>,
+        expires_at_epoch: Option<u64>,
+        admitted: &Arc<HostContext>,
+    ) -> Result<AddonRelay, crate::DebridFailure> {
+        let current = self.context();
+        let now = Instant::now();
+        let new = NewRelay {
+            source: RelaySource::Debrid {
+                provider: provider.to_owned(),
+                account_generation,
+                expires_at_epoch,
+            },
+            scope: NetworkScope::Public,
+            target,
+            identity,
+            filename: filename.map(|name| crate::scrub_visible(name, &[admitted, &current])),
+            kind: SelfServedKind::Cdn,
+            pin: None,
+            played: now,
+        };
+        let entry = {
+            let mut relays = self.relays();
+            if !self.debrid_relay_live(provider, account_generation, expires_at_epoch) {
+                return Err(crate::DebridFailure::Host(
+                    "debrid credential changed during resolve".into(),
+                ));
+            }
+            relays.admit(new, now).map_err(|err| match err {
+                PlaybackError::Busy => {
+                    crate::DebridFailure::Host("media relay capacity reached".into())
+                }
+                _ => crate::DebridFailure::Host("failed to admit debrid relay".into()),
+            })?
+        };
+        tracing::info!(
+            provider = %provider,
+            total_bytes = entry.total.get(),
+            strong_etag = entry.state().etag.is_some(),
+            "debrid CDN stream relay ready"
+        );
+        Ok(entry.handle(&current))
+    }
+
     /// The relay `id` stands for, when it can still be played: known, not
-    /// past its six hours, still the file it was made for, and its addon
-    /// still the incarnation it was made under.
+    /// past its six hours, still the file it was made for, and its source
+    /// still live.
     fn playable_relay(&self, id: &RelayId) -> Option<Arc<RelayEntry>> {
         let entry = self.relays().get(id, Instant::now())?;
         let alive = entry.state().dead.is_none();
-        (alive && self.incarnation_live(&entry.addon_id, entry.incarnation)).then_some(entry)
+        (alive && entry.is_live_with(self)).then_some(entry)
     }
 
     /// The handle of relay `id` for a press of play at `pressed`, and that
@@ -1273,7 +1483,7 @@ impl Inner {
             // holds a relay that the removal then sweeps.
             let mut relays = self.relays();
             let known = relays.entries.get(id).ok_or(PlaybackError::Expired)?;
-            if !self.incarnation_live(&known.addon_id, known.incarnation) {
+            if !known.is_live_with(self) {
                 return Err(PlaybackError::AddonChanged);
             }
             relays.press(id, pressed, Instant::now())?
@@ -1293,20 +1503,18 @@ impl Inner {
     }
 
     /// A hold on the relay `relay` stands for, for a play that starts on a
-    /// file another press resolved: a phone catching what a TV is playing.
+    /// file another press resolved: a phone catching what a TV is playing, or
+    /// a TV opening a direct debrid relay from resolve/memo/staging.
     /// It is a press like any other, so the relay's six hours start again,
     /// and it is checked and held in one step with the registry locked,
     /// like [`Self::press_relay`]: a hold is never taken on a relay that a
     /// viewer who just stopped is taking away. `None` when the relay can no
-    /// longer be played. The addon is asked nothing.
+    /// longer be played. The upstream is asked nothing.
     pub(crate) fn hold_relay(self: &Arc<Self>, relay: &AddonRelay) -> Option<RelayHold> {
         let entry = {
             let mut relays = self.relays();
             let known = relays.entries.get(&relay.id)?;
-            if known.addon_id != relay.addon_id
-                || known.incarnation != relay.incarnation
-                || !self.incarnation_live(&known.addon_id, known.incarnation)
-            {
+            if !known.matches_handle(relay) || !known.is_live_with(self) {
                 return None;
             }
             let now = Instant::now();
@@ -1321,9 +1529,8 @@ impl Inner {
     }
 
     pub(crate) fn relay_is_live(&self, relay: &AddonRelay) -> bool {
-        self.playable_relay(&relay.id).is_some_and(|entry| {
-            entry.addon_id == relay.addon_id && entry.incarnation == relay.incarnation
-        })
+        self.playable_relay(&relay.id)
+            .is_some_and(|entry| entry.matches_handle(relay))
     }
 
     /// Admit an open of the relay a handle stands for, or say why it no
@@ -1333,29 +1540,40 @@ impl Inner {
         // that is being removed either sees it gone here, or is stopped
         // when the removal is published and the registry is swept.
         let mut relays = self.relays();
-        if !self.incarnation_live(&relay.addon_id, relay.incarnation) {
+        let entry = relays
+            .get(&relay.id, Instant::now())
+            .filter(|entry| entry.matches_handle(relay))
+            .ok_or_else(|| {
+                if relay.relay_kind == RelayKind::Addon
+                    && !self.incarnation_live(&relay.addon_id, relay.incarnation)
+                {
+                    PlaybackError::AddonChanged
+                } else {
+                    PlaybackError::Expired
+                }
+            })?;
+        if !entry.is_live_with(self) {
             return Err(PlaybackError::AddonChanged);
         }
-        relays
-            .get(&relay.id, Instant::now())
-            .filter(|entry| {
-                entry.addon_id == relay.addon_id && entry.incarnation == relay.incarnation
-            })
-            .map(|entry| Activity::admit(entry, purpose))
-            .ok_or(PlaybackError::Expired)
+        Ok(Activity::admit(entry, purpose))
     }
 
     /// Why `relay` can no longer be played, if it cannot. See
     /// [`crate::PluginHost::relay_ended`].
     pub(crate) fn relay_ended(&self, relay: &AddonRelay) -> Option<PlaybackError> {
-        if !self.incarnation_live(&relay.addon_id, relay.incarnation) {
+        if relay.relay_kind == RelayKind::Addon
+            && !self.incarnation_live(&relay.addon_id, relay.incarnation)
+        {
             return Some(PlaybackError::AddonChanged);
         }
         let Some(entry) = self.relays().get(&relay.id, Instant::now()) else {
             return Some(PlaybackError::Expired);
         };
-        if entry.addon_id != relay.addon_id || entry.incarnation != relay.incarnation {
+        if !entry.matches_handle(relay) {
             return Some(PlaybackError::Expired);
+        }
+        if !entry.is_live_with(self) {
+            return Some(PlaybackError::AddonChanged);
         }
         entry.state().dead
     }
@@ -1366,9 +1584,19 @@ impl Inner {
     /// 9 of [`RelayEntry`]).
     fn charge_relay(&self, entry: &RelayEntry) {
         entry.state().start_charged = true;
+        let RelaySource::Addon {
+            addon_id,
+            incarnation,
+            addon_base,
+            title,
+            ..
+        } = &entry.source
+        else {
+            return;
+        };
         let mut limits = self.playback_limits();
-        if self.incarnation_live(&entry.addon_id, entry.incarnation) {
-            limits.charge(&entry.addon_base, &entry.title, Instant::now());
+        if self.incarnation_live(addon_id, *incarnation) {
+            limits.charge(addon_base, title, Instant::now());
         }
     }
 
@@ -1393,20 +1621,24 @@ impl Inner {
             }
             state.start_charged = true;
         }
+        let RelaySource::Addon {
+            addon_id,
+            incarnation,
+            addon_base,
+            title,
+            ..
+        } = &active.source
+        else {
+            return;
+        };
         {
             let mut limits = self.playback_limits();
-            if !self.incarnation_live(&active.addon_id, active.incarnation) {
+            if !self.incarnation_live(addon_id, *incarnation) {
                 return;
             }
-            limits.record_failed_start(
-                &active.addon_base,
-                &active.title,
-                error,
-                retry_after,
-                Instant::now(),
-            );
+            limits.record_failed_start(addon_base, title, error, retry_after, Instant::now());
         }
-        tracing::info!(addon = %active.addon_id, reason = %error, "addon relay would not start; counted against its title");
+        tracing::info!(addon = %addon_id, reason = %error, "addon relay would not start; counted against its title");
     }
 
     /// Open `span` of a relayed file for `purpose`, answered by `deadline`
@@ -1499,7 +1731,20 @@ impl Inner {
                     // download each time, so this counts as a failed
                     // resolve of the title.
                     self.charge_relay(&active);
-                    tracing::warn!(addon = %active.addon_id, "the file behind an addon relay changed; relay ended");
+                    match &active.source {
+                        RelaySource::Addon { addon_id, .. } => {
+                            tracing::warn!(
+                                addon = %addon_id,
+                                "the file behind an addon relay changed; relay ended"
+                            );
+                        }
+                        RelaySource::Debrid { provider, .. } => {
+                            tracing::warn!(
+                                provider = %provider,
+                                "the file behind a debrid relay changed; relay ended"
+                            );
+                        }
+                    }
                     return Err(PlaybackError::SourceChanged);
                 }
                 Commit::Failed(error) => {
@@ -1530,6 +1775,11 @@ impl Inner {
         deadline: Instant,
         stop: &mut watch::Receiver<bool>,
     ) -> Renewed {
+        // Direct debrid relays fail closed on stale CDN links instead of
+        // silently replaying a paid provider resolve from a range reader.
+        if matches!(active.source, RelaySource::Debrid { .. }) {
+            return Renewed::Refused(stale_error(status));
+        }
         let answer = {
             let mut state = active.state();
             if let Some(error) = state.dead {
@@ -1594,11 +1844,25 @@ impl Inner {
         entry: &RelayEntry,
         deadline: Instant,
     ) -> Result<(), PlaybackError> {
+        let RelaySource::Addon {
+            addon_id,
+            incarnation,
+            link_scope: orig_link_scope,
+            link_pin,
+            link,
+            advertised,
+            title,
+            addon_base,
+            ..
+        } = &entry.source
+        else {
+            return Err(PlaybackError::Expired);
+        };
         let addon = self
             .routes()
             .addons
             .iter()
-            .find(|a| a.id == entry.addon_id && a.incarnation == entry.incarnation)
+            .find(|a| a.id == *addon_id && a.incarnation == *incarnation)
             .cloned()
             .ok_or(PlaybackError::AddonChanged)?;
         let _slot = match tokio::time::timeout_at(deadline, self.playback_permits.acquire()).await {
@@ -1609,15 +1873,14 @@ impl Inner {
         // the whole deadline, and the addon can have been removed, cooled
         // down or run out of budget meanwhile. None of these asks the addon
         // anything, so none of them is counted against anyone.
-        if !self.incarnation_live(&entry.addon_id, entry.incarnation) {
+        if !self.incarnation_live(addon_id, *incarnation) {
             return Err(PlaybackError::AddonChanged);
         }
         let now = Instant::now();
         if now >= deadline {
             return Err(PlaybackError::Busy);
         }
-        self.playback_limits()
-            .admit(&entry.addon_base, &entry.title, now)?;
+        self.playback_limits().admit(addon_base, title, now)?;
         // Counted here, where the link is about to be asked, and not when
         // the wait began: the ten minutes run from this moment. Nothing
         // between here and the request can wait, so a refresh that is
@@ -1632,17 +1895,20 @@ impl Inner {
             state.refreshed = Some(now);
             before
         };
-        let scope = link_scope(&addon.url, addon.scope, &entry.link);
-        let transport = self.addon_transports.for_scope(scope);
-        let classified = crate::addons::classify_playback(
+        let admitted = self.context();
+        let transport = self.addon_transports.for_scope(*orig_link_scope);
+        let public_transport = self.addon_transports.for_scope(NetworkScope::Public);
+        let classified = crate::addons::classify_playback_with_cdn(
             transport.as_ref(),
+            public_transport.as_ref(),
             &addon,
-            &entry.link,
-            entry.advertised,
+            link,
+            *advertised,
             // Every request of a pinned relay's refresh goes to the address
-            // its ranges go to, or is not sent.
-            entry.pin,
+            // its addon link is pinned to, or is not sent.
+            *link_pin,
             deadline,
+            |target| self.addon_cdn_target_allowed(addon_id, &admitted, target),
         )
         .await;
         let ended = match classified {
@@ -1650,7 +1916,8 @@ impl Inner {
             // the redirect there. Asked again here, so that no target the
             // host has not allowed is ever installed.
             Ok(Classified::SelfServed(served))
-                if refused_engine_torrent(&addon, &entry.link, &served.target) =>
+                if served.via != ServedVia::CdnRedirect
+                    && refused_engine_torrent(&addon, link, &served.target) =>
             {
                 entry.end()
             }
@@ -1685,10 +1952,10 @@ impl Inner {
                     entry.state().start_charged = true;
                 }
                 self.record_failed_resolve(
-                    &entry.addon_id,
-                    entry.incarnation,
-                    &entry.addon_base,
-                    &entry.title,
+                    addon_id,
+                    *incarnation,
+                    addon_base,
+                    title,
                     failure.error,
                     failure.retry_after,
                 );
@@ -1751,9 +2018,11 @@ async fn refresh_flight(inner: Arc<Inner>, mut flight: Flight) {
         answer = inner.refresh_target(&flight.active, deadline) => answer,
     };
     match answer {
-        Ok(()) => tracing::info!(addon = %flight.active.addon_id, "addon relay target refreshed"),
+        Ok(()) => {
+            tracing::info!(addon = %flight.active.source.source_id(), "addon relay target refreshed")
+        }
         Err(error) => {
-            tracing::info!(addon = %flight.active.addon_id, reason = %error, "addon relay target did not refresh")
+            tracing::info!(addon = %flight.active.source.source_id(), reason = %error, "addon relay target did not refresh")
         }
     }
     flight.land(answer);
@@ -1896,6 +2165,9 @@ pub enum SelfServedKind {
     /// AIOStreams' built-in proxy passing another server's file through.
     /// What is behind the proxy cannot be read.
     Proxy,
+    /// A credential-bearing CDN (e.g. TorBox `*.tb-cdn.*`) relayed through the
+    /// Brain so `?token=<api_key>` never reaches a client.
+    Cdn,
     /// Anything else: another addon, or a link that does not say.
     Unknown,
 }
@@ -2079,13 +2351,18 @@ mod tests {
 
     fn new_relay(addon: &str, incarnation: u64) -> NewRelay {
         NewRelay {
-            addon_id: addon.into(),
-            incarnation,
+            source: RelaySource::Addon {
+                addon_id: addon.into(),
+                incarnation,
+                link_scope: NetworkScope::Public,
+                link_pin: None,
+                link: Url::parse(&format!("{AIO}/api/v1/debrid/playback/SENTINELauth/1")).unwrap(),
+                advertised: None,
+                title: Arc::from("movie/tt0133093"),
+                addon_base: Arc::from(AIO),
+                cdn_redirect: false,
+            },
             scope: NetworkScope::Public,
-            link: Url::parse(&format!("{AIO}/api/v1/debrid/playback/SENTINELauth/1")).unwrap(),
-            advertised: None,
-            title: Arc::from("movie/tt0133093"),
-            addon_base: Arc::from(AIO),
             target: Url::parse(&format!("{AIO}/api/v1/engine/stream/SENTINELtoken/f.mkv")).unwrap(),
             identity: identity(5_000_000),
             filename: Some("SENTINELname.mkv".into()),
@@ -2608,7 +2885,9 @@ mod tests {
                 etag: tag.map(tagged),
             },
             via: crate::addons::ServedVia::Redirect,
+            target_scope: NetworkScope::Public,
             peer: None,
+            link_pin: None,
         }
     }
 

@@ -78,7 +78,7 @@ pub use load_stats::{LoadCounters, load_counters};
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
 pub use relay::{
     AddonPlayback, AddonRelay, OpenedRelay, RelayBody, RelayBodyError, RelayHold, RelayId,
-    RelaySpan, RelayStop, SelfServedKind,
+    RelayKind, RelaySpan, RelayStop, SelfServedKind,
 };
 pub use target::{AnimeIds, ScrapeTarget};
 pub use transport::{
@@ -196,12 +196,45 @@ pub struct LoadedPluginInfo {
     pub allowed_hosts: Vec<String>,
 }
 
+/// Where a resolved stream's bytes live.
+///
+/// A `Direct` link is public and credential-free, safe to hand to a player.
+/// A `Relayed` link carries a provider credential (such as TorBox's
+/// `?token=<api_key>` CDN URL) and stays sealed inside `velvet-plugins`: the
+/// brain must serve it through a signed media grant and never expose the
+/// upstream URL to any client or log.
+#[derive(Clone)]
+pub enum PlaybackTarget {
+    Direct {
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+    Relayed(AddonRelay),
+}
+
+impl std::fmt::Debug for PlaybackTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct { url, headers } => {
+                let host = url::Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string));
+                let names: Vec<&str> = headers.iter().map(|(name, _)| name.as_str()).collect();
+                f.debug_struct("Direct")
+                    .field("host", &host)
+                    .field("headers", &names)
+                    .finish()
+            }
+            Self::Relayed(relay) => f.debug_tuple("Relayed").field(relay).finish(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ResolvedPlayback {
-    pub direct_url: String,
+    pub target: PlaybackTarget,
     pub filename: Option<String>,
     pub size_bytes: Option<u64>,
-    pub headers: Vec<(String, String)>,
     /// The file a v2 provider says it served (`None` from v1 providers).
     pub selected: Option<SelectedFile>,
     /// When the direct URL stops working (Unix seconds), when known.
@@ -212,21 +245,65 @@ pub struct ResolvedPlayback {
     pub account_scoped: bool,
 }
 
-/// Prints the direct URL's host and the header names only: the rest of the
-/// URL is a download capability, and a header can be one too. The file name
-/// is not printed either: whoever listed the stream chose it, and an addon
-/// can put anything in it.
+impl ResolvedPlayback {
+    /// Convenience constructor for a public, credential-free direct URL.
+    pub fn direct(
+        direct_url: String,
+        headers: Vec<(String, String)>,
+        filename: Option<String>,
+        size_bytes: Option<u64>,
+        selected: Option<SelectedFile>,
+        expires_at_epoch: Option<u64>,
+        account_scoped: bool,
+    ) -> Self {
+        Self {
+            target: PlaybackTarget::Direct {
+                url: direct_url,
+                headers,
+            },
+            filename,
+            size_bytes,
+            selected,
+            expires_at_epoch,
+            account_scoped,
+        }
+    }
+
+    /// The direct URL, when this playback is public and credential-free.
+    /// Always `None` for sealed/relayed targets.
+    pub fn direct_url(&self) -> Option<&str> {
+        match &self.target {
+            PlaybackTarget::Direct { url, .. } => Some(url.as_str()),
+            PlaybackTarget::Relayed(_) => None,
+        }
+    }
+
+    /// Upstream headers for direct playback (always empty for relayed targets).
+    pub fn headers(&self) -> &[(String, String)] {
+        match &self.target {
+            PlaybackTarget::Direct { headers, .. } => headers.as_slice(),
+            PlaybackTarget::Relayed(_) => &[],
+        }
+    }
+
+    /// The relay handle, when this playback must be served through Velvet Brain.
+    pub fn relay(&self) -> Option<&AddonRelay> {
+        match &self.target {
+            PlaybackTarget::Relayed(relay) => Some(relay),
+            PlaybackTarget::Direct { .. } => None,
+        }
+    }
+}
+
+/// Prints the target's host/relay summary only: direct URLs can be download
+/// capabilities, relayed URLs stay sealed inside `velvet-plugins`, and
+/// untrusted filenames are omitted.
 impl std::fmt::Debug for ResolvedPlayback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let host = url::Url::parse(&self.direct_url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_string));
-        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
         f.debug_struct("ResolvedPlayback")
-            .field("direct_url_host", &host)
+            .field("target", &self.target)
             .field("has_filename", &self.filename.is_some())
             .field("size_bytes", &self.size_bytes)
-            .field("headers", &names)
             .field("selected", &self.selected)
             .field("expires_at_epoch", &self.expires_at_epoch)
             .field("account_scoped", &self.account_scoped)
@@ -965,7 +1042,7 @@ impl Inner {
         }
     }
 
-    fn publish_routes(&self, mut routes: PluginRoutes) {
+    fn publish_routes(&self, mut routes: PluginRoutes, ctx: &HostContext) {
         // Every addon that stays as it was keeps its incarnation; one that
         // is new, re-added, re-pointed or re-scoped gets a number never
         // used before. Held until the routes are live.
@@ -1009,13 +1086,63 @@ impl Inner {
         self.playback_limits()
             .retain(|base| routes.addons.iter().any(|a| a.url.secret_str() == base));
         // Bodies being read, opens still waiting and refreshes in flight
-        // stop now.
+        // stop now (covering removed/changed addons, rotated debrid keys, and
+        // any CDN relay invalidated by a secret change).
         self.relays
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(live);
+            .retain_entries(|entry| entry.is_live_with_snapshot(&routes, ctx));
         drop(incarnations);
     }
+}
+
+pub(crate) fn addon_cdn_target_allowed_in_ctx(
+    addon_id: &str,
+    ctx: &HostContext,
+    target: &url::Url,
+) -> bool {
+    let Some(split) = policy::split_torbox_cdn_url(target) else {
+        return false;
+    };
+    if ctx
+        .secret_matcher
+        .contains_any_case(split.scrubbed.as_str().as_bytes())
+    {
+        return false;
+    }
+    if ctx.secret_matcher.contains_any_case(split.token.as_bytes())
+        && policy::non_torbox_secret_matches(&ctx.secrets, Some(addon_id), &split.token)
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn debrid_relay_live_in_ctx(
+    routes: &PluginRoutes,
+    ctx: &HostContext,
+    provider: &str,
+    account_generation: u64,
+    expires_at_epoch: Option<u64>,
+) -> bool {
+    if ctx.account_generation != account_generation {
+        return false;
+    }
+    if policy::secret_for_slot(provider, &ctx.secrets).is_none() {
+        return false;
+    }
+    if !routes.plugins.iter().any(|p| p.info.id == provider) {
+        return false;
+    }
+    if let Some(expires) = expires_at_epoch {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        if expires <= now {
+            return false;
+        }
+    }
+    true
 }
 
 impl Inner {
@@ -1028,6 +1155,33 @@ impl Inner {
             ctx.secret_matcher
                 .contains_any_case(target.as_str().as_bytes())
         })
+    }
+
+    pub(crate) fn addon_cdn_target_allowed(
+        &self,
+        addon_id: &str,
+        admitted: &Arc<HostContext>,
+        target: &url::Url,
+    ) -> bool {
+        let current = self.context();
+        [admitted, &current]
+            .iter()
+            .all(|ctx| addon_cdn_target_allowed_in_ctx(addon_id, ctx, target))
+    }
+
+    pub(crate) fn debrid_relay_live(
+        &self,
+        provider: &str,
+        account_generation: u64,
+        expires_at_epoch: Option<u64>,
+    ) -> bool {
+        debrid_relay_live_in_ctx(
+            &self.routes(),
+            &self.context(),
+            provider,
+            account_generation,
+            expires_at_epoch,
+        )
     }
 
     fn playback_limits(&self) -> std::sync::MutexGuard<'_, addons::PlaybackLimits> {
@@ -1191,13 +1345,16 @@ impl Inner {
         }
         let scope = addons::link_scope(&addon.url, addon.scope, &entry.url);
         let transport = self.addon_transports.for_scope(scope);
-        let classified = addons::classify_playback(
+        let public_transport = self.addon_transports.for_scope(NetworkScope::Public);
+        let classified = addons::classify_playback_with_cdn(
             transport.as_ref(),
+            public_transport.as_ref(),
             addon,
             &entry.url,
             entry.size_bytes,
             None,
             deadline,
+            |target| self.addon_cdn_target_allowed(&addon.id, admitted, target),
         )
         .await?;
         match classified {
@@ -1218,13 +1375,14 @@ impl Inner {
             // told apart from Usenet, and is relayed (`docs/AIOSTREAMS.md`,
             // section 9).
             addons::Classified::SelfServed(served)
-                if relay::refused_engine_torrent(addon, &entry.url, &served.target) =>
+                if served.via != addons::ServedVia::CdnRedirect
+                    && relay::refused_engine_torrent(addon, &entry.url, &served.target) =>
             {
                 tracing::info!(addon = %addon.id, "addon would stream a torrent from its own engine; refused");
                 Err(PlaybackError::P2pRefused.into())
             }
             // Only the brain can play this, by relaying it: its link is a
-            // key to the addon's account and stays here.
+            // key to the addon's or CDN's account and stays here.
             addons::Classified::SelfServed(served) => self
                 .admit_relay(addon, entry, served, admitted, pressed)
                 .map(addons::Played::Relay)
@@ -1398,7 +1556,7 @@ impl PluginHost {
         let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let secret_values = policy::secret_values(&secrets);
         let secret_matcher = Arc::new(policy::SecretMatcher::new(&redactions, &secret_values));
-        *ctx = Arc::new(HostContext {
+        let ctx_snap = Arc::new(HostContext {
             secrets,
             transport,
             redactions,
@@ -1407,7 +1565,8 @@ impl PluginHost {
             generation,
             account_generation: generation,
         });
-        self.inner.publish_routes(routes);
+        *ctx = ctx_snap.clone();
+        self.inner.publish_routes(routes, &ctx_snap);
         drop(ctx);
         // Refs of the old credentials go; a ref the new account already
         // published (between the swap above and here) stays.
@@ -1430,7 +1589,7 @@ impl PluginHost {
         let account_generation = ctx.account_generation;
         let secret_values = policy::secret_values(&secrets);
         let secret_matcher = Arc::new(policy::SecretMatcher::new(&redactions, &secret_values));
-        *ctx = Arc::new(HostContext {
+        let ctx_snap = Arc::new(HostContext {
             secrets,
             transport,
             redactions,
@@ -1439,6 +1598,13 @@ impl PluginHost {
             generation,
             account_generation,
         });
+        *ctx = ctx_snap.clone();
+        let routes = self.inner.routes();
+        self.inner
+            .relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain_entries(|entry| entry.is_live_with_snapshot(&routes, &ctx_snap));
     }
 
     /// Identifies the last account configuration. Replacing a component
@@ -1861,7 +2027,7 @@ impl PluginHost {
                 Arc::make_mut(&mut ctx).generation =
                     inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
             }
-            inner.publish_routes(routes);
+            inner.publish_routes(routes, &ctx);
             changed.then_some(ctx.generation)
         };
         if let Some(generation) = new_generation {
@@ -2754,17 +2920,17 @@ impl PluginHost {
         // The filename is scrubbed with the same pair.
         let current = self.inner.context();
         tracing::debug!(addon = %addon.id, "addon playback link resolved");
-        Ok(AddonPlayback::Direct(ResolvedPlayback {
-            direct_url: target.to_string(),
-            filename: entry
+        Ok(AddonPlayback::Direct(ResolvedPlayback::direct(
+            target.to_string(),
+            Vec::new(),
+            entry
                 .filename
                 .map(|f| scrub_visible(f, &[&admitted, &current])),
-            size_bytes: entry.size_bytes,
-            headers: Vec::new(),
-            selected: None,
-            expires_at_epoch: None,
-            account_scoped: false,
-        }))
+            entry.size_bytes,
+            None,
+            None,
+            false,
+        )))
     }
 
     /// The configured addons, each with the number of its current
@@ -2792,6 +2958,15 @@ impl PluginHost {
     /// no request.
     pub fn relay_is_live(&self, relay: &AddonRelay) -> bool {
         self.inner.relay_is_live(relay)
+    }
+
+    /// True when `playback` can still be opened (always `true` for direct
+    /// links; checks relay liveness and credential generation for relayed ones).
+    pub fn playback_is_live(&self, playback: &ResolvedPlayback) -> bool {
+        match &playback.target {
+            PlaybackTarget::Direct { .. } => true,
+            PlaybackTarget::Relayed(relay) => self.relay_is_live(relay),
+        }
     }
 
     /// The relay behind `id`, when it is live ([`Self::relay_is_live`]).
@@ -3615,15 +3790,15 @@ impl PluginHost {
                     meter.absorb(&store.data().call.meter.snapshot());
                     match res {
                         Ok(stream) if valid_direct_url(&stream.direct_url) => {
-                            return Ok(ResolvedPlayback {
-                                direct_url: stream.direct_url,
-                                filename: cap_opt_str(stream.filename),
-                                size_bytes: stream.size_bytes,
-                                headers: cap_headers(stream.headers),
-                                selected: None,
-                                expires_at_epoch: stream.expires_at_epoch,
-                                account_scoped: false,
-                            });
+                            return Ok(ResolvedPlayback::direct(
+                                stream.direct_url,
+                                cap_headers(stream.headers),
+                                cap_opt_str(stream.filename),
+                                stream.size_bytes,
+                                None,
+                                stream.expires_at_epoch,
+                                false,
+                            ));
                         }
                         Ok(stream) if stream.direct_url.len() > MAX_GUEST_STRING_BYTES => {
                             errors.push(format!("{}: direct url too long", plugin.info.id));
@@ -3829,14 +4004,111 @@ impl PluginHost {
             Ok(Ok(answer))
         })
         .await;
-        let result = match res {
+        enum PendingResolve {
+            Ready(ResolvedPlayback),
+            SealedTorBox {
+                real: url::Url,
+                account_generation: u64,
+                selected: SelectedFile,
+                expires_at_epoch: Option<u64>,
+                account_scoped: bool,
+                admitted_ctx: Arc<HostContext>,
+            },
+        }
+        let pending = match res {
             Ok(Ok(file)) => {
                 let selected = SelectedFile::from_wit(file.file);
-                if id == "torbox"
-                    && (file.direct_url.contains("[redacted]")
+                let sealed_links = store
+                    .data()
+                    .call
+                    .sealed_torbox_links
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let matched_sealed = (id == "torbox")
+                    .then(|| {
+                        sealed_links
+                            .iter()
+                            .find(|link| link.stand_in == file.direct_url)
+                            .cloned()
+                    })
+                    .flatten();
+                let smuggled_nonce = id == "torbox"
+                    && matched_sealed.is_none()
+                    && sealed_links
+                        .iter()
+                        .any(|link| file.direct_url.contains(&link.nonce));
+                let expires_at_epoch = file.expires_at_epoch.or_else(|| {
+                    // TorBox documents a one-hour minimum start window.
+                    (id == "torbox").then(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |elapsed| elapsed.as_secs())
+                            + 3600
+                    })
+                });
+                let expired = file.expires_at_epoch.is_some_and(|epoch| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_secs());
+                    epoch <= now
+                });
+                let account_scoped = if id == "torbox" {
+                    !meter.has_torbox_created()
+                } else {
+                    account_ref.is_some()
+                };
+                if let Some(sealed) = matched_sealed {
+                    let current = self.inner.context();
+                    let admitted = store.data().ctx.clone();
+                    let still_valid_secret = current.account_generation
+                        == sealed.account_generation
+                        && policy::split_torbox_cdn_url(&sealed.real).is_some_and(|split| {
+                            policy::secret_for_slot("torbox", &current.secrets)
+                                == Some(split.token.as_str())
+                                && !current
+                                    .secret_matcher
+                                    .contains_any_case(split.scrubbed.as_str().as_bytes())
+                        });
+                    if !file.headers.is_empty() {
+                        Err(DebridFailure::Host(
+                            "TorBox sealed link must not carry guest headers".into(),
+                        ))
+                    } else if sealed.file_id.is_some()
+                        && selected.provider_file_id.as_deref() != sealed.file_id.as_deref()
+                    {
+                        Err(DebridFailure::SelectionMismatch)
+                    } else if !still_valid_secret {
+                        Err(DebridFailure::Host(
+                            "TorBox credential changed during resolve".into(),
+                        ))
+                    } else if torbox_placeholder_url(sealed.real.as_str()) {
+                        Err(DebridFailure::NotCached)
+                    } else if expired {
+                        Err(DebridFailure::Host(
+                            "resolved download link is already expired".into(),
+                        ))
+                    } else if !selector.verify(&selected) {
+                        Err(DebridFailure::SelectionMismatch)
+                    } else {
+                        Ok(PendingResolve::SealedTorBox {
+                            real: sealed.real,
+                            account_generation: sealed.account_generation,
+                            selected,
+                            expires_at_epoch,
+                            account_scoped,
+                            admitted_ctx: admitted,
+                        })
+                    }
+                } else if id == "torbox"
+                    && (smuggled_nonce
+                        || file.direct_url.contains("[redacted]")
                         || [&store.data().ctx, &self.inner.context()]
                             .iter()
-                            .any(|ctx| ctx.secret_matcher.contains(file.direct_url.as_bytes())))
+                            .any(|ctx| {
+                                ctx.secret_matcher
+                                    .contains_any_case(file.direct_url.as_bytes())
+                            }))
                 {
                     Err(DebridFailure::Host(
                         "TorBox download link contains a configured credential".into(),
@@ -3845,45 +4117,72 @@ impl PluginHost {
                     Err(DebridFailure::NotCached)
                 } else if !valid_direct_url(&file.direct_url) {
                     Err(DebridFailure::Host("invalid direct url".into()))
-                } else if file.expires_at_epoch.is_some_and(|epoch| {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |elapsed| elapsed.as_secs());
-                    epoch <= now
-                }) {
+                } else if expired {
                     Err(DebridFailure::Host(
                         "resolved download link is already expired".into(),
                     ))
                 } else if !selector.verify(&selected) {
                     Err(DebridFailure::SelectionMismatch)
                 } else {
-                    Ok(ResolvedPlayback {
-                        direct_url: file.direct_url,
-                        filename: Some(selected.filename.clone()),
-                        size_bytes: Some(selected.byte_length),
-                        headers: cap_headers(file.headers),
-                        selected: Some(selected),
-                        expires_at_epoch: file.expires_at_epoch.or_else(|| {
-                            // TorBox documents a one-hour minimum start window.
-                            (id == "torbox").then(|| {
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_or(0, |elapsed| elapsed.as_secs())
-                                    + 3600
-                            })
-                        }),
-                        account_scoped: if id == "torbox" {
-                            !meter.has_torbox_created()
-                        } else {
-                            account_ref.is_some()
-                        },
-                    })
+                    Ok(PendingResolve::Ready(ResolvedPlayback::direct(
+                        file.direct_url,
+                        cap_headers(file.headers),
+                        Some(selected.filename.clone()),
+                        Some(selected.byte_length),
+                        Some(selected),
+                        expires_at_epoch,
+                        account_scoped,
+                    )))
                 }
             }
             Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles, meter.retry_after())),
             Err(host) => Err(DebridFailure::Host(host)),
         };
         drop(store);
+        let result = match pending {
+            Ok(PendingResolve::Ready(playback)) => Ok(playback),
+            Ok(PendingResolve::SealedTorBox {
+                real,
+                account_generation,
+                selected,
+                expires_at_epoch,
+                account_scoped,
+                admitted_ctx,
+            }) => {
+                let public_transport = self.inner.addon_transports.for_scope(NetworkScope::Public);
+                let deadline = tokio::time::Instant::now() + RESOLVE_TIMEOUT;
+                match addons::probe_debrid_cdn(
+                    public_transport.as_ref(),
+                    &real,
+                    Some(selected.byte_length),
+                    deadline,
+                )
+                .await
+                {
+                    Ok(identity) => self
+                        .inner
+                        .admit_debrid_relay(
+                            "torbox",
+                            account_generation,
+                            real,
+                            identity,
+                            Some(selected.filename.clone()),
+                            expires_at_epoch,
+                            &admitted_ctx,
+                        )
+                        .map(|relay| ResolvedPlayback {
+                            target: PlaybackTarget::Relayed(relay),
+                            filename: Some(selected.filename.clone()),
+                            size_bytes: Some(selected.byte_length),
+                            selected: Some(selected),
+                            expires_at_epoch,
+                            account_scoped,
+                        }),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
         let cleanup = if result.is_ok() {
             cleanup.and_then(|cleanup| {
                 if meter.has_torbox_created() {

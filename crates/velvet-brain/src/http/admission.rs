@@ -805,15 +805,15 @@ mod tests {
         let publish = |selected| {
             state.preflight.memo.publish(
                 key.clone(),
-                ResolvedPlayback {
-                    direct_url: "https://fixture.invalid/movie".into(),
-                    filename: c.filename.clone(),
-                    size_bytes: Some(bytes),
-                    headers: vec![],
+                ResolvedPlayback::direct(
+                    "https://fixture.invalid/movie".into(),
+                    vec![],
+                    c.filename.clone(),
+                    Some(bytes),
                     selected,
-                    expires_at_epoch: None,
-                    account_scoped: false,
-                },
+                    None,
+                    false,
+                ),
             )
         };
         for selected in [

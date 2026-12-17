@@ -1072,15 +1072,7 @@ fn a_cleared_mark_never_displaces_a_live_one_and_the_queue_stays_compact() {
 }
 
 fn playback(url: &str) -> velvet_plugins::ResolvedPlayback {
-    velvet_plugins::ResolvedPlayback {
-        direct_url: url.into(),
-        filename: None,
-        size_bytes: None,
-        headers: Vec::new(),
-        selected: None,
-        expires_at_epoch: None,
-        account_scoped: false,
-    }
+    velvet_plugins::ResolvedPlayback::direct(url.into(), Vec::new(), None, None, None, None, false)
 }
 
 #[tokio::test]
@@ -1125,16 +1117,38 @@ async fn a_loss_forgets_all_matching_selectors_but_not_other_suppliers_or_active
     oracle::forget_sources(&state, generation.wrapping_add(1), &lost);
     let next = || async { Ok(playback("new")) };
     assert_eq!(
-        memo.resolve(exact.clone(), next).await.unwrap().direct_url,
+        memo.resolve(exact.clone(), next)
+            .await
+            .unwrap()
+            .direct_url()
+            .unwrap(),
         "old"
     );
     oracle::forget_sources(&state, generation, &lost);
     resume.send(()).unwrap();
-    assert_eq!(active.await.unwrap().direct_url, "active");
-    assert_eq!(memo.resolve(usual, next).await.unwrap().direct_url, "new");
-    assert_eq!(memo.resolve(exact, next).await.unwrap().direct_url, "new");
+    assert_eq!(active.await.unwrap().direct_url().unwrap(), "active");
     assert_eq!(
-        memo.resolve(backup, next).await.unwrap().direct_url,
+        memo.resolve(usual, next)
+            .await
+            .unwrap()
+            .direct_url()
+            .unwrap(),
+        "new"
+    );
+    assert_eq!(
+        memo.resolve(exact, next)
+            .await
+            .unwrap()
+            .direct_url()
+            .unwrap(),
+        "new"
+    );
+    assert_eq!(
+        memo.resolve(backup, next)
+            .await
+            .unwrap()
+            .direct_url()
+            .unwrap(),
         "backup"
     );
 }
@@ -1159,7 +1173,7 @@ async fn identical_plays_share_one_resolve_and_errors_are_not_memoized() {
         memo.resolve(key.clone(), || run(calls.clone())),
         memo.resolve(key.clone(), || run(calls.clone())),
     );
-    assert_eq!(a.unwrap().direct_url, b.unwrap().direct_url);
+    assert_eq!(a.unwrap().direct_url(), b.unwrap().direct_url());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     // A finished resolve is reused.
     memo.resolve(key.clone(), || run(calls.clone()))
@@ -1343,7 +1357,10 @@ async fn an_abandoned_play_still_finishes_its_resolve() {
             Err::<velvet_plugins::ResolvedPlayback, _>("must not run".to_string())
         })
         .await;
-    assert_eq!(again.unwrap().direct_url, "https://cdn.example/c.mkv");
+    assert_eq!(
+        again.unwrap().direct_url().unwrap(),
+        "https://cdn.example/c.mkv"
+    );
 }
 
 #[test]

@@ -3888,7 +3888,7 @@ async fn a_resolve_that_outlives_its_addon_returns_nothing_and_leaves_no_trace()
     let id = ticket(&host, &title, "cdn").await;
     let before = mock.asked("cdn");
     match host.resolve_playback(&id).await.unwrap() {
-        AddonPlayback::Direct(file) => assert_eq!(file.direct_url, MEMORY_CDN),
+        AddonPlayback::Direct(file) => assert_eq!(file.direct_url().unwrap(), MEMORY_CDN),
         AddonPlayback::Relay(..) => panic!("a debrid file"),
     }
     assert_eq!(mock.asked("cdn"), before + 1);

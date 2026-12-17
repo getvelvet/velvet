@@ -305,15 +305,15 @@ async fn replacement_source_only_retires_the_same_tvs_reserve_on_main_play() {
             true,
             state.plugins.provider_generation(),
         ),
-        velvet_plugins::ResolvedPlayback {
-            direct_url: url.clone(),
-            filename: Some("movie.mkv".into()),
-            size_bytes: Some(TOTAL),
-            headers: vec![],
-            selected: None,
-            expires_at_epoch: None,
-            account_scoped: false,
-        },
+        velvet_plugins::ResolvedPlayback::direct(
+            url.clone(),
+            vec![],
+            Some("movie.mkv".into()),
+            Some(TOTAL),
+            None,
+            None,
+            false,
+        ),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let play_url = format!(

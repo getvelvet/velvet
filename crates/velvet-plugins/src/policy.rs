@@ -1099,6 +1099,212 @@ pub(crate) fn credential_injections_v2(
     injections_for(slot, secrets)
 }
 
+/// Official TorBox CDN base domains that serve `requestdl` downloads with
+/// `?token=<api_key>`. `api.torbox.app` is deliberately excluded so account
+/// API endpoints can never be admitted as media relay targets.
+const TORBOX_CDN_SUFFIXES: &[&str] = &[
+    ".tb-cdn.io",
+    ".tb-cdn.cx",
+    ".tb-cdn.pw",
+    ".tb-cdn.sh",
+    ".tb-cdn.st",
+    ".tb-cdn.to",
+    ".tb-cdn.earth",
+];
+
+/// Query parameter names treated as credential-carrying across addons and
+/// CDNs. Kept in lockstep with `addons::CREDENTIAL_PARAMS`.
+const CDN_CREDENTIAL_PARAMS: &[&str] = &[
+    "token",
+    "apikey",
+    "api_key",
+    "api_password",
+    "password",
+    "oauth_token",
+    "access_token",
+    "key",
+    "secret",
+];
+
+/// True when `url` targets a canonical HTTPS port-443 TorBox CDN host with
+/// no userinfo, no fragment, no trailing dot, and no IP literal.
+pub(crate) fn is_torbox_cdn_host(url: &Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.port().is_some_and(|p| p != 443)
+        || url.port_or_known_default() != Some(443)
+    {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    if host.ends_with('.') {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    TORBOX_CDN_SUFFIXES.iter().any(|suffix| {
+        host.strip_suffix(suffix).is_some_and(|prefix| {
+            !prefix.is_empty()
+                && !prefix.starts_with('.')
+                && !prefix.ends_with('.')
+                && prefix.split('.').all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        })
+    })
+}
+
+/// Validated TorBox CDN URL split into its single `token` query value and a
+/// copy of the URL with `token` removed (for checking the remaining host,
+/// path, and query parameters for any other secret or credential echo).
+pub(crate) struct TorBoxCdnSplit {
+    pub(crate) token: String,
+    pub(crate) scrubbed: Url,
+}
+
+/// Parse and validate a TorBox CDN URL carrying exactly one non-empty `token`
+/// query parameter and no other credential-named query parameters.
+pub(crate) fn split_torbox_cdn_url(url: &Url) -> Option<TorBoxCdnSplit> {
+    if !is_torbox_cdn_host(url) {
+        return None;
+    }
+    let raw_query = url.query()?;
+    // Refuse semicolon smuggling or empty/ambiguous query segments.
+    if raw_query.is_empty() || raw_query.contains(';') {
+        return None;
+    }
+    let mut raw_token_count = 0usize;
+    for part in raw_query.split('&') {
+        let Some((raw_key, raw_val)) = part.split_once('=') else {
+            continue;
+        };
+        if raw_key.eq_ignore_ascii_case("token") {
+            if raw_key != "token" || raw_val.is_empty() {
+                return None;
+            }
+            raw_token_count += 1;
+        }
+    }
+    if raw_token_count != 1 {
+        return None;
+    }
+
+    let mut token: Option<String> = None;
+    let mut others: Vec<(String, String)> = Vec::new();
+    for (k, v) in url.query_pairs() {
+        let lower = k.to_ascii_lowercase();
+        if lower == "token" {
+            if k != "token" || v.is_empty() || token.is_some() {
+                return None;
+            }
+            token = Some(v.into_owned());
+        } else if CDN_CREDENTIAL_PARAMS.contains(&lower.as_str()) {
+            return None;
+        } else {
+            others.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    let token = token?;
+    let mut scrubbed = url.clone();
+    if others.is_empty() {
+        scrubbed.set_query(None);
+    } else {
+        let mut pairs = scrubbed.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in others {
+            pairs.append_pair(&k, &v);
+        }
+    }
+    Some(TorBoxCdnSplit { token, scrubbed })
+}
+
+/// Rewrite the single `token` query parameter of a validated TorBox CDN URL
+/// to `replacement`, preserving scheme, host, path, and all other parameters.
+pub(crate) fn rewrite_torbox_cdn_token(url: &Url, replacement: &str) -> Option<Url> {
+    let _ = split_torbox_cdn_url(url)?;
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| {
+            if k == "token" {
+                (k.into_owned(), replacement.to_owned())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    let mut out = url.clone();
+    {
+        let mut qp = out.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    Some(out)
+}
+
+/// True when `value` spells any configured credential other than the `torbox`
+/// slot and (when specified) `current_addon_id`'s own config values.
+/// Used to verify that an addon TorBox CDN redirect's `?token=` parameter
+/// never smuggles an unrelated Velvet secret (Real-Debrid, TMDb, adapter, or
+/// another addon's credentials).
+pub(crate) fn non_torbox_secret_matches(
+    secrets: &SecretConfig,
+    current_addon_id: Option<&str>,
+    value: &str,
+) -> bool {
+    let mut other_addons = secrets.addons.clone();
+    if let Some(id) = current_addon_id {
+        other_addons.remove(id);
+    }
+    let addon_values = crate::addons::redaction_values(&other_addons);
+    let adapter_values = crate::adapter_secrets::redaction_values(&secrets.adapters);
+    let raw: Vec<String> = [
+        secrets.tmdb_api_key.as_deref(),
+        secrets.trakt_client_id.as_deref(),
+        secrets.mdblist_api_key.as_deref(),
+        secrets.premiumize_api_key.as_deref(),
+        secrets.realdebrid_api_key.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        secrets
+            .extra_slots
+            .iter()
+            .filter(|(k, _)| k.as_str() != "torbox")
+            .map(|(_, v)| v.as_str()),
+    )
+    .chain(addon_values.iter().map(String::as_str))
+    .chain(adapter_values.iter().map(String::as_str))
+    .map(str::trim)
+    .filter(|v| v.len() >= 4)
+    .map(str::to_owned)
+    .collect();
+    if raw.is_empty() {
+        return false;
+    }
+    let mut needles = Vec::new();
+    let mut values = Vec::new();
+    for v in raw {
+        let encoded: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
+        if encoded != v {
+            needles.push(encoded.into_bytes());
+        }
+        needles.push(v.as_bytes().to_vec());
+        values.push(v.into_bytes());
+    }
+    SecretMatcher::new(&needles, &values).contains_any_case(value.as_bytes())
+}
+
 /// At least [`V2_MIN_SECRET_BYTES`] bytes of `A-Z a-z 0-9 - . _` (RFC 3986
 /// unreserved minus `~`, which form encoding escapes): every standard
 /// percent, form or JSON serialization of it is the raw spelling, and
@@ -2385,5 +2591,103 @@ mod any_case_tests {
         assert!(matcher.contains_any_case(b"https://cdn.example.net/Ab3/f.mkv"));
         assert!(!matcher.contains_any_case(b"https://cdn.example.net/ab3/f.mkv"));
         assert!(!matcher.contains_any_case(b"https://cdn.example.net/d/XYZ/f.mkv"));
+    }
+
+    #[test]
+    fn torbox_cdn_policy_accepts_official_cdn_hosts_and_rejects_smuggling() {
+        for good in [
+            "https://nexus-042.cnam.tb-cdn.io/dld/abc123/Movie.2024.mkv?token=tb-secret-1234567890",
+            "https://store-052.weur.tb-cdn.io/dld/xyz/Show.S01E01.mkv?token=tb-key-abcdef&dl=1",
+            "https://edge-1.tb-cdn.earth/path/file.mp4?token=abc123",
+            "https://edge-1.tb-cdn.cx/path/file.mp4?token=abc123",
+            "https://edge-1.tb-cdn.pw/path/file.mp4?token=abc123",
+            "https://edge-1.tb-cdn.sh/path/file.mp4?token=abc123",
+            "https://edge-1.tb-cdn.st/path/file.mp4?token=abc123",
+            "https://edge-1.tb-cdn.to/path/file.mp4?token=abc123",
+        ] {
+            let parsed = Url::parse(good).unwrap();
+            let split = split_torbox_cdn_url(&parsed).expect(good);
+            assert!(!split.token.is_empty());
+            assert!(!split.scrubbed.as_str().contains(&split.token));
+            let rewritten = rewrite_torbox_cdn_token(&parsed, "deadbeef").unwrap();
+            assert!(rewritten.as_str().contains("token=deadbeef"));
+            assert!(!rewritten.as_str().contains(&split.token));
+        }
+
+        for bad in [
+            // Not HTTPS or non-443 port
+            "http://nexus-042.cnam.tb-cdn.io/f.mkv?token=abc",
+            "https://nexus-042.cnam.tb-cdn.io:8443/f.mkv?token=abc",
+            // Bare domain, wrong suffix, API host, trailing dot, IP literal
+            "https://tb-cdn.io/f.mkv?token=abc",
+            "https://evil-tb-cdn.io/f.mkv?token=abc",
+            "https://nexus-042.tb-cdn.io.evil.com/f.mkv?token=abc",
+            "https://api.torbox.app/v1/api/torrents/requestdl?token=abc",
+            "https://nexus-042.cnam.tb-cdn.io./f.mkv?token=abc",
+            "https://1.2.3.4/f.mkv?token=abc",
+            // Userinfo or fragment
+            "https://u:p@nexus-042.cnam.tb-cdn.io/f.mkv?token=abc",
+            "https://nexus-042.cnam.tb-cdn.io/f.mkv?token=abc#frag",
+            // Missing/empty/duplicate/wrong-case/smuggled query params
+            "https://nexus-042.cnam.tb-cdn.io/f.mkv",
+            "https://nexus-042.cnam.tb-cdn.io/f.mkv?token=",
+            "https://nexus-042.cnam.tb-cdn.io/f.mkv?TOKEN=abc",
+            "https://nexus-042.cnam.tb-cdn.io/f.mkv?token=a&token=b",
+            "https://nexus-042.cnam.tb-cdn.io/f.mkv?token=a&api_key=b",
+            "https://nexus-042.cnam.tb-cdn.io/f.mkv?token=a;api_key=b",
+            "https://nexus-042.cnam.tb-cdn.io/f.mkv?%74oken=abc",
+        ] {
+            let parsed = Url::parse(bad).unwrap();
+            assert!(
+                split_torbox_cdn_url(&parsed).is_none(),
+                "should reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_torbox_secret_check_allows_torbox_and_own_addon_only() {
+        let mut secrets = SecretConfig {
+            realdebrid_api_key: Some("rd-secret-0123456789".into()),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("torbox".into(), "tb-secret-0123456789".into());
+        secrets.addons.insert(
+            "aio".into(),
+            crate::AddonSecret {
+                url: "https://aio.example.com/OWNADDONSECRET123456/manifest.json".into(),
+                ..Default::default()
+            },
+        );
+        secrets.addons.insert(
+            "other".into(),
+            crate::AddonSecret {
+                url: "https://other.example.com/OTHERADDONSECRET9999/manifest.json".into(),
+                ..Default::default()
+            },
+        );
+
+        assert!(!non_torbox_secret_matches(
+            &secrets,
+            Some("aio"),
+            "tb-secret-0123456789"
+        ));
+        assert!(!non_torbox_secret_matches(
+            &secrets,
+            Some("aio"),
+            "OWNADDONSECRET123456"
+        ));
+        assert!(non_torbox_secret_matches(
+            &secrets,
+            Some("aio"),
+            "rd-secret-0123456789"
+        ));
+        assert!(non_torbox_secret_matches(
+            &secrets,
+            Some("aio"),
+            "OTHERADDONSECRET9999"
+        ));
     }
 }

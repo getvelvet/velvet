@@ -33,7 +33,9 @@ pub(crate) enum RelayKey {
     /// A configured addon, by id: the same string as an adapter's id is
     /// another source.
     Addon(String),
-    /// One file an addon is relaying, under its addon's limit as well.
+    /// A credential-bearing debrid provider relayed by the brain (e.g. TorBox).
+    Debrid(String),
+    /// One file an addon or debrid provider is relaying, under its source limit as well.
     AddonFile(velvet_plugins::RelayId),
     #[cfg(test)]
     Other(String),
@@ -99,6 +101,7 @@ impl RelayLimits {
     /// A slot for one stream of the file `relay` of addon `addon_id`: one
     /// of the brain's, one of those addons share, one of the addon's and
     /// one of the file's, or none.
+    #[cfg(test)]
     pub(crate) fn try_acquire_addon(
         &self,
         addon_id: &str,
@@ -112,6 +115,28 @@ impl RelayLimits {
             _addons: Some(addons),
             _source: source,
             _file: Some(self.slot(RelayKey::AddonFile(relay))?),
+        })
+    }
+
+    /// A slot for one stream of `relay`, isolating addon and debrid source
+    /// namespaces while sharing the non-adapter relay ceiling so library
+    /// adapters always retain their reserved capacity.
+    pub(crate) fn try_acquire_relay(
+        &self,
+        relay: &velvet_plugins::AddonRelay,
+    ) -> Option<RelayPermits> {
+        let global = self.global.clone().try_acquire_owned().ok()?;
+        let addons = self.addons.clone().try_acquire_owned().ok()?;
+        let source_key = match relay.relay_kind() {
+            velvet_plugins::RelayKind::Addon => RelayKey::Addon(relay.addon_id().to_owned()),
+            velvet_plugins::RelayKind::Debrid => RelayKey::Debrid(relay.addon_id().to_owned()),
+        };
+        let source = self.slot(source_key)?;
+        Some(RelayPermits {
+            _global: global,
+            _addons: Some(addons),
+            _source: source,
+            _file: Some(self.slot(RelayKey::AddonFile(relay.id()))?),
         })
     }
 }

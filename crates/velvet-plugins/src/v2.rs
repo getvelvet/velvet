@@ -260,6 +260,30 @@ impl MeterSnapshot {
     }
 }
 
+/// A credential-bearing TorBox CDN download link captured at the host
+/// boundary before response scrubbing. The Wasm guest receives only
+/// `stand_in` (where `token=<api_key>` is replaced with a 128-bit random
+/// nonce); the host unseals `real` only on an exact byte-for-byte match
+/// during this same resolve call.
+#[derive(Clone)]
+pub(crate) struct SealedTorBoxLink {
+    pub(crate) stand_in: String,
+    pub(crate) nonce: String,
+    pub(crate) real: url::Url,
+    pub(crate) file_id: Option<String>,
+    pub(crate) account_generation: u64,
+}
+
+impl std::fmt::Debug for SealedTorBoxLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedTorBoxLink")
+            .field("host", &self.real.host_str())
+            .field("file_id", &self.file_id)
+            .field("account_generation", &self.account_generation)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The network contract of one guest call.
 #[derive(Debug, Clone)]
 pub(crate) struct CallContext {
@@ -269,6 +293,7 @@ pub(crate) struct CallContext {
     pub(crate) allowance: Option<u32>,
     pub(crate) meter: Arc<CallMeter>,
     pub(crate) torbox_cleanup: Option<Arc<TorBoxCleanup>>,
+    pub(crate) sealed_torbox_links: Arc<std::sync::Mutex<Vec<SealedTorBoxLink>>>,
 }
 
 impl CallContext {
@@ -278,6 +303,7 @@ impl CallContext {
             allowance: None,
             meter: Arc::default(),
             torbox_cleanup: None,
+            sealed_torbox_links: Arc::default(),
         }
     }
 
@@ -287,6 +313,7 @@ impl CallContext {
             allowance,
             meter: Arc::default(),
             torbox_cleanup: None,
+            sealed_torbox_links: Arc::default(),
         }
     }
 }
@@ -626,6 +653,13 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     };
     tracing::debug!(plugin = %state.plugin_id, method, op = OP_NAMES[op], host = url.host_str().unwrap_or(""), "plugin fetch (v2)");
     let url_path = url.path().to_string();
+    let torbox_file_id = (slot == Some("torbox") && url_path == policy::TORBOX_LINK)
+        .then(|| {
+            url.query_pairs()
+                .find(|(k, _)| k == "file_id")
+                .map(|(_, v)| v.into_owned())
+        })
+        .flatten();
     let outbound = OutboundRequest {
         method: method.to_string(),
         url,
@@ -693,8 +727,9 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
             .iter()
             .find(|r| created_by && r.slot == slot && url_path == r.create_path)
     });
+    let mut resp_body = resp.body;
     if slot == Some("torbox") {
-        let answer = serde_json::from_slice::<serde_json::Value>(&resp.body).ok();
+        let mut answer = serde_json::from_slice::<serde_json::Value>(&resp_body).ok();
         if let Some(code) = answer.as_ref().and_then(|a| a["error"].as_str())
             && matches!(code, "ACTIVE_LIMIT" | "COOLDOWN_LIMIT" | "MONTHLY_LIMIT")
         {
@@ -704,12 +739,47 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
             }
         }
         if url_path == policy::TORBOX_LINK
-            && answer
+            && let Some(raw_url) = answer
                 .as_ref()
                 .and_then(|a| a["data"].as_str())
-                .is_some_and(|url| state.ctx.secret_matcher.contains(url.as_bytes()))
+                .map(str::to_owned)
+            && state
+                .ctx
+                .secret_matcher
+                .contains_any_case(raw_url.as_bytes())
         {
-            return Err("TorBox download link contains a configured credential".into());
+            // TorBox's live `requestdl` CDN links embed `?token=<api_key>`.
+            // Seal validated TorBox CDN links at the host boundary so the
+            // Wasm guest receives only a single-use nonced stand-in URL and
+            // never sees the API key; reject any other credential echo.
+            let sealed = (200..300)
+                .contains(&resp.status)
+                .then(|| {
+                    answer
+                        .as_ref()
+                        .and_then(|a| a["success"].as_bool())
+                        .filter(|&ok| ok)
+                        .and_then(|_| seal_torbox_cdn_link(&state.ctx, &raw_url, torbox_file_id))
+                })
+                .flatten();
+            let Some(sealed) = sealed else {
+                return Err("TorBox download link contains a configured credential".into());
+            };
+            let stand_in = sealed.stand_in.clone();
+            state
+                .call
+                .sealed_torbox_links
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(sealed);
+            if let Some(obj) = answer.as_mut().and_then(serde_json::Value::as_object_mut) {
+                obj.insert("data".into(), serde_json::Value::String(stand_in));
+            }
+            if let Some(rewritten) = answer.and_then(|a| serde_json::to_vec(&a).ok()) {
+                resp_body = rewritten;
+            } else {
+                return Err("TorBox download link contains a configured credential".into());
+            }
         }
     }
     let etag = policy::response_etag(&headers);
@@ -719,7 +789,7 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         meter.not_modified.fetch_add(1, Ordering::Relaxed);
         Vec::new()
     } else {
-        scrub_body(resp.body, needles, encoded, MAX_RESPONSE_BYTES)?
+        scrub_body(resp_body, needles, encoded, MAX_RESPONSE_BYTES)?
     };
     if let Some(record) = creating
         && let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&body)
@@ -749,6 +819,43 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         etag,
         last_modified,
         not_modified,
+    })
+}
+
+fn seal_torbox_cdn_link(
+    ctx: &crate::HostContext,
+    raw_url: &str,
+    file_id: Option<String>,
+) -> Option<SealedTorBoxLink> {
+    let torbox_secret = policy::secret_for_slot("torbox", &ctx.secrets)?;
+    let parsed = url::Url::parse(raw_url).ok()?;
+    let split = policy::split_torbox_cdn_url(&parsed)?;
+    if split.token != torbox_secret {
+        return None;
+    }
+    if ctx
+        .secret_matcher
+        .contains_any_case(split.scrubbed.as_str().as_bytes())
+    {
+        return None;
+    }
+    let mut raw_nonce = [0u8; 16];
+    getrandom::fill(&mut raw_nonce).ok()?;
+    let nonce: String = raw_nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let stand_in = policy::rewrite_torbox_cdn_token(&parsed, &nonce)?;
+    let stand_in_str = stand_in.to_string();
+    if ctx
+        .secret_matcher
+        .contains_any_case(stand_in_str.as_bytes())
+    {
+        return None;
+    }
+    Some(SealedTorBoxLink {
+        stand_in: stand_in_str,
+        nonce,
+        real: parsed,
+        file_id,
+        account_generation: ctx.account_generation,
     })
 }
 

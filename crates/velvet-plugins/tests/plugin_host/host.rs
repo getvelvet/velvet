@@ -1556,7 +1556,7 @@ async fn premiumize_flow(staged: Staged) {
         .resolve_debrid(Some("premiumize"), HASH_A, None, Some(1), Some(2))
         .await
         .unwrap();
-    assert_eq!(resolved.direct_url, "https://cdn.pm/e02");
+    assert_eq!(resolved.direct_url().unwrap(), "https://cdn.pm/e02");
     assert_eq!(
         resolved.filename.as_deref(),
         Some("Show.S01E02.2160p.WEB-DL.mkv")
@@ -1568,7 +1568,8 @@ async fn premiumize_flow(staged: Staged) {
         .await
         .unwrap();
     assert_eq!(
-        movie.direct_url, "https://cdn.pm/e12",
+        movie.direct_url().unwrap(),
+        "https://cdn.pm/e12",
         "largest video when no episode hint"
     );
 
@@ -1695,7 +1696,7 @@ async fn realdebrid_cache_check_and_resolve_flow() {
         .await
         .unwrap();
     assert_eq!(
-        resolved.direct_url,
+        resolved.direct_url().unwrap(),
         "https://cdn.real-debrid.com/dl/MATRIX/The.Matrix.1999.1080p.mkv"
     );
     assert_eq!(
@@ -1802,7 +1803,8 @@ async fn debrid_priority_fallback_and_unconfigured_skip() {
         .unwrap();
     assert!(
         resolved
-            .direct_url
+            .direct_url()
+            .unwrap()
             .starts_with("https://cdn.real-debrid.com/")
     );
 
@@ -1874,7 +1876,7 @@ async fn anime_episode_file_selection_handles_fansub_packs_file_idx_and_single_f
         .resolve_debrid(Some("premiumize"), HASH_S3_PACK, None, Some(3), Some(12))
         .await
         .unwrap();
-    assert_eq!(s3.direct_url, "https://cdn.pm/s3e12bd");
+    assert_eq!(s3.direct_url().unwrap(), "https://cdn.pm/s3e12bd");
 
     // 2. Absolute-numbered batch pack with file_idx picks the hinted file even when season=3, ep=12.
     let by_idx = host
@@ -1887,21 +1889,21 @@ async fn anime_episode_file_selection_handles_fansub_packs_file_idx_and_single_f
         )
         .await
         .unwrap();
-    assert_eq!(by_idx.direct_url, "https://cdn.pm/e59");
+    assert_eq!(by_idx.direct_url().unwrap(), "https://cdn.pm/e59");
 
     // 3. Absolute-numbered batch pack without file_idx resolves via absolute retry (season=None, ep=59).
     let by_abs = host
         .resolve_debrid(Some("premiumize"), HASH_ABS_BATCH, None, None, Some(59))
         .await
         .unwrap();
-    assert_eq!(by_abs.direct_url, "https://cdn.pm/e59");
+    assert_eq!(by_abs.direct_url().unwrap(), "https://cdn.pm/e59");
 
     // 4. Standalone single-video anime file with absolute number resolves under season=3, ep=12.
     let single = host
         .resolve_debrid(Some("premiumize"), HASH_SINGLE, None, Some(3), Some(12))
         .await
         .unwrap();
-    assert_eq!(single.direct_url, "https://cdn.pm/single59");
+    assert_eq!(single.direct_url().unwrap(), "https://cdn.pm/single59");
 
     // 5. File explicitly naming a conflicting S01E01 is still rejected even with file_idx=0 or single file.
     let err = host
@@ -2816,7 +2818,7 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
         .unwrap();
     let before = mock.requests().len();
     let played = direct(host.resolve_playback(&first.id).await.unwrap());
-    assert_eq!(played.direct_url, CDN_URL);
+    assert_eq!(played.direct_url().unwrap(), CDN_URL);
     assert_eq!(
         played.filename.as_deref(),
         Some("The.Matrix.1999.2160p.UHD.BluRay.x265-GRP1.mkv")
@@ -2833,7 +2835,9 @@ async fn debrid_mode_addon_streams_play_through_tickets_without_exposing_the_lin
         format!("https://aio.example.com/playback/{ADDON_SECRET}/1")
     );
     assert_eq!(
-        direct(host.resolve_playback(&first.id).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&first.id).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN_URL
     );
     assert_eq!(
@@ -2997,7 +3001,7 @@ async fn a_failed_play_is_followed_by_a_working_play_from_the_same_addon() {
         assert_no_addon_secret("playback error", &format!("{err} {err:?}"));
     }
     let played = direct(host.resolve_playback(&working).await.unwrap());
-    assert_eq!(played.direct_url, CDN_URL);
+    assert_eq!(played.direct_url().unwrap(), CDN_URL);
 
     // The addon's links, the failed one included, are still offered.
     let again = scrape().await;
@@ -3074,7 +3078,7 @@ async fn realdebrid_v2_typed_cache_inspect_account_and_exact_resolve() {
         .await
         .unwrap();
     assert_eq!(
-        resolved.direct_url,
+        resolved.direct_url().unwrap(),
         "https://cdn.real-debrid.com/dl/MATRIX/The.Matrix.1999.1080p.mkv"
     );
     let served = resolved.selected.as_ref().unwrap();
@@ -3153,7 +3157,7 @@ async fn realdebrid_v2_typed_cache_inspect_account_and_exact_resolve() {
         .await
         .unwrap();
     assert_eq!(
-        from_account.direct_url,
+        from_account.direct_url().unwrap(),
         "https://cdn.real-debrid.com/dl/B/B.Movie.2020.1080p.mkv"
     );
     assert!(

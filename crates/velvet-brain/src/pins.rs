@@ -380,9 +380,12 @@ pub(crate) struct Stage {
     caller: StageCaller,
     hit: PinHit,
     primary: ResolvedPinUrl,
+    primary_relay: Option<velvet_plugins::AddonRelay>,
     deadline: Instant,
     lease: Option<Uuid>,
+    relay_leases: Vec<Uuid>,
     routes: crate::debrid_play::DebridRoutes,
+    addon_media: Arc<crate::addon_media::AddonMedia>,
     timer: tokio::task::AbortHandle,
 }
 
@@ -392,11 +395,21 @@ impl Drop for Stage {
         if let Some(id) = self.lease {
             self.routes.release(id);
         }
+        for id in &self.relay_leases {
+            self.addon_media.end(*id);
+        }
     }
 }
 
 impl PlayStages {
-    fn insert(state: &Arc<BrainState>, caller: StageCaller, response: &mut PinResolveResponse) {
+    fn insert(
+        state: &Arc<BrainState>,
+        caller: StageCaller,
+        response: &mut PinResolveResponse,
+        primary_relay: Option<velvet_plugins::AddonRelay>,
+        debrid_lease: Option<Uuid>,
+        relay_leases: Vec<Uuid>,
+    ) {
         let hit = &response.pin_hit;
         let Some(primary) = response.primary.as_ref() else {
             return;
@@ -441,19 +454,22 @@ impl PlayStages {
             caller,
             hit: hit.clone(),
             primary: primary.clone(),
+            primary_relay,
             deadline,
-            lease: response.lease_id.as_deref().and_then(|id| id.parse().ok()),
+            lease: debrid_lease,
+            relay_leases,
             routes: state.preflight.debrid_routes.clone(),
+            addon_media: state.addon_media.clone(),
             timer: timer.abort_handle(),
         });
         response.stage_id = Some(id);
     }
 
     pub fn cancel(&self, lease: Uuid, owner: Option<&str>) {
-        self.entries
-            .lock()
-            .unwrap()
-            .retain(|s| s.lease != Some(lease) || s.caller.owner.as_deref() != owner);
+        self.entries.lock().unwrap().retain(|s| {
+            (s.lease != Some(lease) && !s.relay_leases.contains(&lease))
+                || s.caller.owner.as_deref() != owner
+        });
     }
 
     // Remove under one lock before any await. A failed or cancelled commit cannot be replayed.
@@ -558,9 +574,19 @@ impl Stage {
         if !self.current(state) {
             return Err(conflict());
         }
+        let target = if let Some(relay) = self.primary_relay.clone() {
+            if !state.plugins.relay_is_live(&relay) {
+                return Err(conflict());
+            }
+            velvet_plugins::PlaybackTarget::Relayed(relay)
+        } else {
+            velvet_plugins::PlaybackTarget::Direct {
+                url: self.primary.direct_url.clone(),
+                headers: self.primary.headers.clone(),
+            }
+        };
         let playback = velvet_plugins::ResolvedPlayback {
-            direct_url: self.primary.direct_url.clone(),
-            headers: self.primary.headers.clone(),
+            target,
             filename: Some(hit.file.file_path.clone()),
             size_bytes: Some(hit.file.byte_length),
             selected: None,
@@ -594,27 +620,47 @@ async fn resolve(
     let caller = stage
         .then(|| StageCaller::new(&state, &principal, lan, peer, None))
         .flatten();
-    let response = match resolve_pin(&state, work, req, lan, peer, owner, &base).await {
-        Ok(mut response) => {
-            if let Some(caller) = caller
-                && caller.generation == state.plugins.provider_generation()
-            {
-                PlayStages::insert(&state, caller, &mut response);
+    let response =
+        match resolve_pin(&state, work, req, lan, peer, owner, &principal.id, &base).await {
+            Ok(mut resolved) => {
+                if let Some(caller) = caller
+                    && caller.generation == state.plugins.provider_generation()
+                {
+                    PlayStages::insert(
+                        &state,
+                        caller,
+                        &mut resolved.response,
+                        resolved.primary_relay.take(),
+                        resolved.debrid_lease,
+                        std::mem::take(&mut resolved.relay_leases),
+                    );
+                }
+                // A staging client cannot consume a link without a handle.
+                if stage && resolved.response.stage_id.is_none() {
+                    if let Some(lease) = resolved.debrid_lease {
+                        state.preflight.debrid_routes.release(lease);
+                    }
+                    for lease in resolved.relay_leases {
+                        state.addon_media.end(lease);
+                    }
+                    resolved.response.lease_id = None;
+                }
+                Json(resolved.response).into_response()
             }
-            // A staging client cannot consume a link without a handle.
-            if stage
-                && response.stage_id.is_none()
-                && let Some(lease) = response.lease_id.take().and_then(|id| id.parse().ok())
-            {
-                state.preflight.debrid_routes.release(lease);
-            }
-            Json(response).into_response()
-        }
-        Err(error) => error.into_response(),
-    };
+            Err(error) => error.into_response(),
+        };
     ([(header::CACHE_CONTROL, "private, no-store")], response).into_response()
 }
 
+#[derive(Debug)]
+struct ResolvedPinOutcome {
+    response: PinResolveResponse,
+    primary_relay: Option<velvet_plugins::AddonRelay>,
+    debrid_lease: Option<Uuid>,
+    relay_leases: Vec<Uuid>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn resolve_pin(
     state: &BrainState,
     work: i64,
@@ -622,8 +668,9 @@ async fn resolve_pin(
     lan: bool,
     peer: Option<IpAddr>,
     owner: Option<&str>,
+    principal_id: &str,
     local_origin: &str,
-) -> Result<PinResolveResponse, ApiError> {
+) -> Result<ResolvedPinOutcome, ApiError> {
     #[cfg(test)]
     let resolver = state
         .play_stages
@@ -632,7 +679,18 @@ async fn resolve_pin(
         .map(|r| r as &dyn ExactResolver);
     #[cfg(not(test))]
     let resolver = None;
-    resolve_pin_with(state, work, req, lan, peer, owner, local_origin, resolver).await
+    resolve_pin_with(
+        state,
+        work,
+        req,
+        lan,
+        peer,
+        owner,
+        principal_id,
+        local_origin,
+        resolver,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -643,9 +701,10 @@ async fn resolve_pin_with(
     lan: bool,
     peer: Option<IpAddr>,
     owner: Option<&str>,
+    principal_id: &str,
     local_origin: &str,
     custom_resolver: Option<&dyn ExactResolver>,
-) -> Result<PinResolveResponse, ApiError> {
+) -> Result<ResolvedPinOutcome, ApiError> {
     valid_work(work)?;
     let (hit, binding, confirm) = match req {
         PinResolveRequest::CreditsWindow { cut, target } => {
@@ -740,11 +799,13 @@ async fn resolve_pin_with(
             .check()
             .await
             .map_err(|status| api_error(status, "local print revision unavailable"))?;
-        let primary = (!confirm).then(|| ResolvedPinUrl {
-            direct_url: format!("{local_origin}{}", local.media_path(&state.local.tickets)),
-            provider_id: "local".into(),
-            headers: Vec::new(),
-            expires_at: Some(Utc::now() + crate::local::stream::TICKET_TTL),
+        let primary = (!confirm).then(|| {
+            PinMedia::Direct(ResolvedPinUrl {
+                direct_url: format!("{local_origin}{}", local.media_path(&state.local.tickets)),
+                provider_id: "local".into(),
+                headers: Vec::new(),
+                expires_at: Some(Utc::now() + crate::local::stream::TICKET_TTL),
+            })
         });
         (primary, None, Vec::new())
     } else if confirm {
@@ -789,30 +850,106 @@ async fn resolve_pin_with(
     }
     let media_id = format!("work:{}", hit.pin.work_id);
     let is_episode = hit.unit.unit_kind == UnitKind::Episode;
-    let lease_id = reservation.map(|reservation| {
-        reservation
-            .commit_owned(
-                &crate::debrid_play::Viewer {
-                    peer,
-                    media_id: Some(&media_id),
-                    season: is_episode.then_some(1),
-                    episode: is_episode
-                        .then(|| u16::try_from(hit.unit.unit).ok())
-                        .flatten(),
-                },
-                None,
-                credits_window,
-                owner,
-            )
-            .to_string()
+    let debrid_lease = reservation.map(|reservation| {
+        reservation.commit_owned(
+            &crate::debrid_play::Viewer {
+                peer,
+                media_id: Some(&media_id),
+                season: is_episode.then_some(1),
+                episode: is_episode
+                    .then(|| u16::try_from(hit.unit.unit).ok())
+                    .flatten(),
+            },
+            None,
+            credits_window,
+            owner,
+        )
     });
-    Ok(PinResolveResponse {
-        stage_id: None,
-        pin_hit: hit,
-        resolved_at: Utc::now(),
-        primary,
-        fallback_url,
-        lease_id,
+    let mut relay_leases = Vec::new();
+    let mut primary_relay = None;
+    let by = crate::addon_media::PlayBy {
+        owner,
+        device: principal_id,
+    };
+    let deadline = tokio::time::Instant::now() + crate::addon_media::PLAY_DEADLINE;
+    let primary = match primary {
+        Some(PinMedia::Direct(url)) => Some(url),
+        Some(PinMedia::Relayed {
+            relay,
+            provider_id,
+            expires_at,
+        }) => {
+            let Some(hold) = state.plugins.hold_relay(&relay) else {
+                if let Some(id) = debrid_lease {
+                    state.preflight.debrid_routes.release(id);
+                }
+                return Err(upstream_error("resolved stream expired before delivery"));
+            };
+            let play = match state
+                .addon_media
+                .play_with_lease(&state.plugins, &relay, hold, by, debrid_lease, deadline)
+                .await
+            {
+                Ok(play) => play,
+                Err(_) => {
+                    if let Some(id) = debrid_lease {
+                        state.preflight.debrid_routes.release(id);
+                    }
+                    return Err(upstream_error("could not start relayed stream"));
+                }
+            };
+            relay_leases.push(play.lease_id);
+            primary_relay = Some(relay);
+            Some(ResolvedPinUrl {
+                direct_url: format!("{local_origin}{}", play.path),
+                provider_id,
+                headers: Vec::new(),
+                expires_at,
+            })
+        }
+        None => None,
+    };
+    let fallback_url = match fallback_url {
+        Some(PinMedia::Direct(url)) => Some(url),
+        Some(PinMedia::Relayed {
+            relay,
+            provider_id,
+            expires_at,
+        }) => {
+            if let Some(hold) = state.plugins.hold_relay(&relay)
+                && let Ok(play) = state
+                    .addon_media
+                    .play(&state.plugins, &relay, hold, by, deadline)
+                    .await
+            {
+                relay_leases.push(play.lease_id);
+                Some(ResolvedPinUrl {
+                    direct_url: format!("{local_origin}{}", play.path),
+                    provider_id,
+                    headers: Vec::new(),
+                    expires_at,
+                })
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let lease_id = debrid_lease
+        .or_else(|| relay_leases.first().copied())
+        .map(|id| id.to_string());
+    Ok(ResolvedPinOutcome {
+        response: PinResolveResponse {
+            stage_id: None,
+            pin_hit: hit,
+            resolved_at: Utc::now(),
+            primary,
+            fallback_url,
+            lease_id,
+        },
+        primary_relay,
+        debrid_lease,
+        relay_leases,
     })
 }
 
@@ -1611,9 +1748,28 @@ fn infer_placement(
     Some(Placement::Direct(relative, confidence))
 }
 
+enum PinMedia {
+    Direct(ResolvedPinUrl),
+    Relayed {
+        relay: velvet_plugins::AddonRelay,
+        provider_id: String,
+        expires_at: Option<chrono::DateTime<Utc>>,
+    },
+}
+
+impl PinMedia {
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Direct(a), Self::Direct(b)) => a.direct_url == b.direct_url,
+            (Self::Relayed { relay: a, .. }, Self::Relayed { relay: b, .. }) => a.id() == b.id(),
+            _ => false,
+        }
+    }
+}
+
 struct VerifiedUrl {
     identity: FileIdentity,
-    url: ResolvedPinUrl,
+    media: PinMedia,
     cleanup: Option<velvet_plugins::CreatedTorrentGuard>,
 }
 
@@ -1625,27 +1781,31 @@ trait ExactResolver: Sync {
 async fn check_resolved(
     resolver: &dyn ExactResolver,
     hit: &PinHit,
-) -> Result<(ResolvedPinUrl, Option<velvet_plugins::CreatedTorrentGuard>), ApiError> {
+) -> Result<(PinMedia, Option<velvet_plugins::CreatedTorrentGuard>), ApiError> {
     let verified = resolver.resolve(hit).await?;
     if verified.identity != hit.identity() {
         return Err(upstream_error("provider did not verify the selected file"));
     }
-    if !allowed_link(&verified.url.direct_url)
-        || verified
-            .url
-            .expires_at
-            .is_some_and(|expires| expires <= Utc::now())
-    {
+    let invalid = match &verified.media {
+        PinMedia::Direct(url) => {
+            !allowed_link(&url.direct_url)
+                || url.expires_at.is_some_and(|expires| expires <= Utc::now())
+        }
+        PinMedia::Relayed { expires_at, .. } => {
+            expires_at.is_some_and(|expires| expires <= Utc::now())
+        }
+    };
+    if invalid {
         return Err(upstream_error(
             "provider returned an ineligible or expired URL",
         ));
     }
-    Ok((verified.url, verified.cleanup))
+    Ok((verified.media, verified.cleanup))
 }
 
 type HedgedPinUrls = (
-    ResolvedPinUrl,
-    Option<ResolvedPinUrl>,
+    PinMedia,
+    Option<PinMedia>,
     Vec<velvet_plugins::CreatedTorrentGuard>,
 );
 
@@ -1688,7 +1848,7 @@ async fn hedged_exact(
                 .ok()
                 .and_then(Result::ok)
                 .and_then(|(other, other_cleanup)| {
-                    if other.direct_url != url.direct_url {
+                    if !other.same_target(&url) {
                         guards.extend(other_cleanup);
                         Some(other)
                     } else {
@@ -1740,14 +1900,24 @@ impl ExactResolver for PluginExact<'_> {
                 .expires_at_epoch
                 .and_then(|epoch| i64::try_from(epoch).ok())
                 .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0));
-            Ok(VerifiedUrl {
-                identity,
-                url: ResolvedPinUrl {
-                    direct_url: file.direct_url,
+            let media = match file.target {
+                velvet_plugins::PlaybackTarget::Direct { url, headers } => {
+                    PinMedia::Direct(ResolvedPinUrl {
+                        direct_url: url,
+                        provider_id: provider.to_owned(),
+                        headers,
+                        expires_at,
+                    })
+                }
+                velvet_plugins::PlaybackTarget::Relayed(relay) => PinMedia::Relayed {
+                    relay,
                     provider_id: provider.to_owned(),
-                    headers: file.headers,
                     expires_at,
                 },
+            };
+            Ok(VerifiedUrl {
+                identity,
+                media,
                 cleanup,
             })
         })
@@ -2164,7 +2334,7 @@ mod tests {
             pin_playback_id: BINDING.to_owned(),
         };
         assert_eq!(
-            resolve_pin_with(&state, work, resume, false, None, None, "", None)
+            resolve_pin_with(&state, work, resume, false, None, None, "test", "", None)
                 .await
                 .unwrap_err()
                 .status(),
@@ -3257,17 +3427,17 @@ mod tests {
         };
         // No provider deadline still has a hard, monotonic 30 second limit.
         let stages = &state.play_stages;
-        PlayStages::insert(&state, caller(), &mut response);
+        PlayStages::insert(&state, caller(), &mut response, None, None, Vec::new());
         let no_expiry = response.stage_id.take().unwrap();
         tokio::time::advance(STAGE_TTL).await;
         assert!(stages.take(&no_expiry, &caller()).is_err());
         response.primary.as_mut().unwrap().expires_at =
             Some(Utc::now() - chrono::Duration::seconds(1));
-        PlayStages::insert(&state, caller(), &mut response);
+        PlayStages::insert(&state, caller(), &mut response, None, None, Vec::new());
         assert!(response.stage_id.is_none());
         response.primary.as_mut().unwrap().expires_at =
             Some(Utc::now() + chrono::Duration::minutes(1));
-        PlayStages::insert(&state, caller(), &mut response);
+        PlayStages::insert(&state, caller(), &mut response, None, None, Vec::new());
         let id = response.stage_id.take().unwrap();
         for other in [
             StageCaller {
@@ -3299,6 +3469,9 @@ mod tests {
                     ..caller()
                 },
                 &mut response,
+                None,
+                None,
+                Vec::new(),
             );
         }
         assert_eq!(stages.entries.lock().unwrap().len(), STAGE_LIMIT);
@@ -3307,7 +3480,7 @@ mod tests {
         assert!(stages.entries.lock().unwrap().is_empty());
         response.primary.as_mut().unwrap().expires_at =
             Some(Utc::now() + chrono::Duration::seconds(2));
-        PlayStages::insert(&state, caller(), &mut response);
+        PlayStages::insert(&state, caller(), &mut response, None, None, Vec::new());
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(
             stages
@@ -3587,12 +3760,12 @@ mod tests {
                 tokio::time::sleep(self.delay).await;
                 Ok(VerifiedUrl {
                     identity: hit.identity(),
-                    url: ResolvedPinUrl {
+                    media: PinMedia::Direct(ResolvedPinUrl {
                         direct_url: self.url.into(),
                         provider_id: hit.pin.spec.provider_id.clone(),
                         headers: vec![("X-Fixture".into(), "synthetic".into())],
                         expires_at: Some(Utc::now() + chrono::Duration::minutes(1)),
-                    },
+                    }),
                     cleanup: None,
                 })
             })
@@ -3631,6 +3804,9 @@ mod tests {
             .await
             .ok()
             .unwrap();
+        let PinMedia::Direct(winner) = winner else {
+            panic!("expected direct winner");
+        };
         assert_eq!(winner.direct_url, mutating.url);
         assert!(fallback.is_none());
         assert_eq!(fast.calls.load(Ordering::Relaxed), 0);
@@ -3638,8 +3814,14 @@ mod tests {
             .await
             .ok()
             .unwrap();
+        let PinMedia::Direct(winner) = winner else {
+            panic!("expected direct winner");
+        };
+        let Some(PinMedia::Direct(fallback)) = fallback else {
+            panic!("expected direct fallback");
+        };
         assert_eq!(winner.direct_url, fast.url);
-        assert_eq!(fallback.unwrap().direct_url, slow.url);
+        assert_eq!(fallback.direct_url, slow.url);
     }
 
     #[tokio::test]
@@ -3727,6 +3909,7 @@ mod tests {
             true,
             Some("192.168.1.20".parse().unwrap()),
             Some("tv:tv-1"),
+            "tv:tv-1",
             &origin,
             Some(&mock),
         )
@@ -3734,6 +3917,7 @@ mod tests {
         .ok()
         .unwrap();
         let lease_id: Uuid = resolved
+            .response
             .lease_id
             .expect("single-IP pin resolve must commit a lease")
             .parse()

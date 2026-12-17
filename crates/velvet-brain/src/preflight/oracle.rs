@@ -753,7 +753,7 @@ fn make_memo_room(slots: &mut HashMap<ResolveKey, Slot>, key: &ResolveKey) -> bo
 enum ResolveStep {
     Busy,
     Ready(
-        ResolvedPlayback,
+        Box<ResolvedPlayback>,
         Option<velvet_plugins::CreatedTorrentGuard>,
     ),
     WaitCleanup(tokio::sync::watch::Receiver<bool>),
@@ -936,6 +936,37 @@ impl ResolveMemo {
             > + Send
             + 'static,
     {
+        self.resolve_guarded_live(key, |_| true, start).await
+    }
+
+    /// Like [`Self::resolve_guarded`], additionally requiring cached entries
+    /// (such as relayed debrid handles) to satisfy `is_live` before reuse.
+    pub async fn resolve_guarded_live<L, F, Fut>(
+        &self,
+        key: ResolveKey,
+        is_live: L,
+        start: F,
+    ) -> Result<
+        (
+            ResolvedPlayback,
+            Option<velvet_plugins::CreatedTorrentGuard>,
+        ),
+        String,
+    >
+    where
+        L: Fn(&ResolvedPlayback) -> bool,
+        F: FnOnce() -> Fut,
+        Fut: Future<
+                Output = Result<
+                    (
+                        ResolvedPlayback,
+                        Option<velvet_plugins::CreatedTorrentGuard>,
+                    ),
+                    String,
+                >,
+            > + Send
+            + 'static,
+    {
         use std::sync::atomic::Ordering;
         let mut start = Some(start);
         let (flight, _waiter) = loop {
@@ -943,16 +974,19 @@ impl ResolveMemo {
                 let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
                 match slots.get(&key) {
                     Some(Slot::Done(playback, at))
-                        if at.elapsed() < RESOLVE_REUSE && !link_expiring(playback) =>
+                        if at.elapsed() < RESOLVE_REUSE
+                            && !link_expiring(playback)
+                            && is_live(playback) =>
                     {
-                        ResolveStep::Ready(playback.clone(), None)
+                        ResolveStep::Ready(Box::new(playback.clone()), None)
                     }
                     Some(Slot::Pending(playback, at, weak, settled)) => {
                         if at.elapsed() < RESOLVE_REUSE
                             && !link_expiring(playback)
+                            && is_live(playback)
                             && let Some(guard) = weak.upgrade()
                         {
-                            ResolveStep::Ready(playback.clone(), Some(guard))
+                            ResolveStep::Ready(Box::new(playback.clone()), Some(guard))
                         } else if !*settled.borrow() {
                             ResolveStep::WaitCleanup(settled.clone())
                         } else {
@@ -989,7 +1023,7 @@ impl ResolveMemo {
             };
             match step {
                 ResolveStep::Busy => return Err("debrid resolve queue is full".into()),
-                ResolveStep::Ready(playback, guard) => return Ok((playback, guard)),
+                ResolveStep::Ready(playback, guard) => return Ok((*playback, guard)),
                 ResolveStep::WaitCleanup(mut rx) => {
                     let _ = rx.wait_for(|&done| done).await;
                 }

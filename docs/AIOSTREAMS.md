@@ -67,6 +67,7 @@ pins DNS answers to the configured scope. The host checks each hop.
 | Other same-origin redirect | Follow within the deadline and hop limit. |
 | AIOStreams engine, proxy or clip on another origin | Refuse. Check `BASE_URL` and the address used to install the addon. |
 | Different host with an eligible public HTTPS file | Return `AddonPlayback::Direct` after checking the host and URL for credential exposure. |
+| Validated TorBox CDN (`*.tb-cdn.*`) redirect with `?token=` | Probe once on Public scope (never following redirects) and return `AddonPlayback::Relay` so the `?token=` URL stays inside the plugin host. |
 | Seekable video at the configured origin | Return `AddonPlayback::Relay` with a hold on the file. |
 | Full response ignoring the range, a playlist, a document, invalid framing or a tiny file | Refuse the source. Seek and resume need exact byte ranges. |
 
@@ -241,10 +242,23 @@ the [upstream settings](https://aiostreams.org/configuration/environment-variabl
 
 ### 10. TorBox links
 
-The existing check for credential-like redirect parameters remains in
-place, including `token`. Do not assume a token is safe to hand to a TV.
-There is no special exception for TorBox links through AIOStreams. This
-doesn't change Velvet's separate TorBox provider plugin.
+TorBox's live `/v1/api/torrents/requestdl` endpoint returns CDN download URLs
+on `*.tb-cdn.*` (such as `https://nexus-XXX.cnam.tb-cdn.io/<path>?token=<api_key>`)
+carrying the account's TorBox API key in `?token=`. Those URLs are never safe to
+hand directly to a TV or phone.
+
+- **AIOStreams / addons:** Redirects to validated HTTPS port-443 TorBox CDN hosts
+  (`*.tb-cdn.{io,cx,pw,sh,st,to,earth}`) with a single `token` parameter and no
+  other credential exposure are probed once on `Public` scope (never inheriting
+  an addon's private-network opt-in) and relayed through Velvet Brain via
+  `AddonPlayback::Relay`. All other credential-bearing cross-origin redirects
+  (arbitrary hosts, other credential query parameters, or unrelated secrets) are
+  still refused with `LeaksSecret` without contacting the target.
+- **Direct TorBox plugin:** Sealed at the host/guest boundary so the Wasm guest
+  never sees the API key, probed on `Public` scope, and served through the same
+  signed Brain media relay.
+- **Bandwidth:** Relayed TorBox bytes flow through Velvet Brain, so remote
+  playback uses the home connection's upload capacity.
 
 ## Verification
 

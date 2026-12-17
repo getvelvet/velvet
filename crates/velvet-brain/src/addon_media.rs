@@ -640,7 +640,20 @@ impl AddonMedia {
         by: PlayBy<'_>,
         deadline: Instant,
     ) -> Result<StartedPlay, PlaybackError> {
-        let starting = self.begin(plugins, relay, hold, by)?;
+        self.play_with_lease(plugins, relay, hold, by, None, deadline)
+            .await
+    }
+
+    pub(crate) async fn play_with_lease(
+        self: &Arc<Self>,
+        plugins: &PluginHost,
+        relay: &AddonRelay,
+        hold: RelayHold,
+        by: PlayBy<'_>,
+        lease_id: Option<uuid::Uuid>,
+        deadline: Instant,
+    ) -> Result<StartedPlay, PlaybackError> {
+        let starting = self.begin(plugins, relay, hold, by, lease_id)?;
         let media = self.media_type(plugins, relay, deadline).await?;
         // Whatever the look said, a relay that ended while the play was
         // starting is not handed out: its URL would open nothing.
@@ -658,10 +671,11 @@ impl AddonMedia {
         relay: &AddonRelay,
         hold: RelayHold,
         by: PlayBy<'_>,
+        lease_id: Option<uuid::Uuid>,
     ) -> Result<StartingPlay<'_>, PlaybackError> {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|_| PlaybackError::Refused(Refusal::Failed))?;
-        let lease_id = uuid::Uuid::new_v4();
+        let lease_id = lease_id.unwrap_or_else(uuid::Uuid::new_v4);
         let now = self.tickets.now();
         let grant = AddonGrant {
             media: MediaType::Unknown,
@@ -702,7 +716,7 @@ impl AddonMedia {
     }
 
     /// Take the play `lease_id` out of the set, whoever asks.
-    fn end(&self, lease_id: uuid::Uuid) -> bool {
+    pub(crate) fn end(&self, lease_id: uuid::Uuid) -> bool {
         let play = self.plays().remove(lease_id);
         play.is_some()
     }
@@ -1020,7 +1034,7 @@ impl AddonMedia {
         let Some(want) = relay.span(first, last) else {
             return unsatisfiable(Some(total));
         };
-        let Some(permits) = limits.try_acquire_addon(relay.addon_id(), relay.id()) else {
+        let Some(permits) = limits.try_acquire_relay(relay) else {
             return sandbox_status(StatusCode::SERVICE_UNAVAILABLE);
         };
         let brain_stopping = shutdown.clone();

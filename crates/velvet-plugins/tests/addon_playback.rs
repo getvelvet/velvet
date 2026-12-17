@@ -444,7 +444,7 @@ async fn every_redirect_status_and_three_hops_end_at_the_file_which_is_never_fet
         let id = ticket(&host, &title, name).await;
         // The CDN host does not exist: any request to it would fail the play.
         let played = direct(host.resolve_playback(&id).await.unwrap());
-        assert_eq!(played.direct_url, CDN, "{name}");
+        assert_eq!(played.direct_url().unwrap(), CDN, "{name}");
         assert_eq!(
             played.filename.as_deref(),
             Some(format!("Fake.Film.{name}.mkv").as_str())
@@ -489,7 +489,9 @@ async fn a_clip_redirect_names_its_reason_is_never_fetched_and_costs_one_request
         );
         if reason != Refusal::RateLimited {
             assert_eq!(
-                direct(host.resolve_playback(&working).await.unwrap()).direct_url,
+                direct(host.resolve_playback(&working).await.unwrap())
+                    .direct_url()
+                    .unwrap(),
                 CDN,
                 "{clip}"
             );
@@ -807,11 +809,15 @@ async fn a_cached_target_is_checked_against_the_current_secrets_before_reuse() {
     let title = fresh_title();
     let id = ticket(&host, &title, "cdn").await;
     assert_eq!(
-        direct(host.resolve_playback(&id).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&id).await.unwrap())
+            .direct_url()
+            .unwrap(),
         target
     );
     assert_eq!(
-        direct(host.resolve_playback(&id).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&id).await.unwrap())
+            .direct_url()
+            .unwrap(),
         target
     );
     assert_eq!(
@@ -854,7 +860,9 @@ async fn an_addon_removed_and_added_back_with_the_same_url_revives_no_ticket() {
     let old = ticket(&host, &title, "cdn").await;
     let neighbour = ticket_of(&host, "two", &title, "cdn").await;
     assert_eq!(
-        direct(host.resolve_playback(&old).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&old).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
 
@@ -870,7 +878,9 @@ async fn an_addon_removed_and_added_back_with_the_same_url_revives_no_ticket() {
         ..MockAio::secret(ADDON_SENTINEL)
     }));
     assert_eq!(
-        direct(host.resolve_playback(&old).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&old).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
     assert_eq!(ticket(&host, &title, "cdn").await, old, "ids are stable");
@@ -892,7 +902,9 @@ async fn an_addon_removed_and_added_back_with_the_same_url_revives_no_ticket() {
     let reborn = ticket(&host, &title, "cdn").await;
     assert_ne!(reborn, old);
     assert_eq!(
-        direct(host.resolve_playback(&reborn).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&reborn).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
     assert_eq!(
@@ -912,7 +924,9 @@ async fn an_addon_removed_and_added_back_with_the_same_url_revives_no_ticket() {
     );
     // None of this touched the other addon.
     assert_eq!(
-        direct(host.resolve_playback(&neighbour).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&neighbour).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
 }
@@ -1010,7 +1024,7 @@ async fn plays_of_one_ticket_share_a_single_attempt_and_its_answer() {
     let cdn = ticket(&host, &title, "cdn").await;
     let answers = futures::future::join_all((0..6).map(|_| host.resolve_playback(&cdn))).await;
     for answer in answers {
-        assert_eq!(direct(answer.unwrap()).direct_url, CDN);
+        assert_eq!(direct(answer.unwrap()).direct_url().unwrap(), CDN);
     }
     assert_eq!(mock.asked(&title, "cdn"), 1);
 
@@ -1021,7 +1035,9 @@ async fn plays_of_one_ticket_share_a_single_attempt_and_its_answer() {
         tokio::time::timeout(Duration::from_millis(50), host.resolve_playback(&slow)).await;
     assert!(gave_up.is_err(), "still in flight");
     assert_eq!(
-        direct(host.resolve_playback(&slow).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&slow).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
     assert_eq!(mock.asked(&title, "slow"), 1);
@@ -1143,11 +1159,15 @@ async fn a_rate_limited_addon_cools_down_and_only_its_unresolved_links_wait() {
         // A link resolved before the limit still plays, and another addon
         // is not involved.
         assert_eq!(
-            direct(host.resolve_playback(&earlier).await.unwrap()).direct_url,
+            direct(host.resolve_playback(&earlier).await.unwrap())
+                .direct_url()
+                .unwrap(),
             CDN
         );
         assert_eq!(
-            direct(host.resolve_playback(&neighbour).await.unwrap()).direct_url,
+            direct(host.resolve_playback(&neighbour).await.unwrap())
+                .direct_url()
+                .unwrap(),
             CDN
         );
 
@@ -1160,7 +1180,9 @@ async fn a_rate_limited_addon_cools_down_and_only_its_unresolved_links_wait() {
         assert_eq!(mock.asked(&other_title, "cdn"), 0);
         tokio::time::advance(2 * SECOND).await;
         assert_eq!(
-            direct(host.resolve_playback(&waiting).await.unwrap()).direct_url,
+            direct(host.resolve_playback(&waiting).await.unwrap())
+                .direct_url()
+                .unwrap(),
             CDN,
             "{retry_after:?}: asked again after {cool_down} s"
         );
@@ -1209,19 +1231,25 @@ async fn a_third_failing_play_of_one_title_is_answered_without_asking_the_addon(
     tokio::time::advance(30 * SECOND).await;
     assert_eq!(gone(2).await.unwrap_err(), refused(Refusal::SourceGone));
     assert_eq!(
-        direct(host.resolve_playback(&earlier).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&earlier).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
     // Another title from this addon, and this title from another addon,
     // are not paused.
     let elsewhere = ticket(&host, &other_title, "cdn").await;
     assert_eq!(
-        direct(host.resolve_playback(&elsewhere).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&elsewhere).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
     let neighbour = ticket_of(&host, "two", &title, "cdn").await;
     assert_eq!(
-        direct(host.resolve_playback(&neighbour).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&neighbour).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
 
@@ -1241,7 +1269,9 @@ async fn a_third_failing_play_of_one_title_is_answered_without_asking_the_addon(
     // And once the second has left it too, the working source plays.
     tokio::time::advance(60 * SECOND).await;
     assert_eq!(
-        direct(host.resolve_playback(&cdn).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&cdn).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
 }
@@ -1291,7 +1321,9 @@ async fn a_timed_out_resolve_spends_the_budget_and_a_network_error_does_not() {
     assert_eq!(mock.asked(&title, "down1"), 2, "asked again each time");
     let cdn = ticket(&host, &title, "cdn").await;
     assert_eq!(
-        direct(host.resolve_playback(&cdn).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&cdn).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
 }
@@ -1355,8 +1387,278 @@ async fn a_play_queued_behind_a_rate_limit_is_answered_without_asking_the_addon(
     // the cool-down ends.
     tokio::time::advance(Duration::from_secs(31)).await;
     assert_eq!(
-        direct(host.resolve_playback(&ids[slots]).await.unwrap()).direct_url,
+        direct(host.resolve_playback(&ids[slots]).await.unwrap())
+            .direct_url()
+            .unwrap(),
         CDN
     );
     assert_eq!(mock.asked(&queued_title, "cdn"), 1);
+}
+
+#[tokio::test]
+async fn torbox_cdn_redirect_is_relayed_with_and_without_configured_torbox_secret() {
+    use futures::StreamExt;
+    use velvet_plugins::{ByteStream, SelfServedKind, StreamError, StreamRequest, StreamResponse};
+
+    const TB_KEY: &str = "tb-live-secret-0123456789abcdef";
+    const RD_KEY: &str = "rd-other-secret-0123456789abcdef";
+    const SIZE: u64 = 20 * 1024 * 1024;
+    let tb_url =
+        format!("https://nexus-042.cnam.tb-cdn.io/dld/abc123/Fake.Film.mkv?token={TB_KEY}");
+    let rd_smuggle =
+        format!("https://nexus-042.cnam.tb-cdn.io/dld/abc123/Fake.Film.mkv?token={RD_KEY}");
+    let path_leak = format!("https://nexus-042.cnam.tb-cdn.io/{RD_KEY}/Fake.Film.mkv?token=opaque");
+    let non_tb = "https://cdn.other-host.example/dld/abc123/Fake.Film.mkv?token=opaque";
+    let tb_redirect_chain =
+        format!("https://nexus-099.cnam.tb-cdn.io/dld/redirect/Fake.Film.mkv?token={TB_KEY}");
+
+    #[derive(Clone)]
+    struct TorBoxAddonTransport {
+        tb_url: String,
+        rd_smuggle: String,
+        path_leak: String,
+        non_tb: String,
+        tb_redirect_chain: String,
+        cdn_hits: Arc<AtomicUsize>,
+    }
+
+    impl HttpTransport for TorBoxAddonTransport {
+        fn send(
+            &self,
+            req: OutboundRequest,
+        ) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+            let url = req.url.clone();
+            let this = self.clone();
+            Box::pin(async move {
+                if url.host_str() == Some("aio.example.com") {
+                    if let Some(imdb) = url
+                        .path()
+                        .split("/stream/movie/")
+                        .nth(1)
+                        .and_then(|s| s.strip_suffix(".json"))
+                    {
+                        let streams: Vec<_> = [
+                            "tb",
+                            "rd_smuggle",
+                            "path_leak",
+                            "non_tb",
+                            "tb_redir",
+                        ]
+                        .into_iter()
+                        .map(|name| {
+                            json!({
+                                "name": "[TB+] AIO\n2160p",
+                                "description": format!("📄 Fake.Film.{name}.mkv\n💾 20 MB"),
+                                "url": format!("{MOCK_BASE}/{ADDON_SENTINEL}/play/{imdb}/{name}"),
+                            })
+                        })
+                        .collect();
+                        return Ok(OutboundResponse {
+                            status: 200,
+                            headers: vec![("content-type".into(), "application/json".into())],
+                            body: json!({ "streams": streams }).to_string().into_bytes(),
+                        });
+                    }
+                    let loc = match url.path().rsplit('/').next().unwrap_or("") {
+                        "tb" => &this.tb_url,
+                        "rd_smuggle" => &this.rd_smuggle,
+                        "path_leak" => &this.path_leak,
+                        "non_tb" => &this.non_tb,
+                        "tb_redir" => &this.tb_redirect_chain,
+                        _ => {
+                            return Ok(OutboundResponse {
+                                status: 404,
+                                headers: vec![],
+                                body: vec![],
+                            });
+                        }
+                    };
+                    return Ok(OutboundResponse {
+                        status: 302,
+                        headers: vec![("location".into(), loc.clone())],
+                        body: Vec::new(),
+                    });
+                }
+                this.cdn_hits.fetch_add(1, Ordering::Relaxed);
+                if url.as_str() == this.tb_redirect_chain {
+                    return Ok(OutboundResponse {
+                        status: 302,
+                        headers: vec![("location".into(), this.tb_url.clone())],
+                        body: Vec::new(),
+                    });
+                }
+                if url.as_str() == this.tb_url {
+                    return Ok(OutboundResponse {
+                        status: 206,
+                        headers: vec![
+                            ("content-type".into(), "video/x-matroska".into()),
+                            ("content-range".into(), format!("bytes 0-0/{SIZE}")),
+                            ("etag".into(), "\"tb-v1\"".into()),
+                        ],
+                        body: vec![0x1A],
+                    });
+                }
+                Ok(OutboundResponse {
+                    status: 404,
+                    headers: vec![],
+                    body: vec![],
+                })
+            })
+        }
+
+        fn open_stream(
+            &self,
+            req: StreamRequest,
+        ) -> BoxFuture<'static, Result<StreamResponse, StreamError>> {
+            let expected = self.tb_url.clone();
+            Box::pin(async move {
+                if req.url.as_str() != expected {
+                    return Err(StreamError::Blocked);
+                }
+                assert!(
+                    req.pin.is_none(),
+                    "public CDN stream must not use a LAN pin"
+                );
+                let range = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("bytes=0-15");
+                let (first, last) = range
+                    .strip_prefix("bytes=")
+                    .and_then(|s| s.split_once('-'))
+                    .map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap()))
+                    .unwrap();
+                let len = (last - first + 1) as usize;
+                let payload = vec![0x5Au8; len];
+                Ok(StreamResponse {
+                    status: 206,
+                    headers: vec![
+                        ("content-type".into(), "video/x-matroska".into()),
+                        (
+                            "content-range".into(),
+                            format!("bytes {first}-{last}/{SIZE}"),
+                        ),
+                        ("content-length".into(), len.to_string()),
+                        ("etag".into(), "\"tb-v1\"".into()),
+                    ],
+                    body: ByteStream::new(futures::stream::iter(vec![Ok(payload.into())])),
+                    peer: None,
+                })
+            })
+        }
+    }
+
+    // Exercise BOTH: TorBox absent from secrets.toml (Issue #82 case 2) AND TorBox present.
+    for with_torbox_secret in [false, true] {
+        let dir = empty_plugin_dir();
+        let transport = TorBoxAddonTransport {
+            tb_url: tb_url.clone(),
+            rd_smuggle: rd_smuggle.clone(),
+            path_leak: path_leak.clone(),
+            non_tb: non_tb.to_string(),
+            tb_redirect_chain: tb_redirect_chain.clone(),
+            cdn_hits: Arc::default(),
+        };
+        let mut secrets = SecretConfig {
+            realdebrid_api_key: Some(RD_KEY.into()),
+            ..with_addon("aio", MockAio::secret(ADDON_SENTINEL))
+        };
+        if with_torbox_secret {
+            secrets.extra_slots.insert("torbox".into(), TB_KEY.into());
+        }
+        let host = PluginHost::load_from_dir_with_transport(
+            &dir.0,
+            secrets.clone(),
+            Arc::new(transport.clone()),
+        )
+        .await
+        .unwrap();
+        // Scrape a fresh title per case so per-title failure budget (2 per title)
+        // does not short-circuit subsequent assertions with RetryPaused.
+        let ticket_for = |tag: &'static str| {
+            let host = host.clone();
+            async move {
+                let title = fresh_title();
+                let streams = host
+                    .scrape_all(
+                        &ExternalIds {
+                            imdb: Some(title),
+                            ..Default::default()
+                        },
+                        MediaKind::Movie,
+                        "Fake",
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                streams
+                    .iter()
+                    .find(|s| s.filename.as_deref().is_some_and(|f| f.contains(tag)))
+                    .expect(tag)
+                    .id
+                    .clone()
+            }
+        };
+
+        // 1. Negative checks MUST fail with LeaksSecret WITHOUT touching any CDN.
+        for bad in ["rd_smuggle", "path_leak", "non_tb"] {
+            let err = host
+                .resolve_playback(&ticket_for(bad).await)
+                .await
+                .unwrap_err();
+            assert_eq!(err, PlaybackError::LeaksSecret, "case {bad}");
+            assert!(!format!("{err} {err:?}").contains(RD_KEY));
+            assert!(!format!("{err} {err:?}").contains(TB_KEY));
+        }
+        assert_eq!(
+            transport.cdn_hits.load(Ordering::Relaxed),
+            0,
+            "refused redirects must never be contacted"
+        );
+
+        // 2. CDN returning a second redirect is refused (no redirect chaining).
+        assert_eq!(
+            host.resolve_playback(&ticket_for("tb_redir").await)
+                .await
+                .unwrap_err(),
+            PlaybackError::UnsafeTarget
+        );
+
+        // 3. Valid TorBox CDN redirect resolves to a protected relay and streams bytes.
+        let AddonPlayback::Relay(relay, _hold) = host
+            .resolve_playback(&ticket_for("tb.").await)
+            .await
+            .unwrap()
+        else {
+            panic!("TorBox CDN redirect must be relayed, never Direct");
+        };
+        assert_eq!(relay.kind(), SelfServedKind::Cdn);
+        assert_eq!(relay.size().get(), SIZE);
+        let dbg = format!("{relay:?}");
+        assert!(!dbg.contains(TB_KEY) && !dbg.contains("tb-cdn.io"), "{dbg}");
+
+        let span = relay.span(0, 63).unwrap();
+        let mut opened = host
+            .open_relay(
+                &relay,
+                span,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = opened.body.next().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got, vec![0x5Au8; 64]);
+
+        // 4. If TB_KEY later becomes a non-TorBox secret, the relay is retired immediately.
+        let mut rotated = secrets;
+        rotated.realdebrid_api_key = Some(TB_KEY.into());
+        host.update_secrets(rotated);
+        assert!(!host.relay_is_live(&relay));
+    }
 }

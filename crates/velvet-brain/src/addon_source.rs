@@ -194,7 +194,7 @@ impl AddonSources {
         let Some((span, want)) = asked else {
             return unsatisfiable(Some(total));
         };
-        let Some(permits) = self.limits.try_acquire_addon(relay.addon_id(), relay.id()) else {
+        let Some(permits) = self.limits.try_acquire_relay(relay) else {
             return sandbox_status(StatusCode::SERVICE_UNAVAILABLE);
         };
         // A browser or an external player that takes nothing for two
