@@ -144,7 +144,7 @@ jobs:
             changed=""
             if [[ "$EVENT_NAME" == "pull_request" ]]; then
               if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-                changed="$(git diff --name-only HEAD^1 HEAD)"
+                changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
               else
                 full_fallback=1
               fi
@@ -168,6 +168,10 @@ jobs:
             if [[ "$full_fallback" == "1" ]]; then
               echo "Diff base unavailable; enabling all Tier 1 lanes."
               run_rust=true
+              if [[ "$EVENT_NAME" == "pull_request" ]]; then
+                run_windows=true
+                run_macos=true
+              fi
               run_zig=true
               run_android=true
             else
@@ -175,7 +179,12 @@ jobs:
               printf '  %s\n' $changed
               while IFS= read -r f; do
                 [[ -z "$f" ]] && continue
-                # Pure documentation files are validated by contracts-and-web only.
+                # Use native runners for Rust and build changes on PRs.
+                if [[ "$EVENT_NAME" == "pull_request" && "$f" =~ ^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|scripts/|plugins/build[^/]*\.sh$|\.github/(workflows/|actions/)) ]]; then
+                  run_windows=true
+                  run_macos=true
+                fi
+                # Other documentation files are validated by contracts-and-web only.
                 [[ "$f" == *.md ]] && continue
                 if [[ "$f" =~ ^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|wit/|plugins/|web-remote/|testdata/|assets/|\.github/(workflows/ci\.yml|actions/)) ]]; then
                   run_rust=true

@@ -6,7 +6,24 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-if git ls-files | grep -iE '(^|/)(secrets\.toml|admin\.token|tv-pairing-code|first-run-setup\.url|brain-identity\.pk8|brain-trust\.json|\.env(\..*)?|.*\.local\.toml|.*\.db|.*\.(jks|keystore|p12|p8|pfx|pem|key|pk8|mobileprovision)(\.(b64|base64))?)$'; then
+# Share basename globs with the Claude Read deny contract.
+sensitive=(
+  secrets.toml admin.token tv-pairing-code first-run-setup.url brain-trust.json
+  .env '.env.*' '*.local.toml' '*.db' '*.db-wal' '*.db-shm' '*.db-journal'
+  '*.'{jks,keystore,p12,p8,pfx,pem,key,pk8,mobileprovision}{,.b64,.base64}
+)
+if [[ "${1:-}" == --print-globs ]]; then
+  printf '%s\n' "${sensitive[@]}"
+  exit 0
+fi
+
+paths=()
+for glob in "${sensitive[@]}"; do
+  paths+=(":(icase,glob)**/$glob")
+done
+tracked="$(git ls-files -- "${paths[@]}")"
+if [[ -n "$tracked" ]]; then
+  printf '%s\n' "$tracked"
   echo "::error::Secret, database, or signing material must not be tracked in git" >&2
   exit 1
 fi
