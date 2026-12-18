@@ -3,6 +3,7 @@
     "deny": [
       "Read(//**/secrets.toml)",
       "Read(//**/admin.token)",
+      "Read(//**/mcp.token)",
       "Read(//**/tv-pairing-code)",
       "Read(//**/first-run-setup.url)",
       "Read(//**/brain-trust.json)",
@@ -42,6 +43,7 @@
       "Read(//**/*.mobileprovision.base64)",
       "Read(**/secrets.toml)",
       "Read(**/admin.token)",
+      "Read(**/mcp.token)",
       "Read(**/tv-pairing-code)",
       "Read(**/first-run-setup.url)",
       "Read(**/brain-trust.json)",

@@ -230,6 +230,22 @@ def parse_cargo_lock() -> tuple[list[tuple[str, str]], dict[tuple[str, str], lis
 
 def check_mit_boundary(deps_map: dict[tuple[str, str], list[str]], crate_licenses: dict[tuple[str, str], str]) -> None:
     """Verify velvet-proto has zero AGPL/workspace deps and only permissive MIT-compatible deps."""
+    proto_manifest = ROOT / "crates/velvet-proto/Cargo.toml"
+    try:
+        proto_package = tomllib.loads(proto_manifest.read_text(encoding="utf-8"))["package"]
+    except (OSError, tomllib.TOMLDecodeError, KeyError) as exc:
+        raise AssertionError(f"MIT boundary violation: cannot read [package] from {proto_manifest}: {exc}") from exc
+    if proto_package.get("license") != "MIT":
+        raise AssertionError(
+            f"MIT boundary violation: {proto_manifest.relative_to(ROOT)} must declare package.license = \"MIT\" "
+            f"(found {proto_package.get('license')!r}); the wire protocol crate stays MIT, not the workspace AGPL-3.0-only"
+        )
+    if "license-file" in proto_package:
+        raise AssertionError(
+            f"MIT boundary violation: {proto_manifest.relative_to(ROOT)} must not set package.license-file; "
+            "declare the SPDX expression package.license = \"MIT\" instead"
+        )
+
     proto_keys = [k for k in deps_map if k[0] == "velvet-proto"]
     assert proto_keys, "velvet-proto not found in Cargo.lock"
 

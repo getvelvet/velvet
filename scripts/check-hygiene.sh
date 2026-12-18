@@ -8,7 +8,7 @@ cd "$ROOT"
 
 # Share basename globs with the Claude Read deny contract.
 sensitive=(
-  secrets.toml admin.token tv-pairing-code first-run-setup.url brain-trust.json
+  secrets.toml admin.token mcp.token tv-pairing-code first-run-setup.url brain-trust.json
   .env '.env.*' '*.local.toml' '*.db' '*.db-wal' '*.db-shm' '*.db-journal'
   '*.'{jks,keystore,p12,p8,pfx,pem,key,pk8,mobileprovision}{,.b64,.base64}
 )

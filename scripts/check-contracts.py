@@ -918,39 +918,10 @@ def check_linux_abi_and_packaging_contract() -> None:
     print(f"  [ok] Linux glibc {glibc_floor} floor, canonical tag regex parity, Homebrew/Scoop tap guards, and packaging manifest parity verified")
 
 
-def check_proto_licenses() -> None:
-    # Review whole SPDX expressions. Unknown licenses and new combinations fail closed.
-    allowed = {
-        "MIT", "Apache-2.0", "MIT OR Apache-2.0", "Apache-2.0 OR MIT",
-        "Unlicense OR MIT", "(MIT OR Apache-2.0) AND Unicode-3.0",
-    }
-    metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--all-features", "--format-version", "1"],
-        cwd=ROOT,
-    ))
-    packages = {p["id"]: p for p in metadata["packages"]}
-    edges = {n["id"]: n["dependencies"] for n in metadata["resolve"]["nodes"]}
-    roots = [i for i in metadata["workspace_members"] if packages[i]["name"] == "velvet-proto"]
-    if len(roots) != 1 or packages[roots[0]]["license"] != "MIT":
-        raise AssertionError("Expected one MIT-licensed velvet-proto workspace member")
-    pending = roots.copy()
-    seen = set()
-    while pending:
-        current = pending.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        package = packages[current]
-        if package["license"] not in allowed:
-            raise AssertionError(
-                f"velvet-proto dependency {package['name']} {package['version']} has "
-                f"unapproved license {package['license']!r}. Only reviewed permissive licenses are allowed."
-            )
-        pending.extend(edges[current])
-    print(f"  [ok] velvet-proto license boundary ({len(seen)} resolved crates)")
-
-
 def check_claude_denies() -> None:
+    # `.claude/settings.json` Read() denies are a case-sensitive agent guardrail that
+    # complements, not replaces, the case-insensitive tracked-file gate in
+    # scripts/check-hygiene.sh. Both share the hygiene basename globs printed below.
     globs = subprocess.check_output(
         ["bash", "scripts/check-hygiene.sh", "--print-globs"], cwd=ROOT, text=True,
     ).splitlines()
@@ -973,7 +944,6 @@ def main() -> int:
         check_jni_parity([pathlib.Path(p) for p in args.so])
         return 0
     check_jni_parity([pathlib.Path(p) for p in args.so])
-    check_proto_licenses()
     check_claude_denies()
     check_enum_parity()
     check_caption_enum_parity()

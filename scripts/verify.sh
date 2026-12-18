@@ -8,7 +8,8 @@
 #                                 plugin build + strict Wasm host tests,
 #                                 full Android Robolectric, Android ABI + nm -D)
 #   ./scripts/verify.sh --cross   Clippy for installed rustup targets (Windows GNU,
-#                                 macOS arm64). Zig cc supports cross-compilation.
+#                                 macOS arm64). Requires `zig` on PATH to
+#                                 cross-compile turso/velvet-ranker C code.
 #                                 Native CI covers Windows MSVC and runs OS tests.
 #   ./scripts/verify.sh --provider-pack  Test against a companion provider-pack checkout
 #                                        (uses VELVET_PROVIDER_PACK_DIR or ../provider-pack)
@@ -147,7 +148,6 @@ run_cross_clippy() {
     echo "  Install targets: rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin" >&2
     return 1
   fi
-  export VELVET_SKIP_PLUGINS=1
   local installed xcc="$ROOT/target/xcc"
   installed="$(rustup target list --installed)"
   mkdir -p "$xcc"
