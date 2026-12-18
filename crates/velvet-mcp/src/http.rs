@@ -11,6 +11,10 @@
 //! - Every `/mcp` response carries `Cache-Control: no-store` and no permissive CORS headers.
 //! - Connections are bounded, header/body/request reads are time-bounded, and graceful
 //!   shutdown severs stalled clients after its drain grace expires.
+//! - Closing a connection is a bounded RFC 9112 §9.6 lingering close: FIN first, then
+//!   unread request bytes are discarded (never buffered) for at most [`LINGER_TIMEOUT`] /
+//!   [`LINGER_MAX_BYTES`], so early 413/408 responses reach clients that are still
+//!   transmitting instead of being destroyed by a TCP RST (Windows `WSAECONNABORTED`).
 
 use crate::{HttpProtocolVersion, McpConfig, McpServer, RpcOutcome, is_loopback};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -35,7 +39,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context as TaskContext, Poll},
+    task::{Context as TaskContext, Poll, ready},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
@@ -52,6 +56,14 @@ pub const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MIN_MCP_TOKEN_LEN: usize = 32;
 pub const MAX_MCP_TOKEN_LEN: usize = 1024;
 pub const MAX_MCP_TOKEN_FILE_BYTES: u64 = 4096;
+
+/// Upper bound on how long a closing connection keeps discarding unread request bytes
+/// after sending FIN. Fixed from the moment of shutdown; trickled bytes never extend it.
+const LINGER_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on unread request bytes discarded during a lingering close: enough to
+/// absorb an oversized body rejected from its `Content-Length` header plus socket buffers.
+const LINGER_MAX_BYTES: usize = 2 * MAX_HTTP_BODY_BYTES;
+const LINGER_SCRATCH_BYTES: usize = 8 * 1024;
 
 const DEFAULT_MAX_CONNECTIONS: usize = 128;
 const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 64;
@@ -563,6 +575,19 @@ struct ManagedStream {
     seen_generation: u64,
     phase: IdlePhase,
     deadline: Option<Pin<Box<Sleep>>>,
+    /// Set once the write half has been shut down; drives the bounded lingering close.
+    linger: Option<Linger>,
+}
+
+/// Bounded lingering-close state (RFC 9112 §9.6). Closing a TCP socket that still has
+/// unread request bytes makes the kernel send RST instead of FIN; Windows Winsock then
+/// discards the already-received response and reports `WSAECONNABORTED` (10053), so an
+/// early 413/408 would never reach a client that is still uploading. After FIN, discard
+/// (never buffer) incoming bytes until the client closes, the byte budget is spent, the
+/// fixed deadline passes, or the server severs connections for shutdown.
+struct Linger {
+    deadline: Pin<Box<Sleep>>,
+    remaining: usize,
 }
 
 fn cut_future(sever: &watch::Receiver<bool>) -> Cut {
@@ -601,6 +626,40 @@ impl ManagedStream {
             seen_generation: 0,
             phase: IdlePhase::ReadingHeaders,
             deadline: Some(Box::pin(tokio::time::sleep(header_read_timeout))),
+            linger: None,
+        }
+    }
+
+    /// Discard unread request bytes after FIN until EOF/error, budget, deadline, or sever.
+    fn poll_linger(&mut self, cx: &mut TaskContext<'_>) -> Poll<()> {
+        if self.is_severed(false, cx) {
+            return Poll::Ready(());
+        }
+        let Self { io, linger, .. } = self;
+        let Some(linger) = linger.as_mut() else {
+            return Poll::Ready(());
+        };
+        if linger.remaining == 0 || linger.deadline.as_mut().poll(cx).is_ready() {
+            linger.remaining = 0;
+            return Poll::Ready(());
+        }
+        let mut scratch = [0u8; LINGER_SCRATCH_BYTES];
+        loop {
+            let mut buf = ReadBuf::new(&mut scratch);
+            match Pin::new(&mut *io).poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
+                    linger.remaining = linger.remaining.saturating_sub(buf.filled().len());
+                    if linger.remaining == 0 {
+                        return Poll::Ready(());
+                    }
+                }
+                // Clean EOF from the client, or the connection is already gone.
+                Poll::Ready(_) => {
+                    linger.remaining = 0;
+                    return Poll::Ready(());
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
     }
 
@@ -742,7 +801,14 @@ impl AsyncWrite for ManagedStream {
         if this.severed {
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut this.io).poll_shutdown(cx)
+        if this.linger.is_none() {
+            ready!(Pin::new(&mut this.io).poll_shutdown(cx))?;
+            this.linger = Some(Linger {
+                deadline: Box::pin(tokio::time::sleep(LINGER_TIMEOUT)),
+                remaining: LINGER_MAX_BYTES,
+            });
+        }
+        this.poll_linger(cx).map(Ok)
     }
 }
 

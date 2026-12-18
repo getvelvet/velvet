@@ -919,20 +919,46 @@ async fn chunked_oversized_body_body_timeout_concurrency_503_and_slowloris_shutd
         stream.write_all(header.as_bytes()).await.unwrap();
         let chunk_payload = vec![b' '; 1024 * 1024];
         let chunk_hdr = format!("{:x}\r\n", chunk_payload.len());
+        // The server answers 413 at the 8 MiB mark while this client is still
+        // transmitting. RFC 9112 §9.6 lingering close must keep accepting (and
+        // discarding) the tail so every write succeeds: closing with unread bytes
+        // makes the kernel send RST, which Windows Winsock surfaces as
+        // WSAECONNABORTED (10053) and which discards the already-received 413.
         for _ in 0..9 {
-            if stream.write_all(chunk_hdr.as_bytes()).await.is_err()
-                || stream.write_all(&chunk_payload).await.is_err()
-                || stream.write_all(b"\r\n").await.is_err()
-            {
-                break;
-            }
+            stream.write_all(chunk_hdr.as_bytes()).await.unwrap();
+            stream.write_all(&chunk_payload).await.unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
         }
-        let mut resp = vec![0u8; 512];
-        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut resp))
+        stream.write_all(b"0\r\n\r\n").await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp))
             .await
-            .unwrap()
-            .unwrap();
-        let head = String::from_utf8_lossy(&resp[..n]);
+            .expect("413 must be followed by a clean FIN within the linger window")
+            .expect("413 must not be followed by a connection reset");
+        let head = String::from_utf8_lossy(&resp);
+        assert!(
+            head.starts_with("HTTP/1.1 413"),
+            "expected 413, got: {head}"
+        );
+    }
+
+    // 1b. Oversized Content-Length is rejected from headers before any body byte is read;
+    // a client that streams the whole body anyway (as reqwest/hyper do) must still be able
+    // to finish writing and then read the 413 followed by a clean FIN.
+    {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let body_len = MAX_HTTP_BODY_BYTES + 16;
+        let header = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {MCP_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\n\r\n"
+        );
+        stream.write_all(header.as_bytes()).await.unwrap();
+        stream.write_all(&vec![b' '; body_len]).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp))
+            .await
+            .expect("413 must be followed by a clean FIN within the linger window")
+            .expect("413 must not be followed by a connection reset");
+        let head = String::from_utf8_lossy(&resp);
         assert!(
             head.starts_with("HTTP/1.1 413"),
             "expected 413, got: {head}"
