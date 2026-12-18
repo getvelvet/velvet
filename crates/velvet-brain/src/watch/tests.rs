@@ -685,6 +685,9 @@ impl Fake {
 }
 
 /// Writes an event playlist (and its first segment) into the generation, then idles.
+/// `event_playlist` serves the playlist as soon as it is non-empty, so it is one builtin
+/// `printf` (a single small `write`): never seen half-written, and no extra process keeps
+/// the child alive after it lands (variants below swap the idle for an immediate exit).
 #[cfg(unix)]
 const EVENT_FFMPEG: &str = r#"for last; do :; done
 d=$(dirname "$last")
@@ -1113,7 +1116,10 @@ async fn an_exited_event_generation_only_serves_a_finished_playlist() {
     rig.service.shutdown().await;
     let _ = std::fs::remove_dir_all(&rig.data);
 
-    let script = EVENT_FFMPEG.replace("exec sleep 30", r#"printf '#EXT-X-ENDLIST\n' >> "$last""#);
+    // ENDLIST rides in the same single write: a later `>>` append races the playlist read.
+    let script = EVENT_FFMPEG
+        .replace(r#"0.m4s\n' >"#, r#"0.m4s\n#EXT-X-ENDLIST\n' >"#)
+        .replace("exec sleep 30", "exit 0");
     let rig = fake("finished-event", &script);
     let session = rig.session(PlaylistKind::Event, 0.0);
     let (_, raw) = rig.service.event_playlist(&session).await.unwrap();
@@ -2856,7 +2862,9 @@ async fn event_remux_paces_lead_prunes_behind_and_bounds_scratch() {
                 printf 'seg-%d' "$i" > "$out/$i.m4s"
                 printf '#EXTINF:20.000,\n%d.m4s\n' "$i"
             done
-        } > "$out/index.m3u8"
+        } > "$out/index.m3u8.tmp"
+        # Many writes: publish by rename (like ffmpeg's `-hls_flags temp_file`), never half-read.
+        mv "$out/index.m3u8.tmp" "$out/index.m3u8"
         sleep 30
         "#,
     );
