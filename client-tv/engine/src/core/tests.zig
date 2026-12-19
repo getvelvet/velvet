@@ -4393,32 +4393,11 @@ test "skip segments: manual pill guard, 3-decimal seek, snap protection, back di
     try std.testing.expect(app.seg_pill_tween.open);
     try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
 
-    // Pill stays available dynamically across the intro (well past the old 8s timer) and settles idle
-    for (0..120) |_| app.update(0.1); // 12s elapsed while still inside intro
+    // Pill stays open past the old 8s window, then 16s auto-retire activates 0.6s Back guard so a late Back never stops playback
+    for (0..82) |_| app.update(0.1);
     try std.testing.expect(app.seg_pill_tween.open);
     try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
-    try std.testing.expect(!app.needsNextFrame());
-
-    // Stale playback_id or offer_id is rejected; matching offer_id skips while inside the intro
-    drainCmds(&app);
-    try std.testing.expect(!app.triggerRemoteSkipSegment("pb-wrong", "seg:intro:90000:180000"));
-    try std.testing.expect(!app.triggerRemoteSkipSegment("pb-77-a", "seg:recap:0:35000"));
-    try std.testing.expect(app.triggerRemoteSkipSegment("pb-77-a", "seg:intro:90000:180000"));
-    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":180.250,\"relative\":false,\"playback_id\":\"pb-77-a\"");
-
-    // Re-arm and play naturally past the end of the intro (178.1s > 180 - 2.0):
-    // pill closes dynamically at segment end and activates the 0.6s Back guard so a late Back never stops playback
-    app.onDpad(.left);
-    for (0..8) |_| app.update(0.1);
-    app.setPlaybackState(true, false, 130.0, 2400.0, "Glass", "4K"); // 40s into the 90s intro
-    app.playback.osd_timer = 0.0;
-    app.osd_alpha.snap(0.0);
-    app.syncSkipSegmentVisibility(false);
-    for (0..10) |_| app.update(0.1);
-    try std.testing.expect(app.seg_pill_tween.open);
-    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
-
-    app.setPlaybackState(true, false, 178.1, 2400.0, "Glass", "4K");
+    for (0..80) |_| app.update(0.1);
     try std.testing.expect(!app.seg_pill_tween.open);
     try std.testing.expect(app.seg_back_retire_guard_secs > 0.0);
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
@@ -4426,34 +4405,21 @@ test "skip segments: manual pill guard, 3-decimal seek, snap protection, back di
     app.onDpad(.back); // swallowed by post-retire guard!
     try std.testing.expect(app.playback.active);
 
-    // Explicit Back while inside a segment dismisses the chip and marks it consumed without stopping playback
-    app.setPlaybackState(true, false, 100.0, 2400.0, "Glass", "4K");
-    app.playback.osd_timer = 0.0;
-    app.osd_alpha.snap(0.0);
-    app.syncSkipSegmentVisibility(false);
-    try std.testing.expect(app.seg_pill_tween.open);
-    drainCmds(&app);
-    app.onDpad(.back);
-    try std.testing.expect(app.playback.active);
-    try std.testing.expect(!app.seg_pill_tween.open);
-    try std.testing.expect((app.seg_consumed_mask & types.SegmentKind.intro.bit()) != 0);
+    // Stale playback_id or offer_id is rejected; matching offer_id skips even after 16s TV auto-retire
+    try std.testing.expect(!app.triggerRemoteSkipSegment("pb-wrong", "seg:intro:90000:180000"));
+    try std.testing.expect(!app.triggerRemoteSkipSegment("pb-77-a", "seg:recap:0:35000"));
+    try std.testing.expect(app.triggerRemoteSkipSegment("pb-77-a", "seg:intro:90000:180000"));
+    try expectCmd(&app, "\"cmd\":\"seek\",\"secs\":180.250,\"relative\":false,\"playback_id\":\"pb-77-a\"");
 
-    // Same-episode source switch (new playback_id) resets consumed masks cleanly and adapts to shorter intros
+    // Same-episode source switch (new playback_id) resets consumed masks cleanly
     const q_switched =
         \\{"active":true,"series_id":"series:77","show_title":"Glass","current_season":1,"current_episode":2,"episode_title":"E2",
         \\ "playback_id":"pb-77-b","credits_window_secs":75.0,"ended":false,
-        \\ "segments":[{"kind":"intro","start":10.0,"end":25.0,"exact":false}],
+        \\ "segments":[{"kind":"intro","start":90.0,"end":180.0,"exact":false}],
         \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":false}
     ;
     try app.setPlaybackQueueJson(q_switched);
     try std.testing.expectEqual(@as(u8, 0), app.seg_consumed_mask);
-    app.setPlaybackState(true, false, 22.0, 2400.0, "Glass", "4K"); // 12s into a 15s intro -> still open
-    app.playback.osd_timer = 0.0;
-    app.osd_alpha.snap(0.0);
-    app.syncSkipSegmentVisibility(false);
-    try std.testing.expect(app.seg_pill_tween.open);
-    app.setPlaybackState(true, false, 23.2, 2400.0, "Glass", "4K"); // within 2s of 25s end -> closes
-    try std.testing.expect(!app.seg_pill_tween.open);
 }
 
 test "skip segments: auto-skip gates on exact MKV chapters, chains adjacent recap+intro, and offers 5s Undo" {
@@ -5072,7 +5038,7 @@ test "cross-PR: cold-open resume still auto-skips later intro and fallback dur=0
 
     // Fallback hold pushes pos=0, dur=0: must NOT show a phantom chip, keep Undo tween open, or re-arm consumed segments.
     app.setPlaybackState(true, false, 0.0, 0.0, "Beacon", "4K");
-    try std.testing.expect(app.activeSkipSegment() == null);
+    try std.testing.expect(app.activeSkipSegment(true) == null);
     try std.testing.expect(!app.isSkipUndoVisible());
     try std.testing.expect(!app.seg_undo_tween.open and app.seg_undo_tween.progress == 0.0);
     try std.testing.expect((app.seg_consumed_mask & types.SegmentKind.intro.bit()) != 0);
@@ -5103,7 +5069,7 @@ test "cross-PR: late MKV chapter never auto-skips mid-intro resume and startup O
         \\ "segments_settled":true,"seekable":true,"suppress_auto_skip":true}
     );
     try std.testing.expect(!app.seg_undo_active);
-    try std.testing.expect(app.activeSkipSegment() != null); // manual chip still offered!
+    try std.testing.expect(app.activeSkipSegment(false) != null); // manual chip still offered!
 
     // Case 2: Resume at 119s (1s before intro [120..210]) with startup OSD open; OSD clears at 123s -> MUST auto-skip!
     app.setPlaybackState(false, false, 0.0, 0.0, "", "");

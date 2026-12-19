@@ -626,6 +626,7 @@ pub const UP_NEXT_EXIT_HYSTERESIS_SECS: f32 = 2.0;
 pub const SEG_END_GUARD_SECS: f32 = 1.0;
 pub const SEG_SKIP_EPS_SECS: f32 = 0.25;
 pub const SEG_MIN_REMAINING_SECS: f32 = 2.0;
+pub const SEG_PILL_RETIRE_SECS: f32 = 16.0;
 pub const SEG_BACK_RETIRE_GUARD_SECS: f32 = 0.60;
 pub const SEG_PRESS_FLASH_SECS: f32 = 0.14;
 pub const SEG_UNDO_WINDOW_SECS: f32 = 5.0;
@@ -1284,12 +1285,14 @@ pub const AppState = struct {
     // Skip Intro / Skip Recap state (per-kind masks survive same-session queue re-pushes)
     seg_consumed_mask: u8 = 0,
     seg_auto_fired_mask: u8 = 0,
+    seg_retired_mask: u8 = 0,
     /// Latched playhead position when a resumed playback starts (`suppress_auto_skip = true`),
     /// so both startup OSD and late-arriving MKV chapters evaluate against the true resume point.
     seg_resume_origin_secs: ?f32 = null,
     seg_pill_tween: motion.Tween = motion.Tween.init(0.24, 0.16),
     seg_pill_kind: ?types.SegmentKind = null,
     seg_pill_visible_secs: f32 = 0.0,
+    seg_pill_shown_secs: f32 = 0.0,
     seg_back_retire_guard_secs: f32 = 0.0,
     seg_press_flash_secs: f32 = 0.0,
     seg_press_kind: ?types.SegmentKind = null,
@@ -3419,6 +3422,7 @@ pub const AppState = struct {
         self.seg_pill_tween.snap(false);
         self.seg_pill_kind = null;
         self.seg_pill_visible_secs = 0.0;
+        self.seg_pill_shown_secs = 0.0;
         self.seg_back_retire_guard_secs = 0.0;
         self.seg_press_flash_secs = 0.0;
         self.seg_press_kind = null;
@@ -3432,6 +3436,7 @@ pub const AppState = struct {
         if (clear_episode_masks) {
             self.seg_consumed_mask = 0;
             self.seg_auto_fired_mask = 0;
+            self.seg_retired_mask = 0;
             self.seg_resume_origin_secs = null;
         }
         if (self.focus_zone == .playback_skip_segment) {
@@ -3442,6 +3447,7 @@ pub const AppState = struct {
     fn hideSkipOverlaysSoft(self: *AppState) void {
         self.seg_pill_tween.open = false;
         self.seg_pill_visible_secs = 0.0;
+        self.seg_pill_shown_secs = 0.0;
         self.seg_undo_tween.open = false;
         self.seg_undo_visible_secs = 0.0;
         if (self.focus_zone == .playback_skip_segment) {
@@ -3449,7 +3455,7 @@ pub const AppState = struct {
         }
     }
 
-    pub fn activeSkipSegment(self: *const AppState) ?types.SkipSegment {
+    pub fn activeSkipSegment(self: *const AppState, allow_retired: bool) ?types.SkipSegment {
         if (!self.playback.active or self.skip_segments_mode == .off) return null;
         if (self.playback.dur_secs < 120.0) return null;
         const q = if (self.playback_queue.payload) |*p| p else return null;
@@ -3458,6 +3464,7 @@ pub const AppState = struct {
         for (q.activeSegments()) |seg| {
             const bit = seg.kind.bit();
             if ((self.seg_consumed_mask & bit) != 0) continue;
+            if (!allow_retired and (self.seg_retired_mask & bit) != 0) continue;
             if (p >= seg.start_secs and p < seg.end_secs - SEG_END_GUARD_SECS and (seg.end_secs - p) >= SEG_MIN_REMAINING_SECS) {
                 return seg;
             }
@@ -3513,6 +3520,7 @@ pub const AppState = struct {
             target = @min(target, self.playback.dur_secs - 1.0);
         }
         self.seg_consumed_mask |= seg.kind.bit();
+        self.seg_retired_mask &= ~seg.kind.bit();
         self.seg_back_retire_guard_secs = 0.0;
 
         if (is_auto) {
@@ -3545,6 +3553,7 @@ pub const AppState = struct {
             self.seg_undo_tween.open = true;
             self.seg_pill_tween.snap(false);
             self.seg_pill_visible_secs = 0.0;
+            self.seg_pill_shown_secs = 0.0;
             self.seg_press_flash_secs = 0.0;
             self.seg_press_kind = null;
             if (self.focus_zone == .playback_osd) {
@@ -3558,6 +3567,7 @@ pub const AppState = struct {
             self.seg_press_flash_secs = SEG_PRESS_FLASH_SECS;
             self.seg_pill_tween.open = false;
             self.seg_pill_visible_secs = 0.0;
+            self.seg_pill_shown_secs = 0.0;
             if (self.focus_zone == .playback_skip_segment) {
                 self.focus_zone = .playback_osd;
             }
@@ -3609,7 +3619,7 @@ pub const AppState = struct {
             return false;
         }
 
-        const seg = self.activeSkipSegment() orelse return false;
+        const seg = self.activeSkipSegment(true) orelse return false;
         const start_ms: u64 = @intFromFloat(@round(@max(0.0, seg.start_secs) * 1000.0));
         const end_ms: u64 = @intFromFloat(@round(@max(0.0, seg.end_secs) * 1000.0));
         var expected_buf: [80]u8 = undefined;
@@ -3637,6 +3647,7 @@ pub const AppState = struct {
             if (target < seg.end_secs - SEG_REARM_SECS) {
                 // Re-arm the manual pill on deliberate rewind; never clear `seg_auto_fired_mask`.
                 self.seg_consumed_mask &= ~seg.kind.bit();
+                self.seg_retired_mask &= ~seg.kind.bit();
             }
         }
         self.syncPlaybackOverlayState();
@@ -3688,7 +3699,7 @@ pub const AppState = struct {
             return;
         }
 
-        if (self.activeSkipSegment()) |seg| {
+        if (self.activeSkipSegment(false)) |seg| {
             const q = &self.playback_queue.payload.?;
             // Evaluate resume suppression dynamically against the latched resume origin so a
             // provisional IntroDB segment never permanently taints `seg_auto_fired_mask` if an
@@ -3706,6 +3717,7 @@ pub const AppState = struct {
             if (self.seg_pill_kind != seg.kind) {
                 self.seg_pill_kind = seg.kind;
                 self.seg_pill_visible_secs = 0.0;
+                self.seg_pill_shown_secs = 0.0;
             }
             if (snap) {
                 self.seg_pill_tween.snap(true);
@@ -3717,16 +3729,13 @@ pub const AppState = struct {
                 self.seg_pill_visible_secs = 0.0;
             }
         } else {
-            const was_open = self.seg_pill_tween.open;
             if (snap) {
                 self.seg_pill_tween.snap(false);
             } else {
                 self.seg_pill_tween.open = false;
             }
             self.seg_pill_visible_secs = 0.0;
-            if (!snap and was_open) {
-                self.seg_back_retire_guard_secs = SEG_BACK_RETIRE_GUARD_SECS;
-            }
+            self.seg_pill_shown_secs = 0.0;
             if (self.focus_zone == .playback_skip_segment) {
                 self.focus_zone = .playback_osd;
             }
@@ -4322,6 +4331,7 @@ pub const AppState = struct {
         self.playback.osd_timer = 0.0;
         self.playback.osd_control = .scrub;
         self.osd_dismissed_by_back = true;
+        self.seg_retired_mask = 0;
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         if (self.playback.paused) {
             self.playback.paused = false;
@@ -8993,7 +9003,7 @@ pub const AppState = struct {
                     self.handlePlaybackOsdDpad(.select, false);
                     return;
                 }
-                if (self.activeSkipSegment()) |seg| {
+                if (self.activeSkipSegment(false)) |seg| {
                     self.executeSkipSegment(seg, false);
                 } else {
                     self.focus_zone = .playback_osd;
@@ -9012,6 +9022,7 @@ pub const AppState = struct {
                     }
                     self.seg_pill_tween.open = false;
                     self.seg_pill_visible_secs = 0.0;
+                    self.seg_pill_shown_secs = 0.0;
                 }
                 self.focus_zone = .playback_osd;
                 self.syncPlaybackOverlayState();
@@ -9390,6 +9401,7 @@ pub const AppState = struct {
         // Hide bottom OSD so the movie stays clean while the right rail is open.
         self.playback.osd_timer = 0.0;
         self.osd_dismissed_by_back = true;
+        self.seg_retired_mask = 0;
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         self.focus_zone = .playback_rail_list;
 
@@ -10277,6 +10289,17 @@ pub const AppState = struct {
         }
         if (self.focus_zone == .playback_skip_segment and self.seg_pill_tween.open and !self.seg_undo_active) {
             self.seg_pill_visible_secs += dt;
+            if (!self.playback.paused) {
+                self.seg_pill_shown_secs += dt;
+                if (self.seg_pill_shown_secs >= SEG_PILL_RETIRE_SECS) {
+                    if (self.seg_pill_kind) |k| self.seg_retired_mask |= k.bit();
+                    self.seg_pill_tween.open = false;
+                    self.seg_pill_visible_secs = 0.0;
+                    self.seg_pill_shown_secs = 0.0;
+                    self.seg_back_retire_guard_secs = SEG_BACK_RETIRE_GUARD_SECS;
+                    self.focus_zone = .playback_osd;
+                }
+            }
         } else {
             self.seg_pill_visible_secs = 0.0;
         }
@@ -10455,6 +10478,7 @@ pub const AppState = struct {
                     if (self.playback.osd_timer <= 0.0) {
                         self.playback.osd_timer = 0.0;
                         self.playback.osd_control = .scrub;
+                        self.seg_retired_mask = 0;
                         self.osd_alpha.setTarget(0.0, self.reduced_motion);
                     }
                 } else if (self.playback.paused) {
@@ -10652,7 +10676,7 @@ pub const AppState = struct {
                     (self.up_next_visible_secs < UP_NEXT_OK_GUARD_SECS or
                         (self.up_next_countdown_active and !self.playback.paused))) or
                 (self.seg_pill_tween.open and self.focus_zone == .playback_skip_segment and
-                    !self.seg_undo_active and self.seg_pill_visible_secs < UP_NEXT_OK_GUARD_SECS) or
+                    !self.seg_undo_active and (!self.playback.paused or self.seg_pill_visible_secs < UP_NEXT_OK_GUARD_SECS)) or
                 self.seg_undo_active or
                 self.seg_press_flash_secs > 0.0 or
                 self.seg_back_retire_guard_secs > 0.0;
