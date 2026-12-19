@@ -679,7 +679,7 @@ pub const VelvetUi = struct {
     }
 
     /// Quiet `✓ Mark watched` pill (episode rows and the season header). Focus fills it With-Nap
-    /// + 2px inset Warm Ivory ring; at rest it is a hairline capsule.
+    /// + 2px inset Quiet Champagne ring; at rest it is a hairline capsule.
     fn markChip(self: *VelvetUi, id: []const u8, label: []const u8, focused: bool, done: bool, h: f32) void {
         const glow: ?*anyopaque = if (focused) self.focusedButtonPill(h / 2.0, 16.0, 1.0) else null;
         open(.{
@@ -3975,7 +3975,7 @@ pub const VelvetUi = struct {
             const bar_w: f32 = left_w;
             space(1, if (is_dense) 18 else 26);
             open(.{ .layout = .{ .sizing = fixed(bar_w, 4), .layoutDirection = clay.CLAY_LEFT_TO_RIGHT }, .backgroundColor = theme.withAlpha(theme.COLOR_INK, 56), .cornerRadius = clay_wrap.cornerRadius(2) });
-            rect(@max(4.0, bar_w * frac), 4, self.dyeLine(1.0), 2);
+            rect(@max(4.0, bar_w * frac), 4, theme.COLOR_LAMP, 2);
             close();
             space(1, if (is_dense) 8 else 10);
             open(.{ .layout = .{ .sizing = fixed(bar_w, 30), .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
@@ -4119,7 +4119,7 @@ pub const VelvetUi = struct {
         });
         close();
 
-        // Slim 3px ivory scrub + trailer caption
+        // Slim 3px Quiet Champagne scrub + trailer caption
         const frac: f32 = if (app.trailer_surface_ready) app.playback.progressFraction() else 0.0;
         open(.{
             .layout = .{ .sizing = fixed(r[2], 12) },
@@ -4127,7 +4127,7 @@ pub const VelvetUi = struct {
             .custom = .{ .customData = self.allocCustom(.{ .kind = .scrub_bar, .payload = .{ .scrub_bar = .{
                 .fraction = frac,
                 .focused = false,
-                .accent_rgb = .{ .r = theme.N_INK[0], .g = theme.N_INK[1], .b = theme.N_INK[2] },
+                .accent_rgb = .{ .r = theme.N_LAMP[0], .g = theme.N_LAMP[1], .b = theme.N_LAMP[2] },
                 .alpha = 1.0,
                 .thin = true,
             } } }) },
@@ -4211,7 +4211,7 @@ pub const VelvetUi = struct {
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             } });
             text(fitted.s, theme.FONT_SERIF, fitted.size, if (focused) theme.COLOR_INK else theme.COLOR_STONE, 38);
-            // A 2px Warm Ivory focus rule under the focused name (the strip's only focus mark).
+            // A 2px Quiet Champagne focus rule under the focused name (the strip's only focus mark).
             open(.{
                 .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
                 .backgroundColor = if (focused) theme.COLOR_FOCUS_RING else theme.COLOR_TRANSPARENT,
@@ -4305,7 +4305,7 @@ pub const VelvetUi = struct {
                         },
                         .custom = .{ .customData = self.allocCustom(card) },
                     });
-                    // 8px Warm Ivory dot on the film this wall was opened from, inside a 2px
+                    // 8px Quiet Champagne dot on the film this wall was opened from, inside a 2px
                     // Mineral Obsidian ring so it holds on bright key art (never dyed on artwork).
                     if (app.wall.isOrigin(item)) {
                         open(.{
@@ -4402,7 +4402,7 @@ pub const VelvetUi = struct {
             });
             text(cap_fit.s, cap_font, theme.SIZE_MICRO_CAPS, if (focused or active) self.dyeMuted(1.0) else theme.COLOR_PEWTER, 24);
             text(name_fit.s, theme.FONT_SERIF, name_fit.size, if (focused) self.dyeInk(1.0) else if (active) theme.COLOR_INK else theme.COLOR_STONE, 38);
-            // 2px underline: Warm Ivory when focused, dyed line when active.
+            // 2px underline: Quiet Champagne when focused, dyed line when active.
             open(.{
                 .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
                 .backgroundColor = if (focused and active) theme.COLOR_FOCUS_RING else if (active) self.dyeLine(1.0) else theme.COLOR_TRANSPARENT,

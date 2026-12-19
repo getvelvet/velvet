@@ -897,7 +897,7 @@ h3 {
   filter: brightness(1);
   box-shadow:
     0 0 0 2px var(--canvas),
-    0 0 0 4px var(--ink),
+    0 0 0 4px var(--lamp),
     0 12px 26px color-mix(in srgb, var(--dye-sheen) 44%, rgb(0 0 0 / 0.8));
 }
 
@@ -1323,9 +1323,9 @@ h3 {
     linear-gradient(180deg, color-mix(in srgb, var(--dye-with) 55%, var(--dye-against)) 0%, var(--dye-against) 100%);
   background-blend-mode: normal, soft-light, normal;
   background-size: 100% 100%, 96px 96px, 100% 100%;
-  border: 1px solid rgb(233 218 187 / 0.62);
+  border: 1px solid var(--lamp);
   box-shadow:
-    inset 0 0 0 1px rgb(242 239 234 / 0.42),
+    inset 0 0 0 1px rgb(233 218 187 / 0.55),
     0 12px 30px rgb(0 0 0 / 0.45);
 }
 

@@ -5937,10 +5937,11 @@ test("Stage 2 (#77): brand, motion, desktop theater stage, and PR #70 pull-to-re
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
   const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
 
-  // Brand lock: Velvet v3 Nap x Oxblood (5-dye Swatch Book + Warm Ivory focus ring, zero retired champagne/v1/iris).
+  // Brand lock: Velvet v3 Nap x Oxblood (5-dye Swatch Book + Quiet Champagne focus ring, zero retired v1/iris).
   assert.match(css, /--canvas:\s*#0a0908;/i);
   assert.match(css, /--dye-with:\s*#5c1420;/i);
-  assert.match(css, /--focus-ring:\s*#f2efea;/i);
+  assert.match(css, /--lamp:\s*#e9dabb;/i);
+  assert.match(css, /--focus-ring:\s*var\(--lamp\);/i);
   for (const dyeHex of ["#5c1420", "#245940", "#8f5614", "#8a321c", "#1a5263"]) {
     assert.ok(css.toLowerCase().includes(dyeHex), `missing v3 swatch dye ${dyeHex} in styles.css`);
   }
@@ -7608,7 +7609,7 @@ test("setup sources styles stay on Nap × Oxblood tokens with 44px targets and n
   const end = css.indexOf("/* ---------- Diagnostics tab");
   const block = css.slice(start, end).replace(/\/\*[\s\S]*?\*\//g, "");
   assert.ok(start > 0 && end > start);
-  assert.doesNotMatch(block.toLowerCase(), /#e9dabb|#8b7cff|#06050c/);
+  assert.doesNotMatch(block.toLowerCase(), /#8b7cff|#06050c/);
   assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b/i, "colors come from tokens, not raw hexes");
   assert.match(block, /\.source-seg-btn \{[^}]*min-height: 44px/);
   assert.match(block, /\.source-mono \{[^}]*var\(--font-mono\)/);

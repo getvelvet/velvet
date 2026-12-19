@@ -389,6 +389,7 @@ fn mediaCardFragSrc(comptime spoiler_blur: bool) []const u8 {
         \\out vec4 fragColor;
         \\
         \\const vec3 INK = vec3(242.0, 239.0, 234.0) / 255.0;
+        \\const vec3 LAMP = vec3(233.0, 218.0, 187.0) / 255.0;
         \\const vec3 CANVAS = vec3(10.0, 9.0, 8.0) / 255.0;
         \\
         \\highp float sdRound(highp vec2 p, highp vec2 b, highp float r) {
@@ -424,7 +425,7 @@ fn mediaCardFragSrc(comptime spoiler_blur: bool) []const u8 {
         \\        rgb = mix(rgb, CANVAS, s * uBottomScrim);
         \\    }
         \\
-        \\    // Inset 3px Warm Ivory progress pill, 14px above the bottom edge (neutral on artwork)
+        \\    // Inset 3px Quiet Champagne progress pill, 14px above the bottom edge (neutral on artwork)
         \\    if (uProgress >= 0.0) {
         \\        float barW = max(uBoxSize.x - uBarInset * 2.0, 8.0);
         \\        vec2 bc = vec2(uBarInset + barW * 0.5, uBoxSize.y - 14.0 - 1.5);
@@ -433,7 +434,7 @@ fn mediaCardFragSrc(comptime spoiler_blur: bool) []const u8 {
         \\        float fillX = uBarInset + barW * clamp(uProgress, 0.0, 1.0);
         \\        float filled = 1.0 - smoothstep(fillX - 0.6, fillX + 0.6, local.x);
         \\        vec3 track = mix(rgb * 0.35, INK, 0.16);
-        \\        vec3 barCol = mix(track, INK, filled);
+        \\        vec3 barCol = mix(track, LAMP, filled);
         \\        rgb = mix(rgb, barCol, barMask * mix(0.82, 1.0, filled));
         \\    }
         \\
@@ -461,17 +462,17 @@ fn mediaCardFragSrc(comptime spoiler_blur: bool) []const u8 {
         \\    }
         \\
         \\    if (uHalo > 0.01) {
-        \\        // 0..3px Obsidian keyline separating bright posters, then 3..6px Warm Ivory focus ring
+        \\        // 0..3px Obsidian keyline separating bright posters, then 3..6px Quiet Champagne focus ring
         \\        float keyline = smoothstep(-0.3, 0.5, d) * (1.0 - smoothstep(2.6, 3.3, d));
         \\        float ring = smoothstep(2.6, 3.3, d) * (1.0 - smoothstep(5.6, 6.4, d));
-        \\        // Quiet Swatch Book sheen bloom beyond the ivory ring (2AM OLED calm)
+        \\        // Quiet Swatch Book sheen bloom beyond the champagne ring (2AM OLED calm)
         \\        float bloom = exp(-max(d - 6.0, 0.0) / (uGlowMargin * 0.32)) * (1.0 - smoothstep(uGlowMargin * 0.6, uGlowMargin * 1.0, d)) * step(6.0, d);
         \\        float outside = 1.0 - cardMask;
         \\        float ka = keyline * 0.92 * uHalo * outside;
         \\        float ra = ring * 0.98 * uHalo * outside;
         \\        float ba = bloom * 0.30 * uBreath * uHalo * outside * (1.0 - ring) * (1.0 - keyline);
         \\        float ga = ka + ra + ba;
-        \\        vec3 glowRgb = (CANVAS * ka + INK * ra + uFocusRgb * ba) / max(ga, 0.0001);
+        \\        vec3 glowRgb = (CANVAS * ka + LAMP * ra + uFocusRgb * ba) / max(ga, 0.0001);
         \\        vec3 outRgb = (col.rgb * col.a + glowRgb * ga) / max(col.a + ga, 0.0001);
         \\        col = vec4(outRgb, clamp(col.a + ga, 0.0, 1.0));
         \\    }
@@ -1025,4 +1026,13 @@ pub fn setCacheDir(dir: []const u8) void {
 
 pub fn cacheDir() []const u8 {
     return kiln_shaders.cacheDir();
+}
+
+test "media card shaders lock focus ring and progress filament to Quiet Champagne" {
+    for ([_][]const u8{ MEDIA_CARD_FRAG_SRC, MEDIA_CARD_BLUR_FRAG_SRC }) |src| {
+        try std.testing.expect(std.mem.indexOf(u8, src, "const vec3 LAMP = vec3(233.0, 218.0, 187.0) / 255.0;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "CANVAS * ka + LAMP * ra") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "mix(track, LAMP, filled)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "INK * ra") == null);
+    }
 }

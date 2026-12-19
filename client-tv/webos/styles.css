@@ -452,7 +452,7 @@ body.playing .app {
   overflow: hidden;
 }
 
-/* Filter Bar at y=432 (no pill fill — text + dyed active / ivory focus underline) */
+/* Filter Bar at y=432 (no pill fill — text + dyed active / Quiet Champagne focus underline) */
 .tab-bar {
   position: absolute;
   top: 432px;
@@ -596,7 +596,7 @@ body.playing .app {
   flex-wrap: wrap;
 }
 
-/* Single translated Warm Ivory outer focus ring with 3px Obsidian keyline (never dyed on artwork) */
+/* Single translated Quiet Champagne outer focus ring with 3px Obsidian keyline (never dyed on artwork) */
 .focus-lamp {
   position: absolute;
   top: 0;

@@ -10738,15 +10738,19 @@ mod tests {
         let css = std::fs::read_to_string(web_dir.join("styles.css")).expect("styles.css");
         let html = std::fs::read_to_string(web_dir.join("index.html")).expect("index.html");
 
-        // Velvet v3 Nap x Oxblood palette + 5-dye Swatch Book, zero retired champagne/iris/v1 hexes.
+        // Velvet v3 Nap x Oxblood palette + 5-dye Swatch Book + Quiet Champagne focus ring, zero retired iris/v1 hexes.
         let lower_css = css.to_ascii_lowercase();
         assert!(
             lower_css.contains("--canvas: #0a0908;"),
             "obsidian canvas token missing"
         );
         assert!(
-            lower_css.contains("--focus-ring: #f2efea;"),
-            "warm ivory focus ring missing"
+            lower_css.contains("--lamp: #e9dabb;"),
+            "quiet champagne lamp token missing"
+        );
+        assert!(
+            lower_css.contains("--focus-ring: var(--lamp);"),
+            "quiet champagne focus ring missing"
         );
         assert!(
             lower_css.contains("--felt-wool-tile:"),

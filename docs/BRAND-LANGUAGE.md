@@ -324,12 +324,13 @@ Focus is the brand's main interaction moment. Every focused element is unambiguo
 and it is never neon.
 
 - **The lamp** (`ui.zig` `lamp()`): dyed Against-Nap row fill (`mix(against, with, 0.35)` top →
-  `against` bottom at α0.92), a **crisp 2px Warm Ivory (`#F2EFEA`) inset ring**, and a dyed sheen
+  `against` bottom at α0.92), a **crisp 2px Quiet Champagne (`#E9DABB`) inset ring**, and a dyed sheen
   radial bloom (strength `0.16`). Primary text uses `dye.ink`; secondary text uses `dye.muted`.
   Used for drawer rows, settings rows, the source picker, episode rows, and the Projectionist Rail.
-- **Artwork halo** (card shader): a **3px Obsidian keyline** + **3px Warm Ivory (`#F2EFEA`) ring**
-  sitting outside the art, then a film-dyed `focus_dye.sheen` bloom (`α0.30`). Artwork overlays
-  (rings, card progress pills, Connection Wall origin dot) stay Warm Ivory or Obsidian — never dyed.
+- **Artwork halo** (card shader): a **3px Obsidian keyline** + **3px Quiet Champagne (`#E9DABB`) ring**
+  sitting outside the art, then a film-dyed `focus_dye.sheen` bloom (`α0.30`). Artwork progress pills
+  use Quiet Champagne (`#E9DABB`); watched checks and resting hairlines stay Warm Ivory (`#F2EFEA`)
+  over Obsidian — never dyed.
 - **Scale:** posters spring to **`1.06×`** and landscape cards to **`1.035×`**
   (`FOCUS_SCALE_TARGET` / `FOCUS_SCALE_LANDSCAPE`).
 - **Recession:** unfocused posters rest at **80% luminance** (`UNFOCUSED_DIM`), and art outside the
@@ -347,10 +348,11 @@ and it is never neon.
   Lights/Post-Episode Slate) adopt the active title's OKLCH-quantized dye (Velvet Oxblood, Bottle
   Green, Warm Ochre, Terracotta Rust, Deep Teal).
 - **Active vs focused:** active drawer/settings/rail items show an 8px `dye.line` dot; focused
-  rows get the lamp; focused tab underlines use Warm Ivory while active unfocused underlines use
-  `dye.line`.
-- **Web Remote:** `:focus-visible` gets a `2px` Warm Ivory (`#F2EFEA`) outline at `2px` offset. D-pad wedges
-  tint `color-mix(in srgb, var(--dye-sheen) 38%, transparent)` while pressed and `rgb(242 239 234 / 0.42)` on keyboard focus.
+  rows get the lamp; focused tab underlines use Quiet Champagne (`#E9DABB`) while active unfocused
+  underlines use `dye.line`.
+- **Web Remote:** `:focus-visible` gets a `2px` Quiet Champagne (`#E9DABB`, `--focus-ring: var(--lamp)`)
+  outline at `2px` offset. D-pad wedges tint `color-mix(in srgb, var(--dye-sheen) 38%, transparent)`
+  while pressed and `rgb(233 218 187 / 0.36)` on keyboard focus.
 
 ### 5.5 Motion language
 
@@ -420,7 +422,7 @@ parallax: it moves one text block on a paused screen, never layers against each 
 - **Detail Connection Strip** at `x=750, y=880`, `1080px` wide, up to four slots in fixed order
   (director or creator, composer, studio, collection), split evenly with a 48px gap. Role in
   Pewter micro-caps (`DIRECTED BY`, `MUSIC BY`, `STUDIO`, `PART OF`), name in Plus Jakarta Sans SemiBold 30
-  (fitted down to 24), Stone at rest and Ivory with a 2px active `dye.line` underline when focused.
+  (fitted down to 24), Stone at rest and Ivory with a 2px Quiet Champagne (`#E9DABB`) underline when focused.
   Down from the bottom action row (or Right from the right column) enters slot 0; Up returns to
   the remembered action; Right from a lone button on an odd last row enters it too. Hint:
   `OK  See all films` (`See all titles` for series).
@@ -432,7 +434,7 @@ parallax: it moves one text block on a paused screen, never layers against each 
   2024`) on the grid, at most four segments with later ones dropped. The 6-column grid starts at
   `y=344` (`256×384`, pitch 424) with peekFade: its clip opens at `y=316`, clear of that line,
   leaving ~20px above the 1.06× focused poster's ring and bloom. The film you came from carries
-  an 8px Warm Ivory dot inside a 2px Mineral Obsidian ring, so it holds on bright key art. The
+  an 8px Quiet Champagne (`#E9DABB`) dot inside a 2px Mineral Obsidian ring, so it holds on bright key art. The
   Back hint names the trail (`Back  Dune: Part Two`, `Back  Denis Villeneuve`) and restores exact
   focus; Home collapses the trail.
 - **Search Entity Hops** sit under the search field: role in micro-caps over the name in

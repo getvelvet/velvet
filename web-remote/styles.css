@@ -90,7 +90,7 @@
   --accent: var(--dye-line);
   --accent-text: var(--dye-muted);
   --on-accent: var(--dye-ink);
-  --focus-ring: #f2efea;
+  --focus-ring: var(--lamp);
   --online: #9ac8a2;
   --warn: #e6c184;
   --error: #e5a09a;
@@ -890,7 +890,7 @@ button {
   .pad-switch::before { display: none; }
   .pad-switch [role="radio"][aria-checked="true"] {
     background: var(--control);
-    box-shadow: inset 0 0 0 1px var(--ivory-rim);
+    box-shadow: inset 0 0 0 1px var(--lamp-rim);
   }
 }
 
@@ -953,8 +953,8 @@ button {
 .wedge.down:is(:active, .held) .icon { transform: translateY(-1.5px) scale(0.94); }
 .wedge.left:is(:active, .held) .icon { transform: translateX(1.5px) scale(0.94); }
 .wedge.right:is(:active, .held) .icon { transform: translateX(-1.5px) scale(0.94); }
-/* clip-path would swallow an outline, so keyboard focus tints the wedge at >=3:1 contrast instead. */
-.wedge:focus-visible { outline: none; background: rgb(242 239 234 / 0.42); }
+/* clip-path would swallow an outline, so keyboard focus tints the wedge with Quiet Champagne lamplight. */
+.wedge:focus-visible { outline: none; background: rgb(233 218 187 / 0.36); }
 
 .ok {
   position: absolute;
@@ -1348,7 +1348,7 @@ button {
 .filters button:active { transform: scale(var(--press-md)); }
 @supports not selector(:has(*)) {
   .filters::after { display: none; }
-  .filters button[aria-checked="true"] { background: var(--control); box-shadow: inset 0 0 0 1px var(--ivory-rim); }
+  .filters button[aria-checked="true"] { background: var(--control); box-shadow: inset 0 0 0 1px var(--lamp-rim); }
 }
 
 .search-status { color: var(--muted); font-size: 14px; padding: 6px 4px; }
@@ -5358,7 +5358,7 @@ html[data-input="key"] .tile {
   .pref-segment::before { display: none; }
   .pref-segment [role="radio"][aria-checked="true"] {
     background: var(--control);
-    box-shadow: inset 0 0 0 1px var(--ivory-rim);
+    box-shadow: inset 0 0 0 1px var(--lamp-rim);
   }
 }
 .pref-segment.compact [role="radio"] {

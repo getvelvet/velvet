@@ -48,8 +48,9 @@ When a film is playing, Velvet maps the poster's dominant hue to one of 5 OKLCH-
 | Mineral Obsidian | `#0A0908` | Primary OLED ground (films bring all the color) |
 | Smoked Espresso | `#131110` | Elevated cards, sheets, console panels |
 | Warm Basalt | `#1C1917` | Resting controls, keys, scrub tracks |
-| Warm Ivory | `#F2EFEA` | Primary ink on dark |
+| Warm Ivory | `#F2EFEA` | Primary ink on dark, watched checks, quiet hairlines |
 | Stone / Pewter | `#B8B1A7` / `#888178` | Secondary / tertiary metadata |
+| **Quiet Champagne** (`--lamp`) | `#E9DABB` | Subtle lamplight highlights only — focus rings, selection highlights, bevel top-sheen, and linear progress/scrub filaments (never solid surface fills) |
 
 ## 3. Unified OFL Typography Stack
 
