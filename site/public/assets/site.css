@@ -1,6 +1,11 @@
 /* getvelvet.tv — Velvet v3: Nap × Oxblood.
- * Every font, brand vector, and screen capture is served from this origin under a strict CSP.
+ * Canonical tokens from docs/BRAND-LANGUAGE.md. Every font, vector, wool tile, and capture
+ * is served from this origin under a strict CSP (zero remote assets, zero inline styles).
  */
+
+@view-transition {
+  navigation: auto;
+}
 
 @font-face {
   font-family: "Fraunces";
@@ -26,7 +31,7 @@
   font-display: swap;
 }
 
-/* Registered dye tokens for smooth 520ms gradient & surface interpolation. */
+/* Registered dye tokens for smooth 520ms upholstery interpolation across the whole page. */
 @property --dye-with { syntax: "<color>"; inherits: true; initial-value: #5c1420; }
 @property --dye-against { syntax: "<color>"; inherits: true; initial-value: #3d0c15; }
 @property --dye-sheen { syntax: "<color>"; inherits: true; initial-value: #7a1e2e; }
@@ -36,26 +41,26 @@
 @property --dye-line { syntax: "<color>"; inherits: true; initial-value: #c45c6c; }
 
 :root {
-  /* 2AM OLED Obsidian & dark upholstery grounds */
+  /* 2AM OLED Mineral Obsidian & canonical dark upholstery grounds */
   --canvas: #0a0908;
-  --deep: #050504;
-  --espresso: #151210;
-  --plate: #1b1817;
-  --basalt: #1f1b19;
+  --deep: #070606;
+  --espresso: #131110;
+  --plate: #181514;
+  --basalt: #1c1917;
 
-  /* Hairlines & accessible control borders */
-  --rule: #211e1d;
-  --divider: #2c2726;
-  --border-strong: #3b3432;
+  /* Structural hairlines & accessible control edges */
+  --rule: rgb(242 239 234 / 0.09);
+  --divider: rgb(242 239 234 / 0.13);
+  --border-strong: rgb(242 239 234 / 0.22);
   --border-control: #756e67;
 
-  /* Warm ivory inks (pure #ffffff is never used) */
+  /* Warm ivory inks (pure white hex is never used) */
   --ink: #f2efea;
   --body: #dcd6cc;
   --stone: #b8b1a7;
-  --pewter: #9e978e;
+  --pewter: #888178;
 
-  /* Default Swatch Book dye: Velvet Oxblood (verbatim from web-remote/styles.css) */
+  /* Default Swatch Book dye: Velvet Oxblood (verbatim parity with web-remote/styles.css) */
   --dye-with: #5c1420;
   --dye-against: #3d0c15;
   --dye-sheen: #7a1e2e;
@@ -64,7 +69,11 @@
   --dye-muted: #dec6ca;
   --dye-line: #c45c6c;
 
-  /* Functional signals & Quiet Champagne lamplight highlight */
+  /* Pressed wool felt tile & whisper Quiet Champagne bevel */
+  --felt-tile: url("felt-wool.png");
+  --felt-bevel: linear-gradient(180deg, rgb(233 218 187 / 0.08) 0%, transparent 16px);
+
+  /* Functional signals & Quiet Champagne lamplight highlight (highlights only, never solid fills) */
   --lamp: #e9dabb;
   --focus: #e9dabb;
   --ok: #9ac8a2;
@@ -76,16 +85,20 @@
   --sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* Layout & motion */
+  /* Layout & Velvet engine motion constants */
   --gutter: 28px;
   --max: 1180px;
   --r-xs: 6px;
   --r-sm: 10px;
   --r-md: 16px;
-  --r-lg: 20px;
+  --r-lg: 22px;
   --r-pill: 999px;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-caption: cubic-bezier(0.2, 0, 0, 1);
+  /* Critically damped TV focus spring (stiffness 260, damping 28, zero bounce) */
+  --spring-focus: linear(0, 0.145, 0.398, 0.628, 0.793, 0.896, 0.952, 0.980, 0.992, 0.998, 1);
   --press: 120ms;
+  --focus-settle: 180ms;
   --glide: 280ms;
   --dye: 520ms;
 
@@ -99,7 +112,7 @@
     --dye-line var(--dye) var(--ease-out);
 }
 
-/* Five canonical Swatch Book dyes — works both with JS (data-dye) and without JS (:has). */
+/* Five canonical OKLCH Swatch Book dyes */
 :root[data-dye="bottle"],
 :root:has(#dye-bottle:checked) {
   --dye-with: #245940;
@@ -144,6 +157,14 @@
   --dye-line: #499eb8;
 }
 
+/* Brief dark-room dip during far-hue Swatch Book shifts so Oxblood <-> Teal never passes through grey-purple. */
+:root[data-dye-dip] {
+  --dye-with: #1b1514;
+  --dye-against: #120e0d;
+  --dye-sheen: #29201e;
+  transition-duration: 140ms;
+}
+
 *,
 *::before,
 *::after {
@@ -156,12 +177,10 @@ html {
   background: var(--canvas);
   color: var(--ink);
   font: 400 16px/1.6 var(--sans);
-  scroll-padding-top: 88px;
+  scroll-padding-top: 84px;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   overflow-x: clip;
-  /* Phones: no font inflation in landscape, and no grey box flashed over a tapped control
-     (every control below has its own :active state instead). */
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
@@ -174,7 +193,6 @@ html {
 }
 
 body {
-  /* svh is the height with the browser's address bar showing, so short pages never scroll. */
   min-height: 100vh;
   min-height: 100svh;
   background: var(--canvas);
@@ -192,7 +210,7 @@ a {
   color: var(--ink);
   text-decoration-color: rgb(242 239 234 / 0.32);
   text-underline-offset: 0.22em;
-  transition: color 150ms ease, text-decoration-color 150ms ease;
+  transition: color 150ms ease-out, text-decoration-color 150ms ease-out;
 }
 
 button {
@@ -201,7 +219,6 @@ button {
   cursor: pointer;
 }
 
-/* A tap on a control is never the first half of a double-tap zoom, so it fires at once. */
 a,
 button,
 summary,
@@ -210,7 +227,6 @@ input {
   touch-action: manipulation;
 }
 
-/* Holding a finger on a control should not select its label. Page text stays selectable. */
 button,
 summary,
 .button {
@@ -218,17 +234,16 @@ summary,
   user-select: none;
 }
 
-/* Press feedback for plain links and disclosures, which have no button face to push in. */
 a:not(.button):active,
 summary:active,
 .link-button:active,
 .away-text-btn:active {
-  opacity: 0.64;
+  opacity: 0.68;
 }
 
 code {
   font-family: var(--mono);
-  font-size: 0.9em;
+  font-size: 0.88em;
   color: var(--ink);
 }
 
@@ -254,7 +269,6 @@ strong {
   border: 0;
 }
 
-/* Fixed offscreen textarea buffer for legacy clipboard fallback so focus/select never scrolls the page. */
 .copy-buffer {
   position: fixed;
   top: 0;
@@ -268,17 +282,23 @@ strong {
   white-space: nowrap;
 }
 
-.dot {
-  color: var(--pewter);
-  margin: 0 0.32em;
+.tabular {
+  font-variant-numeric: tabular-nums lining-nums;
 }
 
+.dot {
+  color: var(--pewter);
+  margin: 0 0.34em;
+}
+
+/* Canonical Velvet micro-caps: Plus Jakarta Sans Bold +0.12em tracking (Mono reserved for telemetry/CLI/codes). */
+.micro-caps,
 .caps {
-  font-family: var(--mono);
+  font-family: var(--sans);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 700;
   line-height: 1.4;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--stone);
 }
@@ -313,10 +333,9 @@ strong {
   top: 0;
   z-index: 40;
   height: 64px;
-  background: #0a0908;
-  background: rgb(10 9 8 / 0.88);
-  -webkit-backdrop-filter: blur(12px);
-  backdrop-filter: blur(12px);
+  background: rgb(10 9 8 / 0.86);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--rule);
 }
 
@@ -325,7 +344,7 @@ strong {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
+  gap: 16px;
 }
 
 .nav-mark {
@@ -357,7 +376,7 @@ strong {
   list-style: none;
   display: flex;
   align-items: center;
-  gap: 24px;
+  gap: 20px;
 }
 
 .nav-links a:not(.button) {
@@ -371,13 +390,13 @@ strong {
 }
 
 .nav-cta {
-  min-height: 44px;
+  min-height: 40px;
   padding: 0 18px;
   font-size: 14px;
   white-space: nowrap;
 }
 
-/* ---- Buttons ------------------------------------------------------------------------ */
+/* ---- Buttons & Pressed Wool Felt CTA ------------------------------------------------ */
 
 .button {
   display: inline-flex;
@@ -387,15 +406,17 @@ strong {
   min-height: 44px;
   padding: 0 20px;
   border-radius: var(--r-pill);
-  border: 1px solid var(--border-control);
-  background: var(--espresso);
+  border: 1px solid var(--border-strong);
+  background: var(--basalt);
   color: var(--ink);
   font: 600 15px/1 var(--sans);
   text-decoration: none;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.35);
   transition:
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease,
+    background-color 150ms ease-out,
+    border-color 150ms ease-out,
+    color 150ms ease-out,
+    box-shadow 200ms var(--ease-out),
     transform var(--press) var(--ease-out);
 }
 
@@ -404,22 +425,33 @@ strong {
   padding: 0 24px;
 }
 
-/* Velvet Oxblood felt CTA kissed with a Quiet Champagne lamplight rim. */
+/* Tactile Velvet Oxblood pressed wool felt CTA with subtle Quiet Champagne top catch (zero outer neon glow). */
 .button-primary {
-  background: linear-gradient(155deg, var(--dye-with), var(--dye-against));
-  border: 1px solid rgb(233 218 187 / 0.44);
+  background-color: var(--dye-with);
+  background-image:
+    var(--felt-bevel),
+    var(--felt-tile),
+    linear-gradient(150deg, var(--dye-with) 0%, var(--dye-against) 100%);
+  background-blend-mode: normal, soft-light, normal;
+  background-size: 100% 100%, 96px 96px, 100% 100%;
+  border: 1px solid rgb(233 218 187 / 0.34);
   color: var(--dye-ink);
   box-shadow:
     inset 0 1px 0 rgb(233 218 187 / 0.24),
-    0 0 22px rgb(233 218 187 / 0.08);
+    0 8px 20px rgb(0 0 0 / 0.42);
 }
 
 .button-block {
   width: 100%;
 }
 
-.button:active {
-  transform: scale(0.97);
+.button[hidden],
+button[hidden] {
+  display: none;
+}
+
+.button:not(:disabled):active {
+  transform: scale(0.96);
 }
 
 .link-button {
@@ -442,81 +474,234 @@ strong {
     color: var(--ink);
   }
   .button:hover {
-    background: var(--basalt);
+    background: #24201d;
     border-color: var(--stone);
   }
+  /* Nap reversal along diagonal on hover instead of neon glow */
   .button-primary:hover {
-    background: linear-gradient(155deg, var(--dye-sheen), var(--dye-with));
-    border-color: rgb(233 218 187 / 0.72);
+    background-image:
+      var(--felt-bevel),
+      var(--felt-tile),
+      linear-gradient(330deg, var(--dye-sheen) 0%, var(--dye-with) 100%);
+    border-color: rgb(233 218 187 / 0.62);
     color: var(--dye-ink);
     box-shadow:
-      inset 0 1px 0 rgb(233 218 187 / 0.36),
-      0 0 28px rgb(233 218 187 / 0.14);
+      inset 0 1px 0 rgb(233 218 187 / 0.34),
+      0 10px 26px rgb(0 0 0 / 0.5);
   }
   .link-button:hover {
     color: var(--ink);
   }
 }
 
-/* ---- Typography scale --------------------------------------------------------------- */
+/* ---- Editorial Typography ----------------------------------------------------------- */
 
 h1 {
   font-family: var(--display);
   font-weight: 600;
-  font-size: clamp(34px, 8.2vw, 72px);
-  line-height: 1.04;
-  letter-spacing: -0.025em;
+  font-size: clamp(38px, 5.4vw, 68px);
+  line-height: 1.03;
+  letter-spacing: -0.026em;
   color: var(--ink);
+  text-wrap: balance;
 }
 
 h2 {
   font-family: var(--display);
   font-weight: 600;
-  font-size: clamp(26px, 5.6vw, 44px);
-  line-height: 1.1;
-  letter-spacing: -0.022em;
+  font-size: clamp(28px, 4vw, 46px);
+  line-height: 1.08;
+  letter-spacing: -0.024em;
   color: var(--ink);
   text-wrap: balance;
 }
 
 h3 {
-  font-family: var(--sans);
+  font-family: var(--display);
   font-weight: 600;
-  font-size: 17px;
-  line-height: 1.3;
-  letter-spacing: -0.01em;
+  font-size: clamp(20px, 2.2vw, 26px);
+  line-height: 1.2;
+  letter-spacing: -0.018em;
   color: var(--ink);
-}
-
-/* ---- Hero & TV + Floating Phone stage ----------------------------------------------- */
-
-.hero {
-  padding: 64px 0 120px;
-  background:
-    radial-gradient(ellipse 64% 46% at 50% 0%, color-mix(in srgb, var(--dye-sheen) 26%, transparent) 0%, transparent 72%),
-    radial-gradient(ellipse 36% 24% at 50% 8%, rgb(233 218 187 / 0.06) 0%, transparent 70%);
-}
-
-.hero-copy {
-  max-width: 720px;
-  margin: 0 auto 48px;
-  text-align: center;
-}
-
-.hero-kicker {
-  color: var(--lamp);
-  margin-bottom: 18px;
 }
 
 .hero-line {
   display: block;
 }
 
+.section-lede {
+  margin-top: 14px;
+  max-width: 60ch;
+  font-size: 17px;
+  line-height: 1.62;
+  color: var(--body);
+}
+
+/* ---- Segmented Controls & Pill Toggles ---------------------------------------------- */
+
+.segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 14px;
+  background: var(--espresso);
+  border: 1px solid var(--divider);
+}
+
+.segmented-compact {
+  margin-top: 16px;
+}
+
+.seg-btn {
+  min-height: 38px;
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--stone);
+  font: 600 13.5px/1.2 var(--sans);
+  transition:
+    background-color 150ms ease-out,
+    color 150ms ease-out,
+    border-color 150ms ease-out,
+    transform var(--press) var(--ease-out);
+}
+
+.seg-btn:not(:disabled):active {
+  transform: scale(0.96);
+}
+
+.seg-btn.is-active,
+.seg-btn[aria-checked="true"],
+.seg-btn[aria-pressed="true"] {
+  background-color: var(--dye-with);
+  background-image:
+    var(--felt-bevel),
+    var(--felt-tile),
+    linear-gradient(155deg, var(--dye-with), var(--dye-against));
+  background-blend-mode: normal, soft-light, normal;
+  background-size: 100% 100%, 96px 96px, 100% 100%;
+  border-color: rgb(233 218 187 / 0.34);
+  color: var(--dye-ink);
+}
+
+.pill-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--basalt);
+  color: var(--body);
+  font: 600 13.5px/1 var(--sans);
+  transition:
+    background-color 160ms ease-out,
+    border-color 160ms ease-out,
+    color 160ms ease-out,
+    transform var(--press) var(--ease-out);
+}
+
+.pill-toggle:not(:disabled):active {
+  transform: scale(0.96);
+}
+
+.pill-toggle.is-active,
+.pill-toggle[aria-pressed="true"] {
+  background-color: var(--dye-against);
+  background-image: var(--felt-tile), linear-gradient(155deg, var(--dye-with), var(--dye-against));
+  background-blend-mode: soft-light, normal;
+  background-size: 96px 96px, 100% 100%;
+  border-color: rgb(233 218 187 / 0.45);
+  color: var(--dye-ink);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .seg-btn:not(.is-active):hover,
+  .pill-toggle:not(.is-active):hover {
+    color: var(--ink);
+    background: var(--basalt);
+  }
+}
+
+/* ---- Beats Rhythm & Gallery-Wall Scroll Presence ------------------------------------ */
+
+.beat {
+  position: relative;
+  padding: 96px 0;
+  border-top: 1px solid var(--rule);
+}
+
+.beat-hero {
+  border-top: 0;
+  padding: 64px 0 88px;
+  background:
+    radial-gradient(ellipse 58% 48% at 72% 18%, color-mix(in srgb, var(--dye-sheen) 18%, transparent) 0%, transparent 72%),
+    radial-gradient(ellipse 34% 26% at 22% 10%, rgb(233 218 187 / 0.045) 0%, transparent 70%);
+}
+
+.beat-head {
+  max-width: 720px;
+}
+
+.beat-head-split {
+  max-width: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 20px 56px;
+  align-items: end;
+}
+
+.beat-head-split .section-lede {
+  margin-top: 0;
+}
+
+.beat-kicker {
+  color: var(--lamp);
+  margin-bottom: 12px;
+}
+
+/* Scroll-driven subtle luminance settle (reversible, zero parallax drift, zero pinned text scrub). */
+@supports (animation-timeline: view()) {
+  @media (prefers-reduced-motion: no-preference) {
+    @keyframes velvet-beat-settle {
+      from {
+        opacity: 0.78;
+        transform: translateY(14px);
+      }
+      to {
+        opacity: 1;
+        transform: none;
+      }
+    }
+    .beat:not(.beat-hero) > .wrap {
+      animation: velvet-beat-settle linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry 28%;
+    }
+  }
+}
+
+/* ---- Beat 1: Asymmetric Hero & Interactive Velvet TV Wall --------------------------- */
+
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 440px) minmax(0, 1fr);
+  gap: 44px;
+  align-items: center;
+}
+
+.hero-kicker {
+  color: var(--lamp);
+  margin-bottom: 16px;
+}
+
 .hero-lede {
-  max-width: 58ch;
-  margin: 22px auto 0;
-  font-size: 18px;
-  line-height: 1.6;
+  margin-top: 20px;
+  font-size: 17.5px;
+  line-height: 1.62;
   color: var(--body);
 }
 
@@ -524,436 +709,1758 @@ h3 {
   margin-top: 28px;
   display: flex;
   flex-wrap: wrap;
-  justify-content: center;
   gap: 12px;
 }
 
-.hero-stage {
-  position: relative;
-  max-width: 1040px;
-  margin: 0 auto;
+.hero-proof-note {
+  margin-top: 18px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--pewter);
 }
 
-.tv-frame {
+.hero-stage-shell {
+  min-width: 0;
+}
+
+.tv-bezel {
+  position: relative;
+  border-radius: 18px;
+  padding: 6px;
+  background: linear-gradient(180deg, #24201d 0%, #12100f 100%);
+  box-shadow:
+    0 32px 72px rgb(0 0 0 / 0.82),
+    0 0 0 1px oklch(1 0 0 / 0.1);
+}
+
+/* Stageshow edge bleed on desktop: TV extends beyond the container's right margin. */
+@media (min-width: 1120px) {
+  .tv-bleed {
+    width: calc(100% + 96px);
+  }
+}
+
+.tv-surface {
   position: relative;
   aspect-ratio: 16 / 9;
-  border: 8px solid #171412;
   border-radius: 12px;
+  background: var(--canvas);
+  overflow: hidden;
+  outline: 1px solid oklch(1 0 0 / 0.1);
+  outline-offset: -1px;
+}
+
+.tv-backdrop-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.26;
+  transform: scale(1.12);
+  filter: blur(18px) saturate(0.9);
+}
+
+.tv-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, rgb(10 9 8 / 0.96) 0%, rgb(10 9 8 / 0.78) 54%, rgb(10 9 8 / 0.42) 100%),
+    linear-gradient(180deg, rgb(10 9 8 / 0.56) 0%, transparent 28%, rgb(10 9 8 / 0.94) 82%);
+}
+
+.tv-chrome {
+  position: relative;
+  z-index: 2;
+  height: 100%;
+  padding: 18px 22px 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.tv-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--stone);
+}
+
+.tv-brand-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.tv-swatch-mini {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: linear-gradient(135deg, var(--dye-line) 50%, var(--dye-with) 50%);
+}
+
+.tv-sep {
+  color: var(--pewter);
+  font-family: var(--sans);
+  font-weight: 400;
+}
+
+.tv-clock {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.tv-hero-meta {
+  max-width: 78%;
+  margin-top: 6px;
+}
+
+.tv-film-title {
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: clamp(20px, 2.3vw, 30px);
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+}
+
+.tv-film-line {
+  margin-top: 5px;
+  font-size: 12.5px;
+  color: var(--stone);
+}
+
+.tv-ends {
+  font-family: var(--mono);
+  color: var(--lamp);
+  font-size: 12px;
+}
+
+.tv-film-synopsis {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--body);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.tv-tabs-bar {
+  margin-top: 10px;
+  display: flex;
+  gap: 14px;
+  font-size: 11.5px;
+  color: var(--pewter);
+}
+
+.tv-tabs-bar .is-active {
+  color: var(--ink);
+  font-weight: 600;
+  border-bottom: 2px solid var(--dye-line);
+  padding-bottom: 2px;
+}
+
+.tv-poster-wall {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.tv-poster {
+  position: relative;
+  aspect-ratio: 2 / 3;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: var(--espresso);
+  overflow: hidden;
+  text-align: left;
+  filter: brightness(0.76);
+  transition:
+    transform var(--focus-settle) var(--spring-focus),
+    filter var(--focus-settle) var(--ease-out),
+    box-shadow var(--focus-settle) var(--ease-out);
+}
+
+.tv-poster.is-focused {
+  z-index: 3;
+  transform: scale(1.06);
+  filter: brightness(1);
+  box-shadow:
+    0 0 0 2px var(--canvas),
+    0 0 0 4px var(--ink),
+    0 12px 26px color-mix(in srgb, var(--dye-sheen) 44%, rgb(0 0 0 / 0.8));
+}
+
+.tv-poster-art {
+  position: absolute;
+  inset: 0;
+  padding: 8px 7px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.poster-ochre .tv-poster-art {
+  background: linear-gradient(160deg, #9f6019 0%, #4b2809 58%, #160c05 100%);
+}
+
+.poster-oxblood .tv-poster-art {
+  background: linear-gradient(160deg, #7a1e2e 0%, #3d0c15 58%, #16060a 100%);
+}
+
+.poster-teal .tv-poster-art {
+  background: linear-gradient(160deg, #1f5c6e 0%, #10323e 58%, #07161c 100%);
+}
+
+.poster-rust .tv-poster-art {
+  background: linear-gradient(160deg, #983920 0%, #4e1b0f 58%, #190906 100%);
+}
+
+.poster-bottle .tv-poster-art {
+  background: linear-gradient(160deg, #276146 0%, #143627 58%, #081711 100%);
+}
+
+.poster-slate .tv-poster-art {
+  background: linear-gradient(160deg, #3c4a4e 0%, #1f2729 58%, #0c1011 100%);
+}
+
+.tv-poster-eyebrow {
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: rgb(245 239 234 / 0.72);
+}
+
+.tv-poster-name {
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: 11px;
+  line-height: 1.15;
+  color: var(--ink);
+}
+
+.tv-poster-foot {
+  font-family: var(--mono);
+  font-size: 8.5px;
+  color: rgb(245 239 234 / 0.74);
+}
+
+.tv-hints {
+  margin-top: 8px;
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--stone);
+}
+
+.stage-footnote {
+  margin-top: 14px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--pewter);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tv-poster:not(.is-focused):hover {
+    filter: brightness(0.92);
+  }
+}
+
+/* ---- Beat 2: Catalog Convergence (Dispersed Silos -> Unified Wall) ------------------ */
+
+.converge-stage {
+  margin-top: 36px;
+}
+
+.converge-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 24px;
+}
+
+.converge-status {
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--lamp);
+}
+
+.converge-grid {
+  margin-top: 22px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  transition: transform 420ms var(--ease-out), opacity 320ms var(--ease-out);
+}
+
+.silo-card {
+  padding: 20px;
+  border-radius: var(--r-md);
+  background: var(--espresso);
+  border: 1px solid var(--divider);
+  transition:
+    transform 420ms var(--ease-out),
+    opacity 320ms var(--ease-out),
+    border-color 280ms var(--ease-out);
+}
+
+.silo-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.silo-pill {
+  font-size: 13.5px;
+  color: var(--stone);
+}
+
+.silo-items {
+  list-style: none;
+  margin-top: 12px;
+  display: grid;
+  gap: 10px;
+}
+
+.silo-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  align-items: baseline;
+  font-size: 13.5px;
+  color: var(--body);
+  padding: 8px 10px;
+  border-radius: var(--r-xs);
+  background: var(--basalt);
+  transition: opacity 280ms var(--ease-out), transform 320ms var(--ease-out), border-color 280ms var(--ease-out);
+  border: 1px solid transparent;
+}
+
+.silo-item span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.silo-item em {
+  flex: none;
+  font-style: normal;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--pewter);
+}
+
+/* Fragmented state highlights the scattered noise; Unified state collapses duplicates into Velvet's wall. */
+.converge-stage[data-state="fragmented"] .silo-item.is-dup {
+  border-color: rgb(230 193 132 / 0.45);
+  background: rgb(230 193 132 / 0.08);
+}
+
+.converge-stage[data-state="fragmented"] .unified-wall-card {
+  opacity: 0.42;
+  transform: scale(0.985);
+}
+
+.converge-stage[data-state="unified"] .silo-card {
+  opacity: 0.62;
+  transform: translateY(6px) scale(0.985);
+}
+
+.converge-stage[data-state="unified"] .silo-item.is-dup {
+  opacity: 0.46;
+  text-decoration: line-through;
+  text-decoration-color: var(--dye-line);
+}
+
+.unified-wall-card {
+  margin-top: 18px;
+  padding: 26px 28px;
+  border-radius: var(--r-lg);
+  background:
+    radial-gradient(ellipse 60% 80% at 14% 0%, color-mix(in srgb, var(--dye-sheen) 22%, transparent), transparent 72%),
+    var(--espresso);
+  border: 1px solid rgb(233 218 187 / 0.24);
+  box-shadow: 0 24px 56px rgb(0 0 0 / 0.56);
+  transition: transform 360ms var(--ease-out), opacity 320ms var(--ease-out), border-color 280ms var(--ease-out);
+}
+
+.unified-wall-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 24px;
+}
+
+.unified-kicker {
+  color: var(--lamp);
+  margin-bottom: 6px;
+}
+
+.unified-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 14px;
+}
+
+.unified-meta {
+  font-family: var(--sans);
+  font-size: 14.5px;
+  font-weight: 400;
+  color: var(--stone);
+}
+
+.unified-badge {
+  padding: 6px 12px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--dye-with) 55%, var(--canvas));
+  border: 1px solid rgb(233 218 187 / 0.34);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--dye-ink);
+}
+
+.unified-shelves {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+  font-size: 14px;
+  color: var(--stone);
+}
+
+.unified-shelves .is-active {
+  color: var(--ink);
+  font-weight: 600;
+  border-bottom: 2px solid var(--dye-line);
+  padding-bottom: 4px;
+}
+
+.connection-strip {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px 20px;
+}
+
+.connection-strip dt {
+  color: var(--pewter);
+  margin-bottom: 4px;
+}
+
+.connection-strip dd {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.compat-inline {
+  margin-top: 20px;
+  font-size: 14.5px;
+  color: var(--stone);
+}
+
+/* ---- Beat 3: The Sort — Real Ranker + Verified Track + Dolly Macro Clip ------------- */
+
+.sort-stage {
+  margin-top: 34px;
+}
+
+.sort-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 18px 24px;
+}
+
+.sort-control-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sort-control-label {
+  color: var(--pewter);
+}
+
+.sort-control-toggles {
+  align-items: flex-end;
+}
+
+.truth-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  font-size: 14px;
+  color: var(--body);
+  cursor: pointer;
+}
+
+.truth-toggle input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--dye-line);
+}
+
+.truth-toggle small {
+  color: var(--stone);
+  font-size: 13px;
+}
+
+.sort-dialog {
+  margin-top: 20px;
+  padding: 26px;
+  border-radius: var(--r-lg);
+  background: var(--espresso);
+  border: 1px solid var(--divider);
+  box-shadow: 0 28px 64px rgb(0 0 0 / 0.65);
+}
+
+.sort-dialog-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px 20px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.sort-dialog-title {
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: 24px;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.sort-dialog-sub {
+  margin-top: 3px;
+  font-size: 14px;
+  color: var(--stone);
+}
+
+.sort-counter {
+  font-family: var(--mono);
+  font-size: 13.5px;
+  color: var(--stone);
+}
+
+.sort-callout {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--dye-deep) 52%, var(--canvas));
+  border: 1px solid rgb(233 218 187 / 0.24);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 14px;
+}
+
+.sort-callout-tag {
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--lamp);
+}
+
+.sort-callout p {
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--body);
+}
+
+.sort-list {
+  list-style: none;
+  margin-top: 16px;
+  display: grid;
+  gap: 10px;
+}
+
+.sort-row {
+  position: relative;
+  border-radius: 12px;
+  padding: 14px 18px;
+  background: var(--basalt);
+  border: 1px solid var(--rule);
+  transition:
+    background-color 240ms var(--ease-out),
+    border-color 240ms var(--ease-out),
+    box-shadow 240ms var(--ease-out);
+}
+
+/* Velvet TV's canonical Lamp on the #1 ranked source row */
+.sort-row.is-top {
+  background-color: var(--dye-against);
+  background-image:
+    var(--felt-bevel),
+    var(--felt-tile),
+    linear-gradient(180deg, color-mix(in srgb, var(--dye-with) 55%, var(--dye-against)) 0%, var(--dye-against) 100%);
+  background-blend-mode: normal, soft-light, normal;
+  background-size: 100% 100%, 96px 96px, 100% 100%;
+  border: 1px solid rgb(233 218 187 / 0.62);
+  box-shadow:
+    inset 0 0 0 1px rgb(242 239 234 / 0.42),
+    0 12px 30px rgb(0 0 0 / 0.45);
+}
+
+.sort-raw {
+  display: none;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.55;
+  word-break: break-all;
+}
+
+.tok-res {
+  color: var(--lamp);
+  font-weight: 500;
+}
+
+.tok-keep {
+  color: var(--ink);
+}
+
+.tok-clutter {
+  color: var(--pewter);
+}
+
+.sort-stage[data-view="raw"] .sort-raw {
+  display: block;
+}
+
+.sort-stage[data-view="raw"] .sort-clean {
+  display: none;
+}
+
+.sort-stage[data-view="raw"] .sort-row.is-top {
+  background: var(--basalt);
+  border-color: var(--divider);
+  box-shadow: none;
+}
+
+.sort-clean {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr) auto;
+  gap: 10px 18px;
+  align-items: center;
+}
+
+.sort-res {
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: 24px;
+  line-height: 1;
+  color: var(--ink);
+}
+
+.sort-main {
+  min-width: 0;
+}
+
+.sort-specs {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.sort-file {
+  margin-top: 3px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--stone);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.78;
+  transition: opacity 220ms var(--ease-out);
+}
+
+.sort-row.is-top .sort-file {
+  color: var(--dye-muted);
+}
+
+.sort-why {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--stone);
+}
+
+.sort-row.is-top .sort-why {
+  color: var(--dye-ink);
+}
+
+.sort-right {
+  text-align: right;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.sort-origin {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.sort-verdict {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--stone);
+}
+
+.sort-verdict[data-tone="native"] {
+  color: var(--ok);
+}
+
+.sort-row.is-top .sort-verdict[data-tone="native"] {
+  color: var(--lamp);
+}
+
+.sort-verdict[data-tone="downmix"] {
+  color: var(--warn);
+}
+
+.sort-verdict[data-tone="heavy"] {
+  color: var(--error);
+}
+
+.sort-dialog-foot {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 20px;
+}
+
+.sort-foot-note {
+  font-size: 13.5px;
+  color: var(--stone);
+  max-width: 58ch;
+}
+
+/* ---- Dolly Macro Cards & Real Capture Frames ---------------------------------------- */
+
+.dolly-pair,
+.living-proof-grid {
+  margin-top: 24px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.dolly-card,
+.capture-card {
+  margin: 0;
+}
+
+.dolly-frame {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--r-md);
   background: var(--deep);
   overflow: hidden;
-  box-shadow:
-    0 28px 64px rgb(0 0 0 / 0.84),
-    0 22px 54px -16px color-mix(in srgb, var(--dye-sheen) 22%, transparent),
-    0 0 0 1px var(--divider);
+  outline: 1px solid oklch(1 0 0 / 0.1);
+  outline-offset: -1px;
+  box-shadow: 0 22px 48px rgb(0 0 0 / 0.62);
 }
 
-/* Hero reel: captures stack in the frame. The incoming one settles on top of the outgoing one,
-   which stays solid underneath, so the picture never dips to black or ghosts two screens. */
-.tv-img {
-  position: absolute;
-  inset: 0;
+.dolly-video {
+  display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
-  opacity: 0;
-  transform: scale(1.03);
 }
 
-.tv-img.is-active {
-  z-index: 2;
-  opacity: 1;
-  transform: none;
-  transition:
-    opacity 640ms var(--ease-out),
-    transform 900ms var(--ease-out);
-}
-
-.tv-img.is-leaving {
-  z-index: 1;
-  opacity: 1;
-  transform: none;
-}
-
-.phone-float {
+.dolly-replay {
   position: absolute;
-  right: -24px;
-  bottom: -44px;
-  width: 230px;
-  border: 7px solid #1a1614;
-  border-radius: 30px;
-  background: var(--canvas);
-  overflow: hidden;
-  box-shadow:
-    0 28px 64px rgb(0 0 0 / 0.9),
-    0 0 0 1px rgb(245 239 234 / 0.1);
-  z-index: 3;
+  right: 12px;
+  bottom: 12px;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid rgb(233 218 187 / 0.36);
+  background: rgb(10 9 8 / 0.82);
+  color: var(--ink);
+  font: 600 12.5px/1 var(--sans);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
 }
 
-.phone-screen-stack {
-  position: relative;
+.capture-card img {
   width: 100%;
-  aspect-ratio: 390 / 844;
-  background: var(--canvas);
-  overflow: hidden;
+  border-radius: var(--r-md);
+  outline: 1px solid oklch(1 0 0 / 0.1);
+  outline-offset: -1px;
+  box-shadow: 0 22px 48px rgb(0 0 0 / 0.62);
 }
 
-.phone-img {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  opacity: 0;
-  transition: opacity 320ms var(--ease-out);
-}
-
-.phone-img.is-active {
-  opacity: 1;
-}
-
-.stage-caption {
-  margin-top: 18px;
+.dolly-caption {
+  margin-top: 10px;
   font-size: 14px;
   line-height: 1.5;
   color: var(--stone);
 }
 
-.reel-captions {
-  display: grid;
+/* ---- Beat 4: Living-Room Craft (Projection Glass + OSD + House Lights) -------------- */
+
+.cinema-stage {
+  margin-top: 32px;
 }
 
-.reel-caption {
-  grid-area: 1 / 1;
-  opacity: 0;
-  visibility: hidden;
-}
-
-.reel-caption.is-active {
-  opacity: 1;
-  visibility: visible;
-  transition: opacity 320ms var(--ease-out);
-}
-
-.reel-caption .caps {
-  margin-right: 6px;
-  color: var(--lamp);
-}
-
-.reel-dots {
-  display: flex;
-  gap: 6px;
-  margin: 0 0 4px -2px;
-}
-
-.reel-dots[hidden] {
-  display: none;
-}
-
-.reel-dot {
-  display: block;
-  width: 36px;
-  padding: 13px 2px;
-  border: 0;
-  border-radius: var(--r-xs);
-  background: none;
-  cursor: pointer;
-}
-
-.reel-track {
-  display: block;
-  height: 2px;
-  border-radius: 1px;
-  background: color-mix(in srgb, var(--lamp) 22%, transparent);
+.cinema-frame {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--r-lg);
+  background: var(--canvas);
   overflow: hidden;
+  outline: 1px solid oklch(1 0 0 / 0.1);
+  outline-offset: -1px;
+  box-shadow: 0 32px 72px rgb(0 0 0 / 0.78);
 }
 
-.reel-fill {
-  display: block;
+/* Crop cleanly to the desert horizon of playback-osd.webp so no baked-in title or scrubber ghosts behind live OSD controls. */
+.cinema-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
   height: 100%;
-  background: var(--lamp);
-  transform: scaleX(0);
-  transform-origin: left;
+  object-fit: cover;
+  transform: scale(1.42);
+  transform-origin: center 49%;
 }
 
-.reel-dot.is-active .reel-fill {
+.cinema-scrim-top,
+.cinema-scrim-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 200ms var(--ease-out);
+}
+
+.cinema-scrim-top {
+  top: 0;
+  height: 30%;
+  background: linear-gradient(180deg, rgb(10 9 8 / 0.88) 0%, transparent 100%);
+}
+
+.cinema-scrim-bottom {
+  bottom: 0;
+  height: 36%;
+  background: linear-gradient(0deg, rgb(10 9 8 / 0.94) 0%, transparent 100%);
+}
+
+.cinema-stage[data-osd="on"] .cinema-scrim-top,
+.cinema-stage[data-osd="on"] .cinema-scrim-bottom,
+.cinema-stage[data-osd="on"] .cinema-osd-top,
+.cinema-stage[data-osd="on"] .cinema-osd-bottom {
+  opacity: 1;
   transform: none;
 }
 
-.reel-dot:active .reel-track {
-  background: color-mix(in srgb, var(--lamp) 44%, transparent);
+.cinema-osd-top,
+.cinema-osd-bottom {
+  position: absolute;
+  left: 28px;
+  right: 28px;
+  z-index: 3;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
 }
 
-/* A sideways swipe on the TV changes the screen; up and down still scrolls the page. */
-html.js .tv-frame {
-  touch-action: pan-y pinch-zoom;
+.cinema-osd-top {
+  top: 22px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  transform: translateY(-6px);
 }
 
-@keyframes velvet-reel-count {
-  from {
-    transform: scaleX(0);
-  }
-  to {
-    transform: none;
-  }
-}
-
-.is-reel-auto .reel-dot.is-active .reel-fill {
-  animation: velvet-reel-count 5200ms linear both;
-}
-
-.hero-stage:focus-within .reel-fill,
-.is-reel-hidden .reel-fill,
-.is-reel-offscreen .reel-fill {
-  animation-play-state: paused;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .hero-stage:hover .reel-fill {
-    animation-play-state: paused;
-  }
-  .reel-dot:hover .reel-track {
-    background: color-mix(in srgb, var(--lamp) 44%, transparent);
-  }
-}
-
-/* Load reveal gated behind .js + reduced-motion preference so no-JS renders immediately. */
-@media (prefers-reduced-motion: no-preference) {
-  html.js .hero-stage:not(.is-lit) .tv-img {
-    opacity: 0;
-  }
-  html.js .hero-stage:not(.is-arrived) .phone-float {
-    opacity: 0;
-    transform: translateY(14px);
-  }
-  html.js .phone-float {
-    transition:
-      opacity 520ms var(--ease-out),
-      transform 520ms var(--ease-out);
-  }
-}
-
-/* Scroll-linked subtle depth on the floating phone only (static fallback where unsupported). */
-@supports (animation-timeline: view()) {
-  @media (prefers-reduced-motion: no-preference) {
-    @keyframes velvet-phone-depth {
-      from {
-        translate: 0 12px;
-      }
-      to {
-        translate: 0 -12px;
-      }
-    }
-    .hero-stage {
-      view-timeline-name: --hero-stage;
-      view-timeline-axis: block;
-    }
-    .phone-float {
-      animation: velvet-phone-depth linear both;
-      animation-timeline: --hero-stage;
-      animation-range: entry 0% exit 100%;
-    }
-  }
-}
-
-/* ---- Sections ----------------------------------------------------------------------- */
-
-.section {
-  padding: 72px 0 0;
-}
-
-.section-tight {
-  padding-top: 56px;
-}
-
-.section-last {
-  padding-bottom: 72px;
-}
-
-.section-head {
-  max-width: 680px;
-}
-
-.section-lede {
-  margin-top: 14px;
-  font-size: 18px;
-  line-height: 1.6;
-  color: var(--body);
-}
-
-/* ---- Setup guides: editorial labels beside one readable column ---------------------- */
-
-.guide-title {
-  font-size: clamp(34px, 4.8vw, 60px);
-  line-height: 1.1;
-  text-wrap: balance;
-}
-
-.guide-note {
-  margin-top: 18px;
-  color: var(--stone);
-  font-size: 16px;
-  line-height: 1.6;
-}
-
-.setup-list {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  column-gap: 48px;
-  list-style: none;
-  margin: 28px 0 0;
-  padding: 0;
-}
-
-.setup-list a {
-  display: block;
-  padding: 20px 0;
-  color: var(--ink);
-  text-decoration: none;
-}
-
-.setup-name {
-  display: block;
-  font-size: 21px;
+.cinema-osd-title {
+  font-family: var(--display);
   font-weight: 600;
-  text-decoration: underline;
-  text-decoration-color: var(--dye-line);
-  text-underline-offset: 6px;
+  font-size: clamp(18px, 2.2vw, 28px);
+  color: var(--ink);
 }
 
-.setup-summary {
-  display: block;
-  margin-top: 12px;
-  max-width: 44ch;
-  font-size: 17px;
-  line-height: 1.6;
-  color: var(--body);
-}
-
-.guide-masthead > .section-lede {
-  max-width: 65ch;
-}
-
-.page-guides .hero-actions {
-  justify-content: flex-start;
-}
-
-.guide-breadcrumb {
-  margin-bottom: 28px;
-  font-size: 16px;
+.cinema-osd-spec {
+  margin-top: 2px;
+  font-size: 13px;
   color: var(--stone);
 }
 
-.guide-breadcrumb ol {
+.cinema-osd-clock {
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cinema-osd-ends {
+  color: var(--lamp);
+  font-size: 12px;
+}
+
+.cinema-osd-bottom {
+  bottom: 22px;
+  transform: translateY(8px);
+}
+
+.cinema-scrub {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.cinema-scrub-track {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: rgb(242 239 234 / 0.22);
+  overflow: hidden;
+}
+
+.cinema-scrub-fill {
+  display: block;
+  width: 42%;
+  height: 100%;
+  background: var(--lamp);
+}
+
+.cinema-osd-buttons {
+  margin-top: 12px;
   display: flex;
   flex-wrap: wrap;
-  gap: 12px 24px;
-  list-style: none;
-  padding: 0;
-  margin: 0;
+  gap: 8px;
 }
 
-.guide-breadcrumb li + li::before {
-  content: "/";
-  margin-right: 24px;
-  color: var(--stone);
-}
-
-.guide-body {
-  padding-top: 56px;
-  padding-bottom: 80px;
-}
-
-.guide-section {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
-  gap: 24px 64px;
-  align-items: start;
-  scroll-margin-top: 96px;
-}
-
-.guide-section + .guide-section {
-  margin-top: 56px;
-}
-
-.guide-section h2 {
-  font-size: clamp(24px, 2.5vw, 32px);
-  line-height: 1.2;
-  text-wrap: balance;
-}
-
-.guide-copy {
-  max-width: 65ch;
-  min-width: 0;
-  font-size: 17px;
-  line-height: 1.75;
+.osd-pill {
+  padding: 6px 14px;
+  border-radius: 8px;
+  background: rgb(28 25 23 / 0.85);
+  border: 1px solid rgb(242 239 234 / 0.16);
+  font-size: 12.5px;
+  font-weight: 600;
   color: var(--body);
 }
 
-.guide-next {
-  margin-top: 56px;
+.osd-pill.is-focused {
+  background: var(--dye-with);
+  border-color: var(--lamp);
+  color: var(--dye-ink);
 }
 
-.guide-next p + p {
-  margin-top: 24px;
+/* Projection Glass Subtitle Safe Rect & Real 240ms OSD Lift */
+.caption-safe-band {
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  bottom: 9%;
+  z-index: 2;
+  display: flex;
+  justify-content: center;
+  text-align: center;
+  transition: transform 240ms var(--ease-caption);
 }
 
-@media (max-width: 760px) {
-  .guide-section {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 24px;
-  }
-
-  .setup-list {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .guide-body {
-    padding-top: 40px;
-  }
-
-  .guide-section + .guide-section {
-    margin-top: 40px;
-  }
+.cinema-stage[data-osd="on"] .caption-safe-band {
+  transform: translateY(-76px);
 }
 
-@media (max-width: 360px) {
-  .guide-nav-index {
-    display: none;
-  }
+.caption-cue {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 10px 22px 12px;
+  border-radius: 14px;
+  transition:
+    background-color 180ms var(--ease-out),
+    box-shadow 180ms var(--ease-out),
+    border-color 180ms var(--ease-out);
 }
 
-/* ---- Features (Smart living room + 4 pillars) --------------------------------------- */
+.caption-sfx {
+  font-size: clamp(13px, 1.5vw, 18px);
+  color: #bdb6ab;
+}
 
-.pillars-grid {
+.caption-dialogue {
+  font-size: clamp(15px, 1.9vw, 23px);
+  font-weight: 500;
+  color: #ece6dc;
+  letter-spacing: 0.01em;
+}
+
+.caption-speaker {
+  font-size: 0.86em;
+  font-weight: 600;
+  color: #e5d0b4;
+}
+
+/* Four canonical Projection Glass styles */
+.cinema-stage[data-sub-style="minimal"] .caption-cue {
+  background: transparent;
+  text-shadow:
+    0 2px 6px rgb(0 0 0 / 0.9),
+    0 0 2px rgb(0 0 0 / 0.95);
+}
+
+.cinema-stage[data-sub-style="glass"] .caption-cue {
+  background: linear-gradient(180deg, rgb(19 17 16 / 0.56) 0%, rgb(19 17 16 / 0.72) 100%);
+  border: 1px solid rgb(242 239 234 / 0.16);
+  box-shadow:
+    inset 0 1px 0 rgb(242 239 234 / 0.18),
+    0 12px 28px rgb(0 0 0 / 0.42);
+}
+
+.cinema-stage[data-sub-style="cinema"] .caption-cue {
+  background: transparent;
+  text-shadow:
+    0 0 18px rgb(0 0 0 / 0.95),
+    0 0 6px rgb(0 0 0 / 0.95),
+    0 2px 2px rgb(0 0 0 / 0.95);
+}
+
+.cinema-stage[data-sub-style="hc"] .caption-cue {
+  background: rgb(10 9 8 / 0.9);
+  border: 1px solid rgb(242 239 234 / 0.36);
+}
+
+.cinema-stage[data-sub-style="hc"] .caption-dialogue,
+.cinema-stage[data-sub-style="hc"] .caption-speaker,
+.cinema-stage[data-sub-style="hc"] .caption-sfx {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+/* House Lights Veil (1.2s slow dim in, 180ms crisp lift out) */
+.house-lights-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  padding: 36px 40px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  background:
+    linear-gradient(90deg, rgb(10 9 8 / 0.92) 0%, rgb(10 9 8 / 0.76) 60%, rgb(10 9 8 / 0.82) 100%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms var(--ease-out);
+}
+
+.cinema-stage[data-house="on"] .house-lights-veil {
+  opacity: 1;
+  transition-duration: 1200ms;
+}
+
+.house-kicker {
+  color: var(--lamp);
+  margin-bottom: 8px;
+}
+
+.house-title {
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: clamp(24px, 3.2vw, 42px);
+  color: var(--ink);
+}
+
+.house-meta {
+  margin-top: 6px;
+  font-family: var(--mono);
+  font-size: 13.5px;
+  color: var(--stone);
+}
+
+.cinema-controls {
+  margin-top: 18px;
+  padding: 18px 20px;
+  border-radius: var(--r-md);
+  background: var(--espresso);
+  border: 1px solid var(--divider);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 24px;
+}
+
+.cinema-control-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+.cinema-action-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ---- Beat 5: Tonight & Release Radar ------------------------------------------------ */
+
+.tonight-grid {
   margin-top: 32px;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: 20px;
 }
 
-.pillar-card {
-  padding: 22px 24px;
-  border-radius: var(--r-md);
+.tonight-panel {
+  padding: 24px;
+  border-radius: var(--r-lg);
   background: var(--espresso);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--divider);
 }
 
-.pillar-card p {
-  margin-top: 8px;
-  font-size: 15px;
-  line-height: 1.58;
+.panel-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.tonight-sub {
+  margin-top: 6px;
+  font-size: 21px;
+}
+
+.tonight-clock {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--lamp);
+  white-space: nowrap;
+}
+
+.lens-list {
+  list-style: none;
+  margin-top: 16px;
+  display: grid;
+  gap: 8px;
+}
+
+.lens-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: var(--r-sm);
+  background: var(--basalt);
+  border: 1px solid var(--rule);
+  transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out), border-color 220ms var(--ease-out);
+}
+
+.lens-row.is-dimmed {
+  opacity: 0.34;
+}
+
+.lens-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lens-row-main strong {
+  font-size: 14.5px;
+}
+
+.lens-row-main span {
+  font-size: 12.5px;
   color: var(--stone);
 }
 
-.pillar-card strong {
-  color: var(--ink);
+.lens-end {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--lamp);
+  white-space: nowrap;
+}
+
+.profile-strip {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.profile-chip {
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--basalt);
+  color: var(--stone);
+  font: 600 13.5px/1 var(--sans);
+  transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out, transform var(--press) var(--ease-out);
+}
+
+.profile-chip:not(:disabled):active {
+  transform: scale(0.96);
+}
+
+.profile-chip.is-active {
+  background: var(--dye-with);
+  border-color: rgb(233 218 187 / 0.42);
+  color: var(--dye-ink);
+}
+
+.profile-readout {
+  margin-top: 14px;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--body);
+}
+
+.radar-box {
+  margin-top: 18px;
+  padding: 16px;
+  border-radius: var(--r-md);
+  background: var(--basalt);
+  border: 1px solid var(--divider);
+}
+
+.radar-box-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.radar-kicker {
+  color: var(--lamp);
+}
+
+.radar-film {
+  margin-top: 3px;
   font-weight: 600;
+  color: var(--ink);
+  font-size: 15px;
+}
+
+.radar-status {
+  margin-top: 10px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--stone);
+}
+
+/* ---- Beat 6: Watch Here Handoff + 5-Dye Swatch Book --------------------------------- */
+
+.handoff-stage {
+  margin-top: 34px;
+  padding: 26px;
+  border-radius: var(--r-lg);
+  background: var(--espresso);
+  border: 1px solid var(--divider);
+}
+
+.handoff-devices {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) auto minmax(0, 0.95fr);
+  gap: 18px;
+  align-items: center;
+}
+
+.handoff-device-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.handoff-badge {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--lamp);
+}
+
+.handoff-tv-screen {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--r-sm);
+  overflow: hidden;
+  outline: 1px solid oklch(1 0 0 / 0.1);
+  outline-offset: -1px;
+  transition: transform 360ms var(--ease-out), opacity 360ms var(--ease-out);
+}
+
+.handoff-tv-screen img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scale(1.42);
+  transform-origin: center 49%;
+}
+
+.handoff-tv-dim {
+  position: absolute;
+  inset: 0;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  background: rgb(10 9 8 / 0.84);
+  opacity: 0;
+  transition: opacity 420ms var(--ease-out);
+}
+
+.handoff-tv-dim-title {
+  margin-top: 4px;
+  font-family: var(--display);
+  font-size: 22px;
+  color: var(--ink);
+}
+
+.handoff-stage[data-handoff="phone"] .handoff-tv-dim {
+  opacity: 1;
+}
+
+.handoff-stage[data-handoff="phone"] .handoff-tv-screen {
+  transform: scale(0.975);
+}
+
+.handoff-tv-scrubber {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--stone);
+}
+
+.handoff-bar {
+  flex: 1;
+  height: 3px;
+  border-radius: 2px;
+  background: rgb(242 239 234 / 0.16);
+  overflow: hidden;
+}
+
+.handoff-bar-fill {
+  display: block;
+  width: 42%;
+  height: 100%;
+  background: var(--lamp);
+}
+
+.handoff-bridge {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px;
+}
+
+.handoff-chip {
+  padding: 5px 10px;
+  border-radius: var(--r-pill);
+  background: var(--basalt);
+  border: 1px solid var(--divider);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--stone);
+  transition:
+    transform 340ms var(--ease-out),
+    background-color 240ms var(--ease-out),
+    color 240ms var(--ease-out),
+    border-color 240ms var(--ease-out);
+}
+
+.handoff-stage[data-handoff="phone"] .handoff-chip {
+  transform: translateX(10px);
+  background: var(--dye-with);
+  border-color: var(--lamp);
+  color: var(--dye-ink);
+}
+
+.handoff-arrow {
+  font-size: 18px;
+  color: var(--pewter);
+}
+
+.handoff-phone-card {
+  padding: 16px;
+  border-radius: var(--r-md);
+  background: var(--canvas);
+  border: 1px solid var(--divider);
+  box-shadow: 0 18px 40px rgb(0 0 0 / 0.55);
+}
+
+.handoff-phone-now {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.handoff-phone-title {
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: 17px;
+  color: var(--ink);
+}
+
+.handoff-phone-spec {
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--stone);
+}
+
+.handoff-cta {
+  min-height: 38px;
+  padding: 0 14px;
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+
+.handoff-confirm,
+.handoff-bedside {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: var(--r-sm);
+  background: var(--espresso);
+  border: 1px solid rgb(233 218 187 / 0.28);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--body);
+}
+
+.handoff-confirm[hidden],
+.handoff-bedside[hidden] {
+  display: none;
+}
+
+.handoff-confirm-actions {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.handoff-confirm-actions .button {
+  min-height: 38px;
+  padding: 0 14px;
+  font-size: 13.5px;
+}
+
+.handoff-bedside-video {
+  padding: 14px;
+  border-radius: var(--r-xs);
+  background:
+    radial-gradient(ellipse 70% 80% at 65% 30%, color-mix(in srgb, var(--dye-sheen) 52%, transparent), transparent 72%),
+    #140d09;
+  border: 1px solid var(--divider);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.bedside-tag {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.bedside-time {
+  font-family: var(--mono);
+  color: var(--lamp);
+}
+
+.bedside-controls {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sleep-pills {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--r-pill);
+  background: var(--canvas);
+  border: 1px solid var(--rule);
+}
+
+.sleep-pill {
+  min-height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--stone);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.sleep-pill.is-active {
+  background: var(--dye-with);
+  color: var(--dye-ink);
+}
+
+.bedside-note {
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--stone);
+}
+
+.handoff-pad-preview {
+  margin-top: 14px;
+  height: 156px;
+  border-radius: var(--r-sm);
+  overflow: hidden;
+  outline: 1px solid oklch(1 0 0 / 0.08);
+  outline-offset: -1px;
+}
+
+.handoff-stage[data-handoff="phone"] .handoff-pad-preview {
+  display: none;
+}
+
+.handoff-remote-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 74%;
+}
+
+.handoff-explainer {
+  margin-top: 16px;
+  font-size: 14px;
+  color: var(--stone);
+}
+
+/* ---- 5-Dye Expanding Fabric Swatch Book (ported from web-remote/styles.css) --------- */
+
+.swatch-stage {
+  margin-top: 36px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  gap: 36px;
+  align-items: center;
+}
+
+.swatch-copy p:not(.micro-caps):not(.swatch-readout) {
+  margin-top: 10px;
+  font-size: 15.5px;
+  line-height: 1.6;
+  color: var(--body);
+}
+
+.felt-swatches {
+  margin-top: 22px;
+  display: flex;
+  height: 92px;
+  border-radius: var(--r-md);
+  overflow: hidden;
+  border: 1px solid rgb(233 218 187 / 0.24);
+  box-shadow: 0 16px 36px rgb(0 0 0 / 0.52);
+}
+
+.felt-swatch {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 48px;
+  padding: 0;
+  border: 0;
+  background: var(--sw-with);
+  color: var(--sw-ink);
+  text-align: left;
+  overflow: hidden;
+  transition: flex-grow 320ms var(--ease-out);
+}
+
+.felt-swatch + .felt-swatch {
+  border-left: 1px solid rgb(10 9 8 / 0.56);
+}
+
+.felt-swatch[data-felt="oxblood"] { --sw-with: #5c1420; --sw-against: #3d0c15; --sw-ink: #f5efea; }
+.felt-swatch[data-felt="ochre"]   { --sw-with: #8f5614; --sw-against: #673c0d; --sw-ink: #faf5ec; }
+.felt-swatch[data-felt="teal"]    { --sw-with: #1a5263; --sw-against: #113946; --sw-ink: #eff5f7; }
+.felt-swatch[data-felt="bottle"]  { --sw-with: #245940; --sw-against: #184332; --sw-ink: #f2f5f2; }
+.felt-swatch[data-felt="rust"]    { --sw-with: #8a321c; --sw-against: #602011; --sw-ink: #faf2ee; }
+
+.felt-swatch-tile {
+  position: absolute;
+  inset: 0;
+  background-color: var(--sw-with);
+  background-image:
+    var(--felt-bevel),
+    var(--felt-tile),
+    linear-gradient(155deg, var(--sw-with), var(--sw-against));
+  background-blend-mode: normal, soft-light, normal;
+  background-size: 100% 100%, 96px 96px, 100% 100%;
+}
+
+.felt-swatch-label {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  height: 100%;
+  padding: 10px 12px;
+  opacity: 0;
+  transition: opacity 220ms var(--ease-out);
+}
+
+.felt-swatch-label strong {
+  font-family: var(--display);
+  font-size: 15px;
+  color: var(--sw-ink);
+  white-space: nowrap;
+}
+
+.felt-swatch-label span {
+  font-size: 11.5px;
+  color: var(--sw-ink);
+  opacity: 0.84;
+  white-space: nowrap;
+}
+
+.felt-swatch.is-active,
+.felt-swatch[aria-checked="true"] {
+  flex-grow: 3.2;
+  box-shadow: inset 0 0 0 2px rgb(233 218 187 / 0.56);
+}
+
+.felt-swatch.is-active .felt-swatch-label,
+.felt-swatch[aria-checked="true"] .felt-swatch-label {
+  opacity: 1;
+}
+
+.swatch-readout {
+  margin-top: 14px;
+  font-size: 14px;
+  color: var(--stone);
+}
+
+.swatch-visuals {
+  display: grid;
+  grid-template-columns: 196px minmax(0, 1fr);
+  gap: 20px;
+  align-items: center;
+}
+
+.swatch-phone-stack {
+  position: relative;
+  aspect-ratio: 390 / 844;
+  border-radius: 26px;
+  border: 6px solid #1a1614;
+  background: var(--canvas);
+  overflow: hidden;
+  box-shadow:
+    0 24px 56px rgb(0 0 0 / 0.8),
+    0 0 0 1px oklch(1 0 0 / 0.1);
+}
+
+.swatch-phone-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 320ms var(--ease-out);
+}
+
+.swatch-phone-img.is-active {
+  opacity: 1;
+  z-index: 2;
+}
+
+/* ---- Beat 7: Bridges (Existing setups + Away) --------------------------------------- */
+
+.bridges-layout {
+  margin-top: 32px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr);
+  gap: 28px;
+  align-items: start;
+}
+
+.bridges-label {
+  color: var(--pewter);
+}
+
+.away-teaser {
+  padding: 26px;
+  border-radius: var(--r-lg);
+  background:
+    radial-gradient(ellipse 80% 70% at 15% 0%, color-mix(in srgb, var(--dye-sheen) 20%, transparent), transparent 70%),
+    var(--espresso);
+  border: 1px solid var(--divider);
+}
+
+.away-teaser-kicker {
+  color: var(--lamp);
+  margin-bottom: 10px;
+}
+
+.away-teaser p:not(.micro-caps):not(.away-teaser-actions) {
+  margin-top: 10px;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--body);
+}
+
+.away-teaser-actions {
+  margin-top: 20px;
 }
 
 .compat-strip {
   list-style: none;
-  margin-top: 16px;
-  padding: 14px 20px;
+  margin-top: 28px;
+  padding: 16px 20px;
   border-radius: var(--r-md);
   background: var(--espresso);
   border: 1px solid var(--divider);
@@ -971,17 +2478,197 @@ html.js .tv-frame {
   margin-right: 6px;
 }
 
+/* ---- Closing Nap x Oxblood Felt Band (WebGL nap brush + CSS felt fallback) ---------- */
+
+.felt-band {
+  position: relative;
+  overflow: hidden;
+  border-top: 1px solid rgb(233 218 187 / 0.16);
+  background-color: var(--dye-with);
+  background-image:
+    var(--felt-bevel),
+    var(--felt-tile),
+    linear-gradient(128deg, var(--dye-with) 0%, var(--dye-against) 100%);
+  background-blend-mode: normal, soft-light, normal;
+  background-size: 100% 100%, 96px 96px, 100% 100%;
+  padding: 72px 0 64px;
+}
+
+.felt-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.felt-band-inner {
+  position: relative;
+  z-index: 2;
+  text-align: center;
+}
+
+.felt-band-wordmark {
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: clamp(72px, 16vw, 196px);
+  line-height: 0.92;
+  letter-spacing: -0.03em;
+  color: var(--dye-deep);
+  text-shadow: 0 1px 0 rgb(233 218 187 / 0.14);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.felt-band-caption {
+  margin-top: 18px;
+  font-size: 14.5px;
+  color: var(--dye-muted);
+}
+
+.felt-band-caption a {
+  color: var(--dye-ink);
+}
+
+/* ---- Setup guides (/for & /for/<slug>) ---------------------------------------------- */
+
+.section {
+  padding: 72px 0 0;
+}
+
+.section-tight {
+  padding-top: 56px;
+}
+
+.section-last {
+  padding-bottom: 72px;
+}
+
+.guide-title {
+  font-size: clamp(34px, 4.8vw, 60px);
+  line-height: 1.08;
+  text-wrap: balance;
+}
+
+.guide-note {
+  margin-top: 18px;
+  color: var(--stone);
+  font-size: 16px;
+  line-height: 1.6;
+}
+
+.setup-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 40px;
+  list-style: none;
+  margin: 18px 0 0;
+  padding: 0;
+}
+
+.setup-list a {
+  display: block;
+  padding: 16px 0;
+  color: var(--ink);
+  text-decoration: none;
+  border-bottom: 1px solid var(--rule);
+}
+
+.setup-name {
+  display: block;
+  font-size: 19px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: var(--dye-line);
+  text-underline-offset: 6px;
+}
+
+.setup-summary {
+  display: block;
+  margin-top: 8px;
+  max-width: 44ch;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--stone);
+}
+
+.guide-masthead > .section-lede {
+  max-width: 65ch;
+}
+
+.page-guides .hero-actions {
+  justify-content: flex-start;
+}
+
+.guide-breadcrumb {
+  margin-bottom: 28px;
+  font-size: 15px;
+  color: var(--stone);
+}
+
+.guide-breadcrumb ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  list-style: none;
+}
+
+.guide-breadcrumb li + li::before {
+  content: "/";
+  margin-right: 24px;
+  color: var(--pewter);
+}
+
+.guide-body {
+  padding-top: 56px;
+  padding-bottom: 80px;
+}
+
+.guide-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 24px 64px;
+  align-items: start;
+  scroll-margin-top: 96px;
+}
+
+.guide-section + .guide-section {
+  margin-top: 52px;
+}
+
+.guide-section h2 {
+  font-size: clamp(24px, 2.5vw, 32px);
+  line-height: 1.2;
+}
+
+.guide-copy {
+  max-width: 65ch;
+  min-width: 0;
+  font-size: 17px;
+  line-height: 1.72;
+  color: var(--body);
+}
+
+.guide-next {
+  margin-top: 56px;
+}
+
+.guide-next p + p {
+  margin-top: 24px;
+}
+
 /* ---- Install box & WAI-ARIA tabs ---------------------------------------------------- */
 
 .install-box {
-  margin-top: 36px;
+  margin-top: 32px;
   border-radius: var(--r-lg);
   background: var(--espresso);
   border: 1px solid var(--divider);
   overflow: hidden;
 }
 
-/* Without JavaScript, panels render stacked with their own headings and no dead tab bar. */
+/* Progressive enhancement: without JS, panels render stacked with no dead tab bar. */
 .tablist {
   display: none;
 }
@@ -1004,20 +2691,26 @@ html.js .tablist {
   color: var(--stone);
   font: 600 14px/1 var(--sans);
   transition:
-    background-color 150ms ease,
-    color 150ms ease,
-    border-color 150ms ease,
+    background-color 150ms ease-out,
+    color 150ms ease-out,
+    border-color 150ms ease-out,
     transform var(--press) var(--ease-out);
 }
 
-.tablist [role="tab"]:active {
-  transform: scale(0.97);
+.tablist [role="tab"]:not(:disabled):active {
+  transform: scale(0.96);
 }
 
 .tablist [role="tab"][aria-selected="true"] {
-  background: var(--dye-with);
+  background-color: var(--dye-with);
+  background-image:
+    var(--felt-bevel),
+    var(--felt-tile),
+    linear-gradient(155deg, var(--dye-with), var(--dye-against));
+  background-blend-mode: normal, soft-light, normal;
+  background-size: 100% 100%, 96px 96px, 100% 100%;
   color: var(--dye-ink);
-  box-shadow: inset 0 0 0 1px rgb(245 239 234 / 0.4);
+  box-shadow: inset 0 0 0 1px rgb(233 218 187 / 0.42);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -1031,7 +2724,6 @@ html.js .tablist {
   padding: 28px;
 }
 
-/* Without JS, every panel is visible; with JS, hidden panels collapse cleanly. */
 html.js .panel[hidden] {
   display: none;
 }
@@ -1044,7 +2736,6 @@ html.js .panel + .panel {
   border-top: 0;
 }
 
-/* A jump to a panel (the "Next: add a screen" links) keeps the tab bar clear of the sticky header. */
 html.js .panel {
   scroll-margin-top: 76px;
 }
@@ -1057,7 +2748,7 @@ html.js .panel-title {
   display: none;
 }
 
-.panel > p:not(.caps):not(.panel-note) {
+.panel > p:not(.micro-caps):not(.caps):not(.panel-note) {
   max-width: 64ch;
   font-size: 15px;
   line-height: 1.6;
@@ -1065,11 +2756,13 @@ html.js .panel-title {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  html.js:not([data-instant]) .panel:not([hidden]) {
-    transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+  html.js:not([data-instant]) .panel:not([hidden]),
+  html.js:not([data-instant]) .away-panel:not([hidden]) {
+    transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out);
   }
   @starting-style {
-    html.js:not([data-instant]) .panel:not([hidden]) {
+    html.js:not([data-instant]) .panel:not([hidden]),
+    html.js:not([data-instant]) .away-panel:not([hidden]) {
       opacity: 0;
       transform: translateY(4px);
     }
@@ -1121,8 +2814,11 @@ html.js .panel-title {
 }
 
 .copy {
+  position: relative;
   flex: none;
-  min-width: 82px;
+  display: inline-grid;
+  place-items: center;
+  min-width: 84px;
   min-height: 44px;
   padding: 0 14px;
   border-radius: var(--r-xs);
@@ -1133,13 +2829,36 @@ html.js .panel-title {
   letter-spacing: 0.04em;
   text-transform: uppercase;
   transition:
-    background-color 150ms ease,
-    border-color 150ms ease,
+    background-color 150ms ease-out,
+    border-color 150ms ease-out,
     transform var(--press) var(--ease-out);
 }
 
-.copy:active {
-  transform: scale(0.97);
+.copy-label {
+  grid-area: 1 / 1;
+  transition: opacity 220ms var(--ease-caption), transform 220ms var(--ease-caption), filter 220ms var(--ease-caption);
+}
+
+.copy-label.is-done {
+  opacity: 0;
+  transform: scale(0.7);
+  filter: blur(4px);
+}
+
+.copy[data-copied] .copy-label.is-idle {
+  opacity: 0;
+  transform: scale(0.7);
+  filter: blur(4px);
+}
+
+.copy[data-copied] .copy-label.is-done {
+  opacity: 1;
+  transform: none;
+  filter: none;
+}
+
+.copy:not(:disabled):active {
+  transform: scale(0.96);
 }
 
 .copy[data-copied] {
@@ -1235,9 +2954,9 @@ html.js .panel-title {
   margin-bottom: 6px;
 }
 
-/* Pair / Downloader code follows §4.4 tabular sans rule. */
+/* Pair / Downloader code follows §4.4 JetBrains Mono tabular numerals. */
 .code-digits {
-  font: 600 clamp(40px, 13vw, 52px) / 1 var(--sans);
+  font: 500 clamp(38px, 11vw, 50px) / 1 var(--mono);
   letter-spacing: 0.08em;
   white-space: nowrap;
   font-variant-numeric: lining-nums tabular-nums;
@@ -1258,7 +2977,7 @@ html.js .panel-title {
   color: var(--ink);
 }
 
-/* ---- Notices & the human check ------------------------------------------------------ */
+/* ---- Notices & Footer --------------------------------------------------------------- */
 
 .turnstile-slot:not(:empty) {
   margin-top: 14px;
@@ -1278,8 +2997,6 @@ html.js .panel-title {
   background: rgb(229 160 154 / 0.08);
   color: var(--error);
 }
-
-/* ---- Footer ------------------------------------------------------------------------- */
 
 .footer {
   padding: 36px 0 calc(56px + env(safe-area-inset-bottom, 0px));
@@ -1344,9 +3061,13 @@ html.js .panel-title {
   overflow: hidden;
   padding: 64px 0;
   border-bottom: 1px solid rgb(245 239 234 / 0.08);
-  background:
-    linear-gradient(180deg, color-mix(in srgb, #7a1e2e 72%, transparent) 0, transparent 48px),
+  background-color: #5c1420;
+  background-image:
+    var(--felt-bevel),
+    var(--felt-tile),
     linear-gradient(118deg, #5c1420 0 54%, #3d0c15 100%);
+  background-blend-mode: normal, soft-light, normal;
+  background-size: 100% 100%, 96px 96px, 100% 100%;
   color: #f5efea;
 }
 
@@ -1523,6 +3244,7 @@ html.js .panel-title {
 }
 
 .sign-steps h3 {
+  font-family: var(--sans);
   font-size: 15.5px;
   color: var(--stone);
   padding-top: 3px;
@@ -1709,7 +3431,6 @@ html.js .panel-title {
   border-radius: var(--r-sm);
   background: var(--deep);
   color: var(--ink);
-  /* 16px is the smallest size iOS will focus without zooming the page in. */
   font: 400 16px/1.2 var(--mono);
 }
 
@@ -1863,25 +3584,18 @@ html.js .panel-title {
   border-top: 1px solid var(--rule);
 }
 
-/* ---- Responsive breakpoints --------------------------------------------------------- */
+/* ---- Responsive breakpoints & dedicated 358px phone recomposition ------------------- */
 
 @media (max-width: 1099px) {
-  .hero {
-    padding-bottom: 96px;
+  .hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 36px;
   }
-  .tv-frame {
-    border-width: 6px;
-  }
-  .phone-float {
-    width: clamp(160px, 21vw, 230px);
-    right: 8px;
-    bottom: -36px;
-    border-width: 6px;
-    border-radius: 24px;
-  }
+  .swatch-stage,
+  .bridges-layout,
   .cla-layout {
     grid-template-columns: minmax(0, 1fr);
-    gap: 48px;
+    gap: 32px;
   }
   .sign-panel,
   .agreement {
@@ -1895,14 +3609,27 @@ html.js .panel-title {
 }
 
 @media (max-width: 960px) {
-  .section {
-    padding-top: 72px;
+  .beat {
+    padding: 68px 0;
   }
-  .section-last {
-    padding-bottom: 72px;
-  }
-  .pillars-grid {
+  .beat-head-split,
+  .converge-grid,
+  .dolly-pair,
+  .living-proof-grid,
+  .tonight-grid,
+  .handoff-devices {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .handoff-bridge {
+    flex-direction: row;
+    justify-content: center;
+    padding: 4px 0;
+  }
+  .handoff-arrow {
+    transform: rotate(90deg);
+  }
+  .connection-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -1921,83 +3648,113 @@ html.js .panel-title {
   }
 }
 
+@media (max-width: 760px) {
+  .guide-section,
+  .setup-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .guide-body {
+    padding-top: 40px;
+  }
+  .guide-section + .guide-section {
+    margin-top: 40px;
+  }
+}
+
 @media (max-width: 640px) {
   :root {
-    --gutter: 20px;
+    --gutter: 18px;
   }
   .nav-links {
-    gap: 14px;
+    gap: 12px;
   }
   .nav-cta {
-    padding: 0 14px;
-    font-size: 13.5px;
+    padding: 0 13px;
+    font-size: 13px;
   }
-  .hero {
-    padding: 40px 0 44px;
+  .beat {
+    padding: 56px 0;
   }
-  .hero-copy {
-    margin-bottom: 36px;
+  .beat-hero {
+    padding: 36px 0 56px;
   }
   .hero-lede {
-    font-size: 17px;
-  }
-  /* The phone hangs below the TV on the right; the caption column on the left is kept at least
-     as tall as that overhang (0.54 of the stage width, the caption's own width), so the stage
-     ends just under the phone instead of leaving a blank band. */
-  .tv-frame {
-    border-width: 4px;
-    border-radius: 8px;
-  }
-  .phone-float {
-    width: 38%;
-    top: 0;
-    bottom: auto;
-    margin-top: 28%;
-    right: 3%;
-    border-width: 4px;
-    border-radius: 18px;
-  }
-  .stage-caption {
-    width: 54%;
-    aspect-ratio: 1;
-    margin-top: 14px;
-    font-size: 13.5px;
-  }
-  .reel-caption .caps {
-    display: block;
-    margin-bottom: 2px;
-  }
-  @supports (animation-timeline: view()) {
-    @media (prefers-reduced-motion: no-preference) {
-      @keyframes velvet-phone-depth {
-        from {
-          translate: 0 8px;
-        }
-        to {
-          translate: 0 -8px;
-        }
-      }
-    }
+    font-size: 16.5px;
   }
 
-  .away-hero {
-    padding: 36px 0 24px;
+  /* Compact 358px phone recomposition of the Hero TV wall: readable title + 3 visible posters, zero squeeze. */
+  .tv-surface {
+    aspect-ratio: auto;
+    min-height: 360px;
   }
+  .tv-chrome {
+    padding: 14px;
+  }
+  .tv-hero-meta {
+    max-width: 100%;
+  }
+  .tv-tabs-bar {
+    display: none;
+  }
+  .tv-poster-wall {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .tv-poster:nth-child(n + 4) {
+    display: none;
+  }
+
+  .sort-dialog,
+  .handoff-stage,
+  .tonight-panel,
   .away-card {
-    padding: 20px;
+    padding: 18px;
   }
-  .section {
-    padding-top: 56px;
+  .sort-control-toggles {
+    align-items: flex-start;
   }
-  .section-last {
-    padding-bottom: 56px;
+  .sort-clean {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .sort-right {
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    text-align: left;
+  }
+  .cinema-frame {
+    aspect-ratio: 16 / 10;
+  }
+  .cinema-stage[data-osd="on"] .caption-safe-band {
+    transform: translateY(-56px);
+  }
+  .cinema-osd-top,
+  .cinema-osd-bottom {
+    left: 14px;
+    right: 14px;
+  }
+  .cinema-osd-buttons {
+    display: none;
+  }
+  .swatch-visuals {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .swatch-phone-stack {
+    width: 196px;
+    margin: 0 auto;
+  }
+  .felt-swatches {
+    height: 80px;
+  }
+  .connection-strip {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   html.js .tablist {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  /* A long tab name wraps here, so give it line spacing and room to grow instead of a fixed pill. */
   .tablist [role="tab"] {
     padding: 6px 10px;
     line-height: 1.2;
@@ -2012,7 +3769,6 @@ html.js .panel-title {
   .copy {
     align-self: flex-start;
   }
-
   .cla-masthead,
   .message {
     padding: 44px 0;
@@ -2021,7 +3777,6 @@ html.js .panel-title {
 
 /* ---- Touch targets ------------------------------------------------------------------ */
 
-/* Fingers need about 44px. These controls are compact for a mouse and grow for touch. */
 @media (pointer: coarse) {
   .footer-links {
     row-gap: 0;
@@ -2030,7 +3785,8 @@ html.js .panel-title {
   .copy-inline,
   .away-remember,
   .away-text-btn,
-  .link-button {
+  .link-button,
+  .sleep-pill {
     min-height: 44px;
   }
   .link-button,
@@ -2047,33 +3803,20 @@ html.js .panel-title {
     align-items: center;
     min-height: 44px;
   }
-  /* A wrapped row of setup links: 36px lines, and each link's tap area fills its line exactly,
-     so neighbouring rows never overlap. */
   .compat-links {
     line-height: 36px;
   }
   .compat-links a {
     padding-block: 9px;
   }
-  /* Links inside a sentence keep their line; the tap area grows above and below it. */
   .panel-note a,
-  .pillar-card a,
   .away-hint a,
   .screen-disclosure-body p a {
     padding-block: 12px;
   }
-  /* Filaments stay where they are under the TV; the invisible target around each grows. */
-  .reel-dots {
-    gap: 0;
-    margin-top: -8px;
-    margin-left: -3px;
-  }
-  .reel-dot {
-    padding: 21px 3px;
-  }
 }
 
-/* ---- Keyboard-never-animates & consolidated Reduced Motion -------------------------- */
+/* ---- Keyboard-never-animates & Reduced Motion Parity -------------------------------- */
 
 html[data-instant],
 html[data-instant] *,
@@ -2084,16 +3827,6 @@ html[data-instant] *::after {
   scroll-behavior: auto !important;
 }
 
-/* Keep the scroll-linked phone depth pinned to scroll progress instead of snapping on keypress. */
-html[data-instant] .phone-float {
-  animation-duration: auto !important;
-}
-
-/* The reel's filament is a clock, not decoration: a keypress must not make it finish at once. */
-html[data-instant] .reel-fill {
-  animation-duration: 5200ms !important;
-}
-
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dye: 0ms;
@@ -2102,55 +3835,59 @@ html[data-instant] .reel-fill {
   html {
     scroll-behavior: auto;
   }
-  .hero-stage .phone-float {
-    opacity: 1 !important;
-    transform: none !important;
-    translate: none !important;
+  .beat > .wrap {
     animation: none !important;
-  }
-  .hero-stage .tv-img {
-    transform: none !important;
-    transition: none !important;
-  }
-  .hero-stage .tv-img.is-active {
     opacity: 1 !important;
+    transform: none !important;
   }
-  .reel-caption.is-active {
-    transition: none;
+  .tv-poster.is-focused,
+  .handoff-stage[data-handoff="phone"] .handoff-tv-screen,
+  .handoff-stage[data-handoff="phone"] .handoff-chip,
+  .converge-stage[data-state="unified"] .silo-card,
+  .converge-stage[data-state="fragmented"] .unified-wall-card {
+    transform: none !important;
   }
-  .phone-img {
-    transition: opacity 80ms ease;
-  }
-  .button:active,
-  .tablist [role="tab"]:active,
-  .copy:active {
+  .button:not(:disabled):active,
+  .seg-btn:not(:disabled):active,
+  .pill-toggle:not(:disabled):active,
+  .profile-chip:not(:disabled):active,
+  .tablist [role="tab"]:not(:disabled):active,
+  .copy:not(:disabled):active {
     transform: none;
   }
   .button,
+  .seg-btn,
+  .pill-toggle,
+  .profile-chip,
   .tablist [role="tab"],
   .copy,
+  .swatch-phone-img,
+  .house-lights-veil,
+  .handoff-tv-dim,
+  .caption-safe-band,
   a {
-    transition-duration: 80ms;
+    transition-duration: 80ms !important;
+  }
+  .copy-label {
+    filter: none !important;
+    transform: none !important;
   }
 }
 
-/* The narrowest phones. This sits after the 640px block so it wins over it. */
 @media (max-width: 360px) {
-  /* Keep the mark, one link, and the Install button on a single row. */
   .nav-links {
-    gap: 10px;
+    gap: 8px;
   }
   .brand-lockup {
-    height: 24px;
+    height: 23px;
   }
   .tablist [role="tab"] {
     padding-left: 6px;
     padding-right: 6px;
-    font-size: 13px;
+    font-size: 12.5px;
   }
 }
 
-/* The install tabs wrap to two rows a little before the 640px layout change; clear both rows. */
 @media (max-width: 660px) {
   html.js .panel {
     scroll-margin-top: 128px;

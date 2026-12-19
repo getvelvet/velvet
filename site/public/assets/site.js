@@ -38,176 +38,6 @@
     }
   }
 
-  // ---- Hero load reveal (frame stays static; image lights up once decoded) ---------------
-  function initHeroReveal() {
-    var stage = document.querySelector("[data-hero-stage]");
-    if (!stage) return;
-    var tv = stage.querySelector("[data-hero-tv]");
-    var done = false;
-    function reveal() {
-      if (done) return;
-      done = true;
-      stage.classList.add("is-lit");
-      if (prefersReducedMotion() || docEl.hasAttribute("data-instant")) {
-        stage.classList.add("is-arrived");
-      } else {
-        window.setTimeout(function () {
-          stage.classList.add("is-arrived");
-        }, 140);
-      }
-    }
-    var failsafe = window.setTimeout(function () {
-      stage.classList.add("is-lit", "is-arrived");
-      done = true;
-    }, 2500);
-    function finish() {
-      window.clearTimeout(failsafe);
-      reveal();
-    }
-    if (!tv || tv.complete) {
-      if (tv && typeof tv.decode === "function") {
-        tv.decode().then(finish, finish);
-      } else {
-        finish();
-      }
-    } else {
-      tv.addEventListener("load", finish, { once: true });
-      tv.addEventListener("error", finish, { once: true });
-    }
-  }
-
-  // ---- Hero reel: the TV cycles through real captures -----------------------------------
-  // The filament under the TV is the clock: its CSS animation ending advances the reel, so
-  // anything that pauses the animation (hover, focus, an off-screen stage) pauses the reel too.
-  function initReel(stage) {
-    var slides = Array.prototype.slice.call(stage.querySelectorAll("[data-reel-slide]"));
-    var captions = Array.prototype.slice.call(stage.querySelectorAll("[data-reel-caption]"));
-    var dotsRoot = stage.querySelector("[data-reel-dots]");
-    var dots = dotsRoot ? Array.prototype.slice.call(dotsRoot.querySelectorAll("[data-reel-dot]")) : [];
-    if (slides.length < 2 || dots.length !== slides.length) return;
-
-    var current = 0;
-    var seq = 0;
-    var leaveTimer = 0;
-
-    captions.forEach(function (caption) {
-      caption.hidden = false;
-    });
-    slides.forEach(function (slide, index) {
-      if (index !== current) slide.setAttribute("aria-hidden", "true");
-    });
-    dotsRoot.hidden = false;
-
-    // Fetches a capture the page did not serve and resolves once it can paint without a flash.
-    function ready(index) {
-      var img = slides[index];
-      var src = img.getAttribute("data-src");
-      if (src) {
-        // srcset first, so a phone fetches the 960px copy and never the full capture.
-        var srcset = img.getAttribute("data-srcset");
-        if (srcset) img.srcset = srcset;
-        img.removeAttribute("data-srcset");
-        img.removeAttribute("data-src");
-        img.src = src;
-      }
-      img.hidden = false;
-      if (!img.__ready) {
-        img.__ready = new Promise(function (resolve) {
-          if (typeof img.decode === "function") {
-            img.decode().then(resolve, resolve);
-          } else if (img.complete) {
-            resolve();
-          } else {
-            img.addEventListener("load", resolve, { once: true });
-            img.addEventListener("error", resolve, { once: true });
-          }
-        });
-      }
-      return img.__ready;
-    }
-
-    function show(index) {
-      if (index === current) return;
-      var mySeq = ++seq;
-      ready(index).then(function () {
-        if (mySeq !== seq) return;
-        var previous = current;
-        current = index;
-        window.clearTimeout(leaveTimer);
-        slides.forEach(function (slide, i) {
-          slide.classList.toggle("is-active", i === index);
-          // The outgoing capture stays solid underneath while the new one settles on top.
-          slide.classList.toggle("is-leaving", i === previous);
-          if (i === index) slide.removeAttribute("aria-hidden");
-          else slide.setAttribute("aria-hidden", "true");
-        });
-        leaveTimer = window.setTimeout(function () {
-          slides[previous].classList.remove("is-leaving");
-        }, 900);
-        captions.forEach(function (caption, i) {
-          caption.classList.toggle("is-active", i === index);
-        });
-        dots.forEach(function (dot, i) {
-          dot.classList.toggle("is-active", i === index);
-          dot.setAttribute("aria-pressed", i === index ? "true" : "false");
-        });
-        if (stage.classList.contains("is-reel-auto")) ready((index + 1) % slides.length);
-      });
-    }
-
-    dots.forEach(function (dot, index) {
-      dot.addEventListener("click", function () {
-        // Choosing a screen by hand stops the rotation for the rest of the visit.
-        stage.classList.remove("is-reel-auto");
-        show(index);
-      });
-    });
-
-    // Touch: a sideways swipe on the TV steps through the screens. The frame keeps vertical
-    // panning (touch-action: pan-y), so a scroll that starts on it cancels the swipe instead.
-    var frame = stage.querySelector("[data-reel]");
-    var swipe = null;
-    if (frame) {
-      frame.addEventListener("pointerdown", function (event) {
-        swipe = event.pointerType === "mouse" ? null : { id: event.pointerId, x: event.clientX, y: event.clientY };
-      });
-      frame.addEventListener("pointercancel", function () {
-        swipe = null;
-      });
-      frame.addEventListener("pointerup", function (event) {
-        if (!swipe || swipe.id !== event.pointerId) return;
-        var dx = event.clientX - swipe.x;
-        var dy = event.clientY - swipe.y;
-        swipe = null;
-        if (Math.abs(dx) < 40 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
-        stage.classList.remove("is-reel-auto");
-        show((current + (dx < 0 ? 1 : slides.length - 1)) % slides.length);
-      });
-    }
-
-    dotsRoot.addEventListener("animationend", function (event) {
-      if (event.animationName !== "velvet-reel-count" || !stage.classList.contains("is-reel-auto")) return;
-      show((current + 1) % slides.length);
-    });
-
-    document.addEventListener("visibilitychange", function () {
-      stage.classList.toggle("is-reel-hidden", document.hidden);
-    });
-    if (typeof window.IntersectionObserver === "function") {
-      new window.IntersectionObserver(function (entries) {
-        stage.classList.toggle("is-reel-offscreen", !entries[entries.length - 1].isIntersecting);
-      }).observe(stage);
-    }
-
-    // Rotating means fetching four more captures unasked. Skip that for anyone who asked their
-    // browser to save data; the screens are still one tap or swipe away.
-    var saveData = Boolean(window.navigator.connection && window.navigator.connection.saveData);
-    if (!prefersReducedMotion() && !saveData) {
-      stage.classList.add("is-reel-auto");
-      ready(1);
-    }
-  }
-
   // ---- Install tabs (WAI-ARIA tabs pattern, automatic activation) ------------------------
   function initTabs(root) {
     var tabs = Array.prototype.slice.call(root.querySelectorAll('[role="tab"]'));
@@ -284,7 +114,9 @@
     });
   }
   function initCopy(button) {
+    var hasDualLabels = Boolean(button.querySelector(".copy-label"));
     var label = button.textContent;
+    var timer = 0;
     button.addEventListener("click", function () {
       var source = document.getElementById(button.getAttribute("data-copy"));
       if (!source) return;
@@ -292,11 +124,12 @@
         function () {
           button.focus({ preventScroll: true });
           button.setAttribute("data-copied", "");
-          button.textContent = "Copied";
+          if (!hasDualLabels) button.textContent = "Copied";
           announce("Copied to the clipboard.");
-          window.setTimeout(function () {
+          window.clearTimeout(timer);
+          timer = window.setTimeout(function () {
             button.removeAttribute("data-copied");
-            button.textContent = label;
+            if (!hasDualLabels) button.textContent = label;
           }, 1800);
         },
         function () {
@@ -953,8 +786,6 @@
   }
 
   document.addEventListener("DOMContentLoaded", function () {
-    initHeroReveal();
-    Array.prototype.forEach.call(document.querySelectorAll("[data-hero-stage]"), initReel);
     Array.prototype.forEach.call(document.querySelectorAll("[data-tabs]"), initTabs);
     Array.prototype.forEach.call(document.querySelectorAll("[data-copy]"), initCopy);
     Array.prototype.forEach.call(document.querySelectorAll("[data-probe]"), initProbe);

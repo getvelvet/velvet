@@ -6,6 +6,7 @@ const CSP = [
   "frame-ancestors 'none'",
   "form-action 'self'",
   "img-src 'self' data:",
+  "media-src 'self'",
   "style-src 'self'",
   "font-src 'self'",
   "connect-src 'self'",

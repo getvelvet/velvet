@@ -1,7 +1,7 @@
 import { html, type Markup } from "./html.ts";
 
-/** Bump when site.css or site.js changes so browsers pick up the new file. */
-const ASSET_VERSION = "12";
+/** Bump when site.css, site.js, or showcase.js changes so browsers pick up the new file. */
+const ASSET_VERSION = "13";
 
 export interface LayoutOptions {
   title: string;
@@ -10,6 +10,8 @@ export interface LayoutOptions {
   origin: string;
   repoUrl: string;
   bodyClass: string;
+  /** Loads the deferred homepage showcase & interactive choreography bundle. */
+  showcase?: boolean;
   /** Loads the Turnstile script; only pages that render a widget ask for it. */
   turnstile?: boolean;
   /** Adds a Sponsor link to the footer. */
@@ -67,6 +69,7 @@ ${options.noindex ? html`<meta name="robots" content="noindex">` : html`<link re
 <link rel="preload" href="/assets/fonts/fraunces-variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/assets/site.css?v=${ASSET_VERSION}">
 <script src="/assets/site.js?v=${ASSET_VERSION}"></script>
+${options.showcase ? html`<script src="/assets/showcase.js?v=${ASSET_VERSION}" defer></script>` : ""}
 ${options.turnstile ? html`<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>` : ""}
 </head>
 <body class="${options.bodyClass}">

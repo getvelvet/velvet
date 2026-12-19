@@ -411,9 +411,9 @@ ${fenced("markdown", SKILL_MD)}
 export function renderHomeMarkdown(m: AgentDocsModel): string {
   return `# Velvet
 
-**Fast home cinema on every screen.**
+**Pick a movie. Press OK.**
 
-${SUMMARY} It is built to be fast: the home computer does the heavy work and the TV runs a native 60 fps app, even on a cheap streaming stick. It picks the version of a film your TV and soundbar can actually play, and starts it. Android TV, Google TV, Fire TV, an LG webOS preview, and any phone or laptop browser.
+${SUMMARY} Your home computer handles catalogs, artwork, and source ranking so the native TV app stays thin and responsive. Velvet brings your local folders, Jellyfin, Plex, WebDAV, and compatible addons into one wall, checks each release against your TV and soundbar (marking Optical native, Heavy for optical, or Audio unverified), renders clean Projection Glass subtitles, and lets you hand playback to your phone with Watch Here and Night mix. Android TV, Google TV, Fire TV, an LG webOS preview, and any phone or laptop browser.
 
 ## Install
 

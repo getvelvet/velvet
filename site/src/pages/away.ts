@@ -17,7 +17,7 @@ export function renderAway(model: AwayModel): string {
   <div class="wrap away-wrap">
     <p class="caps away-kicker">Away from home</p>
     <h1 id="away-title">Reach Velvet away from home.</h1>
-    <p class="away-lede">Velvet runs on your computer at home. Turn on Tailscale on both devices to reach it from a hotel or a friend’s place. Nothing about your home is stored here.</p>
+    <p class="away-lede">Velvet runs on your computer at home. Turn on Tailscale on both devices to reach it from a hotel or a friend’s place. Your address stays in this browser—nothing about your home is stored on getvelvet.tv.</p>
   </div>
 </section>
 
