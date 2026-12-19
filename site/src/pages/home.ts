@@ -163,7 +163,7 @@ export function renderHome(model: HomeModel): string {
           </div>
         </div>
       </div>
-      <p class="stage-footnote">Move across the shelf with clicks or arrow keys. Velvet keeps heavy indexing on your home computer so the TV shell stays thin and responsive.</p>
+      <p class="stage-footnote">Move across the shelf with clicks or arrow keys. Your home computer handles indexing and artwork so the TV app opens fast and stays out of the way.</p>
     </div>
   </div>
 </section>
@@ -219,9 +219,9 @@ export function renderHome(model: HomeModel): string {
             <span class="silo-pill">Stremio addons · Provider plugins</span>
           </header>
           <ul class="silo-items">
-            <li class="silo-item is-dup"><span>Dune.Part.Two · 4 cached links</span><em>AIOStreams / Debrid</em></li>
+            <li class="silo-item is-dup"><span>Dune.Part.Two · 4 cached links</span><em>Streaming addons</em></li>
             <li class="silo-item"><span>Comet · MediaFusion · Torrentio</span><em>Added once</em></li>
-            <li class="silo-item"><span>Zero per-TV addon setup</span><em>Sandboxed Wasm</em></li>
+            <li class="silo-item"><span>Zero per-TV addon setup</span><em>Runs on your Brain</em></li>
           </ul>
         </article>
       </div>
@@ -230,7 +230,7 @@ export function renderHome(model: HomeModel): string {
         <div class="unified-wall-top">
           <div>
             <p class="micro-caps unified-kicker">Resolved by your home Brain</p>
-            <h3 class="unified-title">Dune: Part Two <span class="unified-meta">2024 · PG-13 · 2h 46m · 5 copies merged from NAS, Jellyfin &amp; Debrid</span></h3>
+            <h3 class="unified-title">Dune: Part Two <span class="unified-meta">2024 · PG-13 · 2h 46m · 5 copies merged from NAS, Jellyfin &amp; streaming addons</span></h3>
           </div>
           <span class="unified-badge">1 entry · 0 duplicates</span>
         </div>
@@ -261,7 +261,7 @@ export function renderHome(model: HomeModel): string {
     <div class="beat-head">
       <p class="micro-caps beat-kicker">Hardware-honest ranking</p>
       <h2 id="sort-title">Five copies of tonight’s film. <span class="hero-line">One fits your room.</span></h2>
-      <p class="section-lede">Stop reading 90-character release filenames from the couch. Velvet scores every copy against each TV’s real decoders and audio path—and when it inspects a file’s container header, it catches compatible audio tracks the filename left out.</p>
+      <p class="section-lede">Stop reading 90-character release filenames from the couch. Velvet scores every copy against each TV’s real picture and sound hardware—and checks inside the file itself to catch compatible audio tracks the filename left out.</p>
     </div>
 
     <div class="sort-stage" data-sort-stage data-view="ranked" data-room="optical" data-truth="verified">
@@ -282,7 +282,7 @@ export function renderHome(model: HomeModel): string {
           </div>
           <label class="truth-toggle">
             <input type="checkbox" data-sort-truth checked>
-            <span>Container header check <small>(catches hidden DD 5.1 track)</small></span>
+            <span>File header check <small>(catches hidden DD 5.1 track)</small></span>
           </label>
         </div>
       </div>
@@ -298,7 +298,7 @@ export function renderHome(model: HomeModel): string {
 
         <div class="sort-callout" data-sort-callout>
           <span class="sort-callout-tag">Filename vs. truth</span>
-          <p data-sort-callout-text>The top Remux filename only mentions <code>TrueHD 7.1</code>, which looks heavy for optical—until container verification finds its clean embedded <code>DD 5.1</code> track. Uncheck “Container header check” above to watch it drop.</p>
+          <p data-sort-callout-text>The top copy’s filename only mentions <code>TrueHD 7.1</code>, which looks heavy for optical—until Velvet checks inside the file and finds a clean embedded <code>DD 5.1</code> track. Uncheck “File header check” above to watch it drop.</p>
         </div>
 
         <ol class="sort-list" data-sort-list>
@@ -339,7 +339,7 @@ export function renderHome(model: HomeModel): string {
         <p class="micro-caps beat-kicker">Built for a dark room</p>
         <h2 id="living-room-title">It starts. <span class="nowrap">The picture stays clear.</span></h2>
       </div>
-      <p class="section-lede">Video streams straight to your TV’s hardware decoder with zero video transcoding. Controls hug the outer edges, Projection Glass subtitles lift clear whenever controls appear, and House Lights dims the screen quietly if you pause for 25 seconds.</p>
+      <p class="section-lede">Video plays straight on your TV at full original quality—no re-encoding, no waiting on a server to shrink it. Controls hug the outer edges, Projection Glass subtitles lift clear whenever controls appear, and House Lights dims the screen quietly if you pause for 25 seconds.</p>
     </div>
 
     <div class="cinema-stage" data-cinema-stage data-sub-style="glass" data-osd="off" data-house="off">
@@ -499,7 +499,7 @@ export function renderHome(model: HomeModel): string {
         <p class="micro-caps beat-kicker">Phone remote &amp; bedside player</p>
         <h2 id="handoff-title">10:50. <span class="nowrap">Take the rest to bed.</span></h2>
       </div>
-      <p class="section-lede">Open Velvet in Safari or Chrome on your phone—nothing to install. Type with a real keyboard, glide across the wool-felt Velvet Pad, or tap <strong>This phone</strong> to catch the movie in bed with <strong>Night mix</strong> audio and built-in subtitles.</p>
+      <p class="section-lede">Open Velvet in Safari or Chrome on your phone—nothing to install. Type with a real keyboard, glide across the wool-felt Velvet Pad, or tap <strong>This phone</strong> to catch the movie in bed with <strong>Late-night audio</strong> and built-in subtitles.</p>
     </div>
 
     <div class="handoff-stage" data-handoff-stage data-handoff="tv">
@@ -552,11 +552,11 @@ export function renderHome(model: HomeModel): string {
 
             <div class="handoff-bedside" data-handoff-bedside hidden>
               <div class="handoff-bedside-video">
-                <span class="bedside-tag">Watch Here · Direct video copy</span>
+                <span class="bedside-tag">Watch Here · Original video</span>
                 <span class="bedside-time tabular">1:10:17 · First frame landed</span>
               </div>
               <div class="bedside-controls">
-                <button type="button" class="pill-toggle is-active" data-nightmix-toggle aria-pressed="true">Night mix · On</button>
+                <button type="button" class="pill-toggle is-active" data-nightmix-toggle aria-pressed="true">Late-night audio · On</button>
                 <div class="sleep-pills" role="group" aria-label="Sleep timer">
                   <button type="button" class="sleep-pill" data-sleep-btn="off" aria-pressed="false">Off</button>
                   <button type="button" class="sleep-pill" data-sleep-btn="15m" aria-pressed="false">15m</button>
@@ -565,7 +565,7 @@ export function renderHome(model: HomeModel): string {
                   <button type="button" class="sleep-pill" data-sleep-btn="end" aria-pressed="false">End</button>
                 </div>
               </div>
-              <p class="bedside-note" data-bedside-note>Night mix softens explosions and lifts voices. Sleep pauses after 30m without marking watched—Doze Rewind takes you right back.</p>
+              <p class="bedside-note" data-bedside-note>Late-night audio softens explosions and lifts voices. Sleep pauses after 30m without marking watched—Doze Rewind takes you right back.</p>
               <div class="handoff-confirm-actions">
                 <button type="button" class="button" data-handoff-return>Send back to TV</button>
               </div>
@@ -586,7 +586,7 @@ export function renderHome(model: HomeModel): string {
       <div class="swatch-copy">
         <p class="micro-caps beat-kicker">The couch, not the curtain</p>
         <h3>Five curated upholstery dyes.</h3>
-        <p>Instead of muddy poster colors or harsh neon, Velvet quantizes whatever you’re watching onto five OKLCH-balanced wool dyes—settling back to Velvet Oxblood when idle. Tap any swatch below to feel the remote and this page re-dye.</p>
+        <p>Instead of harsh neon or muddy auto-tints, Velvet shifts gently between five warm wool dyes matched to what you’re watching—settling back to Velvet Oxblood when idle. Tap any swatch below to see the remote and this page re-dye.</p>
 
         <div class="felt-swatches" role="radiogroup" aria-label="Velvet 5-dye Swatch Book">
           ${SWATCH_BOOK.map(
@@ -617,7 +617,7 @@ export function renderHome(model: HomeModel): string {
             </video>
             <button type="button" class="dolly-replay" data-dolly-replay hidden>Replay macro</button>
           </div>
-          <figcaption class="dolly-caption"><strong>Pressed wool felt, not flat glass.</strong> Short-pile dye-locked grain on the Velvet Pad shifts cleanly with the film.</figcaption>
+          <figcaption class="dolly-caption"><strong>Pressed wool felt, not flat glass.</strong> Brushed wool texture on the Velvet Pad shifts cleanly with whatever you’re watching.</figcaption>
         </figure>
       </div>
     </div>

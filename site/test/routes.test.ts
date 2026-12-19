@@ -50,7 +50,9 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, and LG we
   assert.ok(html.includes("/assets/screens/settings-subtitles.webp"));
   assert.ok(html.includes("Optical native") && html.includes("Heavy for optical") && html.includes("Audio unverified"));
   assert.ok(html.includes("Release Radar") && html.includes("Household profiles"));
-  assert.ok(html.includes("Night mix") && html.includes("built-in subtitles"));
+  assert.ok(html.includes("Late-night audio") && html.includes("built-in subtitles"));
+  assert.ok(!html.includes("Night mix"), "use the plain-English Web Remote label Late-night audio");
+  assert.ok(!/transcoding|OKLCH|Sandboxed Wasm/i.test(html), "keep builder jargon out of consumer homepage copy");
   assert.ok(html.includes("/assets/media/dolly-source-rack.mp4") && html.includes("/assets/media/dolly-felt-ochre.mp4"));
   assert.ok(html.includes('src="/assets/showcase.js?v=13" defer'));
   assert.ok(html.includes("bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv &lt;tv-ip&gt;"), "works on a fresh clone, with no Wasm build");

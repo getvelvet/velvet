@@ -24,7 +24,7 @@ Approved brand system for **Velvet**, evolving our living-room identity from the
 ### Lead Dye — Velvet Oxblood (default home & brand dye)
 | Plane | Hex | Role |
 | :--- | :--- | :--- |
-| Sheen (with-nap highlight) | `#7A1E2E` | Diagonal nap highlight, active scrub fill, border catch |
+| Sheen (with-nap highlight) | `#7A1E2E` | Diagonal nap highlight, felt sheen bloom, border catch |
 | **Velvet Oxblood** (with-nap) | `#5C1420` | Lead upholstery dye, primary brand surfaces & active controls |
 | Against-Nap (shadow) | `#3D0C15` | Diagonal shadow plane, brushed card depth, focus ground |
 | Deep / Deboss | `#24070D` | Debossed `velvet` supergraphics & grounded shadow |

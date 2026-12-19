@@ -145,7 +145,7 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
         val displayPos = state.pendingSkipPositionSecs ?: playback.positionSecs
         val progress = if (duration > 0) (displayPos / duration).toFloat().coerceIn(0f, 1f) else 0f
         bar(canvas, 1f, CONTROL)
-        bar(canvas, progress, DYE_LINE)
+        bar(canvas, progress, LAMP)
         fill.color = TEXT
         canvas.drawCircle(120f + 1680f * progress, 944f, 12f, fill)
 
@@ -231,7 +231,7 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
         val CONTROL_BORDER = Color.parseColor("#888178")
         val TEXT = Color.parseColor("#F2EFEA")
         val MUTED = Color.parseColor("#B8B1A7")
-        val DYE_LINE = Color.parseColor("#C45C6C")
+        val LAMP = Color.parseColor("#E9DABB")
         val DYE_MUTED = Color.parseColor("#DEC6CA")
         val ONLINE = Color.parseColor("#9AC8A2")
     }

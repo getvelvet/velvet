@@ -41,6 +41,7 @@ LEAD DYE — VELVET OXBLOOD                2AM OLED DARK-ROOM GROUND
   #24070D  Deep Deboss       recessed     #F2EFEA  Warm Ivory        primary ink
   #F5EFEA  Warm Ivory Ink    12.1:1 AAA   #B8B1A7  Stone             secondary
   #DEC6CA  Muted Rose Ivory  secondary    #888178  Pewter            tertiary
+                                          #E9DABB  Quiet Champagne   focus · scrub lamp
 
 FILM-ADAPTIVE SWATCH BOOK (5 OKLCH-BALANCED DYES)
   Oxblood #5C1420 (lead/idle) · Bottle Green #245940 · Warm Ochre #8F5614
@@ -127,7 +128,7 @@ Velvet Oxblood is the default brand, website, icon, and resting `/remote` uphols
 
 | Plane | Value | Role |
 | :--- | :--- | :--- |
-| Oxblood Sheen | `#7A1E2E` | Diagonal with-nap highlight, scrub fill, active hairline catch |
+| Oxblood Sheen | `#7A1E2E` | Diagonal with-nap highlight, felt sheen bloom, active hairline catch |
 | **Velvet Oxblood** | `#5C1420` | Lead with-nap upholstery dye, primary brand & tactile control fill |
 | Smoked Bordeaux | `#3D0C15` | Against-nap shadow plane, brushed card depth, focused row ground |
 | Deep Deboss | `#24070D` | Debossed `velvet` supergraphics & grounded shadow |
@@ -455,7 +456,7 @@ parallax: it moves one text block on a paused screen, never layers against each 
   spine entry when at least two entries have AniList scores. Keep TV scores free of provider names, badges, and
   color coding. Phone Remote Title Detail can add one Stone provenance word, as in
   `★ 8.6 · AniList`.
-- Show progress as slim bars (`4px`, Quiet Champagne `#E9DABB` lamplight filaments on OSD, start-time tracks, and countdowns) or radial rings. Show watched as a quiet check.
+- Show progress as slim bars (`3–4px`, Quiet Champagne `#E9DABB` lamplight filaments on card progress pills, detail watched bars, trailer & OSD scrub, start-time tracks, and countdowns) or radial rings. Show watched as a quiet Warm Ivory check.
 - State hardware truth plainly in source rows: optical badge, cached state, remux, size.
 - Put remote hints at the bottom in 22px Stone, with the key name (`OK`, `Back`) in Bold ivory:
   on Browse the left hint names where Back steps out to (`Back  A24` / `Back  HBO` /
@@ -534,7 +535,7 @@ what to do next.
   VectorDrawable (Notched Swatch + Fraunces Soft SemiBold `velvet`), and two Espresso `#131110` cards (radius `28`):
   **Brain** (Oxblood muted heading, status dots in sage or pewter, "Press OK to reconnect") and
   **Pair your phone** (80px JetBrains Mono code grouped `XXX XXX`). During playback it collapses to
-  a scrimmed OSD with an Oxblood `#C45C6C` scrub fill and Mono timecodes, or a small Espresso "Trailer" pill.
+  a scrimmed OSD with a Quiet Champagne `#E9DABB` scrub fill, Warm Ivory thumb, and Mono timecodes, or a small Espresso "Trailer" pill.
 - **Brain "remote unavailable" page** (`remote_fallback()` in `http.rs`): espresso card with an
   Oxblood muted eyebrow micro-caps (`Companion Remote`), the inline outlined Notched Swatch +
   `Fraunces` Soft SemiBold `velvet` lockup SVG, and the message in Stone. Test-locked colors.
@@ -631,13 +632,16 @@ remote, so every word has to be readable at 10 feet and actionable with five but
 | Caption tokens and behavior | `CaptionConfig.kt`, `VelvetSubtitleView.kt`, `CaptionNormalizer.kt` |
 | TV fallback | `VelvetFallbackView.kt` |
 | Web Remote | `web-remote/index.html`, `styles.css`, `app.js`, `manifest.webmanifest` |
+| webOS TV & marketing site | `client-tv/webos/styles.css`, `site/public/assets/site.css` |
 | Brain fallback page and branding test | `crates/velvet-brain/src/http.rs` |
+| Cross-surface focus/lamp contract gate | `scripts/check-contracts.py` (`check_focus_lamp_parity`) |
 | Adaptive palette | `crates/velvet-artwork/src/lib.rs`, `crates/velvet-proto/src/lib.rs` |
 | Master brand art | `assets/brand/*.svg`, `assets/icon.svg` |
 
 **When you change brand-bearing code, run:**
 
 ```bash
+python3 scripts/check-contracts.py                                   # cross-surface Quiet Champagne parity
 cargo test -p velvet-brain web_remote_brand_and_font_assets_hold_velvet_v3_locks  # locked web/fallback tokens
 cargo test -p velvet-artwork                                         # adaptive palette + 4.5:1 floor
 (cd client-tv/engine && zig build test)                              # springs, reduced motion, text atlas

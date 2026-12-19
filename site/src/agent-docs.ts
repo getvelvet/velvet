@@ -413,7 +413,7 @@ export function renderHomeMarkdown(m: AgentDocsModel): string {
 
 **Pick a movie. Press OK.**
 
-${SUMMARY} Your home computer handles catalogs, artwork, and source ranking so the native TV app stays thin and responsive. Velvet brings your local folders, Jellyfin, Plex, WebDAV, and compatible addons into one wall, checks each release against your TV and soundbar (marking Optical native, Heavy for optical, or Audio unverified), renders clean Projection Glass subtitles, and lets you hand playback to your phone with Watch Here and Night mix. Android TV, Google TV, Fire TV, an LG webOS preview, and any phone or laptop browser.
+${SUMMARY} Your home computer handles catalogs, artwork, and source ranking so the native TV app stays light and responsive. Velvet brings your local folders, Jellyfin, Plex, WebDAV, and compatible addons into one wall, checks each release against your TV and soundbar (marking Optical native, Heavy for optical, or Audio unverified), renders clean Projection Glass subtitles, and lets you hand playback to your phone with Watch Here and Late-night audio. Android TV, Google TV, Fire TV, an LG webOS preview, and any phone or laptop browser.
 
 ## Install
 

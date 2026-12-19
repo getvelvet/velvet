@@ -927,6 +927,7 @@ def check_focus_lamp_parity() -> None:
     site_css = (ROOT / "site/public/assets/site.css").read_text(encoding="utf-8").lower()
     android_colors = (ROOT / "client-tv/android/app/src/main/res/values/colors.xml").read_text(encoding="utf-8").lower()
     android_styles = (ROOT / "client-tv/android/app/src/main/res/values/styles.xml").read_text(encoding="utf-8").lower()
+    fallback_kt = (ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/VelvetFallbackView.kt").read_text(encoding="utf-8").lower()
 
     checks = [
         ("theme.zig COLOR_LAMP", "COLOR_LAMP = rgba(233, 218, 187, 255)" in theme_zig),
@@ -941,6 +942,7 @@ def check_focus_lamp_parity() -> None:
         ("site.css hero poster ring", "0 0 0 4px var(--lamp)" in site_css),
         ("android colors.xml velvet_lamp", '<color name="velvet_lamp">#e9dabb</color>' in android_colors),
         ("android styles.xml colorAccent", "@color/velvet_lamp" in android_styles),
+        ("VelvetFallbackView.kt LAMP scrub", 'color.parsecolor("#e9dabb")' in fallback_kt and "bar(canvas, progress, lamp)" in fallback_kt),
     ]
     failed = [name for name, ok in checks if not ok]
     if failed:

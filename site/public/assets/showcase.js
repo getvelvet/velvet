@@ -241,9 +241,9 @@
     optical: {
       label: "Living room (Optical S/PDIF · DV Profile 8 / HDR10)",
       calloutVerified:
-        "The top Remux filename only mentions TrueHD 7.1, which looks heavy for optical—until container verification finds its clean embedded DD 5.1 track. Uncheck “Container header check” to watch it drop.",
+        "The top copy’s filename only mentions TrueHD 7.1, which looks heavy for optical—until Velvet checks inside the file and finds a clean embedded DD 5.1 track. Uncheck “File header check” above to watch it drop.",
       calloutRaw:
-        "Without header verification, Velvet plays it safe: the TrueHD 7.1 Remux drops to #4 (Heavy for optical) and the AC-3 5.1 DV Profile 8 WEB-DL rises to #1.",
+        "Without checking inside the file, Velvet plays it safe: the TrueHD 7.1 copy drops to #4 (Heavy for optical) and the AC-3 5.1 DV Profile 8 copy rises to #1.",
     },
     earc: {
       label: "Cinema room (HDMI eARC · Lossless TrueHD 7.1 · DV P8)",
@@ -441,7 +441,7 @@
     alex:
       "Alex · Optical 5.1 default · Subtitles: English Minimal · Dune: Part Two paused at 1:10:22 · Trakt sync enabled.",
     sam:
-      "Sam · Subtitles always on (Glass) · Night mix preferred after 10 PM · Own Continue Watching shelf without touching Alex’s episode progress.",
+      "Sam · Subtitles always on (Glass) · Late-night audio preferred after 10 PM · Own Continue Watching shelf without touching Alex’s episode progress.",
   };
 
   function initTonight() {
@@ -567,7 +567,7 @@
         if (confirmBox) confirmBox.hidden = true;
         if (bedsideBox) bedsideBox.hidden = false;
         if (phoneBadge) phoneBadge.textContent = "Catching stream · 1:10:17";
-        if (phoneSpec) phoneSpec.textContent = "This phone · −5s overlap · Direct video copy";
+        if (phoneSpec) phoneSpec.textContent = "This phone · −5s overlap · Original video";
         if (explainer) {
           explainer.textContent =
             "Phone starts at 1:10:17 (−5s). The living-room TV stays running until your phone renders its first frame…";
@@ -580,7 +580,7 @@
             if (phoneBadge) phoneBadge.textContent = "Playing · 1:10:17";
             if (explainer) {
               explainer.textContent =
-                "First frame landed on your phone—now the TV pauses cleanly. Night mix and Sleep timer stay one tap away.";
+                "First frame landed on your phone—now the TV pauses cleanly. Late-night audio and Sleep timer stay one tap away.";
             }
             announce("Playback handed off to your phone at 1:10:17; living room TV paused.");
           },
@@ -601,8 +601,8 @@
     function updateBedsideNote() {
       if (!bedsideNote) return;
       var audioCopy = nightOn
-        ? "Night mix softens explosions and lifts voices."
-        : "Standard stereo mix active.";
+        ? "Late-night audio softens explosions and lifts voices."
+        : "Standard stereo audio active.";
       var sleepCopy =
         sleepVal === "off"
           ? "Sleep timer off."
@@ -615,7 +615,7 @@
         nightOn = !nightOn;
         nightBtn.classList.toggle("is-active", nightOn);
         nightBtn.setAttribute("aria-pressed", nightOn ? "true" : "false");
-        nightBtn.textContent = nightOn ? "Night mix · On" : "Night mix · Off";
+        nightBtn.textContent = nightOn ? "Late-night audio · On" : "Late-night audio · Off";
         updateBedsideNote();
       });
     }
