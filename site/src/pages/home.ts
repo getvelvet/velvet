@@ -13,7 +13,7 @@ export interface HomeModel {
 }
 
 /** Bump when any capture under /assets/screens changes, so browsers drop the cached copy. */
-const SCREENS_VERSION = "10";
+const SCREENS_VERSION = "11";
 const MEDIA_VERSION = "1";
 const SMALL_WIDTH = 960;
 
