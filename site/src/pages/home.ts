@@ -97,7 +97,6 @@ export function renderHome(model: HomeModel): string {
     </ul>`;
 
   const leadFilm = EVENING_FILMS[0]!;
-  const tvSizes = "(max-width: 640px) 92vw, (max-width: 1099px) 88vw, 960px";
 
   const main = html`
 <!-- Beat 1: Opening — One film, one evening, interactive living-room wall -->
@@ -117,7 +116,11 @@ export function renderHome(model: HomeModel): string {
     <div class="hero-stage-shell" data-hero-wall>
       <div class="tv-bezel tv-bleed">
         <div class="tv-surface">
-          <img class="tv-backdrop-img" src="${shot("browse")}" srcset="${shotSrcset("browse", 1920)}" sizes="${tvSizes}" width="1920" height="1080" alt="Velvet on a TV: the Movies wall with Trending selected, a six-poster row, and one details line with year, rating, runtime, and finish time." fetchpriority="high">
+          <div class="tv-backdrops" aria-hidden="true">
+            ${EVENING_FILMS.map(
+              (film, index) => html`<img class="tv-backdrop-img${index === 0 ? " is-active" : ""}" data-hero-backdrop="${index}" src="${media(`backdrops/${film.id}.webp`)}" width="${index === 0 ? "1280" : "960"}" height="${index === 0 ? "720" : "540"}" alt=""${index === 0 ? ' fetchpriority="high"' : ' loading="lazy" decoding="async"'}>`,
+            )}
+          </div>
           <div class="tv-scrim" aria-hidden="true"></div>
           <div class="tv-chrome">
             <div class="tv-topbar">
@@ -147,12 +150,8 @@ export function renderHome(model: HomeModel): string {
             </div>
             <div class="tv-poster-wall" role="listbox" aria-label="Interactive Velvet TV poster row">
               ${EVENING_FILMS.map(
-                (film, index) => html`<button type="button" class="tv-poster ${film.hueClass}${index === 0 ? " is-focused" : ""}" role="option" aria-selected="${index === 0 ? "true" : "false"}" data-hero-poster data-index="${index}" data-title="${film.title}" data-year="${film.year}" data-cert="${film.cert}" data-runtime="${film.runtime}" data-ends="${film.endsAt}" data-synopsis="${film.synopsis}" data-dye="${film.dye}" data-sources="${film.sourceCount}">
-                  <span class="tv-poster-art" aria-hidden="true">
-                    <span class="tv-poster-eyebrow">${film.studio}</span>
-                    <span class="tv-poster-name">${film.title}</span>
-                    <span class="tv-poster-foot">${film.year} · ${film.sourceCount} copies</span>
-                  </span>
+                (film, index) => html`<button type="button" class="tv-poster${index === 0 ? " is-focused" : ""}" role="option" aria-selected="${index === 0 ? "true" : "false"}" aria-label="${film.title} (${film.year})" data-hero-poster data-index="${index}" data-title="${film.title}" data-year="${film.year}" data-cert="${film.cert}" data-runtime="${film.runtime}" data-ends="${film.endsAt}" data-synopsis="${film.synopsis}" data-dye="${film.dye}" data-sources="${film.sourceCount}">
+                  <img class="tv-poster-img" src="${media(`posters/${film.id}.webp`)}" width="260" height="390" alt="${film.title} (${film.year}) poster"${index === 0 ? ' fetchpriority="high"' : ' decoding="async"'}>
                 </button>`,
               )}
             </div>
@@ -344,7 +343,7 @@ export function renderHome(model: HomeModel): string {
 
     <div class="cinema-stage" data-cinema-stage data-sub-style="glass" data-osd="off" data-house="off">
       <div class="cinema-frame">
-        <img class="cinema-img" src="${shot("playback-osd")}" srcset="${shotSrcset("playback-osd", 1920)}" sizes="(max-width: 640px) 96vw, 1180px" width="1920" height="1080" loading="lazy" decoding="async" alt="Velvet playback screen over a warm desert horizon with controls pinned to the edges and the middle of the picture untouched.">
+        <img class="cinema-img" src="${media("backdrops/dune-part-two.webp")}" width="1280" height="720" loading="lazy" decoding="async" alt="Dune: Part Two playback screen with controls pinned to the outer edges and the center of the picture untouched.">
         <div class="cinema-scrim-top" aria-hidden="true"></div>
         <div class="cinema-scrim-bottom" aria-hidden="true"></div>
 
@@ -510,7 +509,7 @@ export function renderHome(model: HomeModel): string {
             <span class="handoff-badge" data-tv-state-badge>Playing · 1:10:22</span>
           </div>
           <div class="handoff-tv-screen">
-            <img src="${shot("playback-osd")}" srcset="${shotSrcset("playback-osd", 1920)}" sizes="(max-width: 860px) 92vw, 660px" width="1920" height="1080" loading="lazy" decoding="async" alt="Dune: Part Two playing in the living room before handoff to the phone.">
+            <img src="${media("backdrops/dune-part-two.webp")}" width="1280" height="720" loading="lazy" decoding="async" alt="Dune: Part Two playing in the living room before handoff to the phone.">
             <div class="handoff-tv-dim" aria-hidden="true">
               <p class="micro-caps">Paused after phone caught playback</p>
               <p class="handoff-tv-dim-title">Playing on your phone</p>
@@ -572,7 +571,7 @@ export function renderHome(model: HomeModel): string {
             </div>
 
             <div class="handoff-pad-preview">
-              <img class="handoff-remote-img" src="${shot("web-remote-compact")}" width="780" height="1688" loading="lazy" decoding="async" alt="Velvet Phone Remote showing the felt Velvet Pad touchpad and Watch Here controls.">
+              <img class="handoff-remote-img" src="${shot("remote-ochre")}" width="780" height="1688" loading="lazy" decoding="async" alt="Velvet Phone Remote playing Dune: Part Two in Warm Ochre above the pressed wool felt Velvet Pad.">
             </div>
           </div>
         </div>

@@ -35,7 +35,8 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
   assert.ok(html.includes("curl -fsSL https://getvelvet.tv/install.sh | bash"));
   assert.ok(html.includes("getvelvet.tv/apk"));
   assert.ok(html.includes("adb install -r velvet-tv.apk"));
-  for (const shot of ["browse", "detail-trailer", "playback-osd", "web-remote-compact"]) assert.ok(html.includes(`/assets/screens/${shot}.webp`));
+  for (const shot of ["source-picker", "detail-trailer", "settings-subtitles", "remote-ochre"]) assert.ok(html.includes(`/assets/screens/${shot}.webp`));
+  assert.ok(html.includes("/assets/media/posters/dune-part-two.webp") && html.includes("/assets/media/backdrops/dune-part-two.webp"));
   assert.ok(html.includes("https://github.com/sponsors/0xBreadguy"));
   assert.ok(html.includes("https://github.com/getvelvet/velvet/blob/master/LICENSE"));
   assert.ok(html.includes("https://github.com/getvelvet/velvet/blob/master/docs/legal/TRADEMARK.md"));

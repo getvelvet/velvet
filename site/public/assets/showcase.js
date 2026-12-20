@@ -121,6 +121,7 @@
     var shell = document.querySelector("[data-hero-wall]");
     if (!shell) return;
     var posters = Array.prototype.slice.call(shell.querySelectorAll("[data-hero-poster]"));
+    var backdrops = Array.prototype.slice.call(shell.querySelectorAll("[data-hero-backdrop]"));
     var titleEl = shell.querySelector("[data-hero-film-title]");
     var yearEl = shell.querySelector("[data-hero-film-year]");
     var certEl = shell.querySelector("[data-hero-film-cert]");
@@ -141,6 +142,9 @@
         btn.classList.toggle("is-focused", on);
         btn.setAttribute("aria-selected", on ? "true" : "false");
         btn.tabIndex = on ? 0 : -1;
+      });
+      backdrops.forEach(function (img, i) {
+        img.classList.toggle("is-active", i === next);
       });
       if (titleEl) titleEl.textContent = target.getAttribute("data-title") || "";
       if (yearEl) yearEl.textContent = target.getAttribute("data-year") || "";
