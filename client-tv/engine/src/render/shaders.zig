@@ -63,8 +63,8 @@ pub const SDF_RECT_VERT_SRC = "#version 300 es\nprecision highp float;\n#define 
     \\}
 ;
 
-/// 1. Instanced SDF rectangle with gradients, calibrated Pressed Wool Felt micro-pile texture,
-/// inset borders, optical halo and fill bar.
+/// 1. Instanced SDF rectangle with gradients, Hybrid Merino Wool Felt (curved-fiber normal/AO atlas
+/// + 3D rolled cushion shoulder + Sony Charlie microfiber sheen BRDF), inset borders, optical halo, and fill bar.
 pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS ++
     \\#define uBoxSize vGeometry.xy
     \\#define uGlowMargin vGeometry.z
@@ -82,25 +82,32 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\#define uFeltSheen vFeltSheen
     \\#define uFeltDeep vFeltDeep
     \\
+    \\uniform sampler2D uFeltAtlas;
     \\out vec4 fragColor;
     \\
     \\const vec3 FELT_LAMP_RGB = vec3(233.0, 218.0, 187.0) / 255.0;
+    \\const float FELT_PI = 3.14159265359;
     \\
-    \\highp float feltHash(highp vec2 p) {
-    \\    highp vec3 q = fract(vec3(p.xyx) * 0.1031);
-    \\    q += dot(q, q.yzx + 33.33);
-    \\    return fract((q.x + q.y) * q.z);
+    \\vec3 feltToLinear(vec3 c) {
+    \\    vec3 lo = c / 12.92;
+    \\    vec3 hi = pow(max((c + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+    \\    return mix(lo, hi, step(vec3(0.04045), c));
     \\}
     \\
-    \\float feltNoise(highp vec2 p) {
-    \\    highp vec2 i = floor(p);
-    \\    highp vec2 f = fract(p);
-    \\    vec2 u = f * f * (3.0 - 2.0 * f);
-    \\    float a = feltHash(i);
-    \\    float b = feltHash(i + vec2(1.0, 0.0));
-    \\    float c = feltHash(i + vec2(0.0, 1.0));
-    \\    float d = feltHash(i + vec2(1.0, 1.0));
-    \\    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 2.0 - 1.0;
+    \\vec3 feltToSrgb(vec3 c) {
+    \\    vec3 lo = c * 12.92;
+    \\    vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    \\    return mix(lo, hi, step(vec3(0.0031308), c));
+    \\}
+    \\
+    \\float feltCharlieD(float r, float NoH) {
+    \\    float invR = 1.0 / max(r, 0.08);
+    \\    float sin2h = max(1.0 - NoH * NoH, 0.0078125);
+    \\    return (2.0 + invR) * pow(sin2h, invR * 0.5) / (2.0 * FELT_PI);
+    \\}
+    \\
+    \\float feltClothV(float NoV, float NoL) {
+    \\    return 1.0 / (4.0 * (NoL + NoV - NoL * NoV) + 0.002);
     \\}
     \\
 ++ kiln_shaders.SD_ROUNDED_BOX_GLSL ++
@@ -116,33 +123,64 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\    float tY = clamp((vLocalPx.y - uGlowMargin) / max(uBoxSize.y, 1.0), 0.0, 1.0);
     \\    vec4 fillCol = all(equal(uColorTop, uColorBottom)) ? uColorTop : mix(uColorTop, uColorBottom, tY);
     \\
-    \\    // Calibrated Pressed Wool Felt: dye-locked matte micro-tufts + soft wool depth + top bevel catch.
-    \\    // Evaluated strictly in pixel space (zero stretch across aspect ratios) and only on felt surfaces.
+    \\    // Hybrid Pressed-Merino Wool Felt: 2-tap non-tiling curved-fiber atlas (NormalXY, Height, Micro-AO)
+    \\    // + 3D rolled cushion shoulder + Sony Charlie microfiber sheen BRDF + chromatic subsurface pores.
+    \\    // Faster than multi-octave procedural noise on mobile/TV GPUs and matches Web Remote & Site 1:1.
     \\    if (uFeltStrength > 0.001 && fillMask > 0.001) {
     \\        highp vec2 local = max(vLocalPx - vec2(uGlowMargin), vec2(0.0));
-    \\        highp vec2 fp = local * 0.68;
-    \\        float depth = feltNoise(fp * 0.032 + vec2(2.4, -6.1)) * 0.22;
-    \\        float tuftMed = feltNoise(fp * 0.54 + vec2(3.1, 7.4));
-    \\        float tuftFine = feltNoise(fp * 1.12 - vec2(11.2, -4.7));
-    \\        float tuftMicro = feltNoise(fp * 1.68 + vec2(19.7, -8.3));
-    \\        float tuftNext = feltNoise((fp + vec2(0.65)) * 0.85 + vec2(3.1, 7.4));
-    \\        float relief = (tuftMed - tuftNext) * 0.34;
-    \\        float fA = 1.0 - abs(feltNoise(vec2(fp.x * 0.42 + fp.y * 0.28, -fp.x * 0.28 + fp.y * 1.12)));
-    \\        float fB = 1.0 - abs(feltNoise(vec2(fp.x * 0.31 - fp.y * 0.44 + 9.2, fp.x * 1.02 + fp.y * 0.25)));
-    \\        float fA2 = fA * fA;
-    \\        float fB2 = fB * fB;
-    \\        float matted = (fA2 * fA2 + fB2 * fB2 - 0.35) * 0.26;
-    \\        float topBevel = exp(-local.y / 11.0) * 0.075;
-    \\        float sig = (depth + tuftMed * 0.30 + tuftFine * 0.34 + tuftMicro * 0.22 + relief * 0.28 + matted + topBevel) * uFeltStrength;
-    \\        if (sig > 0.0) {
-    \\            fillCol.rgb = mix(fillCol.rgb, uFeltSheen, clamp(sig * 0.24, 0.0, 0.62));
-    \\        } else {
-    \\            fillCol.rgb = mix(fillCol.rgb, uFeltDeep, clamp(-sig * 0.26, 0.0, 0.62));
-    \\        }
-    \\        float crest = max(0.0, tuftFine * 0.55 + tuftMicro * 0.45 - 0.48) * 1.35 * uFeltStrength;
-    \\        if (crest > 0.001) {
-    \\            fillCol.rgb = mix(fillCol.rgb, FELT_LAMP_RGB, clamp(crest * 0.042, 0.0, 0.13));
-    \\        }
+    \\        const mat2 rot37 = mat2(0.7986, -0.6018, 0.6018, 0.7986);
+    \\        vec4 t1 = texture(uFeltAtlas, local / 118.0);
+    \\        vec4 t2 = texture(uFeltAtlas, (rot37 * local) / 285.0);
+    \\
+    \\        vec2 fn1 = t1.rg * 2.0 - 1.0;
+    \\        vec2 fn2 = rot37 * (t2.rg * 2.0 - 1.0);
+    \\        vec2 fiberN = fn1 * 0.74 + fn2 * 0.26;
+    \\        float fiberH = clamp(t1.b * 0.74 + t2.b * 0.26, 0.0, 1.0);
+    \\        float fiberAO = clamp(t1.a * 0.72 + t2.a * 0.28, 0.0, 1.0);
+    \\        float fiberTip = smoothstep(0.56, 0.94, fiberH);
+    \\
+    \\        // Analytic outward SDF gradient for the rolled cushion shoulder
+    \\        vec2 gE = vec2(
+    \\            sdRoundedBox(p + vec2(0.6, 0.0), halfSize, uRadii) - sdRoundedBox(p - vec2(0.6, 0.0), halfSize, uRadii),
+    \\            sdRoundedBox(p + vec2(0.0, 0.6), halfSize, uRadii) - sdRoundedBox(p - vec2(0.0, 0.6), halfSize, uRadii)
+    \\        );
+    \\        float gLen = length(gE);
+    \\        vec2 edgeN = gLen > 1e-4 ? gE / gLen : vec2(0.0, -1.0);
+    \\
+    \\        float shoulderT = clamp(max(-d, 0.0) / 12.0, 0.0, 1.0);
+    \\        float shoulderSlope = pow(1.0 - smoothstep(0.0, 1.0, shoulderT), 1.65) * 0.62;
+    \\        vec2 normP = p / max(halfSize, vec2(1.0));
+    \\        vec2 crownSlope = normP * 0.18;
+    \\
+    \\        vec3 N = normalize(vec3(edgeN * shoulderSlope + crownSlope + fiberN * 0.46, 1.0));
+    \\        vec3 N_macro = normalize(vec3(edgeN * shoulderSlope + crownSlope, 1.0));
+    \\        vec3 V = vec3(0.0, 0.0, 1.0);
+    \\        vec3 L1 = normalize(vec3(-0.42, -0.64, 0.64));
+    \\
+    \\        vec3 dyeBaseLin = feltToLinear(fillCol.rgb);
+    \\        vec3 dyeSheenLin = feltToLinear(uFeltSheen);
+    \\        vec3 dyeDeepLin = feltToLinear(uFeltDeep);
+    \\        vec3 lampLin = feltToLinear(FELT_LAMP_RGB);
+    \\        vec3 L1Col = mix(vec3(1.0), lampLin, 0.46) * 1.18;
+    \\
+    \\        // Chromatic multiple-scattering pore deepening into dye-locked deep tone
+    \\        vec3 woolAlb = pow(max(dyeBaseLin, vec3(0.0005)), vec3(mix(1.48, 0.92, fiberAO)));
+    \\        float NoL = max(dot(N, L1), 0.0);
+    \\        float wrapL = clamp((dot(N, L1) + 0.36) / 1.36, 0.0, 1.0);
+    \\        float NoV = max(dot(N, V), 0.05);
+    \\        vec3 H1 = normalize(L1 + V);
+    \\        float charlie = feltCharlieD(mix(0.62, 0.42, fiberTip), max(dot(N, H1), 0.0)) * feltClothV(NoV, max(NoL, 0.06)) * FELT_PI * NoL;
+    \\
+    \\        vec3 sheenTint = mix(dyeSheenLin * 1.28, lampLin * vec3(1.0, 0.84, 0.78), 0.26);
+    \\        vec3 ambient = woolAlb * 0.32 + dyeDeepLin * 0.24 * (1.0 - fiberAO);
+    \\        vec3 diffuse = woolAlb * (wrapL * L1Col * 0.92);
+    \\        vec3 sheen = sheenTint * (charlie * L1Col * 0.34) * (0.60 + 0.60 * fiberTip);
+    \\        float grazing = pow(1.0 - max(dot(N_macro, V), 0.0), 2.25);
+    \\        float edgeBias = 0.16 + 0.84 * clamp(dot(edgeN, normalize(L1.xy)) * 0.55 + 0.55, 0.0, 1.0);
+    \\        vec3 rimFuzz = mix(dyeSheenLin * 1.22, lampLin * 0.78, 0.34) * grazing * edgeBias * (0.20 + 0.24 * fiberTip);
+    \\
+    \\        vec3 feltSrgb = clamp(feltToSrgb(ambient + diffuse + sheen + rimFuzz), 0.0, 1.0);
+    \\        fillCol.rgb = mix(fillCol.rgb, feltSrgb, clamp(uFeltStrength, 0.0, 1.0));
     \\    }
     \\
     \\    // Optional internal progress fill (e.g., Instant Trailer dwell bar)

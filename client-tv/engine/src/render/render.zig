@@ -211,6 +211,7 @@ pub const GlesRenderer = struct {
 
     // Instanced VAOs for Velvet CustomPasses (`kiln.quad_vao` serves unit-quad draws).
     felt_vao: gl.GLuint = 0,
+    felt_atlas_tex: gl.GLuint = 0,
     card_vao: gl.GLuint = 0,
 
     // Long-lived Kiln CustomPass descriptors (stable heap addresses inside `GlesRenderer`).
@@ -406,6 +407,7 @@ pub const GlesRenderer = struct {
         initInstanceVao(FeltInstance, &self.felt_vao, caps.separate_vertex_bindings);
         initInstanceVao(CardInstance, &self.card_vao, caps.separate_vertex_bindings);
         gl.glBindVertexArray(0);
+        self.felt_atlas_tex = try createMerinoFeltAtlasTexture(self.allocator);
 
         const main_fbo = self.kiln.main_fbo;
         gl.glGenFramebuffers(self.blur_fbo.len, &self.blur_fbo);
@@ -454,6 +456,7 @@ pub const GlesRenderer = struct {
                 if (p != 0) gl.glDeleteProgram(p);
             }
             if (self.felt_vao != 0) gl.glDeleteVertexArrays(1, &self.felt_vao);
+            if (self.felt_atlas_tex != 0) gl.glDeleteTextures(1, &self.felt_atlas_tex);
             if (self.card_vao != 0) gl.glDeleteVertexArrays(1, &self.card_vao);
             if (self.blur_fbo[0] != 0) gl.glDeleteFramebuffers(self.blur_fbo.len, &self.blur_fbo);
             if (self.blur_tex[0] != 0) gl.glDeleteTextures(self.blur_tex.len, &self.blur_tex);
@@ -810,6 +813,8 @@ pub const GlesRenderer = struct {
     fn feltDraw(ctx: *anyopaque, run: kiln_pass.PassRun, frame: *const kiln_pass.PassFrame) void {
         const self: *GlesRenderer = @ptrCast(@alignCast(ctx));
         gl.glUseProgram(self.prog_felt);
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.felt_atlas_tex);
         gl.glBindVertexArray(self.felt_vao);
         bindInstanceBuffer(FeltInstance, run.vbo, run.byte_offset, frame.caps.separate_vertex_bindings);
         gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(run.instance_count));
@@ -1507,6 +1512,8 @@ pub const GlesRenderer = struct {
         }
 
         // Bind constant sampler units once on link.
+        gl.glUseProgram(self.prog_felt);
+        setLoc1i(gl.glGetUniformLocation(self.prog_felt, "uFeltAtlas"), 0);
         gl.glUseProgram(self.prog_blur);
         setLoc2f(gl.glGetUniformLocation(self.prog_blur, "uVirtualRes"), BLUR_W, BLUR_H);
         setLoc4f(self.loc_blur.uRect, 0, 0, BLUR_W, BLUR_H);
@@ -1624,4 +1631,192 @@ fn setLoc3f(loc: gl.GLint, a: f32, b: f32, c: f32) void {
 
 fn setLoc4f(loc: gl.GLint, a: f32, b: f32, c: f32, d: f32) void {
     if (loc >= 0) gl.glUniform4f(loc, a, b, c, d);
+}
+
+const FELT_ATLAS_SIZE: usize = 256;
+
+/// Deterministic 256x256 seamless curved-Merino wool fiber atlas packed as RGBA8:
+/// R = NormalX, G = NormalY, B = FiberHeight, A = Micro-AO. Matches site/web-remote felt.js.
+fn buildMerinoFeltAtlasRgba(allocator: std.mem.Allocator) ![]u8 {
+    const n: usize = FELT_ATLAS_SIZE;
+    const mask: usize = n - 1;
+    const nf: f32 = @floatFromInt(n);
+    const two_pi: f32 = std.math.pi * 2.0;
+
+    const h = try allocator.alloc(f32, n * n);
+    defer allocator.free(h);
+
+    var state: u32 = 0x5c1420a1;
+    const nextRand = struct {
+        fn call(s: *u32) f32 {
+            s.* +%= 0x6d2b79f5;
+            var t: u32 = (s.* ^ (s.* >> 15)) *% (1 | s.*);
+            t = (t +% ((t ^ (t >> 7)) *% (61 | t))) ^ t;
+            return @as(f32, @floatFromInt(t ^ (t >> 14))) / 4294967296.0;
+        }
+    }.call;
+
+    // 1. Periodic macro nap undulation
+    for (0..n) |y| {
+        const ny: f32 = (@as(f32, @floatFromInt(y)) / nf) * two_pi;
+        for (0..n) |x| {
+            const nx: f32 = (@as(f32, @floatFromInt(x)) / nf) * two_pi;
+            const m: f32 = 0.50 +
+                0.11 * @sin(nx * 2.0 + ny + 0.4) +
+                0.08 * @cos(nx * 3.0 - ny * 2.0 + 1.1) +
+                0.06 * @sin(nx * 5.0 + ny * 4.0 - 0.7) +
+                (nextRand(&state) - 0.5) * 0.09;
+            h[y * n + x] = std.math.clamp(m, 0.0, 1.0);
+        }
+    }
+
+    // 2. Interlaced curved Merino strands wrapped toroidally across 4 depths
+    const Layer = struct {
+        count: usize,
+        min_len: f32,
+        max_len: f32,
+        min_lum: f32,
+        max_lum: f32,
+        min_a: f32,
+        max_a: f32,
+        bias: f32,
+        curl: f32,
+    };
+    const layers = [_]Layer{
+        .{ .count = 2400, .min_len = 6.0, .max_len = 15.0, .min_lum = 0.08, .max_lum = 0.45, .min_a = 0.22, .max_a = 0.48, .bias = 0.14, .curl = 0.58 },
+        .{ .count = 2500, .min_len = 5.0, .max_len = 13.0, .min_lum = 0.40, .max_lum = 0.79, .min_a = 0.20, .max_a = 0.44, .bias = 0.28, .curl = 0.70 },
+        .{ .count = 1800, .min_len = 4.0, .max_len = 10.5, .min_lum = 0.74, .max_lum = 1.00, .min_a = 0.16, .max_a = 0.36, .bias = 0.44, .curl = 0.80 },
+        .{ .count = 700, .min_len = 4.0, .max_len = 9.5, .min_lum = 0.05, .max_lum = 0.19, .min_a = 0.18, .max_a = 0.34, .bias = 0.18, .curl = 0.74 },
+    };
+    const nap_angle: f32 = -0.52;
+
+    for (layers) |layer| {
+        for (0..layer.count) |_| {
+            const x0 = nextRand(&state) * nf;
+            const y0 = nextRand(&state) * nf;
+            const len = layer.min_len + nextRand(&state) * (layer.max_len - layer.min_len);
+            const ang = if (nextRand(&state) < layer.bias)
+                nap_angle + (nextRand(&state) + nextRand(&state) - 1.0) * 0.65
+            else
+                nextRand(&state) * two_pi;
+            const dx = @cos(ang) * len;
+            const dy = @sin(ang) * len;
+            const bend = (nextRand(&state) - 0.5) * len * layer.curl;
+            const cx = x0 + dx * 0.5 - dy * (bend / len);
+            const cy = y0 + dy * 0.5 + dx * (bend / len);
+            const x2 = x0 + dx;
+            const y2 = y0 + dy;
+            const lum = layer.min_lum + nextRand(&state) * (layer.max_lum - layer.min_lum);
+            const alpha = layer.min_a + nextRand(&state) * (layer.max_a - layer.min_a);
+
+            const steps: usize = @max(@as(usize, 5), @as(usize, @intFromFloat(@ceil(len * 1.4))));
+            for (0..steps) |s_idx| {
+                const t: f32 = @as(f32, @floatFromInt(s_idx)) / @as(f32, @floatFromInt(steps - 1));
+                const it: f32 = 1.0 - t;
+                const px = it * it * x0 + 2.0 * it * t * cx + t * t * x2;
+                const py = it * it * y0 + 2.0 * it * t * cy + t * t * y2;
+                const ix_i: isize = @intFromFloat(@floor(px));
+                const iy_i: isize = @intFromFloat(@floor(py));
+                const ix: usize = @intCast(@mod(ix_i, @as(isize, @intCast(n))));
+                const iy: usize = @intCast(@mod(iy_i, @as(isize, @intCast(n))));
+                const idx = iy * n + ix;
+                h[idx] = h[idx] * (1.0 - alpha) + lum * alpha;
+            }
+        }
+    }
+
+    // 3. Multi-scale Scharr normals + local cavity micro-AO
+    const out = try allocator.alloc(u8, n * n * 4);
+    errdefer allocator.free(out);
+
+    const sampleH = struct {
+        fn at(buf: []const f32, x: isize, y: isize) f32 {
+            const ux: usize = @intCast(x & @as(isize, @intCast(mask)));
+            const uy: usize = @intCast(y & @as(isize, @intCast(mask)));
+            return buf[uy * n + ux];
+        }
+    }.at;
+
+    for (0..n) |y| {
+        const yi: isize = @intCast(y);
+        for (0..n) |x| {
+            const xi: isize = @intCast(x);
+            const tl = sampleH(h, xi - 1, yi - 1);
+            const tc = sampleH(h, xi, yi - 1);
+            const tr = sampleH(h, xi + 1, yi - 1);
+            const ml = sampleH(h, xi - 1, yi);
+            const mc = sampleH(h, xi, yi);
+            const mr = sampleH(h, xi + 1, yi);
+            const bl = sampleH(h, xi - 1, yi + 1);
+            const bc = sampleH(h, xi, yi + 1);
+            const br = sampleH(h, xi + 1, yi + 1);
+
+            const gx1 = (3.0 * tr + 10.0 * mr + 3.0 * br - (3.0 * tl + 10.0 * ml + 3.0 * bl)) / 16.0;
+            const gy1 = (3.0 * bl + 10.0 * bc + 3.0 * br - (3.0 * tl + 10.0 * tc + 3.0 * tr)) / 16.0;
+            const gx3 = (sampleH(h, xi + 3, yi) - sampleH(h, xi - 3, yi)) * 0.5;
+            const gy3 = (sampleH(h, xi, yi + 3) - sampleH(h, xi, yi - 3)) * 0.5;
+
+            const nx = std.math.clamp(-(gx1 * 0.72 + gx3 * 0.28) * 2.9, -1.0, 1.0);
+            const ny = std.math.clamp(-(gy1 * 0.72 + gy3 * 0.28) * 2.9, -1.0, 1.0);
+
+            const avg = (tl + tc + tr + ml + mc + mr + bl + bc + br +
+                sampleH(h, xi - 3, yi) + sampleH(h, xi + 3, yi) +
+                sampleH(h, xi, yi - 3) + sampleH(h, xi, yi + 3)) / 13.0;
+            const ao = std.math.clamp(0.52 + (mc - avg) * 2.25 + (mc - 0.5) * 0.45, 0.0, 1.0);
+
+            const o_idx = (y * n + x) * 4;
+            out[o_idx] = @intFromFloat(@round((nx * 0.5 + 0.5) * 255.0));
+            out[o_idx + 1] = @intFromFloat(@round((ny * 0.5 + 0.5) * 255.0));
+            out[o_idx + 2] = @intFromFloat(@round(std.math.clamp(mc, 0.0, 1.0) * 255.0));
+            out[o_idx + 3] = @intFromFloat(@round(ao * 255.0));
+        }
+    }
+    return out;
+}
+
+fn createMerinoFeltAtlasTexture(allocator: std.mem.Allocator) !gl.GLuint {
+    const pixels = try buildMerinoFeltAtlasRgba(allocator);
+    defer allocator.free(pixels);
+
+    var tex: gl.GLuint = 0;
+    gl.glGenTextures(1, &tex);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
+    gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
+    gl.glTexImage2D(
+        gl.GL_TEXTURE_2D,
+        0,
+        gl.GL_RGBA8,
+        @intCast(FELT_ATLAS_SIZE),
+        @intCast(FELT_ATLAS_SIZE),
+        0,
+        gl.GL_RGBA,
+        gl.GL_UNSIGNED_BYTE,
+        pixels.ptr,
+    );
+    gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_REPEAT);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
+    return tex;
+}
+
+test "merino felt atlas has non-trivial normal, height, and micro-AO relief" {
+    const data = try buildMerinoFeltAtlasRgba(std.testing.allocator);
+    defer std.testing.allocator.free(data);
+    try std.testing.expectEqual(FELT_ATLAS_SIZE * FELT_ATLAS_SIZE * 4, data.len);
+    var min_h: u8 = 255;
+    var max_h: u8 = 0;
+    var min_nx: u8 = 255;
+    var max_nx: u8 = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 4) {
+        min_nx = @min(min_nx, data[i]);
+        max_nx = @max(max_nx, data[i]);
+        min_h = @min(min_h, data[i + 2]);
+        max_h = @max(max_h, data[i + 2]);
+    }
+    try std.testing.expect(max_h - min_h > 60);
+    try std.testing.expect(max_nx - min_nx > 60);
 }
