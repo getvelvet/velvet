@@ -55,7 +55,7 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, and LG we
   assert.ok(!html.includes("Night mix"), "use the plain-English Web Remote label Late-night audio");
   assert.ok(!/transcoding|OKLCH|Sandboxed Wasm/i.test(html), "keep builder jargon out of consumer homepage copy");
   assert.ok(!/<video\b|\.mp4/.test(html), "the stage is live markup: no video to download or autoplay");
-  assert.ok(html.includes('src="/assets/showcase.js?v=14" defer'));
+  assert.ok(html.includes('src="/assets/showcase.js?v=15" defer'));
   assert.ok(html.includes("bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv &lt;tv-ip&gt;"), "works on a fresh clone, with no Wasm build");
   assert.ok(html.includes("https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk"));
   assert.ok(html.includes("irm https://getvelvet.tv/install.ps1 | iex"));
@@ -802,17 +802,24 @@ test("GET / is three bands: the hero stage, why switch, and Install, closed by a
 test("the hero stage server-renders every chapter in its finished state", async () => {
   const html = await (await createApp().request("/")).text();
   assert.ok(
-    html.includes('data-stage data-chapter="wall" data-wall="wall" data-pick="clean" data-room="optical" data-osd="on" data-handoff="tv"'),
-    "without JS the stage shows the merged wall, the checked pick, lifted captions, and the film on the TV",
+    html.includes('data-stage data-chapter="wall" data-wall="wall" data-pick="plays" data-osd="on" data-handoff="tv"'),
+    "without JS the stage shows the merged wall, the film already playing, lifted captions, and the film on the TV",
   );
   assert.equal(html.match(/data-poster=/g)?.length, 6, "six real posters on the wall");
   assert.equal(html.match(/data-chapter-tab=/g)?.length, 4, "four chapters");
   for (const id of ["wall", "pick", "picture", "handoff"]) assert.ok(html.includes(`data-chapter-tab="${id}"`), `chapter ${id}`);
-  for (const control of ['data-set-wall="apps"', 'data-set-room="earc"', 'data-set-osd="off"', 'data-set-handoff="phone"', "data-pick-peek", "data-tour-toggle"]) {
+  for (const control of ['data-set-wall="apps"', 'data-set-pick="skipped"', 'data-set-pick="plays"', 'data-set-osd="off"', 'data-set-handoff="phone"', "data-tour-toggle"]) {
     assert.ok(html.includes(control), `stage offers ${control}`);
   }
   assert.ok(html.includes("data-companion"), "the companion phone sits on the stage");
-  assert.ok(html.includes("Dune.Part.Two") && html.includes("TrueHD"), "the messy release name is on the page to be squeezed");
+  assert.ok(html.includes("Dune.Part.Two") && html.includes("TrueHD"), "the messy release names are on the page, behind the switch");
+  // Chapter two rests on the film playing: the list of files is what Velvet skipped, never a picker to use.
+  assert.match(html, /data-set-pick="skipped" aria-pressed="false">What Velvet skipped</);
+  assert.match(html, /data-set-pick="plays" aria-pressed="true">Just plays</);
+  assert.ok(html.includes("No file picking") && html.includes("Press OK. It just plays."), "chapter two says the picker is gone");
+  assert.equal(html.match(/class="skip-row/g)?.length, 6, "six files Velvet checked so nobody has to");
+  assert.ok(html.includes("Choose Source is still one press away"), "manual choice is still there for anyone who wants it");
+  assert.ok(!/data-set-room|data-pick-peek|pick-card/.test(html), "no source-picker modal rests on the stage");
 });
 
 test("GET /away renders zero-knowledge launcher and /connect, /travel, /remote 302 to /away", async () => {

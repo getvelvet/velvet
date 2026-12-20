@@ -1,17 +1,6 @@
 import { escapeHtml, html, trusted, type Markup } from "./html.ts";
 import { layout } from "./layout.ts";
-import { guideLinks } from "./guides.ts";
-import {
-  CHAPTERS,
-  PICK_ALTERNATES,
-  PICK_BY_NAME,
-  PICK_CHECKED,
-  PICK_FILENAME,
-  ROOM_SUMMARY,
-  SWITCH_FROM,
-  WALL_FILMS,
-  WALL_SOURCES,
-} from "../showcase-data.ts";
+import { CHAPTERS, SKIPPED_FILES, SWITCH_FROM, WALL_FILMS, WALL_SOURCES } from "../showcase-data.ts";
 
 export interface HomeModel {
   origin: string;
@@ -96,7 +85,6 @@ export function renderHome(model: HomeModel): string {
     </ul>`;
 
   const lead = WALL_FILMS[0]!;
-  const rawFilename = PICK_FILENAME.map((token) => token.text).join("");
 
   const main = html`
 <!-- Band 1: the hero is the tour. One TV, one phone, four chapters. -->
@@ -105,15 +93,14 @@ export function renderHome(model: HomeModel): string {
     <div class="hero-copy">
       <p class="micro-caps hero-kicker">V1 Preview <span class="dot" aria-hidden="true">·</span> Free &amp; open source</p>
       <h1 id="hero-title">Pick a movie. <span class="hero-line">Press OK.</span></h1>
-      <p class="hero-lede">Velvet runs on a computer you already own. It gathers everything you watch onto one wall, starts the copy that fits your TV and soundbar, and keeps your place from the couch to bed.</p>
+      <p class="hero-lede">Everything you watch on one wall. No file to pick, no account, nothing to buy. It runs on a computer you already own.</p>
       <p class="hero-actions">
         <a class="button button-primary button-hero" href="#install">Install Velvet</a>
         <a class="button button-hero" href="${model.repoUrl}">View on GitHub</a>
       </p>
-      <p class="hero-proof-note">No account, no subscription. Nothing to buy.</p>
     </div>
 
-    <div class="stage" id="tour-stage" data-stage data-chapter="wall" data-wall="wall" data-pick="clean" data-room="optical" data-osd="on" data-handoff="tv" role="group" aria-label="Velvet on a living-room TV, with the phone remote beside it">
+    <div class="stage" id="tour-stage" data-stage data-chapter="wall" data-wall="wall" data-pick="plays" data-osd="on" data-handoff="tv" role="group" aria-label="Velvet on a living-room TV, with the phone remote beside it">
       <div class="tv-bezel">
         <div class="tv-surface">
           <div class="tv-backdrops" aria-hidden="true">
@@ -138,13 +125,12 @@ export function renderHome(model: HomeModel): string {
               </ul>
             <div class="wall-meta">
               <p class="tv-film-title" data-film-title>${lead.title}</p>
-              <p class="tv-film-line"><span data-film-facts>${lead.year} · ${lead.cert} · ${lead.runtime}</span> <span class="dot" aria-hidden="true">·</span> <span class="tv-ends tabular">Ends at <span data-film-ends>${lead.endsAt}</span></span></p>
-              <p class="wall-merged"><span class="tabular" data-film-copies>${lead.copies}</span> copies, one entry</p>
+              <p class="tv-film-line"><span data-film-facts>${lead.year} · ${lead.runtime}</span> <span class="dot" aria-hidden="true">·</span> <span class="tv-ends tabular">Ends at <span data-film-ends>${lead.endsAt}</span></span></p>
             </div>
             <p class="wall-apps-note" aria-hidden="true">One film. Five places. Five spellings.</p>
             <div class="tv-poster-wall" role="group" aria-label="Tonight’s wall">
               ${WALL_FILMS.map(
-                (film, index) => html`<button type="button" class="tv-poster${index === 0 ? " is-focused" : ""}" aria-label="${film.title} (${film.year})" aria-current="${index === 0 ? "true" : "false"}" data-poster="${index}" data-title="${film.title}" data-facts="${film.year} · ${film.cert} · ${film.runtime}" data-ends="${film.endsAt}" data-copies="${film.copies}">
+                (film, index) => html`<button type="button" class="tv-poster${index === 0 ? " is-focused" : ""}" aria-label="${film.title} (${film.year})" aria-current="${index === 0 ? "true" : "false"}" data-poster="${index}" data-title="${film.title}" data-facts="${film.year} · ${film.runtime}" data-ends="${film.endsAt}">
                   <img class="tv-poster-img" src="${media(`posters/${film.id}.webp`)}" width="260" height="390" alt=""${index === 0 ? ' fetchpriority="high"' : ' decoding="async"'}>
                 </button>`,
               )}
@@ -153,31 +139,24 @@ export function renderHome(model: HomeModel): string {
 
           <div class="scene scene-pick" data-scene="pick">
             <div class="tv-topbar">
-              <span class="scene-kicker"><span class="micro-caps">Choose Source</span><span class="scene-sub" data-room-summary data-optical="${ROOM_SUMMARY.optical}" data-earc="${ROOM_SUMMARY.earc}">${ROOM_SUMMARY.optical}</span></span>
-              ${frameToggle("The room’s sound", "data-set-room", [
-                { value: "optical", text: "Optical soundbar", on: true },
-                { value: "earc", text: "HDMI eARC", on: false },
+              <span class="scene-kicker pick-kicker"><span class="pick-kicker-old"><span class="micro-caps">Everywhere else</span><span class="scene-sub">Pick a file. Hope it plays.</span></span><span class="pick-kicker-checked"><span class="micro-caps">Checked for you</span><span class="scene-sub">Against this TV and its optical soundbar</span></span></span>
+              ${frameToggle("What happens when you press OK", "data-set-pick", [
+                { value: "skipped", text: "What Velvet skipped", on: false },
+                { value: "plays", text: "Just plays", on: true },
               ])}
             </div>
-            <div class="pick-card">
-              <div class="pick-head">
-                <p class="pick-label micro-caps"><span class="pick-label-raw">The filename says</span><span class="pick-label-clean">Velvet checked inside</span></p>
-                <p class="pick-verdict"><span class="verdict verdict-raw" data-tone="${PICK_BY_NAME.optical.tone}" data-pick-byname data-optical="${PICK_BY_NAME.optical.label}" data-optical-tone="${PICK_BY_NAME.optical.tone}" data-earc="${PICK_BY_NAME.earc.label}" data-earc-tone="${PICK_BY_NAME.earc.tone}">${PICK_BY_NAME.optical.label}</span><span class="verdict verdict-clean" data-tone="${PICK_CHECKED.optical.tone}" data-pick-checked data-optical="${PICK_CHECKED.optical.label}" data-optical-tone="${PICK_CHECKED.optical.tone}" data-earc="${PICK_CHECKED.earc.label}" data-earc-tone="${PICK_CHECKED.earc.tone}">${PICK_CHECKED.optical.label}</span></p>
-              </div>
-              <p class="pick-file" aria-label="${rawFilename}">${PICK_FILENAME.map((token) => html`<span class="tok${token.keep ? " tok-keep" : " tok-cut"}" aria-hidden="true"><span>${token.text}</span></span>`)}<span class="tok-found" data-pick-found data-optical="${PICK_CHECKED.optical.found}" data-earc="${PICK_CHECKED.earc.found}">${PICK_CHECKED.optical.found}</span></p>
-              <p class="pick-why" data-pick-why data-optical="${PICK_CHECKED.optical.why}" data-earc="${PICK_CHECKED.earc.why}">${PICK_CHECKED.optical.why}</p>
-              <button type="button" class="pick-peek" data-pick-peek aria-pressed="false">Show the filename</button>
-            </div>
-            <ol class="pick-alts" start="2" aria-label="Other copies, ranked">
-              ${PICK_ALTERNATES.map(
-                (alt, index) => html`<li class="pick-alt"><span class="alt-rank tabular" aria-hidden="true">${index + 2}</span><span class="alt-specs">${alt.specs}</span><span class="alt-origin">${alt.origin}</span><span class="verdict" data-tone="${alt.verdict.optical.tone}" data-alt-verdict data-optical="${alt.verdict.optical.label}" data-optical-tone="${alt.verdict.optical.tone}" data-earc="${alt.verdict.earc.label}" data-earc-tone="${alt.verdict.earc.tone}">${alt.verdict.optical.label}</span></li>`,
+            <ol class="skip-list" aria-label="The files Velvet checked for you">
+              ${SKIPPED_FILES.map(
+                (file, index) => html`<li class="skip-row${index === 0 ? " is-chosen" : ""}"><span class="skip-name">${file.name}</span><span class="skip-end"><span class="skip-size tabular" aria-hidden="true">${file.size}</span><span class="verdict" data-tone="${file.tone}">${file.verdict}</span></span></li>`,
               )}
             </ol>
+            <p class="skip-note">Rather choose yourself? Choose Source is still one press away.</p>
+            <p class="plays-whisper"><span class="plays-dot" aria-hidden="true"></span><strong>Playing.</strong> The right copy, chosen silently.</p>
           </div>
 
           <div class="scene scene-picture" data-scene="picture">
             <div class="tv-topbar">
-              <div class="osd-top"><p class="osd-title">Dune: Part Two</p><p class="osd-spec">4K · HDR10 · DD 5.1 · Original file</p></div>
+              <div class="osd-top"><p class="osd-title">Dune: Part Two</p><p class="osd-spec">4K · HDR10 · Original file</p></div>
               ${frameToggle("Playback controls", "data-set-osd", [
                 { value: "off", text: "Just the film", on: false },
                 { value: "on", text: "Controls up", on: true },
@@ -185,7 +164,6 @@ export function renderHome(model: HomeModel): string {
             </div>
             <div class="caption-band">
               <div class="caption-cue">
-                <p class="caption-sfx">[wind over the dunes]</p>
                 <p class="caption-dialogue">– Stay low until the ridge clears.</p>
               </div>
             </div>
@@ -197,15 +175,14 @@ export function renderHome(model: HomeModel): string {
 
           <div class="scene scene-handoff" data-scene="handoff">
             <div class="tv-topbar">
-              <span class="scene-kicker"><span class="micro-caps">Living room</span><span class="scene-sub" data-handoff-status data-tv="Playing · 1:10:22" data-phone="Paused · your phone has it">Playing · 1:10:22</span></span>
               ${frameToggle("Where the film plays", "data-set-handoff", [
                 { value: "tv", text: "Living room", on: true },
                 { value: "phone", text: "This phone", on: false },
               ])}
             </div>
             <div class="handoff-veil" aria-hidden="true">
-              <p class="micro-caps">Picked up five seconds back</p>
               <p class="handoff-veil-title">Playing on your phone</p>
+              <p class="handoff-veil-sub">With Late-night audio and built-in subtitles</p>
             </div>
             <div class="handoff-foot" aria-hidden="true">
               ${SCRUB}
@@ -216,7 +193,6 @@ export function renderHome(model: HomeModel): string {
 
       <div class="phone" data-companion>
         <img class="phone-img" src="${shot("remote-ochre")}" width="780" height="1688" loading="lazy" decoding="async" alt="Velvet’s phone remote in Warm Ochre: Dune: Part Two at 1:10:17 with a This phone button above the felt Velvet Pad.">
-        <p class="phone-badge"><span class="phone-badge-dot" aria-hidden="true"></span>Watch Here <span class="dot" aria-hidden="true">·</span> Late-night audio</p>
       </div>
       <span class="handoff-chip tabular" aria-hidden="true"><span class="chip-tv">1:10:22</span><span class="chip-phone">−5s · 1:10:17</span></span>
     </div>
@@ -244,7 +220,6 @@ export function renderHome(model: HomeModel): string {
   <div class="wrap">
     <div class="switch" data-switch>
       <div class="switch-head">
-        <p class="micro-caps band-kicker">Works with what you already run</p>
         <h2 id="switch-title">Keep your setup. <span class="nowrap">Lose what bugs you.</span></h2>
         <div class="switch-from" role="radiogroup" aria-labelledby="switch-legend">
           <span class="micro-caps switch-legend" id="switch-legend">I watch with</span>
@@ -259,21 +234,13 @@ export function renderHome(model: HomeModel): string {
           <ul class="relief-list">
             ${from.points.map((point) => html`<li class="relief-row"><span class="pain">${point.pain}</span><span class="relief-arrow" aria-hidden="true"></span><span class="relief">${point.relief}</span></li>`)}
           </ul>
-          <p class="switch-foot"><span>${from.keep}</span> <a href="/for/${from.slug}">What carries over from ${from.linkName}<span aria-hidden="true"> →</span></a></p>
+          <p class="switch-foot"><a href="/for/${from.slug}">What carries over from ${from.linkName}<span aria-hidden="true"> →</span></a></p>
         </div>`,
         )}
       </div>
     </div>
 
-    <p class="also-line"><span class="micro-caps">Also in the box</span> Household profiles <span class="dot" aria-hidden="true">·</span> Release Radar for films you’re waiting on <span class="dot" aria-hidden="true">·</span> Shelves that end before bedtime <span class="dot" aria-hidden="true">·</span> House Lights when you pause <span class="dot" aria-hidden="true">·</span> Four caption styles</p>
-
-    <ul class="compat-strip" aria-label="Supported devices, platforms, and existing setups">
-      <li><strong>TVs</strong> Android TV 9+ · Google TV · Fire TV · LG webOS <span class="micro-caps preview-tag">Preview</span></li>
-      <li><strong>Phones &amp; laptops</strong> Safari or Chrome, nothing to install</li>
-      <li><strong>Home computer</strong> Linux, macOS, and Windows</li>
-      <li class="compat-links"><strong>Setup guides</strong> ${guideLinks()}</li>
-      <li class="compat-away"><strong>Away from home</strong> <a href="/away">Reach your library over Tailscale<span aria-hidden="true"> →</span></a></li>
-    </ul>
+    <p class="also-line"><span class="micro-caps">Also in the box</span> Household profiles <span class="dot" aria-hidden="true">·</span> Release Radar for films you’re waiting on <span class="dot" aria-hidden="true">·</span> House Lights when you pause</p>
   </div>
 </section>
 
@@ -283,10 +250,10 @@ export function renderHome(model: HomeModel): string {
     <div class="install-head install-felt">
       <h2 id="install-title">Install Velvet</h2>
       <ol class="install-steps">
-        <li><strong>Install it on a computer that stays on.</strong> A desktop, a mini PC, a home server.</li>
-        <li><strong>Open it on a TV or phone.</strong> Screens on your Wi-Fi find it on their own.</li>
+        <li><strong>Install it on a computer that stays on.</strong></li>
+        <li><strong>Open it on your TV or phone.</strong></li>
       </ol>
-      <p class="install-felt-note">Android TV, Google TV, Fire TV, and LG webOS (preview). Or open Velvet in your browser.</p>
+      <p class="install-felt-note">Android TV, Google TV, Fire TV, LG webOS (preview), or any browser.</p>
     </div>
 
         <div class="tabs install-box" data-tabs>
@@ -299,24 +266,24 @@ export function renderHome(model: HomeModel): string {
 
       <div class="panel" role="tabpanel" id="install-binary" aria-labelledby="tab-binary" tabindex="0">
         <h3 class="panel-title">Mac, Windows &amp; Linux</h3>
-        <p>Prebuilt installers for Linux, macOS, and Windows 10/11. The script prints the one command that finishes setup.</p>
+        <p>For Linux, macOS, and Windows 10/11. The script prints the one command that finishes setup.</p>
         <p class="micro-caps binary-label">Linux &amp; macOS</p>
         ${command("cmd-binary", "Install Velvet on Linux or macOS", `curl -fsSL ${model.origin}/install.sh | bash`)}
         <p class="micro-caps binary-label">Windows 10 / 11 (PowerShell)</p>
         ${command("cmd-binary-win", "Install Velvet on Windows", `irm ${model.origin}/install.ps1 | iex`)}
-        <p class="panel-note">Both scripts verify the SHA-256 checksum from GitHub before unpacking. Read <a href="/install.sh">install.sh</a> or <a href="/install.ps1">install.ps1</a> first. <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
+        <p class="panel-note">Both scripts check the download’s SHA-256 before unpacking. Read <a href="/install.sh">install.sh</a> or <a href="/install.ps1">install.ps1</a> first. <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
       </div>
 
       <div class="panel" role="tabpanel" id="install-agent" aria-labelledby="tab-agent" tabindex="0">
         <h3 class="panel-title">With an AI agent</h3>
-        <p>Hand the setup to your coding agent. The skill installs Velvet, guides you through connecting your sources, and pairs a TV without ever seeing your keys.</p>
+        <p>Hand setup to your coding agent. It installs Velvet, connects your sources, and pairs a TV without ever seeing your keys.</p>
         ${command("cmd-agent", "Add the Velvet setup skill", `npx skills add ${model.repoSlug} --skill velvet-setup -y`)}
-        <p class="panel-note">Then ask it to set up Velvet on this machine. <a href="/SKILL.md">Read the playbook it follows</a> (or see it <a href="${skillUrl}">on GitHub</a>). On an unsupported OS, NAS, or TV? Use <a href="/PROFILE.md"><code>velvet-profile</code></a> (<a href="${profileSkillUrl}">GitHub</a>) to generate a redacted hardware dossier for us. <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
+        <p class="panel-note">Then ask it to set up Velvet. <a href="/SKILL.md">Read the playbook it follows</a> (<a href="${skillUrl}">GitHub</a>). Unsupported OS, NAS, or TV? <a href="/PROFILE.md"><code>velvet-profile</code></a> (<a href="${profileSkillUrl}">GitHub</a>) writes a redacted hardware report for us. <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
       </div>
 
       <div class="panel" role="tabpanel" id="install-docker" aria-labelledby="tab-docker" tabindex="0">
         <h3 class="panel-title">Docker</h3>
-        <p>For Linux with Docker running. Host networking lets every TV on your Wi-Fi find Velvet on its own. On macOS or Windows, use the Mac, Windows &amp; Linux tab instead.</p>
+        <p>For Linux with Docker running. On macOS or Windows, use the Mac, Windows &amp; Linux tab.</p>
         ${command(
           "cmd-docker",
           "Start Velvet with Docker Compose",
@@ -333,7 +300,7 @@ export function renderHome(model: HomeModel): string {
         <details class="screen-disclosure" name="screen" open>
           <summary>Fire TV, Google TV &amp; Android TV</summary>
           <div class="screen-disclosure-body">
-            <p>For Google TV and Android TV on Android 9 or newer, and Fire TV on Fire OS 7 or newer. The address below always serves the newest signed APK.</p>
+            <p>For Android 9 or newer and Fire OS 7 or newer. The address always serves the newest signed APK.</p>
             <div class="tv-grid">
               <div class="tv-col">
                 <p class="micro-caps tv-label">With Downloader</p>
@@ -373,7 +340,7 @@ export function renderHome(model: HomeModel): string {
         <details class="screen-disclosure" name="screen">
           <summary>LG webOS TVs <span class="micro-caps preview-tag">Preview</span></summary>
           <div class="screen-disclosure-body">
-            <p>An early preview for LG TVs on webOS 6 or newer. With Developer Mode switched on, sideload it from a computer:</p>
+            <p>For webOS 6 or newer. With Developer Mode on, sideload it from a computer:</p>
             ${command(
               "cmd-webos",
               "Sideload Velvet onto an LG webOS TV",
@@ -385,7 +352,7 @@ export function renderHome(model: HomeModel): string {
         <details class="screen-disclosure" name="screen">
           <summary>Phone, tablet, or laptop</summary>
           <div class="screen-disclosure-body">
-            <p>Nothing to install. Scan the pairing code on your TV, or open your home computer’s Velvet address in Safari or Chrome to control the TV or watch there. Away from home? <a href="/away">Open the away guide</a>.</p>
+            <p>Nothing to install. Scan the pairing code on your TV, or open Velvet’s address in Safari or Chrome. Away from home? <a href="/away">Open the away guide</a>.</p>
           </div>
         </details>
     </div>
@@ -396,7 +363,7 @@ export function renderHome(model: HomeModel): string {
   return layout({
     title: "Velvet · Pick a movie. Press OK.",
     description:
-      "Run Velvet once on a computer at home. It puts your libraries and sources on one wall, picks the copy that fits your TV and soundbar, and follows you to your phone.",
+      "Run Velvet once on a computer at home. It puts everything you watch on one wall, plays the right copy the moment you press OK, and follows you to your phone.",
     path: "/",
     origin: model.origin,
     repoUrl: model.repoUrl,

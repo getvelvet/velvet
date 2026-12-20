@@ -541,11 +541,6 @@ h3 {
   border-top: 1px solid var(--rule);
 }
 
-.band-kicker {
-  color: var(--lamp);
-  margin-bottom: 12px;
-}
-
 /* ---- Band 1: the hero is the tour (one TV, one phone, four chapters) ---------------- */
 
 .band-hero {
@@ -592,13 +587,6 @@ h3 {
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-}
-
-.hero-proof-note {
-  margin-top: 16px;
-  font-size: 13.5px;
-  line-height: 1.5;
-  color: var(--pewter);
 }
 
 /* The stage never changes shape. Chapters fill fixed slots inside it. */
@@ -763,6 +751,7 @@ h3 {
 .frame-toggle {
   display: none;
   flex: none;
+  margin-left: auto;
   gap: 0.15em;
   padding: 0.22em;
   border-radius: var(--r-pill);
@@ -845,12 +834,6 @@ html.js .frame-toggle {
   font-family: var(--mono);
   font-size: 0.94em;
   color: var(--ink);
-}
-
-.wall-merged {
-  margin-top: 0.3em;
-  font-size: 0.94em;
-  color: var(--stone);
 }
 
 .wall-sources {
@@ -1010,7 +993,9 @@ html.js .frame-toggle {
   transition: opacity 240ms ease-out 260ms;
 }
 
-/* Chapter 2 — picks the right copy. The filename squeezes down to the facts that matter. */
+/* Chapter 2 — no file picking. The list every other app makes you choose from shows for one
+   beat, then folds away and the film is simply on. The same list, with Velvet's checks on it,
+   waits behind the switch for anyone who wants to look. */
 .scene-pick::before,
 .scene-picture::before,
 .scene-handoff::before {
@@ -1024,59 +1009,96 @@ html.js .frame-toggle {
   font-size: clamp(9.5px, 1.86cqw, 14px);
 }
 
+/* The room goes dark behind a list, and clears the moment the list is gone. */
 .scene-pick::before {
-  background: rgb(10 9 8 / 0.8);
+  background: rgb(10 9 8 / 0.88);
+  opacity: 0;
+  transition: opacity 420ms ease-out 280ms;
 }
 
-.pick-card {
-  margin: auto var(--clear) 0 0;
-  padding: 0.95em 1.15em 0.75em;
-  border-radius: 0.95em;
-  background: rgb(19 17 16 / 0.94);
-  border: 1px solid rgb(242 239 234 / 0.12);
-  box-shadow: 0 0 0 1.5px transparent;
-  transition: box-shadow 200ms ease-out;
+.stage:not([data-pick="plays"]) .scene-pick::before {
+  opacity: 1;
+  transition: opacity 200ms ease-out;
 }
 
-.stage[data-pick="clean"] .pick-card {
-  box-shadow: 0 0 0 1.5px var(--lamp);
-  transition: box-shadow 260ms ease-out 360ms;
-}
-
-.pick-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1em;
-  min-height: 1.9em;
-}
-
-.pick-label,
-.pick-verdict {
+.pick-kicker {
   display: inline-grid;
 }
 
-.pick-label > span,
-.pick-verdict > span {
+.pick-kicker > span {
   grid-area: 1 / 1;
-  transition: opacity 200ms ease-out, translate 200ms ease-out;
-}
-
-.pick-verdict > span {
-  justify-self: end;
-}
-
-.stage[data-pick="clean"] .pick-label-raw,
-.stage[data-pick="clean"] .verdict-raw,
-.stage[data-pick="raw"] .pick-label-clean,
-.stage[data-pick="raw"] .verdict-clean {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.9em;
+  min-width: 0;
   opacity: 0;
-  translate: 0 4px;
+  visibility: hidden;
+  transition: opacity 140ms ease-out, visibility 0s linear 140ms;
 }
 
-.stage[data-pick="clean"] .pick-label-clean,
-.stage[data-pick="clean"] .verdict-clean {
-  transition-delay: 320ms;
+.stage[data-pick="wall"] .pick-kicker-old,
+.stage[data-pick="skipped"] .pick-kicker-checked {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 220ms ease-out 140ms, visibility 0s;
+}
+
+.skip-list {
+  list-style: none;
+  display: grid;
+  gap: 0.36em;
+  margin: 0.9em var(--clear) 0 0;
+}
+
+.skip-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1.2em;
+  min-height: 2.5em;
+  padding: 0 1em;
+  border-radius: 0.6em;
+  background: rgb(19 17 16 / 0.92);
+  border: 1px solid rgb(242 239 234 / 0.08);
+  box-shadow: 0 0 0 1.5px transparent;
+  transition:
+    opacity 200ms ease-out calc(100ms + var(--r) * 40ms),
+    transform 320ms var(--ease-caption) calc(100ms + var(--r) * 40ms),
+    filter 200ms ease-out calc(100ms + var(--r) * 40ms),
+    box-shadow 200ms ease-out,
+    visibility 0s;
+}
+
+.skip-row:nth-child(1) { --r: 0; }
+.skip-row:nth-child(2) { --r: 1; }
+.skip-row:nth-child(3) { --r: 2; }
+.skip-row:nth-child(4) { --r: 3; }
+.skip-row:nth-child(5) { --r: 4; }
+.skip-row:nth-child(6) { --r: 5; }
+
+.skip-name {
+  font: 400 0.86em/1.3 var(--mono);
+  color: var(--stone);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color 200ms ease-out;
+}
+
+.skip-end {
+  display: inline-grid;
+  align-items: center;
+}
+
+.skip-end > span {
+  grid-area: 1 / 1;
+}
+
+.skip-size {
+  justify-self: end;
+  font: 400 0.86em/1 var(--mono);
+  color: var(--pewter);
+  transition: opacity 150ms ease-out;
 }
 
 .verdict {
@@ -1108,149 +1130,115 @@ html.js .frame-toggle {
   color: var(--error);
 }
 
-.verdict-clean[data-tone="native"] {
+.is-chosen .verdict[data-tone="native"] {
   color: var(--lamp);
 }
 
-.pick-file {
-  position: relative;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  align-content: flex-start;
-  row-gap: 0.3em;
-  min-height: 3.5em;
-  margin-top: 0.55em;
-  font: 500 1.06em/1.5 var(--mono);
-  color: var(--body);
+.skip-row .verdict {
+  min-width: 9.4em;
+  opacity: 0;
+  transition: opacity 140ms ease-out;
 }
 
-.tok {
-  display: inline-grid;
-  grid-template-columns: 1fr;
-  border-radius: 0.5em;
-  box-shadow: inset 0 0 0 1px transparent;
-  transition:
-    grid-template-columns 460ms var(--ease-caption),
-    opacity 240ms ease-out,
-    padding 460ms var(--ease-caption),
-    margin 460ms var(--ease-caption),
-    background-color 300ms ease-out,
-    box-shadow 300ms ease-out,
-    color 300ms ease-out;
+.skip-note {
+  margin: 0.8em var(--clear) 0 0;
+  font-size: 0.94em;
+  color: var(--stone);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 140ms ease-out, visibility 0s linear 140ms;
 }
 
-.tok > span {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.tok-found {
-  display: inline-flex;
-  align-items: center;
-  padding: 0.12em 0.65em;
-  border: 1px solid rgb(233 218 187 / 0.5);
-  border-radius: 0.5em;
-  font: 600 0.9em/1.5 var(--sans);
-  color: var(--lamp);
-  white-space: nowrap;
-  transition: opacity 300ms ease-out 440ms, scale 300ms ease-out 440ms, filter 300ms ease-out 440ms;
-}
-
-.stage[data-pick="clean"] .tok-cut {
-  grid-template-columns: 0fr;
+/* Behind the curtain: the same list, with what Velvet found inside each file. */
+.stage[data-pick="skipped"] .skip-size {
   opacity: 0;
 }
 
-.stage[data-pick="clean"] .tok-keep {
-  margin-right: 0.45em;
-  padding: 0 0.5em;
-  background: rgb(242 239 234 / 0.08);
-  box-shadow: inset 0 0 0 1px rgb(242 239 234 / 0.16);
+.stage[data-pick="skipped"] .skip-row .verdict {
+  opacity: 1;
+  transition: opacity 240ms ease-out calc(340ms + var(--r) * 70ms);
+}
+
+.stage[data-pick="skipped"] .is-chosen {
+  box-shadow: 0 0 0 1.5px var(--lamp);
+  transition-delay: 100ms, 100ms, 100ms, 300ms, 0s;
+}
+
+.stage[data-pick="skipped"] .is-chosen .skip-name {
   color: var(--ink);
 }
 
-.stage[data-pick="raw"] .tok-found {
+.stage[data-pick="skipped"] .skip-note {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 260ms ease-out 760ms, visibility 0s;
+}
+
+/* Velvet: the other files drop out, the one that fits takes the lamp, and the list is gone. */
+.stage[data-pick="plays"] .skip-row {
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-0.5em) scale(0.985);
+  filter: blur(3px);
+  transition:
+    opacity 180ms ease-out calc(var(--r) * 30ms),
+    transform 240ms var(--ease-caption) calc(var(--r) * 30ms),
+    filter 180ms ease-out calc(var(--r) * 30ms),
+    box-shadow 140ms ease-out,
+    visibility 0s linear 620ms;
+}
+
+.stage[data-pick="plays"] .skip-row.is-chosen {
+  transform: scale(1.012);
+  box-shadow: 0 0 0 1.5px var(--lamp);
+  transition:
+    opacity 240ms ease-out 360ms,
+    transform 300ms var(--ease-caption) 360ms,
+    filter 240ms ease-out 360ms,
+    box-shadow 140ms ease-out,
+    visibility 0s linear 620ms;
+}
+
+/* All that is left on the TV: the film, and one quiet line about what you did not have to do. */
+.plays-whisper {
   position: absolute;
-  opacity: 0;
-  scale: 0.96;
-  filter: blur(4px);
-  transition: none;
-}
-
-.pick-why {
-  min-height: 1.5em;
-  font-size: 0.95em;
-  color: var(--stone);
-  transition: opacity 260ms ease-out 520ms;
-}
-
-.stage[data-pick="raw"] .pick-why {
-  opacity: 0;
-  transition: opacity 120ms ease-out;
-}
-
-.pick-peek {
-  display: none;
-  margin-top: 0.25em;
-  padding: 0.35em 0;
-  border: 0;
-  background: none;
-  color: var(--stone);
-  font: 500 0.88em/1.3 var(--sans);
-  text-decoration: underline;
-  text-decoration-color: rgb(242 239 234 / 0.28);
-  text-underline-offset: 0.22em;
-}
-
-html.js .pick-peek {
-  display: inline-block;
-}
-
-.pick-alts {
-  list-style: none;
-  display: grid;
-  gap: 0.35em;
-  margin: 0.6em var(--clear) auto 0;
-  transition: opacity 260ms ease-out 420ms;
-}
-
-.stage[data-pick="raw"] .pick-alts {
-  opacity: 0.4;
-  transition: opacity 150ms ease-out;
-}
-
-.pick-alt {
-  display: grid;
-  grid-template-columns: 1.2em minmax(0, 1fr) auto auto;
+  left: 3cqw;
+  bottom: 2.5cqw;
+  display: inline-flex;
   align-items: center;
-  gap: 1em;
-  padding: 0.5em 1.15em;
-  border-radius: 0.7em;
-  background: rgb(19 17 16 / 0.62);
-  border: 1px solid rgb(242 239 234 / 0.07);
-  font-size: 0.95em;
-  color: var(--stone);
-}
-
-.alt-rank {
-  font-family: var(--mono);
-  color: var(--pewter);
-}
-
-.alt-specs {
+  gap: 0.55em;
+  padding: 0.55em 1.05em 0.55em 0.9em;
+  border-radius: var(--r-pill);
+  background: rgb(10 9 8 / 0.64);
+  border: 1px solid rgb(242 239 234 / 0.14);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  color: var(--body);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  opacity: 0;
+  visibility: hidden;
+  translate: 0 0.4em;
+  transition: opacity 140ms ease-out, translate 140ms ease-out, visibility 0s linear 140ms;
 }
 
-.alt-origin {
-  color: var(--pewter);
+.plays-whisper strong {
+  font-weight: 600;
+  color: var(--ink);
 }
 
-.pick-alt .verdict {
-  min-width: 9.5em;
+.plays-dot {
+  flex: none;
+  width: 0.5em;
+  height: 0.5em;
+  border-radius: 50%;
+  background: var(--lamp);
+}
+
+.stage[data-pick="plays"] .plays-whisper {
+  opacity: 1;
+  visibility: visible;
+  translate: none;
+  transition: opacity 320ms ease-out 640ms, translate 420ms var(--ease-caption) 640ms, visibility 0s;
 }
 
 /* Chapter 3 — clean picture & captions. Controls hug the edges; captions lift clear of them. */
@@ -1313,11 +1301,6 @@ html.js .pick-peek {
   -webkit-backdrop-filter: blur(6px);
   backdrop-filter: blur(6px);
   text-align: center;
-}
-
-.caption-sfx {
-  font-size: 1em;
-  color: #bdb6ab;
 }
 
 .caption-dialogue {
@@ -1418,7 +1401,6 @@ html.js .pick-peek {
 }
 
 .handoff-veil-title {
-  margin-top: 0.3em;
   font-family: var(--display);
   font-weight: 600;
   font-size: 1.8em;
@@ -1426,7 +1408,13 @@ html.js .pick-peek {
   color: var(--ink);
 }
 
+.handoff-veil-sub {
+  margin-top: 0.4em;
+  color: var(--stone);
+}
+
 .handoff-foot {
+  margin-top: auto;
   margin-right: var(--clear);
 }
 
@@ -1520,52 +1508,6 @@ html.js .pick-peek {
     transform 520ms var(--ease-caption) 180ms,
     filter 320ms ease-out 180ms,
     box-shadow 320ms ease-out 420ms;
-}
-
-/* Pressed wool felt, dyed for the film that is playing. */
-.phone-badge {
-  position: absolute;
-  right: 58%;
-  top: 60%;
-  display: inline-flex;
-  align-items: center;
-  padding: 8px 14px;
-  border-radius: var(--r-pill);
-  background-color: var(--dye-with);
-  background-image:
-    var(--felt-bevel),
-    var(--felt-tile),
-    linear-gradient(150deg, var(--dye-with) 0%, var(--dye-against) 100%);
-  background-blend-mode: normal, soft-light, normal;
-  background-size: 100% 100%, 96px 96px, 100% 100%;
-  border: 1px solid rgb(233 218 187 / 0.34);
-  box-shadow: inset 0 1px 0 rgb(233 218 187 / 0.24), 0 10px 22px rgb(0 0 0 / 0.5);
-  font: 600 12.5px/1.2 var(--sans);
-  color: var(--dye-ink);
-  white-space: nowrap;
-  opacity: 0;
-  scale: 0.96;
-  filter: blur(4px);
-  transition: opacity 150ms ease-out, scale 150ms ease-out, filter 150ms ease-out;
-}
-
-.phone-badge .dot {
-  color: var(--dye-muted);
-}
-
-.phone-badge-dot {
-  width: 7px;
-  height: 7px;
-  margin-right: 8px;
-  border-radius: 50%;
-  background: var(--lamp);
-}
-
-.stage[data-chapter="handoff"][data-handoff="phone"] .phone-badge {
-  opacity: 1;
-  scale: 1;
-  filter: none;
-  transition: opacity 300ms ease-out 640ms, scale 300ms ease-out 640ms, filter 300ms ease-out 640ms;
 }
 
 /* The chapter rail: four benefits, always readable, with a lamp filament on the one playing. */
@@ -1707,11 +1649,8 @@ html.js .chapter:not(.is-active) .chapter-line {
   .tv-poster:not(.is-focused):hover {
     filter: brightness(0.92);
   }
-  .pick-peek:hover,
   .tour-toggle:hover {
     color: var(--ink);
-  }
-  .tour-toggle:hover {
     background: var(--basalt);
     border-color: var(--stone);
   }
@@ -1893,7 +1832,6 @@ html.js .chapter:not(.is-active) .chapter-line {
 }
 
 .switch-foot a {
-  margin-left: 6px;
   white-space: nowrap;
 }
 
@@ -1907,27 +1845,6 @@ html.js .chapter:not(.is-active) .chapter-line {
 .also-line .micro-caps {
   margin-right: 12px;
   color: var(--pewter);
-}
-
-.compat-strip {
-  list-style: none;
-  margin-top: 16px;
-  padding: 16px 20px;
-  border-radius: var(--r-md);
-  background: var(--espresso);
-  border: 1px solid var(--divider);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 28px;
-  font-size: 14px;
-  line-height: 1.5;
-  color: var(--stone);
-}
-
-.compat-strip strong {
-  color: var(--ink);
-  font-weight: 600;
-  margin-right: 6px;
 }
 
 /* ---- Band 3: install beside the Velvet Oxblood pressed-wool felt pad ---------------- */
@@ -1999,6 +1916,7 @@ html.js .chapter:not(.is-active) .chapter-line {
   display: block;
   font-size: 16px;
   color: var(--dye-ink);
+  text-wrap: balance;
 }
 
 .install-felt-note {
@@ -3205,7 +3123,7 @@ html.js .panel-title {
     min-height: 2.5em;
   }
   .frame-opt::after {
-    inset: -10px -2px;
+    inset: -11px -2px;
   }
   .scene,
   .scene-pick {
@@ -3218,8 +3136,7 @@ html.js .panel-title {
   .scene-kicker .micro-caps {
     white-space: nowrap;
   }
-  .scene-pick .scene-sub,
-  .scene-handoff .scene-kicker .micro-caps {
+  .scene-pick .scene-sub {
     display: none;
   }
   .scene-picture::before {
@@ -3251,20 +3168,23 @@ html.js .panel-title {
   .tv-poster-wall {
     gap: 0.6em;
   }
-  .pick-card {
-    padding: 0.8em 1em 0.6em;
+  .skip-list {
+    gap: 0.3em;
+    margin-top: 0.7em;
   }
-  .pick-alt {
-    grid-template-columns: 1.2em minmax(0, 1fr) auto;
+  .skip-row {
     gap: 0.8em;
-    padding: 0.45em 1em;
+    min-height: 2.3em;
+    padding: 0 0.8em;
   }
-  .alt-origin,
-  .pick-alt:nth-child(n + 3) {
+  .skip-row:nth-child(n + 6) {
     display: none;
   }
-  .pick-alt .verdict {
-    min-width: 0;
+  .skip-row .verdict {
+    min-width: 8.8em;
+  }
+  .skip-note {
+    margin-top: 0.7em;
   }
   .phone {
     right: 8px;
@@ -3290,12 +3210,6 @@ html.js .panel-title {
   .stage[data-chapter="handoff"][data-handoff="phone"] .phone {
     transform: scale(1.01) translateY(0);
   }
-  .phone-badge {
-    right: 62%;
-    top: 52%;
-    padding: 6px 10px;
-    font-size: 11px;
-  }
   .handoff-chip {
     padding: 4px 9px;
     font-size: 10.5px;
@@ -3313,7 +3227,7 @@ html.js .panel-title {
     font-size: 15px;
   }
   html.js .chapters {
-    padding-bottom: 62px;
+    padding-bottom: 56px;
   }
   html.js .chapter-list {
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -3353,7 +3267,8 @@ html.js .panel-title {
     color: var(--body);
   }
   html.js .chapter.is-active .chapter-line {
-    display: block;
+    display: flex;
+    align-items: center;
   }
   .tour-toggle {
     position: absolute;
@@ -3392,12 +3307,6 @@ html.js .panel-title {
     margin-top: 18px;
     font-size: 13px;
     line-height: 1.6;
-  }
-  .compat-strip {
-    margin-top: 14px;
-    padding: 12px 14px;
-    gap: 6px 18px;
-    font-size: 13px;
   }
   .install-wrap {
     gap: 18px;
@@ -3484,7 +3393,7 @@ html.js .panel-title {
     min-height: 44px;
   }
   .switch-foot a {
-    padding-block: 12px;
+    padding-block: 13px;
   }
   .link-button,
   .away-text-btn {
@@ -3500,16 +3409,10 @@ html.js .panel-title {
     align-items: center;
     min-height: 44px;
   }
-  .compat-links {
-    line-height: 36px;
-  }
-  .compat-links a {
-    padding-block: 9px;
-  }
   .panel-note a,
   .away-hint a,
   .screen-disclosure-body p a {
-    padding-block: 12px;
+    padding-block: 13px;
   }
 }
 
@@ -3561,15 +3464,26 @@ html[data-instant] *::after {
   a {
     transition-duration: 80ms !important;
   }
-  .tok-found,
-  .phone-badge,
   .tour-icon {
     filter: none !important;
     scale: none !important;
   }
+  .stage .skip-row,
+  .stage .plays-whisper {
+    filter: none !important;
+    transform: none !important;
+    translate: none !important;
+  }
   .copy-label {
     filter: none !important;
     transform: none !important;
+  }
+}
+
+/* Below this width the chapter-two label and its switch no longer fit on one line. */
+@media (max-width: 374px) {
+  .pick-kicker {
+    display: none;
   }
 }
 
@@ -3583,12 +3497,6 @@ html[data-instant] *::after {
   .hero-actions {
     flex-direction: column;
     align-items: stretch;
-  }
-  html.js .chapters {
-    padding-bottom: 82px;
-  }
-  html.js .chapter-line {
-    height: 66px;
   }
   html.js .chapter-title {
     font-size: 12px;

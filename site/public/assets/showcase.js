@@ -20,7 +20,6 @@
   /** How long a chapter holds before the tour moves on, and when its before/after beat lands. */
   var CHAPTER_MS = 6800;
   var BEAT_MS = 950;
-  var SECOND_BEAT_MS = 3900;
 
   function reducedMotion() {
     return Boolean(reducedMotionQuery && reducedMotionQuery.matches);
@@ -49,26 +48,12 @@
     pressed("data-set-wall", value);
   }
 
-  function setRoom(room) {
-    stage.setAttribute("data-room", room);
-    pressed("data-set-room", room);
-    each("[data-room-summary], [data-pick-found], [data-pick-why]", function (node) {
-      node.textContent = node.getAttribute("data-" + room);
-    });
-    each("[data-pick-byname], [data-pick-checked], [data-alt-verdict]", function (node) {
-      node.textContent = node.getAttribute("data-" + room);
-      node.setAttribute("data-tone", node.getAttribute("data-" + room + "-tone"));
-    });
-  }
-
-  var peek = stage.querySelector("[data-pick-peek]");
-
+  // Chapter two has three states. "wall" is the list every other app makes you choose from,
+  // shown for one beat. "plays" is Velvet: the list is gone and the film is on. "skipped" is the
+  // same list with Velvet's checks on it, for anyone who wants to look behind the curtain.
   function setPick(value) {
     stage.setAttribute("data-pick", value);
-    if (peek) {
-      peek.setAttribute("aria-pressed", value === "raw" ? "true" : "false");
-      peek.textContent = value === "raw" ? "Hide the filename" : "Show the filename";
-    }
+    pressed("data-set-pick", value === "plays" ? "plays" : "skipped");
   }
 
   function setOsd(value) {
@@ -80,9 +65,6 @@
     measureHandoff();
     stage.setAttribute("data-handoff", value);
     pressed("data-set-handoff", value);
-    each("[data-handoff-status]", function (node) {
-      node.textContent = node.getAttribute("data-" + value);
-    });
   }
 
   /** Where the playhead chip starts (the TV's scrub thumb) and lands (the phone's top edge). */
@@ -108,8 +90,7 @@
       setWall("apps");
     },
     pick: function () {
-      setRoom("optical");
-      setPick("raw");
+      setPick("wall");
     },
     picture: function () {
       setOsd("off");
@@ -124,7 +105,7 @@
       setWall("wall");
     },
     pick: function () {
-      setPick("clean");
+      setPick("plays");
     },
     picture: function () {
       setOsd("on");
@@ -182,12 +163,6 @@
 
     if (!play) return;
     beat(AFTER[id], BEAT_MS);
-    // On the tour, the second chapter also shows its own switch being used once.
-    if (id === "pick" && touring) {
-      beat(function () {
-        setRoom("earc");
-      }, SECOND_BEAT_MS);
-    }
   }
 
   // ---- The tour: plays once, pauses under the pointer, stops when someone takes over -------
@@ -296,16 +271,7 @@
   wire("data-set-wall", setWall);
   wire("data-set-osd", setOsd);
   wire("data-set-handoff", setHandoff);
-  wire("data-set-room", function (room) {
-    setRoom(room);
-    setPick("clean");
-  });
-  if (peek) {
-    peek.addEventListener("click", function () {
-      takeOver();
-      setPick(stage.getAttribute("data-pick") === "raw" ? "clean" : "raw");
-    });
-  }
+  wire("data-set-pick", setPick);
 
   // ---- The wall: move focus across the posters, as the D-pad would -----------------------
   var posters = Array.prototype.slice.call(stage.querySelectorAll("[data-poster]"));
@@ -313,7 +279,6 @@
   var filmTitle = stage.querySelector("[data-film-title]");
   var filmFacts = stage.querySelector("[data-film-facts]");
   var filmEnds = stage.querySelector("[data-film-ends]");
-  var filmCopies = stage.querySelector("[data-film-copies]");
 
   function focusPoster(index) {
     posters.forEach(function (poster, i) {
@@ -327,7 +292,6 @@
     if (filmTitle) filmTitle.textContent = poster.getAttribute("data-title");
     if (filmFacts) filmFacts.textContent = poster.getAttribute("data-facts");
     if (filmEnds) filmEnds.textContent = poster.getAttribute("data-ends");
-    if (filmCopies) filmCopies.textContent = poster.getAttribute("data-copies");
   }
 
   posters.forEach(function (poster, index) {
