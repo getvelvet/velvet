@@ -68,7 +68,7 @@ export const CHAPTERS: Chapter[] = [
   { id: "wall", title: "One wall", short: "One wall", line: "Every library and addon on one shelf." },
   { id: "pick", title: "No file picking", short: "No picking", line: "Press OK. It just plays." },
   { id: "picture", title: "Clean picture", short: "Clean picture", line: "Full quality, with calm captions." },
-  { id: "handoff", title: "Couch to bed", short: "Couch to bed", line: "Finish the film on your phone." },
+  { id: "handoff", title: "On your phone", short: "On phone", line: "Couch to bed, or on the road." },
 ];
 
 /** Band 2: what changes for someone arriving from each existing setup. Slugs match /for/<slug>. */

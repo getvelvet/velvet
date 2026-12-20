@@ -55,7 +55,8 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, and LG we
   assert.ok(!html.includes("Night mix"), "use the plain-English Web Remote label Late-night audio");
   assert.ok(!/transcoding|OKLCH|Sandboxed Wasm/i.test(html), "keep builder jargon out of consumer homepage copy");
   assert.ok(!/<video\b|\.mp4/.test(html), "the stage is live markup: no video to download or autoplay");
-  assert.ok(html.includes('src="/assets/showcase.js?v=15" defer'));
+  assert.ok(html.includes('src="/assets/felt.js?v=16" defer'));
+  assert.ok(html.includes('src="/assets/showcase.js?v=16" defer'));
   assert.ok(html.includes("bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv &lt;tv-ip&gt;"), "works on a fresh clone, with no Wasm build");
   assert.ok(html.includes("https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk"));
   assert.ok(html.includes("irm https://getvelvet.tv/install.ps1 | iex"));

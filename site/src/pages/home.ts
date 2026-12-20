@@ -182,7 +182,7 @@ export function renderHome(model: HomeModel): string {
             </div>
             <div class="handoff-veil" aria-hidden="true">
               <p class="handoff-veil-title">Playing on your phone</p>
-              <p class="handoff-veil-sub">With Late-night audio and built-in subtitles</p>
+              <p class="handoff-veil-sub">At home or on the road · Late-night audio &amp; built-in subtitles</p>
             </div>
             <div class="handoff-foot" aria-hidden="true">
               ${SCRUB}
@@ -192,7 +192,27 @@ export function renderHome(model: HomeModel): string {
       </div>
 
       <div class="phone" data-companion>
-        <img class="phone-img" src="${shot("remote-ochre")}" width="780" height="1688" loading="lazy" decoding="async" alt="Velvet’s phone remote in Warm Ochre: Dune: Part Two at 1:10:17 with a This phone button above the felt Velvet Pad.">
+        <div class="phone-screen">
+          <img class="phone-img" src="${shot("remote-ochre")}" width="780" height="1688" loading="lazy" decoding="async" alt="Velvet’s phone remote in Warm Ochre: Dune: Part Two at 1:10:17 with a This phone button above the felt Velvet Pad, turning sideways into full-screen Watch Here playback on handoff.">
+          <div class="phone-wide" aria-hidden="true">
+            <img class="phone-wide-img" src="${media("backdrops/dune-part-two.webp")}" width="1280" height="720" loading="lazy" decoding="async" alt="">
+            <div class="phone-wide-scrim"></div>
+            <div class="phone-wide-hud">
+              <div class="wide-top">
+                <span class="wide-title">Dune: Part Two</span>
+                <span class="wide-pill"><span class="plays-dot"></span>Late-night</span>
+              </div>
+              <div class="wide-bottom">
+                <span class="wide-caption">– Stay low until the ridge clears.</span>
+                <div class="wide-scrub">
+                  <span class="tabular">1:10:17</span>
+                  <span class="wide-track"><span class="wide-fill"></span><span class="wide-thumb"></span></span>
+                  <span class="tabular">2:46:00</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
       <span class="handoff-chip tabular" aria-hidden="true"><span class="chip-tv">1:10:22</span><span class="chip-phone">−5s · 1:10:17</span></span>
     </div>
@@ -253,7 +273,11 @@ export function renderHome(model: HomeModel): string {
         <li><strong>Install it on a computer that stays on.</strong></li>
         <li><strong>Open it on your TV or phone.</strong></li>
       </ol>
-      <p class="install-felt-note">Android TV, Google TV, Fire TV, LG webOS (preview), or any browser.</p>
+      <hr class="install-divider" aria-hidden="true">
+      <div class="install-foot-row">
+        <p class="install-felt-note">Android TV, Google TV, Fire TV, LG webOS (preview), or any browser.</p>
+        <span class="pad-seal" aria-hidden="true">velvet</span>
+      </div>
     </div>
 
         <div class="tabs install-box" data-tabs>

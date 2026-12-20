@@ -1,7 +1,7 @@
 import { html, type Markup } from "./html.ts";
 
-/** Bump when site.css, site.js, or showcase.js changes so browsers pick up the new file. */
-const ASSET_VERSION = "15";
+/** Bump when site.css, site.js, felt.js, or showcase.js changes so browsers pick up the new file. */
+const ASSET_VERSION = "16";
 
 export interface LayoutOptions {
   title: string;
@@ -69,6 +69,7 @@ ${options.noindex ? html`<meta name="robots" content="noindex">` : html`<link re
 <link rel="preload" href="/assets/fonts/fraunces-variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/assets/site.css?v=${ASSET_VERSION}">
 <script src="/assets/site.js?v=${ASSET_VERSION}"></script>
+<script src="/assets/felt.js?v=${ASSET_VERSION}" defer></script>
 ${options.showcase ? html`<script src="/assets/showcase.js?v=${ASSET_VERSION}" defer></script>` : ""}
 ${options.turnstile ? html`<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>` : ""}
 </head>

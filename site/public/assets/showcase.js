@@ -67,18 +67,21 @@
     pressed("data-set-handoff", value);
   }
 
-  /** Where the playhead chip starts (the TV's scrub thumb) and lands (the phone's top edge). */
+  /** Where the playhead chip starts (the TV's scrub thumb) and lands (top crown of the rotated landscape phone). */
   function measureHandoff() {
     var thumb = stage.querySelector(".scene-handoff .osd-thumb");
     var phone = stage.querySelector("[data-companion]");
     var box = stage.getBoundingClientRect();
     if (!thumb || !phone || box.width === 0) return;
     var from = thumb.getBoundingClientRect();
-    // offsetLeft/Top ignore the phone's own scale, so the landing point does not drift mid-flight.
+    // offsetLeft/Top ignore the phone's own transform, so the landing point stays exact during the -90deg turn.
+    // Landscape turn uses translate(-58%, 26%) rotate(-90deg), putting the rotated top edge at cy + 0.26*h - 0.5*w.
+    var w = phone.offsetWidth;
+    var h = phone.offsetHeight;
     var fromX = from.left + from.width / 2 - box.left;
     var fromY = from.top - box.top - 18;
-    var toX = phone.offsetLeft + phone.offsetWidth / 2;
-    var toY = phone.offsetTop - 4;
+    var toX = phone.offsetLeft + w * 0.5 - w * 0.58;
+    var toY = phone.offsetTop + h * 0.5 + h * 0.26 - w * 0.5 - 4;
     stage.style.setProperty("--tv-x", ((fromX / box.width) * 100).toFixed(3) + "%");
     stage.style.setProperty("--tv-y", ((fromY / box.height) * 100).toFixed(3) + "%");
     stage.style.setProperty("--dx", (toX - fromX).toFixed(1) + "px");

@@ -83,6 +83,7 @@ test("stylesheet and script stay inside the brand and CSP rules", () => {
   const css = readFileSync(join(pub, "assets/site.css"), "utf8");
   const remoteCss = readFileSync(join(repo, "web-remote/styles.css"), "utf8");
   const js = readFileSync(join(pub, "assets/site.js"), "utf8");
+  const feltJs = readFileSync(join(pub, "assets/felt.js"), "utf8");
   const showcaseJs = readFileSync(join(pub, "assets/showcase.js"), "utf8");
   const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
 
@@ -105,6 +106,7 @@ test("stylesheet and script stay inside the brand and CSP rules", () => {
   assert.ok(!/#(?:4e121d|22080d|836ee5|8f7df0|ffffff)\b|#fff(?![0-9a-f])/i.test(cssNoComments), "no retired v1 hexes or pure white");
   assert.ok(!/@import|https?:\/\//i.test(cssNoComments), "no remote stylesheets or fonts");
   assert.ok(!/\beval\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(js), "no script-injection sinks in site.js");
+  assert.ok(!/\beval\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(feltJs), "no script-injection sinks in felt.js");
   assert.ok(!/\beval\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(showcaseJs), "no script-injection sinks in showcase.js");
 });
 
