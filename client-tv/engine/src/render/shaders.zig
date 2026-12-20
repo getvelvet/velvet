@@ -717,7 +717,10 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\}
 ;
 
-/// 5B. Velvet v3 Notched Swatch SDF mark (two-tone diagonal nap split + pinking-shears bottom V-notch).
+/// 5B. Velvet v3 Notched Swatch SDF mark — optical miniature of the pressed-Merino felt cushion
+/// (exact 45-degree diagonal nap split, micro-cut pinking-shears bottom V-notch, rolled cushion
+/// shading, derivative-aware AA, and Quiet Champagne upper-left lamplight rim so all 5 dyes
+/// separate cleanly from Mineral Obsidian at 28-32px from 10 feet).
 pub const BRAND_SWATCH_FRAG_SRC =
     \\#version 300 es
     \\precision highp float;
@@ -730,31 +733,61 @@ pub const BRAND_SWATCH_FRAG_SRC =
     \\
     \\out vec4 fragColor;
     \\
+    \\const vec3 SWATCH_LAMP = vec3(233.0, 218.0, 187.0) / 255.0;
+    \\
     \\float sdRoundBox(vec2 p, vec2 b, float r) {
     \\    vec2 q = abs(p) - b + vec2(r);
     \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     \\}
     \\
+    \\float sdNotchedSwatch(vec2 p) {
+    \\    float dBox = sdRoundBox(p - vec2(50.0, 50.0), vec2(43.75, 43.75), 12.5);
+    \\    // Optical micro-cut pinking-shears V-notch: (39.5, 93.75) -> (50.0, 77.5) -> (60.5, 93.75)
+    \\    float slope = 10.5 / 16.25;
+    \\    float dNotch = ((p.y - 77.5) * slope - abs(p.x - 50.0)) / sqrt(1.0 + slope * slope);
+    \\    return max(dBox, dNotch);
+    \\}
+    \\
     \\void main() {
     \\    // 100x100 master viewBox coordinates (matching assets/brand/velvet-mark-color.svg)
     \\    vec2 p = vUv * 100.0;
-    \\    float dBox = sdRoundBox(p - vec2(50.0, 50.0), vec2(43.75, 43.75), 12.5);
-    \\    // Bottom pinking-shears V-notch triangle: (40.625, 93.75) -> (50.0, 81.25) -> (59.375, 93.75)
-    \\    // Subtract notch from rounded square (positive notchSlope = inside notch cutout):
-    \\    float notchSlope = (p.y - 81.25) * 0.75 - abs(p.x - 50.0);
-    \\    float dShape = max(dBox, notchSlope * 0.8);
-    \\    float aa = 3.2; // ~1px on 28px swatch
+    \\    float dShape = sdNotchedSwatch(p);
+    \\    float aa = max(fwidth(dShape), 1.4);
     \\    float mask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dShape);
     \\    if (mask < 0.004) discard;
-    \\    // Diagonal nap split from (93.75, 21.875) to (15.625, 93.75)
-    \\    vec2 a = vec2(93.75, 21.875);
-    \\    vec2 b = vec2(15.625, 93.75);
-    \\    vec2 ab = b - a;
-    \\    float side = ((p.x - a.x) * ab.y - (p.y - a.y) * ab.x) / length(ab);
-    \\    float sheenMix = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, side);
-    \\    vec3 rgb = mix(uWithCol.rgb, uSheenCol.rgb, sheenMix);
+    \\
+    \\    // Analytic outward SDF gradient for rolled cushion shoulder & directional lamplight
+    \\    vec2 e = vec2(1.0, 0.0);
+    \\    vec2 g = vec2(
+    \\        sdNotchedSwatch(p + e.xy) - sdNotchedSwatch(p - e.xy),
+    \\        sdNotchedSwatch(p + e.yx) - sdNotchedSwatch(p - e.yx)
+    \\    );
+    \\    float gLen = length(g);
+    \\    vec2 edgeN = gLen > 1e-4 ? g / gLen : vec2(0.0, -1.0);
+    \\
+    \\    // Exact 45-degree corner-to-corner diagonal bisector (x + y = 100)
+    \\    float diag = ((p.x + p.y) - 100.0) * 0.70710678;
+    \\    float upperHalf = 1.0 - smoothstep(-aa * 0.55, aa * 0.55, diag);
+    \\
+    \\    // Lifted two-nap felt miniature so both halves and V-notch hold contrast on #0A0908 Obsidian
+    \\    vec3 botCol = mix(uWithCol.rgb, uSheenCol.rgb, 0.22);
+    \\    vec3 topCol = mix(uSheenCol.rgb, SWATCH_LAMP, 0.14);
+    \\    vec3 rgb = mix(botCol, topCol, upperHalf);
+    \\
+    \\    // Soft rolled cushion gradient from shared living-room lamp L1 = normalize(-0.42, -0.64)
+    \\    float distIn = max(-dShape, 0.0);
+    \\    float shoulder = pow(1.0 - smoothstep(0.0, 18.0, distIn), 1.5);
+    \\    float lightDot = dot(edgeN, normalize(vec2(-0.42, -0.64)));
+    \\    rgb *= 1.0 + lightDot * shoulder * 0.18 - (1.0 - upperHalf) * exp(-abs(diag) / 3.5) * 0.12;
+    \\
+    \\    // Crisp ~1px optical rim: Quiet Champagne catch on upper-left, lifted dye sheen along bottom & V-notch
+    \\    float rim = 1.0 - smoothstep(0.0, 4.6, distIn);
+    \\    float topRim = clamp(lightDot * 0.6 + 0.5, 0.0, 1.0);
+    \\    vec3 rimCol = mix(mix(uSheenCol.rgb, SWATCH_LAMP, 0.35), SWATCH_LAMP, topRim);
+    \\    rgb = mix(rgb, rimCol, rim * mix(0.42, 0.62, topRim));
+    \\
     \\    float outA = mask * uAlpha;
-    \\    fragColor = vec4(rgb, outA);
+    \\    fragColor = vec4(clamp(rgb, 0.0, 1.0), outA);
     \\}
 ;
 

@@ -708,7 +708,7 @@ test("styles.css avoids flexbox `gap` (unsupported before Chromium 84)", () => {
 test("styles.css never leaves unfocused .action-btn:first-child highlighted and core defaults adaptive_color Off", async () => {
   const css = fs.readFileSync(path.join(webosDir, "styles.css"), "utf8");
   assert.ok(!/\.action-btn:first-child\b/.test(css), "unfocused first action button must not keep a dyed highlight");
-  assert.ok(/\.brand-lockup-svg\s+\.swatch-against\s*\{[^}]*var\(--dye-against\)/.test(css));
+  assert.ok(/\.brand-lockup-svg\s+\.swatch-against\s*\{[^}]*var\(--dye-with\)/.test(css));
   assert.ok(/\.brand-lockup-svg\s+\.swatch-sheen\s*\{[^}]*var\(--dye-sheen\)/.test(css));
   assert.ok(css.includes("--felt-wool-tile:"), "pressed wool felt tile token missing from webOS styles.css");
   assert.ok(css.includes("background-blend-mode: normal, soft-light"), "soft-light pressed wool blend missing from webOS styles.css");

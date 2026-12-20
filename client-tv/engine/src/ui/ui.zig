@@ -314,7 +314,7 @@ pub const VelvetUi = struct {
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
         } });
         self.customBox(32, 32, .{ .kind = .brand_swatch, .payload = .{ .brand_swatch = .{
-            .with_col = theme.rgbNorm(dye_cols.against, 1.0),
+            .with_col = theme.rgbNorm(dye_cols.with, 1.0),
             .sheen_col = theme.rgbNorm(dye_cols.sheen, 1.0),
             .alpha = a,
         } } });
@@ -3551,7 +3551,7 @@ pub const VelvetUi = struct {
             if (row.color) |dye| {
                 const colors = core.DyeColors.fromId(dye);
                 self.customBox(32, 32, .{ .kind = .brand_swatch, .payload = .{ .brand_swatch = .{
-                    .with_col = theme.rgbNorm(colors.against, 1.0),
+                    .with_col = theme.rgbNorm(colors.with, 1.0),
                     .sheen_col = theme.rgbNorm(colors.sheen, 1.0),
                     .alpha = 1.0,
                 } } });
@@ -3638,7 +3638,7 @@ pub const VelvetUi = struct {
         if (target) |p| {
             const colors = core.DyeColors.fromId(p.color);
             self.customBox(32, 32, .{ .kind = .brand_swatch, .payload = .{ .brand_swatch = .{
-                .with_col = theme.rgbNorm(colors.against, 1.0),
+                .with_col = theme.rgbNorm(colors.with, 1.0),
                 .sheen_col = theme.rgbNorm(colors.sheen, 1.0),
                 .alpha = 1.0,
             } } });

@@ -699,7 +699,7 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
     try std.testing.expectEqual(core.types.FocusZone.content_grid, app.focus_zone);
 
     const bottle = core.DyeColors.fromId(.bottle);
-    const expect_against = theme_mod.rgbNorm(bottle.against, 1.0);
+    const expect_with = theme_mod.rgbNorm(bottle.with, 1.0);
     const expect_sheen = theme_mod.rgbNorm(bottle.sheen, 1.0);
 
     // Browse top bar brand_swatch renders Bottle Green (never hardcoded Oxblood).
@@ -712,9 +712,9 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
             const elem: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData));
             if (elem.kind == .brand_swatch) {
                 saw_swatch = true;
-                try std.testing.expectApproxEqAbs(expect_against[0], elem.payload.brand_swatch.with_col[0], 0.002);
-                try std.testing.expectApproxEqAbs(expect_against[1], elem.payload.brand_swatch.with_col[1], 0.002);
-                try std.testing.expectApproxEqAbs(expect_against[2], elem.payload.brand_swatch.with_col[2], 0.002);
+                try std.testing.expectApproxEqAbs(expect_with[0], elem.payload.brand_swatch.with_col[0], 0.002);
+                try std.testing.expectApproxEqAbs(expect_with[1], elem.payload.brand_swatch.with_col[1], 0.002);
+                try std.testing.expectApproxEqAbs(expect_with[2], elem.payload.brand_swatch.with_col[2], 0.002);
                 try std.testing.expectApproxEqAbs(expect_sheen[0], elem.payload.brand_swatch.sheen_col[0], 0.002);
                 try std.testing.expectApproxEqAbs(expect_sheen[1], elem.payload.brand_swatch.sheen_col[1], 0.002);
                 try std.testing.expectApproxEqAbs(expect_sheen[2], elem.payload.brand_swatch.sheen_col[2], 0.002);
@@ -755,7 +755,7 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
             if (elem.kind == .brand_swatch) {
                 det_swatch = true;
                 // Adaptive color is Off, so Detail top-bar swatch stays Bottle Green (not Teal from poster).
-                try std.testing.expectApproxEqAbs(expect_against[0], elem.payload.brand_swatch.with_col[0], 0.002);
+                try std.testing.expectApproxEqAbs(expect_with[0], elem.payload.brand_swatch.with_col[0], 0.002);
                 try std.testing.expectApproxEqAbs(expect_sheen[1], elem.payload.brand_swatch.sheen_col[1], 0.002);
             }
         } else if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_RECTANGLE) {
@@ -780,7 +780,7 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
     app.setDefaultFeltDye(.oxblood, true);
     app.setAdaptiveColor(true, true);
     const teal = core.DyeColors.fromId(.teal);
-    const teal_against = theme_mod.rgbNorm(teal.against, 1.0);
+    const teal_with = theme_mod.rgbNorm(teal.with, 1.0);
     const teal_sheen = theme_mod.rgbNorm(teal.sheen, 1.0);
     var adaptive_cmds = cpu.commands();
     var adaptive_swatch = false;
@@ -803,9 +803,9 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
             }
             if (elem.kind == .brand_swatch) {
                 adaptive_swatch = true;
-                try std.testing.expectApproxEqAbs(teal_against[0], elem.payload.brand_swatch.with_col[0], 0.002);
-                try std.testing.expectApproxEqAbs(teal_against[1], elem.payload.brand_swatch.with_col[1], 0.002);
-                try std.testing.expectApproxEqAbs(teal_against[2], elem.payload.brand_swatch.with_col[2], 0.002);
+                try std.testing.expectApproxEqAbs(teal_with[0], elem.payload.brand_swatch.with_col[0], 0.002);
+                try std.testing.expectApproxEqAbs(teal_with[1], elem.payload.brand_swatch.with_col[1], 0.002);
+                try std.testing.expectApproxEqAbs(teal_with[2], elem.payload.brand_swatch.with_col[2], 0.002);
                 try std.testing.expectApproxEqAbs(teal_sheen[0], elem.payload.brand_swatch.sheen_col[0], 0.002);
                 try std.testing.expectApproxEqAbs(teal_sheen[1], elem.payload.brand_swatch.sheen_col[1], 0.002);
                 try std.testing.expectApproxEqAbs(teal_sheen[2], elem.payload.brand_swatch.sheen_col[2], 0.002);

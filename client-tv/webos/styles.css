@@ -313,7 +313,10 @@ body.playing .app {
 }
 
 .brand-lockup-svg .swatch-against {
-  fill: var(--dye-against);
+  fill: var(--dye-with);
+  stroke: var(--dye-line);
+  stroke-opacity: 0.35;
+  stroke-width: 2.2;
 }
 
 .brand-lockup-svg .swatch-sheen {

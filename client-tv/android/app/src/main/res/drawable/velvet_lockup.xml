@@ -9,11 +9,18 @@
         android:translateX="14"
         android:translateY="14">
         <path
-            android:fillColor="#FF3D0C15"
-            android:pathData="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H59.375 L50 81.25 L40.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" />
+            android:fillColor="#FF5C1420"
+            android:strokeColor="#5CC45C6C"
+            android:strokeWidth="2.2"
+            android:pathData="M18.75 6.25 H81.25 A12.5 12.5 0 0 1 93.75 18.75 V81.25 A12.5 12.5 0 0 1 81.25 93.75 H60.5 L50 77.5 L39.5 93.75 H18.75 A12.5 12.5 0 0 1 6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 Z" />
         <path
-            android:fillColor="#FF7A1E2E"
-            android:pathData="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V21.875 L15.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" />
+            android:fillColor="#FF8C2638"
+            android:pathData="M18.75 6.25 H81.25 A12.5 12.5 0 0 1 90.09 9.91 L9.91 90.09 A12.5 12.5 0 0 1 6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 Z" />
+        <path
+            android:strokeColor="#80E9DABB"
+            android:strokeLineCap="round"
+            android:strokeWidth="3"
+            android:pathData="M6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 H81.25" />
     </group>
     <group
         android:translateX="128"

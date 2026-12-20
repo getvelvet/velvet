@@ -5,21 +5,26 @@
       <stop offset="48%" stop-color="#5C1420"/>
       <stop offset="100%" stop-color="#2D0810"/>
     </linearGradient>
-    <radialGradient id="nap-sheen" cx="32%" cy="24%" r="68%">
+    <radialGradient id="nap-sheen" cx="28%" cy="22%" r="70%">
       <stop offset="0%" stop-color="#96283B" stop-opacity="0.34"/>
       <stop offset="100%" stop-color="#24070D" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="ivory-nap" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#FAF6F2"/>
-      <stop offset="100%" stop-color="#E7DDD6"/>
+      <stop offset="100%" stop-color="#E7DDD4"/>
+    </linearGradient>
+    <linearGradient id="stone-nap" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C4B0A6"/>
+      <stop offset="100%" stop-color="#9E8880"/>
     </linearGradient>
   </defs>
   <rect width="1024" height="1024" fill="url(#nap-bg)"/>
   <rect width="1024" height="1024" fill="url(#nap-sheen)"/>
-  <!-- Notched Swatch centered inside 409.6px maskable safe zone (500x500 box, glyph 437.5x437.5) -->
-  <g transform="translate(262,262) scale(5)">
-    <path d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H59.375 L50 81.25 L40.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#24070D" transform="translate(0,2.5)" opacity="0.38"/>
-    <path d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H59.375 L50 81.25 L40.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#350A12"/>
-    <path d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V21.875 L15.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="url(#ivory-nap)"/>
+  <!-- Two-nap Notched Swatch centered at 66% canvas scale (exact 45-degree diagonal bisector) -->
+  <g transform="translate(174,174) scale(6.76)">
+    <path d="M18.75 6.25 H81.25 A12.5 12.5 0 0 1 93.75 18.75 V81.25 A12.5 12.5 0 0 1 81.25 93.75 H59.6 L50 80.4 L40.4 93.75 H18.75 A12.5 12.5 0 0 1 6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 Z" fill="#1E050A" transform="translate(1,2.6)" opacity="0.34"/>
+    <path d="M18.75 6.25 H81.25 A12.5 12.5 0 0 1 93.75 18.75 V81.25 A12.5 12.5 0 0 1 81.25 93.75 H59.6 L50 80.4 L40.4 93.75 H18.75 A12.5 12.5 0 0 1 6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 Z" fill="url(#stone-nap)"/>
+    <path d="M18.75 6.25 H81.25 A12.5 12.5 0 0 1 90.09 9.91 L9.91 90.09 A12.5 12.5 0 0 1 6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 Z" fill="url(#ivory-nap)"/>
+    <path d="M6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 H81.25" fill="none" stroke="#E9DABB" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round"/>
   </g>
 </svg>

@@ -5,9 +5,10 @@
 #   scripts/sync-assets.sh --check   verify every bundled copy still matches its master (exit 1 on drift)
 #
 # Byte copies: brand SVGs (assets/brand), Velvet v3 OFL fonts (web-remote/fonts), captures (docs/images).
-# Derived: brand/og-titlecard.png, a 1200x675 render of the title card for link previews
-# (needs rsvg-convert), and screens/<name>-960.webp, phone-width copies of the TV captures the
-# hero cycles through (needs ImageMagick). --check verifies the masters they were rendered from.
+# Derived: brand/og-titlecard.png, a 1200x675 Pressed-Merino Wool Felt render of the title card
+# (rendered by scripts/render-brand-assets.mjs, or rsvg-convert fallback), and screens/<name>-960.webp,
+# phone-width copies of the TV captures the hero cycles through (needs ImageMagick). --check verifies
+# the masters they were rendered from.
 set -euo pipefail
 
 SITE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

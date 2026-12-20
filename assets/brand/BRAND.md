@@ -65,19 +65,23 @@ Every face is SIL OFL-licensed and bundleable across Web, Web Remote, webOS, and
 
 ## 4. Asset Inventory & Production Wiring
 
+High-resolution Pressed-Merino Wool Felt raster masters (and `.icns`) are deterministically baked from `scripts/render-brand-assets.mjs` using the shared Merino fiber atlas, Sony Charlie microfiber sheen BRDF, and Quiet Champagne (`#E9DABB`) lamplight model (`L1 = normalize(-0.42, -0.64, 0.64)`).
+
 | Asset (`assets/brand/`) | Purpose & Dimensions | Production Wiring |
 | :--- | :--- | :--- |
-| `velvet-icon-1024.svg` | `1024×1024` master app icon (Notched Swatch inside maskable safe circle) | `assets/icon.svg`, `web-remote/icons/icon.svg`, rendered `icon-192/512.png`, `icon-maskable-512.png`, `apple-touch-icon.png` |
-| `velvet-icon-adaptive-bg.svg` | `108×108` Android adaptive Oxblood nap background | Android adaptive icon background |
-| `velvet-icon-adaptive-fg.svg` | `108×108` Android adaptive Notched Swatch foreground (`66dp` safe zone) | Android adaptive icon foreground |
-| `velvet-icon-mono.svg` | `108×108` monochrome adaptive layer (API 33+) | Android monochrome themed icon |
-| `velvet-tv-banner.svg` | `1280×720` (`16:9`) Leanback launcher banner | Android TV / Fire TV launcher banner |
-| `velvet-favicon-32.svg` | `32×32` micro-cut Notched Swatch on Oxblood tile | `web-remote/icons/favicon.svg`, `site/public/assets/brand/velvet-favicon-32.svg` |
-| `velvet-mark-color.svg` | `100×100` two-tone Oxblood Notched Swatch | `site/public/assets/brand/velvet-mark-color.svg`, transparent badges |
+| `velvet-icon-1024.png` / `.svg` | `1024×1024` full-bleed master app icon (Pressed-Merino Oxblood felt + 45° Two-Nap Warm Ivory / Champagne-Stone Notched Swatch at 66% canvas scale) | Apple Icon Composer / iOS master, `assets/icon.svg`, `web-remote/icons/icon.svg`, PWA `icon-192/512.png`, `icon-maskable-512.png` (56% safe-zone scale), `apple-touch-icon.png` (`180×180`), LG webOS `icon.png` (`80×80`) & `largeIcon.png` (`130×130`) |
+| `velvet-icon-play-512.png` | `512×512` Google Play Store hi-res listing icon (full-bleed sRGB PNG; Play applies outer mask & shadow) | Google Play Console app icon |
+| `velvet-icon-macos-1024.png` & `velvet-macos.icns` | `1024×1024` Apple HIG continuous squircle (`824×824` Merino cushion + soft external shadow) and multi-res `.icns` (`16..512@2x` with simplified solid micro-cut at `16`/`32px`) | macOS Dock, `.app` bundle, and Mac App Store listing |
+| `velvet-play-feature-1024x500.png` | `1024×500` Google Play Store feature graphic (Pressed-Merino Oxblood felt + centered Two-Nap lockup) | Google Play Console feature graphic |
+| `velvet-tv-banner-1280x720.png` / `velvet-tv-banner.svg` | `1280×720` (`16:9`) Leanback TV launcher & store banner (Pressed-Merino Oxblood felt + centered Two-Nap lockup) | `client-tv/android/app/src/main/res/drawable-nodpi/velvet_banner.png`, Google Play TV & Amazon Fire TV consoles |
+| `velvet-icon-adaptive-bg.svg` & `velvet-icon-adaptive-fg.svg` | `108×108` Android adaptive vector sources (`56dp` swatch inside `66dp` safe zone) | Baked Pressed-Merino layers in `client-tv/android/app/src/main/res/drawable-nodpi/ic_velvet_background.png` & `ic_velvet_foreground.png` (`432×432`) |
+| `velvet-icon-mono.svg` | `108×108` monochrome adaptive layer (API 33+, optical micro-cut notch) | `client-tv/android/app/src/main/res/drawable/ic_velvet_monochrome.xml` |
+| `velvet-favicon-32.svg` | `32×32` micro-cut Warm Ivory Notched Swatch on Oxblood tile | `web-remote/icons/favicon.svg`, `site/public/assets/brand/velvet-favicon-32.svg` |
+| `velvet-mark-color.svg` | `100×100` lifted two-nap Oxblood Notched Swatch (`#5C1420`/`#8C2638` + Quiet Champagne upper-left rim, 45° bisector, micro-cut notch) | `site/public/assets/brand/velvet-mark-color.svg`, transparent badges |
 | `velvet-mark-mono-light.svg` | `100×100` single-color ivory Notched Swatch | Light-on-dark badges & CLI stamps |
 | `velvet-mark-mono-dark.svg` | `100×100` single-color obsidian Notched Swatch | Dark-on-light print & stamps |
 | `velvet-wordmark-dark.svg` | Outlined ivory `Fraunces` Soft SemiBold `velvet` wordmark | `site/public/assets/brand/velvet-wordmark-dark.svg`, wide dark-ground headers |
 | `velvet-wordmark-light.svg` | Outlined obsidian `Fraunces` Soft SemiBold `velvet` wordmark | Light-ground headers |
-| `velvet-lockup-dark.svg` | Outlined Notched Swatch + `Fraunces` Soft SemiBold `velvet` (dark ground) | `site/public/assets/brand/velvet-lockup-dark.svg`, `README.md` dark mode |
+| `velvet-lockup-dark.svg` | Outlined Notched Swatch + `Fraunces` Soft SemiBold `velvet` (dark ground) | `site/public/assets/brand/velvet-lockup-dark.svg`, `README.md` dark mode, `velvet_lockup.xml` |
 | `velvet-lockup-light.svg` | Outlined Notched Swatch + `Fraunces` Soft SemiBold `velvet` (light ground) | `README.md` light mode |
-| `velvet-titlecard-16x9.svg` | `1920×1080` (`16:9`) boot / Open Graph card | `site/public/assets/brand/og-titlecard.png` (`1200×675` via `sync-assets.sh`) |
+| `velvet-titlecard-16x9.svg` | `1920×1080` (`16:9`) Open Graph / boot title card master (clean lockup + Quiet Champagne top-edge lamp hairline) | `site/public/assets/brand/og-titlecard.png` (`1200×675` Pressed-Merino render via `scripts/render-brand-assets.mjs`) |

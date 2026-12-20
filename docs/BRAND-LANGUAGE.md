@@ -103,13 +103,16 @@ MARKS: Notched Swatch (pinking-shears V-notch, diagonal nap split) + Fraunces So
 
 | Surface | Mark | Production file |
 | :--- | :--- | :--- |
-| Master app icon `1024×1024` | Notched Swatch (ivory/oxblood diagonal on Oxblood nap) | `assets/icon.svg` (byte-identical to `assets/brand/velvet-icon-1024.svg`) |
-| Web Remote favicon (`32` / `16px`) | Notched Swatch micro-cut (ivory on Oxblood tile) | `web-remote/icons/favicon.svg` (byte-identical to `velvet-favicon-32.svg`) |
-| Web Remote PWA icons (`192`, `512`, maskable, `180` Apple touch) | Notched Swatch | `web-remote/icons/icon*.png`, rendered from `velvet-icon-1024.svg` (glyph sits cleanly inside the `409.6px` maskable safe circle) |
-| Website (`getvelvet.tv`) navbar & OG card | Horizontal Lockup + Oxblood OG card | `site/public/assets/brand/velvet-lockup-dark.svg`, `og-titlecard.png` (`1200×675`) |
+| Master app icon `1024×1024` | Two-Nap Warm Ivory / Champagne-Stone Notched Swatch (45° diagonal) on Pressed-Merino Oxblood wool | `assets/brand/velvet-icon-1024.png` (and `assets/icon.svg` == `assets/brand/velvet-icon-1024.svg`) |
+| Google Play Store icon & feature graphic | Full-bleed `512×512` Pressed-Merino icon + `1024×500` feature graphic | `assets/brand/velvet-icon-play-512.png`, `assets/brand/velvet-play-feature-1024x500.png` |
+| macOS Dock / App Store icon | Apple HIG `824×824` continuous squircle Merino cushion + multi-res `.icns` (`16..512@2x`) | `assets/brand/velvet-icon-macos-1024.png`, `assets/brand/velvet-macos.icns` |
+| Web Remote favicon (`32` / `16px`) | Notched Swatch micro-cut (Warm Ivory on Oxblood tile) | `web-remote/icons/favicon.svg` (byte-identical to `velvet-favicon-32.svg`) |
+| Web Remote PWA & iOS icons (`192`, `512`, maskable `512`, `180` Apple touch) | Pressed-Merino Oxblood tile + Two-Nap Notched Swatch (`66%` ordinary / `56%` maskable safe circle) | `web-remote/icons/icon*.png`, `apple-touch-icon.png` (baked via `scripts/render-brand-assets.mjs`) |
+| LG webOS TV launcher icons (`80×80`, `130×130`) | Restrained-nap Oxblood tile + micro-cut Two-Nap Notched Swatch | `client-tv/webos/assets/icon.png`, `largeIcon.png` |
+| Website (`getvelvet.tv`) navbar & OG card | Lifted dyeable horizontal Lockup + Pressed-Merino Oxblood OG card | `site/public/assets/brand/velvet-lockup-dark.svg`, `og-titlecard.png` (`1200×675`) |
 | GitHub README | Horizontal Lockup (`<picture>` dark/light) | `assets/brand/velvet-lockup-dark.svg`, `velvet-lockup-light.svg` |
-| TV launcher banner `1280×720` | Lockup over debossed Oxblood nap | `assets/brand/velvet-tv-banner.svg` |
-| Boot / pre-roll title card `1920×1080` | Lockup over debossed Oxblood nap inside matte frame | `assets/brand/velvet-titlecard-16x9.svg` |
+| TV launcher & store banner `1280×720` | Centered Two-Nap Lockup over Pressed-Merino Oxblood wool | `assets/brand/velvet-tv-banner-1280x720.png`, `client-tv/android/app/src/main/res/drawable-nodpi/velvet_banner.png` |
+| Boot / pre-roll title card `1920×1080` | Centered Two-Nap Lockup over Oxblood nap with subtle Quiet Champagne top-edge lamp hairline | `assets/brand/velvet-titlecard-16x9.svg` |
 
 ### 2.4 Misuse
 
@@ -498,19 +501,26 @@ scale, not brackets in other colors.
 
 ### 6.3 Launcher, adaptive & monochrome icons (`client-tv/android/.../res`)
 
-- **Banner** (`velvet_banner.xml`, `320×180dp`): Mineral Obsidian `#0A0908` ground with a deep
-  Oxblood radial glow (`#5C1420 → #3D0C15 → #0A0908`), centered Velvet v3 horizontal lockup
-  (Oxblood Notched Swatch + Fraunces Soft SemiBold lowercase `velvet` in `#F5EFEA`), and a quiet inset hairline
-  border.
-- **Adaptive background** (`ic_velvet_background.xml`): obsidian-to-espresso radial gradient
-  (`#181112 → #0A0908`) with a subtle Oxblood vignette. No mark lives in the background layer.
-- **Adaptive foreground** (`ic_velvet_foreground.xml`): the two-tone Oxblood Notched Swatch
-  (`#3D0C15` against-nap base, `#7A1E2E` diagonal with-nap sheen) inside the 66dp safe zone.
-  Launchers crop up to the safe zone.
-- **Monochrome** (`ic_velvet_monochrome.xml`, API 33+): single-tone flat `#FFF5EFEA` Notched
-  Swatch silhouette — no diagonal split, gradient, or shadow.
+- **Banner** (`drawable-nodpi/velvet_banner.png`, `1280×720` exact `16:9`): full-bleed Pressed-Merino
+  Velvet Oxblood wool ground with warm upper-left lamp falloff and the centered Two-Nap horizontal
+  lockup (Warm Ivory / Champagne-Stone Notched Swatch + outlined `Fraunces` Soft SemiBold lowercase
+  `velvet`). No colliding background watermark.
+- **Adaptive background** (`drawable-nodpi/ic_velvet_background.png`, `432×432`): full-bleed
+  Pressed-Merino Velvet Oxblood wool felt (`#5C1420` with-nap, `#3D0C15` against-nap, `#7A1E2E` sheen,
+  `#24070D` subsurface pores). No mark lives in the background layer.
+- **Adaptive foreground** (`drawable-nodpi/ic_velvet_foreground.png`, `432×432`): raised Two-Nap
+  Notched Swatch (Warm Ivory `#F5EFEA` upper-left with-nap + Warm Champagne-Rose Stone lower-right
+  against-nap along the exact 45° corner bisector, Quiet Champagne upper-left grazing catch, soft
+  contact shadow) scaled to `56%` (`~60.5dp` box / `53dp` glyph) inside the `66dp` adaptive safe zone.
+- **Monochrome** (`drawable/ic_velvet_monochrome.xml`, API 33+): single-tone flat `#FFF5EFEA`
+  optical micro-cut Notched Swatch silhouette (`56%` scale) — no diagonal split, gradient, or shadow.
 - `android:icon` and `android:roundIcon` both point at `@mipmap/ic_launcher`. The app label is
   **Velvet**.
+- **In-app TV mark** (`BRAND_SWATCH_FRAG_SRC` in `shaders.zig`, `32×32` box / `28px` mark): optical
+  miniature of the pressed-felt cushion using the active dye's lifted `with`/`sheen` planes, exact 45°
+  diagonal bisector, optical micro-cut V-notch, derivative-aware `fwidth` AA, and a crisp ~1px Quiet
+  Champagne (`#E9DABB`) upper-left grazing rim + lifted dye-sheen selvedge so all 5 Swatch Book dyes
+  remain unmistakable against `#0A0908` Mineral Obsidian from 10 feet.
 
 ### 6.4 Mobile Web Remote PWA (`web-remote/`)
 
@@ -550,7 +560,7 @@ Android/browser error look.
 
 ### 6.6 Title card, GitHub & social collateral
 
-- **Title card / Open Graph** (`velvet-titlecard-16x9.svg`, rendered to `site/public/assets/brand/og-titlecard.png`): the horizontal lockup (Notched Swatch + `Fraunces` Soft SemiBold `velvet`) centered inside a matte safe frame over the debossed Velvet Oxblood nap ground.
+- **Title card / Open Graph** (`velvet-titlecard-16x9.svg`, baked with Pressed-Merino Wool Felt to `site/public/assets/brand/og-titlecard.png` via `scripts/render-brand-assets.mjs`): the centered Two-Nap horizontal lockup (Notched Swatch + `Fraunces` Soft SemiBold `velvet`) over the full-bleed Pressed-Merino Velvet Oxblood wool field, finished with a subtle 1px Quiet Champagne (`#E9DABB`) top-edge lamplight hairline.
 - **GitHub README:** the horizontal lockup SVG (`<picture>` switching between `velvet-lockup-dark.svg` and `velvet-lockup-light.svg`), with accessible `alt="Velvet"`. Badges use
   brand tokens only: Velvet Oxblood `#5C1420` (licenses), Smoked Espresso `#12100E` (brain), Warm Basalt `#1C1815` (ranker,
   plugins), and Quiet Champagne `#E9DABB` (TV client, where shields.io renders dark text). No
@@ -636,7 +646,7 @@ remote, so every word has to be readable at 10 feet and actionable with five but
 | Brain fallback page and branding test | `crates/velvet-brain/src/http.rs` |
 | Cross-surface focus/lamp contract gate | `scripts/check-contracts.py` (`check_focus_lamp_parity`) |
 | Adaptive palette | `crates/velvet-artwork/src/lib.rs`, `crates/velvet-proto/src/lib.rs` |
-| Master brand art | `assets/brand/*.svg`, `assets/icon.svg` |
+| Master brand art & baker | `assets/brand/*.svg`, `assets/brand/*.png`, `assets/brand/velvet-macos.icns`, `assets/icon.svg`, `scripts/render-brand-assets.mjs` |
 
 **When you change brand-bearing code, run:**
 
@@ -645,9 +655,10 @@ python3 scripts/check-contracts.py                                   # cross-sur
 cargo test -p velvet-brain web_remote_brand_and_font_assets_hold_velvet_v3_locks  # locked web/fallback tokens
 cargo test -p velvet-artwork                                         # adaptive palette + 4.5:1 floor
 (cd client-tv/engine && zig build test)                              # springs, reduced motion, text atlas
-(cd client-tv/android && ./gradlew testDebugUnitTest)                # caption normalizer & config
+(cd client-tv/android && ./gradlew testDebugUnitTest)                # caption normalizer, BrandResourcesTest
+node scripts/render-brand-assets.mjs                                 # rebake Pressed-Merino PNGs & macOS .icns
+bash site/scripts/sync-assets.sh --check                             # site copies & OG stamp match masters
 cmp assets/icon.svg assets/brand/velvet-icon-1024.svg               # production icon == master
-rsvg-convert -w 512 assets/brand/velvet-icon-1024.svg | cmp - web-remote/icons/icon-maskable-512.png  # maskable == master render
 cmp web-remote/icons/favicon.svg assets/brand/velvet-favicon-32.svg # production favicon == master
 ```
 

@@ -300,8 +300,8 @@ button {
   border-right-color: transparent;
   animation: spin 0.72s linear infinite;
 }
-.wordmark-svg .wordmark-swatch-against { fill: var(--dye-against); }
-.wordmark-svg .wordmark-swatch-sheen { fill: var(--dye-sheen); }
+.wordmark-svg .wordmark-swatch-against { fill: var(--dye-with); stroke: var(--dye-line); stroke-opacity: 0.36; stroke-width: 2.2; }
+.wordmark-svg .wordmark-swatch-sheen { fill: color-mix(in srgb, var(--dye-sheen) 86%, var(--lamp)); }
 
 .link-state {
   display: inline-flex;
