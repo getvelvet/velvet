@@ -4,6 +4,7 @@ package tv.getvelvet
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
+import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
@@ -43,6 +44,7 @@ import androidx.media3.common.text.Cue
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Projection Glass subtitle renderer on native Android Canvas.
@@ -119,6 +121,10 @@ open class VelvetSubtitleView @JvmOverloads constructor(
 
     private var targetSafeRect = CaptionSafeRect.RESTING
     private var scrimAlpha = 0f
+    private var scrimTarget = 0f
+    private var scrimEngaged = false
+    private var trackIsForced = false
+    private var scrimHoldScheduled = false
     private var contentAlpha = 1f
     private var videoAspectRatio = 0f
 
@@ -132,7 +138,10 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     private var safeAnimator: ValueAnimator? = null
     private var scrimAnimator: ValueAnimator? = null
     private var contentAlphaAnimator: ValueAnimator? = null
-    private val hideScrimTask = Runnable { animateScrim(0f, SCRIM_FADE_OUT_MS) }
+    private val hideScrimTask = Runnable {
+        scrimHoldScheduled = false
+        animateScrim(0f, SCRIM_FADE_OUT_MS, SCRIM_FADE_OUT_INTERPOLATOR)
+    }
 
     // Lazy-loaded on first subtitle cue so cold launch pays zero TTF parsing on the UI thread.
     private val mediumTypeface: Typeface by lazy { loadAssetFont("fonts/NotoSans-Medium.ttf", Typeface.DEFAULT) }
@@ -206,6 +215,8 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         get() = CaptionSafeRect(safeLeft, safeTop, safeRight, safeBottom, safeOsdVisible, safeHidden)
     internal val currentScrimAlpha: Float get() = scrimAlpha
     internal val hasActiveSafeAnimator: Boolean get() = safeAnimator != null
+    internal val hasActiveScrimAnimator: Boolean get() = scrimAnimator != null
+    internal val currentScrimAnimatorDurationMs: Long? get() = scrimAnimator?.duration
 
     init {
         isFocusable = false
@@ -237,13 +248,21 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         if (positionChanged && !targetSafeRect.osdVisible && !targetSafeRect.hidden) {
             setSafeRect(CaptionSafeRect.restingFor(next.position), animate = false)
         }
-        val hasBottomCue = prepared.any { it.region.band == CaptionBand.BOTTOM }
+        val scrimDesired = if (trackIsForced) hasBottomCue() else (scrimEngaged || hasBottomCue())
         if (!next.style.hasScrim) {
-            mainHandler.removeCallbacks(hideScrimTask)
+            cancelHideScrimTask()
             cancelScrimAnimator()
             scrimAlpha = 0f
-        } else if (hasBottomCue && !safeOsdVisible && !safeHidden) {
-            scrimAlpha = 1f
+            scrimTarget = 0f
+        } else if (scrimDesired && !targetSafeRect.osdVisible && !targetSafeRect.hidden) {
+            cancelHideScrimTask()
+            if (isAttachedToWindow) {
+                animateScrim(1f, SCRIM_FADE_IN_MS, SCRIM_FADE_IN_INTERPOLATOR)
+            } else {
+                cancelScrimAnimator()
+                scrimAlpha = 1f
+                scrimTarget = 1f
+            }
         }
         if (rawCues.isNotEmpty()) {
             rebuildRegions(sampleCues = false)
@@ -260,14 +279,36 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Marks whether the active subtitle track is a sparse forced/signs-only track.
+     *
+     * Full dialogue tracks keep the bottom scrim steadily in place once dialogue starts (avoiding
+     * noticeable dimming/brightening transitions between lines on bright scenes), whereas forced
+     * tracks gently hold and fade the scrim out after isolated foreign-dialogue cues end.
+     */
+    fun setTrackIsForced(isForced: Boolean) {
+        if (trackIsForced == isForced) return
+        trackIsForced = isForced
+        if (!settings.style.hasScrim || targetSafeRect.osdVisible) return
+        if (isForced && !hasBottomCue()) {
+            scheduleScrimFadeOutIfVisible()
+        } else if (!isForced && scrimEngaged) {
+            cancelHideScrimTask()
+            animateScrim(1f, SCRIM_FADE_IN_MS, SCRIM_FADE_IN_INTERPOLATOR)
+        }
+    }
+
     fun resetTrack() {
         normalizer.resetTrack()
         layoutCache.clear()
         rawCues = emptyList()
         prepared = emptyList()
-        mainHandler.removeCallbacks(hideScrimTask)
+        scrimEngaged = false
+        trackIsForced = false
+        cancelHideScrimTask()
         cancelScrimAnimator()
         scrimAlpha = 0f
+        scrimTarget = 0f
         invalidate()
     }
 
@@ -275,32 +316,43 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         rawCues = cues
         rebuildRegions(sampleCues = true)
 
-        val hasBottomCue = prepared.any { it.region.band == CaptionBand.BOTTOM }
-        mainHandler.removeCallbacks(hideScrimTask)
+        val hasBottomCue = hasBottomCue()
+        if (hasBottomCue) {
+            scrimEngaged = true
+        }
         if (!settings.style.hasScrim) {
+            cancelHideScrimTask()
             cancelScrimAnimator()
             scrimAlpha = 0f
+            scrimTarget = 0f
+        } else if (targetSafeRect.osdVisible) {
+            // OSD chrome owns the lower third; keep the subtitle scrim suppressed until OSD closes.
+            cancelHideScrimTask()
         } else if (hasBottomCue) {
-            animateScrim(1f, SCRIM_FADE_IN_MS)
-        } else {
-            if (isAttachedToWindow && !settings.reducedMotion) {
-                mainHandler.postDelayed(hideScrimTask, SCRIM_HOLD_MS)
-            } else {
-                cancelScrimAnimator()
-                scrimAlpha = 0f
-            }
+            cancelHideScrimTask()
+            animateScrim(1f, SCRIM_FADE_IN_MS, SCRIM_FADE_IN_INTERPOLATOR)
+        } else if (trackIsForced) {
+            // Forced-only tracks appear sporadically: bridge brief pauses, then fade out gently.
+            scheduleScrimFadeOutIfVisible()
         }
+        // On full dialogue tracks, once engaged the bottom scrim stays steadily in place across
+        // cue gaps so bright scenes never pump dark/bright between lines; track switch, subtitles
+        // off, OSD open, or Minimal style clear it cleanly.
         invalidate()
     }
 
     fun setSafeRect(next: CaptionSafeRect, animate: Boolean = true) {
-        if (next == targetSafeRect && safeAnimator == null && contentAlphaAnimator == null) return
+        if (next == targetSafeRect && safeAnimator == null && contentAlphaAnimator == null && (animate || scrimAnimator == null)) return
         val oldTarget = targetSafeRect
         targetSafeRect = next
 
         val layoutWidthChanged = kotlin.math.abs((next.right - next.left) - (oldTarget.right - oldTarget.left)) > 1f
         if (layoutWidthChanged && rawCues.isNotEmpty()) {
             rebuildRegions(sampleCues = false)
+        }
+
+        if (next.osdVisible != oldTarget.osdVisible || (!animate && next.osdVisible)) {
+            updateScrimForOsd(osdVisible = next.osdVisible, animate = animate)
         }
 
         val targetAlpha = if (next.hidden) 0f else 1f
@@ -382,6 +434,61 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         safeHidden = rect.hidden
     }
 
+    private fun hasBottomCue(): Boolean = prepared.any { it.region.band == CaptionBand.BOTTOM }
+
+    private fun cancelHideScrimTask() {
+        mainHandler.removeCallbacks(hideScrimTask)
+        scrimHoldScheduled = false
+    }
+
+    private fun scheduleScrimFadeOutIfVisible() {
+        // Already fading out or waiting on an active hold: don't reset the timer on duplicate empty cues.
+        val fadingOut = scrimAnimator != null && scrimTarget <= 0.005f
+        if (fadingOut || scrimHoldScheduled || (scrimAlpha <= 0.005f && scrimAnimator == null)) return
+        if (scrimAnimator != null && scrimTarget > 0.005f) {
+            // Stop climbing darker once the cue is already gone; hold at current alpha instead.
+            cancelScrimAnimator()
+            scrimTarget = scrimAlpha
+        }
+        if (isAttachedToWindow) {
+            scrimHoldScheduled = true
+            mainHandler.postDelayed(hideScrimTask, SCRIM_HOLD_MS)
+        } else {
+            cancelScrimAnimator()
+            scrimAlpha = 0f
+            scrimTarget = 0f
+        }
+    }
+
+    private fun updateScrimForOsd(osdVisible: Boolean, animate: Boolean) {
+        if (!settings.style.hasScrim) {
+            cancelHideScrimTask()
+            cancelScrimAnimator()
+            scrimAlpha = 0f
+            scrimTarget = 0f
+            return
+        }
+        if (osdVisible) {
+            cancelHideScrimTask()
+            if (animate && isAttachedToWindow) {
+                animateScrim(0f, SCRIM_OSD_FADE_MS, LIFT_INTERPOLATOR)
+            } else {
+                cancelScrimAnimator()
+                scrimAlpha = 0f
+                scrimTarget = 0f
+            }
+        } else if (if (trackIsForced) hasBottomCue() else (scrimEngaged || hasBottomCue())) {
+            cancelHideScrimTask()
+            if (animate && isAttachedToWindow) {
+                animateScrim(1f, SCRIM_FADE_IN_MS, SCRIM_FADE_IN_INTERPOLATOR)
+            } else {
+                cancelScrimAnimator()
+                scrimAlpha = 1f
+                scrimTarget = 1f
+            }
+        }
+    }
+
     private fun cancelSafeAnimator() {
         val anim = safeAnimator ?: return
         safeAnimator = null
@@ -411,7 +518,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
-        mainHandler.removeCallbacks(hideScrimTask)
+        cancelHideScrimTask()
         cancelSafeAnimator()
         cancelScrimAnimator()
         cancelContentAlphaAnimator()
@@ -422,8 +529,8 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         if (width <= 0 || height <= 0 || contentAlpha <= 0.005f) return
         val s = scale()
 
-        // 1. Dynamic atmospheric bottom scrim (suppressed in OFF style, OSD visible, or hidden modals)
-        if (settings.style.hasScrim && scrimAlpha > 0.005f && !safeOsdVisible && !safeHidden) {
+        // 1. Dynamic atmospheric bottom scrim (suppressed in MINIMAL style, faded out while OSD is visible, or hidden modals)
+        if (settings.style.hasScrim && scrimAlpha > 0.005f && !safeHidden) {
             val topY = if (settings.style == CaptionStyle.CINEMA) {
                 VelvetCaptionTokens.SCRIM_TOP_CINEMA * s
             } else {
@@ -1108,21 +1215,40 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         lastScrimStyle = settings.style
     }
 
-    private fun animateScrim(target: Float, durationMs: Long) {
+    private fun animateScrim(
+        target: Float,
+        durationMs: Long,
+        interpolator: TimeInterpolator,
+    ) {
         if (!settings.style.hasScrim) {
+            cancelScrimAnimator()
             scrimAlpha = 0f
+            scrimTarget = 0f
             return
         }
-        if (!isAttachedToWindow || settings.reducedMotion) {
+        if (!isAttachedToWindow) {
             cancelScrimAnimator()
             scrimAlpha = target
+            scrimTarget = target
             invalidate()
             return
         }
-        if (kotlin.math.abs(scrimAlpha - target) < 0.01f) return
+        // Already animating toward this target: let the in-flight transition complete smoothly.
+        if (scrimAnimator != null && abs(scrimTarget - target) < 0.01f) return
+        val delta = abs(scrimAlpha - target)
+        if (delta < 0.01f) {
+            cancelScrimAnimator()
+            scrimAlpha = target
+            scrimTarget = target
+            invalidate()
+            return
+        }
         cancelScrimAnimator()
+        scrimTarget = target
+        val scaledDuration = (durationMs * delta).roundToLong().coerceAtLeast(MIN_SCRIM_ANIM_MS)
         scrimAnimator = ValueAnimator.ofFloat(scrimAlpha, target).apply {
-            duration = durationMs
+            duration = scaledDuration
+            this.interpolator = interpolator
             addUpdateListener {
                 scrimAlpha = it.animatedValue as Float
                 invalidate()
@@ -1183,13 +1309,17 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     private companion object {
         const val LIFT_UP_MS = 240L
         const val SETTLE_DOWN_MS = 180L
-        const val SCRIM_FADE_IN_MS = 220L
-        const val SCRIM_FADE_OUT_MS = 400L
-        const val SCRIM_HOLD_MS = 1_500L
+        const val SCRIM_FADE_IN_MS = 550L
+        const val SCRIM_FADE_OUT_MS = 1_100L
+        const val SCRIM_OSD_FADE_MS = 240L
+        const val SCRIM_HOLD_MS = 4_500L
+        const val MIN_SCRIM_ANIM_MS = 120L
         const val HIDDEN_FADE_MS = 140L
 
         val LIFT_INTERPOLATOR = PathInterpolator(0.2f, 0f, 0f, 1f)
         val SETTLE_INTERPOLATOR = AccelerateInterpolator()
+        val SCRIM_FADE_IN_INTERPOLATOR = PathInterpolator(0.35f, 0f, 0.25f, 1f)
+        val SCRIM_FADE_OUT_INTERPOLATOR = PathInterpolator(0.4f, 0f, 0.6f, 1f)
     }
 }
 

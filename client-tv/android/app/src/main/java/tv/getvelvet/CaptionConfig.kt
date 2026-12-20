@@ -208,22 +208,27 @@ object VelvetCaptionTokens {
         0x1AF2EFEA.toInt(),
     )
 
-    // Dynamic atmospheric bottom scrims (canvas #0A0908)
+    // Dynamic atmospheric bottom scrims (canvas #0A0908) with a 6-stop eased vertical falloff
+    // so the top edge dissolves gently into bright scenes without a visible horizon band.
     val SCRIM_GLASS_COLORS: IntArray = intArrayOf(
         0x000A0908,
-        0x140A0908,
-        0x330A0908,
+        0x040A0908,
+        0x0F0A0908,
+        0x220A0908,
+        0x390A0908,
         0x470A0908,
     )
-    val SCRIM_GLASS_POSITIONS: FloatArray = floatArrayOf(0f, 0.35f, 0.70f, 1f)
+    val SCRIM_GLASS_POSITIONS: FloatArray = floatArrayOf(0f, 0.20f, 0.42f, 0.64f, 0.84f, 1f)
 
     val SCRIM_CINEMA_COLORS: IntArray = intArrayOf(
         0x000A0908,
-        0x240A0908,
-        0x520A0908,
+        0x050A0908,
+        0x160A0908,
+        0x330A0908,
+        0x560A0908,
         0x6B0A0908,
     )
-    val SCRIM_CINEMA_POSITIONS: FloatArray = floatArrayOf(0f, 0.35f, 0.70f, 1f)
+    val SCRIM_CINEMA_POSITIONS: FloatArray = floatArrayOf(0f, 0.20f, 0.42f, 0.64f, 0.84f, 1f)
 
     const val PLATE_SHADOW_COLOR: Int = 0x52000000
     const val PLATE_RADIUS: Float = 12f

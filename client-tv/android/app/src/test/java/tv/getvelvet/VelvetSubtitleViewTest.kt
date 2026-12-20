@@ -22,6 +22,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowChoreographer
 import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
@@ -463,5 +464,232 @@ class VelvetSubtitleViewTest {
             "Bottom-clamped overlapping signs should separate upward into two distinct rows (span=${activeRows.last() - activeRows.first()})",
             activeRows.isNotEmpty() && (activeRows.last() - activeRows.first()) > 80,
         )
+    }
+
+    private fun stepFrames(totalMs: Long, stepMs: Long = 16L) {
+        var remaining = totalMs
+        val looper = shadowOf(Looper.getMainLooper())
+        while (remaining > 0L) {
+            val dt = minOf(stepMs, remaining)
+            looper.idleFor(java.time.Duration.ofMillis(dt))
+            remaining -= dt
+        }
+    }
+
+    @Test
+    fun fullTrackScrimFadesInOnceAndStaysSteadyAcrossDialogueGapsUntilTrackReset() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val view = VelvetSubtitleView(activity)
+            activity.setContentView(view)
+            view.layout(0, 0, 1920, 1080)
+            view.setSettings(CaptionSettings(style = CaptionStyle.CINEMA, reducedMotion = false))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(view.isAttachedToWindow)
+
+            // 1. First bottom cue starts an unhurried fade-in (550ms) rather than snapping to 1f.
+            view.setCues(listOf(Cue.Builder().setText("Bright daylight dialogue.").build()))
+            assertTrue("Expected scrim fade-in animator", view.hasActiveScrimAnimator)
+            assertEquals(550L, view.currentScrimAnimatorDurationMs)
+            assertTrue("Scrim must not snap to full opacity on frame 0", view.currentScrimAlpha < 0.25f)
+
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(600))
+            assertFalse("Fade-in animator should clear on completion", view.hasActiveScrimAnimator)
+            assertEquals(1f, view.currentScrimAlpha, 0.01f)
+
+            // 2. On a full subtitle track, clearing cues leaves the scrim steadily in place across
+            // long silent pauses so bright scenes never pump dark/bright between lines.
+            view.setCues(emptyList())
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(12_000))
+            assertFalse("Full track must not start a fade-out between cues", view.hasActiveScrimAnimator)
+            assertEquals("Full-track scrim should stay steady across silent pauses", 1f, view.currentScrimAlpha, 0.01f)
+
+            // 3. Turning subtitles off / switching track clears the scrim cleanly.
+            view.resetTrack()
+            assertFalse(view.hasActiveScrimAnimator)
+            assertEquals(0f, view.currentScrimAlpha, 0.01f)
+        } finally {
+            runCatching { controller.pause().stop().destroy() }
+        }
+    }
+
+    @Test
+    fun forcedTrackScrimBridgesDialogueGapsAndFadesSmoothlyWithoutResettingOnDuplicateEmptyCues() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val view = VelvetSubtitleView(activity)
+            activity.setContentView(view)
+            view.layout(0, 0, 1920, 1080)
+            view.setSettings(CaptionSettings(style = CaptionStyle.CINEMA, reducedMotion = false))
+            view.setTrackIsForced(true)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(view.isAttachedToWindow)
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
+
+            // 1. Forced foreign-dialogue cue fades in over 550ms.
+            val cue = listOf(Cue.Builder().setText("Parlez-vous français ?").build())
+            view.setCues(cue)
+            assertTrue("Expected scrim fade-in animator", view.hasActiveScrimAnimator)
+            assertEquals(550L, view.currentScrimAnimatorDurationMs)
+            stepFrames(650L)
+            assertEquals(1f, view.currentScrimAlpha, 0.01f)
+
+            // 2. Clearing cues holds the scrim across normal dialogue pauses (4.5s).
+            // A duplicate empty snapshot at 2s must not reset the hold deadline.
+            view.setCues(emptyList())
+            stepFrames(2_000L, stepMs = 100L)
+            assertEquals("Scrim should hold steady at 2s", 1f, view.currentScrimAlpha, 0.01f)
+            assertFalse(view.hasActiveScrimAnimator)
+
+            view.setCues(emptyList())
+            stepFrames(2_000L, stepMs = 100L)
+            assertEquals("Scrim should still hold steady at 4s", 1f, view.currentScrimAlpha, 0.01f)
+            assertFalse(view.hasActiveScrimAnimator)
+
+            // 3. Past the 4.5s hold (total 4.6s), fade-out (1.1s) must be underway (duplicate empty did not push it to 6.5s).
+            stepFrames(600L)
+            assertTrue("Fade-out animator should start right after 4.5s hold", view.hasActiveScrimAnimator)
+            assertEquals(1_100L, view.currentScrimAnimatorDurationMs)
+
+            // Mid-fade-out (~550ms in): intermediate alpha, not snapped.
+            stepFrames(450L)
+            assertTrue(
+                "Scrim should glide through mid-fade-out (alpha=${view.currentScrimAlpha})",
+                view.currentScrimAlpha in 0.1f..0.9f,
+            )
+
+            // Settles cleanly to 0f after the 1.1s fade-out finishes.
+            stepFrames(800L)
+            assertFalse(view.hasActiveScrimAnimator)
+            assertEquals(0f, view.currentScrimAlpha, 0.01f)
+        } finally {
+            runCatching { controller.pause().stop().destroy() }
+            ShadowChoreographer.reset()
+        }
+    }
+
+    @Test
+    fun scrimFadeIsInterruptibleWithoutRedundantRestartAndReversesProportionally() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val view = VelvetSubtitleView(activity)
+            activity.setContentView(view)
+            view.layout(0, 0, 1920, 1080)
+            view.setSettings(CaptionSettings(style = CaptionStyle.CINEMA, reducedMotion = false))
+            view.setTrackIsForced(true)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(view.isAttachedToWindow)
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
+
+            // Consecutive bottom cues arriving mid-fade-in must not restart the animator.
+            view.setCues(listOf(Cue.Builder().setText("First line").build()))
+            stepFrames(250L)
+            val midInAlpha = view.currentScrimAlpha
+            assertTrue("Expected in-progress fade-in (alpha=$midInAlpha)", midInAlpha in 0.1f..0.95f)
+
+            view.setCues(listOf(Cue.Builder().setText("First line\nSecond speaker").build()))
+            assertEquals(550L, view.currentScrimAnimatorDurationMs)
+            stepFrames(400L)
+            assertFalse("Original fade-in should finish on schedule without restart", view.hasActiveScrimAnimator)
+            assertEquals(1f, view.currentScrimAlpha, 0.01f)
+
+            // Reversing mid-fade-out scales the fade-in duration proportionally to the remaining delta.
+            view.setCues(emptyList())
+            stepFrames(4_500L, stepMs = 100L)
+            stepFrames(550L)
+            val midOutAlpha = view.currentScrimAlpha
+            assertTrue("Expected mid-fade-out alpha (alpha=$midOutAlpha)", midOutAlpha in 0.15f..0.85f)
+
+            view.setCues(listOf(Cue.Builder().setText("Back in dialogue").build()))
+            val reverseDur = view.currentScrimAnimatorDurationMs ?: 0L
+            assertTrue(
+                "Mid-fade reversal should scale duration proportionally (dur=$reverseDur, from=$midOutAlpha)",
+                reverseDur in 120L until 550L,
+            )
+            stepFrames(600L)
+            assertEquals(1f, view.currentScrimAlpha, 0.01f)
+        } finally {
+            runCatching { controller.pause().stop().destroy() }
+            ShadowChoreographer.reset()
+        }
+    }
+
+    @Test
+    fun scrimCrossFadesAcrossOsdTransitionsAndReducedMotionKeepsOpacityHold() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val view = VelvetSubtitleView(activity)
+            activity.setContentView(view)
+            view.layout(0, 0, 1920, 1080)
+            view.setSettings(CaptionSettings(style = CaptionStyle.GLASS, reducedMotion = false))
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val cue = listOf(Cue.Builder().setText("Line during OSD toggle").build())
+            view.setCues(cue)
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(600))
+            assertEquals(1f, view.currentScrimAlpha, 0.01f)
+
+            // Opening OSD cross-fades the scrim out smoothly instead of snapping to 0 on frame 0.
+            view.setSafeRect(CaptionSafeRect.OSD_OPEN, animate = true)
+            assertTrue("Opening OSD should animate scrim out", view.hasActiveScrimAnimator)
+            assertTrue("Scrim must not snap off immediately when OSD opens", view.currentScrimAlpha > 0.5f)
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(300))
+            assertEquals(0f, view.currentScrimAlpha, 0.01f)
+
+            // Closing OSD on an engaged full track (even during a pause between lines) fades the scrim back in smoothly.
+            view.setCues(emptyList())
+            view.setSafeRect(CaptionSafeRect.RESTING, animate = true)
+            assertTrue("Closing OSD on an engaged full track should fade scrim in", view.hasActiveScrimAnimator)
+            assertTrue("Scrim must not snap to 1f on frame 0 when OSD closes", view.currentScrimAlpha < 0.25f)
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(600))
+            assertEquals(1f, view.currentScrimAlpha, 0.01f)
+
+            // Reduced motion snaps spatial OSD lift immediately, while still holding forced-track
+            // scrim opacity across brief pauses rather than hard-strobing on cue boundaries.
+            view.setTrackIsForced(true)
+            view.setCues(cue)
+            view.setSettings(CaptionSettings(style = CaptionStyle.GLASS, reducedMotion = true))
+            view.setSafeRect(CaptionSafeRect.OSD_OPEN, animate = true)
+            assertFalse("Reduced motion must snap spatial safe-rect lift", view.hasActiveSafeAnimator)
+            assertEquals(CaptionSafeRect.OSD_OPEN, view.currentSafeRect)
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(300))
+
+            view.setSafeRect(CaptionSafeRect.RESTING, animate = true)
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(600))
+            assertEquals(1f, view.currentScrimAlpha, 0.01f)
+
+            view.setCues(emptyList())
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2_000))
+            assertEquals("Reduced motion should still hold forced scrim across brief pauses", 1f, view.currentScrimAlpha, 0.01f)
+        } finally {
+            runCatching { controller.pause().stop().destroy() }
+        }
+    }
+
+    @Test
+    fun easedScrimGradientFeathersTopEdgeSmoothlyIntoBrightScenes() {
+        val cinema = render(CaptionStyle.CINEMA)
+        val glass = render(CaptionStyle.GLASS)
+
+        // Upper 20% of each scrim stays whisper-soft (no sharp horizon line on bright scenes).
+        val cinemaUpper = Color.alpha(cinema.getPixel(100, 744)) // topY=660, +20% of 420
+        val cinemaMid = Color.alpha(cinema.getPixel(100, 929))   // +64% of 420
+        val cinemaBottom = Color.alpha(cinema.getPixel(100, 1070))
+        assertTrue("Cinema upper scrim should feather softly (alpha=$cinemaUpper)", cinemaUpper in 1..10)
+        assertTrue("Cinema scrim should increase monotonically ($cinemaUpper < $cinemaMid < $cinemaBottom)", cinemaUpper < cinemaMid && cinemaMid < cinemaBottom)
+        assertTrue("Cinema bottom scrim should preserve full contrast (alpha=$cinemaBottom)", cinemaBottom >= 95)
+
+        val glassUpper = Color.alpha(glass.getPixel(100, 776))   // topY=700, +20% of 380
+        val glassMid = Color.alpha(glass.getPixel(100, 943))     // +64% of 380
+        val glassBottom = Color.alpha(glass.getPixel(100, 1070))
+        assertTrue("Glass upper scrim should feather softly (alpha=$glassUpper)", glassUpper in 1..8)
+        assertTrue("Glass scrim should increase monotonically ($glassUpper < $glassMid < $glassBottom)", glassUpper < glassMid && glassMid < glassBottom)
+        assertTrue("Glass bottom scrim should preserve contrast (alpha=$glassBottom)", glassBottom >= 60)
     }
 }

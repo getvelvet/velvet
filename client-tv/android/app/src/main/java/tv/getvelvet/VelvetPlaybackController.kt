@@ -469,6 +469,7 @@ class VelvetPlaybackController(
             val catalog = buildTrackCatalog(tracks)
             catalog.subtitleTracks.firstOrNull { it.selected }?.let { active ->
                 subtitles.setTrackIsSsa(active.format == "ASS")
+                subtitles.setTrackIsForced(active.forced)
             }
             logTracksLoaded(tracks, catalog)
             listener.onTracksUpdated(catalog)
@@ -1620,6 +1621,7 @@ class VelvetPlaybackController(
         if (textDisabled || !group.isTrackSelected(tIdx)) {
             resetSubtitlesForTrackSwitch()
             subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
+            subtitles.setTrackIsForced(isForcedSubtitleFormat(fmt))
             val params = (batchBuilder ?: p.trackSelectionParameters.buildUpon())
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -1663,12 +1665,24 @@ class VelvetPlaybackController(
         resetSubtitlesForTrackSwitch()
         val fmt = group.getTrackFormat(tIdx)
         subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
+        subtitles.setTrackIsForced(isForcedSubtitleFormat(fmt))
         val params = (batchBuilder ?: p.trackSelectionParameters.buildUpon())
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
         if (batchBuilder == null) p.trackSelectionParameters = params.build()
         return true
+    }
+
+    private fun isForcedSubtitleFormat(fmt: androidx.media3.common.Format): Boolean {
+        val extId = extractExternalTrackId(fmt.id)
+        if (extId != null) {
+            externalSubtitles.firstOrNull { "ext:${it.id}" == extId }?.let { return it.forced }
+        }
+        return TrackCatalog.isForcedTrack(
+            forcedFlag = (fmt.selectionFlags and C.SELECTION_FLAG_FORCED) != 0,
+            rawLabel = fmt.label,
+        )
     }
 
     private fun resetSubtitlesForTrackSwitch() {
@@ -1733,7 +1747,7 @@ class VelvetPlaybackController(
         // Never paint captions over boxed trailers or fullscreen browse dwell trailers.
         if (mode != Mode.MEDIA || isHoldingMediaForFallback || stageBox != null) {
             lastDualSnapshot = null
-            subtitles.setCues(emptyList())
+            subtitles.resetTrack()
             return
         }
         lastDualSnapshot = snapshot
@@ -1971,7 +1985,7 @@ class VelvetPlaybackController(
                 topMargin = box.top
             }
         }
-        if (box != null) subtitles.setCues(emptyList())
+        if (box != null) subtitles.resetTrack()
     }
 
     /**
