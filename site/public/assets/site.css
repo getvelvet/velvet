@@ -3147,31 +3147,51 @@ html.js .panel-title {
     --gutter: 18px;
   }
   .nav-links {
-    gap: 12px;
+    gap: 8px;
+  }
+  .nav-links a:not(.button) {
+    min-width: 44px;
+    justify-content: center;
   }
   .nav-cta {
     padding: 0 13px;
     font-size: 13px;
   }
   .band {
-    padding: 52px 0;
+    padding: 38px 0;
   }
   .band-hero {
-    padding: 28px 0 40px;
+    padding: 20px 0 32px;
+  }
+  .hero-copy h1 {
+    font-size: clamp(36px, 10.5vw, 48px);
   }
   .hero-lede {
-    font-size: 16.5px;
+    margin-top: 12px;
+    font-size: 15.5px;
+    line-height: 1.5;
+  }
+  .hero-actions {
+    margin-top: 18px;
+    gap: 10px;
+  }
+  .hero-actions .button {
+    min-height: 44px;
+    padding: 0 18px;
+  }
+  .hero-note {
+    margin-top: 10px;
   }
   .away-card {
     padding: 18px;
   }
-  /* The stage on a phone: a taller TV at full width. The companion phone waits offstage
-     until the film moves to it, so every other chapter gets the whole screen. */
+  /* The stage on a phone: a taller TV at full width. The companion phone stays docked
+     cleanly inside the TV corner in chapter 4 so it never overhangs the chapter rail. */
   .hero-wrap {
-    row-gap: 22px;
+    row-gap: 20px;
   }
   .stage {
-    padding: 0 0 20px;
+    padding: 0;
   }
   .tv-bezel {
     border-radius: 14px;
@@ -3180,6 +3200,12 @@ html.js .panel-title {
   .tv-surface {
     aspect-ratio: 4 / 3;
     border-radius: 10px;
+  }
+  .frame-opt {
+    min-height: 2.5em;
+  }
+  .frame-opt::after {
+    inset: -10px -2px;
   }
   .scene,
   .scene-pick {
@@ -3241,11 +3267,13 @@ html.js .panel-title {
     min-width: 0;
   }
   .phone {
-    width: 25%;
+    right: 8px;
+    bottom: 8px;
+    width: 24%;
     padding: 3px;
     border-radius: 14px;
     opacity: 0;
-    transform: translateY(14%) scale(0.94);
+    transform: translateY(10%) scale(0.94);
     transition:
       transform 520ms var(--ease-caption),
       opacity 200ms ease-out,
@@ -3257,12 +3285,16 @@ html.js .panel-title {
   }
   .stage[data-chapter="handoff"] .phone {
     opacity: 1;
+    transform: scale(0.98) translateY(0);
+  }
+  .stage[data-chapter="handoff"][data-handoff="phone"] .phone {
+    transform: scale(1.01) translateY(0);
   }
   .phone-badge {
-    right: 64%;
-    top: 46%;
-    padding: 7px 11px;
-    font-size: 11.5px;
+    right: 62%;
+    top: 52%;
+    padding: 6px 10px;
+    font-size: 11px;
   }
   .handoff-chip {
     padding: 4px 9px;
@@ -3326,17 +3358,29 @@ html.js .panel-title {
   .tour-toggle {
     position: absolute;
     right: 0;
-    bottom: 6px;
+    bottom: 0;
+    width: 44px;
+    height: 44px;
     margin: 0;
   }
+  .switch {
+    gap: 20px;
+  }
+  .switch-chips {
+    gap: 8px;
+  }
+  .switch-chip {
+    min-height: 44px;
+    padding: 0 15px;
+  }
   .switch-panels {
-    padding: 4px 18px 16px;
+    padding: 2px 16px 14px;
   }
   .relief-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 4px;
     min-height: 0;
-    padding: 14px 0;
+    padding: 11px 0;
   }
   .relief-arrow {
     display: none;
@@ -3344,26 +3388,75 @@ html.js .panel-title {
   .pain {
     font-size: 14px;
   }
+  .also-line {
+    margin-top: 18px;
+    font-size: 13px;
+    line-height: 1.6;
+  }
   .compat-strip {
-    padding: 14px 16px;
+    margin-top: 14px;
+    padding: 12px 14px;
+    gap: 6px 18px;
+    font-size: 13px;
+  }
+  .install-wrap {
+    gap: 18px;
+  }
+  .install-head {
+    padding: 20px 18px;
+  }
+  .install-steps {
+    margin-top: 14px;
+    gap: 12px;
+  }
+  .install-felt-note {
+    margin-top: 16px;
+    padding-top: 12px;
+    font-size: 13px;
   }
   html.js .tablist {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    padding: 8px;
   }
   .tablist [role="tab"] {
-    padding: 6px 10px;
+    min-height: 44px;
+    padding: 8px 6px;
+    font-size: 12.5px;
     line-height: 1.2;
+    text-align: center;
   }
   .panel {
-    padding: 20px;
+    padding: 16px;
   }
   .cmd {
-    flex-direction: column;
-    align-items: stretch;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 8px 8px 12px;
+  }
+  .cmd pre {
+    min-width: 0;
+    flex: 1;
+    overflow-x: auto;
+    white-space: pre;
+    font-size: 12.5px;
+    padding: 4px 0;
   }
   .copy {
-    align-self: flex-start;
+    flex: none;
+    min-height: 44px;
+    padding: 0 12px;
+    align-self: center;
+  }
+  .footer {
+    padding: 28px 0 36px;
+  }
+  .footer-links a {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
   }
   .cla-masthead,
   .message {
@@ -3481,8 +3574,15 @@ html[data-instant] *::after {
 }
 
 @media (max-width: 360px) {
+  .nav-away {
+    display: none;
+  }
   .nav-links {
-    gap: 8px;
+    gap: 6px;
+  }
+  .hero-actions {
+    flex-direction: column;
+    align-items: stretch;
   }
   html.js .chapters {
     padding-bottom: 82px;
@@ -3494,12 +3594,12 @@ html[data-instant] *::after {
     font-size: 12px;
   }
   .brand-lockup {
-    height: 23px;
+    height: 22px;
   }
   .tablist [role="tab"] {
     padding-left: 6px;
     padding-right: 6px;
-    font-size: 12.5px;
+    font-size: 12px;
   }
 }
 

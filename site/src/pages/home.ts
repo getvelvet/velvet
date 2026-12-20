@@ -90,7 +90,7 @@ export function renderHome(model: HomeModel): string {
   const nav = html`<ul class="nav-links">
       <li class="nav-wide"><a href="#switch">Why switch</a></li>
       <li><a href="/for">Setups</a></li>
-      <li><a href="/away">Away</a></li>
+      <li class="nav-away"><a href="/away">Away</a></li>
       <li class="nav-wide"><a href="${model.repoUrl}">GitHub</a></li>
       <li><a class="button button-primary nav-cta" href="#install">Install Velvet</a></li>
     </ul>`;
