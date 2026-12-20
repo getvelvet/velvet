@@ -1,459 +1,204 @@
-// Canonical showcase fixtures for getvelvet.tv, grounded in crates/velvet-ranker/src/tests_v2.rs,
-// docs/BRAND-LANGUAGE.md, and docs/HANDOFF.md. Every room ranking reflects real Velvet ranker rules.
+// Fixtures for the getvelvet.tv homepage stage. The source rows mirror the Dune: Part Two
+// candidates in crates/velvet-ranker/src/tests_v2.rs (`container_truth_solves_the_optical_remux_paradox`):
+// the same ranks hold for an optical soundbar and for HDMI eARC, only the verdicts change.
 
-export type DyeId = "oxblood" | "ochre" | "teal" | "bottle" | "rust";
-
-export interface HeroFilm {
+export interface WallFilm {
   id: string;
   title: string;
   year: number;
   cert: string;
   runtime: string;
   endsAt: string;
-  minutes: number;
-  synopsis: string;
-  dye: DyeId;
-  sourceCount: number;
-  studio: string;
-  director: string;
-  composer: string;
-  hueClass: string;
-  /** Fits "Ends Before 11 PM" starting at 8:42 PM (138 min ceiling with 10-min margin). */
-  endsBefore11: boolean;
-  under95: boolean;
-  miniseries?: boolean;
-  episodeLabel?: string;
+  /** How many copies of this title the wall merged into one entry. */
+  copies: number;
 }
 
-export const EVENING_FILMS: HeroFilm[] = [
-  {
-    id: "dune-part-two",
-    title: "Dune: Part Two",
-    year: 2024,
-    cert: "PG-13",
-    runtime: "2h 46m",
-    endsAt: "11:28 PM",
-    minutes: 166,
-    synopsis: "Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators who destroyed his family.",
-    dye: "ochre",
-    sourceCount: 5,
-    studio: "Legendary",
-    director: "Denis Villeneuve",
-    composer: "Hans Zimmer",
-    hueClass: "poster-ochre",
-    endsBefore11: false,
-    under95: false,
-  },
-  {
-    id: "in-the-mood-for-love",
-    title: "In the Mood for Love",
-    year: 2000,
-    cert: "PG",
-    runtime: "1h 38m",
-    endsAt: "10:20 PM",
-    minutes: 98,
-    synopsis: "Two neighbors form a strong bond after both suspect extramarital activities of their spouses in 1962 Hong Kong.",
-    dye: "oxblood",
-    sourceCount: 4,
-    studio: "Jet Tone",
-    director: "Wong Kar-wai",
-    composer: "Shigeru Umebayashi",
-    hueClass: "poster-oxblood",
-    endsBefore11: true,
-    under95: false,
-  },
-  {
-    id: "arrival",
-    title: "Arrival",
-    year: 2016,
-    cert: "PG-13",
-    runtime: "1h 56m",
-    endsAt: "10:38 PM",
-    minutes: 116,
-    synopsis: "A linguist works with the military to communicate with alien lifeforms after twelve mysterious spacecraft appear around the world.",
-    dye: "teal",
-    sourceCount: 5,
-    studio: "21 Laps",
-    director: "Denis Villeneuve",
-    composer: "Jóhann Jóhannsson",
-    hueClass: "poster-teal",
-    endsBefore11: true,
-    under95: false,
-  },
-  {
-    id: "fantastic-mr-fox",
-    title: "Fantastic Mr. Fox",
-    year: 2009,
-    cert: "PG",
-    runtime: "1h 27m",
-    endsAt: "10:09 PM",
-    minutes: 87,
-    synopsis: "An urbane fox cannot resist returning to his farm-raiding ways and must help his community survive the farmers’ retaliation.",
-    dye: "rust",
-    sourceCount: 4,
-    studio: "Indian Paintbrush",
-    director: "Wes Anderson",
-    composer: "Alexandre Desplat",
-    hueClass: "poster-rust",
-    endsBefore11: true,
-    under95: true,
-  },
-  {
-    id: "the-matrix",
-    title: "The Matrix",
-    year: 1999,
-    cert: "R",
-    runtime: "2h 16m",
-    endsAt: "10:58 PM",
-    minutes: 136,
-    synopsis: "A computer hacker learns from mysterious rebels about the true nature of his reality and his role in the war against its controllers.",
-    dye: "bottle",
-    sourceCount: 6,
-    studio: "Warner Bros.",
-    director: "Lana & Lilly Wachowski",
-    composer: "Don Davis",
-    hueClass: "poster-bottle",
-    endsBefore11: true,
-    under95: false,
-  },
-  {
-    id: "chernobyl",
-    title: "Chernobyl",
-    year: 2019,
-    cert: "TV-MA",
-    runtime: "5 episodes",
-    endsAt: "9:42 PM",
-    minutes: 60,
-    synopsis: "In April 1986, a huge explosion erupts at the Chernobyl nuclear power station in northern Ukraine.",
-    dye: "teal",
-    sourceCount: 4,
-    studio: "HBO",
-    director: "Johan Renck",
-    composer: "Hildur Guðnadóttir",
-    hueClass: "poster-slate",
-    endsBefore11: true,
-    under95: true,
-    miniseries: true,
-    episodeLabel: "5 episodes · 5h 27m total",
-  },
+export const WALL_FILMS: WallFilm[] = [
+  { id: "dune-part-two", title: "Dune: Part Two", year: 2024, cert: "PG-13", runtime: "2h 46m", endsAt: "11:28 PM", copies: 5 },
+  { id: "in-the-mood-for-love", title: "In the Mood for Love", year: 2000, cert: "PG", runtime: "1h 38m", endsAt: "10:20 PM", copies: 4 },
+  { id: "arrival", title: "Arrival", year: 2016, cert: "PG-13", runtime: "1h 56m", endsAt: "10:38 PM", copies: 5 },
+  { id: "fantastic-mr-fox", title: "Fantastic Mr. Fox", year: 2009, cert: "PG", runtime: "1h 27m", endsAt: "10:09 PM", copies: 4 },
+  { id: "the-matrix", title: "The Matrix", year: 1999, cert: "R", runtime: "2h 16m", endsAt: "10:58 PM", copies: 6 },
+  { id: "chernobyl", title: "Chernobyl", year: 2019, cert: "TV-MA", runtime: "5 episodes", endsAt: "9:42 PM", copies: 4 },
 ];
 
-export interface RankerCandidate {
+/** The places one film lives before Velvet: each shows its own spelling of the same title. */
+export interface WallSource {
   id: string;
-  rawFilename: string;
-  /** Tokenized raw filename parts so Beat 3 can highlight meaningful specs and dim scene clutter. */
-  rawTokens: { text: string; role: "keep" | "res" | "clutter" }[];
-  resolution: string;
-  chips: string;
-  verifiedChips: string;
-  size: string;
-  origin: string;
-  hasVerifiedTrack: boolean;
-  verifiedNote: string;
-  /** Ranks (1..5) and verdict labels per room + verification mode. */
-  opticalVerified: { rank: number; verdict: string; tone: "native" | "downmix" | "heavy" | "unverified"; summary: string };
-  opticalFilenameOnly: { rank: number; verdict: string; tone: "native" | "downmix" | "heavy" | "unverified"; summary: string };
-  earc: { rank: number; verdict: string; tone: "native" | "downmix" | "heavy" | "unverified"; summary: string };
-  speakers: { rank: number; verdict: string; tone: "native" | "downmix" | "heavy" | "unverified"; summary: string };
+  name: string;
+  entry: string;
 }
 
-/**
- * Five realistic Dune: Part Two candidates modeled directly on crates/velvet-ranker/src/tests_v2.rs
- * (`container_truth_solves_the_optical_remux_paradox` and DV P7 FEL vs P8/HDR10 demotion).
- */
-export const DUNE_SOURCES: RankerCandidate[] = [
+export const WALL_SOURCES: WallSource[] = [
+  { id: "nas", name: "NAS", entry: "Dune.Part.Two.2024.mkv" },
+  { id: "jellyfin", name: "Jellyfin", entry: "Dune: Part Two (2024)" },
+  { id: "plex", name: "Plex", entry: "Dune: Part Two" },
+  { id: "addons", name: "Addons", entry: "Dune Part Two · 4 links" },
+  { id: "webdav", name: "WebDAV", entry: "/films/dune2.mkv" },
+];
+
+/** The top copy's release name, split so the stage can squeeze out everything but the facts. */
+export const PICK_FILENAME: { text: string; keep: boolean }[] = [
+  { text: "Dune.Part.Two.2024.", keep: false },
+  { text: "2160p", keep: true },
+  { text: ".UHD.", keep: false },
+  { text: "BluRay.REMUX", keep: true },
+  { text: ".", keep: false },
+  { text: "HDR10", keep: true },
+  { text: ".HEVC.", keep: false },
+  { text: "TrueHD.7.1", keep: true },
+  { text: ".Atmos-FGT.mkv", keep: false },
+];
+
+export type Room = "optical" | "earc";
+export type Tone = "native" | "downmix" | "heavy" | "unverified";
+
+export interface PickVerdict {
+  label: string;
+  tone: Tone;
+}
+
+/** What the filename alone suggests for the top copy, before Velvet reads the file itself. */
+export const PICK_BY_NAME: Record<Room, PickVerdict> = {
+  optical: { label: "Heavy for optical", tone: "heavy" },
+  earc: { label: "HDMI passthrough", tone: "native" },
+};
+
+/** The top copy once Velvet has checked inside the file. */
+export const PICK_CHECKED: Record<Room, PickVerdict & { found: string; why: string }> = {
+  optical: {
+    label: "Optical native",
+    tone: "native",
+    found: "DD 5.1 inside",
+    why: "The name only says TrueHD. Inside the file is a track your soundbar plays as-is.",
+  },
+  earc: {
+    label: "HDMI passthrough",
+    tone: "native",
+    found: "TrueHD 7.1 in full",
+    why: "This room has HDMI eARC, so the full-quality track goes straight to the receiver.",
+  },
+};
+
+export interface PickAlternate {
+  specs: string;
+  origin: string;
+  verdict: Record<Room, PickVerdict>;
+}
+
+export const PICK_ALTERNATES: PickAlternate[] = [
   {
-    id: "remux-ac3-verified",
-    rawFilename: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HDR10.HEVC.TrueHD.7.1.Atmos-FGT.mkv",
-    rawTokens: [
-      { text: "Dune.Part.Two.2024.", role: "clutter" },
-      { text: "2160p", role: "res" },
-      { text: ".UHD.", role: "clutter" },
-      { text: "BluRay.REMUX", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "HDR10", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "HEVC", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "TrueHD.7.1", role: "keep" },
-      { text: ".Atmos-FGT.mkv", role: "clutter" },
-    ],
-    resolution: "4K",
-    chips: "Remux · HDR10 · HEVC · TrueHD 7.1 · 63.7 GB",
-    verifiedChips: "Checked · Remux · HDR10 · DD 5.1 + TrueHD 7.1 · 63.7 GB",
-    size: "63.7 GB",
-    origin: "NAS · Local library",
-    hasVerifiedTrack: true,
-    verifiedNote: "Container header verified: Track 2 carries a clean Dolby Digital 5.1 track for optical S/PDIF.",
-    opticalVerified: {
-      rank: 1,
-      verdict: "Optical native",
-      tone: "native",
-      summary: "Filename only mentions TrueHD 7.1, but Velvet checked the file header and found a clean DD 5.1 track.",
-    },
-    opticalFilenameOnly: {
-      rank: 4,
-      verdict: "Heavy for optical",
-      tone: "heavy",
-      summary: "Filename only advertises TrueHD 7.1, which optical S/PDIF cannot pass without downmix.",
-    },
-    earc: {
-      rank: 1,
-      verdict: "HDMI passthrough",
-      tone: "native",
-      summary: "Full lossless TrueHD 7.1 Atmos + UHD Remux straight over HDMI eARC.",
-    },
-    speakers: {
-      rank: 3,
-      verdict: "Downmix to stereo",
-      tone: "downmix",
-      summary: "High bitrate for a bedroom stick; Velvet prefers a lighter 4K stream first.",
-    },
+    specs: "4K · Dolby Vision · DD 5.1",
+    origin: "Stream",
+    verdict: { optical: { label: "Optical native", tone: "native" }, earc: { label: "HDMI passthrough", tone: "native" } },
   },
   {
-    id: "webdl-dv-p8-ac3",
-    rawFilename: "Dune.Part.Two.2024.2160p.MA.WEB-DL.DD5.1.DV.HDR10.H.265-FLUX.mkv",
-    rawTokens: [
-      { text: "Dune.Part.Two.2024.", role: "clutter" },
-      { text: "2160p", role: "res" },
-      { text: ".MA.", role: "clutter" },
-      { text: "WEB-DL", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "DD5.1", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "DV.HDR10", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "H.265", role: "keep" },
-      { text: "-FLUX.mkv", role: "clutter" },
-    ],
-    resolution: "4K",
-    chips: "WEB-DL · DV P8 · HEVC · AC3 5.1 · 23.1 GB",
-    verifiedChips: "WEB-DL · DV P8 · HEVC · AC3 5.1 · 23.1 GB",
-    size: "23.1 GB",
-    origin: "Cached · Debrid",
-    hasVerifiedTrack: false,
-    verifiedNote: "Single-layer Dolby Vision Profile 8 with HDR10 fallback and native AC-3 5.1.",
-    opticalVerified: {
-      rank: 2,
-      verdict: "Optical native",
-      tone: "native",
-      summary: "Single-layer DV P8 + native AC-3 5.1. Instant start on optical without conversion.",
-    },
-    opticalFilenameOnly: {
-      rank: 1,
-      verdict: "Optical native",
-      tone: "native",
-      summary: "Safest filename-only match: DV Profile 8 with HDR10 fallback and AC-3 5.1.",
-    },
-    earc: {
-      rank: 2,
-      verdict: "HDMI passthrough",
-      tone: "native",
-      summary: "Clean 4K DV P8 stream; ranked just behind lossless TrueHD Remux on eARC.",
-    },
-    speakers: {
-      rank: 1,
-      verdict: "Direct play",
-      tone: "native",
-      summary: "Lightweight 4K DV P8 + clean audio that starts immediately on TV speakers.",
-    },
+    specs: "4K · Dolby Vision · DD+ Atmos",
+    origin: "Stream",
+    verdict: { optical: { label: "Optical downmix", tone: "downmix" }, earc: { label: "HDMI passthrough", tone: "native" } },
   },
   {
-    id: "webdl-dv-eac3",
-    rawFilename: "Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-CMRG.mkv",
-    rawTokens: [
-      { text: "Dune.Part.Two.2024.", role: "clutter" },
-      { text: "2160p", role: "res" },
-      { text: ".", role: "clutter" },
-      { text: "WEB-DL", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "DDP5.1", role: "keep" },
-      { text: ".Atmos.", role: "clutter" },
-      { text: "DV", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "H.265", role: "keep" },
-      { text: "-CMRG.mkv", role: "clutter" },
-    ],
-    resolution: "4K",
-    chips: "WEB-DL · DV · HEVC · EAC3 5.1 · 19.7 GB",
-    verifiedChips: "WEB-DL · DV · HEVC · EAC3 5.1 · 19.7 GB",
-    size: "19.7 GB",
-    origin: "Cached · Addon",
-    hasVerifiedTrack: false,
-    verifiedNote: "Dolby Digital Plus requires optical downmix on S/PDIF soundbars.",
-    opticalVerified: {
-      rank: 3,
-      verdict: "Optical downmix",
-      tone: "downmix",
-      summary: "Plays cleanly, but EAC-3 must step down over optical S/PDIF.",
-    },
-    opticalFilenameOnly: {
-      rank: 2,
-      verdict: "Optical downmix",
-      tone: "downmix",
-      summary: "EAC-3 audio steps down over optical; ranked behind AC-3 5.1.",
-    },
-    earc: {
-      rank: 3,
-      verdict: "HDMI passthrough",
-      tone: "native",
-      summary: "Passes DD+ Atmos cleanly over HDMI eARC.",
-    },
-    speakers: {
-      rank: 2,
-      verdict: "Direct play",
-      tone: "native",
-      summary: "Low bitrate, clean HEVC decode on modest sticks.",
-    },
-  },
-  {
-    id: "remux-dv-p7-fel",
-    rawFilename: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.P7.FEL.HEVC.TrueHD.7.1-EPSiLON.mkv",
-    rawTokens: [
-      { text: "Dune.Part.Two.2024.", role: "clutter" },
-      { text: "2160p", role: "res" },
-      { text: ".UHD.", role: "clutter" },
-      { text: "BluRay.REMUX", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "DV.P7.FEL", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "HEVC", role: "keep" },
-      { text: ".", role: "clutter" },
-      { text: "TrueHD.7.1", role: "keep" },
-      { text: "-EPSiLON.mkv", role: "clutter" },
-    ],
-    resolution: "4K",
-    chips: "Remux · DV P7 FEL · HEVC · TrueHD 7.1 · 74.2 GB",
-    verifiedChips: "Remux · DV P7 FEL · HEVC · TrueHD 7.1 · 74.2 GB",
-    size: "74.2 GB",
-    origin: "Cached · Debrid",
-    hasVerifiedTrack: false,
-    verifiedNote: "Android TV decoders cannot reconstruct DV Profile 7 FEL; ranked below P8/HDR10.",
-    opticalVerified: {
-      rank: 4,
-      verdict: "Heavy for optical",
-      tone: "heavy",
-      summary: "DV Profile 7 FEL + unverified TrueHD 7.1—largest file, wrong choice for this TV.",
-    },
-    opticalFilenameOnly: {
-      rank: 5,
-      verdict: "Heavy for optical",
-      tone: "heavy",
-      summary: "DV Profile 7 FEL is demoted on Android TV and TrueHD is heavy for optical.",
-    },
-    earc: {
-      rank: 4,
-      verdict: "DV P7 demoted",
-      tone: "downmix",
-      summary: "Audio fits eARC, but Android TV drops the P7 FEL enhancement layer—P8/HDR10 wins.",
-    },
-    speakers: {
-      rank: 5,
-      verdict: "Avoid on stick",
-      tone: "heavy",
-      summary: "74 GB Profile 7 FEL remux risks black screens and stutter on modest sticks.",
-    },
-  },
-  {
-    id: "hd-unverified-aac",
-    rawFilename: "Dune.Part.Two.2024.1080p.BluRay.x265.10bit.AAC2.0-QxR.mkv",
-    rawTokens: [
-      { text: "Dune.Part.Two.2024.", role: "clutter" },
-      { text: "1080p", role: "res" },
-      { text: ".BluRay.", role: "clutter" },
-      { text: "x265", role: "keep" },
-      { text: ".10bit.", role: "clutter" },
-      { text: "AAC2.0", role: "keep" },
-      { text: "-QxR.mkv", role: "clutter" },
-    ],
-    resolution: "1080p",
-    chips: "BluRay · HEVC · AAC 2.0 · 8.3 GB",
-    verifiedChips: "BluRay · HEVC · AAC 2.0 · 8.3 GB",
-    size: "8.3 GB",
-    origin: "Jellyfin · Bedroom",
-    hasVerifiedTrack: false,
-    verifiedNote: "Fallback stereo copy kept available if 4K links are slow or unavailable.",
-    opticalVerified: {
-      rank: 5,
-      verdict: "Audio unverified",
-      tone: "unverified",
-      summary: "Kept as a reliable fallback if you prefer smaller bandwidth.",
-    },
-    opticalFilenameOnly: {
-      rank: 3,
-      verdict: "Audio unverified",
-      tone: "unverified",
-      summary: "Smaller fallback copy; audio track hasn’t been header-checked yet.",
-    },
-    earc: {
-      rank: 5,
-      verdict: "Audio unverified",
-      tone: "unverified",
-      summary: "1080p stereo fallback kept below 4K HDR copies.",
-    },
-    speakers: {
-      rank: 4,
-      verdict: "Stereo fallback",
-      tone: "unverified",
-      summary: "Clean stereo fallback for slow hotel Wi-Fi or older sticks.",
-    },
+    specs: "1080p · Stereo",
+    origin: "Jellyfin",
+    verdict: { optical: { label: "Audio unverified", tone: "unverified" }, earc: { label: "Audio unverified", tone: "unverified" } },
   },
 ];
 
-export interface SwatchEntry {
-  dye: DyeId;
-  name: string;
-  film: string;
-  year: number;
-  screen: string;
-  alt: string;
-  note: string;
+export const ROOM_SUMMARY: Record<Room, string> = {
+  optical: "Living room · optical soundbar",
+  earc: "Cinema room · HDMI eARC",
+};
+
+export interface Chapter {
+  id: "wall" | "pick" | "picture" | "handoff";
+  title: string;
+  /** Short label for the phone-width rail. */
+  short: string;
+  line: string;
 }
 
-export const SWATCH_BOOK: SwatchEntry[] = [
+export const CHAPTERS: Chapter[] = [
+  { id: "wall", title: "One wall", short: "One wall", line: "Your NAS, Jellyfin, Plex, and addons, merged into one shelf. No duplicates." },
+  { id: "pick", title: "Picks the right copy", short: "Right copy", line: "Velvet reads the file, not the filename, and plays what this room can." },
+  { id: "picture", title: "Clean picture & captions", short: "Clean picture", line: "The original file, untouched. Captions lift clear when the controls come up." },
+  { id: "handoff", title: "Couch to bed", short: "Couch to bed", line: "Finish it on your phone, with Late-night audio and built-in subtitles." },
+];
+
+/** Band 2: what changes for someone arriving from each existing setup. Slugs match /for/<slug>. */
+export interface SwitchFrom {
+  slug: string;
+  name: string;
+  /** Mid-sentence name for the guide link. */
+  linkName: string;
+  keep: string;
+  points: { pain: string; relief: string }[];
+}
+
+export const SWITCH_FROM: SwitchFrom[] = [
   {
-    dye: "oxblood",
-    name: "Velvet Oxblood",
-    film: "In the Mood for Love",
-    year: 2000,
-    screen: "remote-oxblood",
-    alt: "Velvet Phone Remote in Velvet Oxblood showing In the Mood for Love above the pressed wool felt Velvet Pad.",
-    note: "Lead & idle upholstery dye",
+    slug: "plex",
+    name: "Plex",
+    linkName: "Plex",
+    keep: "Your server stays. Velvet connects to it.",
+    points: [
+      { pain: "A spinner while the server shrinks a 4K film", relief: "The original file plays straight on the TV, at full quality." },
+      { pain: "A home screen full of things that aren’t yours", relief: "One wall with your library and your sources. Nothing else." },
+      { pain: "Your films in one app, your streams in another", relief: "Plex, local folders, and streaming sources on the same shelf." },
+    ],
   },
   {
-    dye: "ochre",
-    name: "Warm Ochre",
-    film: "Dune: Part Two",
-    year: 2024,
-    screen: "remote-ochre",
-    alt: "Velvet Phone Remote in Warm Ochre showing Dune: Part Two above the pressed wool felt Velvet Pad.",
-    note: "Arrakis sand & warm gold",
+    slug: "jellyfin",
+    name: "Jellyfin",
+    linkName: "Jellyfin",
+    keep: "Your server stays. Velvet connects to it.",
+    points: [
+      { pain: "A different app, with different quirks, on every TV", relief: "One TV app, the same on Fire TV, Google TV, and Android TV." },
+      { pain: "Subtitles that jump, flash, or sit on the controls", relief: "Calm, readable captions that lift clear when controls appear." },
+      { pain: "A soft picture when the server converts the file", relief: "The original file, played as it is." },
+    ],
   },
   {
-    dye: "teal",
-    name: "Deep Teal",
-    film: "TRON: Legacy",
-    year: 2010,
-    screen: "remote-teal",
-    alt: "Velvet Phone Remote in Deep Teal showing TRON: Legacy above the pressed wool felt Velvet Pad.",
-    note: "Cool nocturnal slate-teal",
+    slug: "stremio",
+    name: "Stremio",
+    linkName: "Stremio",
+    keep: "Your addon links carry over.",
+    points: [
+      { pain: "Setting up the same addons on every TV", relief: "Add them once at home. Every screen has them." },
+      { pain: "Forty release names, and you guess which one plays", relief: "Velvet ranks them for this TV and starts the one that fits." },
+      { pain: "Picture, but no sound from the soundbar", relief: "Copies your soundbar can’t play are marked before you press OK." },
+    ],
   },
   {
-    dye: "bottle",
-    name: "Bottle Green",
-    film: "The Matrix",
-    year: 1999,
-    screen: "remote-bottle",
-    alt: "Velvet Phone Remote in Bottle Green showing The Matrix above the pressed wool felt Velvet Pad.",
-    note: "Deep library billiard green",
+    slug: "kodi",
+    name: "Kodi",
+    linkName: "Kodi",
+    keep: "Your libraries carry over.",
+    points: [
+      { pain: "A build that breaks after an update", relief: "One install to keep current. No skins or repositories to nurse." },
+      { pain: "Menus that crawl on a streaming stick", relief: "Your home computer does the heavy work. The TV app stays light." },
+      { pain: "Every TV configured by hand", relief: "Screens on your Wi-Fi find Velvet on their own." },
+    ],
   },
   {
-    dye: "rust",
-    name: "Terracotta Rust",
-    film: "Fantastic Mr. Fox",
-    year: 2009,
-    screen: "remote-rust",
-    alt: "Velvet Phone Remote in Terracotta Rust showing Fantastic Mr. Fox above the pressed wool felt Velvet Pad.",
-    note: "Autumnal clay & burnt ochre",
+    slug: "debrid",
+    name: "Debrid",
+    linkName: "a debrid account",
+    keep: "Your account stays yours.",
+    points: [
+      { pain: "Picking a link and hoping it starts", relief: "Every copy is ranked for your TV and sound in under a second." },
+      { pain: "Streams over here, your own files over there", relief: "Local folders and server libraries sit beside your streams." },
+      { pain: "Starting over when you change rooms", relief: "Your place follows you to any TV, or to your phone." },
+    ],
+  },
+  {
+    slug: "local-libraries",
+    name: "Own files",
+    linkName: "your own files",
+    keep: "Your files stay where they are.",
+    points: [
+      { pain: "A folder tree and a file manager on the TV", relief: "Posters, finish times, and a remote that makes sense." },
+      { pain: "Remembering where you stopped", relief: "Velvet keeps your place on every screen." },
+      { pain: "Films stuck on the screen nearest the drive", relief: "Any TV in the house, or your phone in bed." },
+    ],
   },
 ];

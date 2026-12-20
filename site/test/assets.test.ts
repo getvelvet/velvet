@@ -110,8 +110,11 @@ test("stylesheet and script stay inside the brand and CSP rules", () => {
 
 test("every image candidate a page offers exists on disk", async () => {
   const html = await (await createApp().request("/")).text();
-  const candidates = [...html.matchAll(/ (?:data-)?srcset="([^"]+)"/g)].flatMap((match) => match[1]!.split(",").map((entry) => entry.trim().split(/\s+/)[0]!));
-  assert.ok(candidates.length >= 6, "found the srcset candidates");
+  const srcsets = [...html.matchAll(/ (?:data-)?srcset="([^"]+)"/g)].flatMap((match) => match[1]!.split(",").map((entry) => entry.trim().split(/\s+/)[0]!));
+  // The stage's posters, backdrops, and phone are sized for their slot and offered as plain `src`.
+  const sources = [...html.matchAll(/<img\b[^>]* src="([^"]+)"/g)].map((match) => match[1]!);
+  assert.ok(sources.length >= 13, "found the stage's six posters, six backdrops, and the phone");
+  const candidates = [...sources, ...srcsets];
   for (const url of candidates) assert.ok(existsSync(join(pub, url.replace(/[?#].*$/, ""))), `${url} is offered but missing`);
   // The phone-width copies exist to be small: each one has to beat its master by a wide margin.
   for (const name of ["browse", "source-picker", "detail-trailer", "playback-osd", "settings-subtitles"]) {

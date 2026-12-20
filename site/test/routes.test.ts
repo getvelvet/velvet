@@ -35,8 +35,10 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
   assert.ok(html.includes("curl -fsSL https://getvelvet.tv/install.sh | bash"));
   assert.ok(html.includes("getvelvet.tv/apk"));
   assert.ok(html.includes("adb install -r velvet-tv.apk"));
-  for (const shot of ["source-picker", "detail-trailer", "settings-subtitles", "remote-ochre"]) assert.ok(html.includes(`/assets/screens/${shot}.webp`));
-  assert.ok(html.includes("/assets/media/posters/dune-part-two.webp") && html.includes("/assets/media/backdrops/dune-part-two.webp"));
+  assert.ok(html.includes("/assets/screens/remote-ochre.webp"), "the companion phone is the real Warm Ochre remote capture");
+  for (const film of ["dune-part-two", "in-the-mood-for-love", "arrival", "fantastic-mr-fox", "the-matrix", "chernobyl"]) {
+    assert.ok(html.includes(`/assets/media/posters/${film}.webp`) && html.includes(`/assets/media/backdrops/${film}.webp`), `${film} poster and backdrop`);
+  }
   assert.ok(html.includes("https://github.com/sponsors/0xBreadguy"));
   assert.ok(html.includes("https://github.com/getvelvet/velvet/blob/master/LICENSE"));
   assert.ok(html.includes("https://github.com/getvelvet/velvet/blob/master/docs/legal/TRADEMARK.md"));
@@ -47,15 +49,13 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
 
 test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, and LG webOS preview", async () => {
   const html = await (await createApp().request("/")).text();
-  assert.ok(html.includes("/assets/screens/source-picker.webp"));
-  assert.ok(html.includes("/assets/screens/settings-subtitles.webp"));
   assert.ok(html.includes("Optical native") && html.includes("Heavy for optical") && html.includes("Audio unverified"));
   assert.ok(html.includes("Release Radar") && html.includes("Household profiles"));
   assert.ok(html.includes("Late-night audio") && html.includes("built-in subtitles"));
   assert.ok(!html.includes("Night mix"), "use the plain-English Web Remote label Late-night audio");
   assert.ok(!/transcoding|OKLCH|Sandboxed Wasm/i.test(html), "keep builder jargon out of consumer homepage copy");
-  assert.ok(html.includes("/assets/media/dolly-source-rack.mp4") && html.includes("/assets/media/dolly-felt-ochre.mp4"));
-  assert.ok(html.includes('src="/assets/showcase.js?v=13" defer'));
+  assert.ok(!/<video\b|\.mp4/.test(html), "the stage is live markup: no video to download or autoplay");
+  assert.ok(html.includes('src="/assets/showcase.js?v=14" defer'));
   assert.ok(html.includes("bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv &lt;tv-ip&gt;"), "works on a fresh clone, with no Wasm build");
   assert.ok(html.includes("https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk"));
   assert.ok(html.includes("irm https://getvelvet.tv/install.ps1 | iex"));
@@ -783,41 +783,36 @@ test("commands wrap at slashes, never inside a flag, and copy as written", async
   assert.equal(block.replace(/<[^>]+>/g, ""), "npx skills add getvelvet/velvet --skill velvet-setup -y");
 });
 
-test("GET / delivers the 8-beat evening story ending in Install and the Nap x Oxblood felt band", async () => {
+test("GET / is three bands: the hero stage, why switch, and Install, closed by a slim felt edge", async () => {
   const html = await (await createApp().request("/")).text();
-  const order = [
-    'id="hero-title"',
-    'id="catalog"',
-    'id="the-sort"',
-    'id="living-room"',
-    'id="tonight"',
-    'id="handoff"',
-    'id="swatch-book"',
-    'id="features"',
-    'id="install"',
-  ].map((needle) => html.indexOf(needle));
+  const order = ['id="hero-title"', 'id="tour-stage"', 'id="switch"', 'id="install"', 'class="install-head install-felt"'].map((needle) => html.indexOf(needle));
   for (let i = 0; i < order.length; i += 1) {
-    assert.ok(order[i]! > 0, `found beat marker ${i}`);
-    if (i > 0) assert.ok(order[i - 1]! < order[i]!, `beat ${i - 1} precedes beat ${i}`);
+    assert.ok(order[i]! > 0, `found band marker ${i}`);
+    if (i > 0) assert.ok(order[i - 1]! < order[i]!, `band ${i - 1} precedes band ${i}`);
   }
-  assert.equal(html.match(/<section /g)?.length, 8, "eight distinct story sections");
-  assert.ok(html.includes('data-felt-band'), "closes with the tactile Nap x Oxblood felt band");
+  assert.equal(html.match(/<section /g)?.length, 3, "three bands, and no more");
+  assert.ok(!html.includes("data-felt-band"), "the felt signature is an edge, not a band");
   assert.ok(html.includes('href="/away"'));
+  for (const slug of ["stremio", "debrid", "jellyfin", "plex", "kodi", "local-libraries"]) {
+    assert.ok(html.includes(`id="from-${slug}"`) && html.includes(`data-from="${slug}"`), `why-switch covers ${slug}`);
+    assert.ok(html.includes(`href="/for/${slug}"`), `why-switch links the ${slug} guide`);
+  }
 });
 
-test("interactive homepage scenes server-render in finished states and wire all 5 Swatch Book captures", async () => {
+test("the hero stage server-renders every chapter in its finished state", async () => {
   const html = await (await createApp().request("/")).text();
-  assert.equal(html.match(/data-hero-poster/g)?.length, 6, "six interactive posters in the hero shelf");
-  assert.equal(html.match(/data-sort-row/g)?.length, 5, "five Dune: Part Two ranker candidates in The Sort");
-  assert.ok(html.includes('data-sort-stage data-view="ranked" data-room="optical" data-truth="verified"'));
-  assert.ok(html.includes('data-converge data-state="unified"'), "catalog convergence renders unified without JS");
-  for (const dye of ["oxblood", "ochre", "teal", "bottle", "rust"]) {
-    assert.ok(html.includes(`/assets/screens/remote-${dye}.webp`), `Swatch Book references remote-${dye}.webp`);
+  assert.ok(
+    html.includes('data-stage data-chapter="wall" data-wall="wall" data-pick="clean" data-room="optical" data-osd="on" data-handoff="tv"'),
+    "without JS the stage shows the merged wall, the checked pick, lifted captions, and the film on the TV",
+  );
+  assert.equal(html.match(/data-poster=/g)?.length, 6, "six real posters on the wall");
+  assert.equal(html.match(/data-chapter-tab=/g)?.length, 4, "four chapters");
+  for (const id of ["wall", "pick", "picture", "handoff"]) assert.ok(html.includes(`data-chapter-tab="${id}"`), `chapter ${id}`);
+  for (const control of ['data-set-wall="apps"', 'data-set-room="earc"', 'data-set-osd="off"', 'data-set-handoff="phone"', "data-pick-peek", "data-tour-toggle"]) {
+    assert.ok(html.includes(control), `stage offers ${control}`);
   }
-  for (const clip of ["dolly-source-rack", "dolly-felt-ochre"]) {
-    assert.ok(html.includes(`/assets/media/${clip}.mp4`), `includes ${clip}.mp4`);
-    assert.ok(html.includes(`/assets/media/${clip}-poster.jpg`), `includes ${clip}-poster.jpg`);
-  }
+  assert.ok(html.includes("data-companion"), "the companion phone sits on the stage");
+  assert.ok(html.includes("Dune.Part.Two") && html.includes("TrueHD"), "the messy release name is on the page to be squeezed");
 });
 
 test("GET /away renders zero-knowledge launcher and /connect, /travel, /remote 302 to /away", async () => {
