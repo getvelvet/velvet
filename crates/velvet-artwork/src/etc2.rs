@@ -539,36 +539,23 @@ fn pack_planar(o: [u32; 3], h: [u32; 3], v: [u32; 3]) -> [u8; 8] {
         | 2
         | (rh & 1);
 
-    // Fix bit 63 (hi bit 31) so R_base + dR is in 0..=31.
-    let dr = sign_extend_3((hi >> 24) & 7);
+    // Branchless fix-ups (the conditions are data-dependent and mispredict).
+    // Bit 63 (hi bit 31) keeps R_base + dR in 0..=31: the 4-bit base plus a
+    // 3-bit signed delta can only underflow, and the extra 16 repairs it.
+    let dr = (((hi >> 24) & 7) ^ 4) as i32 - 4;
     let r_lo4 = ((hi >> 27) & 15) as i32;
-    if !(0..=31).contains(&(r_lo4 + dr)) {
-        hi |= 1 << 31;
-    }
-
-    // Fix bit 55 (hi bit 23) so G_base + dG is in 0..=31.
-    let dg = sign_extend_3((hi >> 16) & 7);
+    hi |= u32::from(r_lo4 + dr < 0) << 31;
+    // Bit 55 (hi bit 23) likewise keeps G_base + dG in 0..=31.
+    let dg = (((hi >> 16) & 7) ^ 4) as i32 - 4;
     let g_lo4 = ((hi >> 19) & 15) as i32;
-    if !(0..=31).contains(&(g_lo4 + dg)) {
-        hi |= 1 << 23;
-    }
-
-    // Fix bits 47..45 (hi bits 15..13) and bit 42 (hi bit 10) so B_base + dB is OUTSIDE 0..=31.
-    // B_base is hi[15..11] = (b_hi3 << 2) | bo2, dB is hi[10..8] = (bit10 << 2) | (bo3 >> 1).
+    hi |= u32::from(g_lo4 + dg < 0) << 23;
+    // Bits 47..45 (hi bits 15..13) or bit 42 (hi bit 10) force B_base + dB
+    // outside 0..=31: a negative dB below a small base, else a base of 28..=31
+    // with a non-negative dB (bo2 + db_lo2 >= 4 implies db_lo2 >= 1).
     let bo2 = (bo >> 3) & 3;
     let db_lo2 = (bo >> 1) & 3;
-    // Try bit10 = 1 (negative dB in -4..-1) with b_hi3 = 0 -> B_base = bo2 (0..=3), dB = db_lo2 - 4 (-4..=-1).
-    // If bo2 + (db_lo2 - 4) < 0, overflow! Otherwise set bit10 = 0 (positive dB in 0..=3) and b_hi3 = 7 -> B_base = 28..=31.
-    let neg_db = (db_lo2 as i32) - 4;
-    if (bo2 as i32) + neg_db < 0 {
-        hi |= 1 << 10;
-    } else if db_lo2 > 0 && (28 + bo2 as i32) + (db_lo2 as i32) > 31 {
-        hi |= 7 << 13;
-    } else {
-        // bo2 == 3 && db_lo2 == 0 -> B_base=3, dB=-4 gives -1 < 0!
-        // Always covered by the negative branch above unless bo2 + neg_db >= 0 (only when bo2 == 3 && db_lo2 >= 1 -> pos branch 31 + db_lo2 > 31!).
-        hi |= 7 << 13;
-    }
+    let neg = u32::from(bo2 + db_lo2 < 4);
+    hi |= (neg << 10) | ((neg ^ 1) * (7 << 13));
 
     let lo: u32 =
         ((gh & 127) << 25) | ((bh & 63) << 19) | ((rv & 63) << 13) | ((gv & 127) << 6) | (bv & 63);
@@ -1490,18 +1477,442 @@ fn encode_level_ctx(
         bail!("RGB buffer length mismatch for {width}x{height}");
     }
     if w != 0 && h != 0 {
-        out.reserve(w.div_ceil(4) * h.div_ceil(4) * 8);
-        let pixels = rgb.as_chunks::<3>().0;
-        if !ctx.tuning.force_scalar && simd::available() {
-            encode_tiles::<true>(pixels, w, h, out, ctx);
-        } else {
-            encode_tiles::<false>(pixels, w, h, out, ctx);
-        }
+        encode_levels_parallel(rgb, w, h, 1, out, ctx);
     }
     Ok(())
 }
 
+/// Target number of 4x4 blocks per parallel job. Wide rows are split into
+/// segments of about this size, so the slowest last job stays short.
+const JOB_BLOCKS: usize = 48;
+
+/// How one mip level is cut into parallel jobs.
+#[derive(Clone, Copy, Default)]
+struct LevelJobs {
+    /// Index of this level's first job.
+    first: usize,
+    /// Byte offset of the level in the new data.
+    offset: usize,
+    /// Blocks per row.
+    bx: usize,
+    /// Block rows.
+    by: usize,
+    /// Columns per row segment (`bx` when whole rows are grouped); even.
+    seg: usize,
+    /// Segments per row (`1` when whole rows are grouped).
+    segs: usize,
+    /// Rows per job when whole rows are grouped (`1` otherwise).
+    rows: usize,
+}
+
+impl LevelJobs {
+    /// `(y0, y1, x0, x1)` in blocks for this level's job `k`.
+    #[inline]
+    fn area(&self, k: usize) -> (usize, usize, usize, usize) {
+        if self.segs > 1 {
+            let (y, s) = (k / self.segs, k % self.segs);
+            let x0 = s * self.seg;
+            (y, y + 1, x0, (x0 + self.seg).min(self.bx))
+        } else {
+            let y0 = k * self.rows;
+            (y0, (y0 + self.rows).min(self.by), 0, self.bx)
+        }
+    }
+}
+
+/// Encode level 0 (`rgb`, `w` x `h`) and `levels - 1` box-filtered mips in
+/// order, appending to `out`. Row bands (or segments of wide rows) are
+/// spread over the shared worker pool; each block is encoded exactly as the
+/// sequential encoder would, so the output never depends on scheduling. The
+/// mip chain itself is built by the first job while the others encode level 0.
+fn encode_levels_parallel(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    levels: usize,
+    out: &mut Vec<u8>,
+    ctx: &mut Ctx,
+) {
+    let mip_job = usize::from(levels > 1);
+    let mut plan = [LevelJobs::default(); 16];
+    assert!(levels <= plan.len(), "ETC2 mip chain exceeds max levels");
+    let mut jobs = 0usize;
+    let mut total = 0usize;
+    let (mut lw, mut lh) = (w, h);
+    for level in plan.iter_mut().take(levels) {
+        let bx = lw.div_ceil(4);
+        let by = lh.div_ceil(4);
+        let (seg, segs, rows) = if bx > JOB_BLOCKS {
+            // Even-sized segments keep SIMD tile pairs aligned.
+            let seg = bx.div_ceil(bx.div_ceil(JOB_BLOCKS)).next_multiple_of(2);
+            (seg, bx.div_ceil(seg), 1)
+        } else {
+            (bx, 1, (JOB_BLOCKS / bx).max(1))
+        };
+        *level = LevelJobs {
+            first: jobs,
+            offset: total,
+            bx,
+            by,
+            seg,
+            segs,
+            rows,
+        };
+        jobs += if segs > 1 {
+            by * segs
+        } else {
+            by.div_ceil(rows)
+        };
+        total += bx * by * 8;
+        lw = (lw / 2).max(1);
+        lh = (lh / 2).max(1);
+    }
+    let plan = &plan[..levels];
+    out.reserve(total);
+    let base = out.len();
+    let tuning = ctx.tuning;
+    let simd = !tuning.force_scalar && simd::available();
+    type MipChain = Vec<(Vec<u8>, usize, usize)>;
+    let mips: std::sync::OnceLock<Option<MipChain>> = std::sync::OnceLock::new();
+    let build_mips = || {
+        let mut chain: Vec<(Vec<u8>, usize, usize)> = Vec::with_capacity(levels - 1);
+        for _ in 1..levels {
+            let (src, sw, sh) = chain
+                .last()
+                .map_or((rgb, w, h), |(v, w, h)| (v.as_slice(), *w, *h));
+            let (next, nw, nh) = downsample_2x2(src, sw as u32, sh as u32, tuning.force_scalar);
+            chain.push((next, nw as usize, nh as usize));
+        }
+        chain
+    };
+    let pair_evals = std::sync::atomic::AtomicU64::new(0);
+    let th_blocks = std::sync::atomic::AtomicU64::new(0);
+    // SAFETY: `reserve` made room for `total` bytes past `base`.
+    let dst = SyncPtr(unsafe { out.as_mut_ptr().add(base) });
+    // Encode jobs `range`, accumulating the search counters once per claim.
+    let run = |range: std::ops::Range<usize>| {
+        let mut stats = Etc2Stats::default();
+        for j in range {
+            if j < mip_job {
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_mips));
+                match built {
+                    Ok(chain) => {
+                        let _ = mips.set(Some(chain));
+                        continue;
+                    }
+                    Err(payload) => {
+                        let _ = mips.set(None);
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            }
+            let j = j - mip_job;
+            let level = plan.iter().rposition(|l| l.first <= j).unwrap_or(0);
+            let lj = &plan[level];
+            let (y0, y1, x0, x1) = lj.area(j - lj.first);
+            let (rgb, w, h) = if level == 0 {
+                (rgb, w, h)
+            } else {
+                // Job 0 was claimed before this one and is running or done.
+                let mut spins = 0u32;
+                let chain = loop {
+                    if let Some(entry) = mips.get() {
+                        break entry.as_ref().expect("ETC2 mip builder failed");
+                    }
+                    spins = spins.wrapping_add(1);
+                    if spins.is_multiple_of(64) {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                };
+                let (v, w, h) = &chain[level - 1];
+                (v.as_slice(), *w, *h)
+            };
+            let pixels = rgb.as_chunks::<3>().0;
+            let len = (x1 - x0) * (y1 - y0) * 8;
+            let offset = lj.offset + (y0 * lj.bx + x0) * 8;
+            // SAFETY: jobs cover disjoint byte ranges of the reserved tail
+            // of `out`, which outlives the pool run.
+            let mut sink = unsafe { Sink::new(dst.get().add(offset), len) };
+            let ctx = &mut Ctx {
+                tuning,
+                stats: &mut stats,
+            };
+            let area = (y0, y1, x0, x1);
+            if simd {
+                encode_rows::<true>(pixels, w, h, area, &mut sink, ctx);
+            } else {
+                encode_rows::<false>(pixels, w, h, area, &mut sink, ctx);
+            }
+            assert_eq!(sink.pos, len);
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        if stats.pair_evals != 0 {
+            pair_evals.fetch_add(stats.pair_evals, Relaxed);
+        }
+        if stats.th_blocks != 0 {
+            th_blocks.fetch_add(stats.th_blocks, Relaxed);
+        }
+    };
+    let count = jobs + mip_job;
+    if total / 8 < 4 * JOB_BLOCKS || jobs < 2 {
+        run(0..count);
+    } else {
+        pool::run(count, &run);
+    }
+    // SAFETY: every job wrote its whole range (asserted above, and a panic
+    // in any job propagates before this point), so all `total` bytes are
+    // initialized.
+    unsafe { out.set_len(base + total) };
+    ctx.stats.pair_evals += pair_evals.into_inner();
+    ctx.stats.th_blocks += th_blocks.into_inner();
+}
+
+#[derive(Clone, Copy)]
+struct SyncPtr(*mut u8);
+// SAFETY: only used to hand disjoint output ranges to pool jobs.
+unsafe impl Sync for SyncPtr {}
+unsafe impl Send for SyncPtr {}
+impl SyncPtr {
+    #[inline]
+    fn get(self) -> *mut u8 {
+        self.0
+    }
+}
+
+/// Fixed-size output cursor for one job, over possibly uninitialized bytes.
+struct Sink {
+    ptr: *mut u8,
+    len: usize,
+    pos: usize,
+}
+
+impl Sink {
+    /// # Safety
+    /// `ptr..ptr + len` must be valid for writes and not otherwise accessed
+    /// while the sink is in use.
+    unsafe fn new(ptr: *mut u8, len: usize) -> Self {
+        Self { ptr, len, pos: 0 }
+    }
+
+    #[inline]
+    fn put(&mut self, bytes: &[u8]) {
+        assert!(
+            bytes.len() <= self.len - self.pos,
+            "ETC2 job output overflow"
+        );
+        // SAFETY: bounds checked above; see `new`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(self.pos), bytes.len());
+        }
+        self.pos += bytes.len();
+    }
+}
+
+/// Minimal persistent worker pool (std only). One run at a time; a caller
+/// that finds it busy just encodes on its own thread.
+mod pool {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type Task = dyn Fn(std::ops::Range<usize>) + Sync;
+
+    struct Job {
+        task: *const Task,
+        count: usize,
+        /// Guided scheduling: each claim takes `remaining / divisor` indices.
+        divisor: usize,
+        next: AtomicUsize,
+        done: AtomicUsize,
+        panicked: AtomicBool,
+    }
+
+    impl Job {
+        fn work(&self) {
+            // SAFETY: the task outlives every claimed index (see `run`).
+            let task = unsafe { &*self.task };
+            loop {
+                let seen = self.next.load(Ordering::Relaxed);
+                if seen >= self.count {
+                    return;
+                }
+                let want = ((self.count - seen) / self.divisor).max(1);
+                let start = self.next.fetch_add(want, Ordering::Relaxed);
+                if start >= self.count {
+                    return;
+                }
+                let end = (start + want).min(self.count);
+                if catch_unwind(AssertUnwindSafe(|| task(start..end))).is_err() {
+                    self.panicked.store(true, Ordering::Relaxed);
+                }
+                self.done.fetch_add(end - start, Ordering::Release);
+            }
+        }
+    }
+
+    struct Shared {
+        generation: AtomicU64,
+        /// The current job, published without a lock. Workers announce
+        /// themselves in `users` before reading it, and `run` clears it and
+        /// waits for `users == 0` before the job goes out of scope.
+        slot: AtomicPtr<Job>,
+        users: AtomicUsize,
+        lock: Mutex<()>,
+        wake: Condvar,
+        sleepers: AtomicUsize,
+    }
+
+    struct Pool {
+        shared: &'static Shared,
+        workers: usize,
+        submit: Mutex<()>,
+    }
+
+    /// How long an idle worker keeps polling before it parks.
+    const SPIN: Duration = Duration::from_micros(400);
+    /// Upper bound on pool size (main thread included).
+    const MAX_THREADS: usize = 32;
+
+    fn worker(shared: &'static Shared) {
+        let mut seen = 0u64;
+        loop {
+            let start = Instant::now();
+            let mut spins = 0u32;
+            loop {
+                let g = shared.generation.load(Ordering::Acquire);
+                if g != seen {
+                    seen = g;
+                    break;
+                }
+                spins = spins.wrapping_add(1);
+                if !spins.is_multiple_of(64) {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                if start.elapsed() < SPIN {
+                    // Yield so a preempted job holder can get a core back.
+                    std::thread::yield_now();
+                    continue;
+                }
+                let guard = shared.lock.lock().unwrap_or_else(|e| e.into_inner());
+                shared.sleepers.fetch_add(1, Ordering::SeqCst);
+                let guard = shared
+                    .wake
+                    .wait_while(guard, |_| shared.generation.load(Ordering::SeqCst) == seen)
+                    .unwrap_or_else(|e| e.into_inner());
+                shared.sleepers.fetch_sub(1, Ordering::SeqCst);
+                drop(guard);
+            }
+            shared.users.fetch_add(1, Ordering::SeqCst);
+            let job = shared.slot.load(Ordering::SeqCst);
+            if !job.is_null() {
+                // SAFETY: a non-null slot stays alive while `users` counts us.
+                unsafe { (*job).work() };
+            }
+            shared.users.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn get() -> &'static Pool {
+        static POOL: OnceLock<Pool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let shared: &'static Shared = Box::leak(Box::new(Shared {
+                generation: AtomicU64::new(0),
+                slot: AtomicPtr::new(std::ptr::null_mut()),
+                users: AtomicUsize::new(0),
+                lock: Mutex::new(()),
+                wake: Condvar::new(),
+                sleepers: AtomicUsize::new(0),
+            }));
+            // Guided scheduling keeps the last claims short, so a preempted
+            // worker delays little and every core can take part.
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let threads = cores.min(MAX_THREADS);
+            let mut workers = 0;
+            for i in 1..threads {
+                let spawned = std::thread::Builder::new()
+                    .name(format!("etc2-{i}"))
+                    .spawn(move || worker(shared));
+                if spawned.is_ok() {
+                    workers += 1;
+                }
+            }
+            Pool {
+                shared,
+                workers,
+                submit: Mutex::new(()),
+            }
+        })
+    }
+
+    /// Claims per thread in the guided schedule's geometric decay.
+    const DIVISOR: usize = 4;
+
+    /// Call `task` on ranges covering every index below `count` once,
+    /// possibly in parallel.
+    pub(super) fn run<'a>(count: usize, task: &'a (dyn Fn(std::ops::Range<usize>) + Sync + 'a)) {
+        let pool = get();
+        let guard = match pool.submit.try_lock() {
+            Ok(guard) if pool.workers > 0 => guard,
+            _ => {
+                task(0..count);
+                return;
+            }
+        };
+        // SAFETY: lifetime erasure only; every dereference happens before
+        // this function returns (it waits for `done == count` and `users == 0`).
+        let task: *const Task = unsafe {
+            std::mem::transmute::<&'a (dyn Fn(std::ops::Range<usize>) + Sync + 'a), &'static Task>(
+                task,
+            )
+        };
+        let job = Job {
+            task,
+            count,
+            divisor: (pool.workers + 1) * DIVISOR,
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+        };
+        let shared = pool.shared;
+        shared
+            .slot
+            .store(std::ptr::from_ref(&job).cast_mut(), Ordering::SeqCst);
+        {
+            // Bumped under the lock so a parking worker cannot miss it.
+            let _lock = shared.lock.lock().unwrap_or_else(|e| e.into_inner());
+            shared.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        if shared.sleepers.load(Ordering::SeqCst) > 0 {
+            shared.wake.notify_all();
+        }
+        job.work();
+        let mut spins = 0u32;
+        while job.done.load(Ordering::Acquire) < count {
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(64) {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        shared.slot.store(std::ptr::null_mut(), Ordering::SeqCst);
+        while shared.users.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        drop(guard);
+        assert!(
+            !job.panicked.load(Ordering::Relaxed),
+            "ETC2 encode job panicked"
+        );
+    }
+}
+
 /// `SIMD` may only be `true` after `simd::available()` returned `true`.
+#[cfg(test)]
 fn encode_tiles<const SIMD: bool>(
     rgb: &[[u8; 3]],
     w: usize,
@@ -1509,7 +1920,32 @@ fn encode_tiles<const SIMD: bool>(
     out: &mut Vec<u8>,
     ctx: &mut Ctx,
 ) {
-    let append_edge = |x: usize, y: usize, out: &mut Vec<u8>, ctx: &mut Ctx| {
+    let base = out.len();
+    let len = w.div_ceil(4) * h.div_ceil(4) * 8;
+    out.resize(base + len, 0);
+    // SAFETY: the resized tail holds `len` bytes and is only written here.
+    let mut sink = unsafe { Sink::new(out[base..].as_mut_ptr(), len) };
+    encode_rows::<SIMD>(
+        rgb,
+        w,
+        h,
+        (0, h.div_ceil(4), 0, w.div_ceil(4)),
+        &mut sink,
+        ctx,
+    );
+}
+
+/// Encode block rows `y0..y1`, block columns `x0..x1` (`x0` even).
+/// `SIMD` may only be `true` after `simd::available()` returned `true`.
+fn encode_rows<const SIMD: bool>(
+    rgb: &[[u8; 3]],
+    w: usize,
+    h: usize,
+    (y0, y1, x0, x1): (usize, usize, usize, usize),
+    out: &mut Sink,
+    ctx: &mut Ctx,
+) {
+    let append_edge = |x: usize, y: usize, out: &mut Sink, ctx: &mut Ctx| {
         let mut tile = [[0; 3]; 16];
         let (nx, ny) = ((w - x).min(4), (h - y).min(4));
         if ctx.tuning.replicate_edges {
@@ -1517,7 +1953,7 @@ fn encode_tiles<const SIMD: bool>(
             for (i, pixel) in tile.iter_mut().enumerate() {
                 *pixel = rgb[(y + (i / 4).min(ny - 1)) * w + x + (i % 4).min(nx - 1)];
             }
-            out.extend_from_slice(&encode_block_impl::<SIMD>(&tile, u16::MAX, ctx));
+            out.put(&encode_block_impl::<SIMD>(&tile, u16::MAX, ctx));
             return;
         }
         let mut mask = 0u16;
@@ -1526,37 +1962,41 @@ fn encode_tiles<const SIMD: bool>(
             tile[j * 4..j * 4 + nx].copy_from_slice(&rgb[start..start + nx]);
             mask |= ((1 << nx) - 1) << (4 * j);
         }
-        out.extend_from_slice(&encode_block_impl::<false>(&tile, mask, ctx));
+        out.put(&encode_block_impl::<false>(&tile, mask, ctx));
     };
-    let full_h = h / 4 * 4;
-    for y in (0..full_h).step_by(4) {
+    let (start, stop) = (x0 * 4, (x1 * 4).min(w));
+    // Full tiles end here; a partial tile may follow.
+    let full = stop.min(w / 4 * 4).max(start);
+    for by in y0..y1 {
+        let y = by * 4;
+        if y + 4 > h {
+            for x in (start..stop).step_by(4) {
+                append_edge(x, y, out, ctx);
+            }
+            continue;
+        }
         let rows: [&[[u8; 3]]; 4] = std::array::from_fn(|i| &rgb[(y + i) * w..(y + i + 1) * w]);
-        let mut x = 0;
+        let mut x = start;
         if SIMD {
             // Two tiles at a time, loaded straight from the image rows.
-            let pairs = rows.map(|row| row.as_chunks::<8>().0);
-            for i in 0..w / 8 {
+            while x + 8 <= full {
+                let pair = rows.map(|row| row[x..x + 8].as_array::<8>().unwrap());
                 // SAFETY: the caller selected this specialization after `simd::available()`.
-                let pair = unsafe { simd::encode_pair(pairs.map(|row| &row[i]), ctx) };
-                out.extend_from_slice(pair.as_flattened());
+                let pair = unsafe { simd::encode_pair(pair, ctx) };
+                out.put(pair.as_flattened());
+                x += 8;
             }
-            x = w / 8 * 8;
         }
-        while x + 4 <= w {
+        while x + 4 <= full {
             let mut tile = [[0; 3]; 16];
             for (dst, row) in tile.as_chunks_mut::<4>().0.iter_mut().zip(rows) {
                 dst.copy_from_slice(&row[x..x + 4]);
             }
-            out.extend_from_slice(&encode_block_impl::<SIMD>(&tile, u16::MAX, ctx));
+            out.put(&encode_block_impl::<SIMD>(&tile, u16::MAX, ctx));
             x += 4;
         }
-        if x < w {
+        if x < stop {
             append_edge(x, y, out, ctx);
-        }
-    }
-    if full_h != h {
-        for x in (0..w).step_by(4) {
-            append_edge(x, full_h, out, ctx);
         }
     }
 }
@@ -1646,19 +2086,11 @@ pub fn build_container_tuned(
     out.extend_from_slice(&h16.to_le_bytes());
     out.extend_from_slice(&payload_u32.to_le_bytes());
 
-    encode_level_ctx(rgb, width, height, &mut out, ctx)?;
-    if levels > 1 {
-        let (mut cur, mut cw, mut ch) = downsample_2x2(rgb, width, height, tuning.force_scalar);
-        for level in 1..levels {
-            encode_level_ctx(&cur, cw, ch, &mut out, ctx)?;
-            if level + 1 < levels {
-                let next = downsample_2x2(&cur, cw, ch, tuning.force_scalar);
-                cur = next.0;
-                cw = next.1;
-                ch = next.2;
-            }
-        }
+    let (w0, h0) = (width as usize, height as usize);
+    if w0 * h0 * 3 != rgb.len() {
+        bail!("RGB buffer length mismatch for {width}x{height}");
     }
+    encode_levels_parallel(rgb, w0, h0, usize::from(levels), &mut out, ctx);
     debug_assert_eq!(out.len(), ETC2_HEADER_BYTES + payload_len);
     Ok(out)
 }

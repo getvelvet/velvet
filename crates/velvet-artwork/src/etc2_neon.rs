@@ -156,54 +156,105 @@ impl Block {
     #[inline]
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn planar(&self) -> (Planar, i64) {
+        const WX: [i16; 8] = [-3, -1, 1, 3, -3, -1, 1, 3];
+        const WY: [i16; 8] = [-3, -3, -3, -3, -1, -1, -1, -1];
         const X: [i16; 8] = [0, 1, 2, 3, 0, 1, 2, 3];
         const Y: [i16; 8] = [0, 0, 0, 0, 1, 1, 1, 1];
-        // SAFETY: each array holds eight i16 lanes and NEON is enabled.
-        let (x, y) = unsafe { (vld1q_s16(X.as_ptr()), vld1q_s16(Y.as_ptr())) };
-        let wx = vsubq_s16(vshlq_n_s16::<1>(x), vdupq_n_s16(3));
-        let wy = vsubq_s16(vshlq_n_s16::<1>(y), vdupq_n_s16(3));
-        let mut endpoints = [[0; 3]; 3];
-        let mut error = 0;
-        for (c, p) in self.0.into_iter().enumerate() {
+        const QUANT: [u32; 4] = [63, 127, 63, 63];
+        const UP: [i32; 4] = [2, 1, 2, 2];
+        const DOWN: [i32; 4] = [-4, -6, -4, -4];
+        // SAFETY: each constant holds the lanes read, and NEON is enabled.
+        let (wx, wy, x, y, quant, up, down) = unsafe {
+            (
+                vld1q_s16(WX.as_ptr()),
+                vld1q_s16(WY.as_ptr()),
+                vld1q_s16(X.as_ptr()),
+                vld1q_s16(Y.as_ptr()),
+                vld1q_u32(QUANT.as_ptr()),
+                vld1q_s32(UP.as_ptr()),
+                vld1q_s32(DOWN.as_ptr()),
+            )
+        };
+        let wy_low = vaddq_s16(wy, vdupq_n_s16(4));
+        // Per channel: pixel sum and the centered x / y moments, as i16x8
+        // partials (every partial sum stays within +-8160).
+        let parts = self.0.map(|p| {
             let lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p)));
             let hi = vreinterpretq_s16_u16(vmovl_high_u8(p));
-            let dx = i32::from(vaddvq_s16(vmulq_s16(vaddq_s16(lo, hi), wx)));
-            let dy = i32::from(vaddvq_s16(vmlaq_s16(
-                vmulq_s16(lo, wy),
-                hi,
-                vaddq_s16(wy, vdupq_n_s16(4)),
-            )));
-            let origin = 5 * i32::from(vaddlvq_u8(p)) - 3 * (dx + dy);
-            let fit = [origin, origin + 8 * dx, origin + 8 * dy];
-            let expanded = std::array::from_fn(|i| {
-                let color = (fit[i] + 40) / 80;
-                let q = if c == 1 {
-                    super::quant_7(color)
-                } else {
-                    super::quant_6(color)
-                };
-                endpoints[i][c] = q;
-                let expanded = if c == 1 {
-                    super::extend_7to8(q)
-                } else {
-                    super::extend_6to8(q)
-                };
-                expanded as i16
-            });
-            let [o, h, v] = expanded;
-            let dy = v - o;
-            let start = vmlaq_n_s16(vmlaq_n_s16(vdupq_n_s16(4 * o + 2), x, h - o), y, dy);
-            let fitted = vcombine_u8(
-                vqshrun_n_s16::<2>(start),
-                vqshrun_n_s16::<2>(vaddq_s16(start, vdupq_n_s16(2 * dy))),
-            );
-            let lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(p), vget_low_u8(fitted)));
-            let hi = vreinterpretq_s16_u16(vsubl_high_u8(p, fitted));
-            let sum = vmlal_high_s16(vmull_s16(vget_low_s16(lo), vget_low_s16(lo)), lo, lo);
-            let sum = vmlal_high_s16(vmlal_s16(sum, vget_low_s16(hi), vget_low_s16(hi)), hi, hi);
-            error += [3, 5, 2][c] * vaddvq_s32(sum);
+            let sum = vaddq_s16(lo, hi);
+            (
+                sum,
+                vmulq_s16(sum, wx),
+                vmlaq_s16(vmulq_s16(lo, wy), hi, wy_low),
+            )
+        });
+        let [(sr, xr, yr), (sg, xg, yg), (sb, xb, yb)] = parts;
+        let zero = vdupq_n_s16(0);
+        let b1 = vpaddq_s16(vpaddq_s16(sr, sg), vpaddq_s16(sb, xr));
+        let b2 = vpaddq_s16(vpaddq_s16(xg, xb), vpaddq_s16(yr, yg));
+        let b3 = vpaddq_s16(vpaddq_s16(yb, zero), zero);
+        // [Sr, Sg, Sb, DXr, DXg, DXb, DYr, DYg] and [DYb, 0, ...]
+        let c1 = vpaddq_s16(b1, b2);
+        let c2 = vpaddq_s16(b3, zero);
+        let sum = vmovl_s16(vget_low_s16(c1));
+        let dx = vmovl_s16(vget_low_s16(vextq_s16::<3>(c1, c1)));
+        let dy = vmovl_s16(vget_low_s16(vextq_s16::<6>(c1, c2)));
+        // Endpoint numerators over 80 (see `try_planar_full`).
+        let origin = vmlsq_n_s32(vmulq_n_s32(sum, 5), vaddq_s32(dx, dy), 3);
+        let fits = [
+            origin,
+            vmlaq_n_s32(origin, dx, 8),
+            vmlaq_n_s32(origin, dy, 8),
+        ];
+        let quantized = fits.map(|n| {
+            // max(n + 40, 0) / 80 as (t / 16) / 5; t / 16 < 2^14 here.
+            let t = vreinterpretq_u32_s32(vmaxq_s32(vaddq_s32(n, vdupq_n_s32(40)), vdupq_n_s32(0)));
+            let color = vshrq_n_u32::<18>(vmulq_n_u32(vshrq_n_u32::<4>(t), 52_429));
+            let color = vminq_u32(color, vdupq_n_u32(255));
+            // (color * {63, 127} + 128) / 255, exact below 2^15.
+            let z = vmlaq_u32(vdupq_n_u32(128), color, quant);
+            vshrq_n_u32::<23>(vmulq_n_u32(z, 32_897))
+        });
+        let mut endpoints = [[0u32; 3]; 3];
+        for (dst, q) in endpoints.iter_mut().zip(quantized) {
+            let mut lanes = [0u32; 4];
+            // SAFETY: the array holds four u32 lanes.
+            unsafe { vst1q_u32(lanes.as_mut_ptr(), q) };
+            *dst = [lanes[0], lanes[1], lanes[2]];
         }
-        (endpoints, i64::from(error))
+        let [o, h, v] = quantized.map(|q| {
+            let e = vorrq_u32(vshlq_u32(q, up), vshlq_u32(q, down));
+            vmovn_s32(vreinterpretq_s32_u32(e))
+        });
+        let dh = vsub_s16(h, o);
+        let dv = vsub_s16(v, o);
+        let start = vadd_s16(vshl_n_s16::<2>(o), vdup_n_s16(2));
+        let y_low = vaddq_s16(y, vdupq_n_s16(2));
+        macro_rules! channel {
+            ($c:literal) => {{
+                let top = vmlaq_lane_s16::<$c>(
+                    vmlaq_lane_s16::<$c>(vdupq_lane_s16::<$c>(start), x, dh),
+                    y,
+                    dv,
+                );
+                let bottom = vmlaq_lane_s16::<$c>(
+                    vmlaq_lane_s16::<$c>(vdupq_lane_s16::<$c>(start), x, dh),
+                    y_low,
+                    dv,
+                );
+                let fitted = vcombine_u8(vqshrun_n_s16::<2>(top), vqshrun_n_s16::<2>(bottom));
+                let diff = vabdq_u8(self.0[$c], fitted);
+                let sq_lo = vmull_u8(vget_low_u8(diff), vget_low_u8(diff));
+                let sq_hi = vmull_high_u8(diff, diff);
+                vpadalq_u16(vpaddlq_u16(sq_lo), sq_hi)
+            }};
+        }
+        let total = vmlaq_n_u32(
+            vmlaq_n_u32(vshlq_n_u32::<1>(channel!(2)), channel!(0), 3),
+            channel!(1),
+            5,
+        );
+        (endpoints, i64::from(vaddvq_u32(total)))
     }
 
     #[inline]
@@ -262,23 +313,24 @@ impl Block {
         let distances = DISTANCE_TABLE.len();
         let h_forward = |i| (q0 > q1) == (i & 1usize != 0);
         let mut best = (limit, 0);
-        let mut consider = |rank, [a, b, c, d]: [&[Error; 2]; 4]| {
-            let lo = palette_min(a[0], b[0], c[0], d[0]);
-            let hi = palette_min(a[1], b[1], c[1], d[1]);
-            let err = i64::from(sum_error([
-                vaddq_s32(lo[0], hi[0]),
-                vaddq_s32(lo[1], hi[1]),
-            ]));
+        let mut consider = |rank, err: int32x4_t| {
             // The rank preserves scalar order on equal scores, including the incumbent.
-            best = best.min((err, rank));
+            best = best.min((i64::from(vaddvq_s32(err)), rank));
+        };
+        // Per pixel, every T palette holds both base colors or one base and
+        // its two offsets; factor the shared minimums out of the 4-way ones.
+        let near = pair_min(c0.error, c1.error);
+        let fold = |a: [Error; 2], b: [Error; 2]| {
+            let m = pair_min(a, b);
+            vaddq_s32(vaddq_s32(m[0][0], m[0][1]), vaddq_s32(m[1][0], m[1][1]))
         };
         for (i, distance) in DISTANCES.into_iter().enumerate() {
-            let [a, b] = c0.offsets(pixels, distance);
-            let [c, d] = c1.offsets(pixels, distance);
-            consider(1 + i, [&c0.error, &c, &c1.error, &d]);
-            consider(1 + distances + i, [&c1.error, &a, &c0.error, &b]);
+            let x0 = c0.offset_min(pixels, distance);
+            let x1 = c1.offset_min(pixels, distance);
+            consider(1 + i, fold(near, x1));
+            consider(1 + distances + i, fold(near, x0));
             if q0 != q1 {
-                consider(1 + 2 * distances + i, [&a, &b, &c, &d]);
+                consider(1 + 2 * distances + i, fold(x0, x1));
             }
         }
         let (error, rank) = best;
@@ -377,7 +429,18 @@ impl Split {
         let b = narrow_half(widen(self.0, true), b, unclipped, flip, true)?;
         Some((a.0, b.0, i64::from(a.1 + b.1), a.2 | b.2))
     }
+}
 
+impl Split {
+    /// Exact scorer for every table, clipped or not.
+    ///
+    /// With `d = p - base` and `wd = (3, 5, 2) * d`, a candidate whose
+    /// per-channel modifier after clamping is `m'` scores
+    /// `A + K - 2 m' . wd`, where `A = d . wd` is shared by every candidate and
+    /// `K = (3, 5, 2) . m'^2` is a per-candidate constant. Unclipped tables
+    /// have `m' = (m, m, m)`, so only the luma projection `l = sum(wd)` and
+    /// its magnitude are needed; clipped tables take the per-channel
+    /// multipliers from vector lanes.
     #[target_feature(enable = "neon")]
     fn subblock(
         &self,
@@ -386,75 +449,214 @@ impl Split {
         base: [i32; 3],
         tables: usize,
     ) -> (usize, i64, u32) {
-        let tables = &MODIFIER_TABLES[..tables];
         let pixels = widen(self.0, second);
+        let d = residual(pixels, base);
+        let wd = [
+            vmulq_n_s16(d[0], 3),
+            vmulq_n_s16(d[1], 5),
+            vshlq_n_s16::<1>(d[2]),
+        ];
+        let own = {
+            let lo = vmlal_s16(
+                vmlal_s16(
+                    vmull_s16(vget_low_s16(d[0]), vget_low_s16(wd[0])),
+                    vget_low_s16(d[1]),
+                    vget_low_s16(wd[1]),
+                ),
+                vget_low_s16(d[2]),
+                vget_low_s16(wd[2]),
+            );
+            let hi = vmlal_high_s16(
+                vmlal_high_s16(vmull_high_s16(d[0], wd[0]), d[1], wd[1]),
+                d[2],
+                wd[2],
+            );
+            vaddvq_s32(vaddq_s32(lo, hi))
+        };
+        let l = vaddq_s16(vaddq_s16(wd[0], wd[1]), wd[2]);
+        let abs = vabsq_s16(l);
+        let (abs_lo, abs_hi) = (vget_low_s16(abs), vget_high_s16(abs));
         let room = headroom(base);
-        let unclipped = TABLES[..tables.len()].partition_point(|t| t[1].delta <= room);
-        let mut best = (0, i32::MAX);
-        let mut masks = (vdupq_n_u16(0), vdupq_n_u16(0));
-        if unclipped > 0 {
-            let delta = residual(pixels, base);
-            let l = luma(delta);
-            let abs = vabsq_s16(l);
-            let min_l = i32::from(vminvq_s16(abs));
-            let max_l = i32::from(vmaxvq_s16(abs));
-            let abs = [vmovl_s16(vget_low_s16(abs)), vmovl_high_s16(abs)];
-            let base_error = sum_error(squared_error(delta));
+        let clip = Clip::new(base);
+        // (error << 3 | table): the minimum prefers the earlier table on ties.
+        let mut packed = i64::MAX;
+        macro_rules! table {
+            ($t:literal) => {
+                if $t < tables {
+                    const SMALL: i32 = MODIFIER_TABLES[$t][0];
+                    const LARGE: i32 = MODIFIER_TABLES[$t][1];
+                    let err = if LARGE <= room {
+                        let ks = vdupq_n_s32(10 * SMALL * SMALL);
+                        let kl = vdupq_n_s32(10 * LARGE * LARGE);
+                        let lo = vminq_s32(
+                            vmlal_n_s16(ks, abs_lo, (-2 * SMALL) as i16),
+                            vmlal_n_s16(kl, abs_lo, (-2 * LARGE) as i16),
+                        );
+                        let hi = vminq_s32(
+                            vmlal_n_s16(ks, abs_hi, (-2 * SMALL) as i16),
+                            vmlal_n_s16(kl, abs_hi, (-2 * LARGE) as i16),
+                        );
+                        vaddvq_s32(vaddq_s32(lo, hi))
+                    } else {
+                        let [a, b, c, e] = clip.candidates::<$t>(wd);
+                        sum_error(palette_min(a, b, c, e))
+                    };
+                    packed = packed.min(i64::from(err) << 3 | $t);
+                }
+            };
+        }
+        table!(0);
+        table!(1);
+        table!(2);
+        table!(3);
+        table!(4);
+        table!(5);
+        table!(6);
+        table!(7);
+        let best = (packed & 7) as usize;
+        let err = own + (packed >> 3) as i32;
+        let [a, b, c, e] = MODIFIER_TABLES[best].map(|m| {
+            // Per-channel clamped modifier: `K` and the `-2 m'` multipliers.
+            let mc = base.map(|v| (v + m).clamp(0, 255) - v);
+            let k = vdupq_n_s32(3 * mc[0] * mc[0] + 5 * mc[1] * mc[1] + 2 * mc[2] * mc[2]);
+            let [r, g, bl] = mc.map(|v| (-2 * v) as i16);
+            [
+                vmlal_n_s16(
+                    vmlal_n_s16(
+                        vmlal_n_s16(k, vget_low_s16(wd[0]), r),
+                        vget_low_s16(wd[1]),
+                        g,
+                    ),
+                    vget_low_s16(wd[2]),
+                    bl,
+                ),
+                vmlal_high_n_s16(
+                    vmlal_high_n_s16(vmlal_high_n_s16(k, wd[0], r), wd[1], g),
+                    wd[2],
+                    bl,
+                ),
+            ]
+        });
+        let (low, high) = palette_masks(a, b, c, e);
+        (best, i64::from(err), selectors(low, high, flip, second))
+    }
+}
 
-            // For |luma|/10 at or above a table's large modifier, every
-            // earlier table has a strictly worse adjustment for every pixel.
-            let start = TABLES[..unclipped].partition_point(|t| 10 * t[1].delta <= min_l);
-            let start = start.saturating_sub(1);
-            let mut wide = vdupq_n_u16(0);
-            for (cw, &[small, large, _, _]) in TABLES[..unclipped].iter().enumerate().skip(start) {
-                let a = abs.map(|l| small.project(l));
-                let b = abs.map(|l| large.project(l));
-                let err = base_error + sum_error([vminq_s32(a[0], b[0]), vminq_s32(a[1], b[1])]);
-                if err < best.1 {
-                    best = (cw, err);
-                    wide = join_masks(vcgtq_s32(a[0], b[0]), vcgtq_s32(a[1], b[1]));
-                }
-                // Once the small modifier reaches every |luma|/10, later
-                // unclipped tables can only move farther from the optimum.
-                if 10 * small.delta >= max_l {
-                    break;
-                }
+/// Clamped per-channel modifiers of every table, as `-2 m'` lanes, and the
+/// matching constants `K = (3, 5, 2) . m'^2`.
+struct Clip {
+    /// `[side][small/large][channel]`, side 0 for positive modifiers;
+    /// lane `t` is table `t`.
+    mult: [[[int16x8_t; 3]; 2]; 2],
+    /// `[side][small/large][half]`: lane `t % 4` of half `t / 4`.
+    k: [[[int32x4_t; 2]; 2]; 2],
+}
+
+/// `[small of tables 0..8]` and `[large of tables 0..8]` as u8 lanes.
+const SMALL_LARGE: [[u8; 8]; 2] = {
+    let mut out = [[0u8; 8]; 2];
+    let mut i = 0;
+    while i < 8 {
+        out[0][i] = MODIFIER_TABLES[i][0] as u8;
+        out[1][i] = MODIFIER_TABLES[i][1] as u8;
+        i += 1;
+    }
+    out
+};
+
+impl Clip {
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn new(base: [i32; 3]) -> Self {
+        // SAFETY: each constant row holds eight bytes.
+        let mags = SMALL_LARGE.map(|row| unsafe { vld1_u8(row.as_ptr()) });
+        let room = |side: usize, c: usize| {
+            let r = if side == 0 { 255 - base[c] } else { base[c] };
+            vdup_n_u8(r.clamp(0, 255) as u8)
+        };
+        let mut mult = [[[vdupq_n_s16(0); 3]; 2]; 2];
+        let mut k = [[[vdupq_n_s32(0); 2]; 2]; 2];
+        for side in 0..2 {
+            for class in 0..2 {
+                // |m'| per channel.
+                let m: [int16x8_t; 3] = std::array::from_fn(|c| {
+                    vreinterpretq_s16_u16(vmovl_u8(vmin_u8(mags[class], room(side, c))))
+                });
+                let sq: [[int32x4_t; 2]; 3] = std::array::from_fn(|c| {
+                    [
+                        vmull_s16(vget_low_s16(m[c]), vget_low_s16(m[c])),
+                        vmull_high_s16(m[c], m[c]),
+                    ]
+                });
+                k[side][class] = std::array::from_fn(|h| {
+                    vmlaq_n_s32(
+                        vmlaq_n_s32(vshlq_n_s32::<1>(sq[2][h]), sq[0][h], 3),
+                        sq[1][h],
+                        5,
+                    )
+                });
+                // -2 m' is -2 |m'| on the positive side and +2 |m'| below.
+                mult[side][class] = m.map(|v| {
+                    let twice = vshlq_n_s16::<1>(v);
+                    if side == 0 { vnegq_s16(twice) } else { twice }
+                });
             }
-            masks = (wide, vcltzq_s16(l));
         }
-        // Neither bound applies to clipped palettes. For four or more
-        // remaining tables, score one table per lane and recover the
-        // selectors only if a clipped table wins.
-        if tables.len() - unclipped >= 4 {
-            let pixel_energy = sum_error(squared_error(pixels));
-            for first in (unclipped..tables.len()).step_by(4) {
-                let scores = score_four_tables(pixels, base, first);
-                for (lane, score) in scores.into_iter().take(tables.len() - first).enumerate() {
-                    let error = pixel_energy + score;
-                    if error < best.1 {
-                        best = (first + lane, error);
-                    }
+        Self { mult, k }
+    }
+
+    /// Per-pixel `K - 2 m' . wd` (the error less `A`) for table `T`'s four
+    /// selectors, in selector order `[+small, +large, -small, -large]`.
+    #[inline(always)]
+    fn candidates<const T: usize>(&self, wd: Rgb) -> [Error; 4] {
+        // SAFETY: only reached from NEON-enabled callers.
+        unsafe {
+            let one = |side: usize, class: usize| -> Error {
+                let mult = &self.mult[side][class];
+                let kv = self.k[side][class][T / 4];
+                let k = match T % 4 {
+                    0 => vdupq_laneq_s32::<0>(kv),
+                    1 => vdupq_laneq_s32::<1>(kv),
+                    2 => vdupq_laneq_s32::<2>(kv),
+                    _ => vdupq_laneq_s32::<3>(kv),
+                };
+                macro_rules! lanes {
+                    ($l:literal) => {
+                        [
+                            vmlal_laneq_s16::<$l>(
+                                vmlal_laneq_s16::<$l>(
+                                    vmlal_laneq_s16::<$l>(k, vget_low_s16(wd[0]), mult[0]),
+                                    vget_low_s16(wd[1]),
+                                    mult[1],
+                                ),
+                                vget_low_s16(wd[2]),
+                                mult[2],
+                            ),
+                            vmlal_high_laneq_s16::<$l>(
+                                vmlal_high_laneq_s16::<$l>(
+                                    vmlal_high_laneq_s16::<$l>(k, wd[0], mult[0]),
+                                    wd[1],
+                                    mult[1],
+                                ),
+                                wd[2],
+                                mult[2],
+                            ),
+                        ]
+                    };
                 }
-            }
-            if best.0 >= unclipped {
-                let [a, b, c, d] = palette_errors(pixels, base, tables[best.0]);
-                masks = palette_masks(a, b, c, d);
-            }
-        } else {
-            for (cw, modifiers) in tables.iter().enumerate().skip(unclipped) {
-                let [a, b, c, d] = palette_errors(pixels, base, *modifiers);
-                let err = sum_error(palette_min(a, b, c, d));
-                if err < best.1 {
-                    best = (cw, err);
-                    masks = palette_masks(a, b, c, d);
+                match T {
+                    0 => lanes!(0),
+                    1 => lanes!(1),
+                    2 => lanes!(2),
+                    3 => lanes!(3),
+                    4 => lanes!(4),
+                    5 => lanes!(5),
+                    6 => lanes!(6),
+                    _ => lanes!(7),
                 }
-            }
+            };
+            [one(0, 0), one(0, 1), one(1, 0), one(1, 1)]
         }
-        (
-            best.0,
-            i64::from(best.1),
-            selectors(masks.0, masks.1, flip, second),
-        )
     }
 }
 
@@ -477,79 +679,6 @@ pub(super) unsafe fn subblock(
     tables: usize,
 ) -> (usize, i64, u32) {
     split.subblock(flip, second, base, tables)
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
-fn palette_errors(pixels: Rgb, base: [i32; 3], modifiers: [i32; 4]) -> [Error; 4] {
-    modifiers.map(|m| squared_error(residual(pixels, base.map(|v| (v + m).clamp(0, 255)))))
-}
-
-// The last load can cross the end of the valid table range. The extra
-// entries pad the load and are never considered as candidates.
-const MODIFIER_COLUMNS: [[i16; MODIFIER_TABLES.len() + 3]; 4] = {
-    let mut columns = [[0; MODIFIER_TABLES.len() + 3]; 4];
-    let mut i = 0;
-    while i < MODIFIER_TABLES.len() {
-        let [a, b, c, d] = MODIFIER_TABLES[i];
-        columns[0][i] = a as i16;
-        columns[1][i] = b as i16;
-        columns[2][i] = c as i16;
-        columns[3][i] = d as i16;
-        i += 1;
-    }
-    columns
-};
-
-/// Score weighted palette error with the shared squared pixel term omitted.
-/// Each lane scores a table across all eight pixels.
-#[target_feature(enable = "neon")]
-fn score_four_tables(pixels: Rgb, base: [i32; 3], first: usize) -> [i32; 4] {
-    let zero = vdup_n_s16(0);
-    let max = vdup_n_s16(255);
-    let colors = MODIFIER_COLUMNS.each_ref().map(|column| {
-        let lanes = column[first..].first_chunk::<4>().unwrap();
-        // SAFETY: the array holds four i16 lanes.
-        let offset = unsafe { vld1_s16(lanes.as_ptr()) };
-        let [r, g, b] =
-            base.map(|c| vmax_s16(zero, vmin_s16(max, vadd_s16(vdup_n_s16(c as i16), offset))));
-        let energy = vmlal_s16(
-            vmlal_s16(vmull_s16(r, vmul_n_s16(r, 3)), g, vmul_n_s16(g, 5)),
-            b,
-            vshl_n_s16::<1>(b),
-        );
-        (r, g, b, energy)
-    });
-    let [r, g, b] = pixels;
-    let weighted = [vmulq_n_s16(r, 6), vmulq_n_s16(g, 10), vshlq_n_s16::<2>(b)];
-    let mut sums = vdupq_n_s32(0);
-    for half in [
-        weighted.map(|v| vget_low_s16(v)),
-        weighted.map(|v| vget_high_s16(v)),
-    ] {
-        // Lane indices are instruction immediates. Apply the weighted dot
-        // product for each pixel against all four palettes in parallel.
-        macro_rules! score_pixel {
-            ($i:literal) => {{
-                let [a, b, c, d] = colors.map(|(r, g, b, energy)| {
-                    vmlsl_lane_s16::<$i>(
-                        vmlsl_lane_s16::<$i>(vmlsl_lane_s16::<$i>(energy, r, half[0]), g, half[1]),
-                        b,
-                        half[2],
-                    )
-                });
-                sums = vaddq_s32(sums, vminq_s32(vminq_s32(a, b), vminq_s32(c, d)));
-            }};
-        }
-        score_pixel!(0);
-        score_pixel!(1);
-        score_pixel!(2);
-        score_pixel!(3);
-    }
-    let mut scores = [0; 4];
-    // SAFETY: the array holds four i32 lanes.
-    unsafe { vst1q_s32(scores.as_mut_ptr(), sums) };
-    scores
 }
 
 #[inline]
@@ -619,6 +748,12 @@ fn narrow_half(
 
 #[inline]
 #[target_feature(enable = "neon")]
+fn pair_min(a: [Error; 2], b: [Error; 2]) -> [Error; 2] {
+    std::array::from_fn(|i| std::array::from_fn(|j| vminq_s32(a[i][j], b[i][j])))
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
 fn palette_min(a: Error, b: Error, c: Error, d: Error) -> Error {
     std::array::from_fn(|i| vminq_s32(vminq_s32(a[i], b[i]), vminq_s32(c[i], d[i])))
 }
@@ -647,12 +782,6 @@ impl Modifier {
             slope: 2 * delta,
             bias: 10 * delta * delta,
         }
-    }
-
-    #[inline]
-    #[target_feature(enable = "neon")]
-    fn project(self, luma: int32x4_t) -> int32x4_t {
-        vmlsq_n_s32(vdupq_n_s32(self.bias), luma, self.slope)
     }
 
     #[inline]
@@ -701,15 +830,43 @@ impl Endpoint {
     #[target_feature(enable = "neon")]
     fn new(pixels: [Rgb; 2], color: [i32; 3]) -> Self {
         let delta = pixels.map(|p| residual(p, color));
+        let luma = delta.map(|p| {
+            let l = luma(p);
+            [vmovl_s16(vget_low_s16(l)), vmovl_high_s16(l)]
+        });
         Self {
             color,
             error: delta.map(|p| squared_error(p)),
-            luma: delta.map(|p| {
-                let l = luma(p);
-                [vmovl_s16(vget_low_s16(l)), vmovl_high_s16(l)]
-            }),
+            luma,
             up: 255 - color.into_iter().max().unwrap(),
             down: color.into_iter().min().unwrap(),
+        }
+    }
+
+    /// Per-pixel `min(e(c + d), e(c - d))`.
+    #[inline(always)]
+    fn offset_min(&self, pixels: [Rgb; 2], distance: Modifier) -> [Error; 2] {
+        if distance.delta <= self.up.min(self.down) {
+            // e(c +- d) = e(c) -+ 2*d*l + 10*d², so the closer one uses |l|.
+            // SAFETY: this module requires NEON.
+            unsafe {
+                let bias = vdupq_n_s32(distance.bias);
+                std::array::from_fn(|i| {
+                    std::array::from_fn(|j| {
+                        vmlsq_n_s32(
+                            vaddq_s32(self.error[i][j], bias),
+                            vabsq_s32(self.luma[i][j]),
+                            distance.slope,
+                        )
+                    })
+                })
+            }
+        } else {
+            // SAFETY: this module requires NEON.
+            unsafe {
+                let [a, b] = self.offsets(pixels, distance);
+                pair_min(a, b)
+            }
         }
     }
 
