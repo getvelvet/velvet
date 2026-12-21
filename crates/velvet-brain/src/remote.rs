@@ -1028,6 +1028,21 @@ impl RemoteHub {
         }
     }
 
+    /// Community reviews opt-in changed: notify connected screens.
+    pub fn broadcast_reception_prefs(&self, prefs: &velvet_proto::ReceptionPrefs) {
+        if self.connection_count() != 0 {
+            self.broadcast_raw(crate::reception::prefs_message(prefs));
+        }
+    }
+
+    /// Bring a (re)connecting remote up to date with the community reviews flag
+    /// once the household has set it.
+    pub fn send_reception_prefs(&self, connection_id: Uuid, prefs: &velvet_proto::ReceptionPrefs) {
+        if prefs.rev > 0 {
+            self.send_to_connection(connection_id, crate::reception::prefs_message(prefs));
+        }
+    }
+
     /// Bring one (re)connecting screen up to date with the household's
     /// preferences.
     pub fn send_household_prefs(&self, connection_id: Uuid, prefs: &velvet_proto::HouseholdPrefs) {

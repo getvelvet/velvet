@@ -86,6 +86,8 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/series/{tmdb_id}/season/{season}` | `GET` | `SeasonEpisodesResponse`: episode list + watch progress for a specific season (`0` for specials) |
 | `/api/v1/search?q=...&kind=...` | `GET` | `Vec<MediaItem>`: instant search across TMDb and the warm cache |
 | `/api/v1/media/{id}` | `GET` | Full `MediaItem` detail |
+| `/api/v1/media/{id}/reception` | `GET` | `MediaReceptionResponse`: BYOK MDBList multi-source score ledger + opt-in Trakt/TMDb/AniList reviews (see [Title Reception](RECEPTION.md)) |
+| `/api/v1/reception/settings` | `GET`/`POST` | Read or toggle the household opt-in flag (`reviews_enabled`, off by default) and broadcast `reception_prefs` over `/ws/remote` |
 | `/api/v1/streams/resolve` | `POST` | `StreamResolveRequest` → `StreamResolveResponse` (parallel MoonBit + custom Stremio addon scrape + Debrid cache check + Goose optical-aware rank + auto-play pick) |
 | `/api/v1/streams/play` | `POST` | Resolve a chosen hash through a debrid plugin or an addon ticket through the host. Eligible LAN peers can get a `lan_stream_url` for direct media with optional read-ahead. An addon serving its own seekable video returns a Brain media URL and a playback lease. |
 | `/api/v1/addons/media/{relay_id}` | `GET`, `HEAD` | Serve a relayed video or one byte range with a per-play grant. The player releases its lease through `/api/v1/streams/release`. Stopping one viewer leaves other viewers' grants intact. |

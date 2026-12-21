@@ -20,6 +20,9 @@ pub use watch::*;
 pub mod connections;
 pub use connections::*;
 
+pub mod reception;
+pub use reception::*;
+
 /// Canonical media type across Velvet brain, plugins, TV client, and web remote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

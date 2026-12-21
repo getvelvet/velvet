@@ -1475,6 +1475,7 @@
       loadHousehold();
       loadPlaybackPrefs();
       loadWrestling();
+      loadReceptionPrefs();
       render();
     });
 
@@ -1698,6 +1699,10 @@
     if (event.type === "wrestling_prefs") {
       // The household turned the opt-in Wrestling section on or off (TV, another phone, or us).
       applyWrestling(wrestlingPrefsFrom(event));
+      return;
+    }
+    if (event.type === "reception_prefs") {
+      applyReceptionPrefs(receptionPrefsFrom(event));
       return;
     }
     if (event.type === "household_prefs") {
@@ -3498,8 +3503,11 @@
   const HOUSEHOLD_PREFS_PATH = "/api/v1/household/prefs";
   const WRESTLING_SETTINGS_PATH = "/api/v1/wrestling/settings";
   const WRESTLING_DISCOVERY_PATH = "/api/v1/wrestling/discovery";
+  const RECEPTION_SETTINGS_PATH = "/api/v1/reception/settings";
   /** The opt-in Wrestling flag as the brain last told us (`known` once it answered at all). */
   const wrestling = { enabled: false, rev: 0, known: false, pending: false, gen: 0 };
+  /** The opt-in Community Reviews flag as the brain last told us (`known` once it answered at all). */
+  const reception = { reviewsEnabled: false, rev: 0, known: false, pending: false };
   // Lights out lives between 5 PM and 4 AM, in minutes after midnight (Midnight is 0).
   const LIGHTS_OUT_FROM_MINS = 17 * 60;
   const LIGHTS_OUT_TO_MINS = 4 * 60;
@@ -4484,7 +4492,13 @@
   function renderTitleHeader(title) {
     setText($("title-heading"), title.title);
     setText($("title-kicker"), KIND_LABEL[title.kind] || "");
-    setText($("title-meta"), [title.year, formatRuntime(title.runtime), title.genres.join(", ") || null, titleScore(title, true)].filter(Boolean).join(" · "));
+    const hasLedger = Boolean(detail.reception?.scores?.items?.length);
+    setText(
+      $("title-meta"),
+      [title.year, formatRuntime(title.runtime), title.genres.join(", ") || null, hasLedger ? null : titleScore(title, true)]
+        .filter(Boolean)
+        .join(" · "),
+    );
     const overview = $("title-overview");
     setText(overview, title.overview);
     overview.hidden = !title.overview;
@@ -4554,6 +4568,7 @@
     detail.seasonAbort?.abort();
     if ($("resume-sheet").open) $("resume-sheet").close();
     if ($("prints-sheet").open) $("prints-sheet").close();
+    if ($("reviews-sheet")?.open) $("reviews-sheet").close();
     invalidatePrints();
     clearSent($("title-play"));
     const abort = new AbortController();
@@ -4562,6 +4577,10 @@
       abort,
       title,
       item: null,
+      reception: null,
+      receptionLoading: false,
+      revealedSpoilers: new Set(),
+      reviewsTab: "full",
       mode: title.kind === "movie" ? "movie" : title.kind === "anime" ? "work" : "series",
       seasons: [],
       seasonKey: null,
@@ -4607,8 +4626,10 @@
     setText($("episodes-status"), title.kind === "movie" ? "" : "Gathering episodes…");
     updatePrintsTarget();
     renderTitleConnections([]);
+    renderTitleReception();
     renderTitleWorkControls();
     $("title-radar").open = false;
+    if ($("title-reviews-fold")) $("title-reviews-fold").open = false;
     const existingRadar = canUseRadar() ? radarEntry(mediaId, detail.hint.workId || title.workId) : null;
     let acknowledgedWithServer = false;
     if (isRadarArrival(existingRadar)) {
@@ -4624,6 +4645,7 @@
     delete body.dataset.scrolled;
     loadTitleDetail(gen, abort.signal);
     loadTitleConnections(gen, abort.signal);
+    loadTitleReception(gen, abort.signal);
   }
 
   function renderTitleExtraActions(title) {
@@ -4841,6 +4863,526 @@
       renderTitleConnections(connectionChips(list));
     } catch { /* no strip is the honest answer when the graph can't say */ }
   }
+
+  /* ---------- Title Reception: MDBList Score Ledger & Two-Tier Reviews ---------- */
+
+  const SCORE_META = {
+    rt_critics: { short: "RT", full: "Rotten Tomatoes · Critics" },
+    metacritic: { short: "MC", full: "Metacritic · Metascore" },
+    ebert: { short: "Ebert", full: "Roger Ebert" },
+    imdb: { short: "IMDb", full: "IMDb · Audience" },
+    rt_audience: { short: "RT", full: "Rotten Tomatoes · Audience" },
+    letterboxd: { short: "LB", full: "Letterboxd · Community" },
+    trakt: { short: "Trakt", full: "Trakt · Audience" },
+    mal: { short: "MAL", full: "MyAnimeList · Community" },
+  };
+  const REVIEW_SOURCE_LABEL = { trakt: "Trakt", tmdb: "TMDb", anilist: "AniList" };
+  const SPOILER_HOLD_MS = 500;
+  const SPOILER_MOVE_SLOP = 8;
+
+  function formatCompactCount(n) {
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1).replace(/\.0$/, "")}K`;
+    return String(Math.round(n));
+  }
+
+  function formatScoreParts(item) {
+    const v = Number(item?.value);
+    if (!Number.isFinite(v)) return { num: "", unit: "" };
+    switch (item.scale) {
+      case "percent": return { num: String(Math.round(v)), unit: "%" };
+      case "out_of_100": return { num: String(Math.round(v)), unit: "/100" };
+      case "out_of_10": return { num: v.toFixed(1), unit: "/10" };
+      case "out_of_5": return { num: v.toFixed(1), unit: "/5" };
+      case "out_of_4": return { num: v.toFixed(1).replace(/\.0$/, ""), unit: "/4" };
+      default: return { num: String(v), unit: "" };
+    }
+  }
+
+  function formatAge(iso) {
+    if (!iso) return "";
+    const ms = Date.now() - Date.parse(iso);
+    if (!Number.isFinite(ms) || ms < 0) return "just now";
+    const mins = Math.floor(ms / 60_000);
+    if (mins < 2) return "just now";
+    if (mins < 60) return `${mins}m ago`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours}h ago`;
+    return `${Math.floor(hours / 24)}d ago`;
+  }
+
+  async function loadTitleReception(gen, signal, { refresh = false } = {}) {
+    const mediaId = detail.title?.mediaId;
+    if (!mediaId) return;
+    detail.receptionLoading = true;
+    try {
+      const suffix = refresh ? "?refresh=1" : "";
+      const data = await getJson(`/api/v1/media/${encodeURIComponent(mediaId)}/reception${suffix}`, signal);
+      if (gen !== detail.gen) return;
+      detail.receptionLoading = false;
+      detail.reception = data && typeof data === "object" ? data : null;
+      if (detail.title) renderTitleHeader(detail.title);
+      renderTitleReception();
+      if ($("reviews-sheet")?.open) renderReviewsSheet();
+    } catch {
+      if (gen !== detail.gen || signal?.aborted) return;
+      detail.receptionLoading = false;
+      renderTitleReception();
+    }
+  }
+
+  function buildScoreTier(label, items) {
+    const row = [element("span", "score-tier-label", label)];
+    for (const item of items) {
+      const meta = SCORE_META[item.source] || { short: item.source, full: item.source };
+      const { num, unit } = formatScoreParts(item);
+      const cell = element("span", "score-cell");
+      if (item.thin) cell.dataset.thin = "true";
+      const val = element("span", "score-val", num);
+      if (unit) val.append(element("small", "", unit));
+      cell.append(val, element("span", "score-src", meta.short));
+      row.push(cell);
+    }
+    return row;
+  }
+
+  function renderScoreStrip(scores) {
+    const wrap = $("title-scores-wrap");
+    const strip = $("title-scores");
+    const criticsEl = $("title-scores-critics");
+    const audienceEl = $("title-scores-audience");
+    const provEl = $("title-scores-prov");
+    const countsEl = $("title-scores-counts");
+    if (!wrap || !strip || !criticsEl || !audienceEl || !provEl || !countsEl) return;
+
+    const items = Array.isArray(scores?.items) ? scores.items : [];
+    if (!items.length) {
+      wrap.hidden = true;
+      strip.setAttribute("aria-expanded", "false");
+      countsEl.hidden = true;
+      countsEl.replaceChildren();
+      return;
+    }
+
+    const critics = items.filter((s) => s.tier === "critics");
+    const audience = items.filter((s) => s.tier === "audience");
+    criticsEl.hidden = critics.length === 0;
+    criticsEl.replaceChildren(...(critics.length ? buildScoreTier("Critics", critics) : []));
+    audienceEl.hidden = audience.length === 0;
+    audienceEl.replaceChildren(...(audience.length ? buildScoreTier("Audience", audience) : []));
+
+    const age = formatAge(scores.observed_at);
+    const prefix = scores.stale ? "cached" : "via MDBList";
+    setText(provEl, age ? `${prefix} · ${age}` : prefix);
+
+    const countRows = items.map((item) => {
+      const meta = SCORE_META[item.source] || { short: item.source, full: item.source };
+      const { num, unit } = formatScoreParts(item);
+      const row = element("div", "score-count-row");
+      const left = element("span", "");
+      left.append(document.createTextNode(meta.full));
+      if (item.source === "ebert") {
+        left.append(document.createTextNode(" · "), element("span", "score-count-thin", "single critic"));
+      } else if (item.votes) {
+        const formatted = formatCompactCount(item.votes);
+        if (item.thin) {
+          left.append(document.createTextNode(" · "), element("span", "score-count-thin", `early · ${formatted}`));
+        } else {
+          left.append(document.createTextNode(` (${formatted})`));
+        }
+      }
+      row.append(left, element("span", "score-count-val", `${num}${unit}`));
+      return row;
+    });
+    countsEl.replaceChildren(...countRows);
+    wrap.hidden = false;
+  }
+
+  function renderSegmentedText(container, review) {
+    const segs = Array.isArray(review.segments) && review.segments.length ? review.segments : null;
+    if (!segs) {
+      container.textContent = review.body || "";
+      return;
+    }
+    container.replaceChildren();
+    segs.forEach((seg, idx) => {
+      if (seg.kind === "spoiler") {
+        const key = `${review.id}:seg:${idx}`;
+        if (detail.revealedSpoilers?.has(key)) {
+          container.append(document.createTextNode(seg.text || ""));
+          return;
+        }
+        const chip = element("button", "inline-spoiler-chip", "Spoiler · tap");
+        chip.type = "button";
+        chip.setAttribute("aria-label", "Reveal inline spoiler");
+        chip.dataset.noDrag = "true";
+        chip.addEventListener("click", () => {
+          haptic();
+          detail.revealedSpoilers.add(key);
+          renderSegmentedText(container, review);
+        });
+        container.append(chip);
+      } else {
+        container.append(document.createTextNode(seg.text || ""));
+      }
+    });
+  }
+
+  function buildReviewByline(review, { showFullLink = false } = {}) {
+    const by = element("p", "review-byline");
+    by.append(element("span", "review-author", review.author || "Member"));
+    const srcLabel = REVIEW_SOURCE_LABEL[review.source] || review.source || "";
+    if (review.spoiler_checked === false) {
+      by.append(element("span", "review-unflagged", `${srcLabel} · Not spoiler-checked`));
+    } else if (srcLabel) {
+      by.append(element("span", "", srcLabel));
+    }
+    if (Number.isFinite(review.likes) && review.likes > 0) {
+      by.append(element("span", "", `♥ ${formatCompactCount(review.likes)}`));
+    }
+    if (showFullLink && review.related_full_id) {
+      const link = element("button", "review-full-link", "Full review");
+      link.type = "button";
+      link.addEventListener("click", () => {
+        haptic();
+        openReviewsSheet("full", review.related_full_id);
+      });
+      by.append(link);
+    }
+    if (Number.isFinite(review.rating) && review.rating > 0) {
+      const { num, unit } = formatScoreParts({ value: review.rating, scale: review.rating_scale || "out_of_10" });
+      by.append(element("span", "review-rating", `${num}${unit}`));
+    }
+    return by;
+  }
+
+  function buildSpoilerCurtain(review, onReveal) {
+    const btn = element("button", "spoiler-curtain");
+    btn.type = "button";
+    btn.dataset.noDrag = "true";
+    btn.dataset.reviewId = review.id;
+    const words = positiveInt(review.word_count);
+    const wordNote = words ? `Hold 0.5s to reveal · ${words} words` : "Hold 0.5s to reveal";
+    btn.setAttribute("aria-label", `Spoiler covered${words ? `, ${words} words` : ""}. Hold to reveal, or press Enter.`);
+    const copy = element("span", "spoiler-curtain-copy");
+    copy.append(element("strong", "", "Spoiler covered"), element("span", "", wordNote));
+    btn.append(svgIcon("i-eye-off"), copy);
+
+    let timer = null;
+    let startX = 0;
+    let startY = 0;
+    const cancel = () => {
+      delete btn.dataset.holding;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const commit = () => {
+      cancel();
+      haptic();
+      detail.revealedSpoilers.add(review.id);
+      onReveal();
+    };
+    btn.addEventListener("pointerdown", (event) => {
+      if (event.button && event.button !== 0) return;
+      startX = event.clientX || 0;
+      startY = event.clientY || 0;
+      btn.dataset.holding = "true";
+      timer = setTimeout(commit, SPOILER_HOLD_MS);
+    });
+    btn.addEventListener("pointermove", (event) => {
+      if (timer === null) return;
+      if (Math.abs((event.clientX || 0) - startX) > SPOILER_MOVE_SLOP || Math.abs((event.clientY || 0) - startY) > SPOILER_MOVE_SLOP) {
+        cancel();
+      }
+    });
+    btn.addEventListener("pointerup", cancel);
+    btn.addEventListener("pointerleave", cancel);
+    btn.addEventListener("pointercancel", cancel);
+    btn.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        commit();
+      }
+    });
+    return btn;
+  }
+
+  function buildReviewArticle(review, { clampLines = true, showFullLink = false, onRefresh } = {}) {
+    const art = element("article", "review-item");
+    art.dataset.reviewId = review.id;
+    const revealed = !review.spoiler || detail.revealedSpoilers?.has(review.id);
+
+    if (!revealed) {
+      // Spoiler text is deliberately absent from the DOM and accessibility tree until revealed.
+      art.append(
+        buildSpoilerCurtain(review, () => {
+          if (onRefresh) onRefresh();
+        }),
+        buildReviewByline(review, { showFullLink }),
+      );
+      return art;
+    }
+
+    const body = element("p", "review-body");
+    const longEnough = clampLines && (review.body || "").length > (review.tier === "full_review" ? 280 : 190);
+    if (longEnough) body.dataset.clamped = "true";
+    renderSegmentedText(body, review);
+    art.append(body);
+
+    if (longEnough) {
+      const more = element("button", "review-expand", "Read more");
+      more.type = "button";
+      more.addEventListener("click", () => {
+        const clamped = body.dataset.clamped === "true";
+        body.dataset.clamped = clamped ? "false" : "true";
+        more.textContent = clamped ? "Show less" : "Read more";
+      });
+      art.append(more);
+    }
+
+    if (review.spoiler) {
+      const hide = element("button", "review-expand", "Cover again");
+      hide.type = "button";
+      hide.addEventListener("click", () => {
+        haptic();
+        detail.revealedSpoilers.delete(review.id);
+        if (onRefresh) onRefresh();
+      });
+      art.append(hide);
+    }
+
+    art.append(buildReviewByline(review, { showFullLink }));
+    return art;
+  }
+
+  function summarizeFullDoor(fullReviews) {
+    const counts = new Map();
+    let spoilers = 0;
+    for (const r of fullReviews) {
+      const label = REVIEW_SOURCE_LABEL[r.source] || r.source;
+      counts.set(label, (counts.get(label) || 0) + 1);
+      if (r.spoiler) spoilers++;
+    }
+    const parts = [...counts.entries()].map(([name, n]) => `${name} ${n}`);
+    if (spoilers > 0) parts.push(`${spoilers} ${spoilers === 1 ? "spoiler" : "spoilers"} covered`);
+    return parts.join(" · ");
+  }
+
+  function renderTitleReception() {
+    const data = detail.reception;
+    renderScoreStrip(data?.scores_configured ? data.scores : null);
+
+    const inlineSection = $("title-reviews");
+    const fold = $("title-reviews-fold");
+    const foldSummary = $("title-reviews-fold-summary");
+    const foldBody = $("title-reviews-fold-body");
+    const takesHead = $("title-takes-head");
+    const takesList = $("title-takes-list");
+    const sourcesEl = $("title-reviews-sources");
+    const door = $("title-reviews-door");
+    const doorLabel = $("title-reviews-door-label");
+    const doorSub = $("title-reviews-door-sub");
+    const statusEl = $("title-reviews-status");
+    const retryBtn = $("title-reviews-retry");
+    if (!inlineSection || !fold) return;
+
+    const reviewsOn = Boolean(data ? data.reviews_enabled : reception.reviewsEnabled);
+    if (!reviewsOn || !data) {
+      inlineSection.hidden = true;
+      fold.hidden = true;
+      takesList?.replaceChildren();
+      foldBody?.replaceChildren();
+      return;
+    }
+
+    const rev = data.reviews;
+    const quickTakes = Array.isArray(rev?.quick_takes) ? rev.quick_takes : [];
+    const fullReviews = Array.isArray(rev?.full_reviews) ? rev.full_reviews : [];
+    const hasError = Boolean(data.reviews_error && !rev);
+    const hasAny = quickTakes.length > 0 || fullReviews.length > 0;
+    const isSeries = detail.title && detail.title.kind !== "movie";
+
+    if (!hasAny && !hasError) {
+      inlineSection.hidden = true;
+      fold.hidden = true;
+      return;
+    }
+
+    const sourceNames = (rev?.sources || []).map((s) => REVIEW_SOURCE_LABEL[s] || s);
+
+    if (isSeries) {
+      inlineSection.hidden = true;
+      fold.hidden = false;
+      const summaryParts = [];
+      if (quickTakes.length) summaryParts.push(`${quickTakes.length} ${quickTakes.length === 1 ? "take" : "takes"}`);
+      if (fullReviews.length) summaryParts.push(`${fullReviews.length} full`);
+      setText(foldSummary, hasError ? "Unavailable" : summaryParts.join(" · "));
+
+      const nodes = [];
+      if (hasError) {
+        nodes.push(element("p", "profile-help", data.reviews_error));
+        const retry = element("button", "text-button", "Try again");
+        retry.type = "button";
+        retry.addEventListener("click", () => {
+          haptic();
+          loadTitleReception(detail.gen, detail.abort?.signal, { refresh: true });
+        });
+        nodes.push(retry);
+      } else {
+        for (const item of quickTakes.slice(0, 2)) {
+          nodes.push(buildReviewArticle(item, { showFullLink: true, onRefresh: renderTitleReception }));
+        }
+        if (fullReviews.length > 0) {
+          const btn = element("button", "reviews-door");
+          btn.type = "button";
+          const copy = element("span", "reviews-door-copy");
+          copy.append(
+            element("strong", "", `Read ${fullReviews.length} full ${fullReviews.length === 1 ? "review" : "reviews"}`),
+            element("span", "", summarizeFullDoor(fullReviews)),
+          );
+          btn.append(copy, svgIcon("i-right"));
+          btn.addEventListener("click", () => {
+            haptic();
+            openReviewsSheet("full");
+          });
+          nodes.push(btn);
+        }
+      }
+      foldBody.replaceChildren(...nodes);
+      return;
+    }
+
+    // Film layout: inline 2 Quick Takes + Tier 2 full-reviews door.
+    fold.hidden = true;
+    inlineSection.hidden = false;
+    setText(sourcesEl, sourceNames.join(" · "));
+
+    if (hasError) {
+      takesHead.hidden = true;
+      takesList.replaceChildren();
+      door.hidden = true;
+      setText(statusEl, data.reviews_error);
+      statusEl.hidden = false;
+      retryBtn.hidden = false;
+      return;
+    }
+
+    statusEl.hidden = true;
+    retryBtn.hidden = true;
+    takesHead.hidden = quickTakes.length === 0;
+    takesList.replaceChildren(
+      ...quickTakes.slice(0, 2).map((item) =>
+        buildReviewArticle(item, { showFullLink: true, onRefresh: renderTitleReception }),
+      ),
+    );
+    if (fullReviews.length > 0) {
+      setText(doorLabel, `Read ${fullReviews.length} full ${fullReviews.length === 1 ? "review" : "reviews"}`);
+      setText(doorSub, summarizeFullDoor(fullReviews));
+      door.hidden = false;
+    } else if (quickTakes.length > 2) {
+      setText(doorLabel, `Read all ${quickTakes.length} quick takes`);
+      setText(doorSub, sourceNames.join(" · "));
+      door.hidden = false;
+    } else {
+      door.hidden = true;
+    }
+  }
+
+  function openReviewsSheet(tab = "full", focusReviewId = null) {
+    const rev = detail.reception?.reviews;
+    if (!rev) return;
+    const hasFull = (rev.full_reviews || []).length > 0;
+    const hasTakes = (rev.quick_takes || []).length > 0;
+    detail.reviewsTab = tab === "takes" && hasTakes ? "takes" : hasFull ? "full" : "takes";
+    renderReviewsSheet();
+    const sheet = $("reviews-sheet");
+    if (!sheet) return;
+    openSheet(sheet);
+    const body = sheet.querySelector(".sheet-body");
+    if (body) body.scrollTop = 0;
+    if (focusReviewId) {
+      const target = sheet.querySelector(`[data-review-id="${CSS.escape ? CSS.escape(focusReviewId) : focusReviewId}"]`);
+      target?.scrollIntoView?.({ block: "start" });
+    }
+  }
+
+  function renderReviewsSheet() {
+    const sheet = $("reviews-sheet");
+    const targetEl = $("reviews-sheet-target");
+    const seg = $("reviews-sheet-seg");
+    const tabFull = $("reviews-tab-full");
+    const tabTakes = $("reviews-tab-takes");
+    const list = $("reviews-sheet-list");
+    const empty = $("reviews-sheet-empty");
+    if (!sheet || !list) return;
+
+    const title = detail.title;
+    setText(targetEl, [title?.title, title?.year].filter(Boolean).join(" · "));
+    const rev = detail.reception?.reviews;
+    const full = Array.isArray(rev?.full_reviews) ? rev.full_reviews : [];
+    const takes = Array.isArray(rev?.quick_takes) ? rev.quick_takes : [];
+
+    setText(tabFull, `Full reviews (${full.length})`);
+    setText(tabTakes, `Quick takes (${takes.length})`);
+    seg.hidden = !(full.length > 0 && takes.length > 0);
+    tabFull.setAttribute("aria-checked", String(detail.reviewsTab === "full"));
+    tabFull.tabIndex = detail.reviewsTab === "full" ? 0 : -1;
+    tabTakes.setAttribute("aria-checked", String(detail.reviewsTab === "takes"));
+    tabTakes.tabIndex = detail.reviewsTab === "takes" ? 0 : -1;
+
+    const items = detail.reviewsTab === "takes" ? takes : full;
+    if (!items.length) {
+      list.replaceChildren();
+      setText(empty, "No reviews in this tier yet.");
+      empty.hidden = false;
+      return;
+    }
+    empty.hidden = true;
+    list.replaceChildren(
+      ...items.map((item) =>
+        buildReviewArticle(item, {
+          clampLines: true,
+          showFullLink: false,
+          onRefresh: () => {
+            renderReviewsSheet();
+            renderTitleReception();
+          },
+        }),
+      ),
+    );
+  }
+
+  $("title-scores")?.addEventListener("click", () => {
+    const strip = $("title-scores");
+    const counts = $("title-scores-counts");
+    if (!strip || !counts) return;
+    const open = strip.getAttribute("aria-expanded") === "true";
+    haptic();
+    strip.setAttribute("aria-expanded", String(!open));
+    counts.hidden = open;
+  });
+  $("title-reviews-door")?.addEventListener("click", () => {
+    haptic();
+    const hasFull = (detail.reception?.reviews?.full_reviews || []).length > 0;
+    openReviewsSheet(hasFull ? "full" : "takes");
+  });
+  $("title-reviews-retry")?.addEventListener("click", () => {
+    haptic();
+    loadTitleReception(detail.gen, detail.abort?.signal, { refresh: true });
+  });
+  for (const btn of [$("reviews-tab-full"), $("reviews-tab-takes")]) {
+    btn?.addEventListener("click", () => {
+      const next = btn.dataset.reviewTab;
+      if (!next || next === detail.reviewsTab) return;
+      haptic();
+      detail.reviewsTab = next;
+      renderReviewsSheet();
+    });
+  }
+  radioKeys($("reviews-sheet-seg"));
 
   function renderTitleConnections(chips) {
     const row = $("title-connections");
@@ -6619,9 +7161,13 @@
     cancelReturnToRemote();
     if ($("resume-sheet").open) $("resume-sheet").close();
     if ($("prints-sheet").open) $("prints-sheet").close();
+    if ($("reviews-sheet")?.open) $("reviews-sheet").close();
     clearSent($("title-play"));
     detail.abort?.abort();
     detail.seasonAbort?.abort();
+    detail.reception = null;
+    detail.revealedSpoilers = new Set();
+    renderTitleReception();
     invalidatePrints();
     detail.gen++;
     detail.acknowledgedRadar = null;
@@ -7526,6 +8072,17 @@
     loadWrestling,
     applyWrestling,
     setWrestlingEnabled,
+    loadReceptionPrefs,
+    applyReceptionPrefs,
+    setReviewsEnabled,
+    loadTitleReception,
+    openReviewsSheet,
+    receptionView: () => ({
+      reviewsEnabled: reception.reviewsEnabled,
+      rev: reception.rev,
+      known: reception.known,
+      revealedCount: detail.revealedSpoilers?.size || 0,
+    }),
     selectSection,
     syncBrowseSectionThumb,
     wrestlingView: () => ({ enabled: wrestling.enabled, rev: wrestling.rev, known: wrestling.known }),
@@ -7754,6 +8311,77 @@
     setWrestlingEnabled(!wrestling.enabled);
   });
   renderWrestling();
+
+  /* ---------- Household Community Reviews opt-in ---------- */
+
+  function receptionPrefsFrom(value) {
+    if (!value || typeof value !== "object" || typeof value.reviews_enabled !== "boolean") return null;
+    const rev = Number.isInteger(value.rev) && value.rev >= 0 ? value.rev : 0;
+    return { reviewsEnabled: value.reviews_enabled, rev };
+  }
+
+  function renderReceptionPrefs() {
+    const toggle = $("setup-reviews");
+    const section = $("setup-reception");
+    if (!toggle || !section) return;
+    toggle.setAttribute("aria-checked", String(reception.reviewsEnabled));
+    toggle.disabled = reception.pending;
+    section.hidden = !reception.known;
+  }
+
+  function applyReceptionPrefs(prefs) {
+    if (!prefs || prefs.rev < reception.rev) return false;
+    reception.rev = prefs.rev;
+    reception.known = true;
+    const changed = prefs.reviewsEnabled !== reception.reviewsEnabled;
+    reception.reviewsEnabled = prefs.reviewsEnabled;
+    renderReceptionPrefs();
+    if (changed) {
+      if (!reception.reviewsEnabled) {
+        if ($("reviews-sheet")?.open) $("reviews-sheet").close();
+        if (detail.reception) {
+          detail.reception = { ...detail.reception, reviews_enabled: false, reviews: null, reviews_error: null };
+        }
+        detail.revealedSpoilers = new Set();
+        renderTitleReception();
+      } else if (titleSheet.open && detail.title) {
+        loadTitleReception(detail.gen, detail.abort?.signal);
+      }
+    }
+    return changed;
+  }
+
+  async function loadReceptionPrefs() {
+    try {
+      applyReceptionPrefs(receptionPrefsFrom(await getJson(RECEPTION_SETTINGS_PATH)));
+    } catch { /* off until the brain answers */ }
+  }
+
+  async function setReviewsEnabled(enabled) {
+    if (reception.pending) return;
+    reception.pending = true;
+    renderReceptionPrefs();
+    try {
+      const res = await apiJson(RECEPTION_SETTINGS_PATH, {
+        method: "POST",
+        body: { reviews_enabled: enabled },
+        includeSetupToken: false,
+        timeoutMs: 12000,
+      });
+      reception.pending = false;
+      applyReceptionPrefs(receptionPrefsFrom(res));
+    } catch {
+      reception.pending = false;
+      toast("Couldn’t change Community reviews");
+    }
+    renderReceptionPrefs();
+  }
+
+  $("setup-reviews")?.addEventListener("click", () => {
+    haptic();
+    setReviewsEnabled(!reception.reviewsEnabled);
+  });
+  renderReceptionPrefs();
 
   /* ---------- Pairing and brain status ---------- */
 

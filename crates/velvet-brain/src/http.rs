@@ -261,6 +261,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .merge(crate::household::routes())
         .merge(crate::profiles::routes())
         .merge(crate::radar::routes())
+        .merge(crate::reception::routes())
         .merge(crate::wrestling::routes())
         .merge(crate::watch::routes::control_routes(state.clone()))
         .merge(crate::watch::direct_subs::routes())
@@ -5029,6 +5030,9 @@ async fn remote_socket(
         }
         if let Ok(prefs) = crate::wrestling::load(&state).await {
             state.hub.send_wrestling_prefs(connection_id, &prefs);
+        }
+        if let Ok(prefs) = crate::reception::load_prefs(&state).await {
+            state.hub.send_reception_prefs(connection_id, &prefs);
         }
     }
     let (mut sender, mut receiver) = socket.split();

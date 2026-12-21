@@ -33,6 +33,7 @@ pub(crate) mod profiles;
 pub mod providers;
 pub(crate) mod radar;
 pub mod readahead;
+pub mod reception;
 mod relay;
 pub mod remote;
 #[doc(hidden)]
@@ -280,6 +281,14 @@ pub struct BrainState {
     pub(crate) wrestling_enabled: AtomicBool,
     /// Serializes wrestling flag writes so revisions never repeat.
     pub(crate) wrestling_write: tokio::sync::Mutex<()>,
+    /// Household opt-in for community reviews, mirrored from its own
+    /// `brain_kv` key ([`reception::RECEPTION_REVIEWS_KV_KEY`]).
+    pub(crate) reviews_enabled: AtomicBool,
+    /// Serializes reception flag writes so revisions never repeat.
+    pub(crate) reception_write: tokio::sync::Mutex<()>,
+    /// Upstream cooldowns, concurrency permits, and test base overrides for
+    /// MDBList scores and community reviews.
+    pub(crate) reception: reception::ReceptionService,
     /// Cached background GitHub release check (read-only on HTTP requests).
     pub update_checker: Arc<update_check::UpdateChecker>,
     /// Verified remote plugin installation coordinator (concurrency, rate limit, fetcher).
@@ -700,6 +709,10 @@ impl BrainState {
             .await
             .map(|p| p.enabled)
             .unwrap_or(false);
+        let reviews_enabled = reception::load_prefs_from_db(&db)
+            .await
+            .map(|p| p.reviews_enabled)
+            .unwrap_or(false);
         // Curated wrestling titles always live in the wrestling domain (a
         // local re-domain of works watch history already created; nothing is
         // seeded or fetched), so core lenses never reach them while it is off.
@@ -736,6 +749,9 @@ impl BrainState {
         Ok(Self {
             wrestling_enabled: AtomicBool::new(wrestling_enabled),
             wrestling_write: tokio::sync::Mutex::new(()),
+            reviews_enabled: AtomicBool::new(reviews_enabled),
+            reception_write: tokio::sync::Mutex::new(()),
+            reception: reception::ReceptionService::default(),
             update_checker,
             plugin_install: plugin_install::PluginInstallService::default(),
             artwork_cache: ArtworkCache::new(&config.data_dir),
@@ -1032,6 +1048,11 @@ impl BrainState {
     /// Has the household opted into the wrestling section?
     pub fn wrestling_enabled(&self) -> bool {
         self.wrestling_enabled.load(Ordering::Acquire)
+    }
+
+    /// Has the household opted into community reviews?
+    pub fn reviews_enabled(&self) -> bool {
+        self.reviews_enabled.load(Ordering::Acquire)
     }
 
     /// Forget the memoized `/api/v1/home` payload.

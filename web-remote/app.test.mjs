@@ -10768,3 +10768,204 @@ test("unsaving a title while viewing a radar_* feed removes the tile immediately
   assert.deepEqual(node("browse-grid").children.map((li) => li.dataset.id), []);
   assert.equal(node("browse-status").textContent, "Nothing waiting on Release Radar.");
 });
+
+test("reception ledger, opt-in community reviews, spoiler curtain, and series fold", async () => {
+  const SECRET_SPOILER = "Feyd duel strips the score completely.";
+  const INLINE_SPOILER = "Frieren walks north.";
+  let reviewsEnabled = false;
+  let rev = 0;
+
+  const RECEPTION_MOVIE = () => ({
+    media_id: "movie:693134",
+    scores_configured: true,
+    reviews_enabled: reviewsEnabled,
+    scores: {
+      observed_at: new Date().toISOString(),
+      items: [
+        { source: "rt_critics", tier: "critics", value: 92, scale: "percent", votes: 458, thin: false },
+        { source: "metacritic", tier: "critics", value: 79, scale: "out_of_100", votes: 62, thin: false },
+        { source: "ebert", tier: "critics", value: 3.5, scale: "out_of_4", votes: 1, thin: true },
+        { source: "imdb", tier: "audience", value: 8.5, scale: "out_of_10", votes: 580000, thin: false },
+        { source: "letterboxd", tier: "audience", value: 4.4, scale: "out_of_5", votes: 2100000, thin: false },
+      ],
+    },
+    reviews: reviewsEnabled ? {
+      observed_at: new Date().toISOString(),
+      sources: ["trakt", "tmdb", "anilist"],
+      quick_takes: [
+        {
+          id: "trakt:1",
+          tier: "quick_take",
+          source: "trakt",
+          author: "sandwalker",
+          body: "Villeneuve shoots the worm ride like a liturgy.",
+          rating: 10,
+          rating_scale: "out_of_10",
+          likes: 1284,
+          spoiler: false,
+          spoiler_checked: true,
+          word_count: 8,
+        },
+        {
+          id: "trakt:2",
+          tier: "quick_take",
+          source: "trakt",
+          author: "arrakis_dawn",
+          body: SECRET_SPOILER,
+          rating: 9,
+          rating_scale: "out_of_10",
+          likes: 962,
+          spoiler: true,
+          spoiler_checked: true,
+          word_count: 6,
+        },
+      ],
+      full_reviews: [
+        {
+          id: "tmdb:r1",
+          tier: "full_review",
+          source: "tmdb",
+          author: "cinema_notes",
+          body: "Staggering sound design from start to finish.",
+          rating: 8,
+          rating_scale: "out_of_10",
+          spoiler: false,
+          spoiler_checked: false,
+          word_count: 7,
+        },
+        {
+          id: "anilist:full:9",
+          tier: "full_review",
+          source: "anilist",
+          author: "kuro_k",
+          body: "Quiet hallway — especially when ~!Frieren walks north.!~",
+          segments: [
+            { kind: "text", text: "Quiet hallway — especially when " },
+            { kind: "spoiler", text: INLINE_SPOILER },
+          ],
+          rating: 92,
+          rating_scale: "out_of_100",
+          likes: 164,
+          spoiler: false,
+          spoiler_checked: true,
+          word_count: 8,
+        },
+      ],
+    } : null,
+  });
+
+  const { remote, connect, node } = profileFixture({
+    "GET /api/v1/reception/settings": () => [200, { reviews_enabled: reviewsEnabled, rev }],
+    "POST /api/v1/reception/settings": (body) => {
+      reviewsEnabled = Boolean(body?.reviews_enabled);
+      rev += 1;
+      return [200, { reviews_enabled: reviewsEnabled, rev }];
+    },
+    "GET /api/v1/media/movie%3A693134/reception": () => [200, RECEPTION_MOVIE()],
+    "GET /api/v1/media/series%3A95396/reception": () => [200, { ...RECEPTION_MOVIE(), media_id: "series:95396" }],
+    "GET /api/v1/media/movie%3A693134": () => [200, {
+      id: "movie:693134", kind: "movie", title: "Dune: Part Two", year: 2024,
+      runtime_mins: 166, rating: 8.1, rating_source: "tmdb", genres: ["Sci-Fi"], overview: "Arrakis.",
+    }],
+    "GET /api/v1/media/movie%3A693134/connections": () => [200, []],
+    "GET /api/v1/series/95396": () => [200, {
+      item: { id: "series:95396", kind: "series", title: "Severance", year: 2022, rating: 8.4, rating_source: "tmdb", genres: ["Drama"], overview: "Lumon." },
+      seasons: [{ season_number: 1, episode_count: 1 }],
+      episodes: [],
+    }],
+    "GET /api/v1/media/series%3A95396/connections": () => [200, []],
+  });
+
+  const collectText = (el) => {
+    if (!el) return "";
+    let out = el.textContent || "";
+    for (const c of el.children || []) out += " " + collectText(c);
+    return out;
+  };
+
+  await connect(ALEX_AUDIENCE);
+  await remote.api.loadReceptionPrefs();
+  assert.equal(remote.api.receptionView().reviewsEnabled, false);
+  assert.equal(node("setup-reception").hidden, false);
+  assert.equal(node("setup-reviews").getAttribute("aria-checked"), "false");
+
+  // 1. Open movie while reviews are OFF: MDBList scores appear and drop duplicate header score; reviews stay hidden.
+  const dune = remote.api.titleFromItem({
+    id: "movie:693134", kind: "movie", title: "Dune: Part Two", year: 2024,
+    runtime_mins: 166, rating: 8.1, rating_source: "tmdb", genres: ["Sci-Fi"], overview: "Arrakis.",
+  });
+  remote.api.openTitle(dune);
+  await settle(20);
+  assert.equal(node("title-scores-wrap").hidden, false);
+  assert.ok(!node("title-meta").textContent.includes("TMDb"), "duplicate TMDb score omitted when MDBList ledger is active");
+  assert.equal(node("title-reviews").hidden, true);
+  assert.equal(node("title-reviews-fold").hidden, true);
+
+  // Expand Counts drawer in place.
+  assert.equal(node("title-scores-counts").hidden, true);
+  node("title-scores").dispatch("click");
+  assert.equal(node("title-scores").getAttribute("aria-expanded"), "true");
+  assert.equal(node("title-scores-counts").hidden, false);
+  assert.match(collectText(node("title-scores-counts")), /Letterboxd · Community\s+\(2\.1M\)/);
+
+  // 2. Opt in to community reviews: Film renders 2 Quick Takes inline with spoiler completely absent from DOM.
+  await remote.api.setReviewsEnabled(true);
+  await settle(20);
+  assert.equal(node("setup-reviews").getAttribute("aria-checked"), "true");
+  assert.equal(node("title-reviews").hidden, false);
+  assert.equal(node("title-reviews-fold").hidden, true);
+  const takesDomBefore = collectText(node("title-takes-list"));
+  assert.match(takesDomBefore, /Villeneuve shoots the worm ride/);
+  assert.ok(!takesDomBefore.includes(SECRET_SPOILER), "spoiler body must stay out of DOM before reveal");
+
+  // Keyboard Enter on spoiler curtain reveals it immediately.
+  const findFirst = (el, pred) => {
+    if (!el) return null;
+    if (pred(el)) return el;
+    for (const c of el.children || []) {
+      const hit = findFirst(c, pred);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const curtain = findFirst(node("title-takes-list"), (el) => el.className === "spoiler-curtain");
+  assert.ok(curtain, "pressed-felt spoiler curtain renders");
+  assert.equal(curtain.dataset.noDrag, "true");
+  curtain.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.ok(collectText(node("title-takes-list")).includes(SECRET_SPOILER), "Enter reveals spoiler");
+
+  // 3. Open nested #reviews-sheet: TMDb carries Not spoiler-checked; AniList inline spoiler chip hides text until tap.
+  node("title-reviews-door").dispatch("click");
+  assert.equal(node("reviews-sheet").open, true);
+  const sheetBefore = collectText(node("reviews-sheet-list"));
+  assert.match(sheetBefore, /TMDb · Not spoiler-checked/);
+  assert.ok(!sheetBefore.includes(INLINE_SPOILER), "AniList inline spoiler text stays hidden before tap");
+  const inlineChip = findFirst(node("reviews-sheet-list"), (el) => el.className === "inline-spoiler-chip");
+  assert.ok(inlineChip, "inline spoiler chip renders");
+  inlineChip.dispatch("click");
+  assert.ok(collectText(node("reviews-sheet-list")).includes(INLINE_SPOILER), "tapping inline spoiler reveals span");
+
+  // 4. Closing title sheet resets revealed spoilers and closes #reviews-sheet.
+  node("title-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  await settle();
+  assert.equal(node("reviews-sheet").open, false);
+  assert.equal(remote.api.receptionView().revealedCount, 0);
+
+  // 5. Series collapses reviews into #title-reviews-fold so Episodes stay near the fold.
+  const sev = remote.api.titleFromItem({
+    id: "series:95396", kind: "series", title: "Severance", year: 2022,
+    rating: 8.4, rating_source: "tmdb", genres: ["Drama"], overview: "Lumon.",
+  });
+  remote.api.openTitle(sev);
+  await settle(20);
+  assert.equal(node("title-reviews").hidden, true);
+  assert.equal(node("title-reviews-fold").hidden, false);
+  assert.match(node("title-reviews-fold-summary").textContent, /2 takes · 2 full/);
+
+  // 6. Remote WS turning community reviews off hides them immediately.
+  remote.socket.receive({ type: "reception_prefs", reviews_enabled: false, rev: rev + 1 });
+  assert.equal(remote.api.receptionView().reviewsEnabled, false);
+  assert.equal(node("title-reviews-fold").hidden, true);
+  assert.equal(node("setup-reviews").getAttribute("aria-checked"), "false");
+});
