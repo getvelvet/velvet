@@ -9934,8 +9934,8 @@ mod tests {
             "retired v1 oxblood in remote_fallback"
         );
         assert!(
-            !fallback_lower.contains("e9dabb"),
-            "retired v2 champagne in remote_fallback"
+            fallback_lower.contains("e9dabb"),
+            "quiet champagne lamplight rim missing in remote_fallback"
         );
 
         // Missing subresources are real 404s, not the HTML fallback page.
