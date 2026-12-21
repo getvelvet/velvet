@@ -149,6 +149,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PUBLISH_IMAGE: ${{ inputs.publish_image }}
           INPUT_VERIFY_SOURCE_DOCKER: ${{ inputs.verify_source_docker }}
@@ -212,7 +213,28 @@ jobs:
           else
             ref="$GITHUB_SHA"
             version="0.0.0-dev.${GITHUB_SHA::7}"
+            # Seat dry-run APKs in the unused +000 slot immediately above the latest stable tag
+            # (e.g. v0.4.3=403999 -> 404000 < v0.4.4-dev.0=404100 < v0.4.4=404999) so release-signed
+            # dry-run APKs upgrade in-place over the latest release without blocking future tags.
             version_code=1
+            max_slot=-1
+            stable_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+            while IFS= read -r t; do
+              if [[ "$t" =~ $stable_re ]]; then
+                m="${BASH_REMATCH[1]}"
+                n="${BASH_REMATCH[2]}"
+                p="${BASH_REMATCH[3]}"
+                if (( ${#m} <= 3 && ${#n} <= 2 && ${#p} <= 2 && 10#$m <= 200 && 10#$n <= 99 && 10#$p <= 99 )); then
+                  slot=$(( 10#$m * 10000 + 10#$n * 100 + 10#$p ))
+                  if (( slot > max_slot )); then
+                    max_slot=$slot
+                  fi
+                fi
+              fi
+            done < <(gh api "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --paginate --jq '.[].name' 2>/dev/null || true)
+            if (( max_slot >= 0 && max_slot < 2009999 )); then
+              version_code=$(( (max_slot + 1) * 1000 ))
+            fi
             webos_version="0.2.0"
           fi
           prerelease=false
