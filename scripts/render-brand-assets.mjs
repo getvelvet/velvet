@@ -72,8 +72,9 @@ const JOBS = [
   { out: "web-remote/icons/icon-512.png", kind: "icon_full", w: 512, h: 512, scale: 0.66, fiber: 0.94, micro: false },
   { out: "web-remote/icons/icon-maskable-512.png", kind: "icon_full", w: 512, h: 512, scale: 0.56, fiber: 0.92, micro: false },
 
-  // 5. Site Open Graph Title Card (1200x675, indexed 256-color PNG stays well under 350 KB)
+  // 5. Site Open Graph & GitHub Social Preview Title Cards (indexed 256-color PNG)
   { out: "site/public/assets/brand/og-titlecard.png", kind: "banner", w: 1200, h: 675, fiber: 0.90, lockupFrac: 0.58, hairline: true, palette8: true },
+  { out: "assets/brand/velvet-github-social-1280x640.png", kind: "banner", w: 1280, h: 640, fiber: 0.92, lockupFrac: 0.56, hairline: true, palette8: true },
 
   // 6. macOS .iconset sizes (16..512 @1x/@2x)
   { abs: path.join(MACOS_ICONSET, "icon_16x16.png"), kind: "icon_macos", w: 16, h: 16, scale: 0.74, fiber: 0.0, micro: true, solidMicro: true },

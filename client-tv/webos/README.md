@@ -1,16 +1,6 @@
 # Velvet for LG webOS (`client-tv/webos`)
 
-Zero-framework, 60 fps hardware-composited **Projection Room × Monolith** TV client for LG webOS TVs (`tv.getvelvet`), connecting to `velvet-brain` over LAN or Tailscale.
-
-## Architecture & Hardware Benchmarks (LG `50UR8000AUA`, webOS 25 / SDK `10.3.1`)
-
-Before building `client-tv/webos`, we ran a hardware falsification spike directly on a 1.2 GB RAM LG `50UR8000AUA` (PowerVR B-Series BXE-4-32, Chromium 120 `WebAppMgr`):
-
-- **Why GPU-composited DOM over WebGL 2.0:** While `client-tv/engine` compiled cleanly to `wasm32-freestanding` (1.5 MB, `0.50 ms` p50 layout CPU), full-screen 1080p WebGL 2.0 fragment passes on PowerVR BXE-4-32 peaked at `22.1 fps` (`66.8 ms` p95), whereas Chromium's threaded GPU-composited DOM (`translate3d` rails, zero `backdrop-filter`) held a locked **`59.2 fps` (`16.8 ms` p95)** with ~45–77 MB renderer RSS.
-- **Zero-copy 4K HDR10 MKV direct play:** LG's Starfish `<video>` (`UMSExtension`) direct-plays raw 4K 10-bit HEVC/AV1/VP9 HDR10 + AC-3/E-AC-3 `.mkv` streams straight from Debrid with zero transcoding, enumerates & live-switches embedded MKV audio tracks via `video.audioTracks`, and runs with `#app` hidden (`display: none`) during playback for zero UI compositing cost.
-- **Projection Glass Captions:** Full CJK/UTF-8 WebVTT & SRT captions rendered in a top DOM layer synced to the media clock with transform-only lift when the OSD opens.
-- **Live Luna Hardware Probing:** Uses public `PalmServiceBridge` calls (`systemproperty/getSystemInfo`, `settings/getSystemSettings`, `config/getConfigs`) to auto-register an accurate `DeviceProfile` (4K, HEVC/AV1, HDR10, Dolby Vision presence, live sound output route).
-- **Platform-aware Settings (`FLAG_WEBOS_PLATFORM`):** `Match frame rate` (handled natively by LG Real Cinema; no app-level panel refresh API on webOS) and `Volume leveling` (Web Audio graph tapping breaks/mutes multichannel/HDR Starfish direct play on webOS 5+) are gated out on webOS while keeping household `playback_prefs` intact for Android TV clients.
+Zero-framework, 60 fps hardware-composited **Velvet v3 (Nap × Oxblood)** preview client for LG webOS 6+ TVs (`tv.getvelvet`): the shared Zig engine compiled to `wasm32` inside a retained-DOM cinema shell, connecting to `velvet-brain` over LAN or Tailscale.
 
 ## Package & Sideload
 
@@ -27,6 +17,16 @@ curl -fsSLO https://github.com/getvelvet/velvet/releases/latest/download/velvet-
 # Build Wasm core, package, install, and launch (auto-detects root SSH :22 or Developer Mode SSH :9922)
 ./scripts/sideload-webos.sh --build --tv <TV_IP>
 ```
+
+## Architecture & Hardware Benchmarks (LG `50UR8000AUA`, webOS 25 / SDK `10.3.1`)
+
+Before building `client-tv/webos`, we ran a hardware falsification spike directly on a 1.2 GB RAM LG `50UR8000AUA` (PowerVR B-Series BXE-4-32, Chromium 120 `WebAppMgr`):
+
+- **Why GPU-composited DOM over WebGL 2.0:** While `client-tv/engine` compiled cleanly to `wasm32-freestanding` (1.5 MB, `0.50 ms` p50 layout CPU), full-screen 1080p WebGL 2.0 fragment passes on PowerVR BXE-4-32 peaked at `22.1 fps` (`66.8 ms` p95), whereas Chromium's threaded GPU-composited DOM (`translate3d` rails, zero `backdrop-filter`) held a locked **`59.2 fps` (`16.8 ms` p95)** with ~45–77 MB renderer RSS.
+- **Zero-copy 4K HDR10 MKV direct play:** LG's Starfish `<video>` (`UMSExtension`) direct-plays raw 4K 10-bit HEVC/AV1/VP9 HDR10 + AC-3/E-AC-3 `.mkv` streams straight from Debrid with zero transcoding, enumerates & live-switches embedded MKV audio tracks via `video.audioTracks`, and runs with `#app` hidden (`display: none`) during playback for zero UI compositing cost.
+- **Projection Glass Captions:** Full CJK/UTF-8 WebVTT & SRT captions rendered in a top DOM layer synced to the media clock with transform-only lift when the OSD opens.
+- **Live Luna Hardware Probing:** Uses public `PalmServiceBridge` calls (`systemproperty/getSystemInfo`, `settings/getSystemSettings`, `config/getConfigs`) to auto-register an accurate `DeviceProfile` (4K, HEVC/AV1, HDR10, Dolby Vision presence, live sound output route).
+- **Platform-aware Settings (`FLAG_WEBOS_PLATFORM`):** `Match frame rate` (handled natively by LG Real Cinema; no app-level panel refresh API on webOS) and `Volume leveling` (Web Audio graph tapping breaks/mutes multichannel/HDR Starfish direct play on webOS 5+) are gated out on webOS while keeping household `playback_prefs` intact for Android TV clients.
 
 ## Layout
 

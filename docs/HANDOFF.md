@@ -1,4 +1,4 @@
-# The Catch: TV ↔ phone handoff
+# Watch Here: TV ↔ phone handoff
 
 You're watching on the TV, it's late, you go to bed. **Continue on this phone** picks the film up
 five seconds before where the TV was, and the TV pauses only once the phone shows its first frame.
@@ -182,7 +182,7 @@ The `direct` lane reads the MP4 sample entry: HEVC goes direct only when it is t
 | `POST …/lease` | Sets the path-scoped `HttpOnly; SameSite=Strict` media cookie |
 | `POST …/end` | Ends the session |
 
-**Media routes** (`index.m3u8`, `master.m3u8`, `init.mp4`, `seg/{n}.m4s`, `ev/{generation}/{file}`,
+**Media routes** (`stream.mp4`, `index.m3u8`, `master.m3u8`, `init.mp4`, `seg/{n}.m4s`, `ev/{generation}/{file}`,
 `file`, `subs/{file}`):
 
 - They sit outside the bearer layer. Each needs the session capability, either the `c=` query or
@@ -227,8 +227,9 @@ The `direct` lane reads the MP4 sample entry: HEVC goes direct only when it is t
 - **Web remote** (`web-remote/app.js`, "Watch here"). The `Continue on this phone` row (`this
   computer` on a desktop, `this device` on a tablet) plans a catch once per playback to show the
   truth line. A tap plans again and commits. Then:
-  - The now card turns into a 16:9 stage. It uses native HLS on Safari, a zero-dependency MSE fMP4
-    feeder elsewhere, or the file itself on the direct lane.
+  - The now card turns into a 16:9 stage. It uses a zero-dependency sub-GOP streaming fMP4 feeder
+    (`/stream.mp4` via `MediaSource` or iOS Safari `ManagedMediaSource`), falling back to native HLS
+    or the direct file lane when needed.
   - The phone claims at its first frame and shows `Moved to this phone` with `Undo` for 6 s.
   - It reports progress every 10 s and on pause.
   - Chips: Sleep (Off · 15 · 30 · 45 · End of episode, or End of film), Subs, Audio (Night mix,

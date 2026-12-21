@@ -85,3 +85,4 @@ High-resolution Pressed-Merino Wool Felt raster masters (and `.icns`) are determ
 | `velvet-lockup-dark.svg` | Outlined Notched Swatch + `Fraunces` Soft SemiBold `velvet` (dark ground) | `site/public/assets/brand/velvet-lockup-dark.svg`, `README.md` dark mode, `velvet_lockup.xml` |
 | `velvet-lockup-light.svg` | Outlined Notched Swatch + `Fraunces` Soft SemiBold `velvet` (light ground) | `README.md` light mode |
 | `velvet-titlecard-16x9.svg` | `1920×1080` (`16:9`) Open Graph / boot title card master (clean lockup + Quiet Champagne top-edge lamp hairline) | `site/public/assets/brand/og-titlecard.png` (`1200×675` Pressed-Merino render via `scripts/render-brand-assets.mjs`) |
+| `velvet-github-social-1280x640.png` | `1280×640` (`2:1`) GitHub repository social preview card (Pressed-Merino Oxblood wool + centered Two-Nap lockup + Quiet Champagne top-edge hairline) | GitHub repository **Social preview** settings (`getvelvet/velvet`, `provider-pack`, and sibling repos) |

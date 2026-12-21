@@ -11,8 +11,7 @@ doesn't need the Usenet account credentials, an indexer client, an NZB parser
 or a download queue. Browsing an AIOStreams library through WebDAV or
 Jellyfin is outside the scope of this playback integration.
 
-The implementation follows six independent design reviews against AIOStreams
-2.39.0 (`0e65c2f`). The controlled integration check used a running AIOStreams
+Verified against AIOStreams 2.39.0 (`0e65c2f`) using a running AIOStreams
 instance and its real engine with a simulated indexer and news server. Paid
 services and physical devices remain on the [live checklist](#live-provider-and-device-checks).
 

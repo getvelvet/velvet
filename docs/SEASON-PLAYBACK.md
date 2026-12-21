@@ -1,4 +1,4 @@
-# Whole-season playback · #32
+# Whole-season playback
 
 A viewer choosing episode 4 should know how far this print goes, what Velvet has
 checked on this screen and how to change it. An ordinary play must still work

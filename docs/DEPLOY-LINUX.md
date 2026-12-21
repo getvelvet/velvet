@@ -1,6 +1,6 @@
 # Deploying `velvet-brain` on Linux
 
-`velvet-brain` runs as an always-on, headless user systemd service on any always-on Linux host (mini PC, home server, Raspberry Pi, or spare laptop). It does **zero** video transcoding — 4K HDR and Dolby Vision streams go straight from Debrid CDNs to each TV's hardware decoder.
+`velvet-brain` runs as an always-on, headless user systemd service on any always-on Linux host (mini PC, home server, Raspberry Pi, or spare laptop). It does **zero** video transcoding — 4K HDR and Dolby Vision streams go straight from debrid CDNs to each TV's hardware decoder.
 
 For Docker Compose or agent-driven setup, see [`docker-compose.yml`](../docker-compose.yml) and [Agent & CLI Setup](AGENT-SETUP.md).
 
@@ -31,7 +31,13 @@ cargo build --release -p velvet-brain
 
 ## 2. Configure `velvet.toml` & `secrets.toml`
 
-The fastest way to scaffold config and install the user service is the built-in CLI:
+The fastest way to scaffold config, install the user service, and print a setup link/QR is the interactive command:
+
+```bash
+velvet-brain setup
+```
+
+Or wire each step explicitly:
 
 ```bash
 cfg=~/.config/velvet/velvet.toml

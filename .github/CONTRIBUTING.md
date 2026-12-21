@@ -65,7 +65,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 | `crates/velvet-db` | Rust (Turso 0.8) | Embedded async database for watch progress, warm rails, palettes, devices, and tokens |
 | `crates/velvet-artwork` | Rust | Pre-sized artwork cache (JPEG q84 opaque + WebP clearlogo) and adaptive focus RGB extraction |
 | `crates/velvet-plugins` | Rust (Wasmtime 51) | Component Model plugin host, capability-gated HTTP, `auth-slot` injection, SSRF guards |
-| `crates/velvet-mcp` | Rust | Stdio MCP server exposing safe setup, diagnostics, and playback tools |
+| `crates/velvet-mcp` | Rust | MCP server (stdio and opt-in Streamable HTTP) exposing safe setup, diagnostics, and playback tools |
 | `crates/velvet-brain` | Rust (Axum) | Control plane on `:7420`, background warming, trailers, CLI, mDNS, `/ws/remote`, `/remote` |
 | `wit/` | WIT (MIT) | Provider plugin ABI (`velvet-provider.wit`, `velvet-provider-v2.wit`) |
 | `plugins/` | MoonBit → WIT | 3 core catalog/metadata plugins (`tmdb`, `trakt`, `anilist`) + test fixtures under `fixtures/`; optional scraper/debrid plugins live in [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) (MIT) |

@@ -560,11 +560,8 @@ Android/browser error look.
 
 ### 6.6 Title card, GitHub & social collateral
 
-- **Title card / Open Graph** (`velvet-titlecard-16x9.svg`, baked with Pressed-Merino Wool Felt to `site/public/assets/brand/og-titlecard.png` via `scripts/render-brand-assets.mjs`): the centered Two-Nap horizontal lockup (Notched Swatch + `Fraunces` Soft SemiBold `velvet`) over the full-bleed Pressed-Merino Velvet Oxblood wool field, finished with a subtle 1px Quiet Champagne (`#E9DABB`) top-edge lamplight hairline.
-- **GitHub README:** the horizontal lockup SVG (`<picture>` switching between `velvet-lockup-dark.svg` and `velvet-lockup-light.svg`), with accessible `alt="Velvet"`. Badges use
-  brand tokens only: Velvet Oxblood `#5C1420` (licenses), Smoked Espresso `#12100E` (brain), Warm Basalt `#1C1815` (ranker,
-  plugins), and Quiet Champagne `#E9DABB` (TV client, where shields.io renders dark text). No
-  ecosystem or rainbow colors.
+- **Title card & Open Graph** (`velvet-titlecard-16x9.svg`, baked with Pressed-Merino Wool Felt via `scripts/render-brand-assets.mjs` to `site/public/assets/brand/og-titlecard.png` at `1200×675` and `assets/brand/velvet-github-social-1280x640.png` at `1280×640` for GitHub social previews): the centered Two-Nap horizontal lockup (Notched Swatch + `Fraunces` Soft SemiBold `velvet`) over the full-bleed Pressed-Merino Velvet Oxblood wool field, finished with a subtle 1px Quiet Champagne (`#E9DABB`) top-edge lamplight hairline.
+- **GitHub README:** the horizontal lockup SVG (`<picture>` switching between `velvet-lockup-dark.svg` and `velvet-lockup-light.svg`), with accessible `alt="Velvet"`, paired directly with a real product capture above the fold. Keep badges restrained (licenses and release status only — never toolchain walls) using brand tokens only: Velvet Oxblood `#5C1420`, Smoked Espresso `#131110`, Warm Basalt `#1C1917`, and Quiet Champagne `#E9DABB`. No ecosystem or rainbow colors.
 - **Writing about Velvet:** **Velvet** (capitalized) in prose, never `VELVET` or `velvet` outside the
   wordmark itself.
 

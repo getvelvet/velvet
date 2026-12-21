@@ -12,7 +12,7 @@ export interface HomeModel {
 }
 
 /** Bump when any capture under /assets/screens changes, so browsers drop the cached copy. */
-const SCREENS_VERSION = "11";
+const SCREENS_VERSION = "12";
 const MEDIA_VERSION = "1";
 
 function shot(name: string): string {
