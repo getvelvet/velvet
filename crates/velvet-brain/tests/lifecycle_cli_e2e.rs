@@ -544,3 +544,159 @@ async fn cli_uninstall_dry_run_preserves_by_default_and_guards_purge() {
     assert!(!plugins_dir.join("tmdb.component.wasm").exists());
     assert!(data_dir.join("keep-custom.txt").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cli_setup_checks_and_enables_linux_systemd_linger_on_install_and_reuse() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new();
+    let fake_bin = scratch.path("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let linger_state = scratch.path("linger_enabled");
+    let allow_enable = scratch.path("allow_enable");
+
+    let write_script = |name: &str, body: &str| {
+        let p = fake_bin.join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_script(
+        "systemctl",
+        r#"#!/bin/sh
+case "$2" in
+  show) printf '7777\n'; exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    write_script(
+        "loginctl",
+        &format!(
+            r#"#!/bin/sh
+STATE="{}"
+ALLOW="{}"
+case "$1" in
+  show-user)
+    [ -f "$STATE" ] && printf 'Linger=yes\n' || printf 'Linger=no\n'
+    exit 0
+    ;;
+  enable-linger)
+    if [ -f "$ALLOW" ]; then
+      : > "$STATE"
+      exit 0
+    fi
+    printf 'Interactive authentication required.\n' >&2
+    exit 1
+    ;;
+esac
+exit 1
+"#,
+            linger_state.display(),
+            allow_enable.display()
+        ),
+    );
+
+    // Scaffold config first and boot a live test brain on its bind_addr so `setup` completes.
+    let init = parsed_json(
+        &scratch
+            .run(&["setup", "--no-service", "--non-interactive", "--json"])
+            .await,
+        0,
+    );
+    let cfg_path = PathBuf::from(init["config_path"].as_str().unwrap());
+    let data_dir = PathBuf::from(init["data_dir"].as_str().unwrap());
+    let plugins_dir = PathBuf::from(init["plugins_dir"].as_str().unwrap());
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&plugins_dir).unwrap();
+    let cfg = BrainConfig {
+        data_dir,
+        plugins_dir,
+        secrets_path: PathBuf::from(init["secrets_path"].as_str().unwrap()),
+        enable_mdns: Some(false),
+        update_check: false,
+        ..Default::default()
+    };
+    let (base, _state, server) = spawn_test_brain(cfg).await;
+    let bind_addr = base.strip_prefix("http://").unwrap();
+    parsed_json(
+        &scratch
+            .run(&[
+                "config",
+                "set",
+                "brain.bind_addr",
+                bind_addr,
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--json",
+            ])
+            .await,
+        0,
+    );
+
+    // 1. Fresh `setup` with denied enable-linger: service starts, setup link mints,
+    //    but reboot_persistence is false and next_steps includes exact sudo command.
+    let mut cmd1 = scratch.command(&[
+        "setup",
+        "--non-interactive",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--json",
+    ]);
+    cmd1.env("PATH", &fake_bin);
+    let out1 = tokio::time::timeout(Duration::from_secs(20), cmd1.output())
+        .await
+        .unwrap()
+        .unwrap();
+    let first = parsed_json(&out1, 0);
+    assert_eq!(first["service"]["started"], json!(true));
+    assert_eq!(first["service"]["reboot_persistence"], json!(false));
+    assert_eq!(first["service"]["code"], json!("linger_required"));
+    assert_eq!(first["service"]["linger"]["state"], json!("disabled"));
+    let enable_cmd = first["service"]["linger"]["enable_command"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(enable_cmd.starts_with("sudo loginctl enable-linger "));
+    let steps = first["next_steps"].as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.as_str().is_some_and(|t| t.contains(&enable_cmd))),
+        "expected sudo loginctl enable-linger in next_steps: {steps:?}"
+    );
+
+    // 2. Re-run `setup` when the unit is already installed & running (reused path)
+    //    and enabling lingering now succeeds automatically.
+    fs::write(&allow_enable, b"").unwrap();
+    let mut cmd2 = scratch.command(&[
+        "setup",
+        "--non-interactive",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--json",
+    ]);
+    cmd2.env("PATH", &fake_bin);
+    let out2 = tokio::time::timeout(Duration::from_secs(20), cmd2.output())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = parsed_json(&out2, 0);
+    assert_eq!(second["service"]["reused"], json!(true));
+    assert_eq!(second["service"]["reboot_persistence"], json!(true));
+    assert_eq!(second["service"]["linger"]["state"], json!("enabled"));
+    assert_eq!(second["service"]["linger"]["enabled_now"], json!(true));
+    assert_eq!(
+        second["service"]["linger"]["managed_by_velvet"],
+        json!(true)
+    );
+    let steps2 = second["next_steps"].as_array().unwrap();
+    assert!(
+        !steps2
+            .iter()
+            .any(|s| s.as_str().is_some_and(|t| t.contains("enable-linger"))),
+        "unexpected linger step once enabled: {steps2:?}"
+    );
+
+    server.abort();
+}

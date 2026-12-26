@@ -67,6 +67,7 @@ pub(super) async fn run(cli: &CliOptions, options: SetupOptions) -> Result<Outpu
 
     let mut next_steps: Vec<String> = Vec::new();
     let mut service_value: Option<Value> = None;
+    let mut service_linger: Option<service::LingerStatus> = None;
     let mut service_started = false;
     let mut service_reused = false;
     let mut service_failed = false;
@@ -80,7 +81,7 @@ pub(super) async fn run(cli: &CliOptions, options: SetupOptions) -> Result<Outpu
         {
             service_reused = true;
             service_started = true;
-            service_value = Some(json!({
+            let mut obj = json!({
                 "manager": existing.manager,
                 "path": existing.path,
                 "log_path": existing.log_path,
@@ -88,7 +89,22 @@ pub(super) async fn run(cli: &CliOptions, options: SetupOptions) -> Result<Outpu
                 "started": true,
                 "reused": true,
                 "pid": existing.pid,
-            }));
+            });
+            if existing.manager == service::Kind::Systemd {
+                let (linger, linger_actions) =
+                    service::ensure_systemd_linger_locked(&existing.path).await;
+                let reboot_persistence = linger.is_enabled();
+                if !reboot_persistence {
+                    obj["code"] = json!("linger_required");
+                }
+                obj["reboot_persistence"] = json!(reboot_persistence);
+                obj["linger"] = serde_json::to_value(&linger)?;
+                if !linger_actions.is_empty() {
+                    obj["actions"] = serde_json::to_value(&linger_actions)?;
+                }
+                service_linger = Some(linger);
+            }
+            service_value = Some(obj);
         } else {
             match service::install(&effective_cli, None, false).await {
                 Ok(out) => {
@@ -98,6 +114,9 @@ pub(super) async fn run(cli: &CliOptions, options: SetupOptions) -> Result<Outpu
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     service_failed = !service_started;
+                    service_linger = out.value.get("linger").and_then(|v| {
+                        serde_json::from_value::<service::LingerStatus>(v.clone()).ok()
+                    });
                     service_value = Some(out.value);
                 }
                 Err(err) => {
@@ -113,6 +132,14 @@ pub(super) async fn run(cli: &CliOptions, options: SetupOptions) -> Result<Outpu
                     ));
                 }
             }
+        }
+        if let Some(linger) = &service_linger
+            && !linger.is_enabled()
+        {
+            next_steps.push(format!(
+                "Enable Linux user lingering so Velvet keeps running after logout and reboot: {}",
+                linger.enable_command_str()
+            ));
         }
     }
 
@@ -219,6 +246,7 @@ pub(super) async fn run(cli: &CliOptions, options: SetupOptions) -> Result<Outpu
         options.no_service,
         service_started,
         service_reused,
+        service_linger.as_ref(),
         brain_reachable,
         &ffmpeg,
         setup_token.as_ref(),
@@ -642,6 +670,7 @@ fn format_human_summary(
     no_service: bool,
     service_started: bool,
     service_reused: bool,
+    service_linger: Option<&service::LingerStatus>,
     brain_reachable: bool,
     ffmpeg: &FfmpegInfo,
     setup_token: Option<&SetupTokenResponse>,
@@ -675,16 +704,45 @@ fn format_human_summary(
     if let Some(ts) = tailscale_url {
         lines.push(format!("  Tailscale: {ts}"));
     }
+    let linger_incomplete = service_linger.is_some_and(|l| !l.is_enabled());
     let service_line = if no_service {
         "skipped (--no-service)".to_owned()
     } else if service_reused {
-        "running (reused existing service)".to_owned()
+        if linger_incomplete {
+            "running (reused existing service; reboot persistence incomplete)".to_owned()
+        } else {
+            "running (reused existing service)".to_owned()
+        }
     } else if service_started {
-        "installed and running".to_owned()
+        if linger_incomplete {
+            "installed and running (reboot persistence incomplete)".to_owned()
+        } else {
+            "installed and running".to_owned()
+        }
     } else {
         "not started (check `velvet-brain service status`)".to_owned()
     };
     lines.push(format!("  service:   {service_line}"));
+    if let Some(linger) = service_linger {
+        let linger_line = match linger.state {
+            service::LingerState::Enabled => {
+                if linger.enabled_now == Some(true) {
+                    "enabled (enabled automatically; persists after logout and reboot)".to_owned()
+                } else {
+                    "enabled (persists after logout and reboot)".to_owned()
+                }
+            }
+            service::LingerState::Disabled => format!(
+                "disabled (reboot persistence incomplete — run: {})",
+                linger.enable_command_str()
+            ),
+            service::LingerState::Unknown => format!(
+                "unknown (reboot persistence not verified — run: {})",
+                linger.enable_command_str()
+            ),
+        };
+        lines.push(format!("  linger:    {linger_line}"));
+    }
     lines.push(format!(
         "  brain:     {}",
         if brain_reachable {
@@ -822,5 +880,79 @@ mod tests {
             extract_service_config_arg(xml).as_deref(),
             Some(r"C:\Users\a\AppData\Roaming\Velvet\velvet.toml")
         );
+    }
+
+    #[test]
+    fn setup_human_summary_reflects_systemd_linger_state_honestly() {
+        let brain = BrainConfig::default();
+        let ffmpeg = FfmpegInfo {
+            available: true,
+            path: None,
+            version: Some("7.0".into()),
+            install_hint: None,
+        };
+        let disabled = service::LingerStatus {
+            state: service::LingerState::Disabled,
+            user: Some("alice".into()),
+            managed_by_velvet: false,
+            enabled_now: Some(false),
+            enable_command: Some("sudo loginctl enable-linger alice".into()),
+            detail: Some("permission denied".into()),
+        };
+        let steps = vec![
+            "Enable Linux user lingering so Velvet keeps running after logout and reboot: sudo loginctl enable-linger alice"
+                .to_owned(),
+        ];
+        let summary = format_human_summary(
+            Path::new("/tmp/velvet.toml"),
+            Path::new("/tmp/secrets.toml"),
+            &brain,
+            true,
+            true,
+            "http://192.168.1.50:7420",
+            None,
+            false,
+            true,
+            false,
+            Some(&disabled),
+            true,
+            &ffmpeg,
+            None,
+            None,
+            false,
+            &steps,
+        );
+        assert!(summary.contains("reboot persistence incomplete"));
+        assert!(summary.contains("sudo loginctl enable-linger alice"));
+
+        let enabled = service::LingerStatus {
+            state: service::LingerState::Enabled,
+            user: Some("alice".into()),
+            managed_by_velvet: true,
+            enabled_now: Some(true),
+            enable_command: None,
+            detail: None,
+        };
+        let ok_summary = format_human_summary(
+            Path::new("/tmp/velvet.toml"),
+            Path::new("/tmp/secrets.toml"),
+            &brain,
+            false,
+            false,
+            "http://192.168.1.50:7420",
+            None,
+            false,
+            true,
+            false,
+            Some(&enabled),
+            true,
+            &ffmpeg,
+            None,
+            None,
+            false,
+            &[],
+        );
+        assert!(ok_summary.contains("enabled automatically; persists after logout and reboot"));
+        assert!(!ok_summary.contains("reboot persistence incomplete"));
     }
 }

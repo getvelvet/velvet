@@ -604,6 +604,25 @@ async fn inspect_host(
             log.display()
         ));
     }
+    if !external_brain
+        && let Some(svc) = &service
+        && svc.manager == service::Kind::Systemd
+        && svc.installed
+        && let Some(linger) = &svc.linger
+        && !linger.is_enabled()
+    {
+        match linger.state {
+            service::LingerState::Disabled => steps.push(format!(
+                "Linux user lingering is disabled, so velvet-brain will stop on logout and will not start at boot; run `{}`.",
+                linger.enable_command_str()
+            )),
+            service::LingerState::Unknown => steps.push(format!(
+                "Could not verify Linux user lingering; to keep velvet-brain running after logout and reboot, run `{}`.",
+                linger.enable_command_str()
+            )),
+            service::LingerState::Enabled => {}
+        }
+    }
 
     let local_libraries = if external_brain || config.local_libraries.is_empty() {
         Vec::new()

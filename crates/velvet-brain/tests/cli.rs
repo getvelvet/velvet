@@ -1134,6 +1134,376 @@ async fn service_installs_and_reports_each_systemd_action() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn service_systemd_auto_enables_linger_and_disables_only_when_velvet_enabled_it() {
+    let dir = Scratch::new();
+    let linger_file = dir.path("linger_enabled");
+    let disable_log = dir.path("disable_called");
+    let enable_log = dir.path("enable_called");
+    script(
+        &dir.path("systemctl"),
+        r#"#!/bin/sh
+case "$2" in
+  daemon-reload|enable|disable) exit 0 ;;
+  is-active) exit 0 ;;
+  show) printf '4321\n'; exit 0 ;;
+esac
+exit 0
+"#,
+    );
+    script(
+        &dir.path("loginctl"),
+        &format!(
+            r#"#!/bin/sh
+STATE="{}"
+ENABLE_LOG="{}"
+DISABLE_LOG="{}"
+case "$1" in
+  show-user)
+    if [ -f "$STATE" ]; then
+      printf 'Linger=yes\n'
+    else
+      printf 'Linger=no\n'
+    fi
+    exit 0
+    ;;
+  enable-linger)
+    printf '%s\n' "$2" >> "$ENABLE_LOG"
+    : > "$STATE"
+    exit 0
+    ;;
+  disable-linger)
+    printf '%s\n' "$2" >> "$DISABLE_LOG"
+    /bin/rm -f "$STATE"
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+            linger_file.display(),
+            enable_log.display(),
+            disable_log.display(),
+        ),
+    );
+
+    // 1. Fresh install when linger is disabled: Velvet enables it automatically and records marker.
+    let installed = dir
+        .command(&["service", "install", "--systemd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let report = parsed(&installed, 0);
+    assert_eq!(report["installed"], true);
+    assert_eq!(report["started"], true);
+    assert_eq!(report["reboot_persistence"], true);
+    assert!(report["code"].is_null());
+    assert_eq!(report["linger"]["state"], "enabled");
+    assert_eq!(report["linger"]["enabled_now"], true);
+    assert_eq!(report["linger"]["managed_by_velvet"], true);
+    assert!(report["linger"].get("enable_command").is_none());
+    assert!(linger_file.exists());
+    assert_eq!(fs::read_to_string(&enable_log).unwrap().lines().count(), 1);
+
+    // 2. `service status` reports enabled + managed_by_velvet in JSON and human mode.
+    let status_json = dir
+        .command(&["service", "status", "--systemd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let st = parsed(&status_json, 0);
+    assert_eq!(st["running"], true);
+    assert_eq!(st["pid"], 4321);
+    assert_eq!(st["linger"]["state"], "enabled");
+    assert_eq!(st["linger"]["managed_by_velvet"], true);
+
+    let status_human = dir
+        .command(&["service", "status", "--systemd"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(status_human.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&status_human.stdout).contains("linger: enabled"));
+
+    // 3. Re-running `service install` is idempotent: no second enable-linger call, marker preserved.
+    let reinstalled = dir
+        .command(&["service", "install", "--systemd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let re = parsed(&reinstalled, 0);
+    assert_eq!(re["reboot_persistence"], true);
+    assert_eq!(re["linger"]["state"], "enabled");
+    assert_eq!(re["linger"]["enabled_now"], false);
+    assert_eq!(re["linger"]["managed_by_velvet"], true);
+    assert_eq!(fs::read_to_string(&enable_log).unwrap().lines().count(), 1);
+
+    // 4. `service uninstall` disables lingering because Velvet enabled it.
+    let uninstalled = dir
+        .command(&["service", "uninstall", "--systemd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let un = parsed(&uninstalled, 0);
+    assert_eq!(un["removed"], true);
+    assert_eq!(un["linger_disabled"], true);
+    assert_eq!(un["linger_preserved"], false);
+    assert!(!linger_file.exists());
+    assert!(disable_log.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn service_systemd_preserves_preexisting_linger_on_uninstall() {
+    let dir = Scratch::new();
+    let linger_file = dir.path("linger_enabled");
+    let enable_log = dir.path("enable_called");
+    let disable_log = dir.path("disable_called");
+    fs::write(&linger_file, b"").unwrap();
+    script(&dir.path("systemctl"), "#!/bin/sh\nexit 0\n");
+    script(
+        &dir.path("loginctl"),
+        &format!(
+            r#"#!/bin/sh
+STATE="{}"
+ENABLE_LOG="{}"
+DISABLE_LOG="{}"
+case "$1" in
+  show-user)
+    [ -f "$STATE" ] && printf 'Linger=yes\n' || printf 'Linger=no\n'
+    exit 0
+    ;;
+  enable-linger)
+    printf '%s\n' "$2" >> "$ENABLE_LOG"
+    : > "$STATE"
+    exit 0
+    ;;
+  disable-linger)
+    printf '%s\n' "$2" >> "$DISABLE_LOG"
+    /bin/rm -f "$STATE"
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+            linger_file.display(),
+            enable_log.display(),
+            disable_log.display(),
+        ),
+    );
+
+    let installed = dir
+        .command(&["service", "install", "--systemd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let report = parsed(&installed, 0);
+    assert_eq!(report["reboot_persistence"], true);
+    assert_eq!(report["linger"]["state"], "enabled");
+    assert_eq!(report["linger"]["enabled_now"], false);
+    assert_eq!(report["linger"]["managed_by_velvet"], false);
+    assert!(!enable_log.exists());
+
+    let uninstalled = dir
+        .command(&["service", "uninstall", "--systemd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let un = parsed(&uninstalled, 0);
+    assert_eq!(un["removed"], true);
+    assert_eq!(un["linger_disabled"], false);
+    assert_eq!(un["linger_preserved"], true);
+    assert!(!disable_log.exists());
+    assert!(linger_file.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn service_systemd_warns_with_sudo_command_when_enable_linger_requires_privileges() {
+    let dir = Scratch::new();
+    script(
+        &dir.path("systemctl"),
+        r#"#!/bin/sh
+case "$2" in
+  show) printf '5150\n'; exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    script(
+        &dir.path("loginctl"),
+        r#"#!/bin/sh
+case "$1" in
+  show-user)
+    printf 'Linger=no\n'
+    exit 0
+    ;;
+  enable-linger)
+    printf 'Failed to enable linger: Interactive authentication required.\n' >&2
+    exit 1
+    ;;
+esac
+exit 1
+"#,
+    );
+
+    let installed = dir
+        .command(&["service", "install", "--systemd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let report = parsed(&installed, 0);
+    assert_eq!(report["installed"], true);
+    assert_eq!(report["started"], true);
+    assert_eq!(report["reboot_persistence"], false);
+    assert_eq!(report["code"], "linger_required");
+    assert_eq!(report["linger"]["state"], "disabled");
+    assert_eq!(report["linger"]["managed_by_velvet"], false);
+    let enable_cmd = report["linger"]["enable_command"].as_str().unwrap();
+    assert!(
+        enable_cmd.starts_with("sudo loginctl enable-linger "),
+        "unexpected command: {enable_cmd}"
+    );
+    assert!(
+        report["linger"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Interactive authentication required")
+    );
+
+    let installed_human = dir
+        .command(&["service", "install", "--systemd"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(installed_human.status.code(), Some(0));
+    let human_text = String::from_utf8_lossy(&installed_human.stdout);
+    assert!(human_text.contains("reboot persistence is not complete"));
+    assert!(human_text.contains(enable_cmd));
+
+    let status = dir
+        .command(&["service", "status", "--systemd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let st = parsed(&status, 0);
+    assert_eq!(st["linger"]["state"], "disabled");
+    assert_eq!(st["linger"]["enable_command"], enable_cmd);
+
+    let status_human = dir
+        .command(&["service", "status", "--systemd"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let st_human_text = String::from_utf8_lossy(&status_human.stdout);
+    assert!(st_human_text.contains("linger: disabled"));
+    assert!(st_human_text.contains(enable_cmd));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn doctor_surfaces_linux_systemd_linger_state_and_next_step() {
+    let dir = Scratch::new();
+    let linger_file = dir.path("linger_enabled");
+    script(
+        &dir.path("systemctl"),
+        r#"#!/bin/sh
+case "$2" in
+  show) printf '6161\n'; exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    script(
+        &dir.path("loginctl"),
+        &format!(
+            r#"#!/bin/sh
+STATE="{}"
+case "$1" in
+  show-user)
+    [ -f "$STATE" ] && printf 'Linger=yes\n' || printf 'Linger=no\n'
+    exit 0
+    ;;
+  enable-linger)
+    printf 'Access denied\n' >&2
+    exit 1
+    ;;
+esac
+exit 1
+"#,
+            linger_file.display()
+        ),
+    );
+
+    // Install systemd unit (linger enable fails -> disabled).
+    let installed = dir
+        .command(&["service", "install", "--systemd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let inst = parsed(&installed, 0);
+    let enable_cmd = inst["linger"]["enable_command"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Doctor reports disabled linger + exact sudo command in next_steps.
+    let doc_disabled = dir
+        .command(&["doctor", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let report = serde_json::from_slice::<Value>(&doc_disabled.stdout).unwrap();
+    assert_eq!(report["host"]["service"]["linger"]["state"], "disabled");
+    assert_eq!(
+        report["host"]["service"]["linger"]["enable_command"],
+        enable_cmd
+    );
+    let steps = report["next_steps"].as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.as_str().is_some_and(|t| t.contains(&enable_cmd))),
+        "expected linger command in doctor next_steps: {steps:?}"
+    );
+
+    // Once lingering is enabled, doctor reports enabled and drops the linger nudge.
+    fs::write(&linger_file, b"").unwrap();
+    let doc_enabled = dir
+        .command(&["doctor", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let report_ok = serde_json::from_slice::<Value>(&doc_enabled.stdout).unwrap();
+    assert_eq!(report_ok["host"]["service"]["linger"]["state"], "enabled");
+    assert!(
+        report_ok["host"]["service"]["linger"]
+            .get("enable_command")
+            .is_none()
+    );
+    let steps_ok = report_ok["next_steps"].as_array().unwrap();
+    assert!(
+        !steps_ok
+            .iter()
+            .any(|s| s.as_str().is_some_and(|t| t.contains("enable-linger"))),
+        "unexpected linger step after enabling: {steps_ok:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn service_launchd_install_status_restart_and_uninstall_lifecycle() {
     let dir = Scratch::new();
     let state_file = dir.path("loaded");

@@ -375,7 +375,7 @@ Installs and manages a per-user background service: a systemd user unit on Linux
 macOS, or a Task Scheduler task (`\Velvet\VelvetBrain`) on Windows (auto-detected; force with
 `--systemd` / `--launchd` / `--schtasks`). `--print-only` prints the unit, plist, or XML and the
 commands it would run, without changing anything. Re-running updates the existing service in place.
-On Linux, `loginctl enable-linger "$USER"` keeps it running without an active login.
+On Linux, `service install` and `setup` check user lingering automatically, enable it via `loginctl enable-linger <user>` when permitted, or warn with the exact `sudo loginctl enable-linger <user>` command when elevated privileges are required. `service status` and `doctor` report lingering state, and `service uninstall` only disables lingering if Velvet enabled it.
 
 ### `update`
 

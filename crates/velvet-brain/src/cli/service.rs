@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{Output, absolute, config_path};
@@ -11,6 +11,8 @@ use crate::config::{self, CliOptions};
 use crate::process;
 
 const UNIT: &str = "velvet-brain.service";
+const LINGER_MARKER_NAME: &str = ".velvet-brain.linger-managed";
+const SYSTEMD_LINGER_DIR: &str = "/var/lib/systemd/linger";
 const LABEL: &str = "tv.getvelvet.brain";
 pub(crate) const SCHTASKS_NAME: &str = r"\Velvet\VelvetBrain";
 const SCHED_S_TASK_RUNNING: i64 = 0x41301; // 267009
@@ -32,6 +34,40 @@ pub enum ServiceAction {
     Uninstall,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LingerState {
+    Enabled,
+    Disabled,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LingerStatus {
+    pub state: LingerState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub managed_by_velvet: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled_now: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl LingerStatus {
+    pub(super) fn is_enabled(&self) -> bool {
+        self.state == LingerState::Enabled
+    }
+
+    pub(super) fn enable_command_str(&self) -> String {
+        self.enable_command
+            .clone()
+            .unwrap_or_else(|| linger_sudo_command(self.user.as_deref()))
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct ServiceStatus {
     pub manager: Kind,
@@ -40,6 +76,8 @@ pub(super) struct ServiceStatus {
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linger: Option<LingerStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_result: Option<i64>,
     pub path: PathBuf,
@@ -228,10 +266,17 @@ pub(super) async fn install(
     let target = launchd_target();
     let label = format!("{target}/{LABEL}");
     let file_arg = path.to_str().context("service path must be UTF-8")?;
+    let systemd_user = if matches!(kind, Kind::Systemd) {
+        current_linux_user()
+    } else {
+        None
+    };
+    let systemd_user_arg = systemd_user.as_deref().unwrap_or("<user>");
     let commands: Vec<Vec<&str>> = match kind {
         Kind::Systemd => vec![
             vec!["systemctl", "--user", "daemon-reload"],
             vec!["systemctl", "--user", "enable", "--now", UNIT],
+            vec!["loginctl", "enable-linger", systemd_user_arg],
         ],
         Kind::Launchd => vec![
             vec!["launchctl", "print", &label],
@@ -269,7 +314,9 @@ pub(super) async fn install(
         let condition = match kind {
             Kind::Launchd => "\nRun bootout only if launchctl print succeeds.",
             Kind::Schtasks => "\nRun /End only if /Query succeeds.",
-            Kind::Systemd => "",
+            Kind::Systemd => {
+                "\nRun loginctl enable-linger only if user lingering is not already enabled (may require sudo on some distros)."
+            }
         };
         let log_note = log_path
             .as_deref()
@@ -326,16 +373,28 @@ pub(super) async fn install(
     let mut actions = Vec::new();
     let mut ok = true;
     let mut code: Option<&'static str> = None;
+    let mut linger: Option<LingerStatus> = None;
 
     match kind {
         Kind::Systemd => {
-            for argv in &commands {
+            for argv in [
+                &["systemctl", "--user", "daemon-reload"][..],
+                &["systemctl", "--user", "enable", "--now", UNIT][..],
+            ] {
                 let action = execute(argv).await;
                 ok = action.exit_code == Some(0);
                 actions.push(action);
                 if !ok {
                     break;
                 }
+            }
+            if ok {
+                let (linger_status, linger_actions) = ensure_systemd_linger(&path).await;
+                actions.extend(linger_actions);
+                if !linger_status.is_enabled() {
+                    code = Some("linger_required");
+                }
+                linger = Some(linger_status);
             }
         }
         Kind::Launchd => {
@@ -459,14 +518,57 @@ pub(super) async fn install(
         }
     }
 
+    let reboot_persistence = match kind {
+        Kind::Systemd => ok && linger.as_ref().is_some_and(LingerStatus::is_enabled),
+        Kind::Launchd | Kind::Schtasks => ok,
+    };
+
     let human = if ok {
-        let mut msg = format!(
-            "Installed and started Velvet Brain service ({:?}).\n  unit:    {}",
-            kind,
-            path.display()
-        );
+        let mut msg = if matches!(kind, Kind::Systemd) && !reboot_persistence {
+            format!(
+                "Installed and started Velvet Brain service ({:?}), but reboot persistence is not complete.\n  unit:    {}",
+                kind,
+                path.display()
+            )
+        } else {
+            format!(
+                "Installed and started Velvet Brain service ({:?}).\n  unit:    {}",
+                kind,
+                path.display()
+            )
+        };
         if let Some(log) = &log_path {
             msg.push_str(&format!("\n  log:     {}", log.display()));
+        }
+        if let Some(ref linger_status) = linger {
+            match linger_status.state {
+                LingerState::Enabled => {
+                    let note = if linger_status.enabled_now == Some(true) {
+                        "enabled (enabled automatically; persists after logout and reboot)"
+                    } else {
+                        "enabled (already enabled; persists after logout and reboot)"
+                    };
+                    msg.push_str(&format!("\n  linger:  {note}"));
+                }
+                LingerState::Disabled => {
+                    msg.push_str(
+                        "\n  linger:  disabled (Brain will stop on logout and will not start at boot)",
+                    );
+                    msg.push_str(&format!(
+                        "\n  action:  {}",
+                        linger_status.enable_command_str()
+                    ));
+                }
+                LingerState::Unknown => {
+                    msg.push_str(
+                        "\n  linger:  unknown (could not enable or verify user lingering; Brain may stop on logout and not start at boot)",
+                    );
+                    msg.push_str(&format!(
+                        "\n  action:  {}",
+                        linger_status.enable_command_str()
+                    ));
+                }
+            }
         }
         msg.push_str("\n  manage:  velvet-brain service status | restart | uninstall");
         msg
@@ -488,10 +590,14 @@ pub(super) async fn install(
         "log_path": log_path,
         "installed": true,
         "started": ok,
+        "reboot_persistence": reboot_persistence,
         "print_only": false,
         "code": code,
         "actions": actions,
     });
+    if let Some(ref linger_status) = linger {
+        payload["linger"] = serde_json::to_value(linger_status)?;
+    }
     if matches!(kind, Kind::Schtasks) && !windowless {
         payload["windowless"] = json!(false);
     }
@@ -579,6 +685,25 @@ pub(super) async fn status(kind: Option<Kind>) -> Result<Output> {
     );
     if let Some(pid) = status.pid {
         human.push_str(&format!("\n  pid:  {pid}"));
+    }
+    if let Some(ref linger) = status.linger {
+        match linger.state {
+            LingerState::Enabled => {
+                human.push_str("\n  linger: enabled");
+            }
+            LingerState::Disabled => {
+                human.push_str(&format!(
+                    "\n  linger: disabled (stops on logout / does not start at boot; run: {})",
+                    linger.enable_command_str()
+                ));
+            }
+            LingerState::Unknown => {
+                human.push_str(&format!(
+                    "\n  linger: unknown (could not verify user lingering; run: {})",
+                    linger.enable_command_str()
+                ));
+            }
+        }
     }
     if let Some(log) = &status.log_path {
         human.push_str(&format!("\n  log:  {}", log.display()));
@@ -735,13 +860,51 @@ pub(super) async fn uninstall(kind: Option<Kind>) -> Result<Output> {
             return Err(err).with_context(|| format!("failed to remove {}", path.display()));
         }
     };
+    let removed = file_removed || task_removed;
+    let mut linger_disabled = false;
+    let mut linger_preserved = false;
+    let mut linger_warning: Option<String> = None;
+    if matches!(kind, Kind::Systemd) {
+        if removed {
+            actions.push(execute(&["systemctl", "--user", "daemon-reload"]).await);
+        }
+        let user = current_linux_user();
+        let managed = linger_managed_by_velvet(&path, user.as_deref());
+        if managed {
+            if let Some(ref username) = user {
+                let current_state =
+                    detect_linger_state(Some(username), Path::new(SYSTEMD_LINGER_DIR)).await;
+                if current_state == LingerState::Disabled {
+                    remove_linger_marker(&path);
+                } else {
+                    let disable = execute(&["loginctl", "disable-linger", username.as_str()]).await;
+                    let disabled_ok = disable.exit_code == Some(0);
+                    actions.push(disable);
+                    remove_linger_marker(&path);
+                    if disabled_ok {
+                        linger_disabled = true;
+                    } else {
+                        linger_warning = Some(format!(
+                            "Could not disable user lingering automatically; run `{}` if you no longer need it.",
+                            linger_disable_sudo_command(username)
+                        ));
+                    }
+                }
+            } else {
+                remove_linger_marker(&path);
+            }
+        } else if removed {
+            let current_state =
+                detect_linger_state(user.as_deref(), Path::new(SYSTEMD_LINGER_DIR)).await;
+            if current_state == LingerState::Enabled {
+                linger_preserved = true;
+            }
+            remove_linger_marker(&path);
+        }
+    }
     drop(_lock);
     remove_lock_if_exists(&path);
-    let removed = file_removed || task_removed;
-    if matches!(kind, Kind::Systemd) && removed {
-        actions.push(execute(&["systemctl", "--user", "daemon-reload"]).await);
-    }
-    let human = if removed {
+    let mut human = if removed {
         format!(
             "Uninstalled Velvet Brain service ({:?}) and removed {}. Config, data, and logs were preserved.",
             kind,
@@ -750,10 +913,27 @@ pub(super) async fn uninstall(kind: Option<Kind>) -> Result<Output> {
     } else {
         format!("Velvet Brain service ({:?}) was not installed.", kind)
     };
-    Ok(Output::new(json!({
-        "manager": kind, "path": path, "removed": removed, "actions": actions,
-    }))?
-    .human(human))
+    if linger_disabled {
+        human.push_str("\nDisabled Linux user lingering that Velvet had enabled.");
+    } else if linger_preserved {
+        human.push_str("\nPre-existing Linux user lingering was left enabled.");
+    } else if let Some(ref warn) = linger_warning {
+        human.push_str(&format!("\nNote: {warn}"));
+    }
+    let mut payload = json!({
+        "manager": kind,
+        "path": path,
+        "removed": removed,
+        "actions": actions,
+    });
+    if matches!(kind, Kind::Systemd) {
+        payload["linger_disabled"] = json!(linger_disabled);
+        payload["linger_preserved"] = json!(linger_preserved);
+        if let Some(ref warn) = linger_warning {
+            payload["linger_warning"] = json!(warn);
+        }
+    }
+    Ok(Output::new(payload)?.human(human))
 }
 
 pub(super) async fn inspect_local_service() -> Option<ServiceStatus> {
@@ -779,6 +959,7 @@ async fn inspect_service(kind: Kind) -> Result<ServiceStatus> {
                         running,
                         pid,
                         enabled: None,
+                        linger: None,
                         last_result: None,
                         path,
                         log_path,
@@ -792,6 +973,7 @@ async fn inspect_service(kind: Kind) -> Result<ServiceStatus> {
                     running: false,
                     pid: None,
                     enabled: None,
+                    linger: None,
                     last_result: None,
                     path,
                     log_path,
@@ -803,6 +985,7 @@ async fn inspect_service(kind: Kind) -> Result<ServiceStatus> {
                     running: false,
                     pid: None,
                     enabled: None,
+                    linger: None,
                     last_result: None,
                     path,
                     log_path,
@@ -835,12 +1018,14 @@ async fn inspect_service(kind: Kind) -> Result<ServiceStatus> {
             } else {
                 None
             };
+            let linger = inspect_systemd_linger(&path).await;
             Ok(ServiceStatus {
                 manager: kind,
                 installed,
                 running,
                 pid,
                 enabled: None,
+                linger: Some(linger),
                 last_result: None,
                 path,
                 log_path,
@@ -863,6 +1048,7 @@ async fn inspect_service(kind: Kind) -> Result<ServiceStatus> {
                 running: is_running,
                 pid: None,
                 enabled,
+                linger: None,
                 last_result,
                 path,
                 log_path,
@@ -870,6 +1056,259 @@ async fn inspect_service(kind: Kind) -> Result<ServiceStatus> {
             })
         }
     }
+}
+
+fn sanitize_username(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('-')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+#[cfg(unix)]
+fn unix_effective_username() -> Option<String> {
+    use std::ffi::CStr;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let mut buf_len = 1024usize;
+    for _ in 0..4 {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buf = vec![0u8; buf_len];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd`, `buf`, and `result` are valid for the duration of `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            // SAFETY: `rc == 0` with non-null `result` guarantees `pwd` is initialized.
+            let pwd = unsafe { pwd.assume_init() };
+            if pwd.pw_name.is_null() {
+                return None;
+            }
+            let name = unsafe { CStr::from_ptr(pwd.pw_name) }
+                .to_str()
+                .ok()?
+                .to_owned();
+            return Some(name);
+        }
+        if rc == libc::ERANGE {
+            buf_len *= 2;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn current_linux_user() -> Option<String> {
+    #[cfg(unix)]
+    if let Some(name) = unix_effective_username().and_then(|u| sanitize_username(&u)) {
+        return Some(name);
+    }
+    for key in ["USER", "LOGNAME"] {
+        if let Ok(val) = std::env::var(key)
+            && let Some(clean) = sanitize_username(&val)
+        {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+fn linger_sudo_command(user: Option<&str>) -> String {
+    match user {
+        Some(u) => format!("sudo loginctl enable-linger {}", shell_word(u)),
+        None => "sudo loginctl enable-linger \"$USER\"".into(),
+    }
+}
+
+fn linger_disable_sudo_command(user: &str) -> String {
+    format!("sudo loginctl disable-linger {}", shell_word(user))
+}
+
+fn linger_marker_path(unit_path: &Path) -> PathBuf {
+    unit_path.with_file_name(LINGER_MARKER_NAME)
+}
+
+fn linger_managed_by_velvet(unit_path: &Path, user: Option<&str>) -> bool {
+    let Some(user) = user else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(linger_marker_path(unit_path)) else {
+        return false;
+    };
+    raw.trim() == user
+}
+
+fn write_linger_marker(unit_path: &Path, user: &str) -> Result<()> {
+    config::write_atomic(
+        &linger_marker_path(unit_path),
+        format!("{user}\n").as_bytes(),
+        false,
+    )?;
+    Ok(())
+}
+
+fn remove_linger_marker(unit_path: &Path) {
+    let _ = fs::remove_file(linger_marker_path(unit_path));
+}
+
+fn parse_loginctl_linger(stdout: &str) -> Option<LingerState> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value = trimmed
+            .strip_prefix("Linger=")
+            .or_else(|| trimmed.strip_prefix("linger="))
+            .unwrap_or(trimmed)
+            .trim();
+        if value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true") || value == "1" {
+            return Some(LingerState::Enabled);
+        }
+        if value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("false") || value == "0" {
+            return Some(LingerState::Disabled);
+        }
+    }
+    None
+}
+
+fn detect_linger_from_dir(linger_dir: &Path, user: &str) -> LingerState {
+    if !linger_dir.is_dir() {
+        return LingerState::Unknown;
+    }
+    match fs::metadata(linger_dir.join(user)) {
+        Ok(_) => LingerState::Enabled,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => LingerState::Disabled,
+        Err(_) => LingerState::Unknown,
+    }
+}
+
+async fn detect_linger_state(user: Option<&str>, linger_dir: &Path) -> LingerState {
+    let Some(user) = user else {
+        return LingerState::Unknown;
+    };
+    if let Ok(output) = run_output(&["loginctl", "show-user", "--property=Linger", user]).await
+        && output.status.success()
+        && let Some(state) = parse_loginctl_linger(&String::from_utf8_lossy(&output.stdout))
+    {
+        return state;
+    }
+    detect_linger_from_dir(linger_dir, user)
+}
+
+async fn inspect_systemd_linger(unit_path: &Path) -> LingerStatus {
+    let user = current_linux_user();
+    let state = detect_linger_state(user.as_deref(), Path::new(SYSTEMD_LINGER_DIR)).await;
+    let managed_by_velvet =
+        state == LingerState::Enabled && linger_managed_by_velvet(unit_path, user.as_deref());
+    let enable_command =
+        (state != LingerState::Enabled).then(|| linger_sudo_command(user.as_deref()));
+    LingerStatus {
+        state,
+        user,
+        managed_by_velvet,
+        enabled_now: None,
+        enable_command,
+        detail: None,
+    }
+}
+
+pub(super) async fn ensure_systemd_linger_locked(unit_path: &Path) -> (LingerStatus, Vec<Action>) {
+    let _lock = config::lock_for_update(unit_path).ok();
+    ensure_systemd_linger(unit_path).await
+}
+
+async fn ensure_systemd_linger(unit_path: &Path) -> (LingerStatus, Vec<Action>) {
+    let user = current_linux_user();
+    let linger_dir = Path::new(SYSTEMD_LINGER_DIR);
+    let initial_state = detect_linger_state(user.as_deref(), linger_dir).await;
+    let mut actions = Vec::new();
+
+    if initial_state == LingerState::Enabled {
+        let managed_by_velvet = linger_managed_by_velvet(unit_path, user.as_deref());
+        return (
+            LingerStatus {
+                state: LingerState::Enabled,
+                user,
+                managed_by_velvet,
+                enabled_now: Some(false),
+                enable_command: None,
+                detail: None,
+            },
+            actions,
+        );
+    }
+
+    let Some(ref username) = user else {
+        return (
+            LingerStatus {
+                state: initial_state,
+                user: None,
+                managed_by_velvet: false,
+                enabled_now: Some(false),
+                enable_command: Some(linger_sudo_command(None)),
+                detail: Some("could not determine current Linux username".into()),
+            },
+            actions,
+        );
+    };
+
+    let enable_action = execute(&["loginctl", "enable-linger", username.as_str()]).await;
+    let enabled_ok = enable_action.exit_code == Some(0);
+    let enable_err = enable_action.error.clone();
+    actions.push(enable_action);
+
+    if enabled_ok {
+        let mut managed_by_velvet = linger_managed_by_velvet(unit_path, Some(username));
+        if initial_state == LingerState::Disabled
+            && write_linger_marker(unit_path, username).is_ok()
+        {
+            managed_by_velvet = true;
+        }
+        return (
+            LingerStatus {
+                state: LingerState::Enabled,
+                user,
+                managed_by_velvet,
+                enabled_now: Some(true),
+                enable_command: None,
+                detail: None,
+            },
+            actions,
+        );
+    }
+
+    let enable_cmd = linger_sudo_command(Some(username));
+    (
+        LingerStatus {
+            state: initial_state,
+            user,
+            managed_by_velvet: false,
+            enabled_now: Some(false),
+            enable_command: Some(enable_cmd),
+            detail: enable_err,
+        },
+        actions,
+    )
 }
 
 fn parse_launchctl_print(stdout: &str) -> (bool, Option<u32>) {
@@ -892,7 +1331,7 @@ fn parse_launchctl_print(stdout: &str) -> (bool, Option<u32>) {
 }
 
 #[derive(Serialize)]
-struct Action {
+pub(super) struct Action {
     command: Vec<String>,
     exit_code: Option<i32>,
     error: Option<String>,
@@ -1285,6 +1724,138 @@ mod tests {
         assert!(plist.contains("<key>ProcessType</key><string>Interactive</string>"));
         assert!(plist.contains("Velvet &amp; Media &lt;Dir&gt;"));
         assert!(plist.contains("config &amp; &apos;quotes&apos;.toml"));
+    }
+
+    #[test]
+    fn parses_loginctl_linger_property_values() {
+        assert_eq!(
+            parse_loginctl_linger("Linger=yes\n"),
+            Some(LingerState::Enabled)
+        );
+        assert_eq!(
+            parse_loginctl_linger("Linger=no\n"),
+            Some(LingerState::Disabled)
+        );
+        assert_eq!(
+            parse_loginctl_linger("linger=true"),
+            Some(LingerState::Enabled)
+        );
+        assert_eq!(
+            parse_loginctl_linger("linger=false"),
+            Some(LingerState::Disabled)
+        );
+        assert_eq!(parse_loginctl_linger("yes\n"), Some(LingerState::Enabled));
+        assert_eq!(parse_loginctl_linger("no\n"), Some(LingerState::Disabled));
+        assert_eq!(parse_loginctl_linger("1"), Some(LingerState::Enabled));
+        assert_eq!(parse_loginctl_linger("0"), Some(LingerState::Disabled));
+        assert_eq!(
+            parse_loginctl_linger("\n  Linger=yes  \n"),
+            Some(LingerState::Enabled)
+        );
+        assert_eq!(parse_loginctl_linger(""), None);
+        assert_eq!(parse_loginctl_linger("Linger=maybe"), None);
+    }
+
+    #[test]
+    fn detects_linger_from_systemd_linger_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist");
+        assert_eq!(
+            detect_linger_from_dir(&missing, "alice"),
+            LingerState::Unknown
+        );
+
+        let linger_dir = tmp.path().join("linger");
+        fs::create_dir_all(&linger_dir).unwrap();
+        assert_eq!(
+            detect_linger_from_dir(&linger_dir, "alice"),
+            LingerState::Disabled
+        );
+
+        fs::write(linger_dir.join("alice"), b"").unwrap();
+        assert_eq!(
+            detect_linger_from_dir(&linger_dir, "alice"),
+            LingerState::Enabled
+        );
+        assert_eq!(
+            detect_linger_from_dir(&linger_dir, "bob"),
+            LingerState::Disabled
+        );
+    }
+
+    #[test]
+    fn sanitizes_usernames_and_formats_sudo_linger_commands() {
+        assert_eq!(sanitize_username("alice"), Some("alice".into()));
+        assert_eq!(sanitize_username(" pi_user-1 "), Some("pi_user-1".into()));
+        assert_eq!(sanitize_username(""), None);
+        assert_eq!(sanitize_username("."), None);
+        assert_eq!(sanitize_username(".."), None);
+        assert_eq!(sanitize_username("-root"), None);
+        assert_eq!(sanitize_username("../root"), None);
+        assert_eq!(sanitize_username("a/b"), None);
+        assert_eq!(sanitize_username("a b"), None);
+        assert_eq!(sanitize_username("alice\n"), Some("alice".into()));
+        assert_eq!(sanitize_username("ali\x07ce"), None);
+
+        assert_eq!(
+            linger_sudo_command(Some("alice")),
+            "sudo loginctl enable-linger alice"
+        );
+        assert_eq!(
+            linger_sudo_command(None),
+            "sudo loginctl enable-linger \"$USER\""
+        );
+        assert_eq!(
+            linger_disable_sudo_command("alice"),
+            "sudo loginctl disable-linger alice"
+        );
+    }
+
+    #[test]
+    fn linger_marker_tracks_only_matching_velvet_managed_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unit = tmp.path().join(UNIT);
+        assert!(!linger_managed_by_velvet(&unit, Some("alice")));
+
+        write_linger_marker(&unit, "alice").unwrap();
+        assert!(linger_managed_by_velvet(&unit, Some("alice")));
+        assert!(!linger_managed_by_velvet(&unit, Some("bob")));
+        assert!(!linger_managed_by_velvet(&unit, None));
+
+        remove_linger_marker(&unit);
+        assert!(!linger_managed_by_velvet(&unit, Some("alice")));
+    }
+
+    #[test]
+    fn linger_status_serializes_cleanly_for_enabled_and_disabled() {
+        let enabled = LingerStatus {
+            state: LingerState::Enabled,
+            user: Some("alice".into()),
+            managed_by_velvet: true,
+            enabled_now: Some(true),
+            enable_command: None,
+            detail: None,
+        };
+        let v = serde_json::to_value(&enabled).unwrap();
+        assert_eq!(v["state"], "enabled");
+        assert_eq!(v["user"], "alice");
+        assert_eq!(v["managed_by_velvet"], true);
+        assert_eq!(v["enabled_now"], true);
+        assert!(v.get("enable_command").is_none());
+
+        let disabled = LingerStatus {
+            state: LingerState::Disabled,
+            user: Some("alice".into()),
+            managed_by_velvet: false,
+            enabled_now: Some(false),
+            enable_command: Some("sudo loginctl enable-linger alice".into()),
+            detail: Some("Interactive authentication required.".into()),
+        };
+        let v = serde_json::to_value(&disabled).unwrap();
+        assert_eq!(v["state"], "disabled");
+        assert_eq!(v["managed_by_velvet"], false);
+        assert_eq!(v["enable_command"], "sudo loginctl enable-linger alice");
+        assert_eq!(v["detail"], "Interactive authentication required.");
     }
 
     #[cfg(target_os = "macos")]
