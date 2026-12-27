@@ -1984,4 +1984,59 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(path);
     }
+
+    #[tokio::test]
+    async fn open_prunes_legacy_introdb_kv_rows_and_keeps_aniskip_and_crosswalk() {
+        let dir = std::env::temp_dir().join(format!("velvet-introdb-kv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("velvet.db");
+        let db = VelvetDb::open(&path).await.unwrap();
+        db.kv_set("segments:v1:introdb:tt1234567:1:1", r#"{"old":1}"#)
+            .await
+            .unwrap();
+        db.kv_set("segments:v2:slots:introdb:42", r#"{"old":2}"#)
+            .await
+            .unwrap();
+        db.kv_set("segments:v2:slots:aniskip:42", r#"{"keep":"aniskip"}"#)
+            .await
+            .unwrap();
+        db.kv_set("segments:v1:external-id:tmdb:42", "tt1234567")
+            .await
+            .unwrap();
+        drop(db);
+
+        let reopened = VelvetDb::open(&path).await.unwrap();
+        assert_eq!(
+            reopened
+                .kv_get("segments:v1:introdb:tt1234567:1:1")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reopened
+                .kv_get("segments:v2:slots:introdb:42")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reopened
+                .kv_get("segments:v2:slots:aniskip:42")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"keep":"aniskip"}"#)
+        );
+        assert_eq!(
+            reopened
+                .kv_get("segments:v1:external-id:tmdb:42")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("tt1234567")
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

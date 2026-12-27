@@ -1,11 +1,16 @@
-//! File-local structural timelines with separately cached online markers.
-//! IntroDB timestamps are available under the ODbL (introdb.app).
+//! File-local structural timelines with locally synced IntroDB snapshots and
+//! separately cached AniSkip markers.
+//! Contains data from IntroDB (introdb.app), available under the ODbL.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use flate2::read::MultiGzDecoder;
 use reqwest::{StatusCode, header};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -18,37 +23,180 @@ use velvet_proto::{
 
 use crate::{BrainState, episode_map};
 
-const INTRODB_ORIGIN: &str = "https://api.introdb.app";
+const INTRODB_DATA_ORIGIN: &str = "https://data.introdb.app";
 const ANISKIP_ORIGIN: &str = "https://api.aniskip.com";
+const INTRODB_MANIFEST_FILE: &str = "manifest.json";
+const INTRODB_SEGMENTS_ENTRY: &str = "segments.csv.gz";
+const INTRODB_SCHEMA_VERSION: u32 = 1;
+
 const MAX_EPISODE_DURATION_MS: u64 = 86_400_000;
+const _: () = assert!(MAX_EPISODE_DURATION_MS <= u32::MAX as u64);
 const DURATION_GUARD_MS: u64 = 15_000;
 const EOF_TOLERANCE_MS: u64 = 250;
 const MAX_ANISKIP_PER_MINUTE: usize = 90;
 const CACHE_SLOTS: u16 = 2048;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(2500);
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SNAPSHOT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_SNAPSHOT_GZIP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SNAPSHOT_CSV_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SNAPSHOT_ROWS: usize = 2_000_000;
+const MAX_CSV_LINE_BYTES: usize = 4 * 1024;
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
+const SNAPSHOT_REFRESH_INTERVAL_SECS: u64 = DAY;
+const SNAPSHOT_FAILURE_BACKOFF: Duration = Duration::from_secs(5 * 60);
+const SNAPSHOT_BG_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
 const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_COOLDOWN: Duration = Duration::from_secs(HOUR);
 const MAX_EPISODE_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 
+const KIND_RECAP: u8 = 0;
+const KIND_INTRO: u8 = 1;
+const KIND_CREDITS: u8 = 2;
+const KIND_POST_CREDITS: u8 = 3;
+
+type SegmentsFlightRx = watch::Receiver<Option<EpisodeSegmentsResponse>>;
+
 pub(crate) struct SegmentService {
-    client: reqwest::Client,
-    origin: String,
+    aniskip_client: reqwest::Client,
     aniskip_origin: String,
-    requests: Mutex<Requests>,
+    aniskip: Mutex<AniSkipState>,
+    episode_in_flight: Mutex<HashMap<(u64, u16, u16), SegmentsFlightRx>>,
+    introdb: Arc<IntroDbStore>,
 }
 
 #[derive(Default)]
-struct Requests {
-    in_flight: HashMap<String, watch::Receiver<Option<EpisodeSegmentsResponse>>>,
-    episode_in_flight: HashMap<(u64, u16, u16), watch::Receiver<Option<EpisodeSegmentsResponse>>>,
+struct AniSkipState {
+    in_flight: HashMap<String, SegmentsFlightRx>,
     failures: HashMap<String, Instant>,
-    cooldown: [Option<Instant>; 2],
-    aniskip_starts: VecDeque<Instant>,
+    cooldown: Option<Instant>,
+    starts: VecDeque<Instant>,
+}
+
+struct IntroDbStore {
+    client: reqwest::Client,
+    origin: String,
+    cache_dir: PathBuf,
+    state: RwLock<IntroDbState>,
+    load_lock: tokio::sync::Mutex<()>,
+    sync: Mutex<IntroDbSyncState>,
+}
+
+#[derive(Default)]
+struct IntroDbState {
+    loaded: bool,
+    snapshot: Option<Arc<IntroDbSnapshot>>,
+    checked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Default)]
+struct IntroDbSyncState {
+    in_flight: Option<watch::Receiver<Option<Result<SyncOutcome, SyncError>>>>,
+    next_retry_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncOutcome {
+    Updated,
+    Unchanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncError {
+    Transient,
+    RateLimited(Duration),
+    InvalidData,
+}
+
+struct IntroDbSnapshot {
+    manifest: CachedManifest,
+    rows: Vec<SnapshotRow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnapshotRow {
+    imdb_num: u64,
+    start_ms: u32,
+    end_ms: u32,
+    season: u16,
+    episode: u16,
+    kind: u8,
+    is_movie: bool,
+}
+
+impl SnapshotRow {
+    fn sort_key(&self) -> (u64, bool, u16, u16, u8, u32, u32) {
+        (
+            self.imdb_num,
+            self.is_movie,
+            self.season,
+            self.episode,
+            self.kind,
+            self.start_ms,
+            self.end_ms,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct CachedManifest {
+    schema_version: u32,
+    generated_at: String,
+    checked_at: DateTime<Utc>,
+    license: String,
+    attribution: String,
+    file_name: String,
+    rows: u64,
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteManifest {
+    schema_version: u32,
+    generated_at: String,
+    license: String,
+    attribution: String,
+    files: Vec<RemoteManifestFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteManifestFile {
+    name: String,
+    rows: u64,
+    bytes: u64,
+    sha256: String,
+}
+
+struct ValidatedManifest {
+    schema_version: u32,
+    generated_at: String,
+    license: String,
+    attribution: String,
+    rows: u64,
+    bytes: u64,
+    sha256: String,
+}
+
+impl ValidatedManifest {
+    fn into_cached(self, checked_at: DateTime<Utc>) -> CachedManifest {
+        CachedManifest {
+            schema_version: self.schema_version,
+            generated_at: self.generated_at,
+            checked_at,
+            license: self.license,
+            attribution: self.attribution,
+            file_name: INTRODB_SEGMENTS_ENTRY.to_owned(),
+            rows: self.rows,
+            bytes: self.bytes,
+            sha256: self.sha256,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,13 +223,6 @@ impl CacheEntry {
     fn is_positive(&self) -> bool {
         !self.response.segments.is_empty() || !self.response.timeline.is_empty()
     }
-
-    fn empty() -> Self {
-        Self {
-            response: EpisodeSegmentsResponse::default(),
-            confirmed_absent: false,
-        }
-    }
 }
 
 enum FetchError {
@@ -90,49 +231,74 @@ enum FetchError {
 }
 
 impl SegmentService {
-    pub(crate) fn new() -> reqwest::Result<Self> {
-        Self::with_origins(INTRODB_ORIGIN, ANISKIP_ORIGIN)
+    pub(crate) fn new(data_dir: &Path) -> reqwest::Result<Self> {
+        Self::with_origins(data_dir, INTRODB_DATA_ORIGIN, ANISKIP_ORIGIN)
     }
 
     #[cfg(test)]
-    fn with_origin(origin: &str) -> reqwest::Result<Self> {
-        Self::with_origins(origin, origin)
+    fn with_origin(data_dir: &Path, origin: &str) -> reqwest::Result<Self> {
+        Self::with_origins(data_dir, origin, origin)
     }
 
-    fn with_origins(origin: &str, aniskip_origin: &str) -> reqwest::Result<Self> {
-        let client = reqwest::Client::builder()
+    fn with_origins(
+        data_dir: &Path,
+        introdb_origin: &str,
+        aniskip_origin: &str,
+    ) -> reqwest::Result<Self> {
+        let aniskip_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(UPSTREAM_TIMEOUT)
             .connect_timeout(Duration::from_secs(1))
             .user_agent(concat!("Velvet/", env!("VELVET_VERSION")))
             .build()?;
+        let introdb_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .user_agent(concat!("Velvet/", env!("VELVET_VERSION")))
+            .build()?;
+        let introdb = Arc::new(IntroDbStore {
+            client: introdb_client,
+            origin: introdb_origin.trim_end_matches('/').to_owned(),
+            cache_dir: introdb_cache_dir(data_dir),
+            state: RwLock::default(),
+            load_lock: tokio::sync::Mutex::new(()),
+            sync: Mutex::default(),
+        });
         Ok(Self {
-            client,
-            origin: origin.to_owned(),
-            aniskip_origin: aniskip_origin.to_owned(),
-            requests: Mutex::default(),
+            aniskip_client,
+            aniskip_origin: aniskip_origin.trim_end_matches('/').to_owned(),
+            aniskip: Mutex::default(),
+            episode_in_flight: Mutex::default(),
+            introdb,
         })
     }
 
-    async fn fetch(
-        &self,
-        imdb_id: &str,
-        season: u16,
-        episode: u16,
-    ) -> Result<CacheEntry, FetchError> {
-        let response = self
-            .client
-            .get(format!("{}/segments", self.origin))
-            .query(&[("imdb_id", imdb_id)])
-            .query(&[("season", season), ("episode", episode)])
-            .send()
-            .await
-            .map_err(|_| FetchError::Transient)?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(CacheEntry::empty());
+    /// Spawn the background IntroDB bulk snapshot refresher when online
+    /// segment lookups are enabled.
+    pub(crate) fn spawn_introdb_sync(&self, enabled: bool) -> Option<tokio::task::AbortHandle> {
+        if !enabled {
+            return None;
         }
-        let body = upstream_body(response, false).await?;
-        parse_segments(&body, imdb_id, season, episode).ok_or(FetchError::Transient)
+        let store = Arc::clone(&self.introdb);
+        Some(
+            tokio::spawn(async move {
+                store.ensure_loaded().await;
+                loop {
+                    let sleep_for = match store.fresh_remaining(Utc::now()) {
+                        Some(remaining) => remaining.max(Duration::from_secs(60)),
+                        None => match store.sync_now(false).await {
+                            Ok(_) => Duration::from_secs(SNAPSHOT_REFRESH_INTERVAL_SECS),
+                            Err(SyncError::RateLimited(delay)) => {
+                                delay.clamp(Duration::from_secs(60), MAX_COOLDOWN)
+                            }
+                            Err(_) => SNAPSHOT_BG_RETRY_DELAY,
+                        },
+                    };
+                    tokio::time::sleep(sleep_for).await;
+                }
+            })
+            .abort_handle(),
+        )
     }
 
     async fn fetch_aniskip(
@@ -142,7 +308,7 @@ impl SegmentService {
         seconds: u64,
     ) -> Result<CacheEntry, FetchError> {
         let response = self
-            .client
+            .aniskip_client
             .get(format!(
                 "{}/v2/skip-times/{mal_id}/{episode}",
                 self.aniskip_origin
@@ -153,81 +319,1003 @@ impl SegmentService {
             .await
             .map_err(|_| FetchError::Transient)?;
         let absent = response.status() == StatusCode::NOT_FOUND;
-        let body = upstream_body(response, absent).await?;
+        let body = upstream_body(response, absent, MAX_BODY_BYTES).await?;
         parse_aniskip(&body, absent).ok_or(FetchError::Transient)
     }
 
-    fn refresh(
+    fn refresh_aniskip(
         &self,
         key: String,
-        provider: usize,
         refresh: impl FnOnce(watch::Sender<Option<EpisodeSegmentsResponse>>),
     ) -> Option<watch::Receiver<Option<EpisodeSegmentsResponse>>> {
-        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = requests.in_flight.get(&key) {
+        let mut aniskip = self.aniskip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = aniskip.in_flight.get(&key) {
             return Some(active.clone());
         }
         let now = Instant::now();
-        requests.failures.retain(|_, until| *until > now);
-        if requests.cooldown[provider].is_some_and(|until| until > now)
-            || requests.in_flight.len() >= 64
-            || requests.failures.contains_key(&key)
+        aniskip.failures.retain(|_, until| *until > now);
+        if aniskip.cooldown.is_some_and(|until| until > now)
+            || aniskip.in_flight.len() >= 64
+            || aniskip.failures.contains_key(&key)
         {
             return None;
         }
-        if provider == 1 {
-            while requests
-                .aniskip_starts
-                .front()
-                .is_some_and(|start| now - *start >= Duration::from_secs(60))
-            {
-                requests.aniskip_starts.pop_front();
-            }
-            if requests.aniskip_starts.len() == MAX_ANISKIP_PER_MINUTE {
-                return None;
-            }
-            requests.aniskip_starts.push_back(now);
+        while aniskip
+            .starts
+            .front()
+            .is_some_and(|start| now - *start >= Duration::from_secs(60))
+        {
+            aniskip.starts.pop_front();
         }
+        if aniskip.starts.len() == MAX_ANISKIP_PER_MINUTE {
+            return None;
+        }
+        aniskip.starts.push_back(now);
         let (sender, receiver) = watch::channel(None);
-        requests.in_flight.insert(key, receiver.clone());
+        aniskip.in_flight.insert(key, receiver.clone());
         refresh(sender);
         Some(receiver)
     }
 
-    fn finish_refresh(&self, key: String, provider: usize, outcome: Result<(), FetchError>) {
-        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-        requests.in_flight.remove(&key);
+    fn finish_aniskip_refresh(&self, key: String, outcome: Result<(), FetchError>) {
+        let mut aniskip = self.aniskip.lock().unwrap_or_else(|e| e.into_inner());
+        aniskip.in_flight.remove(&key);
         let now = Instant::now();
         match outcome {
             Ok(()) => {}
             Err(FetchError::Transient) => {
-                requests.failures.insert(key, now + FAILURE_BACKOFF);
+                aniskip.failures.insert(key, now + FAILURE_BACKOFF);
             }
             Err(FetchError::RateLimited(delay)) => {
                 let until = now + delay.min(MAX_COOLDOWN);
-                requests.cooldown[provider] =
-                    Some(requests.cooldown[provider].map_or(until, |current| current.max(until)));
+                aniskip.cooldown =
+                    Some(aniskip.cooldown.map_or(until, |current| current.max(until)));
             }
         }
     }
+
     fn begin_episode(
         &self,
         key: (u64, u16, u16),
         start: impl FnOnce(watch::Sender<Option<EpisodeSegmentsResponse>>),
     ) -> watch::Receiver<Option<EpisodeSegmentsResponse>> {
-        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = requests.episode_in_flight.get(&key) {
+        let mut in_flight = self
+            .episode_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = in_flight.get(&key) {
             return active.clone();
         }
         let (sender, receiver) = watch::channel(None);
-        requests.episode_in_flight.insert(key, receiver.clone());
+        in_flight.insert(key, receiver.clone());
         start(sender);
         receiver
     }
 
     fn finish_episode(&self, key: (u64, u16, u16)) {
-        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-        requests.episode_in_flight.remove(&key);
+        let mut in_flight = self
+            .episode_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        in_flight.remove(&key);
+    }
+}
+
+pub(crate) fn introdb_cache_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("cache").join("introdb")
+}
+
+fn snapshot_filename(sha256: &str) -> String {
+    format!("segments-{sha256}.csv.gz")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    hex::encode(digest.as_ref())
+}
+
+fn normalize_sha256(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn parse_imdb_num(imdb_id: &str) -> Option<u64> {
+    if !episode_map::is_valid_imdb_id(imdb_id) {
+        return None;
+    }
+    imdb_id.strip_prefix("tt")?.parse::<u64>().ok()
+}
+
+fn validate_remote_manifest(body: &[u8]) -> Option<ValidatedManifest> {
+    let manifest: RemoteManifest = serde_json::from_slice(body).ok()?;
+    if manifest.schema_version != INTRODB_SCHEMA_VERSION {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(manifest.generated_at.trim()).ok()?;
+    if manifest.license.trim().is_empty() || manifest.attribution.trim().is_empty() {
+        return None;
+    }
+    let mut matched = None;
+    for file in manifest.files {
+        if file.name == INTRODB_SEGMENTS_ENTRY {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(file);
+        }
+    }
+    let file = matched?;
+    if file.bytes == 0
+        || file.bytes > MAX_SNAPSHOT_GZIP_BYTES as u64
+        || file.rows > MAX_SNAPSHOT_ROWS as u64
+    {
+        return None;
+    }
+    let sha256 = normalize_sha256(&file.sha256)?;
+    Some(ValidatedManifest {
+        schema_version: manifest.schema_version,
+        generated_at: manifest.generated_at.trim().to_owned(),
+        license: manifest.license.trim().to_owned(),
+        attribution: manifest.attribution.trim().to_owned(),
+        rows: file.rows,
+        bytes: file.bytes,
+        sha256,
+    })
+}
+
+fn validate_cached_manifest(manifest: &CachedManifest) -> bool {
+    manifest.schema_version == INTRODB_SCHEMA_VERSION
+        && manifest.file_name == INTRODB_SEGMENTS_ENTRY
+        && DateTime::parse_from_rfc3339(manifest.generated_at.trim()).is_ok()
+        && !manifest.license.trim().is_empty()
+        && !manifest.attribution.trim().is_empty()
+        && manifest.bytes > 0
+        && manifest.bytes <= MAX_SNAPSHOT_GZIP_BYTES as u64
+        && manifest.rows <= MAX_SNAPSHOT_ROWS as u64
+        && normalize_sha256(&manifest.sha256).as_deref() == Some(manifest.sha256.as_str())
+}
+
+struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> LimitedReader<R> {
+    fn new(inner: R, limit: usize) -> Self {
+        Self {
+            inner,
+            remaining: limit as u64,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max_read = (buf.len() as u64).min(self.remaining.saturating_add(1)) as usize;
+        let n = self.inner.read(&mut buf[..max_read])?;
+        if n as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompressed IntroDB snapshot exceeds byte cap",
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> io::Result<Option<String>> {
+    buf.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (take, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if buf.len().saturating_add(take) > max_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "IntroDB CSV line exceeds length limit",
+            ));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if done {
+            break;
+        }
+    }
+    let mut line = String::from_utf8(std::mem::take(buf)).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "IntroDB CSV is not valid UTF-8")
+    })?;
+    while line.ends_with(['\n', '\r']) {
+        line.pop();
+    }
+    Ok(Some(line))
+}
+
+fn split_csv_fields(line: &str, out: &mut Vec<String>) -> bool {
+    out.clear();
+    if !line.contains('"') {
+        out.extend(line.split(',').map(str::to_owned));
+        return true;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    loop {
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut field = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        field.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    let ch = line[i..].chars().next().unwrap();
+                    field.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return false;
+            }
+            out.push(field);
+            if i == bytes.len() {
+                return true;
+            }
+            if bytes[i] != b',' {
+                return false;
+            }
+            i += 1;
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                if bytes[i] == b'"' {
+                    return false;
+                }
+                i += 1;
+            }
+            out.push(line[start..i].to_owned());
+            if i == bytes.len() {
+                return true;
+            }
+            i += 1;
+        }
+    }
+}
+
+struct CsvColumns {
+    imdb_id: usize,
+    is_movie: usize,
+    season: usize,
+    episode: usize,
+    segment: usize,
+    start_ms: usize,
+    end_ms: usize,
+    min_columns: usize,
+}
+
+fn parse_csv_header(raw_header: &str) -> Option<CsvColumns> {
+    let header = raw_header.strip_prefix('\u{feff}').unwrap_or(raw_header);
+    let mut fields = Vec::new();
+    if !split_csv_fields(header, &mut fields) {
+        return None;
+    }
+    let mut imdb_id = None;
+    let mut is_movie = None;
+    let mut season = None;
+    let mut episode = None;
+    let mut segment = None;
+    let mut start_ms = None;
+    let mut end_ms = None;
+    for (idx, name) in fields.iter().enumerate() {
+        let slot = match name.trim() {
+            "imdb_id" => &mut imdb_id,
+            "is_movie" => &mut is_movie,
+            "season" => &mut season,
+            "episode" => &mut episode,
+            "segment" => &mut segment,
+            "start_ms" => &mut start_ms,
+            "end_ms" => &mut end_ms,
+            _ => continue,
+        };
+        if slot.replace(idx).is_some() {
+            return None;
+        }
+    }
+    let cols = CsvColumns {
+        imdb_id: imdb_id?,
+        is_movie: is_movie?,
+        season: season?,
+        episode: episode?,
+        segment: segment?,
+        start_ms: start_ms?,
+        end_ms: end_ms?,
+        min_columns: 0,
+    };
+    let max_idx = [
+        cols.imdb_id,
+        cols.is_movie,
+        cols.season,
+        cols.episode,
+        cols.segment,
+        cols.start_ms,
+        cols.end_ms,
+    ]
+    .into_iter()
+    .max()?;
+    Some(CsvColumns {
+        min_columns: max_idx + 1,
+        ..cols
+    })
+}
+
+fn parse_bool_field(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "t" | "true" | "1" => Some(true),
+        "f" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_segment_kind(raw: &str) -> Option<u8> {
+    match raw.trim() {
+        "recap" => Some(KIND_RECAP),
+        "intro" => Some(KIND_INTRO),
+        "outro" => Some(KIND_CREDITS),
+        "post-credits" | "post_credits" => Some(KIND_POST_CREDITS),
+        _ => None,
+    }
+}
+
+fn parse_csv_row<'a>(
+    fields: impl IntoIterator<Item = &'a str>,
+    cols: &CsvColumns,
+) -> Option<SnapshotRow> {
+    let mut imdb_raw = None;
+    let mut is_movie_raw = None;
+    let mut season_raw = None;
+    let mut episode_raw = None;
+    let mut segment_raw = None;
+    let mut start_raw = None;
+    let mut end_raw = None;
+    for (idx, field) in fields.into_iter().enumerate() {
+        if idx == cols.imdb_id {
+            imdb_raw = Some(field);
+        } else if idx == cols.is_movie {
+            is_movie_raw = Some(field);
+        } else if idx == cols.season {
+            season_raw = Some(field);
+        } else if idx == cols.episode {
+            episode_raw = Some(field);
+        } else if idx == cols.segment {
+            segment_raw = Some(field);
+        } else if idx == cols.start_ms {
+            start_raw = Some(field);
+        } else if idx == cols.end_ms {
+            end_raw = Some(field);
+        }
+        if idx + 1 >= cols.min_columns {
+            break;
+        }
+    }
+    let imdb_num = parse_imdb_num(imdb_raw?.trim())?;
+    let is_movie = parse_bool_field(is_movie_raw?)?;
+    let season = season_raw?.trim().parse::<u16>().ok()?;
+    let episode = episode_raw?.trim().parse::<u16>().ok()?;
+    if is_movie {
+        if season != 0 || episode != 0 {
+            return None;
+        }
+    } else if episode == 0 {
+        return None;
+    }
+    let kind = parse_segment_kind(segment_raw?)?;
+    let start_ms = start_raw?.trim().parse::<u64>().ok()?;
+    if start_ms > MAX_EPISODE_DURATION_MS {
+        return None;
+    }
+    let end_trimmed = end_raw?.trim();
+    let end_ms = if end_trimmed.is_empty() {
+        if kind == KIND_CREDITS && start_ms > 0 {
+            start_ms
+        } else {
+            return None;
+        }
+    } else {
+        let parsed = end_trimmed.parse::<u64>().ok()?;
+        if parsed > MAX_EPISODE_DURATION_MS {
+            return None;
+        }
+        if start_ms < parsed {
+            parsed
+        } else if kind == KIND_CREDITS && start_ms > 0 && start_ms == parsed {
+            start_ms
+        } else {
+            return None;
+        }
+    };
+    Some(SnapshotRow {
+        imdb_num,
+        start_ms: start_ms as u32,
+        end_ms: end_ms as u32,
+        season,
+        episode,
+        kind,
+        is_movie,
+    })
+}
+
+fn parse_snapshot_gzip(gz_bytes: &[u8], expected_rows: u64) -> Result<Vec<SnapshotRow>, SyncError> {
+    parse_snapshot_gzip_with_limits(
+        gz_bytes,
+        expected_rows,
+        MAX_SNAPSHOT_CSV_BYTES,
+        MAX_SNAPSHOT_ROWS,
+    )
+}
+
+fn parse_snapshot_gzip_with_limits(
+    gz_bytes: &[u8],
+    expected_rows: u64,
+    max_csv_bytes: usize,
+    max_rows: usize,
+) -> Result<Vec<SnapshotRow>, SyncError> {
+    if gz_bytes.len() < 2 || gz_bytes[0] != 0x1f || gz_bytes[1] != 0x8b {
+        return Err(SyncError::InvalidData);
+    }
+    let decoder = MultiGzDecoder::new(gz_bytes);
+    let limited = LimitedReader::new(decoder, max_csv_bytes);
+    let mut reader = BufReader::new(limited);
+    let mut line_buf = Vec::with_capacity(256);
+
+    let Some(header_line) = read_bounded_line(&mut reader, &mut line_buf, MAX_CSV_LINE_BYTES)
+        .map_err(|_| SyncError::InvalidData)?
+    else {
+        return Err(SyncError::InvalidData);
+    };
+    let cols = parse_csv_header(&header_line).ok_or(SyncError::InvalidData)?;
+
+    let capacity = usize::try_from(expected_rows).unwrap_or(0).min(max_rows);
+    let mut rows = Vec::with_capacity(capacity);
+    let mut raw_data_lines = 0usize;
+    let mut owned_fields = Vec::with_capacity(12);
+
+    while let Some(line) = read_bounded_line(&mut reader, &mut line_buf, MAX_CSV_LINE_BYTES)
+        .map_err(|_| SyncError::InvalidData)?
+    {
+        if line.trim().is_empty() {
+            continue;
+        }
+        raw_data_lines += 1;
+        if raw_data_lines > max_rows {
+            return Err(SyncError::InvalidData);
+        }
+        let parsed = if !line.contains('"') {
+            parse_csv_row(line.split(','), &cols)
+        } else if split_csv_fields(&line, &mut owned_fields) {
+            parse_csv_row(owned_fields.iter().map(String::as_str), &cols)
+        } else {
+            None
+        };
+        if let Some(row) = parsed {
+            rows.push(row);
+        }
+    }
+    if expected_rows > 0 && raw_data_lines == 0 {
+        return Err(SyncError::InvalidData);
+    }
+    rows.sort_unstable_by_key(SnapshotRow::sort_key);
+    rows.dedup();
+    Ok(rows)
+}
+
+impl IntroDbSnapshot {
+    fn contains_imdb(&self, imdb_id: &str) -> bool {
+        let Some(imdb_num) = parse_imdb_num(imdb_id) else {
+            return false;
+        };
+        let idx = self.rows.partition_point(|row| row.imdb_num < imdb_num);
+        self.rows
+            .get(idx)
+            .is_some_and(|row| row.imdb_num == imdb_num)
+    }
+
+    fn lookup_episode(&self, imdb_id: &str, season: u16, episode: u16) -> EpisodeSegmentsResponse {
+        self.lookup_key(imdb_id, false, season, episode)
+    }
+
+    #[cfg(test)]
+    fn lookup_movie(&self, imdb_id: &str) -> EpisodeSegmentsResponse {
+        self.lookup_key(imdb_id, true, 0, 0)
+    }
+
+    fn lookup_key(
+        &self,
+        imdb_id: &str,
+        is_movie: bool,
+        season: u16,
+        episode: u16,
+    ) -> EpisodeSegmentsResponse {
+        let Some(imdb_num) = parse_imdb_num(imdb_id) else {
+            return EpisodeSegmentsResponse::default();
+        };
+        let target = (imdb_num, is_movie, season, episode);
+        let start = self
+            .rows
+            .partition_point(|row| (row.imdb_num, row.is_movie, row.season, row.episode) < target);
+        let mut segments = Vec::new();
+        let mut timeline = Vec::new();
+        let mut outro_start_ms = None;
+        let mut has_recap = false;
+        let mut has_intro = false;
+
+        for row in &self.rows[start..] {
+            if (row.imdb_num, row.is_movie, row.season, row.episode) != target {
+                break;
+            }
+            let start_ms = u64::from(row.start_ms);
+            let end_ms = u64::from(row.end_ms);
+            match row.kind {
+                KIND_RECAP if start_ms < end_ms => {
+                    if !has_recap {
+                        has_recap = true;
+                        segments.push(SkipSegment {
+                            kind: SegmentKind::Recap,
+                            source: SegmentSource::IntroDb,
+                            start_ms,
+                            end_ms,
+                        });
+                    } else {
+                        timeline.push(marker(
+                            SegmentKind::Recap,
+                            SegmentSource::IntroDb,
+                            start_ms,
+                            end_ms,
+                            None,
+                            false,
+                        ));
+                    }
+                }
+                KIND_INTRO if start_ms < end_ms => {
+                    if !has_intro {
+                        has_intro = true;
+                        segments.push(SkipSegment {
+                            kind: SegmentKind::Intro,
+                            source: SegmentSource::IntroDb,
+                            start_ms,
+                            end_ms,
+                        });
+                    } else {
+                        timeline.push(marker(
+                            SegmentKind::Intro,
+                            SegmentSource::IntroDb,
+                            start_ms,
+                            end_ms,
+                            None,
+                            false,
+                        ));
+                    }
+                }
+                KIND_CREDITS => {
+                    if start_ms < end_ms {
+                        timeline.push(marker(
+                            SegmentKind::Credits,
+                            SegmentSource::IntroDb,
+                            start_ms,
+                            end_ms,
+                            None,
+                            false,
+                        ));
+                    } else if start_ms > 0 && outro_start_ms.is_none() {
+                        outro_start_ms = Some(start_ms);
+                    }
+                }
+                KIND_POST_CREDITS if start_ms < end_ms => {
+                    timeline.push(marker(
+                        SegmentKind::PostCredits,
+                        SegmentSource::IntroDb,
+                        start_ms,
+                        end_ms,
+                        None,
+                        false,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        EpisodeSegmentsResponse {
+            segments,
+            outro_start_ms,
+            timeline,
+            ..Default::default()
+        }
+    }
+}
+
+fn load_snapshot_from_disk(cache_dir: &Path) -> Option<IntroDbSnapshot> {
+    let manifest_path = cache_dir.join(INTRODB_MANIFEST_FILE);
+    let raw_manifest = match fs::read(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %manifest_path.display(), "failed to read cached IntroDB manifest");
+            return None;
+        }
+    };
+    let manifest: CachedManifest = match serde_json::from_slice(&raw_manifest) {
+        Ok(m) if validate_cached_manifest(&m) => m,
+        _ => {
+            tracing::warn!(path = %manifest_path.display(), "ignoring invalid cached IntroDB manifest");
+            return None;
+        }
+    };
+    let snapshot_path = cache_dir.join(snapshot_filename(&manifest.sha256));
+    let meta = match fs::metadata(&snapshot_path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %snapshot_path.display(), "cached IntroDB snapshot file missing");
+            return None;
+        }
+    };
+    if meta.len() != manifest.bytes || meta.len() > MAX_SNAPSHOT_GZIP_BYTES as u64 {
+        tracing::warn!(path = %snapshot_path.display(), "cached IntroDB snapshot size mismatch");
+        return None;
+    }
+    let gz_bytes = match fs::read(&snapshot_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %snapshot_path.display(), "failed to read cached IntroDB snapshot");
+            return None;
+        }
+    };
+    if gz_bytes.len() as u64 != manifest.bytes || sha256_hex(&gz_bytes) != manifest.sha256 {
+        tracing::warn!(path = %snapshot_path.display(), "cached IntroDB snapshot SHA-256 mismatch");
+        return None;
+    }
+    let rows = match parse_snapshot_gzip(&gz_bytes, manifest.rows) {
+        Ok(rows) => rows,
+        Err(_) => {
+            tracing::warn!(path = %snapshot_path.display(), "cached IntroDB snapshot failed gzip/CSV validation");
+            return None;
+        }
+    };
+    cleanup_stale_cache_files(cache_dir, &manifest.sha256);
+    Some(IntroDbSnapshot { manifest, rows })
+}
+
+fn persist_snapshot_atomic(
+    cache_dir: &Path,
+    manifest: &CachedManifest,
+    gz_bytes: &[u8],
+) -> anyhow::Result<()> {
+    let manifest_bytes = serde_json::to_vec(manifest)?;
+    // Publish content-addressed gzip payload first, then atomically swap the
+    // manifest pointer so a crash at any point leaves a valid snapshot on disk.
+    let snapshot_path = cache_dir.join(snapshot_filename(&manifest.sha256));
+    crate::config::write_atomic(&snapshot_path, gz_bytes, false)?;
+    let manifest_path = cache_dir.join(INTRODB_MANIFEST_FILE);
+    crate::config::write_atomic(&manifest_path, &manifest_bytes, false)?;
+    cleanup_stale_cache_files(cache_dir, &manifest.sha256);
+    Ok(())
+}
+
+fn persist_manifest_only_atomic(cache_dir: &Path, manifest: &CachedManifest) -> anyhow::Result<()> {
+    let manifest_bytes = serde_json::to_vec(manifest)?;
+    let manifest_path = cache_dir.join(INTRODB_MANIFEST_FILE);
+    crate::config::write_atomic(&manifest_path, &manifest_bytes, false)?;
+    Ok(())
+}
+
+fn cleanup_stale_cache_files(cache_dir: &Path, active_sha256: &str) {
+    let keep = snapshot_filename(active_sha256);
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let is_old_snapshot =
+            name.starts_with("segments-") && name.ends_with(".csv.gz") && name != keep;
+        let is_temp = name.starts_with(".velvet-") && name.ends_with(".tmp");
+        if is_old_snapshot || is_temp {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+struct SyncFlightGuard {
+    store: Arc<IntroDbStore>,
+    outcome: Option<Result<SyncOutcome, SyncError>>,
+    sender: watch::Sender<Option<Result<SyncOutcome, SyncError>>>,
+}
+
+impl SyncFlightGuard {
+    fn finish(mut self, outcome: Result<SyncOutcome, SyncError>) {
+        self.outcome = Some(outcome);
+    }
+}
+
+impl Drop for SyncFlightGuard {
+    fn drop(&mut self) {
+        let outcome = self.outcome.take().unwrap_or(Err(SyncError::Transient));
+        self.store.finish_sync(outcome);
+        let _ = self.sender.send(Some(outcome));
+    }
+}
+
+impl IntroDbStore {
+    fn current_snapshot(&self) -> (bool, Option<Arc<IntroDbSnapshot>>, Option<DateTime<Utc>>) {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (guard.loaded, guard.snapshot.clone(), guard.checked_at)
+    }
+
+    fn fresh_remaining(&self, now: DateTime<Utc>) -> Option<Duration> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let checked_at = guard.checked_at?;
+        let _ = guard.snapshot.as_ref()?;
+        let age = now.signed_duration_since(checked_at).num_seconds();
+        if age < 0 || (age as u64) >= SNAPSHOT_REFRESH_INTERVAL_SECS {
+            return None;
+        }
+        Some(Duration::from_secs(
+            SNAPSHOT_REFRESH_INTERVAL_SECS - age as u64,
+        ))
+    }
+
+    async fn ensure_loaded(&self) -> Option<Arc<IntroDbSnapshot>> {
+        let (loaded, snapshot, _) = self.current_snapshot();
+        if loaded {
+            return snapshot;
+        }
+        let _load_guard = self.load_lock.lock().await;
+        let (loaded, snapshot, _) = self.current_snapshot();
+        if loaded {
+            return snapshot;
+        }
+        let cache_dir = self.cache_dir.clone();
+        let disk = tokio::task::spawn_blocking(move || load_snapshot_from_disk(&cache_dir))
+            .await
+            .ok()
+            .flatten();
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.loaded = true;
+        if guard.snapshot.is_none()
+            && let Some(snap) = disk
+        {
+            guard.checked_at = Some(snap.manifest.checked_at);
+            guard.snapshot = Some(Arc::new(snap));
+        }
+        guard.snapshot.clone()
+    }
+
+    async fn snapshot_for_lookup(
+        self: &Arc<Self>,
+        deadline: Instant,
+    ) -> Option<Arc<IntroDbSnapshot>> {
+        let (loaded, snapshot, checked_at) = self.current_snapshot();
+        let (snapshot, checked_at) = if loaded {
+            (snapshot, checked_at)
+        } else {
+            let _ = timeout_at(deadline, self.ensure_loaded()).await;
+            let (_, snapshot, checked_at) = self.current_snapshot();
+            (snapshot, checked_at)
+        };
+        if let Some(snap) = snapshot {
+            let fresh = checked_at.is_some_and(|at| {
+                velvet_db::is_fresh(at, Utc::now(), SNAPSHOT_REFRESH_INTERVAL_SECS)
+            });
+            if !fresh {
+                // Serve the existing snapshot immediately and refresh in the background.
+                let _ = self.start_sync(false);
+            }
+            return Some(snap);
+        }
+        // First-ever lookup with no local snapshot: coalesce a single bulk
+        // download and wait up to the caller deadline.
+        if let Some(mut rx) = self.start_sync(false)
+            && rx.borrow().is_none()
+        {
+            let _ = timeout_at(deadline, rx.changed()).await;
+        }
+        self.current_snapshot().1
+    }
+
+    fn start_sync(
+        self: &Arc<Self>,
+        force: bool,
+    ) -> Option<watch::Receiver<Option<Result<SyncOutcome, SyncError>>>> {
+        let mut sync = self.sync.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = &sync.in_flight {
+            return Some(active.clone());
+        }
+        if !force
+            && sync
+                .next_retry_at
+                .is_some_and(|until| until > Instant::now())
+        {
+            return None;
+        }
+        let (sender, receiver) = watch::channel(None);
+        sync.in_flight = Some(receiver.clone());
+        let store = Arc::clone(self);
+        tokio::spawn(async move {
+            let guard = SyncFlightGuard {
+                store: Arc::clone(&store),
+                outcome: None,
+                sender,
+            };
+            let outcome = store.execute_sync().await;
+            guard.finish(outcome);
+        });
+        Some(receiver)
+    }
+
+    async fn sync_now(self: &Arc<Self>, force: bool) -> Result<SyncOutcome, SyncError> {
+        let Some(mut rx) = self.start_sync(force) else {
+            return Err(SyncError::Transient);
+        };
+        if let Some(result) = *rx.borrow() {
+            return result;
+        }
+        if rx.changed().await.is_ok()
+            && let Some(result) = *rx.borrow()
+        {
+            return result;
+        }
+        Err(SyncError::Transient)
+    }
+
+    fn finish_sync(&self, outcome: Result<SyncOutcome, SyncError>) {
+        let mut sync = self.sync.lock().unwrap_or_else(|e| e.into_inner());
+        sync.in_flight = None;
+        let now = Instant::now();
+        match outcome {
+            Ok(_) => {
+                sync.next_retry_at = None;
+            }
+            Err(SyncError::RateLimited(delay)) => {
+                let until = now + delay.min(MAX_COOLDOWN);
+                sync.next_retry_at = Some(
+                    sync.next_retry_at
+                        .map_or(until, |current| current.max(until)),
+                );
+            }
+            Err(SyncError::Transient | SyncError::InvalidData) => {
+                sync.next_retry_at = Some(now + SNAPSHOT_FAILURE_BACKOFF);
+            }
+        }
+    }
+
+    async fn execute_sync(&self) -> Result<SyncOutcome, SyncError> {
+        let existing = self.ensure_loaded().await;
+
+        let manifest_url = format!("{}/latest/{INTRODB_MANIFEST_FILE}", self.origin);
+        let manifest_resp = self
+            .client
+            .get(&manifest_url)
+            .timeout(MANIFEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|_| SyncError::Transient)?;
+        let manifest_bytes = upstream_body(manifest_resp, false, MAX_MANIFEST_BYTES)
+            .await
+            .map_err(SyncError::from)?;
+        let validated = validate_remote_manifest(&manifest_bytes).ok_or(SyncError::InvalidData)?;
+        let now = Utc::now();
+
+        if let Some(current) = existing.as_ref()
+            && current.manifest.sha256 == validated.sha256
+            && current.manifest.bytes == validated.bytes
+        {
+            let refreshed = validated.into_cached(now);
+            let cache_dir = self.cache_dir.clone();
+            let refreshed_for_disk = refreshed.clone();
+            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                persist_manifest_only_atomic(&cache_dir, &refreshed_for_disk)
+            })
+            .await
+            {
+                tracing::warn!(error = %err, "failed to refresh cached IntroDB manifest timestamp");
+            }
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.checked_at = Some(now);
+            return Ok(SyncOutcome::Unchanged);
+        }
+
+        let snapshot_url = format!("{}/latest/{INTRODB_SEGMENTS_ENTRY}", self.origin);
+        let snapshot_resp = self
+            .client
+            .get(&snapshot_url)
+            .timeout(SNAPSHOT_DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|_| SyncError::Transient)?;
+        let max_bytes = usize::try_from(validated.bytes)
+            .unwrap_or(MAX_SNAPSHOT_GZIP_BYTES)
+            .min(MAX_SNAPSHOT_GZIP_BYTES);
+        let gz_bytes = upstream_body(snapshot_resp, false, max_bytes)
+            .await
+            .map_err(SyncError::from)?;
+
+        if gz_bytes.len() as u64 != validated.bytes {
+            tracing::warn!(
+                expected = validated.bytes,
+                actual = gz_bytes.len(),
+                "IntroDB snapshot byte length mismatch; keeping previous snapshot"
+            );
+            return Err(SyncError::InvalidData);
+        }
+
+        let cache_dir = self.cache_dir.clone();
+        let cached_manifest = validated.into_cached(now);
+        let built = tokio::task::spawn_blocking(move || -> Result<IntroDbSnapshot, SyncError> {
+            let actual_sha = sha256_hex(&gz_bytes);
+            if actual_sha != cached_manifest.sha256 {
+                tracing::warn!(
+                    expected = %cached_manifest.sha256,
+                    actual = %actual_sha,
+                    "IntroDB snapshot SHA-256 mismatch; keeping previous snapshot"
+                );
+                return Err(SyncError::InvalidData);
+            }
+            let rows = parse_snapshot_gzip(&gz_bytes, cached_manifest.rows)?;
+            if let Err(err) = persist_snapshot_atomic(&cache_dir, &cached_manifest, &gz_bytes) {
+                tracing::warn!(error = %err, "failed to persist verified IntroDB snapshot");
+                return Err(SyncError::Transient);
+            }
+            Ok(IntroDbSnapshot {
+                manifest: cached_manifest,
+                rows,
+            })
+        })
+        .await
+        .map_err(|_| SyncError::Transient)??;
+
+        let row_count = built.rows.len();
+        let sha_prefix: String = built.manifest.sha256.chars().take(12).collect();
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.loaded = true;
+        guard.checked_at = Some(now);
+        guard.snapshot = Some(Arc::new(built));
+        tracing::info!(
+            rows = row_count,
+            sha256 = %sha_prefix,
+            "synced IntroDB bulk segment snapshot"
+        );
+        Ok(SyncOutcome::Updated)
+    }
+}
+
+impl From<FetchError> for SyncError {
+    fn from(err: FetchError) -> Self {
+        match err {
+            FetchError::Transient => Self::Transient,
+            FetchError::RateLimited(delay) => Self::RateLimited(delay),
+        }
     }
 }
 
@@ -261,19 +1349,32 @@ async fn intro_segments(
                 key: ep_key,
             };
             let result = async {
-                let resolved = timeout_at(deadline, async {
-                    let imdb_id = series_imdb_id(&worker, tmdb_id).await?;
-                    let mapped = episode_map::resolve_episode_for_segments(
-                        &worker, &imdb_id, tmdb_id, season, episode,
-                    )
-                    .await?;
-                    Some((imdb_id, mapped))
-                })
-                .await;
-                let Ok(Some((imdb_id, mapped))) = resolved else {
+                let (imdb_id, snapshot) = tokio::join!(
+                    timeout_at(deadline, series_imdb_id(&worker, tmdb_id)),
+                    worker.segments.introdb.snapshot_for_lookup(deadline),
+                );
+                let Ok(Some(imdb_id)) = imdb_id else {
                     return EpisodeSegmentsResponse::default();
                 };
-                cached_segments(&worker, imdb_id, mapped.season, mapped.episode, deadline).await
+                let Some(snapshot) = snapshot else {
+                    return EpisodeSegmentsResponse::default();
+                };
+                // Skip TMDb/Cinemeta episode-alignment work when the local
+                // snapshot has no rows for this show at all.
+                if !snapshot.contains_imdb(&imdb_id) {
+                    return EpisodeSegmentsResponse::default();
+                }
+                let Ok(Some(mapped)) = timeout_at(
+                    deadline,
+                    episode_map::resolve_episode_for_segments(
+                        &worker, &imdb_id, tmdb_id, season, episode,
+                    ),
+                )
+                .await
+                else {
+                    return EpisodeSegmentsResponse::default();
+                };
+                snapshot.lookup_episode(&imdb_id, mapped.season, mapped.episode)
             }
             .await;
             let _ = sender.send(Some(result));
@@ -328,12 +1429,7 @@ struct CacheSlot<T> {
 pub(crate) fn segment_cache_slot(key: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
     let slot = u16::from_be_bytes(digest.as_ref()[..2].try_into().unwrap()) % CACHE_SLOTS;
-    let provider = if key.starts_with("segments:v1:aniskip:") {
-        "aniskip"
-    } else {
-        "introdb"
-    };
-    format!("segments:v2:slots:{provider}:{slot}")
+    format!("segments:v2:slots:aniskip:{slot}")
 }
 
 async fn read_cache(state: &BrainState, key: &str) -> Option<(CacheEntry, DateTime<Utc>)> {
@@ -356,79 +1452,35 @@ async fn store_cache(state: &BrainState, key: &str, entry: &CacheEntry) {
     }
 }
 
-enum ProviderQuery {
-    IntroDb(String, u16, u16),
-    AniSkip(u64, u32, u64),
-}
-
-impl ProviderQuery {
-    fn key_and_index(&self) -> (String, usize) {
-        match self {
-            Self::IntroDb(id, season, episode) => (
-                format!("segments:v2:introdb:imdb:{id}:{season}:{episode}"),
-                0,
-            ),
-            Self::AniSkip(id, episode, seconds) => (
-                format!("segments:v1:aniskip:mal:{id}:{episode}:{seconds}"),
-                1,
-            ),
-        }
-    }
-
-    async fn fetch(self, service: &SegmentService) -> Result<CacheEntry, FetchError> {
-        match self {
-            Self::IntroDb(id, season, episode) => service.fetch(&id, season, episode).await,
-            Self::AniSkip(id, episode, seconds) => {
-                service.fetch_aniskip(id, episode, seconds).await
-            }
-        }
-    }
-}
-
-async fn cached_segments(
-    state: &Arc<BrainState>,
-    imdb_id: String,
-    season: u16,
-    episode: u16,
-    deadline: Instant,
-) -> EpisodeSegmentsResponse {
-    cached_provider(
-        state,
-        ProviderQuery::IntroDb(imdb_id, season, episode),
-        deadline,
-    )
-    .await
-}
-
-struct RefreshFlight {
+struct AniSkipRefreshFlight {
     state: Arc<BrainState>,
     key: String,
-    provider: usize,
     outcome: Result<(), FetchError>,
 }
 
-impl RefreshFlight {
+impl AniSkipRefreshFlight {
     fn finish(mut self, outcome: Result<(), FetchError>) {
         self.outcome = outcome;
     }
 }
 
-impl Drop for RefreshFlight {
+impl Drop for AniSkipRefreshFlight {
     fn drop(&mut self) {
-        self.state.segments.finish_refresh(
+        self.state.segments.finish_aniskip_refresh(
             std::mem::take(&mut self.key),
-            self.provider,
             std::mem::replace(&mut self.outcome, Ok(())),
         );
     }
 }
 
-async fn cached_provider(
+async fn cached_aniskip(
     state: &Arc<BrainState>,
-    query: ProviderQuery,
+    mal_id: u64,
+    episode: u32,
+    seconds: u64,
     deadline: Instant,
 ) -> EpisodeSegmentsResponse {
-    let (key, provider) = query.key_and_index();
+    let key = format!("segments:v1:aniskip:mal:{mal_id}:{episode}:{seconds}");
     let mut fallback = EpisodeSegmentsResponse::default();
     if let Ok(Some((entry, updated_at))) = timeout_at(deadline, read_cache(state, &key)).await {
         let now = Utc::now();
@@ -443,11 +1495,10 @@ async fn cached_provider(
     if Instant::now() >= deadline {
         return fallback;
     }
-    let Some(mut result) = state.segments.refresh(key.clone(), provider, |sender| {
-        let flight = RefreshFlight {
+    let Some(mut result) = state.segments.refresh_aniskip(key.clone(), |sender| {
+        let flight = AniSkipRefreshFlight {
             state: state.clone(),
             key,
-            provider,
             outcome: Err(FetchError::Transient),
         };
         // Keep the shared fetch alive even if its first HTTP caller disconnects.
@@ -462,8 +1513,9 @@ async fn cached_provider(
                 {
                     return Ok((entry, false));
                 }
-                query
-                    .fetch(&worker.segments)
+                worker
+                    .segments
+                    .fetch_aniskip(mal_id, episode, seconds)
                     .await
                     .map(|entry| (entry, true))
             })
@@ -503,33 +1555,6 @@ fn retry_after(value: &str) -> Option<Duration> {
     Some((date.to_utc() - Utc::now()).to_std().unwrap_or_default())
 }
 
-#[derive(Deserialize)]
-struct IntroDbPayload {
-    imdb_id: Option<String>,
-    season: Option<u16>,
-    episode: Option<u16>,
-    intro: Option<RawSegment>,
-    recap: Option<RawSegment>,
-    outro: Option<RawSegment>,
-    post_credits: Option<RawSegment>,
-    reference_duration_ms: Option<f64>,
-    episode_duration_ms: Option<f64>,
-    #[serde(default)]
-    no_intro: bool,
-    #[serde(default)]
-    no_recap: bool,
-    #[serde(default)]
-    no_outro: bool,
-}
-
-#[derive(Deserialize)]
-struct RawSegment {
-    start_ms: Option<f64>,
-    end_ms: Option<f64>,
-    start_sec: Option<f64>,
-    end_sec: Option<f64>,
-}
-
 fn timestamp(ms: Option<f64>, seconds: Option<f64>) -> Option<u64> {
     let millis = ms.or_else(|| seconds.map(|value| value * 1000.0))?;
     (0.0..=MAX_EPISODE_MS)
@@ -537,109 +1562,10 @@ fn timestamp(ms: Option<f64>, seconds: Option<f64>) -> Option<u64> {
         .then(|| millis.round() as u64)
 }
 
-impl RawSegment {
-    fn bounds(&self) -> (Option<u64>, Option<u64>) {
-        (
-            timestamp(self.start_ms, self.start_sec),
-            timestamp(self.end_ms, self.end_sec),
-        )
-    }
-}
-
-fn parse_segments(body: &[u8], imdb_id: &str, season: u16, episode: u16) -> Option<CacheEntry> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let object = value.as_object()?;
-    if ![
-        "intro",
-        "recap",
-        "outro",
-        "post_credits",
-        "no_intro",
-        "no_recap",
-        "no_outro",
-    ]
-    .iter()
-    .any(|key| object.contains_key(*key))
-    {
-        return None;
-    }
-    let payload: IntroDbPayload = IntroDbPayload::deserialize(&value).ok()?;
-    if (object.contains_key("imdb_id") && payload.imdb_id.as_deref() != Some(imdb_id))
-        || (object.contains_key("season") && payload.season != Some(season))
-        || (object.contains_key("episode") && payload.episode != Some(episode))
-    {
-        return None;
-    }
-
-    let mut segments = Vec::new();
-    for (kind, raw, absent) in [
-        (SegmentKind::Recap, payload.recap, payload.no_recap),
-        (SegmentKind::Intro, payload.intro, payload.no_intro),
-    ] {
-        if !absent
-            && let Some(raw) = raw
-            && let (Some(start_ms), Some(end_ms)) = raw.bounds()
-            && end_ms > start_ms
-        {
-            segments.push(SkipSegment {
-                kind,
-                source: SegmentSource::IntroDb,
-                start_ms,
-                end_ms,
-            });
-        }
-    }
-    let reference_duration_ms = timestamp(
-        payload
-            .reference_duration_ms
-            .or(payload.episode_duration_ms),
-        None,
-    )
-    .filter(|value| *value > 0);
-    let mut timeline = Vec::new();
-    let mut outro_start_ms = None;
-    for (kind, raw) in [
-        (
-            SegmentKind::Credits,
-            payload.outro.filter(|_| !payload.no_outro),
-        ),
-        (SegmentKind::PostCredits, payload.post_credits),
-    ] {
-        let Some(raw) = raw else { continue };
-        let (start, end) = raw.bounds();
-        if let (Some(start_ms), Some(end_ms)) = (start, end)
-            && start_ms < end_ms
-        {
-            timeline.push(marker(
-                kind,
-                SegmentSource::IntroDb,
-                start_ms,
-                end_ms,
-                reference_duration_ms,
-                false,
-            ));
-        } else if kind == SegmentKind::Credits
-            && ((raw.end_ms.is_none() && raw.end_sec.is_none())
-                || (start.is_some() && start == end))
-        {
-            outro_start_ms = start.filter(|start| *start > 0);
-        }
-    }
-    Some(CacheEntry {
-        response: EpisodeSegmentsResponse {
-            segments,
-            outro_start_ms,
-            timeline,
-            reference_duration_ms,
-            ..Default::default()
-        },
-        confirmed_absent: payload.no_intro && payload.no_recap,
-    })
-}
-
 async fn upstream_body(
     mut response: reqwest::Response,
     allow_not_found: bool,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, FetchError> {
     match response.status() {
         StatusCode::TOO_MANY_REQUESTS => {
@@ -657,13 +1583,13 @@ async fn upstream_body(
     }
     if response
         .content_length()
-        .is_some_and(|len| len > MAX_BODY_BYTES as u64)
+        .is_some_and(|len| len > max_bytes as u64)
     {
         return Err(FetchError::Transient);
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| FetchError::Transient)? {
-        if chunk.len() > MAX_BODY_BYTES - body.len() {
+        if chunk.len() > max_bytes.saturating_sub(body.len()) {
             return Err(FetchError::Transient);
         }
         body.extend_from_slice(&chunk);
@@ -811,12 +1737,7 @@ pub(crate) async fn episode_timeline(
                 return EpisodeSegmentsResponse::default();
             };
             let seconds = (((duration + 2500) / 5000) * 5).max(1);
-            cached_provider(
-                state,
-                ProviderQuery::AniSkip(id, episode, seconds),
-                deadline,
-            )
-            .await
+            cached_aniskip(state, id, episode, seconds, deadline).await
         })
     } else {
         Default::default()
@@ -855,12 +1776,7 @@ pub(crate) async fn work_timeline(
                     return EpisodeSegmentsResponse::default();
                 };
                 let seconds = (((duration + 2500) / 5000) * 5).max(1);
-                cached_provider(
-                    state,
-                    ProviderQuery::AniSkip(id, episode, seconds),
-                    deadline,
-                )
-                .await
+                cached_aniskip(state, id, episode, seconds, deadline).await
             }
         )
     } else {
@@ -1176,91 +2092,161 @@ fn merge_timeline(
 }
 
 #[cfg(test)]
+pub(crate) fn seed_introdb_snapshot_for_test(
+    data_dir: &Path,
+    csv: &str,
+    checked_at: DateTime<Utc>,
+) {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(csv.as_bytes()).unwrap();
+    let gz_bytes = encoder.finish().unwrap();
+    let rows = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count() as u64;
+    let manifest = CachedManifest {
+        schema_version: INTRODB_SCHEMA_VERSION,
+        generated_at: checked_at.to_rfc3339(),
+        checked_at,
+        license: "ODbL-1.0".into(),
+        attribution: "Contains data from IntroDB (introdb.app), available under the ODbL.".into(),
+        file_name: INTRODB_SEGMENTS_ENTRY.into(),
+        rows,
+        bytes: gz_bytes.len() as u64,
+        sha256: sha256_hex(&gz_bytes),
+    };
+    persist_snapshot_atomic(&introdb_cache_dir(data_dir), &manifest, &gz_bytes).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::body::{Body, Bytes};
     use axum::extract::Request;
     use axum::response::Response;
     use axum::{Router, routing::get};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
 
     const IMDB: &str = "tt1234567";
-    const KEY: &str = "segments:v2:introdb:imdb:tt1234567:1:1";
-    const POSITIVE: &str = r#"{
-        "imdb_id":"tt1234567","season":1,"episode":1,
-        "recap":{"start_ms":0,"end_ms":22400},
-        "intro":{"start_sec":24.5,"end_sec":58},
-        "outro":{"start_ms":3395000}
-    }"#;
+    const CSV_HEADER: &str = "imdb_id,is_movie,season,episode,segment,start_ms,end_ms,confidence,submission_count,updated_at";
+    const SAMPLE_CSV: &str = concat!(
+        "imdb_id,is_movie,season,episode,segment,start_ms,end_ms,confidence,submission_count,updated_at\n",
+        "tt1234567,f,1,1,recap,0,22400,1.000,3,2026-12-20T00:00:00Z\n",
+        "tt1234567,f,1,1,intro,24500,58000,0.980,5,2026-12-20T00:00:00Z\n",
+        "tt1234567,f,1,1,outro,3395000,3420000,0.950,2,2026-12-20T00:00:00Z\n",
+        "tt1234567,f,1,1,post-credits,3425000,3450000,0.900,1,2026-12-20T00:00:00Z\n",
+        "tt1234567,f,1,2,outro,540000,,0.800,1,2026-12-20T00:00:00Z\n",
+        "tt0020821,t,0,0,outro,4341718,4348576,1.000,1,2026-09-24T12:12:20Z\n",
+        "tt0020821,t,0,0,post-credits,4350000,4380000,1.000,1,2026-09-24T12:12:20Z\n",
+    );
 
-    fn parse(body: &str) -> Option<CacheEntry> {
-        parse_segments(body.as_bytes(), IMDB, 1, 1)
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw).unwrap();
+        encoder.finish().unwrap()
     }
 
-    #[test]
-    fn parses_nullable_ranges_and_applies_all_three_cache_lifetimes() {
-        let positive = parse(POSITIVE).unwrap();
-        assert_eq!(positive.ttl(), 7 * DAY);
-        assert_eq!(positive.response.outro_start_ms, Some(3395000));
-        assert_eq!(
-            positive.response.segments,
-            [
-                SkipSegment {
-                    kind: SegmentKind::Recap,
-                    source: SegmentSource::IntroDb,
-                    start_ms: 0,
-                    end_ms: 22400
-                },
-                SkipSegment {
-                    kind: SegmentKind::Intro,
-                    source: SegmentSource::IntroDb,
-                    start_ms: 24500,
-                    end_ms: 58000
+    fn manifest_json_for(gz: &[u8], rows: u64) -> String {
+        manifest_json_with_sha(gz.len() as u64, rows, &sha256_hex(gz))
+    }
+
+    fn manifest_json_with_sha(bytes: u64, rows: u64, sha256: &str) -> String {
+        serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-27T06:14:32Z",
+            "license": "ODbL-1.0",
+            "license_url": "https://opendatacommons.org/licenses/odbl/1-0/",
+            "attribution": "Contains data from IntroDB (introdb.app), available under the ODbL.",
+            "files": [
+                {
+                    "name": "segments.csv.gz",
+                    "rows": rows,
+                    "bytes": bytes,
+                    "sha256": sha256
                 }
             ]
-        );
-        let absent =
-            parse(r#"{"intro":null,"recap":null,"no_intro":true,"no_recap":true}"#).unwrap();
-        assert_eq!(absent.ttl(), DAY);
-        assert_eq!(absent.response, EpisodeSegmentsResponse::default());
-
-        let outro_only =
-            parse(r#"{"outro":{"start_ms":1000,"end_ms":null},"no_recap":true}"#).unwrap();
-        assert_eq!(outro_only.ttl(), 6 * HOUR);
-        assert_eq!(outro_only.response.outro_start_ms, Some(1000));
-        let now = Utc::now();
-        assert!(positive.can_serve_stale(now - chrono::Duration::days(29), now));
-        assert!(!positive.can_serve_stale(now - chrono::Duration::days(31), now));
-        assert!(!outro_only.can_serve_stale(now, now));
+        })
+        .to_string()
     }
 
-    #[test]
-    fn rejects_mismatched_echoes_and_drops_invalid_ranges() {
-        for malformed in [
-            r#"{"intro":null,"imdb_id":"tt7654321"}"#,
-            r#"{"intro":null,"season":2}"#,
-            r#"{"intro":null,"episode":2}"#,
-            r#"{"intro":null,"episode":null}"#,
-            r#"{"intro":{"start_ms":NaN,"end_ms":14}}"#,
-            r#"{"error":"internal error"}"#,
-        ] {
-            assert!(parse(malformed).is_none(), "{malformed}");
+    fn snapshot_from_csv(csv: &str) -> IntroDbSnapshot {
+        let gz = gzip_bytes(csv.as_bytes());
+        let row_count = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).count() as u64;
+        let rows = parse_snapshot_gzip(&gz, row_count).unwrap();
+        IntroDbSnapshot {
+            manifest: CachedManifest {
+                schema_version: 1,
+                generated_at: "2026-12-27T06:14:32Z".into(),
+                checked_at: Utc::now(),
+                license: "ODbL-1.0".into(),
+                attribution: "Contains data from IntroDB (introdb.app), available under the ODbL."
+                    .into(),
+                file_name: INTRODB_SEGMENTS_ENTRY.into(),
+                rows: row_count,
+                bytes: gz.len() as u64,
+                sha256: sha256_hex(&gz),
+            },
+            rows,
         }
-        for invalid in [
-            r#"{"intro":{"start_ms":-1,"end_ms":4000}}"#,
-            r#"{"recap":{"start_ms":3000,"end_ms":3000}}"#,
-            r#"{"intro":{"start_ms":3000,"end_ms":1e20}}"#,
-            r#"{"outro":{"start_ms":0,"end_ms":null}}"#,
-            r#"{"outro":{"start_ms":1000},"no_outro":true}"#,
-        ] {
-            let entry = parse(invalid).unwrap();
-            assert_eq!(
-                entry.response,
-                EpisodeSegmentsResponse::default(),
-                "{invalid}"
-            );
-            assert_eq!(entry.ttl(), 6 * HOUR);
+    }
+
+    fn intro_fixture(
+        recap: Option<(u64, u64)>,
+        intro: Option<(u64, u64)>,
+        credits: Option<(u64, u64)>,
+        post_credits: Option<(u64, u64)>,
+        outro_start_ms: Option<u64>,
+        reference_duration_ms: Option<u64>,
+    ) -> EpisodeSegmentsResponse {
+        let mut segments = Vec::new();
+        if let Some((start_ms, end_ms)) = recap {
+            segments.push(SkipSegment {
+                kind: SegmentKind::Recap,
+                source: SegmentSource::IntroDb,
+                start_ms,
+                end_ms,
+            });
+        }
+        if let Some((start_ms, end_ms)) = intro {
+            segments.push(SkipSegment {
+                kind: SegmentKind::Intro,
+                source: SegmentSource::IntroDb,
+                start_ms,
+                end_ms,
+            });
+        }
+        let mut timeline = Vec::new();
+        if let Some((start_ms, end_ms)) = credits {
+            timeline.push(marker(
+                SegmentKind::Credits,
+                SegmentSource::IntroDb,
+                start_ms,
+                end_ms,
+                reference_duration_ms,
+                false,
+            ));
+        }
+        if let Some((start_ms, end_ms)) = post_credits {
+            timeline.push(marker(
+                SegmentKind::PostCredits,
+                SegmentSource::IntroDb,
+                start_ms,
+                end_ms,
+                reference_duration_ms,
+                false,
+            ));
+        }
+        EpisodeSegmentsResponse {
+            segments,
+            outro_start_ms,
+            timeline,
+            reference_duration_ms,
+            ..Default::default()
         }
     }
 
@@ -1272,16 +2258,25 @@ mod tests {
     }
 
     async fn test_brain(dir: &std::path::Path, origin: &str) -> Arc<BrainState> {
-        let config = crate::config::BrainConfig {
+        test_brain_with(dir, origin, |_| {}).await
+    }
+
+    async fn test_brain_with(
+        dir: &std::path::Path,
+        origin: &str,
+        configure: impl FnOnce(&mut crate::config::BrainConfig),
+    ) -> Arc<BrainState> {
+        let mut config = crate::config::BrainConfig {
             data_dir: dir.to_owned(),
             plugins_dir: dir.join("plugins"),
             secrets_path: dir.join("secrets.toml"),
             ..Default::default()
         };
+        configure(&mut config);
         let mut brain = BrainState::new(config, velvet_plugins::SecretConfig::default())
             .await
             .unwrap();
-        brain.segments = SegmentService::with_origin(origin).unwrap();
+        brain.segments = SegmentService::with_origin(dir, origin).unwrap();
         brain
             .db
             .kv_set("segments:v1:external-id:tmdb:42", IMDB)
@@ -1291,179 +2286,577 @@ mod tests {
             .db
             .kv_set(
                 "cinemeta:series:tt1234567",
-                r#"[{"s":1,"e":1},{"s":2,"e":1}]"#,
+                r#"[{"s":1,"e":1},{"s":1,"e":2},{"s":2,"e":1}]"#,
             )
             .await
             .unwrap();
         Arc::new(brain)
     }
 
-    #[tokio::test]
-    async fn coalesces_concurrent_fetches_and_serves_the_durable_cache() {
-        let count = Arc::new(AtomicUsize::new(0));
-        let calls = count.clone();
-        let app = Router::new().route(
-            "/segments",
-            get(move |request: Request| {
-                let calls = calls.clone();
-                async move {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    assert_eq!(
-                        request.uri().query().unwrap(),
-                        "imdb_id=tt1234567&season=1&episode=1"
-                    );
-                    assert!(
-                        request.headers()[header::USER_AGENT]
-                            .to_str()
-                            .unwrap()
-                            .starts_with("Velvet/")
-                    );
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                    POSITIVE
-                }
-            }),
+    #[test]
+    fn parses_all_four_segment_kinds_movies_and_drops_invalid_rows() {
+        let csv = format!(
+            "\u{feff}{CSV_HEADER}\n\
+            tt1234567,f,1,1,recap,0,22400,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,1,1,intro,24500,58000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,1,1,outro,3395000,3420000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,1,1,post-credits,3425000,3450000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,1,2,outro,540000,,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,1,3,outro,540000,540000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt0020821,t,0,0,outro,4341718,4348576,1.0,1,2026-09-24T12:12:20Z\n\
+            \"tt0020821\",\"true\",\"0\",\"0\",\"post-credits\",\"4350000\",\"4380000\",\"1.0\",\"1\",\"2026-09-24T12:12:20Z\"\n\
+            tt1234567,f,2,1,intro,-1,4000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,2,1,recap,3000,3000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,2,1,intro,5000,4000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,2,1,intro,3000,86400001,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,2,1,outro,0,,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,2,1,future-kind,1000,5000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,t,1,1,intro,1000,5000,1.0,1,2026-12-01T00:00:00Z\n\
+            not_imdb,f,1,1,intro,1000,5000,1.0,1,2026-12-01T00:00:00Z\n"
         );
-        let (origin, server) = start_mock(app).await;
-        let dir = tempfile::tempdir().unwrap();
-        let state = test_brain(dir.path(), &origin).await;
-        let (a, b, c) = tokio::join!(
-            intro_segments(&state, 42, 1, 1),
-            intro_segments(&state, 42, 1, 1),
-            intro_segments(&state, 42, 1, 1),
-        );
-        let expected = parse(POSITIVE).unwrap().response;
-        assert_eq!(a, expected);
-        assert_eq!(b, expected);
-        assert_eq!(c, expected);
-        assert_eq!(count.load(Ordering::Relaxed), 1);
-        assert!(read_cache(&state, KEY).await.is_some());
+        let snap = snapshot_from_csv(&csv);
+        let ep1 = snap.lookup_episode(IMDB, 1, 1);
         assert_eq!(
-            intro_segments(&state, 42, 1, 2).await,
+            ep1.segments,
+            [
+                SkipSegment {
+                    kind: SegmentKind::Recap,
+                    source: SegmentSource::IntroDb,
+                    start_ms: 0,
+                    end_ms: 22400,
+                },
+                SkipSegment {
+                    kind: SegmentKind::Intro,
+                    source: SegmentSource::IntroDb,
+                    start_ms: 24500,
+                    end_ms: 58000,
+                },
+            ]
+        );
+        assert_eq!(ep1.timeline.len(), 2);
+        assert_eq!(ep1.timeline[0].interval.kind, SegmentKind::Credits);
+        assert_eq!(ep1.timeline[0].interval.start_ms, 3395000);
+        assert_eq!(ep1.timeline[0].interval.end_ms, 3420000);
+        assert_eq!(ep1.timeline[1].interval.kind, SegmentKind::PostCredits);
+        assert_eq!(ep1.timeline[1].interval.start_ms, 3425000);
+        assert_eq!(ep1.timeline[1].interval.end_ms, 3450000);
+        assert_eq!(ep1.outro_start_ms, None);
+
+        // Start-only outro hints (empty end_ms and start==end).
+        assert_eq!(
+            snap.lookup_episode(IMDB, 1, 2).outro_start_ms,
+            Some(540_000)
+        );
+        assert_eq!(
+            snap.lookup_episode(IMDB, 1, 3).outro_start_ms,
+            Some(540_000)
+        );
+
+        // Invalid rows dropped cleanly.
+        assert_eq!(
+            snap.lookup_episode(IMDB, 2, 1),
             EpisodeSegmentsResponse::default()
         );
-        assert_eq!(count.load(Ordering::Relaxed), 1);
-        drop(state);
 
-        server.abort();
-        let restarted = test_brain(dir.path(), &origin).await;
-        assert_eq!(intro_segments(&restarted, 42, 1, 1).await, expected);
-        assert_eq!(count.load(Ordering::Relaxed), 1);
+        // Movies stay isolated from episodes and preserve bounded outro + post-credits.
+        let movie = snap.lookup_movie("tt0020821");
+        assert_eq!(movie.timeline.len(), 2);
+        assert_eq!(movie.timeline[0].interval.kind, SegmentKind::Credits);
+        assert_eq!(movie.timeline[1].interval.kind, SegmentKind::PostCredits);
+        assert_eq!(
+            snap.lookup_episode("tt0020821", 0, 0),
+            EpisodeSegmentsResponse::default()
+        );
+    }
+
+    #[test]
+    fn validates_manifest_schema_and_rejects_corrupt_or_oversize_gzip() {
+        let gz = gzip_bytes(SAMPLE_CSV.as_bytes());
+        let valid_sha = sha256_hex(&gz);
+        assert!(validate_remote_manifest(manifest_json_for(&gz, 7).as_bytes()).is_some());
+
+        // Reject unsupported schema_version, missing segments.csv.gz, bad sha256,
+        // oversize byte count, empty attribution, and invalid timestamp.
+        for bad in [
+            serde_json::json!({
+                "schema_version": 2,
+                "generated_at": "2026-12-27T06:14:32Z",
+                "license": "ODbL-1.0",
+                "attribution": "IntroDB",
+                "files": [{"name": "segments.csv.gz", "rows": 1, "bytes": 100, "sha256": valid_sha}]
+            }),
+            serde_json::json!({
+                "schema_version": 1,
+                "generated_at": "2026-12-27T06:14:32Z",
+                "license": "ODbL-1.0",
+                "attribution": "IntroDB",
+                "files": [{"name": "segmentless.csv.gz", "rows": 1, "bytes": 100, "sha256": valid_sha}]
+            }),
+            serde_json::json!({
+                "schema_version": 1,
+                "generated_at": "2026-12-27T06:14:32Z",
+                "license": "ODbL-1.0",
+                "attribution": "IntroDB",
+                "files": [{"name": "segments.csv.gz", "rows": 1, "bytes": 100, "sha256": "not-a-sha"}]
+            }),
+            serde_json::json!({
+                "schema_version": 1,
+                "generated_at": "2026-12-27T06:14:32Z",
+                "license": "ODbL-1.0",
+                "attribution": "IntroDB",
+                "files": [{"name": "segments.csv.gz", "rows": 1, "bytes": MAX_SNAPSHOT_GZIP_BYTES + 1, "sha256": valid_sha}]
+            }),
+            serde_json::json!({
+                "schema_version": 1,
+                "generated_at": "not-a-date",
+                "license": "ODbL-1.0",
+                "attribution": "IntroDB",
+                "files": [{"name": "segments.csv.gz", "rows": 1, "bytes": 100, "sha256": valid_sha}]
+            }),
+            serde_json::json!({
+                "schema_version": 1,
+                "generated_at": "2026-12-27T06:14:32Z",
+                "license": "ODbL-1.0",
+                "attribution": "   ",
+                "files": [{"name": "segments.csv.gz", "rows": 1, "bytes": 100, "sha256": valid_sha}]
+            }),
+        ] {
+            assert!(
+                validate_remote_manifest(bad.to_string().as_bytes()).is_none(),
+                "should reject manifest: {bad}"
+            );
+        }
+
+        // Corrupted / truncated / non-gzip / bad-header payloads are rejected.
+        assert_eq!(
+            parse_snapshot_gzip(b"not gzip at all", 1),
+            Err(SyncError::InvalidData)
+        );
+        assert_eq!(
+            parse_snapshot_gzip(&gz[..gz.len() - 4], 7),
+            Err(SyncError::InvalidData)
+        );
+        let mut flipped = gz.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0xff;
+        assert_eq!(
+            parse_snapshot_gzip(&flipped, 7),
+            Err(SyncError::InvalidData)
+        );
+        let bad_header = gzip_bytes(b"wrong,columns\n1,2\n");
+        assert_eq!(
+            parse_snapshot_gzip(&bad_header, 1),
+            Err(SyncError::InvalidData)
+        );
+
+        // Gzip bomb exceeding MAX_SNAPSHOT_CSV_BYTES is rejected cleanly without OOM.
+        let mut bomb_encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        bomb_encoder
+            .write_all(format!("{CSV_HEADER}\n").as_bytes())
+            .unwrap();
+        let repeated = "tt1234567,f,1,1,intro,0,30000,1.0,1,2026-12-01T00:00:00Z\n".repeat(1024);
+        let mut written = CSV_HEADER.len() + 1;
+        while written <= MAX_SNAPSHOT_CSV_BYTES {
+            bomb_encoder.write_all(repeated.as_bytes()).unwrap();
+            written += repeated.len();
+        }
+        let bomb_gz = bomb_encoder.finish().unwrap();
+        assert!(bomb_gz.len() < MAX_SNAPSHOT_GZIP_BYTES);
+        assert_eq!(
+            parse_snapshot_gzip(&bomb_gz, 1),
+            Err(SyncError::InvalidData)
+        );
     }
 
     #[tokio::test]
-    async fn preserves_stale_positive_on_5xx_and_honors_backoff_and_global_rate_limit() {
-        let count = Arc::new(AtomicUsize::new(0));
-        let calls = count.clone();
-        let app = Router::new().route(
-            "/segments",
-            get(move |request: Request| {
-                let calls = calls.clone();
-                async move {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    if request.uri().query().unwrap().ends_with("episode=1") {
-                        Response::builder().status(503).body(Body::empty()).unwrap()
-                    } else {
-                        Response::builder()
-                            .status(429)
-                            .header("retry-after", "120")
-                            .body(Body::empty())
-                            .unwrap()
-                    }
-                }
-            }),
+    async fn syncs_bulk_snapshot_once_with_zero_per_episode_introdb_requests() {
+        let gz = Arc::new(gzip_bytes(SAMPLE_CSV.as_bytes()));
+        let manifest = Arc::new(manifest_json_for(&gz, 7));
+        let manifest_hits = Arc::new(AtomicUsize::new(0));
+        let snapshot_hits = Arc::new(AtomicUsize::new(0));
+        let legacy_hits = Arc::new(AtomicUsize::new(0));
+
+        let (m_hits, s_hits, l_hits) = (
+            manifest_hits.clone(),
+            snapshot_hits.clone(),
+            legacy_hits.clone(),
         );
+        let (m_body, s_body) = (manifest.clone(), gz.clone());
+        let app = Router::new()
+            .route(
+                "/latest/manifest.json",
+                get(move |req: Request| {
+                    let hits = m_hits.clone();
+                    let body = m_body.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        assert!(
+                            req.headers()[header::USER_AGENT]
+                                .to_str()
+                                .unwrap()
+                                .starts_with("Velvet/")
+                        );
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        (*body).clone()
+                    }
+                }),
+            )
+            .route(
+                "/latest/segments.csv.gz",
+                get(move || {
+                    let hits = s_hits.clone();
+                    let body = s_body.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        (*body).clone()
+                    }
+                }),
+            )
+            .route(
+                "/segments",
+                get(move || {
+                    let hits = l_hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
         let (origin, server) = start_mock(app).await;
         let dir = tempfile::tempdir().unwrap();
         let state = test_brain(dir.path(), &origin).await;
-        let positive = parse(POSITIVE).unwrap();
-        let raw = serde_json::to_string(&CacheSlot {
-            key: KEY.into(),
-            entry: &positive,
-        })
-        .unwrap();
-        let updated_at = Utc::now() - chrono::Duration::days(8);
-        let db_path = dir.path().join("velvet.db");
-        let db = turso::Builder::new_local(db_path.to_str().unwrap())
-            .build()
-            .await
-            .unwrap();
-        let conn = db.connect().unwrap();
-        conn.execute(
-            "INSERT INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)",
-            (
-                segment_cache_slot(KEY),
-                raw.clone(),
-                updated_at.to_rfc3339(),
-            ),
-        )
-        .await
-        .unwrap();
 
-        for _ in 0..2 {
-            let result = intro_segments(&state, 42, 1, 1).await;
-            assert_eq!(result, positive.response);
-        }
-        let persisted = state
-            .db
-            .kv_get_with_updated_at(&segment_cache_slot(KEY))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(persisted, (raw, updated_at));
-        assert_eq!(count.load(Ordering::Relaxed), 1);
+        let (a, b, c) = tokio::join!(
+            intro_segments(&state, 42, 1, 1),
+            intro_segments(&state, 42, 1, 1),
+            intro_segments(&state, 42, 1, 2),
+        );
+        assert_eq!(a.segments.len(), 2);
+        assert_eq!(a, b);
+        assert_eq!(a.timeline.len(), 2);
+        assert_eq!(a.timeline[1].interval.kind, SegmentKind::PostCredits);
+        assert_eq!(c.outro_start_ms, Some(540_000));
+        assert_eq!(
+            intro_segments(&state, 42, 2, 1).await,
+            EpisodeSegmentsResponse::default()
+        );
+        assert_eq!(manifest_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(snapshot_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(legacy_hits.load(Ordering::Relaxed), 0);
 
-        for episode in [2, 3] {
-            let result = cached_segments(
-                &state,
-                IMDB.to_owned(),
-                1,
-                episode,
-                Instant::now() + LOOKUP_TIMEOUT,
+        // Forced re-sync with identical SHA-256 re-checks manifest only and skips
+        // re-downloading segments.csv.gz.
+        assert_eq!(
+            state.segments.introdb.sync_now(true).await,
+            Ok(SyncOutcome::Unchanged)
+        );
+        assert_eq!(manifest_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(snapshot_hits.load(Ordering::Relaxed), 1);
+
+        // Restart offline: verified snapshot loads from disk with zero network calls.
+        drop(state);
+        server.abort();
+        let restarted = test_brain(dir.path(), &origin).await;
+        let offline = intro_segments(&restarted, 42, 1, 1).await;
+        assert_eq!(offline, a);
+        assert_eq!(manifest_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(snapshot_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(legacy_hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn preserves_stale_snapshot_on_refresh_errors_hash_mismatch_and_rate_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        // Seed a stale snapshot checked 2 days ago.
+        seed_introdb_snapshot_for_test(
+            dir.path(),
+            SAMPLE_CSV,
+            Utc::now() - chrono::Duration::days(2),
+        );
+
+        let mode = Arc::new(AtomicUsize::new(0));
+        let manifest_hits = Arc::new(AtomicUsize::new(0));
+        let (m_mode, s_mode, m_hits) = (mode.clone(), mode.clone(), manifest_hits.clone());
+        let updated_gz = Arc::new(gzip_bytes(
+            format!("{CSV_HEADER}\ntt1234567,f,1,1,intro,1000,9000,1.0,1,2026-12-27T00:00:00Z\n")
+                .as_bytes(),
+        ));
+        let corrupt_gz = Arc::new(b"not-valid-gzip-bytes".to_vec());
+        let (gz_for_manifest, gz_for_body, corrupt_for_manifest, corrupt_for_body) = (
+            updated_gz.clone(),
+            updated_gz.clone(),
+            corrupt_gz.clone(),
+            corrupt_gz.clone(),
+        );
+        let app = Router::new()
+            .route(
+                "/latest/manifest.json",
+                get(move || {
+                    let mode = m_mode.clone();
+                    let hits = m_hits.clone();
+                    let gz = gz_for_manifest.clone();
+                    let corrupt = corrupt_for_manifest.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        match mode.load(Ordering::Relaxed) {
+                            // Mode 0: 503 upstream failure
+                            0 => Response::builder().status(503).body(Body::empty()).unwrap(),
+                            // Mode 1: SHA-256 mismatch
+                            1 => Response::new(Body::from(manifest_json_with_sha(
+                                gz.len() as u64,
+                                1,
+                                &"0".repeat(64),
+                            ))),
+                            // Mode 2: matching SHA-256 of corrupt gzip
+                            2 => Response::new(Body::from(manifest_json_for(&corrupt, 1))),
+                            // Mode 3: 429 rate limited
+                            3 => Response::builder()
+                                .status(429)
+                                .header("retry-after", "120")
+                                .body(Body::empty())
+                                .unwrap(),
+                            // Mode 4: valid updated snapshot
+                            _ => Response::new(Body::from(manifest_json_for(&gz, 1))),
+                        }
+                    }
+                }),
             )
-            .await;
-            assert_eq!(result, EpisodeSegmentsResponse::default());
+            .route(
+                "/latest/segments.csv.gz",
+                get(move || {
+                    let mode = s_mode.clone();
+                    let gz = gz_for_body.clone();
+                    let corrupt = corrupt_for_body.clone();
+                    async move {
+                        if mode.load(Ordering::Relaxed) == 2 {
+                            (*corrupt).clone()
+                        } else {
+                            (*gz).clone()
+                        }
+                    }
+                }),
+            );
+
+        let (origin, server) = start_mock(app).await;
+        let state = test_brain(dir.path(), &origin).await;
+
+        // Mode 0 (503): sync fails, last good snapshot remains active and backoff engages.
+        assert_eq!(
+            state.segments.introdb.sync_now(true).await,
+            Err(SyncError::Transient)
+        );
+        assert_eq!(manifest_hits.load(Ordering::Relaxed), 1);
+        let ep1 = intro_segments(&state, 42, 1, 1).await;
+        assert_eq!(ep1.segments.len(), 2);
+        assert_eq!(ep1.segments[1].end_ms, 58_000);
+        // Backoff prevents hammering manifest on immediate lookup.
+        assert_eq!(manifest_hits.load(Ordering::Relaxed), 1);
+
+        // Mode 1 (SHA-256 mismatch): rejected before swap, old snapshot intact.
+        mode.store(1, Ordering::Relaxed);
+        assert_eq!(
+            state.segments.introdb.sync_now(true).await,
+            Err(SyncError::InvalidData)
+        );
+        assert_eq!(
+            intro_segments(&state, 42, 1, 1).await.segments[1].end_ms,
+            58_000
+        );
+
+        // Mode 2 (corrupt gzip with matching SHA-256): rejected before swap, old snapshot intact.
+        mode.store(2, Ordering::Relaxed);
+        assert_eq!(
+            state.segments.introdb.sync_now(true).await,
+            Err(SyncError::InvalidData)
+        );
+        assert_eq!(
+            intro_segments(&state, 42, 1, 1).await.segments[1].end_ms,
+            58_000
+        );
+
+        // Mode 3 (429 Retry-After): cooldown honored, old snapshot intact.
+        mode.store(3, Ordering::Relaxed);
+        assert!(matches!(
+            state.segments.introdb.sync_now(true).await,
+            Err(SyncError::RateLimited(delay)) if delay == Duration::from_secs(120)
+        ));
+        {
+            let sync = state.segments.introdb.sync.lock().unwrap();
+            assert!(sync.next_retry_at.unwrap() > Instant::now() + Duration::from_secs(90));
         }
-        assert_eq!(count.load(Ordering::Relaxed), 2);
-        let requests = state.segments.requests.lock().unwrap();
-        assert!(requests.cooldown[0].unwrap() > Instant::now() + Duration::from_secs(90));
+        assert_eq!(
+            intro_segments(&state, 42, 1, 1).await.segments[1].end_ms,
+            58_000
+        );
+
+        // Reopening from disk still recovers the original good snapshot.
+        let reloaded = load_snapshot_from_disk(&introdb_cache_dir(dir.path())).unwrap();
+        assert_eq!(
+            reloaded.lookup_episode(IMDB, 1, 1).segments[1].end_ms,
+            58_000
+        );
+
+        // Tampered on-disk snapshot is rejected by SHA-256 on cold load.
+        let tampered_dir = tempfile::tempdir().unwrap();
+        seed_introdb_snapshot_for_test(tampered_dir.path(), SAMPLE_CSV, Utc::now());
+        let tampered_cache = introdb_cache_dir(tampered_dir.path());
+        let gz_path = fs::read_dir(&tampered_cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().ends_with(".csv.gz"))
+            .unwrap();
+        let mut tampered_bytes = fs::read(&gz_path).unwrap();
+        tampered_bytes[0] ^= 0xff;
+        fs::write(&gz_path, &tampered_bytes).unwrap();
+        assert!(load_snapshot_from_disk(&tampered_cache).is_none());
+
+        // Mode 4 (valid new snapshot): atomically swaps in and cleans up old snapshot file.
+        mode.store(4, Ordering::Relaxed);
+        assert_eq!(
+            state.segments.introdb.sync_now(true).await,
+            Ok(SyncOutcome::Updated)
+        );
+        let updated = intro_segments(&state, 42, 1, 1).await;
+        assert_eq!(updated.segments.len(), 1);
+        assert_eq!(updated.segments[0].start_ms, 1_000);
+        assert_eq!(updated.segments[0].end_ms, 9_000);
+        let gz_files: Vec<_> = fs::read_dir(introdb_cache_dir(dir.path()))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".csv.gz"))
+            .collect();
+        assert_eq!(gz_files.len(), 1);
+
         server.abort();
     }
 
     #[tokio::test]
     async fn rejects_redirects_and_enforces_the_cap_without_content_length() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let m_mode = mode.clone();
+        let s_mode = mode.clone();
+        let valid_gz = Arc::new(gzip_bytes(SAMPLE_CSV.as_bytes()));
+        let gz_for_manifest = valid_gz.clone();
         let app = Router::new()
             .route(
-                "/segments",
-                get(|request: Request| async move {
-                    if request.uri().query().unwrap().ends_with("episode=1") {
-                        return Response::builder()
-                            .status(302)
-                            .header("location", "/redirected")
-                            .body(Body::empty())
-                            .unwrap();
+                "/latest/manifest.json",
+                get(move || {
+                    let mode = m_mode.clone();
+                    let gz = gz_for_manifest.clone();
+                    async move {
+                        match mode.load(Ordering::Relaxed) {
+                            0 => Response::builder()
+                                .status(302)
+                                .header("location", "/redirected")
+                                .body(Body::empty())
+                                .unwrap(),
+                            1 => {
+                                let chunk = Bytes::from(vec![b' '; MAX_MANIFEST_BYTES / 2]);
+                                let chunks = [
+                                    Ok::<_, std::io::Error>(chunk.clone()),
+                                    Ok(chunk),
+                                    Ok(Bytes::from_static(b"{}")),
+                                ];
+                                Response::new(Body::from_stream(futures::stream::iter(chunks)))
+                            }
+                            _ => Response::new(Body::from(manifest_json_for(&gz, 7))),
+                        }
                     }
-                    let chunk = Bytes::from(vec![b' '; MAX_BODY_BYTES / 2]);
-                    let chunks = [
-                        Ok::<_, std::io::Error>(chunk.clone()),
-                        Ok(chunk),
-                        Ok(Bytes::from_static(br#"{"intro":null,"recap":null}"#)),
-                    ];
-                    Response::new(Body::from_stream(futures::stream::iter(chunks)))
                 }),
             )
-            .route("/redirected", get(|| async { POSITIVE }));
+            .route(
+                "/latest/segments.csv.gz",
+                get(move || {
+                    let mode = s_mode.clone();
+                    async move {
+                        match mode.load(Ordering::Relaxed) {
+                            2 => Response::builder()
+                                .status(302)
+                                .header("location", "/redirected")
+                                .body(Body::empty())
+                                .unwrap(),
+                            _ => {
+                                // Stream more bytes than manifest declared without Content-Length.
+                                let chunk = Bytes::from(vec![b'x'; 4096]);
+                                let chunks = [Ok::<_, std::io::Error>(chunk.clone()), Ok(chunk)];
+                                Response::new(Body::from_stream(futures::stream::iter(chunks)))
+                            }
+                        }
+                    }
+                }),
+            )
+            .route("/redirected", get(|| async { "{}" }));
         let (origin, server) = start_mock(app).await;
-        let service = SegmentService::with_origin(&origin).unwrap();
-        assert!(matches!(
-            service.fetch(IMDB, 1, 1).await,
-            Err(FetchError::Transient)
-        ));
-        assert!(matches!(
-            service.fetch(IMDB, 1, 2).await,
-            Err(FetchError::Transient)
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let service = SegmentService::with_origin(dir.path(), &origin).unwrap();
+
+        // Manifest redirect rejected.
+        assert_eq!(
+            service.introdb.sync_now(true).await,
+            Err(SyncError::Transient)
+        );
+        // Oversize streamed manifest without Content-Length rejected.
+        mode.store(1, Ordering::Relaxed);
+        assert_eq!(
+            service.introdb.sync_now(true).await,
+            Err(SyncError::Transient)
+        );
+        // Snapshot redirect rejected.
+        mode.store(2, Ordering::Relaxed);
+        assert_eq!(
+            service.introdb.sync_now(true).await,
+            Err(SyncError::Transient)
+        );
+        // Oversize streamed snapshot without Content-Length rejected.
+        mode.store(3, Ordering::Relaxed);
+        assert_eq!(
+            service.introdb.sync_now(true).await,
+            Err(SyncError::Transient)
+        );
         server.abort();
     }
+
+    #[tokio::test]
+    async fn segments_online_false_makes_zero_network_calls_and_serves_no_cached_introdb() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mock_hits = hits.clone();
+        let app = Router::new().fallback(get(move || {
+            let hits = mock_hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }));
+        let (origin, server) = start_mock(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        seed_introdb_snapshot_for_test(dir.path(), SAMPLE_CSV, Utc::now());
+
+        let state = test_brain_with(dir.path(), &origin, |cfg| {
+            cfg.segments_online = false;
+        })
+        .await;
+        assert!(state.spawn_introdb_sync().is_none());
+        assert_eq!(
+            intro_segments(&state, 42, 1, 1).await,
+            EpisodeSegmentsResponse::default()
+        );
+        let merged = episode_timeline(
+            &state,
+            (42, 1, 1),
+            TimelineQuery {
+                actual_duration_ms: Some(600_000),
+                mal_id: Some(778),
+                mal_episode: Some(1),
+            },
+            TimelineInput::default(),
+        )
+        .await;
+        assert_eq!(merged, EpisodeSegmentsResponse::default());
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+
     #[test]
     fn guards_external_lengths_at_both_boundaries_without_retiming_local_markers() {
         use velvet_proto::timeline::{ChapterMarker, UserMarker};
@@ -1471,12 +2864,14 @@ mod tests {
         let actual = 1_400_000_u64;
         for difference in [14_999_i64, 15_000, 15_001, -14_999, -15_000, -15_001] {
             let reference = actual.checked_add_signed(difference).unwrap();
-            let intro = parse(&format!(
-                r#"{{"intro":{{"start_ms":10000,"end_ms":40000}},
-                "outro":{{"start_ms":1330000}},"reference_duration_ms":{reference}}}"#
-            ))
-            .unwrap()
-            .response;
+            let intro = intro_fixture(
+                None,
+                Some((10_000, 40_000)),
+                None,
+                None,
+                Some(1_330_000),
+                Some(reference),
+            );
             let aniskip = EpisodeSegmentsResponse {
                 timeline: vec![marker(
                     SegmentKind::Recap,
@@ -1538,11 +2933,14 @@ mod tests {
             end_ms,
             kind,
         };
-        let intro = parse(
-            r#"{"intro":{"start_ms":25000,"end_ms":70000},"recap":{"start_ms":0,"end_ms":20000}}"#,
-        )
-        .unwrap()
-        .response;
+        let intro = intro_fixture(
+            Some((0, 20_000)),
+            Some((25_000, 70_000)),
+            None,
+            None,
+            None,
+            None,
+        );
         let ani = EpisodeSegmentsResponse {
             timeline: vec![marker(
                 SegmentKind::Intro,
@@ -1597,7 +2995,6 @@ mod tests {
     #[test]
     fn suppression_uses_latest_actionable_credits_and_ignores_mixed_endings() {
         use velvet_proto::timeline::UserMarker;
-
         let actual = 600_000;
         let credits = |end| UserMarker {
             kind: SegmentKind::Credits,
@@ -1659,15 +3056,15 @@ mod tests {
         let result = merge_timeline(Default::default(), mixed.clone(), preview, Some(actual));
         assert!(!result.suppress_up_next);
         assert!(result.timeline[0].display_only);
-        let intro = parse(r#"{"outro":{"start_ms":540000}}"#).unwrap().response;
+        let intro = intro_fixture(None, None, None, None, Some(540_000), None);
         let result = merge_timeline(intro, mixed, Default::default(), Some(actual));
         assert_eq!(result.outro_start_ms, Some(540_000));
-        let post = parse(
-            r#"{"outro":{"start_ms":540000,"end_ms":570000},
-            "post_credits":{"start_ms":575000,"end_ms":580000}}"#,
-        )
-        .unwrap()
-        .response;
+        let post = snapshot_from_csv(&format!(
+            "{CSV_HEADER}\n\
+            tt1234567,f,1,1,outro,540000,570000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,1,1,post-credits,575000,580000,1.0,1,2026-12-01T00:00:00Z\n"
+        ))
+        .lookup_episode(IMDB, 1, 1);
         let result = merge_timeline(post, Default::default(), Default::default(), None);
         assert!(result.suppress_up_next);
         assert_eq!(result.outro_start_ms, None);
@@ -1676,11 +3073,12 @@ mod tests {
     #[test]
     fn legacy_intro_and_recap_survive_partial_overlap_without_duration() {
         for recap_end in [25_000, 26_000, 30_000] {
-            let raw = format!(
-                r#"{{"recap":{{"start_ms":0,"end_ms":{recap_end}}},
-                "intro":{{"start_ms":24000,"end_ms":80000}}}}"#
-            );
-            let intro = parse(&raw).unwrap().response;
+            let intro = snapshot_from_csv(&format!(
+                "{CSV_HEADER}\n\
+                tt1234567,f,1,1,recap,0,{recap_end},1.0,1,2026-12-01T00:00:00Z\n\
+                tt1234567,f,1,1,intro,24000,80000,1.0,1,2026-12-01T00:00:00Z\n"
+            ))
+            .lookup_episode(IMDB, 1, 1);
             let result = merge_timeline(intro, Default::default(), Default::default(), None);
             assert_eq!(result.segments.len(), 2);
             assert_eq!(result.segments[0].kind, SegmentKind::Recap);
@@ -1693,11 +3091,12 @@ mod tests {
 
     #[test]
     fn out_of_bounds_intro_does_not_shorten_the_recap() {
-        let intro = parse(
-            r#"{"recap":{"start_ms":0,"end_ms":30000},"intro":{"start_ms":24000,"end_ms":80000}}"#,
-        )
-        .unwrap()
-        .response;
+        let intro = snapshot_from_csv(&format!(
+            "{CSV_HEADER}\n\
+            tt1234567,f,1,1,recap,0,30000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,1,1,intro,24000,80000,1.0,1,2026-12-01T00:00:00Z\n"
+        ))
+        .lookup_episode(IMDB, 1, 1);
         let result = merge_timeline(intro, Default::default(), Default::default(), Some(60_000));
         assert_eq!(result.segments.len(), 1);
         assert_eq!(result.segments[0].kind, SegmentKind::Recap);
@@ -1707,9 +3106,13 @@ mod tests {
     #[test]
     fn legacy_adjacent_skips_and_near_eof_chapters_survive_rounding() {
         use velvet_proto::timeline::ChapterMarker;
-        let intro = parse(r#"{"recap":{"start_ms":0,"end_ms":25000},
-            "intro":{"start_ms":24000,"end_ms":80000},"outro":{"start_ms":540000,"end_ms":540000}}"#)
-            .unwrap().response;
+        let intro = snapshot_from_csv(&format!(
+            "{CSV_HEADER}\n\
+            tt1234567,f,1,1,recap,0,25000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,1,1,intro,24000,80000,1.0,1,2026-12-01T00:00:00Z\n\
+            tt1234567,f,1,1,outro,540000,540000,1.0,1,2026-12-01T00:00:00Z\n"
+        ))
+        .lookup_episode(IMDB, 1, 1);
         let result = merge_timeline(
             intro,
             Default::default(),
@@ -1734,9 +3137,11 @@ mod tests {
     #[test]
     fn post_credits_survive_an_overlapping_outline_for_suppression_only() {
         use velvet_proto::timeline::UserMarker;
-        let intro = parse(r#"{"post_credits":{"start_ms":580000,"end_ms":590000}}"#)
-            .unwrap()
-            .response;
+        let intro = snapshot_from_csv(&format!(
+            "{CSV_HEADER}\n\
+            tt1234567,f,1,1,post-credits,580000,590000,1.0,1,2026-12-01T00:00:00Z\n"
+        ))
+        .lookup_episode(IMDB, 1, 1);
         let result = merge_timeline(
             intro,
             Default::default(),
@@ -1759,7 +3164,7 @@ mod tests {
     #[test]
     fn bounded_actionable_markers_win_over_mixed_and_outro_hints() {
         use velvet_proto::timeline::UserMarker;
-        let mut intro = parse(r#"{"outro":{"start_ms":540000}}"#).unwrap().response;
+        let mut intro = intro_fixture(None, None, None, None, Some(540_000), None);
         let ani = EpisodeSegmentsResponse {
             timeline: vec![
                 marker(
@@ -1811,33 +3216,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_providers_share_raw_fetches_and_merge_different_file_cuts() {
-        let intro_hits = Arc::new(AtomicUsize::new(0));
+    async fn bulk_introdb_and_aniskip_merge_different_file_cuts_with_zero_per_episode_introdb() {
+        let csv =
+            format!("{CSV_HEADER}\ntt1234567,f,1,1,intro,30000,80000,1.0,1,2026-12-01T00:00:00Z\n");
+        let gz = Arc::new(gzip_bytes(csv.as_bytes()));
+        let manifest = Arc::new(manifest_json_for(&gz, 1));
+        let manifest_hits = Arc::new(AtomicUsize::new(0));
+        let legacy_intro_hits = Arc::new(AtomicUsize::new(0));
         let ani_hits = Arc::new(AtomicUsize::new(0));
-        let (intro_calls, ani_calls) = (intro_hits.clone(), ani_hits.clone());
-        let (origin, mock) = start_mock(Router::new()
-            .route("/segments", get(move || {
-                let calls = intro_calls.clone();
-                async move {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    r#"{"intro":{"start_ms":30000,"end_ms":80000},"reference_duration_ms":1425000}"#
-                }
-            }))
-            .route("/v2/skip-times/778/6", get(move |req: Request| {
-                let calls = ani_calls.clone();
-                async move {
-                    let query = req.uri().query().unwrap();
-                    let values: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
-                    assert_eq!(values.iter().filter(|(key, _)| key == "types[]").count(), 5);
-                    assert!(values.iter().any(|(key, value)| key == "episodeLength" && value == "1440"));
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    r#"{"found":true,"results":[
-                        {"skipType":"recap","interval":{"startTime":0,"endTime":25},"episodeLength":1425},
-                        {"skipType":"mixed-ed","interval":{"startTime":1390,"endTime":1410},"episodeLength":1425}
-                    ]}"#
-                }
-            }))
-        ).await;
+        let (m_calls, legacy_calls, ani_calls) = (
+            manifest_hits.clone(),
+            legacy_intro_hits.clone(),
+            ani_hits.clone(),
+        );
+        let (m_body, s_body) = (manifest.clone(), gz.clone());
+        let (origin, mock) = start_mock(
+            Router::new()
+                .route(
+                    "/latest/manifest.json",
+                    get(move || {
+                        let calls = m_calls.clone();
+                        let body = m_body.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            (*body).clone()
+                        }
+                    }),
+                )
+                .route(
+                    "/latest/segments.csv.gz",
+                    get(move || {
+                        let body = s_body.clone();
+                        async move { (*body).clone() }
+                    }),
+                )
+                .route(
+                    "/segments",
+                    get(move || {
+                        let calls = legacy_calls.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        }
+                    }),
+                )
+                .route(
+                    "/v2/skip-times/778/6",
+                    get(move |req: Request| {
+                        let calls = ani_calls.clone();
+                        async move {
+                            let query = req.uri().query().unwrap();
+                            let values: Vec<_> =
+                                url::form_urlencoded::parse(query.as_bytes()).collect();
+                            assert_eq!(values.iter().filter(|(key, _)| key == "types[]").count(), 5);
+                            assert!(
+                                values
+                                    .iter()
+                                    .any(|(key, value)| key == "episodeLength" && value == "1440")
+                            );
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            r#"{"found":true,"results":[
+                                {"skipType":"recap","interval":{"startTime":0,"endTime":25},"episodeLength":1425},
+                                {"skipType":"mixed-ed","interval":{"startTime":1390,"endTime":1410},"episodeLength":1425}
+                            ]}"#
+                        }
+                    }),
+                ),
+        )
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let state = test_brain(dir.path(), &origin).await;
         let (api, server) = start_mock(crate::http::create_router(state)).await;
@@ -1848,9 +3294,12 @@ mod tests {
             )
         };
         let a = client.get(url(1_440_000)).send();
-        let b = client.post(url(1_440_001)).json(&serde_json::json!({
-            "chapters":[{"index":0,"title":"Opening","start_ms":32000,"end_ms":82000,"kind":"intro"}]
-        })).send();
+        let b = client
+            .post(url(1_440_001))
+            .json(&serde_json::json!({
+                "chapters":[{"index":0,"title":"Opening","start_ms":32000,"end_ms":82000,"kind":"intro"}]
+            }))
+            .send();
         let (a, b) = tokio::join!(a, b);
         let a: EpisodeSegmentsResponse = a.unwrap().json().await.unwrap();
         let b: EpisodeSegmentsResponse = b.unwrap().json().await.unwrap();
@@ -1861,11 +3310,11 @@ mod tests {
         assert_eq!(b.segments.len(), 1);
         assert_eq!(b.segments[0].source, SegmentSource::Chapter);
         assert_eq!(b.chapters.len(), 1);
-        assert_eq!(
-            b.rejected_sources,
-            [SegmentSource::IntroDb, SegmentSource::AniSkip]
-        );
-        assert_eq!(intro_hits.load(Ordering::Relaxed), 1);
+        // AniSkip (1,425s ref vs 1,440.001s actual -> 15,001 ms drift) is rejected;
+        // IntroDB has no reference duration so its intro loses only to the higher-priority Chapter.
+        assert_eq!(b.rejected_sources, [SegmentSource::AniSkip]);
+        assert_eq!(manifest_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(legacy_intro_hits.load(Ordering::Relaxed), 0);
         assert_eq!(ani_hits.load(Ordering::Relaxed), 1);
         assert_eq!(
             client
@@ -1892,18 +3341,38 @@ mod tests {
             .map(|episode| format!("segments:v1:aniskip:mal:778:{episode}:1440"))
             .find(|key| segment_cache_slot(key) == slot)
             .unwrap();
-        store_cache(&state, key, &parse(POSITIVE).unwrap()).await;
+        let entry = CacheEntry {
+            response: intro_fixture(None, Some((1000, 5000)), None, None, None, None),
+            confirmed_absent: false,
+        };
+        store_cache(&state, key, &entry).await;
         assert!(read_cache(&state, key).await.is_some());
         assert!(read_cache(&state, &collision).await.is_none());
     }
 
     #[tokio::test]
     async fn aniskip_negative_cache_and_rate_limit_are_provider_local() {
+        let gz = Arc::new(gzip_bytes(SAMPLE_CSV.as_bytes()));
+        let manifest = Arc::new(manifest_json_for(&gz, 7));
         let calls = Arc::new(AtomicUsize::new(0));
         let mock_calls = calls.clone();
+        let (m_body, s_body) = (manifest.clone(), gz.clone());
         let (origin, server) = start_mock(
             Router::new()
-                .route("/segments", get(|| async { POSITIVE }))
+                .route(
+                    "/latest/manifest.json",
+                    get(move || {
+                        let body = m_body.clone();
+                        async move { (*body).clone() }
+                    }),
+                )
+                .route(
+                    "/latest/segments.csv.gz",
+                    get(move || {
+                        let body = s_body.clone();
+                        async move { (*body).clone() }
+                    }),
+                )
                 .route(
                     "/v2/skip-times/778/{episode}",
                     get(
@@ -1936,12 +3405,7 @@ mod tests {
         let state = test_brain(dir.path(), &origin).await;
         let deadline = || Instant::now() + LOOKUP_TIMEOUT;
         for episode in [1, 1, 2, 2, 3, 4] {
-            let response = cached_provider(
-                &state,
-                ProviderQuery::AniSkip(778, episode, 1440),
-                deadline(),
-            )
-            .await;
+            let response = cached_aniskip(&state, 778, episode, 1440, deadline()).await;
             assert!(response.timeline.is_empty());
         }
         assert_eq!(calls.load(Ordering::Relaxed), 3);
@@ -1956,13 +3420,16 @@ mod tests {
                 .is_none()
         );
         {
-            let requests = state.segments.requests.lock().unwrap();
-            assert!(requests.cooldown[0].is_none());
+            let aniskip = state.segments.aniskip.lock().unwrap();
             assert!(
-                requests.cooldown[1].is_some_and(|until| until <= Instant::now() + MAX_COOLDOWN)
+                aniskip
+                    .cooldown
+                    .is_some_and(|until| until <= Instant::now() + MAX_COOLDOWN)
             );
+            let sync = state.segments.introdb.sync.lock().unwrap();
+            assert!(sync.next_retry_at.is_none());
         }
-        let result = cached_segments(&state, IMDB.into(), 1, 1, deadline()).await;
+        let result = intro_segments(&state, 42, 1, 1).await;
         assert_eq!(result.segments.len(), 2);
         server.abort();
     }

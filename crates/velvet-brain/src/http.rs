@@ -6387,10 +6387,20 @@ mod tests {
             .kv_set("cinemeta:series:tt1234567", r#"[{"s":1,"e":1}]"#)
             .await
             .unwrap();
-        state.db.kv_set(
-            &crate::segments::segment_cache_slot("segments:v2:introdb:imdb:tt1234567:1:1"),
-            r#"{"key":"segments:v2:introdb:imdb:tt1234567:1:1","entry":{"response":{"segments":[{"kind":"intro","source":"intro_db","start_ms":1000,"end_ms":40000}]},"confirmed_absent":false}}"#,
-        ).await.unwrap();
+        crate::segments::seed_introdb_snapshot_for_test(
+            &state.config.data_dir,
+            "imdb_id,is_movie,season,episode,segment,start_ms,end_ms,confidence,submission_count,updated_at\n\
+             tt1234567,f,1,1,intro,1000,40000,1.0,1,2026-12-20T00:00:00Z\n",
+            chrono::Utc::now(),
+        );
+        state
+            .db
+            .kv_set(
+                &crate::segments::segment_cache_slot("segments:v1:aniskip:mal:778:1:600"),
+                r#"{"key":"segments:v1:aniskip:mal:778:1:600","entry":{"response":{"timeline":[{"kind":"intro","source":"aniskip","start_ms":1000,"end_ms":40000}]},"confirmed_absent":false}}"#,
+            )
+            .await
+            .unwrap();
         let client = reqwest::Client::new();
         for (tmdb, season, episode) in [
             ("0", "1", "1"),

@@ -51,7 +51,7 @@ pub struct BrainConfig {
     /// Run the bundled public scraper plugins (`[scrapers] builtin`).
     /// Custom Stremio addons from `secrets.toml` always run.
     pub builtin_scrapers: bool,
-    /// Allow online episode timestamp lookups through IntroDB.
+    /// Allow online episode timestamp sync and lookups (IntroDB bulk snapshot and AniSkip).
     pub segments_online: bool,
     /// Check GitHub Releases in the background for newer Velvet versions (zero telemetry).
     /// Opt-out via `[brain] update_check = false`, `VELVET_UPDATE_CHECK=false`, or

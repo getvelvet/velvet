@@ -210,12 +210,13 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     }
     // The old inventory retained its index names until DROP TABLE.
     conn.execute_batch(INDEXES_AND_SEQUENCE).await?;
-    // The bounded timeline cache deliberately no longer reads these v1 rows.
-    // Delete only this key range using the existing brain_kv primary index.
-    conn.execute(
+    // IntroDB now uses a local bulk snapshot instead of per-episode KV rows.
+    // Delete only the legacy v1 and v2 IntroDB key ranges using the existing
+    // brain_kv primary index, preserving AniSkip slots and IMDb crosswalk keys.
+    conn.execute_batch(
         "DELETE FROM brain_kv
-        WHERE key >= 'segments:v1:introdb:' AND key < 'segments:v1:introdb;'",
-        (),
+         WHERE (key >= 'segments:v1:introdb:' AND key < 'segments:v1:introdb;')
+            OR (key >= 'segments:v2:slots:introdb:' AND key < 'segments:v2:slots:introdb;');",
     )
     .await?;
     Ok(())

@@ -4296,7 +4296,9 @@ async fn migration_rows_present(conn: &Connection) -> Result<bool> {
             AND EXISTS (SELECT 1 FROM search_revision WHERE id = 1)
             AND EXISTS (SELECT 1 FROM brain_kv WHERE key = 'lens.cursor_key')
             AND NOT EXISTS (SELECT 1 FROM brain_kv
-               WHERE key >= 'segments:v1:introdb:' AND key < 'segments:v1:introdb;')",
+               WHERE key >= 'segments:v1:introdb:' AND key < 'segments:v1:introdb;')
+            AND NOT EXISTS (SELECT 1 FROM brain_kv
+               WHERE key >= 'segments:v2:slots:introdb:' AND key < 'segments:v2:slots:introdb;')",
         )
         .await?
         .query_row(())

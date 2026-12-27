@@ -746,6 +746,7 @@ impl BrainState {
             } else {
                 None
             };
+        let segments = segments::SegmentService::new(&config.data_dir)?;
         Ok(Self {
             wrestling_enabled: AtomicBool::new(wrestling_enabled),
             wrestling_write: tokio::sync::Mutex::new(()),
@@ -790,7 +791,7 @@ impl BrainState {
             http,
             artwork_http,
             subtitles,
-            segments: segments::SegmentService::new()?,
+            segments,
             started: Instant::now(),
             brain_id,
             admin_token,
@@ -845,6 +846,13 @@ impl BrainState {
     /// Start the delayed, zero-telemetry background release update checker.
     pub fn spawn_update_checker(&self) -> Option<tokio::task::AbortHandle> {
         self.update_checker.spawn_background()
+    }
+
+    /// Start the periodic background IntroDB bulk snapshot refresher when
+    /// `segments.online` is enabled.
+    pub fn spawn_introdb_sync(&self) -> Option<tokio::task::AbortHandle> {
+        self.segments
+            .spawn_introdb_sync(self.config.segments_online)
     }
 
     /// Background best-effort watcher that refreshes the local Tailscale

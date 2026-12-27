@@ -130,6 +130,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     state.db.recheck_ready_after_restart().await?;
     state.spawn_radar();
     let update_checker_handle = state.spawn_update_checker();
+    let introdb_sync_handle = state.spawn_introdb_sync();
 
     let index_state = state.clone();
     tokio::spawn(async move {
@@ -189,6 +190,9 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
         if let Some(handle) = update_checker_handle {
             handle.abort();
         }
+        if let Some(handle) = introdb_sync_handle {
+            handle.abort();
+        }
         if let Err(error) = served {
             tracing::error!(%error, "brain stopped");
             return Ok(1);
@@ -199,6 +203,9 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     tailscale_watcher_handle.abort();
     trakt_refresher_handle.abort();
     if let Some(handle) = update_checker_handle {
+        handle.abort();
+    }
+    if let Some(handle) = introdb_sync_handle {
         handle.abort();
     }
     served.map(|()| 0)
