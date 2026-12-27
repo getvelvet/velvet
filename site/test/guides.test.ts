@@ -93,6 +93,13 @@ test("audience copy keeps migration and playback limits next to the benefits", a
   assert.ok(kodi.includes("configuration files don’t transfer"));
   const local = await (await app.request("/for/local-libraries")).text();
   assert.ok(local.includes("isn’t sent back to WebDAV"));
+  assert.ok(local.includes("never transcodes video on the fly"));
+
+  // Guard against recycled template boilerplate across audience guides.
+  const bodies = await Promise.all(SETUPS.map(async (slug) => await (await app.request(`/for/${slug}`)).text()));
+  for (const banned of ["stays light and responsive", "stays thin and responsive", "A calm, responsive way through your library"]) {
+    for (const body of bodies) assert.ok(!body.includes(banned), `guide must not recycle boilerplate "${banned}"`);
+  }
 });
 
 test("guides answer in Markdown to clients that ask for it, from the same copy as the page", async () => {

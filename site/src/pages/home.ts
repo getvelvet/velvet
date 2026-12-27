@@ -93,7 +93,7 @@ export function renderHome(model: HomeModel): string {
     <div class="hero-copy">
       <p class="micro-caps hero-kicker">V1 Preview <span class="dot" aria-hidden="true">·</span> Free &amp; open source</p>
       <h1 id="hero-title">Pick a movie. <span class="hero-line">Press OK.</span></h1>
-      <p class="hero-lede">Everything you watch on one wall. No file to pick, no account, nothing to buy. It runs on a computer you already own.</p>
+      <p class="hero-lede">Your own movie folders, Jellyfin or Plex libraries, and stream addons on one wall. Runs on a computer you already own, with no Velvet account or subscription.</p>
       <p class="hero-actions">
         <a class="button button-primary button-hero" href="#install">Install Velvet</a>
         <a class="button button-hero" href="${model.repoUrl}">View on GitHub</a>
@@ -151,7 +151,7 @@ export function renderHome(model: HomeModel): string {
               )}
             </ol>
             <p class="skip-note">Rather choose yourself? Choose Source is still one press away.</p>
-            <p class="plays-whisper"><span class="plays-dot" aria-hidden="true"></span><strong>Playing.</strong> The right copy, chosen silently.</p>
+            <p class="plays-whisper"><span class="plays-dot" aria-hidden="true"></span><strong>Playing.</strong> Matched to this TV and its optical soundbar.</p>
           </div>
 
           <div class="scene scene-picture" data-scene="picture">
@@ -260,6 +260,7 @@ export function renderHome(model: HomeModel): string {
       </div>
     </div>
 
+    <p class="also-line"><span class="micro-caps">How playback works</span> Direct play only. When multiple releases exist, Velvet ranks them and starts a copy your TV’s hardware decoder and sound path can play natively instead of re-encoding video. For Watch Here on a phone or laptop, the Brain remuxes the container (<code>-c:v copy</code>, video untouched) and can downmix surround audio to stereo AAC or Late-night audio. If you only have a single local, Jellyfin, or Plex file in a video codec an older TV can’t decode, Velvet won’t transcode it on the fly.</p>
     <p class="also-line"><span class="micro-caps">Also in the box</span> Household profiles <span class="dot" aria-hidden="true">·</span> Release Radar for films you’re waiting on <span class="dot" aria-hidden="true">·</span> House Lights when you pause</p>
   </div>
 </section>
@@ -387,7 +388,7 @@ export function renderHome(model: HomeModel): string {
   return layout({
     title: "Velvet · Pick a movie. Press OK.",
     description:
-      "Run Velvet once on a computer at home. It puts everything you watch on one wall, plays the right copy the moment you press OK, and follows you to your phone.",
+      "Run Velvet on a computer at home. Browse your local files, Jellyfin, Plex, and stream addons on one wall, direct-play a copy matched to your TV, and continue on your phone.",
     path: "/",
     origin: model.origin,
     repoUrl: model.repoUrl,

@@ -52,6 +52,7 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, and LG we
   assert.ok(html.includes("Optical native") && html.includes("Heavy for optical") && html.includes("Audio unverified"));
   assert.ok(html.includes("Release Radar") && html.includes("Household profiles"));
   assert.ok(html.includes("Late-night audio") && html.includes("built-in subtitles"));
+  assert.ok(html.includes("Direct play only") && html.includes("-c:v copy") && html.includes("won’t transcode it on the fly"));
   assert.ok(!html.includes("Night mix"), "use the plain-English Web Remote label Late-night audio");
   assert.ok(!/transcoding|OKLCH|Sandboxed Wasm/i.test(html), "keep builder jargon out of consumer homepage copy");
   assert.ok(!/<video\b|\.mp4/.test(html), "the stage is live markup: no video to download or autoplay");

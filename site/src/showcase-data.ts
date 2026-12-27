@@ -65,9 +65,9 @@ export interface Chapter {
 }
 
 export const CHAPTERS: Chapter[] = [
-  { id: "wall", title: "One wall", short: "One wall", line: "Every library and addon on one shelf." },
+  { id: "wall", title: "One wall", short: "One wall", line: "Local folders, media servers, and addons together." },
   { id: "pick", title: "No file picking", short: "No picking", line: "Press OK. It just plays." },
-  { id: "picture", title: "Clean picture", short: "Clean picture", line: "Full quality, with calm captions." },
+  { id: "picture", title: "Clean picture", short: "Clean picture", line: "Original video, with lifted subtitles." },
   { id: "handoff", title: "On your phone", short: "On phone", line: "Couch to bed, or on the road." },
 ];
 
@@ -86,9 +86,9 @@ export const SWITCH_FROM: SwitchFrom[] = [
     name: "Plex",
     linkName: "Plex",
     points: [
-      { pain: "A spinner while a 4K film converts", relief: "The original file plays, at full quality." },
-      { pain: "A home screen that isn’t yours", relief: "One wall. Only your library." },
-      { pain: "Films in one app, streams in another", relief: "Everything on the same shelf." },
+      { pain: "Server CPU spikes when a client triggers video conversion", relief: "Direct play only: picks a copy your TV decodes natively, never re-encoding video." },
+      { pain: "A home screen full of things you didn’t add", relief: "Only your own library and connected sources on the wall." },
+      { pain: "Plex files in one app, stream addons in another", relief: "Both sit on the same shelf." },
     ],
   },
   {
@@ -96,9 +96,9 @@ export const SWITCH_FROM: SwitchFrom[] = [
     name: "Jellyfin",
     linkName: "Jellyfin",
     points: [
-      { pain: "A different app on every TV", relief: "One app, the same on every TV." },
-      { pain: "Subtitles that jump or cover the controls", relief: "Calm captions that lift clear." },
-      { pain: "A soft picture when the server converts", relief: "The original file, as it is." },
+      { pain: "A different TV client on every living-room box", relief: "One native client across Android TV, Fire TV, and webOS." },
+      { pain: "Subtitles colliding with the playhead bar", relief: "Captions lift clear of the controls when you pause." },
+      { pain: "Soft picture when the server re-encodes a file", relief: "Direct play only: plays the original video untouched (no on-the-fly conversion)." },
     ],
   },
   {
@@ -106,9 +106,9 @@ export const SWITCH_FROM: SwitchFrom[] = [
     name: "Stremio",
     linkName: "Stremio",
     points: [
-      { pain: "Forty release names to guess from", relief: "No list. Press OK and it plays." },
-      { pain: "Picture, but no sound", relief: "Velvet starts a copy your soundbar can play." },
-      { pain: "The same addons, set up on every TV", relief: "Add them once. Every screen has them." },
+      { pain: "Forty release names to decode from the couch", relief: "Ranks releases against your TV and soundbar, then starts the best match." },
+      { pain: "Video plays, but the soundbar goes silent", relief: "Checks your audio path first and skips tracks your receiver drops." },
+      { pain: "Re-entering the same addon URLs on every TV", relief: "Add them once on your home computer; every screen shares them." },
     ],
   },
   {
@@ -116,9 +116,9 @@ export const SWITCH_FROM: SwitchFrom[] = [
     name: "Kodi",
     linkName: "Kodi",
     points: [
-      { pain: "A build that breaks after an update", relief: "One install. No skins or repositories to nurse." },
-      { pain: "Menus that crawl on a streaming stick", relief: "The TV app stays light and quick." },
-      { pain: "Every TV set up by hand", relief: "TVs on your Wi-Fi find Velvet on their own." },
+      { pain: "Builds and skins breaking after an update", relief: "One install with no skins or repositories to maintain." },
+      { pain: "Heavy menus crawling on a cheap stick", relief: "Catalogs and artwork run on your home computer, keeping the TV app light." },
+      { pain: "Configuring every TV box by hand", relief: "TVs on your Wi-Fi find Velvet on their own." },
     ],
   },
   {
@@ -126,9 +126,9 @@ export const SWITCH_FROM: SwitchFrom[] = [
     name: "Debrid",
     linkName: "a debrid account",
     points: [
-      { pain: "Picking a link and hoping it starts", relief: "Press OK. The right one starts." },
-      { pain: "Streams here, your own files there", relief: "Both on one wall." },
-      { pain: "Starting over when you change rooms", relief: "Your place follows you." },
+      { pain: "Picking a link and hoping the format works", relief: "Checks cached releases against your TV’s decoder and soundbar before starting." },
+      { pain: "Debrid links in one app, local files in another", relief: "Both live on the same wall." },
+      { pain: "Losing your spot when you switch rooms", relief: "Watch progress follows you across TVs and your phone browser." },
     ],
   },
   {
@@ -136,9 +136,9 @@ export const SWITCH_FROM: SwitchFrom[] = [
     name: "Own files",
     linkName: "your own files",
     points: [
-      { pain: "A folder tree on the TV", relief: "Posters, and a remote that makes sense." },
-      { pain: "Remembering where you stopped", relief: "Velvet keeps your place." },
-      { pain: "Films stuck on one screen", relief: "Any TV in the house, or your phone." },
+      { pain: "Browsing raw folders on a TV remote", relief: "Matched posters, seasons, and phone-keyboard search." },
+      { pain: "Remembering where you stopped on each TV", relief: "Resume points stay in sync across screens." },
+      { pain: "Files trapped on one screen", relief: "Direct-play on any home TV, or remux to a browser with Watch Here." },
     ],
   },
 ];

@@ -17,7 +17,7 @@ export function renderAway(model: AwayModel): string {
   <div class="wrap away-wrap">
     <p class="caps away-kicker">Away from home</p>
     <h1 id="away-title">Reach Velvet away from home.</h1>
-    <p class="away-lede">Velvet runs on your computer at home. Turn on Tailscale on both devices to reach it from a hotel or a friend’s place. Your address stays in this browser—nothing about your home is stored on getvelvet.tv.</p>
+    <p class="away-lede">Velvet runs on your computer at home. Turn on Tailscale on both devices to reach it from a hotel or a friend’s place. Your address stays in this browser; nothing about your home is stored on getvelvet.tv.</p>
   </div>
 </section>
 
@@ -65,7 +65,7 @@ export function renderAway(model: AwayModel): string {
         <h2 class="away-card-title">Didn’t open?</h2>
         <p class="away-card-note">Your browser connects straight to your home computer, so this page can’t test it. Check these four things:</p>
         <ol class="steps away-checklist">
-          <li>Tailscale is switched on, on this device.</li>
+          <li>Tailscale is switched on for this device.</li>
           <li>It’s signed in to the same account as your home computer.</li>
           <li>Your home computer is awake.</li>
           <li>You’ve finished the hotel Wi-Fi sign-in.</li>
@@ -112,7 +112,7 @@ export function renderAway(model: AwayModel): string {
           >
           <button type="submit" class="button button-primary away-submit">Open Velvet</button>
         </div>
-        <p class="away-hint" id="away-input-hint">Find it in the Tailscale app: tap your home computer and copy its address — or check <code>login.tailscale.com/admin/machines</code>.</p>
+        <p class="away-hint" id="away-input-hint">Find it in the Tailscale app by tapping your home computer and copying its address, or check <code>login.tailscale.com/admin/machines</code>.</p>
         <p class="away-feedback" id="away-feedback" data-away-feedback role="alert" hidden></p>
         <label class="away-remember">
           <input type="checkbox" data-away-remember checked>
@@ -124,9 +124,9 @@ export function renderAway(model: AwayModel): string {
     <div class="away-steps-box">
       <h2 class="away-subhead">First-time setup</h2>
       <ol class="steps">
-        <li>Put Tailscale on the home computer that runs Velvet.</li>
-        <li>Put Tailscale on this device and sign in to the same account.</li>
-        <li>Paste your home computer’s address above — or open <code>http://&lt;tailscale-address&gt;:7420/remote</code> directly.</li>
+        <li>Install Tailscale on the home computer that runs Velvet.</li>
+        <li>Install Tailscale on this device and sign in to the same account.</li>
+        <li>Paste your home computer’s address above, or open <code>http://&lt;tailscale-address&gt;:7420/remote</code> directly.</li>
       </ol>
       <p class="panel-note">If Tailscale isn’t on your home computer yet, this has to wait until someone is home. Velvet never opens your home to the internet by itself.</p>
     </div>
@@ -140,7 +140,7 @@ export function renderAway(model: AwayModel): string {
             <li>Install and turn on the <strong>Tailscale</strong> app on the stick, signed in to the same account.</li>
             <li>Open Velvet TV, go to <strong>Settings › Remote &amp; Brain › Brain address</strong>, and enter <code>http://100.x.y.z:7420</code>.</li>
           </ol>
-          <p class="panel-note">Some streaming services allow one location at a time, so pause anything playing at home first (or watch through your phone’s browser, which routes through your home Brain).</p>
+          <p class="panel-note">Some streaming providers allow one location at a time, so pause anything playing at home first. Watching in your phone or laptop browser uses Watch Here through your home Brain, remuxing the container without re-encoding video and downmixing surround audio when the browser needs it.</p>
         </div>
       </details>
 

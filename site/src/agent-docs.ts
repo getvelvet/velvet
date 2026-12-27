@@ -413,7 +413,9 @@ export function renderHomeMarkdown(m: AgentDocsModel): string {
 
 **Pick a movie. Press OK.**
 
-${SUMMARY} Your home computer handles catalogs, artwork, and source ranking so the native TV app stays light and responsive. Velvet brings your local folders, Jellyfin, Plex, WebDAV, and compatible addons into one wall, checks each release against your TV and soundbar (marking Optical native, Heavy for optical, or Audio unverified), renders clean Projection Glass subtitles, and lets you hand playback to your phone with Watch Here and Late-night audio. Android TV, Google TV, Fire TV, an LG webOS preview, and any phone or laptop browser.
+${SUMMARY} Velvet brings your local folders, Jellyfin, Plex, WebDAV, and compatible stream addons onto one wall across Android TV, Google TV, Fire TV, an LG webOS preview, and any phone or laptop browser.
+
+Playback is direct play only: when multiple releases exist, Velvet ranks them against each TV's hardware decoder and soundbar (marking Optical native, Heavy for optical, or Audio unverified) and starts a native copy instead of re-encoding video. For Watch Here in a phone or laptop browser, the Brain remuxes the container (\`-c:v copy\`, never re-encoding video) and can downmix surround audio to stereo AAC or Late-night audio. If you only have a single local, Jellyfin, or Plex file in a video codec an older TV cannot decode, Velvet will not transcode it on the fly.
 
 ## Install
 
@@ -441,15 +443,15 @@ ${awaySection(m)}
 
 ## First time
 
-1. Put Tailscale on the home computer that runs Velvet.
-2. Put Tailscale on this device and sign in to the same account.
+1. Install Tailscale on the home computer that runs Velvet.
+2. Install Tailscale on this device and sign in to the same account.
 3. Open \`http://<tailscale-address>:7420/remote\`, using the home computer's Tailscale address.
 
 If Tailscale is not on the home computer yet, this has to wait until someone is home.
 
 ## If it does not open
 
-1. Tailscale is switched on, on this device.
+1. Tailscale is switched on for this device.
 2. It is signed in to the same account as the home computer.
 3. The home computer is awake.
 4. The hotel Wi-Fi sign-in is finished.
