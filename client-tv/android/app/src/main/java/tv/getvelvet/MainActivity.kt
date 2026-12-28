@@ -1426,7 +1426,7 @@ class MainActivity :
         window.attributes = attrs
     }
 
-    private fun probeLiveHdr10(): Boolean {
+    private fun probeCodecs(): CodecSupport {
         @Suppress("DEPRECATION")
         val hdrTypes = try {
             profileDisplay()?.hdrCapabilities?.supportedHdrTypes
@@ -1434,18 +1434,22 @@ class MainActivity :
             // Android can consult the active mode when reading HDR capabilities.
             null
         }
-        return hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true
+        // Cache decoder support only. Moving a Shield to a different TV can change both HDR flags.
+        val decoders = probeDecoderSupport()
+        val shield = DeviceProfiles.isShield(Build.MODEL.orEmpty(), Build.DEVICE.orEmpty())
+        return decoders.copy(
+            hdr10 = hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true,
+            dolbyVision = decoders.dolbyVision &&
+                (!shield || hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION) == true),
+        )
     }
 
-    private fun probeCodecs(): CodecSupport {
-        // HDMI display HDR10 capability changes when a box moves between panels or HDMI settings;
-        // always probe it live while keeping static SoC decoder codecs cached per Build.FINGERPRINT.
-        val hdr10 = probeLiveHdr10()
+    private fun probeDecoderSupport(): CodecSupport {
         val prefs = preferences()
         val fp = Build.FINGERPRINT.orEmpty()
         if (fp.isNotEmpty() && prefs.getString(PREF_CODEC_CACHE_FP, null) == fp) {
             val cachedMask = prefs.getInt(PREF_CODEC_CACHE_MASK, -1)
-            if (cachedMask >= 0) return DeviceProfiles.decodeCodecSupport(cachedMask).copy(hdr10 = hdr10)
+            if (cachedMask >= 0) return DeviceProfiles.decodeCodecSupport(cachedMask)
         }
         val decoders = runCatching {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filterNot { it.isEncoder }
@@ -1482,13 +1486,13 @@ class MainActivity :
             hevc = MediaFormat.MIMETYPE_VIDEO_HEVC in types,
             av1 = "video/av01" in types,
             dolbyVision = "video/dolby-vision" in types,
-            hdr10 = hdr10,
+            hdr10 = false,
             hi10pHw = hi10pHw,
         )
         if (fp.isNotEmpty()) {
             prefs.edit()
                 .putString(PREF_CODEC_CACHE_FP, fp)
-                .putInt(PREF_CODEC_CACHE_MASK, DeviceProfiles.encodeCodecSupport(probed.copy(hdr10 = false)))
+                .putInt(PREF_CODEC_CACHE_MASK, DeviceProfiles.encodeCodecSupport(probed))
                 .apply()
         }
         return probed

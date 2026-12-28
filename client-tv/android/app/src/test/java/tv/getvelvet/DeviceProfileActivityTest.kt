@@ -34,6 +34,7 @@ import org.robolectric.shadows.AudioProfileBuilder
 import org.robolectric.shadows.ShadowAudioTrack
 import org.robolectric.shadows.ShadowBuild
 import org.robolectric.shadows.ShadowDisplayManager
+import org.robolectric.util.ReflectionHelpers
 import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
@@ -130,6 +131,32 @@ class DeviceProfileActivityTest {
     }
 
     @Test
+    @Config(sdk = [30])
+    fun shieldChecksLiveDisplayEvenWithCachedDolbyVisionDecoder() {
+        ShadowBuild.setDevice("mdarcy")
+        val app = RuntimeEnvironment.getApplication()
+        app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE).edit()
+            .putString("codec_cache_fingerprint", Build.FINGERPRINT)
+            .putInt("codec_cache_mask", DeviceProfiles.encodeCodecSupport(CodecSupport(true, false, true, true)))
+            .commit()
+        val display = app.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        val hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10
+        val dv = Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION
+        for (types in listOf(intArrayOf(), intArrayOf(hdr10), intArrayOf(hdr10, dv))) {
+            shadowOf(display).setDisplayHdrCapabilities(display.displayId, 1000f, 500f, 0f, *types)
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+            try {
+                val profile = controller.get().currentProfile
+                assertEquals("mdarcy", profile.model)
+                assertEquals(hdr10 in types, profile.supportsHdr10)
+                assertEquals(dv in types, profile.supportsDolbyVision)
+            } finally {
+                controller.destroy()
+            }
+        }
+    }
+
+    @Test
     fun audioRouteProbeDistinguishesLosslessAndAc3AndRejectsIec61937AndBluetooth() {
         val app = RuntimeEnvironment.getApplication()
         val audioManager = app.getSystemService(AudioManager::class.java)!!
@@ -212,7 +239,7 @@ class DeviceProfileActivityTest {
                 DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
             )
 
-            // Lossy DD+ Atmos (E_AC3_JOC) + AC3 over TYPE_HDMI selects the optical track order.
+            // Lossy DD+ Atmos (E_AC3_JOC) + AC3 over TYPE_HDMI stays stereo.
             val lossyHdmi = AudioDeviceInfoBuilder.newBuilder()
                 .setType(AudioDeviceInfo.TYPE_HDMI)
                 .setProfiles(
@@ -232,7 +259,7 @@ class DeviceProfileActivityTest {
             shadowAudio.setAudioDevicesForAttributes(movieAttrs, ImmutableList.of(lossyHdmi))
             shadowAudio.addOutputDeviceWithDirectProfiles(lossyHdmi)
             assertEquals(
-                AudioOutput.OPTICAL_SPDIF,
+                AudioOutput.STEREO_PCM,
                 DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
             )
 
@@ -279,11 +306,10 @@ class DeviceProfileActivityTest {
                 DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
             )
 
-            // Adding Bluetooth A2DP, Bluetooth SCO, built-in speaker, or HDMI ARC on API 28 blocks promotion.
+            // Adding Bluetooth A2DP, Bluetooth SCO, or HDMI ARC on API 28 blocks promotion.
             for (competingType in listOf(
                 AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
                 AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
                 AudioDeviceInfo.TYPE_HDMI_ARC,
             )) {
                 val competing = AudioDeviceInfoBuilder.newBuilder()
@@ -297,7 +323,7 @@ class DeviceProfileActivityTest {
                 )
             }
 
-            // Sticky HDMI plug with only E-AC-3 JOC / AC-3 selects the optical track order.
+            // Sticky HDMI plug with only E-AC-3 JOC / AC-3 stays stereo.
             shadowAudio.setOutputDevices(listOf(hdmi))
             @Suppress("DEPRECATION")
             app.sendStickyBroadcast(
@@ -309,9 +335,41 @@ class DeviceProfileActivityTest {
                     ),
             )
             assertEquals(
-                AudioOutput.OPTICAL_SPDIF,
+                AudioOutput.STEREO_PCM,
                 DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
             )
+        }
+    }
+
+    private fun audioDevice(type: Int, encoding: Int): AudioDeviceInfo {
+        val device = AudioDeviceInfoBuilder.newBuilder().setType(type).build()
+        // Robolectric's builder only exposes profiles on API 31+. Set legacy port formats directly.
+        if (Build.VERSION.SDK_INT < 31) {
+            val port = ReflectionHelpers.getField<Any>(device, "mPort")
+            ReflectionHelpers.setField(port, "mFormats", intArrayOf(encoding))
+        }
+        return device
+    }
+
+    @Test
+    @Config(sdk = [25, 28])
+    fun legacyOpticalNeedsMedia3AndSinkAgreement() {
+        val app = RuntimeEnvironment.getApplication()
+        val audio = shadowOf(app.getSystemService(AudioManager::class.java)!!)
+        audio.setOutputDevices(listOf(audioDevice(AudioDeviceInfo.TYPE_LINE_DIGITAL, AudioFormat.ENCODING_AC3)))
+        val standalone = checkNotNull(AudioRouteProbe.probe(app))
+        assertTrue(AudioPassthroughEncoding.AC3 in standalone.connectedSinks.single().encodings)
+        assertTrue(standalone.directEncodings.isEmpty())
+        assertEquals(AudioOutput.STEREO_PCM, DeviceProfiles.detectAutoAudioOutput(standalone))
+
+        Settings.Global.putInt(app.contentResolver, "use_external_surround_sound_flag", 1)
+        Settings.Global.putInt(app.contentResolver, "external_surround_sound_enabled", 1)
+        for (type in listOf(AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_LINE_DIGITAL)) {
+            audio.setOutputDevices(listOf(audioDevice(type, AudioFormat.ENCODING_PCM_16BIT)))
+            val forced = checkNotNull(AudioRouteProbe.probe(app))
+            assertTrue(AudioPassthroughEncoding.AC3 in forced.directEncodings)
+            assertEquals(setOf(AudioPassthroughEncoding.PCM), forced.connectedSinks.single().encodings)
+            assertEquals(AudioOutput.STEREO_PCM, DeviceProfiles.detectAutoAudioOutput(forced))
         }
     }
 
@@ -321,7 +379,6 @@ class DeviceProfileActivityTest {
         val app = RuntimeEnvironment.getApplication()
         val audio = shadowOf(app.getSystemService(AudioManager::class.java)!!)
         val attrs = VelvetPlaybackController.movieAudio.audioAttributesV21.audioAttributes
-        fun device(type: Int) = AudioDeviceInfoBuilder.newBuilder().setType(type).build()
 
         @Suppress("DEPRECATION")
         fun stickyHdmi(encoding: Int) {
@@ -332,8 +389,8 @@ class DeviceProfileActivityTest {
             )
         }
 
-        fun checkRoute(type: Int, encoding: Int, expected: AudioOutput) {
-            val sink = device(type)
+        fun checkRoute(type: Int, encoding: Int, expected: AudioOutput, sinkEncoding: Int = encoding) {
+            val sink = audioDevice(type, sinkEncoding)
             audio.setOutputDevices(listOf(sink))
             val route = when {
                 Build.VERSION.SDK_INT >= 33 -> {
@@ -367,8 +424,14 @@ class DeviceProfileActivityTest {
                 }
             }
             checkNotNull(route)
-            if (Build.VERSION.SDK_INT >= 29 && encoding != AudioFormat.ENCODING_PCM_16BIT) {
-                assertEquals(setOf(AudioRouteProbe.mapEncoding(encoding)), route.directEncodings)
+            val mapped = AudioRouteProbe.mapEncoding(encoding)
+            val ignoredFormat = encoding == AudioFormat.ENCODING_PCM_16BIT ||
+                encoding == AudioFormat.ENCODING_E_AC3 || encoding == AudioFormat.ENCODING_E_AC3_JOC
+            val legacyBluetooth = Build.VERSION.SDK_INT < 29 && type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            if (legacyBluetooth || (Build.VERSION.SDK_INT < 33 && ignoredFormat)) {
+                assertTrue(route.directEncodings.isEmpty())
+            } else {
+                assertEquals(setOf(mapped), route.directEncodings)
             }
             assertEquals("route=$type format=$encoding", expected, DeviceProfiles.detectAutoAudioOutput(route))
         }
@@ -379,13 +442,18 @@ class DeviceProfileActivityTest {
         checkRoute(AudioDeviceInfo.TYPE_HDMI, AudioFormat.ENCODING_DOLBY_TRUEHD, AudioOutput.HDMI_EARC)
         checkRoute(AudioDeviceInfo.TYPE_HDMI, AudioFormat.ENCODING_DTS_HD, AudioOutput.HDMI_EARC)
         for (type in listOf(AudioDeviceInfo.TYPE_LINE_DIGITAL, AudioDeviceInfo.TYPE_HDMI_ARC, AudioDeviceInfo.TYPE_HDMI)) {
-            checkRoute(type, AudioFormat.ENCODING_AC3, AudioOutput.OPTICAL_SPDIF)
-            checkRoute(type, AudioFormat.ENCODING_DTS, AudioOutput.OPTICAL_SPDIF)
+            val expected = if (type == AudioDeviceInfo.TYPE_LINE_DIGITAL) AudioOutput.OPTICAL_SPDIF else AudioOutput.STEREO_PCM
+            checkRoute(type, AudioFormat.ENCODING_AC3, expected)
+            checkRoute(type, AudioFormat.ENCODING_DTS, expected)
             checkRoute(type, AudioFormat.ENCODING_E_AC3, AudioOutput.STEREO_PCM)
             if (Build.VERSION.SDK_INT >= 28) {
                 checkRoute(type, AudioFormat.ENCODING_E_AC3_JOC, AudioOutput.STEREO_PCM)
             }
         }
+        val optical = AudioDeviceInfo.TYPE_LINE_DIGITAL
+        val expected = if (Build.VERSION.SDK_INT >= 33) AudioOutput.OPTICAL_SPDIF else AudioOutput.STEREO_PCM
+        checkRoute(optical, AudioFormat.ENCODING_AC3, expected, sinkEncoding = AudioFormat.ENCODING_PCM_16BIT)
+        checkRoute(optical, AudioFormat.ENCODING_AC3, expected, sinkEncoding = AudioFormat.ENCODING_DTS)
         for (type in listOf(
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES,

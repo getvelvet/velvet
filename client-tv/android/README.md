@@ -32,14 +32,14 @@ The standalone boot test runs the real activity under Robolectric at APIs 25, 28
 
 Velvet reports the highest valid physical mode the display supports. A box with a 1080p interface can still report 4K to the Brain. The standard ranking budget is 65 Mbps at 2160p and above, 40 Mbps from 1080p through 2159p and 25 Mbps below 1080p. If Android reports no usable mode, generic devices fall back to 1080p. Chromecast with Google TV (`sabrina`) and Shield TV fall back to 4K. The Insignia Fire TV (`AFTDCT31`) has a fixed 4K preset at 65 Mbps.
 
-NVIDIA Shield TV presets report HEVC and HDR10 across generations. None advertise AV1 or hardware H.264 Hi10p decoding.
+All NVIDIA Shield TV presets report HEVC. Velvet checks the connected display for HDR10 each time it builds the profile. Dolby Vision requires support from both the decoder and the display on eligible models. No Shield preset advertises AV1 or hardware H.264 Hi10p decoding.
 
 | Shield TV | Android codename | Dolby Vision | 4K ranking budget |
 | --- | --- | --- | --- |
 | 2015 / 2017 | `foster` / `darcy` | No | 120 Mbps |
-| 2019 Tube | `sif` | Yes | 65 Mbps |
-| 2019 Pro | `mdarcy` | Yes | 120 Mbps |
-| `SHIELD Android TV` with unknown codename | Other | Probe the decoder | 65 Mbps |
+| 2019 Tube | `sif` | If supported | 65 Mbps |
+| 2019 Pro | `mdarcy` | If supported | 120 Mbps |
+| `SHIELD Android TV` with unknown codename | Other | If supported | 65 Mbps |
 
 The 120 Mbps budget gives high-bitrate UHD remuxes room in the Brain’s ranking. Actual network throughput and playback still need [hardware verification](../../docs/HARDWARE-VERIFICATION.md#nvidia-shield-tv-and-digital-audio).
 
@@ -48,10 +48,14 @@ The 120 Mbps budget gives high-bitrate UHD remuxes room in the Brain’s ranking
 Explicit settings in Velvet or provisioning always win. In `auto`, the Insignia preset keeps `optical_spdif`. Other devices use the first matching rule below when Android Surround Sound is set to Auto.
 
 1. HDMI or HDMI eARC with confirmed Dolby TrueHD or DTS-HD passthrough selects `hdmi_earc`.
-2. Confirmed AC-3 or DTS passthrough over optical S/PDIF or any HDMI connection (including ARC and eARC) selects `optical_spdif`. This gives AC-3 and DTS priority even on HDMI.
-3. Everything else uses `stereo_pcm`. Dolby Digital Plus (E-AC-3), including Atmos (JOC), alone confirms neither lossless nor AC-3/DTS passthrough.
+2. Optical S/PDIF with confirmed AC-3 or DTS passthrough selects `optical_spdif`.
+3. Everything else uses `stereo_pcm`. That includes HDMI ARC and mixed paths such as HDMI plus optical. HDMI and eARC also stay on stereo when the best available format is lossy, even if the receiver supports both DD+ Atmos and AC-3.
 
-Velvet checks Media3 `AudioCapabilities` on API 25–28 and `AudioTrack.isDirectPlaybackSupported` on API 29–32. On these versions a connected speaker, Bluetooth, USB or wired audio device makes the route ambiguous, so Velvet uses stereo. On API 33+ Velvet checks the routed movie devices and direct profiles. A missing route, speaker or headphone playback, and Android Surround Sound set to Never, Always or Manual all give stereo.
+On API 33+, Velvet checks the active movie route and its direct playback profiles. On older versions it checks connected outputs. Bluetooth, USB, wired headphones and other competing outputs keep Velvet on stereo. With a plain HDMI output, Velvet ignores the built-in speaker entry because source boxes such as Shield TV on Android 11 report a permanent `DummySpeaker`. A TV panel with built-in speakers and only ARC, eARC or optical stays on stereo.
+
+Before API 33, the optical output must advertise the same AC-3 or DTS format that Android confirms for playback. API 29–32 uses `AudioTrack.isDirectPlaybackSupported`. On API 25–28, Media3 `AudioCapabilities` relies on the HDMI plug broadcast and external surround settings. A standalone optical box without an HDMI broadcast or external surround signal stays on `stereo_pcm`. If you know the receiver supports it, select Optical SPDIF in Velvet.
+
+A missing route or Android Surround Sound set to Never, Always or Manual also gives stereo.
 
 ## Point it at a brain
 

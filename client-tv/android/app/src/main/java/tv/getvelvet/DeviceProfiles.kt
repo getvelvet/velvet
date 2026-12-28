@@ -40,7 +40,7 @@ enum class AudioOutput(
     }
 }
 
-/** What the platform decoders report; also used for Dolby Vision on unidentified Shield generations. */
+/** Video capabilities reported by the decoder and display probes. */
 data class CodecSupport(
     val hevc: Boolean,
     val av1: Boolean,
@@ -152,6 +152,11 @@ object DeviceProfiles {
         AudioPassthroughEncoding.DTS_HD,
     )
 
+    private val OPTICAL_PASSTHROUGH_ENCODINGS = setOf(
+        AudioPassthroughEncoding.AC3,
+        AudioPassthroughEncoding.DTS,
+    )
+
     /**
      * True when this device/override combination uses live audio detection rather than
      * a fixed hardware preset (`AFTDCT31`) or explicit user override.
@@ -164,37 +169,48 @@ object DeviceProfiles {
         if (capabilities == null || capabilities.surroundSettingUntrusted) {
             return AudioOutput.STEREO_PCM
         }
-        // Before API 33 we only know what is connected. Ignore incidental endpoints (e.g.
-        // telephony), but any possible speaker/headphone route makes passthrough ambiguous.
-        val sinks = capabilities.routedSinks
-            ?: capabilities.connectedSinks.filterNot { it.kind == AudioSinkKind.OTHER }
+        val routed = capabilities.routedSinks
+        val connected = capabilities.connectedSinks
+        // HDMI source boxes such as Shield on Android 11 expose a permanent DummySpeaker.
+        // Keep speakers on TV panels and never discard an actively routed speaker.
+        val sinks = routed ?: if (connected.any { it.kind == AudioSinkKind.HDMI }) {
+            connected.filterNot { it.kind == AudioSinkKind.BUILTIN_SPEAKER }
+        } else {
+            connected
+        }
         if (sinks.isEmpty()) return AudioOutput.STEREO_PCM
 
-        var losslessPath = true
-        for (sink in sinks) {
-            when (sink.kind) {
-                AudioSinkKind.HDMI, AudioSinkKind.HDMI_EARC -> Unit
-                AudioSinkKind.HDMI_ARC, AudioSinkKind.OPTICAL_SPDIF -> losslessPath = false
-                else -> return AudioOutput.STEREO_PCM
-            }
-        }
-
         val direct = capabilities.directEncodings
-        // Both the ranker and the player prefer TrueHD/DTS-HD on eARC and AC-3/DTS on
-        // optical. E-AC-3 (including JOC) alone establishes neither capability.
-        return when {
-            losslessPath && direct.any { it in LOSSLESS_PASSTHROUGH_ENCODINGS } -> AudioOutput.HDMI_EARC
-            AudioPassthroughEncoding.AC3 in direct || AudioPassthroughEncoding.DTS in direct -> AudioOutput.OPTICAL_SPDIF
-            else -> AudioOutput.STEREO_PCM
+        if (sinks.all { it.kind == AudioSinkKind.HDMI || it.kind == AudioSinkKind.HDMI_EARC } &&
+            direct.any { it in LOSSLESS_PASSTHROUGH_ENCODINGS }
+        ) {
+            return AudioOutput.HDMI_EARC
         }
+        // AC-3 on HDMI is common even on stereo TVs. Before API 33 direct support can
+        // also come from another device or a forced surround setting.
+        if (sinks.all { it.kind == AudioSinkKind.OPTICAL_SPDIF } &&
+            direct.any { encoding ->
+                encoding in OPTICAL_PASSTHROUGH_ENCODINGS &&
+                    (routed != null || sinks.any { encoding in it.encodings })
+            }
+        ) {
+            return AudioOutput.OPTICAL_SPDIF
+        }
+        return AudioOutput.STEREO_PCM
     }
 
-    private enum class Shield(val codename: String, val label: String, val dolbyVision: Boolean) {
-        FOSTER("foster", "2015", false),
-        DARCY("darcy", "2017", false),
-        SIF("sif", "2019 Tube", true),
-        MDARCY("mdarcy", "2019 Pro", true),
+    private enum class Shield(val codename: String, val label: String) {
+        FOSTER("foster", "2015"),
+        DARCY("darcy", "2017"),
+        SIF("sif", "2019 Tube"),
+        MDARCY("mdarcy", "2019 Pro"),
     }
+
+    private fun shieldGeneration(device: String) =
+        Shield.entries.firstOrNull { device.equals(it.codename, ignoreCase = true) }
+
+    internal fun isShield(model: String, device: String) =
+        model.equals("SHIELD Android TV", ignoreCase = true) || shieldGeneration(device) != null
 
     /**
      * @param model `Build.MODEL`
@@ -227,9 +243,9 @@ object DeviceProfiles {
         val resolvedAudio = override
             ?: detectAutoAudioOutput(runCatching { audioCapabilities() }.getOrNull())
 
-        val shield = Shield.entries.firstOrNull { device.equals(it.codename, ignoreCase = true) }
-            ?: Shield.entries.firstOrNull { model.equals(it.codename, ignoreCase = true) }
-        if (shield != null || model.equals("SHIELD Android TV", ignoreCase = true)) {
+        if (isShield(model, device)) {
+            val shield = shieldGeneration(device)
+            val codecs = probe()
             val resolution = highestResolution(displayModes(), fallback = DisplayResolution(3840, 2160))
             // Brain scores average bitrate and vetoes trusted streams at 116% of this budget.
             // 120 Mbps puts 72–100 Mbps UHD remuxes in the best-fit band. Keep the standard
@@ -238,8 +254,9 @@ object DeviceProfiles {
             return VelvetDeviceProfile(
                 deviceId, shield?.let { "NVIDIA Shield TV (${it.label})" } ?: "NVIDIA Shield TV",
                 shield?.codename ?: model, resolution.width, resolution.height,
-                supportsHevc = true, supportsAv1 = false, supportsDolbyVision = shield?.dolbyVision ?: probe().dolbyVision,
-                supportsHdr10 = true, audioOutput = resolvedAudio,
+                supportsHevc = true, supportsAv1 = false,
+                supportsDolbyVision = if (shield == Shield.FOSTER || shield == Shield.DARCY) false else codecs.dolbyVision,
+                supportsHdr10 = codecs.hdr10, audioOutput = resolvedAudio,
                 maxBitrateMbps = if (remux) 120 else bitrateCapForHeight(resolution.height),
                 hasHi10pHw = false,
             )

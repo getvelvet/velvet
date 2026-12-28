@@ -165,8 +165,6 @@ object AudioRouteProbe {
         C.ENCODING_DTS_HD,
         C.ENCODING_AC3,
         C.ENCODING_DTS,
-        C.ENCODING_E_AC3,
-        C.ENCODING_E_AC3_JOC,
     )
 
     private fun readMedia3Encodings(
