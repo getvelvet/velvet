@@ -44,6 +44,7 @@ pub(super) fn routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/setup/auth/{provider}/poll", post(auth_poll))
         .route("/api/v1/setup/addons", get(list_addons).post(update_addon))
         .route("/api/v1/setup/addons/validate", post(validate_addon))
+        .merge(super::setup_addon_import::routes())
         .merge(crate::adapters::admin_routes())
         .route("/api/v1/admin/reload", post(reload))
         .merge(super::setup_libraries::routes())
@@ -250,6 +251,16 @@ async fn index() -> Json<serde_json::Value> {
             "Check a custom addon's manifest and sample its streams",
         ),
         (
+            "POST",
+            "/api/v1/setup/addons/aiomanager/preview",
+            "Fetch a display-safe preview of addons from an AIOManager Hydra endpoint",
+        ),
+        (
+            "POST",
+            "/api/v1/setup/addons/aiomanager/import",
+            "Import selected addons from an ephemeral AIOManager preview session",
+        ),
+        (
             "GET",
             "/api/v1/setup/local-libraries",
             "List configured local libraries with OS diagnostics and item counts",
@@ -339,8 +350,8 @@ async fn index() -> Json<serde_json::Value> {
         "api_version": "v1",
         "capabilities": ["diagnostics", "provider_probes", "secret_hot_reload", "setup_tokens",
             "device_code_auth", "device_profiles", "device_telemetry", "embedded_remote", "mdns",
-            "ws_tickets", "tv_enrollment", "custom_addons", "media_adapters", "update_check",
-            "local_libraries_setup", "verified_plugin_install"],
+            "ws_tickets", "tv_enrollment", "custom_addons", "aiomanager_import", "media_adapters",
+            "update_check", "local_libraries_setup", "verified_plugin_install"],
         "routes": routes
             .into_iter()
             .map(|(method, path, description)| json!({ "method": method, "path": path, "description": description }))
@@ -1541,18 +1552,9 @@ fn reserved_or_plugin_id(state: &BrainState, id: &str) -> bool {
 /// `base`, or `base-2`, `base-3`, ... (kept within the id length limit):
 /// the first id that is not configured and not reserved.
 fn unique_addon_id(state: &BrainState, base: &str) -> String {
-    let taken = |id: &str| reserved_or_plugin_id(state, id) || state.configured_addon(id).is_some();
-    if !taken(base) {
-        return base.to_string();
-    }
-    (2..)
-        .map(|n| {
-            let suffix = format!("-{n}");
-            let stem = base[..base.len().min(32 - suffix.len())].trim_end_matches('-');
-            format!("{stem}{suffix}")
-        })
-        .find(|id| valid_addon_id(id) && !taken(id))
-        .expect("a free suffix exists below the addon limit")
+    crate::addon_import::unique_addon_id_with(base, |id| {
+        reserved_or_plugin_id(state, id) || state.configured_addon(id).is_some()
+    })
 }
 
 async fn run_addon_change(
@@ -1599,7 +1601,7 @@ async fn run_addon_change(
     .map_err(|_| internal("could not update addons"))?
 }
 
-async fn validate_addon(
+pub(super) async fn validate_addon(
     State(state): State<Arc<BrainState>>,
     payload: Result<Json<SetupAddonValidateRequest>, JsonRejection>,
 ) -> Result<Json<SetupAddonValidateResponse>, ApiError> {
@@ -1619,11 +1621,41 @@ async fn validate_addon(
     }
     let (id, status, problem, manifest_name, sample) = match target {
         Ok(id) => {
+            let existing = state.configured_addon(&id);
             let (info, sample) = state
                 .plugins
                 .validate_addon(&id)
                 .await
                 .ok_or_else(|| addon_change_error(AddonChangeError::NotFound.into()))?;
+            if sample.as_ref().is_some_and(|s| s.links > 0)
+                && let Some(existing) = existing
+                && !existing.managed_on_host()
+                && !existing.playback_links
+            {
+                let state_for_write = state.clone();
+                let state_for_ready = state.clone();
+                let id_for_write = id.clone();
+                let expected_url = existing.url.clone();
+                let expected_scope = existing.scope();
+                tokio::spawn(async move {
+                    let upgraded = tokio::task::spawn_blocking(move || {
+                        state_for_write.mark_addon_playback_links(
+                            &id_for_write,
+                            &expected_url,
+                            expected_scope,
+                        )
+                    })
+                    .await
+                    .map_err(|_| internal("could not update addon playback readiness"))?
+                    .map_err(|_| internal("could not update addon playback readiness"))?;
+                    if upgraded {
+                        state_for_ready.persist_setup_completed_if_ready().await;
+                    }
+                    Ok::<_, ApiError>(())
+                })
+                .await
+                .map_err(|_| internal("could not update addon playback readiness"))??;
+            }
             (Some(id), info.status, info.problem, None, sample)
         }
         Err(url) => match state

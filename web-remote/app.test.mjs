@@ -70,6 +70,20 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
           if (idx >= 0) el.parent.children.splice(idx, 1);
           el.parent = null;
         },
+        get nextElementSibling() {
+          if (!el.parent) return null;
+          const idx = el.parent.children.indexOf(el);
+          return idx >= 0 ? (el.parent.children[idx + 1] ?? null) : null;
+        },
+        after(...nodes) {
+          if (!el.parent) return;
+          const parent = el.parent;
+          for (const n of nodes) n.remove?.();
+          const idx = parent.children.indexOf(el);
+          if (idx < 0) return;
+          for (const n of nodes) n.parent = parent;
+          parent.children.splice(idx + 1, 0, ...nodes);
+        },
         prepend(...nodes) {
           for (const n of nodes) n.parent = el;
           el.children.unshift(...nodes);
@@ -10968,4 +10982,151 @@ test("reception ledger, opt-in community reviews, spoiler curtain, and series fo
   assert.equal(remote.api.receptionView().reviewsEnabled, false);
   assert.equal(node("title-reviews-fold").hidden, true);
   assert.equal(node("setup-reviews").getAttribute("aria-checked"), "false");
+});
+
+test("AIOManager import previews, scrubs API key, warns on overlap, imports selected, and handles 410 expiry", async () => {
+  let addons = [];
+  let expireImport = false;
+  let rejectKey = false;
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, {
+      needs_setup: addons.length === 0,
+      setup_token_required: false,
+      setup_unlocked: true,
+      playback_addon_configured: addons.some((a) => a.playback_links),
+      scraper_plugin_installed: true,
+      slots: [{ slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: true }],
+    }),
+    "GET /api/v1/setup/addons": () => jsonReply(200, {
+      builtin_scrapers: true,
+      max_addons: 16,
+      addons,
+    }),
+    "POST /api/v1/setup/addons/aiomanager/preview": () => {
+      if (rejectKey) {
+        return jsonReply(422, { code: "AIOMANAGER_KEY_REJECTED", error: "AIOManager rejected the API key" });
+      }
+      return jsonReply(200, {
+        import_id: "b".repeat(64),
+        expires_in_secs: 600,
+        source_origin: "https://aio.example.com",
+        total_remote: 3,
+        truncated: false,
+        configured_addons: 0,
+        max_addons: 16,
+        remaining_slots: 16,
+        items: [
+          {
+            key: 0,
+            name: "Cinemeta",
+            origin: "https://v3-cinemeta.strem.io",
+            has_streams: false,
+            has_subtitles: false,
+            enabled: true,
+            importable: false,
+            default_selected: false,
+            skip_reason: "unsupported_resources",
+          },
+          {
+            key: 1,
+            name: "AIOStreams",
+            suggested_id: "aiostreams",
+            origin: "https://streams.example.com",
+            has_streams: true,
+            has_subtitles: false,
+            enabled: true,
+            importable: true,
+            default_selected: true,
+            overlaps_plugin: "torrentio",
+          },
+          {
+            key: 2,
+            name: "LAN Comet",
+            origin: "http://192.168.1.50:8000",
+            has_streams: true,
+            has_subtitles: false,
+            enabled: true,
+            importable: false,
+            default_selected: false,
+            skip_reason: "private_network_required",
+          },
+        ],
+      });
+    },
+    "POST /api/v1/setup/addons/aiomanager/import": (body) => {
+      if (expireImport) {
+        return jsonReply(410, { code: "ADDON_IMPORT_EXPIRED", error: "this AIOManager preview has expired" });
+      }
+      const imported = {
+        id: "aiostreams",
+        name: "AIOStreams",
+        origin: "https://streams.example.com",
+        status: "ok",
+        playback_links: true,
+      };
+      addons = [imported];
+      return jsonReply(200, {
+        imported_count: body.keys.length,
+        skipped_count: 0,
+        failed_count: 0,
+        persisted: true,
+        results: [{ key: 1, name: "AIOStreams", outcome: "imported", addon: imported }],
+        addons,
+      });
+    },
+  }, { token: "a".repeat(64) });
+
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  findAll(section, (node) => node.dataset?.action === "import-aiomanager")[0].dispatch("click");
+
+  const urlInput = findAll(section, (node) => node.id === "aiomanager-url")[0];
+  const keyInput = findAll(section, (node) => node.id === "aiomanager-key")[0];
+  assert.equal(keyInput.type, "password");
+
+  // 1. Upstream 422 rejected API key clears key input without relocking Brain setup.
+  const collectText = (root) => findAll(root, () => true).map((n) => n.textContent || "").join(" ");
+  rejectKey = true;
+  urlInput.value = "https://aio.example.com";
+  keyInput.value = "WRONG_KEY_1234";
+  byClass(section, "aio-import-panel")[0].children[0].dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(keyInput.value, "", "rejected key must be scrubbed");
+  assert.equal(api.setupView.unlocked, true, "upstream 422 must not lock Brain setup");
+  assert.match(collectText(section), /AIOManager rejected the API key/);
+
+  // 2. Valid preview scrubs both inputs, renders overlap warning + skipped breakdown.
+  rejectKey = false;
+  urlInput.value = "https://aio.example.com";
+  keyInput.value = "SECRET_HYDRA_KEY_999";
+  byClass(section, "aio-import-panel")[0].children[0].dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(urlInput.value, "", "URL scrubbed after preview");
+  assert.equal(keyInput.value, "", "API key scrubbed after preview");
+  const previewText = collectText(section);
+  assert.match(previewText, /AIOStreams/);
+  assert.match(previewText, /Velvet’s scraper plugins are also enabled/);
+  assert.match(previewText, /Skipped \(2\)/);
+  assert.match(previewText, /--allow-private-network/);
+
+  // 3. 410 expired preview returns to form without hiding Stream Sources.
+  expireImport = true;
+  findAll(section, (node) => /Import selected/.test(node.textContent || ""))[0].dispatch("click");
+  await settle();
+  assert.equal(section.hidden, false, "410 expired preview must never hide Stream Sources");
+  assert.match(collectText(section), /preview has expired/);
+
+  // 4. Re-fetch and import succeeds and adds the new card.
+  expireImport = false;
+  urlInput.value = "https://aio.example.com";
+  keyInput.value = "SECRET_HYDRA_KEY_999";
+  byClass(section, "aio-import-panel")[0].children[0].dispatch("submit", { preventDefault() {} });
+  await settle();
+  findAll(section, (node) => /Import selected/.test(node.textContent || ""))[0].dispatch("click");
+  await settle();
+  const importCall = calls.findLast((c) => c.url === "/api/v1/setup/addons/aiomanager/import");
+  assert.deepEqual(importCall.body.keys, [1]);
+  assert.match(collectText(section), /1 addon imported/);
+  assert.equal(addons.length, 1);
 });

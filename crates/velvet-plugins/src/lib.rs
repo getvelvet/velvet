@@ -60,6 +60,11 @@ pub use adapter_secrets::{
 pub use addon_subtitles::{
     AddonSubtitle, AddonSubtitleSource, FetchedSubtitle, Validation, normalize_subtitle_lang,
 };
+pub use addons::aiomanager::{
+    AioManagerApiKey, AioManagerError, AioManagerUrl, HYDRA_TIMEOUT, HydraAddon, HydraCollection,
+    MAX_HYDRA_ADDONS, MAX_HYDRA_RESPONSE_BYTES, fallback_addon_label, is_private_network_url_error,
+    sanitize_hydra_label,
+};
 pub use addons::{
     AddonError, AddonSecret, AddonUrl, AddonUrlError, DEFAULT_ADDON_TIMEOUT, MAX_ADDON_TIMEOUT_MS,
     MAX_ADDONS, MIN_ADDON_TIMEOUT_MS, ManifestProbe, NetworkScope, PLAYBACK_TIMEOUT, PlaybackError,
@@ -3124,6 +3129,17 @@ impl PluginHost {
         let transport = self.inner.addon_transports.for_scope(scope);
         addons::sample_streams(transport.as_ref(), url, scope, timeout).await
     }
+
+    /// Fetch an AIOManager collection via its Hydra pull API under `scope`.
+    pub async fn fetch_aiomanager_addons(
+        &self,
+        url: &AioManagerUrl,
+        api_key: &AioManagerApiKey,
+        scope: NetworkScope,
+    ) -> Result<HydraCollection, AioManagerError> {
+        let transport = self.inner.addon_transports.for_scope(scope);
+        addons::aiomanager::fetch_hydra_addons(transport.as_ref(), url, api_key, scope).await
+    }
 }
 
 /// Display-safe listing of configured addons without a plugin host (CLI,
@@ -3165,6 +3181,22 @@ impl AddonProber {
             url,
             scope,
             timeout,
+        )
+        .await
+    }
+
+    /// Fetch an AIOManager collection via its Hydra pull API under `scope`.
+    pub async fn fetch_aiomanager_addons(
+        &self,
+        url: &AioManagerUrl,
+        api_key: &AioManagerApiKey,
+        scope: NetworkScope,
+    ) -> Result<HydraCollection, AioManagerError> {
+        addons::aiomanager::fetch_hydra_addons(
+            self.transports.for_scope(scope).as_ref(),
+            url,
+            api_key,
+            scope,
         )
         .await
     }

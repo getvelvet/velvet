@@ -6,7 +6,6 @@
 //! are NEVER accepted as command-line arguments: they are read from stdin (with
 //! terminal echo disabled on a TTY) so they never appear in `ps` or shell history.
 
-use std::io::{IsTerminal, Read, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,6 +18,7 @@ use velvet_plugins::{
 };
 use velvet_proto::{AdapterInfo, AdapterKind, AdapterSyncReceipt, ProviderStatus};
 
+use super::stdin_secret;
 use super::{BrainClient, Output, local_url, response_json};
 use crate::adapters::{self, AdapterHttp, AdapterUrl, adapter_impl};
 use crate::config::{self, BrainConfig, CliOptions};
@@ -155,139 +155,15 @@ pub(super) async fn list(cli: &CliOptions, probe: bool) -> Result<Output> {
     .failed(failed))
 }
 
-#[cfg(unix)]
-struct EchoOff(bool);
-
-#[cfg(unix)]
-impl EchoOff {
-    fn new() -> Self {
-        let off = std::process::Command::new("stty")
-            .arg("-echo")
-            .stdin(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        Self(off)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for EchoOff {
-    fn drop(&mut self) {
-        if self.0 {
-            let _ = std::process::Command::new("stty")
-                .arg("echo")
-                .stdin(std::process::Stdio::inherit())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-    }
-}
-
-#[cfg(windows)]
-struct EchoOff(Option<(windows_sys::Win32::Foundation::HANDLE, u32)>);
-
-#[cfg(windows)]
-impl EchoOff {
-    fn new() -> Self {
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::System::Console::{
-            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
-        };
-        unsafe {
-            let handle = GetStdHandle(STD_INPUT_HANDLE);
-            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-                return Self(None);
-            }
-            let mut mode = 0u32;
-            if GetConsoleMode(handle, &mut mode) == 0 {
-                return Self(None);
-            }
-            if SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
-                return Self(None);
-            }
-            Self(Some((handle, mode)))
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for EchoOff {
-    fn drop(&mut self) {
-        if let Some((handle, original_mode)) = self.0 {
-            unsafe {
-                windows_sys::Win32::System::Console::SetConsoleMode(handle, original_mode);
-            }
-        }
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-struct EchoOff;
-
-#[cfg(not(any(unix, windows)))]
-impl EchoOff {
-    fn new() -> Self {
-        Self
-    }
-}
-
 async fn read_secret_from_stdin(prompt: &str, required: bool) -> Result<Option<String>> {
-    let raw = if std::io::stdin().is_terminal() {
-        eprint!("{prompt}");
-        let _ = std::io::stderr().flush();
-        let echo = EchoOff::new();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let mut byte = [0u8; 1];
-            let mut stdin = std::io::stdin().lock().take(MAX_CRED_INPUT);
-            let res = loop {
-                match stdin.read(&mut byte) {
-                    Ok(0) => break Ok(()),
-                    Ok(_) if byte[0] == b'\n' => break Ok(()),
-                    Ok(_) => bytes.push(byte[0]),
-                    Err(e) => break Err(e),
-                }
-            };
-            let out = res.and_then(|()| {
-                String::from_utf8(bytes).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, "input is not UTF-8")
-                })
-            });
-            let _ = tx.send(out);
-        });
-        let line = tokio::select! {
-            line = rx => line.context("could not read credential")?.context("could not read credential")?,
-            _ = tokio::signal::ctrl_c() => {
-                drop(echo);
-                eprintln!();
-                bail!("cancelled");
-            }
-        };
-        drop(echo);
-        eprintln!();
-        line
-    } else {
-        let mut raw = String::new();
-        std::io::stdin()
-            .lock()
-            .take(MAX_CRED_INPUT)
-            .read_to_string(&mut raw)
-            .context("could not read credential from stdin")?;
-        raw
-    };
-    let trimmed = raw.trim().to_owned();
-    if trimmed.is_empty() {
-        if required {
-            bail!("no credential supplied on stdin");
-        }
-        return Ok(None);
-    }
-    if trimmed.chars().any(char::is_control) {
+    let empty_error = required.then_some("no credential supplied on stdin");
+    let value = stdin_secret::read_secret_from_stdin(prompt, MAX_CRED_INPUT, empty_error).await?;
+    if let Some(ref trimmed) = value
+        && trimmed.chars().any(char::is_control)
+    {
         bail!("credential contains control characters");
     }
-    Ok(Some(trimmed))
+    Ok(value)
 }
 
 async fn reload_local_brain(config: &BrainConfig) -> bool {

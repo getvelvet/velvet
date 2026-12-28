@@ -103,8 +103,8 @@ Pick one:
 | Where | How |
 | :--- | :--- |
 | `secrets.toml` | An `[addons.<id>]` table (below). The brain reads it at start and on `POST /api/v1/admin/reload`. |
-| Setup page | `velvet-brain setup-url`, open the link, paste the URL into the brain's own page |
-| CLI | `velvet-brain addon add <id>` reads the URL at a hidden prompt, never from argv ([reference](AGENT-SETUP.md#addon-list--addon-add--addon-remove)) |
+| Setup page | `velvet-brain setup-url`, open the link, paste an addon URL or click **Import from AIOManager** to pull compatible addons in one step |
+| CLI | `velvet-brain addon add <id>` or `velvet-brain addon import aiomanager` reads secrets at a hidden prompt, never from argv ([reference](AGENT-SETUP.md#addon-list--addon-add--addon-import--addon-remove)) |
 | Environment | `VELVET_ADDON_<ID>_URL`, plus optional `_NAME`, `_TIMEOUT_MS`, `_ALLOW_PRIVATE_NETWORK`, `_PLAYBACK_LINKS`, `_ALLOW_P2P_ENGINE`. `<ID>` is the id upper-cased with `_` for `-` (`home-comet` → `VELVET_ADDON_HOME_COMET_URL`). Read-only over HTTP and never written to `secrets.toml`. |
 
 ```toml

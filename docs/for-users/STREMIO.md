@@ -12,7 +12,7 @@ Your Velvet Brain handles source discovery and ranks versions for each TV's pict
 
 ## What needs setup
 
-Install the Brain on a computer that stays on. Open Velvet's private setup page and add your compatible addon under **Stream Sources**. Connect a TV or open the Phone Remote.
+Install the Brain on a computer that stays on. Open Velvet's private setup page and add your compatible addon under **Stream Sources** — or click **Import from AIOManager** to pull your stream and subtitle addons in one step with your AIOManager URL and account API key. Velvet previews what it can use, skips catalog-only and disabled entries by default, and never stores your AIOManager API key. Connect a TV or open the Phone Remote.
 
 An addon that returns video links uses the account you set up with it. For Usenet, follow the [AIOStreams setup and playback check](AIOSTREAMS.md). Choose the **AIOStreams** service so the addon serves the video. The **NNTP** option alone sends an NZB that Velvet can’t play.
 

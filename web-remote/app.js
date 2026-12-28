@@ -9163,6 +9163,16 @@
   const addonCardNodes = new Map();
   const addonCardSignatures = new WeakMap();
   const addonForm = { open: false, busy: null, feedback: null, gen: 0 };
+  const aioImport = {
+    open: false,
+    step: "form", // "form" | "preview" | "results"
+    busy: null, // null | "fetching" | "importing"
+    feedback: null,
+    preview: null,
+    selected: new Set(),
+    results: null,
+    gen: 0,
+  };
   let addonDom = null;
   let addonsData = null;
   let addonsUnsupported = false;
@@ -10839,6 +10849,12 @@
       VALIDATION_FAILED: err?.status === 502
         ? "Couldn’t reach that addon."
         : "That link isn’t a Stremio addon with streams.",
+      INVALID_AIOMANAGER: "Enter a valid https:// AIOManager URL and API key.",
+      AIOMANAGER_KEY_REJECTED: "AIOManager rejected that API key.",
+      AIOMANAGER_UNREACHABLE: "Couldn’t reach that AIOManager server.",
+      AIOMANAGER_INVALID_RESPONSE: "That server didn’t return an AIOManager addon list.",
+      ADDON_IMPORT_EXPIRED: "That preview expired. Fetch your addons again.",
+      IMPORT_IN_PROGRESS: "An import from this preview is already running.",
       RATE_LIMITED: "Too many addon checks. Wait a minute, then try again.",
       ADDON_EXISTS: "Another addon was just added with that name. Try again.",
     };
@@ -10872,11 +10888,32 @@
     else addonsData.addons.push(info);
   }
 
+  function clearAioImportInputs() {
+    if (!addonDom?.aio) return;
+    addonDom.aio.url.value = "";
+    addonDom.aio.key.value = "";
+    addonDom.aio.url.removeAttribute("aria-invalid");
+    addonDom.aio.key.removeAttribute("aria-invalid");
+  }
+
+  function resetAioImport() {
+    aioImport.gen += 1;
+    aioImport.open = false;
+    aioImport.step = "form";
+    aioImport.busy = null;
+    aioImport.feedback = null;
+    aioImport.preview = null;
+    aioImport.selected = new Set();
+    aioImport.results = null;
+    clearAioImportInputs();
+  }
+
   function clearAddonFormInputs() {
     if (!addonDom) return;
     addonDom.url.value = "";
     addonDom.name.value = "";
     addonDom.url.removeAttribute("aria-invalid");
+    clearAioImportInputs();
   }
 
   function resetAddonForm() {
@@ -10885,6 +10922,7 @@
     addonForm.busy = null;
     addonForm.feedback = null;
     clearAddonFormInputs();
+    resetAioImport();
   }
 
   async function loadAddons() {
@@ -10961,6 +10999,9 @@
       const warning = cleanText(res?.warning);
       const sample = addonSampleLine(res);
       if (valid) {
+        if (Number.isInteger(res?.sample_links) && res.sample_links > 0 && !addon.managed_on_host) {
+          loadSetupStatus({ silent: true, afterAddonSave: true });
+        }
         ui.feedback = warning
           ? { state: "warn", message: `${addon.name} verified`, hint: sample || warning }
           : { state: "ok", message: `${addon.name} verified`, hint: sample };
@@ -11195,7 +11236,10 @@
     const addRow = element("div", "action-row");
     const addBtn = element("button", "btn-secondary btn-compact", "Add addon");
     addBtn.type = "button";
-    addRow.append(addBtn);
+    const importBtn = element("button", "btn-secondary btn-compact", "Import from AIOManager");
+    importBtn.type = "button";
+    importBtn.dataset.action = "import-aiomanager";
+    addRow.append(addBtn, importBtn);
 
     const limitNote = element("p", "slot-desc");
     limitNote.hidden = true;
@@ -11266,15 +11310,137 @@
     feedback.hidden = true;
 
     form.append(nameGroup, urlGroup, help, actions, feedback);
-    card.append(head, addRow, limitNote, form);
+
+    // AIOManager 1-click import panel (persistent DOM so input & focus survive refreshes)
+    const aioWrap = element("div", "aio-import-panel");
+    aioWrap.hidden = true;
+
+    const aioForm = element("form", "secret-form");
+    aioForm.noValidate = true;
+
+    const aioUrlGroup = element("div", "secret-field-group");
+    const aioUrlLabel = element("label", "field-label", "AIOManager URL");
+    aioUrlLabel.htmlFor = "aiomanager-url";
+    const aioUrl = element("input", "secret-input");
+    aioUrl.id = "aiomanager-url";
+    aioUrl.name = "aiomanager_url";
+    aioUrl.type = "url";
+    aioUrl.autocomplete = "off";
+    aioUrl.setAttribute("autocapitalize", "off");
+    aioUrl.setAttribute("autocorrect", "off");
+    aioUrl.spellcheck = false;
+    aioUrl.inputMode = "url";
+    aioUrl.placeholder = "https://aio.example.com";
+    aioUrl.addEventListener("input", () => aioUrl.removeAttribute("aria-invalid"));
+    aioUrlGroup.append(aioUrlLabel, aioUrl);
+
+    const aioKeyGroup = element("div", "secret-field-group");
+    const aioKeyLabel = element("label", "field-label", "Account API key");
+    aioKeyLabel.htmlFor = "aiomanager-key";
+    const aioKey = element("input", "secret-input");
+    aioKey.id = "aiomanager-key";
+    aioKey.name = "aiomanager_key";
+    aioKey.type = "password";
+    aioKey.autocomplete = "off";
+    aioKey.setAttribute("autocapitalize", "off");
+    aioKey.setAttribute("autocorrect", "off");
+    aioKey.spellcheck = false;
+    for (const attr of ["data-1p-ignore", "data-lpignore", "data-bwignore"]) aioKey.setAttribute(attr, "true");
+    aioKey.setAttribute("data-form-type", "other");
+    aioKey.placeholder = "Paste from AIOManager Settings → API Key";
+    aioKey.addEventListener("input", () => aioKey.removeAttribute("aria-invalid"));
+    aioKeyGroup.append(aioKeyLabel, aioKey);
+
+    const aioHelp = element("div", "addon-help");
+    aioHelp.id = "aiomanager-help";
+    aioHelp.append(
+      element(
+        "p",
+        "slot-desc",
+        "Fetches your stream and subtitle addons once so you can pick what to import. Your API key is never stored on your Brain.",
+      ),
+      buildHostCommandLine(
+        "For a self-hosted LAN AIOManager, run ",
+        "velvet-brain addon import aiomanager --allow-private-network",
+        " on your Brain computer.",
+      ),
+    );
+
+    const aioFormActions = element("div", "action-row");
+    const aioFetchBtn = element("button", "btn-primary", "Fetch addons");
+    aioFetchBtn.type = "submit";
+    const aioCancelBtn = element("button", "btn-ghost", "Cancel");
+    aioCancelBtn.type = "button";
+    aioFormActions.append(aioFetchBtn, aioCancelBtn);
+    aioForm.append(aioUrlGroup, aioKeyGroup, aioHelp, aioFormActions);
+
+    const aioPreviewBox = element("div", "aio-import-panel");
+    aioPreviewBox.hidden = true;
+    const aioMeta = element("div", "aio-import-meta");
+    const aioOrigin = element("p", "slot-desc addon-origin");
+    const aioQuota = element("span", "aio-import-quota");
+    aioMeta.append(aioOrigin, aioQuota);
+    const aioList = element("ul", "aio-import-list");
+    const aioOverlap = element("div");
+    aioOverlap.hidden = true;
+    const aioSkipped = element("details", "setup-optional aio-import-skipped");
+    aioSkipped.hidden = true;
+    const aioSkippedSummary = element("summary", "setup-optional-summary");
+    const aioSkippedList = element("ul", "aio-import-results");
+    aioSkipped.append(aioSkippedSummary, aioSkippedList);
+    const aioPreviewActions = element("div", "action-row");
+    const aioCommitBtn = element("button", "btn-primary", "Import selected");
+    aioCommitBtn.type = "button";
+    const aioBackBtn = element("button", "btn-secondary", "Back");
+    aioBackBtn.type = "button";
+    const aioPreviewCancelBtn = element("button", "btn-ghost", "Cancel");
+    aioPreviewCancelBtn.type = "button";
+    aioPreviewActions.append(aioCommitBtn, aioBackBtn, aioPreviewCancelBtn);
+    aioPreviewBox.append(aioMeta, aioList, aioOverlap, aioSkipped, aioPreviewActions);
+
+    const aioResultsBox = element("div", "aio-import-panel");
+    aioResultsBox.hidden = true;
+    const aioResultsSummary = element("p", "slot-desc");
+    const aioResultsList = element("ul", "aio-import-results");
+    const aioResultsNote = element("div");
+    aioResultsNote.hidden = true;
+    const aioResultsActions = element("div", "action-row");
+    const aioRetryBtn = element("button", "btn-secondary", "Retry failed");
+    aioRetryBtn.type = "button";
+    const aioDoneBtn = element("button", "btn-primary", "Done");
+    aioDoneBtn.type = "button";
+    aioResultsActions.append(aioRetryBtn, aioDoneBtn);
+    aioResultsBox.append(aioResultsSummary, aioResultsList, aioResultsNote, aioResultsActions);
+
+    const aioFeedback = element("div");
+    aioFeedback.hidden = true;
+
+    aioWrap.append(aioForm, aioPreviewBox, aioResultsBox, aioFeedback);
+    card.append(head, addRow, limitNote, form, aioWrap);
 
     addBtn.addEventListener("click", () => {
       if (addonAtLimit()) return;
       haptic(6);
+      resetAioImport();
       addonForm.open = true;
       addonForm.feedback = null;
       updateAddonForm();
       url.focus();
+    });
+    importBtn.addEventListener("click", () => {
+      if (addonAtLimit()) return;
+      haptic(6);
+      addonForm.open = false;
+      addonForm.feedback = null;
+      clearAddonFormInputs();
+      aioImport.open = true;
+      aioImport.step = "form";
+      aioImport.feedback = null;
+      aioImport.preview = null;
+      aioImport.selected = new Set();
+      aioImport.results = null;
+      updateAddonForm();
+      aioUrl.focus();
     });
     check.addEventListener("click", () => {
       haptic();
@@ -11291,8 +11457,79 @@
       haptic();
       saveAddon();
     });
+    aioForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      haptic();
+      fetchAioManagerPreview();
+    });
+    aioCancelBtn.addEventListener("click", () => {
+      haptic(6);
+      resetAioImport();
+      updateAddonForm();
+      importBtn.focus();
+    });
+    aioBackBtn.addEventListener("click", () => {
+      haptic(6);
+      aioImport.step = "form";
+      aioImport.feedback = null;
+      aioImport.preview = null;
+      aioImport.selected = new Set();
+      updateAddonForm();
+      aioUrl.focus();
+    });
+    aioPreviewCancelBtn.addEventListener("click", () => {
+      haptic(6);
+      resetAioImport();
+      updateAddonForm();
+      importBtn.focus();
+    });
+    aioCommitBtn.addEventListener("click", () => {
+      haptic();
+      commitAioManagerImport();
+    });
+    aioRetryBtn.addEventListener("click", () => {
+      haptic();
+      retryFailedAioManagerImport();
+    });
+    aioDoneBtn.addEventListener("click", () => {
+      haptic(6);
+      resetAioImport();
+      updateAddonForm();
+      importBtn.focus();
+    });
 
-    return { card, addRow, addBtn, limitNote, form, name, url, save, check, cancel, feedback, feedbackFor: null };
+    const aio = {
+      wrap: aioWrap,
+      form: aioForm,
+      url: aioUrl,
+      key: aioKey,
+      fetchBtn: aioFetchBtn,
+      cancelBtn: aioCancelBtn,
+      previewBox: aioPreviewBox,
+      origin: aioOrigin,
+      quota: aioQuota,
+      list: aioList,
+      overlap: aioOverlap,
+      skipped: aioSkipped,
+      skippedSummary: aioSkippedSummary,
+      skippedList: aioSkippedList,
+      commitBtn: aioCommitBtn,
+      backBtn: aioBackBtn,
+      previewCancelBtn: aioPreviewCancelBtn,
+      resultsBox: aioResultsBox,
+      resultsSummary: aioResultsSummary,
+      resultsList: aioResultsList,
+      resultsNote: aioResultsNote,
+      retryBtn: aioRetryBtn,
+      doneBtn: aioDoneBtn,
+      feedback: aioFeedback,
+      feedbackFor: null,
+      listPreviewRef: null,
+      overlapVisible: false,
+      resultsRef: null,
+    };
+
+    return { card, addRow, addBtn, importBtn, limitNote, form, name, url, save, check, cancel, feedback, feedbackFor: null, aio };
   }
 
   function ensureAddonSection() {
@@ -11319,17 +11556,408 @@
     return section;
   }
 
+  function aioSkipReasonText(item) {
+    switch (item.skip_reason) {
+      case "unsupported_resources":
+        return "Catalog or metadata only (Velvet uses stream and subtitle addons)";
+      case "already_configured":
+        return item.existing_addon_id
+          ? `Already in Velvet as “${item.existing_addon_id}”`
+          : "Already configured in Velvet";
+      case "duplicate_in_source":
+        return "Duplicate link in AIOManager";
+      case "private_network_required":
+        return "LAN or plain http link (import on your Brain host with --allow-private-network)";
+      case "invalid_url":
+        return "Unsupported or invalid addon link";
+      case "disabled":
+        return "Disabled in AIOManager";
+      default:
+        return "Skipped";
+    }
+  }
+
+  async function fetchAioManagerPreview() {
+    const dom = addonDom?.aio;
+    if (!dom) return;
+    const url = dom.url.value.trim();
+    const apiKey = dom.key.value.trim();
+    if (!url) {
+      aioImport.feedback = { state: "error", message: "Enter your AIOManager URL first." };
+      updateAddonForm({ invalidAioUrl: true });
+      dom.url.focus();
+      return;
+    }
+    if (!apiKey) {
+      aioImport.feedback = { state: "error", message: "Paste your AIOManager API key first." };
+      updateAddonForm({ invalidAioKey: true });
+      dom.key.focus();
+      return;
+    }
+
+    const gen = aioImport.gen;
+    aioImport.busy = "fetching";
+    aioImport.feedback = null;
+    updateAddonForm({ invalidAioUrl: false, invalidAioKey: false });
+
+    let invalidUrl = false;
+    let invalidKey = false;
+    try {
+      const res = await apiJson("/api/v1/setup/addons/aiomanager/preview", {
+        method: "POST",
+        body: { url, api_key: apiKey },
+        timeoutMs: 20000,
+      });
+      if (gen !== aioImport.gen) return;
+      // Immediately scrub credentials from the DOM once the Brain has fetched the preview.
+      clearAioImportInputs();
+      const items = Array.isArray(res?.items) ? res.items : [];
+      aioImport.preview = {
+        import_id: cleanText(res?.import_id) || "",
+        source_origin: cleanText(res?.source_origin) || url,
+        total_remote: Number.isInteger(res?.total_remote) ? res.total_remote : items.length,
+        truncated: Boolean(res?.truncated),
+        remaining_slots: Number.isInteger(res?.remaining_slots) ? res.remaining_slots : 0,
+        max_addons: Number.isInteger(res?.max_addons) ? res.max_addons : ADDON_LIMIT_FALLBACK,
+        items,
+      };
+      aioImport.selected = new Set(
+        items.filter((item) => item.importable && item.default_selected).map((item) => item.key),
+      );
+      aioImport.step = "preview";
+      aioImport.results = null;
+      aioImport.feedback = null;
+      haptic(12);
+    } catch (err) {
+      if (gen !== aioImport.gen) return;
+      if (isUnsupportedError(err)) {
+        aioImport.feedback = {
+          state: "error",
+          message: "This Brain doesn’t support AIOManager import yet.",
+          hint: "Update velvet-brain on your Brain computer to import from AIOManager.",
+        };
+      } else if (requestSetupUnlock(err)) {
+        clearAioImportInputs();
+      } else {
+        aioImport.feedback = addonErrorFeedback(err, "Couldn’t fetch addons from AIOManager.");
+        if (err.code === "AIOMANAGER_KEY_REJECTED") {
+          dom.key.value = "";
+          invalidKey = true;
+        } else if (err.code === "INVALID_AIOMANAGER") {
+          invalidUrl = true;
+        }
+      }
+    }
+    aioImport.busy = null;
+    updateAddonForm({ invalidAioUrl: invalidUrl, invalidAioKey: invalidKey });
+    if (invalidKey) dom.key.focus();
+    else if (invalidUrl) dom.url.focus();
+    else if (aioImport.step === "preview") dom.commitBtn.focus();
+  }
+
+  async function commitAioManagerImport(explicitKeys = null) {
+    const dom = addonDom?.aio;
+    const preview = aioImport.preview;
+    if (!dom || !preview) return;
+    const keys = explicitKeys ? [...explicitKeys] : [...aioImport.selected];
+    if (!keys.length) {
+      aioImport.feedback = { state: "error", message: "Select at least one addon to import." };
+      updateAddonForm();
+      return;
+    }
+
+    const gen = aioImport.gen;
+    aioImport.busy = "importing";
+    aioImport.feedback = null;
+    updateAddonForm();
+
+    try {
+      const res = await apiJson("/api/v1/setup/addons/aiomanager/import", {
+        method: "POST",
+        body: { import_id: preview.import_id, keys, validate: true, persist: true },
+        timeoutMs: 40000,
+      });
+      if (gen !== aioImport.gen) return;
+      const results = Array.isArray(res?.results) ? res.results : [];
+      if (Array.isArray(res?.addons) && addonsData) {
+        addonsData.addons = res.addons.map(toAddonInfo).filter(Boolean);
+      }
+      for (const r of results) {
+        if (r.outcome === "imported" || r.outcome === "already_added") {
+          aioImport.selected.delete(r.key);
+        }
+      }
+      aioImport.results = {
+        imported_count: Number.isInteger(res?.imported_count) ? res.imported_count : 0,
+        skipped_count: Number.isInteger(res?.skipped_count) ? res.skipped_count : 0,
+        failed_count: Number.isInteger(res?.failed_count) ? res.failed_count : 0,
+        persisted: res?.persisted !== false,
+        results,
+      };
+      aioImport.step = "results";
+      aioImport.busy = null;
+      if (aioImport.results.imported_count > 0) {
+        loadSetupStatus({ silent: true, afterAddonSave: true });
+        haptic(14);
+        toast(
+          aioImport.results.failed_count > 0
+            ? `Imported ${plural(aioImport.results.imported_count, "addon")}; ${aioImport.results.failed_count} failed`
+            : `Imported ${plural(aioImport.results.imported_count, "addon")}`,
+        );
+      } else {
+        haptic(12);
+        loadAddons();
+      }
+      renderAddonSection();
+      dom.doneBtn.focus();
+      return;
+    } catch (err) {
+      if (gen !== aioImport.gen) return;
+      aioImport.busy = null;
+      if (!requestSetupUnlock(err)) {
+        if (err.code === "ADDON_IMPORT_EXPIRED") {
+          aioImport.step = "form";
+          aioImport.preview = null;
+          aioImport.selected = new Set();
+        }
+        aioImport.feedback = addonErrorFeedback(err, "Couldn’t import those addons.");
+        if (err.code === "ADDON_LIMIT") loadAddons();
+      }
+    }
+    updateAddonForm();
+  }
+
+  function retryFailedAioManagerImport() {
+    const failedKeys = (aioImport.results?.results || [])
+      .filter((r) => r.outcome === "validation_failed")
+      .map((r) => r.key);
+    if (!failedKeys.length) return;
+    commitAioManagerImport(failedKeys);
+  }
+
+  function renderAioImportPanel({ invalidAioUrl = null, invalidAioKey = null } = {}) {
+    const dom = addonDom?.aio;
+    if (!dom) return;
+    const open = aioImport.open;
+    const busy = aioImport.busy;
+    dom.wrap.hidden = !open;
+    if (!open) return;
+
+    dom.form.hidden = aioImport.step !== "form";
+    dom.previewBox.hidden = aioImport.step !== "preview";
+    dom.resultsBox.hidden = aioImport.step !== "results";
+
+    dom.fetchBtn.disabled = Boolean(busy);
+    dom.cancelBtn.disabled = Boolean(busy);
+    setBusyLabel(dom.fetchBtn, busy === "fetching", "Fetching…", "Fetch addons");
+    if (invalidAioUrl === true) dom.url.setAttribute("aria-invalid", "true");
+    else if (invalidAioUrl === false) dom.url.removeAttribute("aria-invalid");
+    if (invalidAioKey === true) dom.key.setAttribute("aria-invalid", "true");
+    else if (invalidAioKey === false) dom.key.removeAttribute("aria-invalid");
+
+    if (aioImport.step === "preview" && aioImport.preview) {
+      const p = aioImport.preview;
+      const importable = p.items.filter((i) => i.importable);
+      const skipped = p.items.filter((i) => !i.importable);
+      const selectedCount = aioImport.selected.size;
+      const overLimit = selectedCount > p.remaining_slots;
+      setText(dom.origin, p.source_origin);
+      setText(
+        dom.quota,
+        `${selectedCount} selected · ${p.remaining_slots} of ${p.max_addons} slots free${p.truncated ? ` (showing first ${p.items.length} of ${p.total_remote})` : ""}`,
+      );
+
+      if (dom.listPreviewRef !== p) {
+        dom.listPreviewRef = p;
+        dom.list.replaceChildren();
+        if (!importable.length) {
+          dom.list.append(
+            element("li", "slot-desc", "No new stream or subtitle addons found to import from this AIOManager account."),
+          );
+        } else {
+          for (const item of importable) {
+            const checked = aioImport.selected.has(item.key);
+            const li = element("li", "aio-import-row");
+            li.dataset.selected = String(checked);
+            li.dataset.key = String(item.key);
+            const label = element("label", "aio-import-row-label");
+            const cb = element("input", "source-checkbox");
+            cb.type = "checkbox";
+            cb.checked = checked;
+            cb.disabled = Boolean(busy);
+            cb.addEventListener("change", () => {
+              if (cb.checked) aioImport.selected.add(item.key);
+              else aioImport.selected.delete(item.key);
+              li.dataset.selected = String(cb.checked);
+              renderAioImportPanel();
+            });
+            const body = element("div", "aio-import-row-body");
+            const head = element("div", "aio-import-row-head");
+            head.append(element("span", "slot-name addon-name", item.name));
+            if (item.has_streams) head.append(element("span", "slot-tag", "Streams"));
+            if (item.has_subtitles) head.append(element("span", "slot-tag", "Subtitles"));
+            if (!item.enabled) head.append(element("span", "slot-tag", "Disabled"));
+            body.append(head);
+            if (item.origin) body.append(element("span", "slot-desc addon-origin", item.origin));
+            if (item.similar_existing_id) {
+              body.append(
+                element(
+                  "span",
+                  "aio-import-note",
+                  `Same host as “${item.similar_existing_id}” (kept separate; unselected by default).`,
+                ),
+              );
+            }
+            if (item.overlaps_plugin) {
+              body.append(
+                element(
+                  "span",
+                  "aio-import-note",
+                  `Also covered by Velvet’s ${item.overlaps_plugin} plugin — keeping both runs both searches.`,
+                ),
+              );
+            }
+            label.append(cb, body);
+            li.append(label);
+            dom.list.append(li);
+          }
+        }
+
+        if (skipped.length) {
+          dom.skipped.hidden = false;
+          setText(dom.skippedSummary, `Skipped (${skipped.length})`);
+          dom.skippedList.replaceChildren();
+          for (const item of skipped) {
+            const row = element("li", "aio-import-result-row");
+            const head = element("div", "aio-import-result-head");
+            head.append(element("span", "slot-name addon-name", item.name));
+            if (item.origin) head.append(element("span", "slot-desc addon-origin", item.origin));
+            row.append(head, element("span", "aio-import-note", aioSkipReasonText(item)));
+            dom.skippedList.append(row);
+          }
+        } else {
+          dom.skipped.hidden = true;
+        }
+      } else {
+        for (const cb of dom.list.querySelectorAll('input[type="checkbox"]')) {
+          cb.disabled = Boolean(busy);
+        }
+      }
+
+      const selectedStream = importable.some((i) => aioImport.selected.has(i.key) && i.has_streams);
+      const showOverlapCallout = Boolean(
+        selectedStream && addonsData?.builtin_scrapers && setupStatus?.scraper_plugin_installed !== false,
+      );
+      if (showOverlapCallout !== dom.overlapVisible) {
+        dom.overlapVisible = showOverlapCallout;
+        if (showOverlapCallout) {
+          const note = buildFeedbackNode(
+            {
+              state: "warn",
+              message: "Velvet’s scraper plugins are also enabled.",
+              hint: "To scrape only your imported addons, run velvet-brain config set scrapers.builtin false on your Brain host and restart.",
+            },
+            "aiooverlap",
+          );
+          dom.overlap.hidden = false;
+          dom.overlap.replaceChildren(note);
+        } else {
+          dom.overlap.hidden = true;
+          dom.overlap.replaceChildren();
+        }
+      }
+
+      dom.commitBtn.disabled = Boolean(busy) || selectedCount === 0 || overLimit;
+      dom.backBtn.disabled = Boolean(busy);
+      dom.previewCancelBtn.disabled = Boolean(busy);
+      setBusyLabel(
+        dom.commitBtn,
+        busy === "importing",
+        "Importing…",
+        selectedCount > 0 ? `Import selected (${selectedCount})` : "Import selected",
+      );
+    }
+
+    if (aioImport.step === "results" && aioImport.results) {
+      const r = aioImport.results;
+      if (dom.resultsRef !== r) {
+        dom.resultsRef = r;
+        const parts = [];
+        if (r.imported_count > 0) parts.push(`${plural(r.imported_count, "addon")} imported`);
+        if (r.skipped_count > 0) parts.push(`${r.skipped_count} already configured`);
+        if (r.failed_count > 0) parts.push(`${r.failed_count} failed`);
+        setText(dom.resultsSummary, parts.join(" · ") || "No changes made.");
+
+        dom.resultsList.replaceChildren();
+        for (const item of r.results) {
+          const li = element("li", "aio-import-result-row");
+          const head = element("div", "aio-import-result-head");
+          head.append(element("span", "slot-name addon-name", item.name));
+          const pill = element(
+            "span",
+            "status-pill",
+            item.outcome === "imported"
+              ? "Imported"
+              : item.outcome === "already_added"
+                ? "Already added"
+                : "Failed",
+          );
+          pill.dataset.tone = item.outcome === "imported" ? "ok" : item.outcome === "already_added" ? "muted" : "error";
+          head.append(pill);
+          li.append(head);
+          if (item.problem) li.append(element("p", "field-error", item.problem));
+          if (item.warning) li.append(element("span", "aio-import-note", item.warning));
+          dom.resultsList.append(li);
+        }
+
+        const importedWithoutPlayback = r.imported_count > 0
+          && !setupStatus?.playback_addon_configured
+          && !setupStatus?.slots?.some((s) => s.role === "debrid" && s.configured)
+          && !r.results.some((item) => item.addon?.playback_links);
+        if (importedWithoutPlayback) {
+          const note = buildFeedbackNode(
+            {
+              state: "info",
+              message: "Using an addon for direct playback without a Velvet debrid provider?",
+              hint: "Click Verify on its card below (runs one test search) so Velvet detects its video links.",
+            },
+            "aioreadiness",
+          );
+          dom.resultsNote.hidden = false;
+          dom.resultsNote.replaceChildren(note);
+        } else {
+          dom.resultsNote.hidden = true;
+          dom.resultsNote.replaceChildren();
+        }
+      }
+
+      const hasRetryable = r.results.some((item) => item.outcome === "validation_failed");
+      dom.retryBtn.hidden = !hasRetryable;
+      dom.retryBtn.disabled = Boolean(busy);
+      dom.doneBtn.disabled = Boolean(busy);
+    }
+
+    if (dom.feedbackFor !== aioImport.feedback) {
+      const next = buildFeedbackNode(aioImport.feedback, "aioimport");
+      dom.feedback.hidden = !next;
+      if (next) dom.feedback.replaceChildren(next);
+      else dom.feedback.replaceChildren();
+      dom.feedbackFor = aioImport.feedback;
+    }
+  }
+
   /** Update the add form in place; it is never rebuilt, so typing and focus survive. */
-  function updateAddonForm({ invalidUrl = null } = {}) {
+  function updateAddonForm({ invalidUrl = null, invalidAioUrl = null, invalidAioKey = null } = {}) {
     const dom = addonDom;
     if (!dom) return;
     const atLimit = addonAtLimit();
     const busy = addonForm.busy;
 
-    dom.addRow.hidden = addonForm.open;
+    dom.addRow.hidden = addonForm.open || aioImport.open;
     dom.addBtn.disabled = atLimit;
+    if (dom.importBtn) dom.importBtn.disabled = atLimit;
     dom.form.hidden = !addonForm.open;
-    dom.limitNote.hidden = !atLimit;
+    dom.limitNote.hidden = !atLimit || aioImport.open;
     if (atLimit) setText(dom.limitNote, addonLimitMessage());
 
     dom.save.disabled = Boolean(busy) || atLimit;
@@ -11351,6 +11979,8 @@
     }
     const describedBy = addonForm.feedback?.state === "error" ? "addon-url-help feedback-addonform" : "addon-url-help";
     setAttr(dom.url, "aria-describedby", describedBy);
+
+    renderAioImportPanel({ invalidAioUrl, invalidAioKey });
   }
 
   function populateBuiltinCard(card) {
@@ -15553,6 +16183,13 @@
     setSetupToken(null);
     if (setupStatus) setupStatus.setup_unlocked = false;
     setupTokenPromptReason = null;
+    setupStatusReqId += 1;
+    addonsReqId += 1;
+    addonsData = null;
+    addonsLocked = null;
+    addonsError = null;
+    resetAddonForm();
+    renderAddonSection();
     updateTokenGate();
     renderSetupProgress();
     toast("Brain settings locked");

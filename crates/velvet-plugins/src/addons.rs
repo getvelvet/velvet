@@ -48,6 +48,7 @@ use url::{Host, Url};
 use velvet_proto::net::{is_local_hostname, is_public_ip};
 use velvet_proto::{AddonInfo, AddonPlayResult, MediaKind, ProviderStatus};
 
+pub mod aiomanager;
 mod stream_data;
 use stream_data::{LenientObject, Signal, StreamData};
 
@@ -437,10 +438,12 @@ pub fn normalize_addon_url(raw: &str, scope: NetworkScope) -> Result<AddonUrl, A
     }
     let mut path = url.path().trim_end_matches('/').to_string();
     for suffix in ["/manifest.json", "/configure"] {
-        if path.len() >= suffix.len()
-            && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        if let Some(start) = path.len().checked_sub(suffix.len())
+            && path
+                .get(start..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
         {
-            path.truncate(path.len() - suffix.len());
+            path.truncate(start);
             break;
         }
     }

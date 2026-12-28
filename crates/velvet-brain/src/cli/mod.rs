@@ -12,6 +12,7 @@ mod plugin;
 pub(crate) mod qr;
 mod service;
 mod setup_cmd;
+mod stdin_secret;
 mod tv;
 mod uninstall;
 mod update;
@@ -39,7 +40,7 @@ Commands:
   init                      Create local config and secrets files
   doctor                    Inspect setup, providers, and devices
   config get|set            Read effective config or edit velvet.toml
-  addon list|add|remove     Manage custom Stremio scraper addons (URL via stdin)
+  addon list|add|import|remove  Manage custom Stremio addons or import from AIOManager (secrets via stdin)
   library list|test|add|update|remove|rescan  Manage [[local_libraries]] folders
   adapter list|add|remove|test|sync  Manage Jellyfin, Plex, and WebDAV media-server adapters
   plugin list|install|remove  Manage Wasm components in brain.plugins_dir
@@ -80,6 +81,7 @@ pub enum Command {
         probe: bool,
     },
     AddonAdd(addon::AddOptions),
+    AddonImport(addon::ImportOptions),
     AddonRemove(String),
     Library {
         brain: Option<Url>,
@@ -194,13 +196,15 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "addon",
-        usage: "addon list [--probe]\n       velvet-brain addon add ID [--name NAME] [--allow-private-network] [--allow-p2p-engine] [--timeout-ms N] [--no-validate] < url.txt\n       velvet-brain addon remove ID\n       The addon URL is a secret: it is read from stdin (hidden prompt on a terminal), never from arguments.\n       --allow-p2p-engine lets this addon's own engine stream torrents, which download on the connection the addon runs on. Velvet refuses those streams without it.",
-        options: &["--name", "--timeout-ms"],
+        usage: "addon list [--probe]\n       velvet-brain addon add ID [--name NAME] [--allow-private-network] [--allow-p2p-engine] [--timeout-ms N] [--no-validate] < url.txt\n       velvet-brain addon import aiomanager [--url URL] [--allow-private-network] [--dry-run] [--include-disabled] [--timeout-ms N] [--no-validate] < apikey.txt\n       velvet-brain addon remove ID\n       Secrets (addon URL or AIOManager API key) are read from stdin (hidden prompt on a terminal), never from arguments.\n       --allow-p2p-engine lets an addon's own engine stream torrents, which download on the connection the addon runs on. Velvet refuses those streams without it.",
+        options: &["--name", "--timeout-ms", "--url"],
         flags: &[
             "--probe",
             "--allow-private-network",
             "--allow-p2p-engine",
             "--no-validate",
+            "--dry-run",
+            "--include-disabled",
         ],
     },
     Spec {
@@ -445,12 +449,33 @@ impl Invocation {
                         probe: options.contains_key("--probe"),
                     }
                 }
-                ("addon", ["add", id]) if !options.contains_key("--probe") => {
+                ("addon", ["add", id])
+                    if !options.keys().any(|k| {
+                        matches!(*k, "--probe" | "--url" | "--dry-run" | "--include-disabled")
+                    }) =>
+                {
                     Command::AddonAdd(addon::AddOptions {
                         id: addon::checked_id(id)?,
                         name: options.remove("--name"),
                         allow_private_network: options.contains_key("--allow-private-network"),
                         allow_p2p_engine: options.contains_key("--allow-p2p-engine"),
+                        timeout_ms: options
+                            .remove("--timeout-ms")
+                            .map(|raw| addon::checked_timeout(&raw))
+                            .transpose()?,
+                        validate: !options.contains_key("--no-validate"),
+                    })
+                }
+                ("addon", ["import", "aiomanager"])
+                    if !options
+                        .keys()
+                        .any(|k| matches!(*k, "--probe" | "--name" | "--allow-p2p-engine")) =>
+                {
+                    Command::AddonImport(addon::ImportOptions {
+                        url: options.remove("--url"),
+                        allow_private_network: options.contains_key("--allow-private-network"),
+                        dry_run: options.contains_key("--dry-run"),
+                        include_disabled: options.contains_key("--include-disabled"),
                         timeout_ms: options
                             .remove("--timeout-ms")
                             .map(|raw| addon::checked_timeout(&raw))
@@ -858,6 +883,7 @@ impl Invocation {
             Command::ConfigSet(key, value) => config_cmd::set(&cli, key, value)?,
             Command::AddonList { probe } => addon::list(&cli, probe).await?,
             Command::AddonAdd(options) => addon::add(&cli, options).await?,
+            Command::AddonImport(options) => addon::import_aiomanager(&cli, options).await?,
             Command::AddonRemove(id) => addon::remove(&cli, id).await?,
             Command::Library { brain, action } => library::run(&cli, brain, action).await?,
             Command::AdapterList { probe } => adapter::list(&cli, probe).await?,
@@ -1723,6 +1749,35 @@ mod tests {
         ));
         assert!(parse(&["addon", "list", "--allow-p2p-engine"]).is_err());
         assert!(parse(&["addon", "remove", "aio", "--allow-p2p-engine"]).is_err());
+        assert!(parse(&["addon", "import", "aiomanager", "--allow-p2p-engine"]).is_err());
+        assert!(parse(&["addon", "import", "aiomanager", "--api-key", "secret"]).is_err());
+        assert!(parse(&["addon", "import", "aiomanager", "--probe"]).is_err());
+        assert!(parse(&["addon", "import", "other"]).is_err());
+        assert!(matches!(
+            parse(&[
+                "addon",
+                "import",
+                "aiomanager",
+                "--url",
+                "https://aio.example.com",
+                "--allow-private-network",
+                "--dry-run",
+                "--include-disabled",
+                "--timeout-ms",
+                "6000",
+                "--no-validate",
+            ])
+            .unwrap()
+            .command,
+            Command::AddonImport(addon::ImportOptions {
+                url: Some(ref u),
+                allow_private_network: true,
+                dry_run: true,
+                include_disabled: true,
+                timeout_ms: Some(6000),
+                validate: false,
+            }) if u == "https://aio.example.com"
+        ));
         assert!(parse(&["adapter", "list", "--allow-p2p-engine"]).is_err());
         assert!(matches!(
             parse(&["addon", "list", "--probe"]).unwrap().command,
