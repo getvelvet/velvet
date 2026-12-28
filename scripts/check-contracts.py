@@ -13,6 +13,7 @@ Checks:
   6. Discovery catalog parity: velvet-brain series.rs `build_discovery_catalog` vs the TV
      engine's `BUILTIN_CATEGORIES` defaults (ids, labels, groups, sections, order), including
      the Movies Studios / Series Networks shelves.
+  7. Unraid and TrueNAS SCALE templates vs Docker Compose and the runtime image.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 from ndk_tools import binutil, ndk_sysroot
 
@@ -555,6 +557,85 @@ def check_plugin_distribution() -> None:
     print("  [ok] Core build, Docker, and release ship the same three plugins")
 
 
+def check_nas_templates() -> None:
+    """Check the shipped defaults, including the opt-in media mapping, without Docker."""
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    compose = _load_yaml((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]["velvet"]
+    xml = (ROOT / "deploy/unraid/velvet-brain.xml").read_text(encoding="utf-8")
+    scale = (ROOT / "deploy/truenas/velvet-brain.yaml").read_text(encoding="utf-8")
+    image = "ghcr.io/getvelvet/velvet-brain:latest"
+
+    def require(ok: bool, label: str) -> None:
+        if not ok:
+            raise AssertionError(f"NAS template contract failed: {label}")
+
+    # Check comments too, without printing potentially sensitive matches in CI.
+    for name, text in (("Unraid", xml), ("TrueNAS", scale)):
+        require(not re.search(
+            r"(?i)/(?:home|users)/|[a-z]:[\\/]users[\\/]|\b(?:secrets\.toml|admin\.token)\b|"
+            r"(?:token|password|secret|api[_-]?key)\s*[:=]|https?://[^/\s]+@|-----BEGIN .*PRIVATE KEY|"
+            r"\b(?:gh[pousr]_|github_pat_)\w+|\bbearer\s+\S+", text
+        ), f"{name} personal path or credential")
+
+    # UID/GID are build args and Compose substitutions. The entrypoint doesn't
+    # switch users from environment variables inside a running container.
+    runtime = docker.rsplit(" AS runtime\n", 1)[-1].replace("\\\n", "")
+    for line in (
+        "ARG VELVET_UID=1000", "ARG VELVET_GID=1000", "USER ${VELVET_UID}:${VELVET_GID}",
+        'VOLUME ["/config", "/data"]', "EXPOSE 7420/tcp",
+    ):
+        require(line in runtime.splitlines(), f"Dockerfile {line}")
+    require("VELVET_HEALTH_URL=http://127.0.0.1:7420/health" in runtime
+            and re.search(r'(?m)^HEALTHCHECK .*CMD curl .*"\$VELVET_HEALTH_URL"', runtime) is not None,
+            "Dockerfile inherited healthcheck")
+    require(compose["image"] == "${VELVET_IMAGE:-" + image + "}", "Compose default image")
+    require(compose["user"] == "${VELVET_UID:-1000}:${VELVET_GID:-1000}", "Compose user")
+    require(compose["volumes"] == ["./config:/config", "./data:/data"], "Compose writable mounts")
+    require(compose["network_mode"] == "host" and compose["restart"] == "unless-stopped", "Compose network/restart")
+    require("healthcheck" not in compose, "Compose must inherit the image healthcheck")
+
+    root = ET.fromstring(xml)
+    require(root.tag == "Container" and root.get("version") == "2", "Unraid Container version")
+    icon = "assets/brand/velvet-icon-1024.png"
+    require((ROOT / icon).is_file(), "Unraid icon asset")
+    for tag, value in {
+        "Name": compose["container_name"], "Repository": image, "Network": compose["network_mode"],
+        "Privileged": "false", "ExtraParams": "--user=99:100", "WebUI": "http://[IP]:7420/remote#setup",
+        "Icon": f"https://raw.githubusercontent.com/getvelvet/velvet/master/{icon}",
+    }.items():
+        require([node.text for node in root.findall(tag)] == [value], f"Unraid {tag}")
+    require(len(root.findall("Config")) == 3, "Unraid expected only three path mappings")
+    for target, source, mode in (
+        ("/config", "/mnt/user/appdata/velvet-brain", "rw"),
+        ("/data", "/mnt/user/appdata/velvet-brain-data", "rw"),
+        ("/media", "", "ro"),
+    ):
+        path = root.find(f"Config[@Target='{target}']")
+        require(path is not None and path.get("Type") == "Path" and path.get("Mode") == mode
+                and path.get("Required") == ("true" if source else "false")
+                and path.get("Default") == source and (path.text or "") == source, f"Unraid {target}")
+
+    # Only the image, IDs and host paths differ from the source Compose service.
+    # Reject extra services, build contexts, credentials and healthcheck overrides.
+    expected = {key: compose[key] for key in ("container_name", "network_mode", "restart", "environment")}
+    expected["image"] = image
+    expected["user"] = "${VELVET_UID:-568}:${VELVET_GID:-568}"
+    expected["volumes"] = [
+        {"type": "bind", "source": f"/mnt/tank/apps/velvet-brain/{name}", "target": f"/{name}",
+         "bind": {"create_host_path": False}}
+        for name in ("config", "data")
+    ]
+    app = _load_yaml(scale)
+    service = app["services"]["velvet"]
+    for key, value in expected.items():
+        require(service.get(key) == value, f"TrueNAS {key}")
+    require(app == {"services": {"velvet": expected}}, "unexpected TrueNAS fields")
+    enabled = re.sub(r"(?m)^( *)# (- .*:/media:.*)$", r"\1\2", scale)
+    expected["volumes"].append("/mnt/tank/media:/media:ro")
+    require(_load_yaml(enabled) == {"services": {"velvet": expected}}, "TrueNAS optional read-only /media")
+    print("  [ok] Unraid and TrueNAS templates match Dockerfile and Compose, including optional read-only media")
+
+
 def check_art_container_parity() -> None:
     rs_etc2 = (ROOT / "crates/velvet-artwork/src/etc2.rs").read_text(encoding="utf-8")
     rs_art_lib = (ROOT / "crates/velvet-artwork/src/lib.rs").read_text(encoding="utf-8")
@@ -632,20 +713,24 @@ def _read_release_text() -> str:
     return (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
 
 
-@functools.lru_cache(maxsize=1)
-def _load_release_yaml() -> dict:
+def _load_yaml(text: str) -> dict:
     try:
         import yaml  # type: ignore[import-not-found]
     except ImportError as exc:
         raise SystemExit(
-            "error: PyYAML is required by scripts/check-contracts.py to verify .github/workflows/release.yml.\n"
+            "error: PyYAML is required by scripts/check-contracts.py to verify Compose and release YAML.\n"
             "  Install it with one of:\n"
             "    python3 -m pip install pyyaml\n"
             "    sudo apt install python3-yaml     # Debian/Ubuntu\n"
             "    sudo pacman -S python-yaml        # Arch\n"
             "    brew install pyyaml               # macOS"
         ) from exc
-    return yaml.safe_load(_read_release_text())
+    return yaml.safe_load(text)
+
+
+@functools.lru_cache(maxsize=1)
+def _load_release_yaml() -> dict:
+    return _load_yaml(_read_release_text())
 
 
 def _step_by_name(job: dict, name: str) -> dict:
@@ -1027,6 +1112,7 @@ def main() -> int:
     check_art_container_parity()
     check_toolchain_pins()
     check_plugin_distribution()
+    check_nas_templates()
     check_android_signing_contract()
     check_macos_signing_contract()
     check_windows_signing_contract()

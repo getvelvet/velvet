@@ -1,0 +1,25 @@
+# TrueNAS SCALE 24.10+ · Install via YAML
+# Replace /mnt/tank with your pool path and create both writable datasets first.
+services:
+  velvet:
+    image: ghcr.io/getvelvet/velvet-brain:latest
+    container_name: velvet-brain
+    restart: unless-stopped
+    network_mode: host
+    user: "${VELVET_UID:-568}:${VELVET_GID:-568}" # apps:apps
+    # Inherit the image healthcheck on http://127.0.0.1:7420/health.
+    environment:
+      RUST_LOG: ${RUST_LOG:-velvet_brain=info,tower_http=info}
+    volumes:
+      - type: bind
+        source: /mnt/tank/apps/velvet-brain/config
+        target: /config
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/tank/apps/velvet-brain/data
+        target: /data
+        bind:
+          create_host_path: false
+      # Optional local library. Uncomment and set the source to an existing dataset.
+      # - /mnt/tank/media:/media:ro

@@ -2,7 +2,7 @@
 
 `velvet-brain` runs as an always-on, headless user systemd service on any always-on Linux host (mini PC, home server, Raspberry Pi, or spare laptop). It does **zero** video transcoding — 4K HDR and Dolby Vision streams go straight from debrid CDNs to each TV's hardware decoder.
 
-For Docker Compose or agent-driven setup, see [`docker-compose.yml`](../docker-compose.yml) and [Agent & CLI Setup](AGENT-SETUP.md).
+For containers, see [Docker and NAS setup](DEPLOY-NAS.md) or the repository's [Compose file](../docker-compose.yml). For agent-driven setup, see [Agent & CLI Setup](AGENT-SETUP.md).
 
 ## 1. Install, Build, or Sync
 

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Container version="2">
+  <Name>velvet-brain</Name>
+  <Repository>ghcr.io/getvelvet/velvet-brain:latest</Repository>
+  <Registry>https://github.com/getvelvet/velvet/pkgs/container/velvet-brain</Registry>
+  <Network>host</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/getvelvet/velvet/issues</Support>
+  <Project>https://getvelvet.tv</Project>
+  <Overview>Velvet Brain serves your media catalogs, watch history and phone remote to Velvet TVs on your LAN. Keep host networking for TV discovery. Run docker exec velvet-brain velvet-brain setup-url in the Unraid terminal to get your private setup link.</Overview>
+  <Category>MediaServer:Video</Category>
+  <WebUI>http://[IP]:7420/remote#setup</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/getvelvet/velvet/master/deploy/unraid/velvet-brain.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/getvelvet/velvet/master/assets/brand/velvet-icon-1024.png</Icon>
+  <!-- Equivalent to Compose VELVET_UID=99 VELVET_GID=100 (nobody:users). -->
+  <ExtraParams>--user=99:100</ExtraParams>
+  <Config Name="Configuration" Target="/config" Default="/mnt/user/appdata/velvet-brain" Mode="rw" Description="Private configuration and credentials." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/velvet-brain</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/velvet-brain-data" Mode="rw" Description="Database, artwork and plugins." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/velvet-brain-data</Config>
+  <Config Name="Media" Target="/media" Default="" Mode="ro" Description="Optional local library. Leave blank to skip." Type="Path" Display="always" Required="false" Mask="false"/>
+</Container>

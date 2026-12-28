@@ -15,6 +15,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 
 - **[Agent Setup, CLI & MCP Reference](AGENT-SETUP.md)** — `velvet-brain` setup subcommands (`setup`, `init`, `doctor`, `auth`, `setup-url`, `config`, `library`, `adapter`, `plugin`, `addon`, `service`, `tv`, `import`, `update`, `uninstall`, `mcp`), `velvet-brain mcp` (stdio and opt-in Streamable HTTP), and the setup/diagnostics HTTP contract.
 - **[Deploying `velvet-brain` on Linux](DEPLOY-LINUX.md)** — `velvet-brain setup`, build/sync script, `velvet.toml` & `secrets.toml`, systemd user service with lingering, and TV sideloading.
+- **[Docker and NAS setup](DEPLOY-NAS.md)** — Run the published image on Linux or use the Unraid XML and TrueNAS SCALE YAML templates.
 - **[Physical TV Hardware Verification](HARDWARE-VERIFICATION.md)** — Repeatable `tv-qa-matrix.py` verification workflow, living-room safety guards, sanitized reporting, and living-room eyes/ears sign-off across Fire TV, Chromecast, and LG webOS.
 - **[Release Signing & Distribution](RELEASE-SIGNING.md)** — Linux `glibc 2.28` / static `musl` qualification, Apple Developer ID + notarization, Windows Authenticode (Azure Artifact Signing or PFX), and Homebrew/Scoop/WinGet manifest automation.
 

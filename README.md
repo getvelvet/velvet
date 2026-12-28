@@ -91,6 +91,8 @@ The [setup skill](skills/velvet-setup/SKILL.md) inspects your host first, asks a
 
 ### Docker (Linux & NAS)
 
+[Run the published image directly or install on Unraid or TrueNAS SCALE](docs/DEPLOY-NAS.md). For Docker Compose with a local checkout, run the following commands.
+
 ```bash
 git clone --depth 1 https://github.com/getvelvet/velvet.git && cd velvet
 mkdir -p config data                                                 # create these yourself so you own them
@@ -103,7 +105,7 @@ Config lives in `./config`; the database, artwork cache, and plugins live in `./
 
 ### Connect your TVs, phones & sources
 
-For Docker, prefix commands with `docker compose exec velvet velvet` instead of `velvet-brain`.
+For Docker, replace `velvet-brain` with `docker exec velvet-brain velvet-brain` or, from the Compose directory, `docker compose exec velvet velvet`.
 
 ```bash
 velvet-brain doctor --probe          # health, provider status, next steps (never prints secrets)

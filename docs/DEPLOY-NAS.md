@@ -1,0 +1,59 @@
+# Run Velvet Brain on Docker or a NAS
+
+Use the published `ghcr.io/getvelvet/velvet-brain:latest` image directly. You don't need Git or a local build. Pick one install method, then [finish setup](#finish-setup).
+
+Keep host networking enabled so TVs on the same LAN can discover the brain over mDNS. Make sure TCP port `7420` is free on the host. Keep it on your trusted network and never forward it from your router.
+
+Keep both writable directories across upgrades. `/config` holds private settings and credentials. `/data` holds the database, artwork and plugins. Keep both out of public shares. The image checks write access on startup and reports the required user and group IDs if it fails.
+
+## Docker on Linux
+
+Run this as the user who should own the files, in a directory you want to keep.
+
+```bash
+mkdir -p config data
+docker run -d --name velvet-brain --restart unless-stopped \
+  --network host --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD/config,dst=/config" \
+  --mount "type=bind,src=$PWD/data,dst=/data" \
+  ghcr.io/getvelvet/velvet-brain:latest
+```
+
+For a local library, insert `--mount type=bind,src=/srv/media,dst=/media,readonly` before the image name. Replace `/srv/media` with your existing media directory.
+
+## Unraid
+
+1. Save the [Unraid XML template](../deploy/unraid/velvet-brain.xml) as `/boot/config/plugins/dockerMan/templates-user/my-velvet-brain.xml` on the NAS. Use the **Raw** file from GitHub.
+2. Open **Docker → Add Container** and choose **velvet-brain** from the user templates.
+3. Check the two appdata paths. Give `nobody:users` (`99:100`) write access to both. In **Advanced View**, keep `--user=99:100` in **Extra Parameters**.
+4. Leave **Media** blank or select a library share and keep it read-only. Click **Apply**. Enable **Autostart** on the Docker tab if you want Velvet to start after a reboot.
+
+## TrueNAS SCALE 24.10 (Electric Eel) or later
+
+1. Create separate config and data datasets, for example `/mnt/tank/apps/velvet-brain/config` and `/mnt/tank/apps/velvet-brain/data`. Give `apps` (`568:568`) write access to both and traversal rights on the parent directories.
+2. Open **Apps → Discover Apps → ⋮ → Install via YAML**. Name the app `velvet-brain` and paste the [TrueNAS Compose YAML](../deploy/truenas/velvet-brain.yaml) into **Custom Config**.
+3. Replace both `source` paths with your dataset paths. For local files, uncomment the last volume, change `/mnt/tank/media` to your media dataset and keep `:ro`. Give `apps` read and traversal access to that dataset. Click **Save**.
+
+If you use different IDs, change Docker's `--user` on Unraid or the Compose `user` field on TrueNAS. Compose substitutes `VELVET_UID` and `VELVET_GID` before starting the container. Passing them as environment variables inside the container won't change its user.
+
+## Finish setup
+
+When the container is healthy, run these commands in the host terminal with Docker access.
+
+```bash
+docker exec velvet-brain velvet-brain doctor
+docker exec velvet-brain velvet-brain setup-url
+```
+
+Open the full link on a device on your LAN within 15 minutes. Keep it private. The Unraid **WebUI** shortcut opens `http://<nas-ip>:7420/remote#setup` without a token. Run `setup-url` again whenever you need a fresh authorized link.
+
+If you mounted media, add `/media` under **Local Libraries** on the setup page. Use the path inside the container. You can also [test and add the library](AGENT-SETUP.md#library-list--library-test--library-add--library-update--library-remove--library-rescan) from the terminal.
+
+```bash
+docker exec velvet-brain velvet-brain library test /media
+docker exec velvet-brain velvet-brain library add /media --name Media --kind mixed
+```
+
+For the [phone remote](REMOTE-AND-PAIRING.md), open `http://<nas-ip>:7420/remote`. If it shows **Pairing needed**, run `docker exec velvet-brain velvet-brain pair-url` and open the single-use link on your phone within five minutes.
+
+Automated checks cover both templates. [Issue #95](https://github.com/getvelvet/velvet/issues/95) tracks the remaining work to verify installs on physical Unraid and TrueNAS SCALE systems and submit the template to Unraid Community Applications.
