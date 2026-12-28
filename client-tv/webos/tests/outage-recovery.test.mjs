@@ -155,6 +155,7 @@ test("app.js outage recovery resumes after automaticGen clears, honors 10m cap P
     });
     loadScript(context, "js/brain.js");
     loadScript(context, "js/player.js");
+    loadScript(context, "js/source-rollback.js");
     context.module = { exports: {} };
     const src = fs.readFileSync(path.join(WEBOS_DIR, "js/app.js"), "utf8").replace(
       "module.exports = {",

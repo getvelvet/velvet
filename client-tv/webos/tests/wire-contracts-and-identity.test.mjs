@@ -35,6 +35,7 @@ const {
   parseRetryAfter,
 } = require(path.join(webosDir, "js/brain.js"));
 const { StarfishPlayer } = require(path.join(webosDir, "js/player.js"));
+require(path.join(webosDir, "js/source-rollback.js"));
 const {
   buildDeviceStatePayload,
   shouldYieldPlayhead,

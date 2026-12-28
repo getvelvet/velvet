@@ -1889,13 +1889,20 @@
     return this.postJson("/api/v1/streams/play", payload, { timeoutMs: PLAY_TIMEOUT_MS });
   };
 
-  BrainClient.prototype.releaseStream = function (leaseId, keepalive, viewer) {
-    if (!leaseId) return Promise.resolve();
+  // `abandonedPlaybackId`: a source switch dropped before it started. The Brain gives the
+  // playhead back to the play this TV never left.
+  BrainClient.prototype.releaseStream = function (leaseId, keepalive, viewer, abandonedPlaybackId) {
+    if (!leaseId && !abandonedPlaybackId) return Promise.resolve();
+    var body = { lease_id: leaseId || undefined };
+    if (abandonedPlaybackId) {
+      body.abandoned_playback_id = abandonedPlaybackId;
+      body.device_id = (viewer && viewer.deviceId) || (this.deviceProfile && this.deviceProfile.device_id);
+    }
     return this.requestRaw("/api/v1/streams/release", {
       viewer: viewer,
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ lease_id: leaseId }),
+      body: JSON.stringify(body),
       keepalive: !!keepalive
     }).catch(function () {});
   };

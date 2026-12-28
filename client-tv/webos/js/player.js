@@ -94,6 +94,8 @@
     this.onEnded = opts.onEnded || null;
 
     this.active = false;
+    // Still showing playback, with the failed source gone and its replacement on the way.
+    this.detached = false;
     this.buffering = false;
     this.sessionGen = 0;
     this._ownershipGen = 0;
@@ -130,13 +132,19 @@
     this._bindVideoEvents();
   }
 
+  // Events count only while a source is attached. Detached, the element is empty and its
+  // pause, error and clock say nothing about the title on screen.
+  StarfishPlayer.prototype._live = function () {
+    return this.active && !this.detached;
+  };
+
   StarfishPlayer.prototype._bindVideoEvents = function () {
     var self = this;
     var v = this.video;
     if (!v) return;
 
     v.addEventListener("loadedmetadata", function () {
-      if (!self.active) return;
+      if (!self._live()) return;
       self._metadataReady = true;
       self._applyPreferredAudio();
       self._syncCoreClock();
@@ -145,12 +153,12 @@
     });
 
     v.addEventListener("playing", function () {
-      if (!self.active) return;
+      if (!self._live()) return;
       if (self.yielded) return self.pause();
       self._metadataReady = true;
       self._applyPreferredAudio();
       if (!self._firstFrameMs && self._startMs) {
-        self._firstFrameMs = Date.now() - self._startMs;
+        self._firstFrameMs = Math.max(1, Date.now() - self._startMs);
       }
       if (self.buffering) {
         self.buffering = false;
@@ -162,7 +170,7 @@
     var list = liveAudio(v);
     if (list && typeof list.addEventListener === "function") {
       list.addEventListener("addtrack", function () {
-        if (self.active && self._metadataReady) {
+        if (self._live() && self._metadataReady) {
           self._applyPreferredAudio();
           self._pushTracksToCore();
         }
@@ -170,7 +178,7 @@
     }
 
     v.addEventListener("canplay", function () {
-      if (!self.active) return;
+      if (!self._live()) return;
       if (self.buffering) {
         self.buffering = false;
         self.onStateChange({ buffering: false });
@@ -178,7 +186,7 @@
     });
 
     v.addEventListener("waiting", function () {
-      if (!self.active) return;
+      if (!self._live()) return;
       if (!self.buffering) {
         self.buffering = true;
         self.onStateChange({ buffering: true });
@@ -191,7 +199,7 @@
     });
 
     v.addEventListener("timeupdate", function () {
-      if (!self.active) return;
+      if (!self._live()) return;
       var t = isFinite(v.currentTime) ? v.currentTime : 0;
       var dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
       if (t > 0 && !v.seeking) self.lastGoodPos = t;
@@ -205,7 +213,7 @@
     });
 
     v.addEventListener("seeked", function () {
-      if (!self.active) return;
+      if (!self._live()) return;
       var t = isFinite(v.currentTime) ? v.currentTime : 0;
       self._lastTickPos = t;
       self._syncCoreClock();
@@ -216,20 +224,20 @@
     });
 
     v.addEventListener("play", function () {
-      if (!self.active) return;
+      if (!self._live()) return;
       self._syncCoreClock();
       self.onStateChange({ paused: false });
     });
 
     v.addEventListener("pause", function () {
-      if (!self.active) return;
+      if (!self._live()) return;
       self._syncCoreClock();
       self.onStateChange({ paused: true });
       self._reportProgress(false, false);
     });
 
     v.addEventListener("ended", function () {
-      if (!self.active || self.yielded) return;
+      if (!self._live() || self.yielded) return;
       self._reportProgress(true, true);
       if (typeof self.onEnded === "function" && self.onEnded()) {
         // Caller kept playback/post-episode slate alive.
@@ -239,7 +247,7 @@
     });
 
     v.addEventListener("error", function () {
-      if (!self.active || self.yielded) return;
+      if (!self._live() || self.yielded) return;
       var errCode = (v.error && v.error.code) || 0;
       var rawPos = isFinite(v.currentTime) ? v.currentTime : 0;
       var pos = rawPos > 0 ? rawPos : (self.lastGoodPos || 0);
@@ -343,7 +351,7 @@
   };
 
   StarfishPlayer.prototype._syncCoreClock = function () {
-    if (!this.core || !this.video) return;
+    if (!this.core || !this.video || this.detached) return;
     var dur = isFinite(this.video.duration) ? this.video.duration : 0;
     var pos = isFinite(this.video.currentTime) ? this.video.currentTime : 0;
     this.core.setPlaybackClock(this.active, !!this.video.paused, pos, dur);
@@ -742,7 +750,7 @@
   };
 
   StarfishPlayer.prototype.play = function () {
-    if (!this.active || !this.video || this.yielded) return;
+    if (!this._live() || !this.video || this.yielded) return;
     if (this.video.paused) {
       var p = this.video.play();
       if (p && p.catch) p.catch(function () {});
@@ -751,7 +759,7 @@
   };
 
   StarfishPlayer.prototype.pause = function () {
-    if (!this.active || !this.video) return;
+    if (!this._live() || !this.video) return;
     if (!this.video.paused) {
       this._samplePlaybackTime(this.video.currentTime);
       this.video.pause();
@@ -760,13 +768,13 @@
   };
 
   StarfishPlayer.prototype.togglePause = function () {
-    if (!this.active || !this.video) return;
+    if (!this._live() || !this.video) return;
     if (this.video.paused) this.play();
     else this.pause();
   };
 
   StarfishPlayer.prototype.seekTo = function (secs) {
-    if (!this.active || !this.video) return;
+    if (!this._live() || !this.video) return;
     var dur = isFinite(this.video.duration) ? this.video.duration : 0;
     var target = Math.max(0, dur > 0 ? Math.min(secs, dur - 0.5) : secs);
     try {
@@ -796,7 +804,7 @@
   };
 
   StarfishPlayer.prototype._reportProgress = function (stopped, force, keepalive) {
-    if (!this.mediaId || !this.video || this.yielded) return;
+    if (!this.mediaId || !this.video || this.yielded || this.detached) return;
     var rawPos = isFinite(this.video.currentTime) ? this.video.currentTime : 0;
     var pos = rawPos > 0 ? rawPos : (this.lastGoodPos || 0);
     var dur = isFinite(this.video.duration) && this.video.duration > 0 ? this.video.duration : null;
@@ -837,7 +845,8 @@
     });
   };
 
-  StarfishPlayer.prototype.stop = function (alreadyReported, keepOverlay, keepalive) {
+  // Orphans everything in flight for the current source.
+  StarfishPlayer.prototype._endSession = function () {
     this.sessionGen += 1;
     if (this._progressTimer) {
       clearInterval(this._progressTimer);
@@ -847,26 +856,47 @@
       try { this._tracksAbort.abort(); } catch (_) {}
       this._tracksAbort = null;
     }
+  };
+
+  StarfishPlayer.prototype._emptyVideo = function () {
+    if (this.captions) this.captions.resetForPlayback();
+    if (!this.video) return;
+    try {
+      this.video.pause();
+      this.video.removeAttribute("src");
+      this.video.load();
+    } catch (_) {}
+  };
+
+  // Drops a failed source and its lease but keeps playback on screen, ready for the previous
+  // source. Nothing is reported for the failed one. Resolves once its lease is released, so a
+  // provider that allows one stream at a time can take the next.
+  StarfishPlayer.prototype.detachForRevert = function () {
+    this._endSession();
+    this.detached = true;
+    this.buffering = false;
+    var lease = this.leaseId;
+    this.leaseId = null;
+    this._emptyVideo();
+    return Promise.resolve(lease ? this.brain.releaseStream(lease, false, this.viewer) : undefined);
+  };
+
+  StarfishPlayer.prototype.stop = function (alreadyReported, keepOverlay, keepalive) {
+    this._endSession();
     var lease = this.leaseId;
     if (this.active && !alreadyReported) {
       this._reportProgress(true, false, !!keepalive);
     }
     this.leaseId = null;
     this.active = false;
+    this.detached = false;
     this.buffering = false;
     this.manifest = null;
 
     if (lease) {
       this.brain.releaseStream(lease, !!keepalive, this.viewer);
     }
-    if (this.captions) this.captions.resetForPlayback();
-    if (this.video) {
-      try {
-        this.video.pause();
-        this.video.removeAttribute("src");
-        this.video.load();
-      } catch (_) {}
-    }
+    this._emptyVideo();
     if (!keepOverlay) {
       if (this.core) {
         this.core.setPlaybackClock(false, false, 0, 0);

@@ -38,6 +38,7 @@ Before building `client-tv/webos`, we ran a hardware falsification spike directl
 | `js/brain.js` | Velvet Brain HTTP API, bounded offline `HomeSnapshot` cache, LAN `/24` discovery, pairing & `/ws/remote` client |
 | `js/captions.js` | Projection Glass SRT/WebVTT parser & synced caption renderer |
 | `js/player.js` | Starfish 4K `<video>` controller, live `audioTracks` switcher, Cinema OSD, fenced progress & Up Next |
+| `js/source-rollback.js` | When a manual source switch goes back to the previous source (same machine as Android’s `SourceRollback.kt`) |
 | `js/app.js` | Unified 5-way D-pad + Magic Remote focus engine, Home/Movies/TV/Anime/Search/Settings views, Detail & Source picker |
 | `js/core-host.js`, `js/abi_layout.js`, `wasm/` | Wasm32 core host (FrameBlock reads, dirty-region snapshots, command drain), the generated ABI table, and the MVP + SIMD core builds (all three are outputs of `zig build wasm`) |
 

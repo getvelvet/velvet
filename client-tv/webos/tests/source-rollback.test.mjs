@@ -1,0 +1,537 @@
+// Going back to the previous source when a manual switch fails: the shared contract traces, then
+// the real shell and player over a scripted <video>, Brain and clock.
+// Needs no Wasm core: run with `node --test client-tv/webos/tests/source-rollback.test.mjs`.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import { createRequire } from "node:module";
+import ABI from "../js/abi_layout.js";
+
+const require = createRequire(import.meta.url);
+const SourceRollback = require("../js/source-rollback.js");
+const read = file => fs.readFileSync(new URL(file, import.meta.url), "utf8");
+const contract = JSON.parse(read("../../../testdata/contract/source_rollback.json"));
+
+test("contract: constants, notices, source identity, saved candidate and arming", () => {
+  assert.equal(SourceRollback.TICK_MS, contract.timing.tick_ms);
+  assert.equal(SourceRollback.PROVE_MS, contract.timing.prove_ms);
+  assert.equal(SourceRollback.STALL_MS, contract.timing.stall_ms);
+  assert.equal(SourceRollback.MAX_GAP_MS, contract.timing.max_gap_ms);
+  assert.deepEqual(SourceRollback.NOTICES, contract.copy);
+  for (const { name, a, b, same } of contract.same_source) {
+    assert.equal(SourceRollback.sameSource(a, b), same, name);
+    assert.equal(SourceRollback.sameSource(b, a), same, name + " (swapped)");
+  }
+  const { candidate, saved } = contract.saved_candidate;
+  const before = JSON.stringify(candidate);
+  assert.deepEqual(SourceRollback.savedCandidate(candidate), saved);
+  assert.equal(JSON.stringify(candidate), before, "the list's own candidate is untouched");
+  for (const c of contract.arming) {
+    assert.equal(SourceRollback.canArm(c.rendered, c.replayable, c.same_unit, c.same_source), c.armed, c.name);
+  }
+});
+
+for (const trace of contract.traces) {
+  test("contract trace: " + trace.name, () => {
+    const machine = new SourceRollback();
+    let now = 1000, pos = 0;
+    trace.steps.forEach((step, i) => {
+      let effect = "none";
+      switch (step.event) {
+        case "arm": machine.arm({}, !!trace.saved_local, now); break;
+        case "ticks":
+          for (let n = 0; n < step.count; n++) {
+            assert.equal(effect, "none", `step ${i} acted early`);
+            now += step.gap_ms ?? contract.timing.tick_ms;
+            pos += step.advance ?? 0;
+            effect = machine.tick(now, pos, !!step.frame, step.playing !== false);
+          }
+          break;
+        case "suspend": machine.suspend(); break;
+        case "resume": machine.resume(now); break;
+        case "outage": effect = machine.outage(step.no_internet); break;
+        case "fail": effect = machine.fail(step.reason); break;
+        case "restarting": machine.restarting(); break;
+        case "cancel": machine.cancel(); break;
+        default: assert.fail("unknown event " + step.event);
+      }
+      assert.equal(effect, step.effect ?? "none", `step ${i} (${step.event}) effect`);
+      assert.equal(machine.state, step.state, `step ${i} (${step.event}) state`);
+      if (step.reason_after) assert.equal(machine.reason, step.reason_after, `step ${i} reason`);
+    });
+  });
+}
+
+const flush = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
+const HASH = n => String(n).repeat(40);
+const A = { id: "torz:a", info_hash: HASH("a"), file_idx: 0, provider: "torbox", cached: true, score: 9 };
+const B = { id: "torz:b", info_hash: HASH("b"), file_idx: 0, provider: "torbox", cached: true, score: 5 };
+const C = { id: "torz:c", info_hash: HASH("c"), file_idx: 0, provider: "torbox", cached: true, score: 4 };
+const MOVIE = "movie:7";
+const { copy } = contract;
+
+/** The shipped shell and player, a scripted video element, Brain and clock. */
+function shell({ viewer = "" } = {}) {
+  let now = 1_000_000, seq = 0;
+  const timers = new Map();
+  const listeners = {}, docListeners = {}, elements = {};
+  const FakeDate = class extends Date {
+    constructor(...a) { super(...(a.length ? a : [now])); }
+    static now() { return now; }
+  };
+  const element = () => ({
+    hidden: true, textContent: "", style: {}, dataset: {}, value: "",
+    addEventListener() {}, setAttribute() {}, removeAttribute() {}, appendChild() {}, focus() {}, blur() {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+  });
+  const context = vm.createContext({
+    VELVET_ABI: ABI, URL, Date: FakeDate, AbortController, console,
+    window: { addEventListener() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    requestAnimationFrame: () => 1,
+    setTimeout(fn, ms) { timers.set(++seq, { fn, at: now + ms }); return seq; },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval(fn, ms) { timers.set(++seq, { fn, at: now + ms, every: ms }); return seq; },
+    clearInterval(id) { timers.delete(id); },
+    document: {
+      hidden: false, activeElement: null, body: element(),
+      getElementById: id => (elements[id] ??= element()),
+      addEventListener(name, fn) { docListeners[name] = fn; },
+    },
+  });
+  for (const file of ["brain", "player", "source-rollback"]) vm.runInContext(read(`../js/${file}.js`), context);
+  context.module = { exports: {} };
+  vm.runInContext(read("../js/app.js").replace("module.exports = {", `
+    applyFrameBlock = applySnapshots = setInputMode = function () {};
+    module.exports = { state, handleWsEvent, executeCommand, diagnoseAndHandlePlaybackError, bindInput, cancelRollback, pushWsDeviceState,
+  `), context);
+  const { state, ...api } = context.module.exports;
+
+  const video = {
+    style: {}, currentTime: 0, duration: 7200, paused: true, seeking: false, error: null, src: "",
+    videoWidth: 0, videoHeight: 0, readyState: 0,
+    addEventListener(name, fn) { (listeners[name] ??= []).push(fn); },
+    removeEventListener(name, fn) { listeners[name] = (listeners[name] ?? []).filter(f => f !== fn); },
+    removeAttribute() { this.src = ""; },
+    load() { Object.assign(this, { currentTime: 0, videoWidth: 0, videoHeight: 0, readyState: 0, error: null }); },
+    play() { this.paused = false; return Promise.resolve(); },
+    pause() {
+      if (this.paused) return;
+      this.paused = true;
+      queueMicrotask(() => emit("pause"));
+    },
+  };
+  const emit = name => { for (const fn of [...(listeners[name] ?? [])]) fn(); };
+
+  const plays = [], releases = [], progress = [], outcomes = [], sent = [], sources = [];
+  const brain = state.brain = new context.VelvetBrain.BrainClient();
+  Object.assign(brain, { baseUrl: "http://192.168.1.50:7420", connected: true, wsConnected: true });
+  brain.setViewer(viewer);
+  let playReply = () => ({});
+  let health = async () => ({ info: { wan: "online" } });
+  brain.probeHealth = () => health();
+  brain.getHomeRaw = async () => "{}";
+  brain.getDirectTracks = async () => ({});
+  brain.resolveStreamsRaw = async () => JSON.stringify({ auto_play: A, candidates: [A, B, C] });
+  brain.playStream = async req => {
+    plays.push(req);
+    const n = plays.length;
+    const reply = await playReply(req, n);
+    return { url: `http://192.168.1.50:7420/${req.stream_id}.mkv`, playback_id: "pb-" + n, lease_id: "lease-" + n,
+      stream_route: "brain_online", ...reply };
+  };
+  brain.releaseStream = async (lease, _keepalive, _viewer, abandoned) => { releases.push(abandoned ? { lease, abandoned } : lease); };
+  brain.postProgress = async body => { progress.push(body); return { applied: true }; };
+  brain.postPlaybackOutcome = async body => { outcomes.push(body.playback_id + ":" + body.result); };
+  brain.sendWsEvent = body => sent.push(body);
+  state.deviceProfile = { device_id: "tv-lg" };
+  state.core = {
+    abi: ABI, u32: () => 0, dpad() {}, feed() {}, setPlaybackMeta() {}, setPlaybackClock() {},
+  };
+  const player = state.player = new context.VelvetStarfishPlayer({
+    video, brain, core: state.core,
+    onStateChange(st) { if (st.yielded) { api.cancelRollback(); } },
+    onPlaybackError: info => api.diagnoseAndHandlePlaybackError(info),
+  });
+  const realStart = player.start.bind(player);
+  player.start = o => { sources.push(o); return realStart(o); };
+
+  const t = {
+    ...api, state, brain, player, video, plays, releases, progress, outcomes, sent, sources, emit, docListeners,
+    toast: () => (elements.toast?.hidden === false ? elements.toast.textContent : null),
+    onPlay(fn) { playReply = fn; },
+    onHealth(fn) { health = fn; },
+    /** Run the clock, optionally with the picture playing. */
+    async run(ms, { playing = false } = {}) {
+      const end = now + ms;
+      while (now < end) {
+        now += 100;
+        if (playing && !video.paused) video.currentTime += 0.1;
+        for (const [id, timer] of [...timers]) {
+          if (timer.at > now || !timers.has(id)) continue;
+          if (timer.every) timer.at += timer.every; else timers.delete(id);
+          timer.fn();
+          await flush();
+        }
+      }
+      await flush();
+    },
+    frame() {
+      Object.assign(video, { videoWidth: 1920, videoHeight: 1080, readyState: 4 });
+      emit("loadedmetadata");
+      emit("playing");
+    },
+    fail(code) { video.error = { code }; emit("error"); },
+    async pick(cand, extra = {}) {
+      // What the picker does: list the sources (a playGen bump), then name one.
+      t.executeCommand({ cmd: "fetch_streams", media_id: MOVIE, over_video: true });
+      await flush();
+      t.executeCommand({ cmd: "play_stream", stream_id: cand.id, media_id: MOVIE, resolve_id: state.resolvedSources.resolveId, ...extra });
+      await flush();
+    },
+    /** A plays to 600 s, then the viewer picks B. */
+    async switchToB() {
+      t.handleWsEvent({ type: "play_media", media_id: MOVIE });
+      await flush();
+      t.frame();
+      await t.run(6000, { playing: true });
+      video.currentTime = 600;
+      await t.pick(B);
+    },
+  };
+  return t;
+}
+
+test("a manual switch is fenced to the playing source, and five good seconds end the trial", async () => {
+  const t = shell();
+  await t.switchToB();
+  assert.equal(t.plays[1].expected_playback_id, "pb-1");
+  assert.equal(t.plays[1].strict_expected_playback_id, true);
+  assert.equal(t.plays[1].start_secs, 600);
+  assert.equal(t.state.rollback.state, "starting");
+  t.frame();
+  await t.run(3000, { playing: true });
+  assert.equal(t.state.rollback.state, "proving");
+  await t.run(4000, { playing: true });
+  assert.equal(t.state.rollback.state, "idle");
+  assert.equal(t.state.lastLaunchOpts.candidate.id, B.id);
+  t.fail(3);
+  await flush();
+  assert.equal(t.plays.length, 2, "a later failure is B's own");
+});
+
+test("an early decode error goes back once, at the saved place, and says why once it plays", async () => {
+  const t = shell();
+  await t.switchToB();
+  const calls = [];
+  t.brain.releaseStream = async lease => { await flush(); calls.push("release " + lease); };
+  t.onPlay(req => { calls.push("play " + req.stream_id); });
+  t.frame();
+  const reports = t.progress.length, states = t.sent.length;
+  t.fail(3);
+  // What the emptied element still fires says nothing about the title.
+  t.emit("error");
+  t.emit("pause");
+  t.emit("timeupdate");
+  t.pushWsDeviceState();
+  assert.equal(t.sent.length, states);
+  assert.equal(t.progress.length, reports, "nothing is reported for the failed source");
+  await t.run(500);
+  assert.deepEqual(calls, ["release lease-2", "play " + A.id], "B's reservation goes first");
+  const back = t.plays[2];
+  assert.equal(back.expected_playback_id, "pb-2");
+  assert.equal(back.strict_expected_playback_id, true);
+  assert.equal(back.start_secs, 600);
+  assert.deepEqual(t.outcomes, ["pb-2:decoder_error"]);
+  assert.equal(t.player.playbackId, "pb-3");
+  assert.notEqual(t.toast(), copy.decode, "not before it plays");
+  t.frame();
+  await t.run(600, { playing: true });
+  assert.equal(t.toast(), copy.decode);
+  assert.equal(t.state.rollback.state, "idle");
+  // The restored source is on its own now.
+  t.fail(3);
+  await t.run(1000);
+  assert.equal(t.plays.length, 3);
+});
+
+test("a load error skips the code 4 retry, blames no decoder, and survives opening Sources", async () => {
+  const t = shell();
+  await t.switchToB();
+  const answer = Promise.withResolvers();
+  t.onHealth(() => answer.promise);
+  t.fail(4);
+  await flush();
+  t.executeCommand({ cmd: "fetch_streams", media_id: MOVIE, over_video: true });
+  await flush();
+  answer.resolve({ info: { wan: "online" } });
+  await flush();
+  assert.equal(t.plays.length, 3);
+  assert.equal(t.plays[2].stream_id, A.id);
+  assert.deepEqual(t.outcomes, []);
+  t.frame();
+  await t.run(600, { playing: true });
+  assert.equal(t.toast(), copy.start);
+});
+
+test("no picture for 25 s, or one frame and a stall, both go back; a pause does neither", async () => {
+  for (const frames of [0, 1]) {
+    const t = shell({ viewer: frames ? "guest" : "" });
+    await t.switchToB();
+    if (frames) t.frame();
+    t.player.pause();
+    await t.run(60_000);
+    assert.equal(t.plays.length, 2, "paused");
+    t.player.play();
+    await t.run(20_000);
+    assert.equal(t.plays.length, 2);
+    await t.run(7000);
+    assert.equal(t.plays.length, 3);
+    assert.equal(t.plays[2].stream_id, A.id);
+    t.frame();
+    await t.run(600, { playing: true });
+    assert.equal(t.toast(), copy.start);
+  }
+});
+
+test("a restored source that is gone, or fails too, ends in one clear notice", async () => {
+  const errors = [["PLAYBACK_EXPIRED", 410], ["PIN_CONFLICT", 409], [undefined, undefined]];
+  for (const [code, status] of errors) {
+    const t = shell();
+    await t.switchToB();
+    t.onPlay(() => { throw Object.assign(new Error("no"), { code, status }); });
+    t.fail(3);
+    await t.run(1000);
+    assert.equal(t.player.active, false);
+    assert.equal(t.toast(), copy.failed);
+    assert.equal(t.plays.length, 3);
+    assert.equal(t.state.rollback.state, "idle");
+  }
+  for (const code of [3, 4]) {
+    const t = shell();
+    await t.switchToB();
+    t.fail(3);
+    await t.run(200);
+    assert.equal(t.player.playbackId, "pb-3");
+    t.fail(code);
+    await t.run(1000);
+    assert.equal(t.player.active, false);
+    assert.equal(t.toast(), copy.failed);
+    assert.equal(t.plays.length, 3, "no second revert and no retry");
+  }
+});
+
+test("another screen taking the title during the revert wins over it", async () => {
+  // The Brain refuses the restored play.
+  let t = shell();
+  await t.switchToB();
+  t.onPlay(() => { throw Object.assign(new Error("no"), { code: "SUPERSEDED", status: 409 }); });
+  t.fail(3);
+  await t.run(500);
+  assert.equal(t.player.active, false, "never a blank held screen");
+  assert.equal(t.toast(), "Playback moved to another device");
+
+  // Or it announces the move while the restored play is on its way.
+  t = shell();
+  await t.switchToB();
+  const reply = Promise.withResolvers();
+  t.onPlay(() => reply.promise);
+  t.fail(3);
+  await t.run(200);
+  const moved = { type: "playhead_moved", media_id: MOVIE, playback_id: "phone", epoch: 9, position_secs: 640 };
+  t.handleWsEvent({ ...moved, owner_device: "tv-lg" });
+  assert.equal(t.player.active, true, "our own move is not a handoff");
+  t.handleWsEvent(moved);
+  assert.equal(t.player.active, false);
+  reply.resolve({});
+  await flush();
+  assert.equal(t.player.active, false);
+  assert.deepEqual(t.releases.slice(-1), ["lease-3"]);
+
+  // While B is still on trial, the ordinary yield also drops the way back.
+  t = shell();
+  await t.switchToB();
+  t.handleWsEvent({ ...moved, prev_playback_id: "pb-2" });
+  assert.equal(t.player.yielded, true);
+  assert.equal(t.state.rollback.state, "idle");
+});
+
+test("Back during a revert, a stop, a new title and a viewer change all cancel it", async () => {
+  const cancels = {
+    "remote back": t => t.docListeners.keydown({ keyCode: 461, preventDefault() {} }),
+    "phone back": t => t.handleWsEvent({ type: "dpad", action: "back" }),
+    stop: t => t.handleWsEvent({ type: "stop" }),
+    "another title": t => t.handleWsEvent({ type: "play_media", media_id: "movie:8" }),
+    "another viewer": t => { t.executeCommand({ cmd: "stop" }); t.brain.setViewer("guest"); },
+  };
+  for (const [name, cancel] of Object.entries(cancels)) {
+    const t = shell();
+    t.bindInput();
+    await t.switchToB();
+    const reply = Promise.withResolvers();
+    t.onPlay(req => (req.expected_playback_id === "pb-2" ? reply.promise : {}));
+    t.fail(3);
+    await t.run(200);
+    assert.equal(t.player.detached, true, name);
+    cancel(t);
+    await flush();
+    reply.resolve({});
+    await flush();
+    assert.ok(t.releases.includes("lease-3"), name + " releases the late play");
+    assert.equal(t.player.playbackId === "pb-3", false, name);
+    assert.equal(t.player.active, name === "another title", name);
+    assert.equal(t.state.rollback.state, "idle", name);
+  }
+});
+
+test("a newer pick drops the old way back and starts its own", async () => {
+  const t = shell();
+  await t.switchToB();
+  await t.pick(C);
+  assert.equal(t.plays[2].expected_playback_id, "pb-2");
+  assert.equal(t.state.rollback.state, "idle", "B never showed a frame, so nothing is worth keeping");
+  t.fail(3);
+  await t.run(500);
+  assert.equal(t.plays.length, 3, "A is not carried onto C");
+});
+
+test("switches dropped before they start give the playhead back and leave the video alone", async () => {
+  const t = shell();
+  t.bindInput();
+  t.handleWsEvent({ type: "play_media", media_id: MOVIE });
+  await flush();
+  t.frame();
+  await t.run(6000, { playing: true });
+  const pending = [];
+  t.onPlay(req => { const p = Promise.withResolvers(); pending.push(p); return p.promise; });
+  await t.pick(B);
+  assert.equal(t.state.lastLaunchOpts.candidate.id, A.id, "B is not what a recovery would replay yet");
+  t.docListeners.keydown({ keyCode: 461, preventDefault() {} });
+  assert.equal(t.toast(), "Cancelled");
+  // C is picked while B is unanswered: the lease may be B's for a moment, so not strictly.
+  await t.pick(C);
+  assert.equal(t.plays[2].expected_playback_id, "pb-1");
+  assert.equal(t.plays[2].strict_expected_playback_id, undefined);
+  t.docListeners.keydown({ keyCode: 461, preventDefault() {} });
+  pending[0].resolve({});
+  pending[1].resolve({});
+  await flush();
+  assert.deepEqual(t.releases, [{ lease: "lease-2", abandoned: "pb-2" }, { lease: "lease-3", abandoned: "pb-3" }]);
+  assert.equal(t.player.playbackId, "pb-1");
+  assert.equal(t.player.active, true);
+  assert.equal(t.state.openSwitches, 0);
+  await t.pick(B);
+  assert.equal(t.plays[3].strict_expected_playback_id, true);
+});
+
+test("a phone's play of the same title is not fenced, but dropping it gives the playhead back too", async () => {
+  const t = shell();
+  t.handleWsEvent({ type: "play_media", media_id: MOVIE });
+  await flush();
+  t.frame();
+  await t.run(6000, { playing: true });
+  const reply = Promise.withResolvers();
+  t.onPlay(() => reply.promise);
+  t.handleWsEvent({ type: "play_media", media_id: MOVIE, stream_id: B.id });
+  await flush();
+  assert.equal(t.plays[1].expected_playback_id, undefined);
+  t.executeCommand({ cmd: "fetch_streams", media_id: MOVIE, over_video: true });
+  reply.resolve({});
+  await flush();
+  assert.deepEqual(t.releases, [{ lease: "lease-2", abandoned: "pb-2" }]);
+  assert.equal(t.player.playbackId, "pb-1");
+});
+
+test("the same source, a source that never played and a direct refusal arm nothing", async () => {
+  let t = shell();
+  await t.switchToB();
+  t.frame();
+  await t.run(6000, { playing: true });
+  await t.pick({ ...B });
+  assert.equal(t.state.rollback.state, "idle", "same source");
+
+  t = shell();
+  t.handleWsEvent({ type: "play_media", media_id: MOVIE });
+  await flush();
+  await t.pick(B);
+  assert.equal(t.state.rollback.state, "idle", "nothing had rendered");
+
+  t = shell();
+  t.handleWsEvent({ type: "play_media", media_id: MOVIE });
+  await flush();
+  t.frame();
+  await t.run(6000, { playing: true });
+  t.onPlay(() => ({ url: "javascript:alert(1)" }));
+  await t.pick(B);
+  assert.equal(t.player.playbackId, "pb-1", "a refused URL never tears down what plays");
+  assert.equal(t.state.lastLaunchOpts.candidate.id, A.id);
+  assert.deepEqual(t.releases, [{ lease: "lease-2", abandoned: "pb-2" }]);
+});
+
+test("a season offer is not replayed, an explicit choice stays explicit", async () => {
+  const t = shell();
+  t.brain.resolveStreamsRaw = async () => JSON.stringify({ auto_play: null, candidates: [A, B] });
+  await t.switchToB(); // no automatic pick: the list opens and B is chosen from it
+  t.frame();
+  await t.run(6000, { playing: true });
+  Object.assign(t.state.lastLaunchOpts.candidate, { season_choice: "offer", season_revision: 1 });
+  await t.pick(A);
+  t.fail(3);
+  await t.run(200);
+  const back = t.plays.at(-1);
+  assert.equal(back.stream_id, B.id);
+  assert.equal(back.manual_choice, true);
+  assert.equal(back.season_choice, undefined);
+  assert.equal(back.candidate.season_choice, undefined);
+});
+
+test("an outage holds the trial; recovery resumes it under the new id, a dead source goes back", async () => {
+  for (const recovers of [true, false]) {
+    const t = shell();
+    await t.switchToB();
+    let up = false;
+    t.onHealth(async () => { if (!up) throw new Error("offline"); return { info: { wan: "online" } }; });
+    t.frame();
+    t.fail(2);
+    await flush();
+    assert.equal(t.state.recoveryHold.layer, "B");
+    assert.equal(t.state.rollback.state, "suspended");
+    // Opening Sources over the hold must not strand it.
+    t.executeCommand({ cmd: "fetch_streams", media_id: MOVIE, over_video: true });
+    await t.run(60_000);
+    assert.equal(t.plays.length, 2);
+    up = true;
+    if (!recovers) {
+      t.onPlay(req => {
+        if (req.stream_id === B.id) throw Object.assign(new Error("gone"), { status: 502, code: "ADDON_SOURCE_GONE" });
+      });
+    }
+    await t.run(6000);
+    assert.equal(t.plays[2].stream_id, B.id);
+    assert.equal(t.plays[2].expected_playback_id, "pb-2");
+    assert.equal(t.state.recoveryHold, null);
+    if (recovers) {
+      assert.equal(t.state.rollback.state, "starting");
+      t.fail(3);
+      await t.run(200);
+      assert.equal(t.plays[3].expected_playback_id, "pb-3", "fenced to the recovered lease");
+    }
+    assert.equal(t.plays[3].stream_id, A.id);
+    assert.equal(t.plays[3].start_secs, 600);
+  }
+});
+
+test("without internet a local source comes straight back; an online one waits", async () => {
+  for (const local of [true, false]) {
+    const t = shell();
+    t.onPlay(req => ({ stream_route: local && req.stream_id === A.id ? "local" : "brain_online" }));
+    await t.switchToB();
+    t.onHealth(async () => ({ info: { wan: "offline" } }));
+    t.fail(2);
+    await t.run(200);
+    assert.equal(t.plays.length, local ? 3 : 2);
+    assert.equal(t.state.recoveryHold?.layer ?? null, local ? null : "C");
+    assert.deepEqual(t.outcomes, [], "an outage is never held against a source");
+  }
+});

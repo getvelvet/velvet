@@ -1477,13 +1477,14 @@ class VelvetBrainClient(
         }
     }
 
-    fun releasePlaybackLease(body: JSONObject) {
-        if (!verified) return
-        val url = BrainUrls.resolve(baseUrl, "/api/v1/streams/release") ?: return
-        releasePlaybackLease(url, bearer, body)
+    /** [done] runs on the main thread once the Brain answered or could not be reached. */
+    fun releasePlaybackLease(body: JSONObject, done: () -> Unit = {}) {
+        val url = BrainUrls.resolve(baseUrl, "/api/v1/streams/release")
+        if (!verified || url == null) return done()
+        releasePlaybackLease(url, bearer, body, done)
     }
 
-    private fun releasePlaybackLease(url: String, token: String?, body: JSONObject) {
+    private fun releasePlaybackLease(url: String, token: String?, body: JSONObject, done: () -> Unit = {}) {
         val request = Request.Builder()
             .url(url)
             .post(body.toString().toRequestBody(JSON))
@@ -1491,6 +1492,7 @@ class VelvetBrainClient(
             .build()
         executeRequest(api, request, toBrain = false, parse = { it }) { result ->
             result.onFailure { Log.d(TAG, "Playback lease release failed: ${it.message}") }
+            done()
         }
     }
 

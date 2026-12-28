@@ -92,7 +92,7 @@ function shell(active = "household", language, WebSocket) {
       }
     },
   });
-  for (const file of ["brain", "player"]) vm.runInContext(read("../js/" + file + ".js"), context);
+  for (const file of ["brain", "player", "source-rollback"]) vm.runInContext(read("../js/" + file + ".js"), context);
   context.module = { exports: {} };
   vm.runInContext(read("../js/app.js").replace("module.exports = {", `
     module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock, applySnapshots, tryNextFallback,

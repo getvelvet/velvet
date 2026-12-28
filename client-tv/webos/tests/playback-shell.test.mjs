@@ -20,6 +20,7 @@ function shell(globals = {}) {
   });
   vm.runInContext(read("../js/brain.js").toString(), context);
   vm.runInContext(read("../js/player.js").toString(), context);
+  vm.runInContext(read("../js/source-rollback.js").toString(), context);
   context.module = { exports: {} };
   vm.runInContext(read("../js/app.js").toString().replace("module.exports = {", `
     applyFrameBlock = applySnapshots = function () {};

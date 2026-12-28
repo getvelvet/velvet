@@ -2366,6 +2366,10 @@ struct StreamPlayRequest {
     /// the playhead if another screen took over in the meantime.
     #[serde(default)]
     expected_playback_id: Option<String>,
+    /// Sent with `expected_playback_id` by a source switch or its rollback: refuse unless that
+    /// exact id still holds the lease on this same TV, even against a newer play of its own.
+    #[serde(default)]
+    strict_expected_playback_id: bool,
 }
 
 /// Media kind implied by a media id (`movie:`, `anime:`, `al:`, `work:`, `series:`/`tv:`).
@@ -2968,28 +2972,26 @@ async fn play_stream(
             });
             let claimed = request.device_id.clone();
             let expected_playback_id = request.expected_playback_id.clone();
-            if let Some(expected) = expected_playback_id.as_deref() {
-                match crate::playhead::check_recovery_playhead(
-                    &state,
-                    &principal,
-                    media_id.as_deref(),
-                    season,
-                    episode,
-                    claimed.as_deref(),
-                    Some(expected),
-                )
-                .await
-                {
-                    Ok(()) => {}
-                    Err(crate::playhead::AfterPlayError::Superseded { owner_name }) => {
-                        return Err(playhead_superseded_error(owner_name));
-                    }
-                    Err(crate::playhead::AfterPlayError::Db(_)) => {
-                        return Err(api_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "unable to verify playback ownership",
-                        ));
-                    }
+            let planned = crate::playhead::PlayStarted {
+                media_id: media_id.as_deref(),
+                season,
+                episode,
+                claimed_device: claimed.as_deref(),
+                attempt_id: None,
+                source: None,
+                expected_playback_id: expected_playback_id.as_deref(),
+                strict_expected: request.strict_expected_playback_id,
+            };
+            match crate::playhead::check_recovery_playhead(&state, &principal, &planned).await {
+                Ok(()) => {}
+                Err(crate::playhead::AfterPlayError::Superseded { owner_name }) => {
+                    return Err(playhead_superseded_error(owner_name));
+                }
+                Err(crate::playhead::AfterPlayError::Db(_)) => {
+                    return Err(api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unable to verify playback ownership",
+                    ));
                 }
             }
             let outcome =
@@ -3045,12 +3047,9 @@ async fn play_stream(
                 &principal,
                 crate::playhead::PlayStarted {
                     media_id: media_id.as_deref().or(local_media_id.as_deref()),
-                    season,
-                    episode,
-                    claimed_device: claimed.as_deref(),
                     attempt_id,
                     source: outcome.source,
-                    expected_playback_id: expected_playback_id.as_deref(),
+                    ..planned
                 },
             )
             .await
@@ -4424,7 +4423,13 @@ async fn after_debrid_play(
 
 #[derive(Deserialize)]
 struct StreamRelease {
-    lease_id: uuid::Uuid,
+    /// Absent when the abandoned play below reserved nothing.
+    lease_id: Option<uuid::Uuid>,
+    /// The `playback_id` of a source switch dropped before its source started: the play it
+    /// was replacing gets the unit back.
+    abandoned_playback_id: Option<String>,
+    /// The releasing TV, for an open-LAN caller.
+    device_id: Option<String>,
 }
 
 async fn release_stream(
@@ -4439,15 +4444,32 @@ async fn release_stream(
         &headers,
         None,
     );
+    if release.lease_id.is_none() && release.abandoned_playback_id.is_none() {
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    }
     let caller_owner = principal.enrolled().then_some(principal.id.as_str());
-    state.play_stages.cancel(release.lease_id, caller_owner);
-    state
-        .preflight
-        .debrid_routes
-        .release_for(release.lease_id, caller_owner);
-    // The play of a stream relayed for an addon: its grant, its streams and
-    // its hold on the relay.
-    state.release_addon_play(release.lease_id, caller_owner);
+    if let Some(lease) = release.lease_id {
+        state.play_stages.cancel(lease, caller_owner);
+        state
+            .preflight
+            .debrid_routes
+            .release_for(lease, caller_owner);
+        // The play of a stream relayed for an addon: its grant, its streams and
+        // its hold on the relay.
+        state.release_addon_play(lease, caller_owner);
+    }
+    if let Some(abandoned) = &release.abandoned_playback_id
+        && let Err(error) = crate::playhead::abandon_switch(
+            &state,
+            &principal,
+            release.device_id.as_deref(),
+            abandoned,
+        )
+        .await
+    {
+        tracing::warn!(%error, "could not give an abandoned switch's playhead back");
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     StatusCode::NO_CONTENT
 }
 
@@ -10323,6 +10345,7 @@ mod tests {
                 attempt_id: None,
                 source: None,
                 expected_playback_id: None,
+                strict_expected: false,
             },
         )
         .await
@@ -12253,6 +12276,7 @@ mod tests {
                     ),
                     source: None,
                     expected_playback_id: None,
+                    strict_expected: false,
                 },
             )
         };

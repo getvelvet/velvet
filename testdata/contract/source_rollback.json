@@ -1,0 +1,183 @@
+{
+  "note": "Rollback of a failed manual source switch, replayed by SourceRollback.kt and source-rollback.js. Every step names an event and the state and effect it must leave. `ticks` repeats one 500 ms sample: `advance` moves the position by that much per sample.",
+  "timing": { "tick_ms": 500, "prove_ms": 5000, "stall_ms": 25000, "max_gap_ms": 2000 },
+  "copy": {
+    "decode": "That source couldn't play. Back to your previous one.",
+    "start": "That source didn't start. Back to your previous one.",
+    "failed": "Couldn't restore your previous source. Hold OK for other sources."
+  },
+  "same_source": [
+    { "name": "same torrent file under two scraper ids", "same": true,
+      "a": { "id": "torz:1", "info_hash": "ABCDEF", "file_idx": 2, "provider": "torbox" },
+      "b": { "id": "comet:9", "info_hash": " abcdef ", "file_idx": 2, "provider": "TorBox" } },
+    { "name": "another file of the pack", "same": false,
+      "a": { "id": "torz:1", "info_hash": "abcdef", "file_idx": 2, "provider": "torbox" },
+      "b": { "id": "torz:1", "info_hash": "abcdef", "file_idx": 3, "provider": "torbox" } },
+    { "name": "the same file through another service", "same": false,
+      "a": { "id": "torz:1", "info_hash": "abcdef", "file_idx": 2, "debrid_provider": "torbox", "provider": "torz" },
+      "b": { "id": "torz:1", "info_hash": "abcdef", "file_idx": 2, "debrid_provider": "realdebrid", "provider": "torz" } },
+    { "name": "no hash falls back to the stream id", "same": true,
+      "a": { "id": "local:7", "provider": "local" }, "b": { "id": "local:7" } },
+    { "name": "different stream ids", "same": false,
+      "a": { "id": "local:7" }, "b": { "id": "adapter:7" } },
+    { "name": "one side without a hash compares ids", "same": false,
+      "a": { "id": "torz:1", "info_hash": "abcdef", "file_idx": 0 }, "b": { "id": "local:7" } },
+    { "name": "plain links compare by address", "same": true,
+      "a": { "direct_url": "http://x/a.mkv" }, "b": { "direct_url": "http://x/a.mkv" } },
+    { "name": "unidentified sources are never assumed equal", "same": false, "a": {}, "b": {} }
+  ],
+  "saved_candidate": {
+    "candidate": { "id": "torz:1", "info_hash": "abcdef", "file_idx": 2, "season_choice": "s1", "season_pin": 7,
+      "season_revision": 3, "season_work": 71, "season_pick": "season:abc", "season_line": "Season pack" },
+    "saved": { "id": "torz:1", "info_hash": "abcdef", "file_idx": 2, "season_line": "Season pack" }
+  },
+  "arming": [
+    { "name": "a working source gives way to another", "rendered": true, "replayable": true, "same_unit": true, "same_source": false, "armed": true },
+    { "name": "nothing had rendered", "rendered": false, "replayable": true, "same_unit": true, "same_source": false, "armed": false },
+    { "name": "no candidate to replay", "rendered": true, "replayable": false, "same_unit": true, "same_source": false, "armed": false },
+    { "name": "another title or episode", "rendered": true, "replayable": true, "same_unit": false, "same_source": false, "armed": false },
+    { "name": "the source already playing", "rendered": true, "replayable": true, "same_unit": true, "same_source": true, "armed": false }
+  ],
+  "traces": [
+    { "name": "five seconds of real playback proves the switch",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "ticks", "count": 6, "state": "starting" },
+        { "event": "ticks", "count": 1, "frame": true, "advance": 500, "state": "proving" },
+        { "event": "ticks", "count": 9, "frame": true, "advance": 500, "state": "proving" },
+        { "event": "ticks", "count": 1, "frame": true, "advance": 500, "state": "idle" },
+        { "event": "fail", "reason": "decode", "state": "idle" }
+      ] },
+    { "name": "a decode error before the first frame reverts once",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "fail", "reason": "decode", "state": "reverting", "effect": "revert", "reason_after": "decode" },
+        { "event": "ticks", "count": 60, "state": "reverting" },
+        { "event": "restarting", "state": "reverting" },
+        { "event": "ticks", "count": 4, "state": "reverting" },
+        { "event": "ticks", "count": 1, "frame": true, "advance": 500, "state": "idle", "effect": "restored", "reason_after": "decode" },
+        { "event": "fail", "reason": "decode", "state": "idle" }
+      ] },
+    { "name": "a decode error while proving reverts",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "ticks", "count": 5, "frame": true, "advance": 500, "state": "proving" },
+        { "event": "fail", "reason": "decode", "state": "reverting", "effect": "revert", "reason_after": "decode" }
+      ] },
+    { "name": "twenty-five seconds without a frame asks about the network, then reverts",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "ticks", "count": 49, "state": "starting" },
+        { "event": "ticks", "count": 1, "state": "suspended", "effect": "check_outage" },
+        { "event": "ticks", "count": 100, "state": "suspended" },
+        { "event": "fail", "reason": "start", "state": "reverting", "effect": "revert", "reason_after": "start" }
+      ] },
+    { "name": "sound with no picture is not progress",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "ticks", "count": 49, "advance": 500, "state": "starting" },
+        { "event": "ticks", "count": 1, "advance": 500, "state": "suspended", "effect": "check_outage" }
+      ] },
+    { "name": "one frame and then a stall is still a failed start",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "ticks", "count": 40, "state": "starting" },
+        { "event": "ticks", "count": 1, "frame": true, "state": "proving" },
+        { "event": "ticks", "count": 49, "frame": true, "state": "proving" },
+        { "event": "ticks", "count": 1, "frame": true, "state": "suspended", "effect": "check_outage" },
+        { "event": "fail", "reason": "start", "state": "reverting", "effect": "revert", "reason_after": "start" }
+      ] },
+    { "name": "a seek is not proof but does restart the clock",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "ticks", "count": 40, "frame": true, "state": "proving" },
+        { "event": "ticks", "count": 1, "frame": true, "advance": 90000, "state": "proving" },
+        { "event": "ticks", "count": 49, "frame": true, "state": "proving" },
+        { "event": "ticks", "count": 1, "frame": true, "state": "suspended", "effect": "check_outage" }
+      ] },
+    { "name": "a pause or a voice overlay freezes both clocks",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "ticks", "count": 40, "state": "starting" },
+        { "event": "ticks", "count": 200, "playing": false, "state": "starting" },
+        { "event": "ticks", "count": 9, "state": "starting" },
+        { "event": "ticks", "count": 1, "state": "suspended", "effect": "check_outage" }
+      ] },
+    { "name": "a gap in sampling counts for at most two seconds",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "ticks", "count": 1, "gap_ms": 600000, "state": "starting" },
+        { "event": "ticks", "count": 45, "state": "starting" },
+        { "event": "ticks", "count": 1, "state": "suspended", "effect": "check_outage" }
+      ] },
+    { "name": "an outage holds the rollback and a recovery starts the proof again",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "ticks", "count": 9, "frame": true, "advance": 500, "state": "proving" },
+        { "event": "suspend", "state": "suspended" },
+        { "event": "outage", "no_internet": true, "state": "suspended" },
+        { "event": "ticks", "count": 1000, "state": "suspended" },
+        { "event": "resume", "state": "starting" },
+        { "event": "ticks", "count": 49, "state": "starting" },
+        { "event": "ticks", "count": 1, "frame": true, "advance": 500, "state": "proving" },
+        { "event": "ticks", "count": 9, "frame": true, "advance": 500, "state": "proving" },
+        { "event": "ticks", "count": 1, "frame": true, "advance": 500, "state": "idle" }
+      ] },
+    { "name": "a recovery that fails for good reverts",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "suspend", "state": "suspended" },
+        { "event": "outage", "no_internet": false, "state": "suspended" },
+        { "event": "fail", "reason": "start", "state": "reverting", "effect": "revert", "reason_after": "start" }
+      ] },
+    { "name": "a local source comes straight back when the internet is down",
+      "saved_local": true,
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "suspend", "state": "suspended" },
+        { "event": "outage", "no_internet": false, "state": "suspended" },
+        { "event": "outage", "no_internet": true, "state": "reverting", "effect": "revert", "reason_after": "start" }
+      ] },
+    { "name": "the restored source failing ends it: no second revert",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "fail", "reason": "start", "state": "reverting", "effect": "revert", "reason_after": "start" },
+        { "event": "restarting", "state": "reverting" },
+        { "event": "fail", "reason": "decode", "state": "idle", "effect": "failed" },
+        { "event": "fail", "reason": "decode", "state": "idle" }
+      ] },
+    { "name": "an outage while the previous source restarts keeps the notice for its first frame",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "fail", "reason": "decode", "state": "reverting", "effect": "revert", "reason_after": "decode" },
+        { "event": "restarting", "state": "reverting" },
+        { "event": "suspend", "state": "reverting" },
+        { "event": "outage", "no_internet": true, "state": "reverting" },
+        { "event": "resume", "state": "reverting" },
+        { "event": "ticks", "count": 1, "frame": true, "state": "idle", "effect": "restored", "reason_after": "decode" }
+      ] },
+    { "name": "cancelling drops an armed switch",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "cancel", "state": "idle" },
+        { "event": "ticks", "count": 200, "state": "idle" },
+        { "event": "fail", "reason": "start", "state": "idle" }
+      ] },
+    { "name": "cancelling drops a held switch",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "suspend", "state": "suspended" },
+        { "event": "cancel", "state": "idle" },
+        { "event": "resume", "state": "idle" },
+        { "event": "outage", "no_internet": true, "state": "idle" }
+      ] },
+    { "name": "cancelling drops a revert in flight",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "fail", "reason": "start", "state": "reverting", "effect": "revert", "reason_after": "start" },
+        { "event": "cancel", "state": "idle" },
+        { "event": "restarting", "state": "idle" },
+        { "event": "ticks", "count": 1, "frame": true, "advance": 500, "state": "idle" }
+      ] }
+  ]
+}

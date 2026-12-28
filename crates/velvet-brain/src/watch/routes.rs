@@ -1636,6 +1636,7 @@ async fn start_for_viewer(
     let expected_lease = viewer_id.as_ref().map(|_| velvet_db::LeaseExpectation {
         playback_id: existing.as_ref().map(|p| p.playback_id.clone()),
         epoch: existing.as_ref().map(|p| p.epoch),
+        ..Default::default()
     });
     let start_secs = request
         .start_secs

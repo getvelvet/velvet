@@ -258,6 +258,9 @@ pub(crate) struct PlayStarted<'a> {
     /// session: refuse with `Superseded` instead of stealing the playhead if
     /// another screen took over while this TV was offline.
     pub expected_playback_id: Option<&'a str>,
+    /// With `expected_playback_id`: only that exact lease, still held by this device, may be
+    /// replaced, so a slow source switch or rollback never retires a newer play on the same TV.
+    pub strict_expected: bool,
 }
 
 #[derive(Debug)]
@@ -272,27 +275,41 @@ impl From<anyhow::Error> for AfterPlayError {
     }
 }
 
+/// Who a play takes the lease as: the TV it speaks for (under its room name), else the caller.
+fn play_owner(state: &BrainState, principal: &Principal, tv: Option<&str>) -> LeaseOwner {
+    let mut owner = principal.owner();
+    if let Some(tv) = tv {
+        owner.device = Some(tv.to_owned());
+        if let Some(name) = state
+            .hub
+            .device(tv)
+            .map(|d| d.name)
+            .filter(|n| !n.is_empty())
+        {
+            owner.name = name;
+        }
+    }
+    owner
+}
+
 /// Cheap pre-resolve guard for automatic recovery plays so a superseded TV spends
 /// zero debrid or addon quota when another screen already took over the unit.
 pub(crate) async fn check_recovery_playhead(
     state: &Arc<BrainState>,
     principal: &Principal,
-    media_id: Option<&str>,
-    season: Option<u16>,
-    episode: Option<u16>,
-    claimed_device: Option<&str>,
-    expected_playback_id: Option<&str>,
+    play: &PlayStarted<'_>,
 ) -> Result<(), AfterPlayError> {
-    let Some(expected) = expected_playback_id
+    let Some(expected) = play
+        .expected_playback_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
         return Ok(());
     };
-    let Some(media_id) = media_id.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(media_id) = play.media_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    let tv = speaking_tv(principal, claimed_device);
+    let tv = speaking_tv(principal, play.claimed_device);
     let viewer = if crate::profiles::current_device().is_some() {
         let id = velvet_db::viewer::current();
         (id != velvet_proto::profiles::GUEST).then_some(id)
@@ -302,8 +319,22 @@ pub(crate) async fn check_recovery_playhead(
     let Some(viewer) = viewer else {
         return Ok(());
     };
-    let key = PlayheadKey::for_media(&viewer, media_id, season, episode);
+    let key = PlayheadKey::for_media(&viewer, media_id, play.season, play.episode);
     let current = state.db.playhead(&key).await?;
+    if play.strict_expected {
+        let expectation = velvet_db::LeaseExpectation {
+            playback_id: Some(expected.to_owned()),
+            exact_owner: play_owner(state, principal, tv.as_deref()).device,
+            ..Default::default()
+        };
+        return if expectation.holds(current.as_ref()) {
+            Ok(())
+        } else {
+            Err(AfterPlayError::Superseded {
+                owner_name: current.map(|cur| cur.owner_name),
+            })
+        };
+    }
     if let Some(cur) = current {
         let same_playback = cur.playback_id == expected;
         let same_tv = tv.is_some() && cur.owner_device == tv;
@@ -492,26 +523,23 @@ pub(crate) async fn after_play(
         && let Some(viewer_id) = viewer.as_deref()
     {
         let key = PlayheadKey::for_media(viewer_id, media_id, play.season, play.episode);
-        let mut owner = principal.owner();
-        if let Some(tv) = &tv {
-            owner.device = Some(tv.clone());
-            if let Some(name) = state
-                .hub
-                .device(tv)
-                .map(|d| d.name)
-                .filter(|n| !n.is_empty())
-            {
-                owner.name = name;
-            }
-        }
+        let owner = play_owner(state, principal, tv.as_deref());
         let current = state.db.playhead(&key).await?;
         let expectation = match current {
+            // The transaction decides: the lease can still move between here and there.
+            _ if play.strict_expected => velvet_db::LeaseExpectation {
+                playback_id: Some(expected.to_owned()),
+                exact_owner: owner.device.clone(),
+                ..Default::default()
+            },
             Some(ref cur)
                 if cur.playback_id == expected || (tv.is_some() && cur.owner_device == tv) =>
             {
                 velvet_db::LeaseExpectation {
                     playback_id: Some(cur.playback_id.clone()),
                     epoch: Some(cur.epoch),
+                    playing: Some(expected.to_owned()),
+                    ..Default::default()
                 }
             }
             Some(cur) => {
@@ -525,7 +553,7 @@ pub(crate) async fn after_play(
             }
             None => velvet_db::LeaseExpectation {
                 playback_id: Some(expected.to_owned()),
-                epoch: None,
+                ..Default::default()
             },
         };
         match state
@@ -664,18 +692,7 @@ pub(crate) async fn after_play(
         return Ok(playback_id);
     };
     let key = PlayheadKey::for_media(&viewer, media_id, play.season, play.episode);
-    let mut owner = principal.owner();
-    if let Some(tv) = &tv {
-        owner.device = Some(tv.clone());
-        if let Some(name) = state
-            .hub
-            .device(tv)
-            .map(|d| d.name)
-            .filter(|n| !n.is_empty())
-        {
-            owner.name = name;
-        }
-    }
+    let owner = play_owner(state, principal, tv.as_deref());
     match state
         .db
         .acquire_playhead(&key, &owner, &playback_id, None)
@@ -691,6 +708,29 @@ pub(crate) async fn after_play(
         Err(err) => tracing::warn!(error = %err, "failed to take the playhead lease"),
     }
     Ok(playback_id)
+}
+
+/// A source switch was dropped before its source started. The TV never stopped playing what it
+/// had, so that play takes the unit back (see `restore_abandoned_switch`).
+pub(crate) async fn abandon_switch(
+    state: &BrainState,
+    principal: &Principal,
+    claimed_device: Option<&str>,
+    abandoned: &str,
+) -> anyhow::Result<()> {
+    let abandoned = abandoned.trim();
+    let room = crate::profiles::current_device();
+    let tv = speaking_tv(principal, claimed_device.or(room.as_deref()));
+    if let Some(device) = play_owner(state, principal, tv.as_deref()).device
+        && !abandoned.is_empty()
+        && abandoned.len() <= 64
+    {
+        state
+            .db
+            .restore_abandoned_switch(abandoned, &device)
+            .await?;
+    }
+    Ok(())
 }
 
 /// `POST /api/v1/progress` body: the legacy report plus optional fence fields.
@@ -945,7 +985,15 @@ async fn resolve_report_viewer(
         && let Some(id) = pid
         && state.db.playback_retired(id).await.map_err(unavailable)?
     {
-        return Ok(Ignore("superseded"));
+        // The TV is switching away from this play, and the new source has not reported:
+        // the unit is still this screen's, so the report is late and the TV must not yield.
+        let writer = play_owner(state, principal, tv.as_deref());
+        let switching = state
+            .db
+            .switch_pending(id, &writer)
+            .await
+            .map_err(unavailable)?;
+        return Ok(Ignore(if switching { "stale" } else { "superseded" }));
     }
     Ok(Save(viewer))
 }
@@ -1754,6 +1802,7 @@ mod tests {
                 attempt_id: None,
                 source: None,
                 expected_playback_id: None,
+                strict_expected: false,
             },
         )
         .await

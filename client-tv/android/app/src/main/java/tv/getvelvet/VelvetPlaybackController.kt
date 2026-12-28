@@ -767,6 +767,22 @@ class VelvetPlaybackController(
         return true
     }
 
+    /**
+     * [holdMediaForRecovery] for a source that stopped advancing without an error: its loader is
+     * stopped too, so a late burst of data cannot play behind the hold.
+     */
+    fun holdStalledMedia(): Boolean {
+        if (!holdMediaForRecovery()) return false
+        player?.stop()
+        return true
+    }
+
+    /** The feature should be advancing: not paused, held, or silenced by another app's audio. */
+    val isMeantToPlay: Boolean
+        get() = mode == Mode.MEDIA && session != null && !isHoldingForRecovery && player?.let {
+            it.playWhenReady && it.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        } == true
+
     /** Updates whether a held feature should auto-play or stay paused once connectivity returns. */
     fun setRecoveryPlayWhenReady(playWhenReady: Boolean) {
         val hold = connectionHold ?: return
@@ -2401,7 +2417,7 @@ class VelvetPlaybackController(
      * Stops the failing ExoPlayer item while keeping [Mode.MEDIA] active so the UI stays in
      * playback/loading rather than flashing back to browse while the next fallback URL resolves.
      */
-    private fun holdMediaForFallback() {
+    fun holdMediaForFallback() {
         connectionHold = null
         stage(null)
         val failedSession = session

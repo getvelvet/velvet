@@ -61,6 +61,19 @@ which `playback_id`.
   - History import (`/api/v1/progress/batch`) skips any unit whose household lease has a newer
     receipt. The check runs inside the import's own write transaction and matches legacy
     `media_id` aliases (`tv:`, `series:`) to their canonical title.
+- **A source switch is fenced to what it replaces.** A TV that picks another source mid-title, or
+  goes back because that source failed, sends `POST /api/v1/streams/play` with
+  `expected_playback_id` and `strict_expected_playback_id: true`. The Brain swaps the lease only
+  while that exact id still holds the unit on that same TV, checked before resolving and again
+  inside the lease's transaction. Otherwise the reply is `409 {"code":"SUPERSEDED"}`, so a slow
+  switch never retires a newer pick or a throw. Without the flag, `expected_playback_id` keeps its
+  outage-recovery meaning: any lease this TV holds will do.
+- **A switch dropped before it starts gives the unit back.** The new lease is minted while the old
+  source still plays. If the TV then drops it, `POST /api/v1/streams/release` takes
+  `abandoned_playback_id` (with `device_id` on an open LAN; `lease_id` may be omitted). While
+  that lease is current, on that TV and unreported, the play it replaced becomes current again with
+  its `event_seq` floor. Until the new source reports, the old one's progress is answered `stale`,
+  not `superseded`, so the TV keeps playing.
 - **Undo** restores the TV's lease with its `event_seq` floor, so a late report from before the
   catch still can't land.
 - **A screen that loses the lease pauses.** The phone pauses on a `superseded` reply or on a

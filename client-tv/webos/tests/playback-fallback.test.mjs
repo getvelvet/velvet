@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const webosDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { BrainClient } = require(path.join(webosDir, "js/brain.js"));
+require(path.join(webosDir, "js/source-rollback.js"));
 const { pruneFallbackQueue, formatPlayError, settleFailedPlay, pickAutoPlayCandidates } = require(
   path.join(webosDir, "js/app.js"),
 );

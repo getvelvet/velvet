@@ -1782,6 +1782,7 @@ async fn start_catch(
                     .map(|_| velvet_db::LeaseExpectation {
                         playback_id: record.lease_playback_id.clone(),
                         epoch: record.response.preconditions.playhead_epoch,
+                        ..Default::default()
                     }),
                 duration_secs: record.duration_secs.or_else(|| {
                     probed
