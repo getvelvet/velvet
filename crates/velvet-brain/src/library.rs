@@ -824,6 +824,18 @@ mod tests {
         (format!("http://{addr}"), state, dir)
     }
 
+    /// Scratch parent for library roots that real root validation accepts on every OS.
+    /// The system temp dir can itself be protected (Windows `AppData`, Linux `/var/tmp`),
+    /// so use Cargo's target dir there and keep the native per-user temp dir on macOS.
+    fn library_scratch() -> tempfile::TempDir {
+        if cfg!(target_os = "macos") {
+            return tempfile::tempdir().unwrap();
+        }
+        let target = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        tempfile::tempdir_in(target).unwrap()
+    }
+
     fn make_local_cfg(
         dir: &std::path::Path,
         id: &str,
@@ -920,14 +932,9 @@ mod tests {
 
     #[tokio::test]
     async fn local_only_discovery_dedup_sort_enrichment_and_search() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root_base =
-            std::env::temp_dir().join(format!("velvet-lib-roots-{}-{nanos}", std::process::id()));
-        let movies_cfg = make_local_cfg(&root_base, "nas-movies", LocalLibraryKind::Movies);
-        let tv_cfg = make_local_cfg(&root_base, "nas-tv", LocalLibraryKind::Series);
+        let roots = library_scratch();
+        let movies_cfg = make_local_cfg(roots.path(), "nas-movies", LocalLibraryKind::Movies);
+        let tv_cfg = make_local_cfg(roots.path(), "nas-tv", LocalLibraryKind::Series);
         let movies_lib = online_lib(&movies_cfg);
         let tv_lib = online_lib(&tv_cfg);
 
@@ -1133,18 +1140,12 @@ mod tests {
         assert_eq!(series_detail.episodes.len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&root_base);
     }
 
     #[tokio::test]
     async fn hybrid_brain_sets_library_only_false_and_dedupes_local_with_adapter() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root_base =
-            std::env::temp_dir().join(format!("velvet-lib-hybrid-{}-{nanos}", std::process::id()));
-        let movies_cfg = make_local_cfg(&root_base, "nas-movies", LocalLibraryKind::Movies);
+        let roots = library_scratch();
+        let movies_cfg = make_local_cfg(roots.path(), "nas-movies", LocalLibraryKind::Movies);
         let movies_lib = online_lib(&movies_cfg);
         let secrets = SecretConfig {
             realdebrid_api_key: Some("rd-test-key".into()),
@@ -1481,21 +1482,13 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&root_base);
     }
 
     #[tokio::test]
     async fn parental_scoping_and_pagination_filter_before_slicing() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root_base = std::env::temp_dir().join(format!(
-            "velvet-lib-parental-{}-{nanos}",
-            std::process::id()
-        ));
-        let kids_cfg = make_local_cfg(&root_base, "kids-lib", LocalLibraryKind::Movies);
-        let adults_cfg = make_local_cfg(&root_base, "adults-lib", LocalLibraryKind::Movies);
+        let roots = library_scratch();
+        let kids_cfg = make_local_cfg(roots.path(), "kids-lib", LocalLibraryKind::Movies);
+        let adults_cfg = make_local_cfg(roots.path(), "adults-lib", LocalLibraryKind::Movies);
         let kids_lib = online_lib(&kids_cfg);
         let adults_lib = online_lib(&adults_cfg);
         let (_base, state, dir) =
@@ -1668,18 +1661,12 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&root_base);
     }
 
     #[tokio::test]
     async fn stricter_hydrated_cert_and_anime_discovery_compat() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root_base =
-            std::env::temp_dir().join(format!("velvet-lib-compat-{}-{nanos}", std::process::id()));
-        let anime_cfg = make_local_cfg(&root_base, "nas-anime", LocalLibraryKind::Anime);
+        let roots = library_scratch();
+        let anime_cfg = make_local_cfg(roots.path(), "nas-anime", LocalLibraryKind::Anime);
         let anime_lib = online_lib(&anime_cfg);
         let (base, state, dir) = test_server(vec![anime_cfg], SecretConfig::default()).await;
 
@@ -1831,6 +1818,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&root_base);
     }
 }
