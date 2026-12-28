@@ -598,6 +598,9 @@ async fn cancelled_switches_leave_the_playing_source_its_lease_and_its_reports()
             (&json!(false), &json!("stale"))
         );
         assert!(held_by(&state).await.receipt_at.is_none());
+        // The replaced play is no longer read for its soundtrack, unless it is given back.
+        let sampled = |id: &str| state.watch.speech.authorized(id);
+        assert!(!sampled(&a) && sampled(b));
         // Another TV cannot drop it; this one can, with no reservation to release.
         for (device, holder) in [("tv-den", b), ("tv-lr", a.as_str())] {
             let released = client
@@ -608,6 +611,7 @@ async fn cancelled_switches_leave_the_playing_source_its_lease_and_its_reports()
                 .unwrap();
             assert_eq!(released.status(), StatusCode::NO_CONTENT);
             assert_eq!(held_by(&state).await.playback_id, holder);
+            assert_eq!((sampled(&a), sampled(b)), (holder == a, holder == b));
         }
         assert_eq!(
             beat(&a, seq).await.1["applied"],
@@ -645,6 +649,51 @@ async fn cancelled_switches_leave_the_playing_source_its_lease_and_its_reports()
         .status();
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_second_of_two_switches_gives_the_screen_back_to_what_plays() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let _lr = tv(&state, "tv-lr", "Living Room");
+    let id = |reply: &Value| reply["playback_id"].as_str().unwrap().to_string();
+    let a = id(&tv_play(&client, &base, json!({})).await.1);
+    // The answer to the first switch never reaches the TV, so the second is made from A too.
+    let switch = |seq: u64| json!({"expected_playback_id": a, "strict_expected_playback_id": true, "switch_seq": seq});
+    let b = id(&tv_play(&client, &base, switch(1)).await.1);
+    let c = id(&tv_play(&client, &base, switch(2)).await.1);
+    let sampled = || [&a, &b, &c].map(|id| state.watch.speech.authorized(id));
+    assert_eq!(sampled(), [false, false, true]);
+    let released = client
+        .post(format!("{base}/api/v1/streams/release"))
+        .json(&json!({"abandoned_playback_id": c, "device_id": "tv-lr"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(released.status(), StatusCode::NO_CONTENT);
+    assert_eq!(held_by(&state).await.playback_id, a);
+    assert_eq!(sampled(), [true, false, false]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn late_progress_for_one_title_never_revives_it_under_another() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let _lr = tv(&state, "tv-lr", "Living Room");
+    let a = lan_play(&state, "tv-lr", "movie:603").await;
+    let b = lan_play(&state, "tv-lr", "movie:604").await;
+    let sampled = || [&a, &b].map(|id| state.watch.speech.authorized(id));
+    let beat = async |id: &str, media: &str, seq: i64| {
+        let body =
+            json!({"media_id": media, "playback_id": id, "event_seq": seq, "device_id": "tv-lr"});
+        lan_progress(&state, body).await
+    };
+    assert_eq!(sampled(), [false, true]);
+    // It still owns that title, so the position is saved. The screen shows something else.
+    assert_eq!(beat(&a, "movie:603", 1).await["applied"], true);
+    assert_eq!(sampled(), [false, true]);
+    assert_eq!(beat(&b, "movie:604", 2).await["applied"], true);
+    assert_eq!(sampled(), [false, true]);
 }
 
 async fn lan_play(state: &Arc<BrainState>, device: &str, media: &str) -> String {

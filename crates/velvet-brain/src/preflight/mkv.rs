@@ -12,6 +12,8 @@
 //! `MasteringMetadata`), never by data-driven recursion; child counts, tracks, text and
 //! `Need` sizes are capped; arithmetic is checked.
 
+pub(crate) mod clusters;
+
 pub(crate) mod cues;
 pub(crate) mod subblocks;
 

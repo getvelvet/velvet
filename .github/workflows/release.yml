@@ -409,12 +409,12 @@ jobs:
           npm run typecheck
           npm test
 
-      - name: Ensure lld linker is installed
+      - name: Ensure lld and FFmpeg are installed
         run: |
           set -euo pipefail
-          if ! command -v ld.lld >/dev/null 2>&1; then
+          if ! command -v ld.lld >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends lld
+            sudo apt-get install -y --no-install-recommends lld ffmpeg
           fi
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master

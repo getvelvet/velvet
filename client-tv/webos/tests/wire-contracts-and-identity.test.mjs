@@ -638,8 +638,12 @@ test("Review fixes: nested sync_timing, no 404 sync probe without sync_id, searc
     pause() {},
     removeAttribute() {},
   };
+  const loads = [];
   const captions = new CaptionsEngine({
-    fetcher: () => Promise.resolve("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n"),
+    fetcher: (url) => {
+      loads.push(url);
+      return Promise.resolve("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n");
+    },
   });
   const restoreStorage = installMockStorage();
   const prevVelvetBrain = globalThis.VelvetBrain;
@@ -663,7 +667,7 @@ test("Review fixes: nested sync_timing, no 404 sync probe without sync_id, searc
         getDirectTracks: () => Promise.resolve(manifestResp),
         getSubtitleSync: (id) => {
           syncCalls.push(id);
-          return Promise.resolve({ synced: true, offset_ms: 120 });
+          return Promise.resolve({ state: "timed", variant: id, offset_ms: 420 });
         },
         postProgress: () => Promise.resolve({}),
         releaseStream: () => Promise.resolve(),
@@ -686,7 +690,17 @@ test("Review fixes: nested sync_timing, no 404 sync probe without sync_id, searc
     await new Promise((r) => setTimeout(r, 15));
     assert.deepEqual(syncCalls, ["sync-cap-9"]);
     assert.deepEqual(trackPayloads.at(-1).sync_timing, { available: true, original: false });
+    assert.equal(loads.at(-1), "/subs/1.vtt?v=sync-cap-9");
+    await captions.setOriginalTiming(true, 1);
+    assert.equal(loads.at(-1), "/subs/1.vtt?original=1");
+    let complete;
+    captions.fetcher = () => new Promise((resolve) => { complete = resolve; });
+    const swap = captions.setOriginalTiming(false, 1);
+    assert.equal(captions.cues.length, 1, "retain original cues until the variant arrives");
     player.stop(true);
+    complete("WEBVTT\n\n00:00:02.000 --> 00:00:03.000\nStale\n");
+    assert.equal(await swap, false);
+    assert.equal(captions.cues.length, 0);
   } finally {
     restoreStorage();
     globalThis.VelvetBrain = prevVelvetBrain;
@@ -907,4 +921,257 @@ test("PIN wire: digit_0..9 are DpadAction 12..21, select carries a PIN only when
     assert.equal(required.attemptsLeft, undefined);
     assert.equal(required.retryAfter, 30);
   });
+});
+
+const vttWindow = (text, from = 0, until = 90, complete = 0) =>
+  `WEBVTT\nNOTE velvet from=${from}.000 until=${until}.000 complete=${complete}\n\n00:00:01.000 --> 00:01:20.000\n${text}\n`;
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("a pinned subtitle keeps its place and gets the new soundtrack's timing", async () => {
+  const loads = [];
+  const polls = [];
+  const tracks = [];
+  const captions = new CaptionsEngine({
+    fetcher: (url) => { loads.push(url); return Promise.resolve(vttWindow(url)); },
+  });
+  const video = {
+    currentTime: 5, duration: 1800, paused: false, style: {}, src: "",
+    audioTracks: [{ enabled: true, language: "en" }, { enabled: false, language: "fr" }],
+    addEventListener() {}, removeEventListener() {}, load() {}, pause() {}, removeAttribute() {},
+    play() { return Promise.resolve(); },
+  };
+  const restoreStorage = installMockStorage();
+  const prevVelvetBrain = globalThis.VelvetBrain;
+  globalThis.VelvetBrain = { isSafeHttpUrl: () => true };
+  const firstPoll = Promise.withResolvers();
+  const player = new StarfishPlayer({
+    video,
+    captions,
+    core: { abi: ABI, setPlaybackMeta() {}, setPlaybackClock() {}, feed() {} },
+    brain: {
+      getDirectTracks: (_, { audioIndex }) => {
+        tracks.push(audioIndex);
+        const audio = audioIndex ?? 0;
+        const sub = (id) => ({ id, label: "English", lang: "en", origin: "embedded", sync_id: `sub${id}-audio${audio}`, vtt_url: `/subs/${id}.vtt` });
+        return Promise.resolve({ subtitles: [sub(0), sub(1)], auto_subtitle: 0, audio_index: audio });
+      },
+      getSubtitleSync: (id) => {
+        polls.push(id);
+        return id === "sub1-audio0" ? firstPoll.promise : Promise.resolve({ state: "timed", variant: id });
+      },
+      postProgress: () => Promise.resolve({}),
+      releaseStream: () => Promise.resolve(),
+    },
+  });
+  try {
+    await player.start({ url: "http://192.168.1.50:7420/a.mkv", playbackId: "pinned", mediaId: "movie:1" });
+    await tick();
+    player.selectSubtitle(1);
+    await tick();
+    assert.equal(polls.at(-1), "sub1-audio0");
+
+    player.selectAudio(1);
+    await tick();
+    assert.equal(tracks.at(-1), 1, "the inventory is asked for the new soundtrack");
+    assert.equal(captions.activeTrackId, 1, "the viewer's subtitle stays");
+    assert.equal(polls.at(-1), "sub1-audio1");
+    assert.equal(captions.variant, "sub1-audio1");
+    assert.equal(player.syncAvailable, true);
+
+    // The old soundtrack's answer comes too late to matter.
+    firstPoll.resolve({ state: "timed", variant: "sub1-audio0" });
+    await tick();
+    assert.equal(captions.variant, "sub1-audio1");
+    assert.equal(loads.some((url) => url.includes("v=sub1-audio0")), false);
+  } finally {
+    player.stop(true);
+    restoreStorage();
+    globalThis.VelvetBrain = prevVelvetBrain;
+  }
+});
+
+test("Original timing outlives a new lease and a trip through Off", async () => {
+  const loads = [];
+  const captions = new CaptionsEngine({
+    fetcher: (url) => { loads.push(url); return Promise.resolve(vttWindow(url)); },
+  });
+  const manifest = (sync) => ({ auto_subtitle: 0, subtitles: [0, 1].map((id) => ({ id, sync_id: sync, vtt_url: `/${id}.vtt` })) });
+  captions.applyManifest(manifest("one"), 0);
+  await tick();
+  assert.equal(await captions.swapTiming("one", captions.prefersOriginal(), 0), true);
+  assert.equal(loads.at(-1), "/0.vtt?v=one");
+  await captions.setOriginalTiming(true, 0);
+  assert.equal(loads.at(-1), "/0.vtt?original=1");
+
+  captions.applyManifest(manifest("two"), 0);
+  assert.equal(captions.useOriginalTiming, true);
+  assert.equal(captions.prefersOriginal(), true);
+  await captions.swapTiming("two", captions.prefersOriginal(), 0);
+  assert.equal(loads.at(-1), "/0.vtt?original=1");
+  assert.equal(captions.variant, "two");
+  // It belongs to that subtitle alone.
+  await captions.selectTrack(1, 0, true);
+  assert.equal(captions.useOriginalTiming, false);
+  await captions.selectTrack(null, 0, true);
+  await captions.selectTrack(0, 0, true);
+  assert.equal(captions.useOriginalTiming, true);
+  await captions.swapTiming("two", captions.prefersOriginal(), 0);
+  await captions.setOriginalTiming(false, 0);
+  assert.equal(loads.at(-1), "/0.vtt?v=two");
+  assert.equal(captions.useOriginalTiming, false);
+});
+
+test("a timing change survives a seek and a failed window", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const asked = [];
+  const captions = new CaptionsEngine({
+    fetcher: (url, from, signal) => {
+      const request = Promise.withResolvers();
+      asked.push({ url, from, signal, ...request });
+      signal.addEventListener("abort", () => request.reject(new Error("aborted")));
+      return request.promise;
+    },
+  });
+  captions.applyManifest({ auto_subtitle: 0, subtitles: [{ id: 0, sync_id: "one", vtt_url: "/0.vtt" }] }, 0);
+  await tick();
+  asked[0].resolve(vttWindow("published"));
+  await tick();
+
+  let landed = null;
+  captions.swapTiming("one", false, 0).then((ok) => { landed = ok; });
+  // A seek mid-flight asks again at the new position, even inside the window already held.
+  captions.poke(40, true);
+  await tick();
+  assert.equal(asked[1].signal.aborted, true);
+  assert.deepEqual([asked[2].url, asked[2].from], ["/0.vtt?v=one", 40]);
+  asked[2].reject(new Error("HTTP 502"));
+  await tick();
+  assert.equal(landed, null);
+  assert.equal(captions.cues[0].text, "published", "the old cues stay up meanwhile");
+  assert.equal(asked.length, 3, "and the Brain gets a moment");
+  captions.renderAt(42);
+  t.mock.timers.tick(1000);
+  assert.equal(asked[3].from, 42);
+  asked[3].resolve(vttWindow("corrected", 0, 90));
+  await tick();
+  assert.equal(landed, true);
+  assert.equal(captions.cues.length, 1);
+  assert.equal(captions.cues[0].text, "corrected");
+
+  // A window that ends the film is not the whole film.
+  captions.poke(1000, true);
+  await tick();
+  asked[4].resolve(vttWindow("the end", 1000, 1050, 1));
+  await tick();
+  captions.poke(1049, false);
+  await tick();
+  assert.equal(asked.length, 5, "nothing follows it");
+  captions.poke(400, true);
+  await tick();
+  assert.equal(asked.length, 6, "but plenty comes before");
+  captions.resetForPlayback();
+});
+
+test("a replacement that covers nothing at the playhead leaves the line on screen", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const note = (from, until, complete) => `WEBVTT\nNOTE velvet from=${from}.000 until=${until}.000 complete=${complete}\n`;
+  const answers = [note(0, 0, 0), vttWindow("elsewhere", 600, 690), "WEBVTT\n", note(5, 5, 1)];
+  const loads = [];
+  const captions = new CaptionsEngine({
+    fetcher: (url) => {
+      loads.push(url);
+      return Promise.resolve(url.includes("v=") ? answers.shift() : vttWindow("published"));
+    },
+  });
+  captions.applyManifest({ auto_subtitle: 0, subtitles: [{ id: 0, sync_id: "one", vtt_url: "/0.vtt" }] }, 5);
+  await tick();
+  let landed = null;
+  captions.swapTiming("one", false, 5).then((ok) => { landed = ok; });
+  for (const wait of [1000, 2000, 4000]) {
+    await tick();
+    assert.deepEqual(captions.renderAt(5).bottom, ["published"]);
+    assert.deepEqual([landed, captions.variant], [null, null]);
+    t.mock.timers.tick(wait);
+  }
+  await tick();
+  // Nothing more is said from here to the end, and that is an answer.
+  assert.deepEqual([landed, captions.variant], [true, "one"]);
+  assert.deepEqual(captions.renderAt(5).bottom, []);
+  assert.equal(loads.length, 5);
+  captions.resetForPlayback();
+});
+
+test("a replacement that ends just before the playhead leaves the line on screen", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const empty = (from, until, complete) => `WEBVTT\nNOTE velvet from=${from}.000 until=${until}.000 complete=${complete}\n`;
+  const line = "WEBVTT\nNOTE velvet from=0.000 until=180.000 complete=0\n\n00:01:59.000 --> 00:02:02.000\npublished\n";
+  // [the answer, the playhead, whether it covers it]. A window is half-open, and a complete one never ends.
+  const cases = [
+    [empty(0, 120, 0), 120.05, false],
+    [empty(0, 120, 0), 120, false],
+    [empty(121, 240, 0), 120.95, false],
+    [empty(0, 120, 0), 119.95, true],
+    [empty(120, 240, 0), 120, true],
+    [empty(0, 120, 1), 120.05, true],
+  ];
+  for (const [answer, now, covers] of cases) {
+    const why = `${answer.split("\n")[1]} at ${now}`;
+    const answers = [answer, empty(120, 240, 0)];
+    const captions = new CaptionsEngine({
+      fetcher: (url) => Promise.resolve(url.includes("v=") ? answers.shift() : line),
+    });
+    captions.applyManifest({ auto_subtitle: 0, subtitles: [{ id: 0, sync_id: "one", vtt_url: "/0.vtt" }] }, now);
+    await tick();
+    let landed = null;
+    captions.swapTiming("one", false, now).then((ok) => { landed = ok; });
+    await tick();
+    assert.equal(landed, covers ? true : null, why);
+    assert.deepEqual(captions.renderAt(now).bottom, covers ? [] : ["published"], why);
+    if (!covers) {
+      captions.renderAt(121);
+      t.mock.timers.tick(1000);
+      await tick();
+      assert.deepEqual([landed, captions.variant], [true, "one"], `${why}: asked again`);
+    }
+    captions.resetForPlayback();
+  }
+});
+
+test("captions dropped to save memory are loaded again when the viewer goes back", async () => {
+  const clock = (secs) => new Date(secs * 1000).toISOString().slice(11, 23);
+  const line = (n) => `${clock(n / 2)} --> ${clock(n / 2 + 0.4)}\nLine ${n}\n`;
+  const lines = (from, until) => Array.from({ length: (until - from) * 2 }, (_, i) => line(from * 2 + i)).join("\n");
+  const END = 1500;
+  for (const whole of [false, true]) {
+    const asked = [];
+    const captions = new CaptionsEngine({
+      fetcher: (_, from) => {
+        asked.push(from);
+        if (whole) return Promise.resolve(`WEBVTT\n\n${lines(0, END)}`);
+        const start = Math.floor(from / 60) * 60; // the Brain's own grid
+        const until = Math.min(END, start + 120);
+        return Promise.resolve(`WEBVTT\nNOTE velvet from=${start}.000 until=${until}.000 complete=${Number(until === END)}\n\n${lines(start, until)}`);
+      },
+    });
+    captions.applyManifest({ auto_subtitle: 0, subtitles: [{ id: 0, vtt_url: "/0.vtt" }] }, 0);
+    await tick();
+    const shows = (at, why) => assert.deepEqual(captions.renderAt(at + 0.1).bottom, [`Line ${at * 2}`], `${why} at ${at}`);
+    // 3,000 cues go by, and none is missed.
+    for (let at = 0; at < END; at += 5) {
+      captions.poke(at, false);
+      await tick();
+      shows(at, "playing");
+    }
+    assert.ok(captions.cues.length <= 1500);
+    assert.equal(captions.complete, false);
+    const before = asked.length;
+    assert.ok(before < 40, `${before} requests`);
+    captions.poke(END - 100, true);
+    await tick();
+    assert.equal(asked.length, before, "what is still held is not asked for again");
+    captions.poke(10, true);
+    await tick();
+    assert.equal(asked.length, before + 1);
+    shows(10, "back");
+  }
 });

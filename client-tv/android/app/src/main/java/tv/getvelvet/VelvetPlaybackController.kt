@@ -29,6 +29,7 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -278,6 +279,9 @@ class VelvetPlaybackController(
     private var externalLoadErrorMessage: String = ""
     private var pendingSelectSubtitleId: String? = null
     private var activeExternalSubtitleId: String? = null
+
+    /** The Brain's pick among online subtitles, and the soundtrack ordinal it was made for. */
+    private var rankedSubtitle: Pair<String, Int?>? = null
     private val failedExternalSubtitleIds = HashSet<String>()
     private val brainMergedExternalIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private var companionSelector: CompanionTrackSelector? = null
@@ -495,7 +499,9 @@ class VelvetPlaybackController(
                         paramsDirty = true
                     }
                 } else if (!manualSubtitleOverride && tracksLoaded) {
-                    paramsDirty = applyDefaultSubtitleSelection(tracks, paramsBuilder) || paramsDirty
+                    val changed = applyRankedSubtitle(tracks, paramsBuilder)
+                        ?: applyDefaultSubtitleSelection(tracks, paramsBuilder)
+                    paramsDirty = changed || paramsDirty
                 }
                 if (paramsDirty) {
                     trackOverrideWrites++
@@ -527,6 +533,8 @@ class VelvetPlaybackController(
                 reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
             ) {
                 overlayMerger.reset()
+                speechWindows?.onSeek()
+                speechRepaint = true
             }
             session?.watch?.interrupt()
         }
@@ -966,6 +974,7 @@ class VelvetPlaybackController(
     fun setOriginalSubtitleTiming(original: Boolean, reattach: Boolean = true): Boolean {
         if (originalSubtitleTiming == original) return false
         originalSubtitleTiming = original
+        if (original) clearTimedCaptions()
         if (!reattach || mode != Mode.MEDIA || isHoldingMediaForFallback || player == null) return false
         val activeId = activeExternalSubtitleId ?: return false
         val ext = externalSubtitles.firstOrNull { "ext:${it.id}" == activeId } ?: return false
@@ -1115,6 +1124,7 @@ class VelvetPlaybackController(
         externalMessage = message
         if (autoActivate && !manualSubtitleOverride && tracks.isNotEmpty()) {
             val top = tracks.first()
+            rankedSubtitle = null
             attachExternalSubtitles(activateId = "ext:${top.id}")
             return
         }
@@ -1127,6 +1137,7 @@ class VelvetPlaybackController(
         val p = player?.takeIf { mode == Mode.MEDIA && !isHoldingMediaForFallback } ?: return null
         if (id == "off") {
             manualSubtitleOverride = true
+            rankedSubtitle = null
             pendingSelectSubtitleId = null
             activeExternalSubtitleId = null
             externalLoadErrorMessage = ""
@@ -1141,6 +1152,7 @@ class VelvetPlaybackController(
         }
         if (id.startsWith("ext:")) {
             manualSubtitleOverride = true
+            rankedSubtitle = null
             // A Brain file attached before the last Translate toggle still has the old merge.
             val staleMerge = sidecarNeedsReattach(
                 active = externalSubtitles.firstOrNull { "ext:${it.id}" == id },
@@ -1166,6 +1178,7 @@ class VelvetPlaybackController(
         }
         if (applyTrackSelectionById(p.currentTracks, id)) {
             manualSubtitleOverride = true
+            rankedSubtitle = null
             pendingSelectSubtitleId = null
             activeExternalSubtitleId = null
             externalLoadErrorMessage = ""
@@ -1311,6 +1324,7 @@ class VelvetPlaybackController(
 
     /** Frees decoders and buffers. The next play call builds a new player. */
     fun release() {
+        clearTimedCaptions()
         stop()
         cueBridge?.dispose()
         cueBridge = null
@@ -1365,6 +1379,7 @@ class VelvetPlaybackController(
             if (subChanged) {
                 builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 manualSubtitleOverride = false
+                rankedSubtitle = null
                 pendingSelectSubtitleId = null
                 activeExternalSubtitleId = null
                 externalLoadErrorMessage = ""
@@ -1529,6 +1544,7 @@ class VelvetPlaybackController(
 
     /** Per-item track, subtitle and frame state, shared by [prepare] and [adoptNext]. */
     private fun resetItemTracking(url: String, mimeType: String?, isTrailer: Boolean) {
+        clearTimedCaptions()
         bufferTracker = PlaybackBufferTracker()
         itemStartedAtMs = SystemClock.elapsedRealtime()
         mediaReadyAtMs = 0L
@@ -1547,6 +1563,7 @@ class VelvetPlaybackController(
         reapplyManualAudioAfterMerge = false
         hasMergedSubtitles = false
         manualSubtitleOverride = false
+        rankedSubtitle = null
         pendingSelectSubtitleId = null
         activeExternalSubtitleId = null
         failedExternalSubtitleIds.clear()
@@ -1905,6 +1922,7 @@ class VelvetPlaybackController(
     }
 
     private fun resetSubtitlesForTrackSwitch() {
+        clearTimedCaptions()
         stalePrimaryStreamGate = lastPublishedPrimaryStream
         lastDualSnapshot = null
         overlayMerger.reset()
@@ -1962,6 +1980,128 @@ class VelvetPlaybackController(
         if (merged) brainMergedExternalIds += "ext:${ext.id}" else brainMergedExternalIds -= "ext:${ext.id}"
     }
 
+    private var speechWindows: TimedCaptionWindows? = null
+    private var speechVisible = false
+    private var speechReady: ((Boolean) -> Unit)? = null
+
+    /** The timed and companion cues last painted, so an unchanged line is never laid out again. */
+    private var speechPainted: Pair<List<Cue>, List<Cue>>? = null
+    private var speechRepaint = false
+    private val speechTick = object : Runnable {
+        override fun run() {
+            val windows = speechWindows ?: return
+            val p = player ?: return
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+            val pos = p.currentPosition.coerceAtLeast(0L)
+            windows.update(pos, p.duration)
+            val timed = windows.at(pos)
+            if (timed != null && stageBox == null) {
+                val extra = if (forcedOverlayEnabled) lastDualSnapshot?.companionCues.orEmpty() else emptyList()
+                val cues = timed to extra
+                if (speechRepaint || cues != speechPainted) {
+                    speechPainted = cues
+                    speechRepaint = false
+                    subtitles.setTrackIsSsa(false)
+                    subtitles.setCues(overlayMerger.merge(timed, extra, pos))
+                }
+            } else if (speechPainted != null) {
+                speechPainted = null
+                lastDualSnapshot?.let(::handleDualCueSnapshot) ?: subtitles.setCues(emptyList())
+            }
+            if (speechVisible != (timed != null)) {
+                speechVisible = timed != null
+                speechReady?.invoke(speechVisible)
+            }
+            if (windows === speechWindows) mainHandler.postDelayed(this, if (p.isPlaying) 30L else 100L)
+        }
+    }
+
+    internal fun useTimedCaptions(
+        loader: (Long, (Result<SpeechCaptions>) -> Unit) -> Unit,
+        ready: (Boolean) -> Unit,
+    ) {
+        clearTimedCaptions()
+        speechWindows = TimedCaptionWindows(load = loader)
+        speechReady = ready
+        mainHandler.post(speechTick)
+    }
+
+    internal fun clearTimedCaptions() {
+        mainHandler.removeCallbacks(speechTick)
+        speechWindows = null
+        speechReady = null
+        speechVisible = false
+        if (speechPainted != null) {
+            speechPainted = null
+            overlayMerger.reset()
+            lastDualSnapshot?.let(::handleDualCueSnapshot) ?: subtitles.setCues(emptyList())
+        }
+    }
+
+    internal fun selectedAudioOrdinal(): Int? {
+        return audioOrdinal(player?.currentTracks ?: return null)
+    }
+
+    private fun audioOrdinal(tracks: Tracks): Int? {
+        var ordinal = 0
+        for (group in tracks.groups) if (group.type == C.TRACK_TYPE_AUDIO) {
+            for (i in 0 until group.length) {
+                if (group.isTrackSelected(i)) return ordinal
+                ordinal++
+            }
+        }
+        return null
+    }
+
+    internal fun subtitleNumber(id: String): Int? {
+        val (g, t) = parseGroupTrackId(id) ?: return null
+        val group = player?.currentTracks?.groups?.getOrNull(g) ?: return null
+        if (t !in 0 until group.length) return null
+        return stripMergingPrefix(group.getTrackFormat(t).id)?.toIntOrNull()
+    }
+
+    internal fun refreshTimingLeases(results: List<TrackCatalog.ExternalTrack>) {
+        externalSubtitles = externalSubtitles.map { ext ->
+            val match = results.firstOrNull { it.id == ext.id && it.url == ext.url }
+            ext.copy(syncId = match?.syncId)
+        }
+        listener.onTracksUpdated(currentTrackCatalog())
+    }
+
+    internal fun preferRankedSubtitle(id: String): Boolean {
+        val p = player ?: return false
+        if (manualSubtitleOverride || originalSubtitleTiming || externalTrack(id) == null) return false
+        if (!applyTrackSelectionById(p.currentTracks, id)) return false
+        activeExternalSubtitleId = id
+        rankedSubtitle = id to selectedAudioOrdinal()
+        listener.onTracksUpdated(currentTrackCatalog())
+        return true
+    }
+
+    /**
+     * Keeps the ranked subtitle through track updates on the soundtrack it was ranked for, where
+     * the default would pick another. Null once the default is to decide again.
+     */
+    private fun applyRankedSubtitle(
+        tracks: Tracks,
+        builder: androidx.media3.common.TrackSelectionParameters.Builder,
+    ): Boolean? {
+        val (id, audio) = rankedSubtitle ?: return null
+        // No soundtrack is selected yet while an item prepares: that is not another one.
+        if ((audioOrdinal(tracks) ?: audio) != audio) {
+            rankedSubtitle = null
+            return null
+        }
+        val on = C.TRACK_TYPE_TEXT !in builder.build().disabledTrackTypes && tracks.groups.any { group ->
+            group.type == C.TRACK_TYPE_TEXT && (0 until group.length).any {
+                group.isTrackSelected(it) && extractExternalTrackId(group.getTrackFormat(it).id) == id
+            }
+        }
+        if (!on && !applyTrackSelectionById(tracks, id, builder)) return null
+        activeExternalSubtitleId = id
+        return !on
+    }
+
     private fun handleDualCueSnapshot(snapshot: DualCueSnapshot) {
         // Never paint captions over boxed trailers or fullscreen browse dwell trailers.
         if (mode != Mode.MEDIA || isHoldingMediaForFallback || stageBox != null) {
@@ -1990,6 +2130,8 @@ class VelvetPlaybackController(
         } else {
             player?.currentPosition?.coerceAtLeast(0L) ?: SystemClock.elapsedRealtime()
         }
+        // The timed window paints this position, companion included.
+        if (speechWindows?.at(player?.currentPosition?.coerceAtLeast(0L) ?: 0L) != null) return
         val merged = overlayMerger.merge(snapshot.primaryCues, companion, nowMs)
         subtitles.setCues(merged)
     }
@@ -2387,6 +2529,8 @@ class VelvetPlaybackController(
     }
 
     private fun resetStreamState() {
+        clearTimedCaptions()
+        rankedSubtitle = null
         expectedMediaId = null
         originalSubtitleTiming = false
         videoVisible = false

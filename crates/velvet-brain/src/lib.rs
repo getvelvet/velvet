@@ -5044,6 +5044,7 @@ impl BrainState {
         else {
             return;
         };
+        // Legacy clients without a playback id can only consume synchronous Cue-Clock.
         if !preflight::is_episode_key(key.1)
             && let Ok(rows) = self.db.release_facts(std::slice::from_ref(&key)).await
             && let Some(row) = rows.get(&key)
@@ -8418,6 +8419,8 @@ mod tests {
         brain.db.upsert_release_facts(&new_explicit).await.unwrap();
 
         let req = SubtitleSearchRequest {
+            playback_id: None,
+            audio_index: None,
             kind: MediaKind::Series,
             tmdb_id: Some(10),
             imdb_id: Some("tt0000010".into()),
@@ -8503,6 +8506,8 @@ mod tests {
             192, 168, 1, 51,
         )));
         let req = SubtitleSearchRequest {
+            playback_id: None,
+            audio_index: None,
             kind: MediaKind::Series,
             tmdb_id: Some(10),
             imdb_id: Some("tt0000010".into()),

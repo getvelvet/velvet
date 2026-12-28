@@ -582,6 +582,7 @@ pub(crate) async fn after_play(
             .await
         {
             Ok(Some(acquired)) => {
+                supersede_previous(state, &acquired);
                 if acquired.moved {
                     broadcast_moved(
                         state,
@@ -702,6 +703,19 @@ pub(crate) async fn after_play(
             .unwrap_or_else(|| velvet_proto::profiles::GUEST.into());
         state.watch.remember_source(record);
     }
+    let unit = viewer.as_deref().and_then(|viewer| {
+        let media = play.media_id.map(str::trim).filter(|m| !m.is_empty())?;
+        Some(PlayheadKey::for_media(
+            viewer,
+            media,
+            play.season,
+            play.episode,
+        ))
+    });
+    match &tv {
+        Some(device) => state.watch.speech.begin_on(&playback_id, device, unit),
+        None => state.watch.speech.begin(&playback_id),
+    }
     if recovery_acquired {
         return Ok(playback_id);
     }
@@ -718,16 +732,30 @@ pub(crate) async fn after_play(
         .acquire_playhead(&key, &owner, &playback_id, None)
         .await
     {
-        Ok(acquired) if acquired.moved => broadcast_moved(
-            state,
-            media_id,
-            &acquired.playhead,
-            acquired.previous.as_ref(),
-        ),
-        Ok(_) => {}
+        Ok(acquired) => {
+            supersede_previous(state, &acquired);
+            if acquired.moved {
+                broadcast_moved(
+                    state,
+                    media_id,
+                    &acquired.playhead,
+                    acquired.previous.as_ref(),
+                );
+            }
+        }
         Err(err) => tracing::warn!(error = %err, "failed to take the playhead lease"),
     }
     Ok(playback_id)
+}
+
+/// The play that held the unit has lost it, and with it the right to be sampled.
+fn supersede_previous(state: &BrainState, acquired: &velvet_db::Acquired) {
+    if let Some(previous) = &acquired.previous {
+        state
+            .watch
+            .speech
+            .supersede(&previous.playback_id, &acquired.playhead.playback_id);
+    }
 }
 
 /// A source switch was dropped before its source started. The TV never stopped playing what it
@@ -745,10 +773,22 @@ pub(crate) async fn abandon_switch(
         && !abandoned.is_empty()
         && abandoned.len() <= 64
     {
-        state
+        let restored = state
             .db
             .restore_abandoned_switch(abandoned, &device)
-            .await?;
+            .await?
+            .map(|lease| lease.playback_id);
+        let mine = |id: &str| {
+            let source = state.watch.source(id);
+            source.filter(|s| s.owner_device.as_deref() == Some(&device))
+        };
+        // A Guest's switch has no lease to give back, but its screen still says whose it was.
+        if restored.is_some() || mine(abandoned).is_some() {
+            let guest =
+                |id: &str| mine(id).is_some_and(|s| s.viewer == velvet_proto::profiles::GUEST);
+            let speech = &state.watch.speech;
+            speech.abandon(abandoned, restored.as_deref(), guest);
+        }
     }
     Ok(())
 }
@@ -1147,6 +1187,16 @@ pub(crate) async fn progress(
         .as_deref()
         .map(str::trim)
         .filter(|p| !p.is_empty());
+    // A screen's word that its own play ended is final whatever becomes of the progress in it
+    // (a Guest's is never applied).
+    if report.playback_stopped
+        && let Some(id) = playback_id
+        && let Some(tv) = speaking_tv(&principal, report.device_id.as_deref())
+        && let Some(source) = state.watch.source(id)
+        && source.owner_device == Some(tv)
+    {
+        state.watch.speech.stop(id);
+    }
     let unit = playback_id
         .is_none()
         .then(|| PlayheadKey::of_progress(HOUSEHOLD_VIEWER, &progress));
@@ -1340,6 +1390,10 @@ pub(crate) async fn progress(
                 }
                 if report.playback_stopped {
                     state.watch.release_direct_playback(id);
+                } else {
+                    let sequenced = report.event_seq.is_some();
+                    let unit = playhead.as_ref().map(|lease| &lease.key);
+                    state.watch.speech.continued(id, sequenced, unit);
                 }
                 if report.playback_stopped || progress.position_secs > 0.0 {
                     state
@@ -1509,6 +1563,9 @@ pub(crate) async fn claim_for_session(
                 )
                 .await
                 .map_err(|err| Box::new(internal(err)))?;
+            if let Some(acquired) = &acquired {
+                supersede_previous(state, acquired);
+            }
             let Some(acquired) = acquired else {
                 let owner = state
                     .db
@@ -1636,7 +1693,7 @@ pub(crate) async fn session_subtitles(
     .await
 }
 
-/// Shared external/local-sidecar subtitle search + Cue-Clock lease for any server-owned `SourceRecord`.
+/// Shared external/local-sidecar subtitle search for any server-owned `SourceRecord`.
 pub(crate) async fn source_subtitles(
     state: &Arc<BrainState>,
     source: &SourceRecord,
@@ -1694,6 +1751,8 @@ pub(crate) async fn source_subtitles(
         .and_then(crate::subtitles::normalize_lang_code)
         .unwrap_or_else(|| "en".into());
     let request = velvet_proto::SubtitleSearchRequest {
+        playback_id: None,
+        audio_index: None,
         kind,
         imdb_id: imdb,
         tmdb_id: tmdb,
@@ -1704,29 +1763,10 @@ pub(crate) async fn source_subtitles(
         info_hash: source.info_hash.clone(),
         file_idx: None,
     };
-    let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
+    let Ok(response) = state.search_subtitles_for_peer(request, peer).await else {
         return None;
     };
-    // Subtitle sync reads the stream by its URL: only a source that has one
-    // or is the brain's own file gets a lease.
-    if peer.is_some()
-        && source.addon_relay().is_none()
-        && let (Some(hash), Some(key)) = (source.info_hash.as_deref(), source.file_key)
-        && source.demuxer() == "matroska"
-    {
-        if let Some(http) = source.http() {
-            state.subsync.remember_stream(
-                &crate::preflight::normalize_hash(hash),
-                key,
-                peer,
-                http.url,
-                http.headers,
-            );
-        }
-        state
-            .lease_subtitle_sync(&request, &mut response.subtitles, peer)
-            .await;
-    }
+    // Issue async timing only after track ids and the selected audio are known.
     Some(response.subtitles)
 }
 

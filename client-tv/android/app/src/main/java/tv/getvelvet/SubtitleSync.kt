@@ -19,8 +19,18 @@ object SubtitleSync {
     const val MIN_SHOWN_OFFSET_MS = 50L
 
     /** Status polls per synced attach, about [POLL_INTERVAL_MS] apart. */
-    const val MAX_POLLS = 5
+    const val MAX_POLLS = 40
     const val POLL_INTERVAL_MS = 1_000L
+
+    /** A busy Brain keeps the question open, so ask on past the first 22 tries, but rarely. */
+    fun pollDelayMs(tries: Int): Long = if (tries < 22) POLL_INTERVAL_MS else 10 * POLL_INTERVAL_MS
+
+    /** A lease whose timing is refused is asked about again, but not for ever. */
+    const val MAX_REFUSALS = 3
+
+    /** The Brain no longer stands by this timing (or never did): not an outage worth retrying. */
+    internal fun refusesTiming(error: Throwable?): Boolean =
+        error is BrainHttpFailure && (error.status == 404 || error.status == 410)
 
     private const val EN_DASH = '–'
 
@@ -36,13 +46,14 @@ object SubtitleSync {
         }
     }
 
-    data class Status(val state: State, val offsetMs: Long? = null, val fromFpsMilli: Int? = null)
+    data class Status(val state: State, val offsetMs: Long? = null, val fromFpsMilli: Int? = null, val variant: String? = null)
 
     /**
      * A synced sidecar finished loading after its status poll had already given up (the
      * upstream subtitle download can outlast [MAX_POLLS]): its decision is frozen now, so it
      * earns one more status cycle, but only while it is still the active synced track, the
-     * viewer has not switched to original timing, and nothing has been decided yet.
+     * viewer has not switched to original timing, nothing has been decided yet, and its timing
+     * has not been refused [MAX_REFUSALS] times over.
      */
     fun reasksAfterLoad(
         loadedSyncId: String?,
@@ -51,14 +62,30 @@ object SubtitleSync {
         pollFinished: Boolean,
         status: Status?,
         original: Boolean,
+        refusals: Int,
     ): Boolean =
         loadedSyncId != null && pollingSyncId == null && pollFinished && !original &&
-            loadedSyncId == activeSyncId && (status == null || status.state == State.PENDING)
+            refusals <= MAX_REFUSALS && loadedSyncId == activeSyncId && (status == null || status.state == State.PENDING)
 
     /** `{"available":…,"original":…}` under the tracks JSON's top-level `sync_timing`. */
     data class Timing(val available: Boolean, val original: Boolean) {
         companion object {
             val NONE = Timing(available = false, original = false)
+        }
+    }
+
+    /**
+     * The inventory row for the embedded track on screen. A container track number is an identity:
+     * known, it alone decides, and no other track in the same language stands in for it. Without
+     * one the language has to single a row out, and a track untagged on either side matches any.
+     */
+    fun embeddedRow(rows: List<JSONObject>, trackNumber: Int?, lang: String): JSONObject? {
+        val timed = rows.filter { it.str("origin") == "embedded" && isValidSyncId(it.str("sync_id")) }
+        if (trackNumber != null) return timed.singleOrNull { it.optInt("track_idx", -1) == trackNumber }
+        val wanted = TrackCatalog.baseLanguage(lang)
+        return timed.singleOrNull {
+            val tagged = TrackCatalog.baseLanguage(it.str("lang"))
+            wanted == null || tagged == null || tagged == wanted
         }
     }
 
@@ -101,6 +128,7 @@ object SubtitleSync {
         if (state != State.TIMED) return Status(state)
         return Status(
             state,
+            variant = json.str("variant")?.takeIf(::isValidSyncId),
             offsetMs = json.longOrNull("offset_ms"),
             fromFpsMilli = json.intOrNull("from_fps_milli")?.takeIf { it > 0 },
         )

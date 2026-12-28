@@ -386,8 +386,12 @@ pub enum SubtitleRole {
 }
 
 /// One subtitle the catching screen can show.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchSubtitle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_idx: Option<u32>,
     /// Session-stable track id (`/subs/{id}.vtt`). Never an unstable list index.
     pub id: u32,
     pub label: String,
@@ -408,6 +412,15 @@ pub struct WatchSubtitle {
     /// True when the track is fetched in title-time windows (`?from=<secs>`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub progressive: bool,
+}
+
+impl std::fmt::Debug for WatchSubtitle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchSubtitle")
+            .field("id", &self.id)
+            .field("sync_id", &self.sync_id.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
 }
 
 /// One audio track in the catching screen's source.
@@ -602,6 +615,8 @@ mod tests {
         );
 
         let sub = WatchSubtitle {
+            sync_id: None,
+            track_idx: None,
             id: 2,
             label: "English · Signs & Songs".into(),
             lang: Some("en".into()),

@@ -129,10 +129,23 @@ struct TracksQuery {
     preferred_subtitle_lang: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct DirectSubQuery {
+    original: Option<u8>,
+    v: Option<String>,
     #[serde(default)]
     from: Option<f64>,
+}
+
+/// The variant id is a capability: never printed.
+impl std::fmt::Debug for DirectSubQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectSubQuery")
+            .field("original", &self.original)
+            .field("v", &self.v.as_ref().map(|_| "<redacted>"))
+            .field("from", &self.from)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -148,7 +161,10 @@ struct DirectTracksResponse {
     externals_pending: bool,
 }
 
-fn authorize_source(access: Option<&ClientAccess>, source: &SourceRecord) -> Result<(), ApiError> {
+pub(crate) fn authorize_source(
+    access: Option<&ClientAccess>,
+    source: &SourceRecord,
+) -> Result<(), ApiError> {
     let wrong_tv = matches!(access, Some(ClientAccess::Enrolled(EnrolledRole::Tv(device)))
         if source.owner_device.as_ref() != Some(device));
     let wrong_room = crate::profiles::current_device()
@@ -262,7 +278,13 @@ async fn init_entry(
     }
 
     let probed = crate::plans::probe_source(state, &source).await;
-    let cue_index = probed.as_ref().and_then(|p| p.cue_index.clone());
+    let mut cue_index = probed.as_ref().and_then(|p| p.cue_index.clone());
+    if let Some(p) = &probed
+        && cue_index.is_none()
+        && (!matches!(source.origin(), SourceOrigin::Http { .. }) || source.sync_lan.is_some())
+    {
+        cue_index = crate::subsync::speech::mp4_index(state, &source, p).await;
+    }
     let is_anime = source
         .media_id
         .as_deref()
@@ -454,12 +476,22 @@ async fn direct_tracks(
                 computed
             }
         };
-        let ordered = display_ordered_subtitles_with_url(
+        let mut ordered = display_ordered_subtitles_with_url(
             &subs.entries,
             effective_pref,
             |id| format!("/api/v1/streams/{pid}/subs/{id}.vtt"),
             |_| String::new(),
         );
+        state.watch.speech.inventory(
+            &entry.source,
+            None,
+            crate::http::direct_peer(connect.as_ref(), &headers),
+            selected_audio_idx,
+            entry.cue_index.as_ref(),
+            &subs.entries,
+            &mut ordered,
+        );
+        let picked = state.watch.speech.ranked(&ordered, picked).or(picked);
         let auto_slot = picked.and_then(|id| match subs.by_id(id).map(|e| &e.kind) {
             Some(SessionSubKind::Embedded { track_slot, .. }) => Some(*track_slot),
             _ => None,
@@ -580,6 +612,24 @@ async fn direct_subtitle_vtt(
         (picked, sibs)
     };
 
+    let variant = query.v.as_deref().filter(|_| query.original != Some(1));
+    let model = if let Some(v) = variant {
+        Some(
+            state
+                .watch
+                .speech
+                .variant(
+                    v,
+                    &entry.source,
+                    None,
+                    picked.id,
+                    crate::http::direct_peer(connect.as_ref(), &headers),
+                )
+                .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "unknown subtitle variant"))?,
+        )
+    } else {
+        None
+    };
     let vtt = match picked.kind {
         SessionSubKind::Embedded { track_slot, .. } => {
             let index = entry.cue_index.as_ref().ok_or_else(|| {
@@ -598,6 +648,7 @@ async fn direct_subtitle_vtt(
                 query.from,
                 None,
                 0,
+                model,
             )
             .await
             .ok_or_else(|| {
@@ -608,8 +659,7 @@ async fn direct_subtitle_vtt(
             })?
         }
         SessionSubKind::External(subtitle) => {
-            let peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
-            let base = external_title_vtt(&state, &entry.source, &subtitle, &siblings, peer)
+            let base = external_title_vtt(&state, &entry.source, &subtitle, &siblings, variant)
                 .await
                 .ok_or_else(|| {
                     api_error(StatusCode::BAD_GATEWAY, "external subtitle unavailable")
@@ -628,7 +678,7 @@ async fn direct_subtitle_vtt(
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/vtt; charset=utf-8"),
-            (header::CACHE_CONTROL, "private, max-age=60"),
+            (header::CACHE_CONTROL, "private, no-store"),
         ],
         vtt,
     )

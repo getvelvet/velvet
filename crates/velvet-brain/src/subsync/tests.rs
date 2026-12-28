@@ -121,10 +121,14 @@ struct Cdn {
     stall: bool,
     requests: Arc<Mutex<Vec<(u64, u64)>>>,
     hits: Arc<AtomicUsize>,
+    #[cfg(target_os = "linux")]
+    received: Arc<tokio::sync::Notify>,
 }
 
 async fn serve_range(State(cdn): State<Cdn>, headers: HeaderMap) -> Response {
     cdn.hits.fetch_add(1, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    cdn.received.notify_one();
     if cdn.stall {
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
@@ -155,6 +159,8 @@ async fn cdn(bytes: Vec<u8>, stall: bool) -> (String, Cdn) {
         stall,
         requests: Arc::new(Mutex::new(Vec::new())),
         hits: Arc::new(AtomicUsize::new(0)),
+        #[cfg(target_os = "linux")]
+        received: Default::default(),
     };
     let app = axum::Router::new()
         .route("/file.mkv", axum::routing::get(serve_range))
@@ -861,4 +867,1330 @@ fn pinned_overflow_trims_back_to_capacity_when_readers_finish() {
         service.state.lock().unwrap().indexes.map.len(),
         INDEX_CAPACITY
     );
+}
+
+#[test]
+fn speech_clock_recovers_sparse_rate_and_rejects_unrelated_cuts() {
+    use super::{correlate::fit, vad::Window};
+    let duration = 7_200_000;
+    let dialog = dialogue(321, 2000);
+    let windows: Vec<_> = [120_000, 880_000, 2350000, 4090000, 6250000, 6900000]
+        .into_iter()
+        .map(|start| {
+            let frames = (0..1250)
+                .map(|i| {
+                    let t = start + i * 20;
+                    dialog.iter().any(|&a| (a..a + 1700).contains(&t))
+                })
+                .collect();
+            Window { start, frames }
+        })
+        .collect();
+    for (num, den) in align::RATIOS {
+        let ratio = num as f64 / den as f64;
+        let subs: Vec<_> = dialog
+            .iter()
+            .map(|&a| {
+                (
+                    ((a + 12800) as f64 / ratio).round() as i64,
+                    ((a + 14500) as f64 / ratio).round() as i64,
+                )
+            })
+            .collect();
+        let f = fit(&windows, duration, &subs, true).expect("distinctive dialogue");
+        assert_eq!(f.model.ratio, ratio);
+        assert!((f.model.offset_ms + 12800.).abs() <= 40.);
+    }
+    let wrong: Vec<_> = dialogue(105, 1900)
+        .into_iter()
+        .map(|a| (a, a + 1700))
+        .collect();
+    assert!(fit(&windows, duration, &wrong, false).is_none());
+    let small: Vec<_> = dialog.iter().map(|&a| (a + 240, a + 1940)).collect();
+    assert!(fit(&windows, duration, &small, true).is_none_or(|f| f.model == Model::IDENTITY));
+    assert!(fit(&windows[..2], duration, &small, false).is_none());
+    assert!(sample::plan(duration, 50_000_000_000, &wrong).is_none());
+}
+
+#[test]
+fn speech_clock_surround_front_fallback_and_preemption() {
+    let mut pcm = Vec::new();
+    for i in 0..16000 {
+        let tone = if (4000..8000).contains(&i) {
+            (10000. * (i as f64 * 0.44).sin()) as i16
+        } else {
+            0
+        };
+        for x in [0, tone, tone] {
+            pcm.extend(x.to_le_bytes());
+        }
+    }
+    let win = vad::detect(0, &pcm, true);
+    assert_eq!(win.frames.iter().filter(|&&v| v).count(), 25);
+    let gate = speech::Service::default();
+    let stop = gate.stop_signal();
+    let _guard = gate.playback();
+    assert!(stop.has_changed().unwrap());
+    let argv = sample::args(
+        "http://127.0.0.1:15000/child",
+        true,
+        Some(10_000),
+        12_000,
+        0,
+        true,
+    );
+    assert!(
+        argv.windows(2)
+            .any(|x| x == ["-protocol_whitelist", "http,tcp"])
+    );
+    assert!(argv.windows(2).any(|x| x == ["-enable_drefs", "0"]));
+    assert!(!argv.join(" ").contains("secret.invalid"));
+    let src = crate::watch::SourceRecord::new(
+        "p".into(),
+        "https://secret.invalid/media".into(),
+        vec![],
+        None,
+        None,
+        None,
+        None,
+        (None, None, None),
+    );
+    assert!(!speech::eligible(&src, PEER, false));
+    assert!(speech::eligible(&src, PEER, true));
+}
+
+async fn brain(root: &std::path::Path) -> Arc<crate::BrainState> {
+    let config = crate::config::BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: root.join("db"),
+        plugins_dir: root.join("plugins"),
+        secrets_path: root.join("unused.toml"),
+        tmdb_api_base: Some("http://127.0.0.1:9".into()),
+        require_auth: false,
+        ..Default::default()
+    };
+    let state = crate::BrainState::new(config, Default::default()).await;
+    Arc::new(state.unwrap().with_local_preflight())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn speech_clock_real_ffmpeg_mp4_tx3g_and_cueless_matroska() {
+    use crate::watch::{SourceRecord, SubSource};
+    let root = tempfile::tempdir().unwrap();
+    let state = brain(root.path()).await;
+    let mut starts: Vec<_> = dialogue(7941, 110)
+        .into_iter()
+        .map(|t| t - 28000)
+        .take_while(|&a| a < 300_000)
+        .collect();
+    starts.dedup_by(|next, prev| *next - *prev < 1900);
+    let shifted: Vec<_> = starts.iter().map(|a| a + 12800).collect();
+    let lines = srt(&shifted);
+    let subs = root.path().join("lines.srt");
+    std::fs::write(&subs, &lines).unwrap();
+    let enabled = starts
+        .iter()
+        .map(|&a| {
+            format!(
+                "between(t,{:.3},{:.3})",
+                a as f64 / 1000.,
+                (a + 1700) as f64 / 1000.
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    let tone = format!(
+        "sine=frequency=630:sample_rate=8000:duration=320,asetnsamples=n=160,volume=0:enable='not({enabled})'"
+    );
+    for mp4 in [true, false] {
+        let name = if mp4 { "test.mp4" } else { "test.mkv" };
+        let file = root.path().join(name);
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.env_clear().args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=64x64:rate=2:duration=320",
+            "-f",
+            "lavfi",
+            "-i",
+            &tone,
+        ]);
+        if mp4 {
+            cmd.arg("-i").arg(&subs).args([
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:s",
+                "-c:s",
+                "mov_text",
+                "-af",
+                "atrim=start=2",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+            ]);
+        } else {
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=220:sample_rate=8000:duration=320",
+                "-filter_complex",
+                "[1:a][2:a]amerge=inputs=2,pan=5.1|FC=c0|FL=0.5*c1|FR=0.5*c1[mix]",
+                "-map",
+                "0:v",
+                "-map",
+                "[mix]",
+                "-c:a",
+                "pcm_s16le",
+                "-live",
+                "1",
+                "-cluster_time_limit",
+                "1000",
+            ]);
+        }
+        let status = cmd
+            .args(["-threads", "1", "-c:v", "mpeg4", "-g", "2"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (url, server) = cdn(std::fs::read(file).unwrap(), false).await;
+        let mut src = SourceRecord::new(
+            name.into(),
+            url,
+            vec![],
+            Some(name.into()),
+            Some(server.bytes.len() as u64),
+            None,
+            None,
+            (None, None, None),
+        );
+        let peer = Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        src.sync_lan = peer;
+        state.watch.remember_source(src.clone());
+        let mut probe = (*crate::plans::probe_source(&state, &src)
+            .await
+            .expect("real container facts"))
+        .clone();
+        if !mp4 {
+            // Live muxing omits both duration and Cues. Simulate the player's known duration.
+            assert!(probe.cue_index.is_none());
+            probe.facts.duration_ms = Some(320000);
+        }
+        let spans = timing::cue_spans(&lines, SubFormat::Srt);
+        let windows = sample::sample(
+            &state,
+            &src,
+            &probe,
+            0,
+            &spans,
+            state.watch.speech.stop_signal(),
+            state.watch.speech.slot().await,
+            &sample::Reading::default(),
+        )
+        .await
+        .expect("bounded samples");
+        let fitted = correlate::fit(&windows, 320000, &spans, true).expect("shifted speech");
+        assert!(
+            (fitted.model.offset_ms + 12800.).abs() <= 120.,
+            "{name}: {:?}",
+            fitted.model
+        );
+        if mp4 {
+            use crate::watch::sample_proxy::{Projection, Reader};
+            let projection = |src: &SourceRecord| Projection {
+                reader: Reader::new(&state.watch, src, server.bytes.len() as u64),
+                prefix: Arc::default(),
+                base: 0,
+            };
+            // The first audio packet arrives two seconds into the movie.
+            let pcm = sample::decode(
+                &state,
+                projection(&src),
+                |url| sample::args(url, true, Some(0), 12000, 0, false),
+                12000 * 16,
+                &mut state.watch.speech.stop_signal(),
+                &state.watch.speech.slot().await,
+            )
+            .await
+            .unwrap();
+            let voice = vad::detect(0, &pcm, false);
+            let onset = voice.frames.iter().position(|&x| x).unwrap() as i64 * vad::FRAME;
+            assert!((onset - starts[0]).abs() < 150, "late audio onset {onset}");
+
+            let drifted: Vec<_> = starts
+                .iter()
+                .map(|&a| {
+                    let start = (a as f64 * 1.001).round() as i64 + 12800;
+                    (start, start + 1702)
+                })
+                .collect();
+            let drift = correlate::fit(&windows, 320000, &drifted, false).unwrap();
+            assert!((drift.model.ratio - 1. / 1.001).abs() < 0.0001);
+
+            // Stall the real decoder on its first GET, then simulate Watch Here
+            // acquiring priority. No sleeps or timing assertions.
+            let (blocked, stall) = cdn(vec![0; server.bytes.len()], true).await;
+            let stalled = SourceRecord::new(
+                "stalled".into(),
+                format!("{blocked}?token=fixture-secret"),
+                vec![("X-Test".into(), "fixture-header".into())],
+                None,
+                Some(server.bytes.len() as u64),
+                None,
+                None,
+                (None, None, None),
+            );
+            let mut stop = state.watch.speech.stop_signal();
+            let slot = state.watch.speech.slot().await;
+            let mut decode = Box::pin(sample::decode(
+                &state,
+                projection(&stalled),
+                |url| {
+                    let args = sample::args(url, true, Some(0), 12000, 0, false);
+                    assert!(!args.join(" ").contains("fixture-"));
+                    args
+                },
+                12000 * 16,
+                &mut stop,
+                &slot,
+            ));
+            tokio::select! {
+                _ = stall.received.notified() => { let _guard = state.watch.speech.playback(); }
+                _ = &mut decode => panic!("decoder ended before upstream read"),
+            }
+            assert!(decode.await.is_none());
+            drop(slot);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server_task = tokio::spawn(crate::http::serve(listener, state.clone()));
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let get = |path: &str| client.get(format!("{base}{path}"));
+            let tracks = get("/api/v1/streams/test.mp4/tracks?audio_index=0")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap();
+            let track = &tracks["subtitles"][0];
+            let id = track["sync_id"].as_str().expect("tx3g audit lease");
+            let path = track["vtt_url"].as_str().unwrap();
+            let svc = &state.watch.speech;
+            assert_eq!(svc.status(&state, id, peer).unwrap()["state"], "pending");
+            assert!(svc.status(&state, id, PEER).is_none());
+            svc.ready(id).await;
+            assert_eq!(svc.status(&state, id, peer).unwrap()["state"], "timed");
+            for (query, expected) in [
+                (format!("v={id}"), starts[0]),
+                (format!("v={id}&original=1"), shifted[0]),
+            ] {
+                let response = get(&format!("{path}?from=0&{query}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "private, no-store"
+                );
+                let body = response.text().await.unwrap();
+                assert!((timing::cue_spans(&body, SubFormat::Vtt)[0].0 - expected).abs() < 150);
+            }
+
+            let other = FILE.replace('a', "d");
+            let make = |id: &str, file: &str| velvet_proto::ExternalSubtitle {
+                id: id.into(),
+                provider: "OpenSubtitles".into(),
+                language: "en".into(),
+                language_name: "English".into(),
+                label: "English".into(),
+                format: "srt".into(),
+                mime_type: "application/x-subrip".into(),
+                url: format!("/api/v1/subtitles/file/{file}"),
+                hearing_impaired: false,
+                forced: false,
+                hash_match: false,
+                sync_id: None,
+            };
+            let mut pool = [make("alternate", &other), make("matching", FILE)];
+            state.subtitles.seed_file_for_test(
+                &other,
+                "application/x-subrip",
+                srt(&dialogue(11, 70)).into_bytes(),
+            );
+            state.subtitles.seed_file_for_test(
+                FILE,
+                "application/x-subrip",
+                lines.as_bytes().to_vec(),
+            );
+            svc.search(&src, peer, Some(0), &mut pool);
+            let hits = server.hits.load(Ordering::SeqCst);
+            for sub in &pool {
+                let lease = sub.sync_id.as_deref().unwrap();
+                if sub.id == "matching" {
+                    let plain = get(&format!("{}?sync={lease}", sub.url))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap();
+                    assert_eq!(plain.text().await.unwrap(), lines);
+                }
+                svc.status(&state, lease, peer).unwrap();
+                svc.ready(lease).await;
+                let status = svc.status(&state, lease, peer).unwrap();
+                if sub.id == "alternate" {
+                    assert_eq!(status["auto_subtitle"], "matching");
+                    assert!(status["variant"].is_null());
+                } else {
+                    assert_eq!(status["state"], "timed");
+                    let retimed = get(&format!("{}?v={lease}", sub.url))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .text()
+                        .await
+                        .unwrap();
+                    assert!(
+                        (timing::cue_spans(&retimed, SubFormat::Vtt)[0].0 - starts[0]).abs() < 150
+                    );
+                }
+            }
+            assert_eq!(
+                hits,
+                server.hits.load(Ordering::SeqCst),
+                "one cached speech timeline"
+            );
+            server_task.abort();
+            let idx = speech::mp4_index(&state, &src, &probe).await.unwrap();
+            assert_eq!(idx.tracks[0].events.len(), starts.len());
+            let view = SubSource {
+                source: &src,
+                cue_index: &idx,
+            };
+            let vtt = crate::watch::routes::embedded_window_vtt(
+                &state,
+                view,
+                0,
+                Some(320.),
+                0.,
+                Some(0.),
+                None,
+                0,
+                Some(fitted.model),
+            )
+            .await
+            .unwrap();
+            assert!(vtt.contains("Line 1"));
+            let first = timing::cue_spans(&vtt, SubFormat::Vtt)[0].0;
+            assert!((first - starts[0]).abs() < 150);
+            let original = crate::watch::routes::embedded_window_vtt(
+                &state,
+                view,
+                0,
+                Some(320.),
+                0.,
+                Some(0.),
+                None,
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                timing::cue_spans(&original, SubFormat::Vtt)[0].0,
+                shifted[0]
+            );
+        }
+    }
+}
+
+const HOUR: i64 = 3_600_000;
+
+/// What the decoder hears of a film whose lines start at `lines` and last `len` ms.
+fn heard(lines: &[i64], len: i64, starts: &[i64]) -> Vec<vad::Window> {
+    let window = |&start: &i64| vad::Window {
+        start,
+        frames: (0..1250)
+            .map(|i| start + i * vad::FRAME)
+            .map(|t| lines.iter().any(|&a| (a..a + len).contains(&t)))
+            .collect(),
+    };
+    starts.iter().map(window).collect()
+}
+const SAMPLED: [i64; 6] = [200_000, 500_000, 1_200_000, 2_200_000, 2_900_000, 3_300_000];
+
+fn online_sub(file: &str) -> velvet_proto::ExternalSubtitle {
+    velvet_proto::ExternalSubtitle {
+        id: file.into(),
+        provider: "Add-on".into(),
+        language: "en".into(),
+        language_name: "English".into(),
+        label: "English".into(),
+        format: "srt".into(),
+        mime_type: "application/x-subrip".into(),
+        url: format!("/api/v1/subtitles/file/{file}"),
+        hearing_impaired: false,
+        forced: false,
+        hash_match: false,
+        sync_id: None,
+    }
+}
+
+/// An hour-long film being played by `PEER`, already probed, with one published subtitle.
+struct Film {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    root: tempfile::TempDir,
+    state: Arc<crate::BrainState>,
+    src: crate::watch::SourceRecord,
+}
+impl Film {
+    async fn new(url: &str, size: u64, index: Option<CueIndex>, published: &[i64]) -> Self {
+        use crate::watch::{ProbedSource, lanes::SourceFacts};
+        let root = tempfile::tempdir().unwrap();
+        let state = brain(root.path()).await;
+        let mut src = crate::watch::SourceRecord::new(
+            "film".into(),
+            url.into(),
+            vec![],
+            None,
+            Some(size),
+            None,
+            None,
+            (None, None, None),
+        );
+        src.sync_lan = PEER;
+        state.watch.remember_source(src.clone());
+        let audio = |i: u32| crate::preflight::model::AudioTrack {
+            track_idx: i + 2,
+            stream_index: Some(i as usize),
+            codec: crate::preflight::model::AudioCodec::Aac,
+            channels: Some(2),
+            lang: None,
+            title: None,
+            is_default: i == 0,
+            is_commentary: false,
+        };
+        let facts = SourceFacts {
+            container: crate::preflight::model::Container::Mp4,
+            duration_ms: Some(HOUR as u64),
+            audio_tracks: vec![audio(0), audio(1)],
+            size_bytes: Some(size),
+            verified: true,
+            ..Default::default()
+        };
+        let probe = ProbedSource {
+            facts,
+            keyframes_ms: None,
+            cue_index: index.map(Arc::new),
+        };
+        state.watch.remember_probe("film", probe);
+        let film = Self { root, state, src };
+        film.publish(published);
+        film
+    }
+    /// ...whose source refuses every read, so only what a test seeds is ever heard.
+    async fn unreadable(index: Option<CueIndex>, published: &[i64]) -> Self {
+        Self::new("http://127.0.0.1:9/film", 1 << 30, index, published).await
+    }
+    fn publish(&self, starts: &[i64]) {
+        let body = srt(starts).into_bytes();
+        self.state
+            .subtitles
+            .seed_file_for_test(FILE, "application/x-subrip", body);
+    }
+    fn speech(&self) -> &speech::Service {
+        &self.state.watch.speech
+    }
+    fn lease(&self, audio: usize) -> String {
+        let mut subs = [online_sub(FILE)];
+        self.speech()
+            .search(&self.src, PEER, Some(audio), &mut subs);
+        subs[0].sync_id.clone().expect("a lease")
+    }
+    fn poll(&self, id: &str) -> serde_json::Value {
+        self.speech().status(&self.state, id, PEER).unwrap()
+    }
+    async fn settle(&self, id: &str) -> serde_json::Value {
+        self.poll(id);
+        self.speech().ready(id).await;
+        self.poll(id)
+    }
+}
+
+#[tokio::test]
+async fn a_confident_soundtrack_overrules_an_embedded_reference_that_is_off() {
+    let speech = dialogue(19, 900);
+    let published: Vec<_> = speech.iter().map(|t| t + 12_800).collect();
+    // Both embedded tracks run 5 s late, so on their word the subtitle needs -7.8 s.
+    let late: Vec<_> = speech.iter().map(|t| t + 5_000).collect();
+    let film = Film::unreadable(Some(two_track_index(&late, &late)), &published).await;
+    let id = film.lease(0);
+    let status = film.settle(&id).await;
+    // With nothing to hear, the file's own subtitles are the best there is.
+    assert_eq!(
+        (&status["state"], &status["source"]),
+        (&"timed".into(), &SOURCE_MKV_CUES.into())
+    );
+    assert_eq!(status["offset_ms"], -7_800);
+
+    let film = Film::unreadable(Some(two_track_index(&late, &late)), &published).await;
+    film.speech()
+        .seed_timeline(&film.src, 0, heard(&speech, 1_700, &SAMPLED));
+    let status = film.settle(&film.lease(0)).await;
+    assert_eq!(status["source"], SOURCE_AUDIO_VAD);
+    assert!(
+        (status["offset_ms"].as_i64().unwrap() + 12_800).abs() <= 60,
+        "{status}"
+    );
+
+    // Agreeing with a reference that is off is no safer than moving on its word.
+    let film = Film::unreadable(Some(two_track_index(&late, &late)), &late).await;
+    film.speech()
+        .seed_timeline(&film.src, 0, heard(&speech, 1_700, &SAMPLED));
+    let status = film.settle(&film.lease(0)).await;
+    assert!(
+        (status["offset_ms"].as_i64().unwrap() + 5_000).abs() <= 60,
+        "{status}"
+    );
+
+    // And a sound reference still decides.
+    let film = Film::unreadable(Some(two_track_index(&speech, &speech)), &published).await;
+    film.speech()
+        .seed_timeline(&film.src, 0, heard(&speech, 1_700, &SAMPLED));
+    let status = film.settle(&film.lease(0)).await;
+    assert_eq!(
+        (&status["source"], &status["offset_ms"]),
+        (&SOURCE_MKV_CUES.into(), &(-12_800).into())
+    );
+}
+
+#[tokio::test]
+async fn a_track_the_soundtrack_disproves_stops_being_a_clock_at_once() {
+    use crate::watch::{SessionSubEntry, SessionSubKind};
+    let speech = dialogue(23, 900);
+    let late: Vec<_> = speech.iter().map(|t| t + 5_000).collect();
+    let published: Vec<_> = speech.iter().map(|t| t + 12_800).collect();
+    let mut index = two_track_index(&late, &speech);
+    index.tracks.truncate(1);
+    let film = Film::unreadable(Some(index.clone()), &published).await;
+    let svc = film.speech();
+    // Leased and decided before anything was known about track 3. The subtitle's other
+    // soundtrack cannot be heard, so only the reference speaks for it.
+    let id = film.lease(1);
+    assert_eq!(film.settle(&id).await["offset_ms"], -7_800);
+    assert!(
+        svc.retime(&id, "application/x-subrip", srt(&published).as_bytes())
+            .is_some()
+    );
+
+    // A legacy lease timed against the same stream.
+    let (url, _cdn) = cdn(remux_with_cues(&late, 0), false).await;
+    let legacy = &film.state.subsync;
+    legacy.remember_stream(HASH, 0, PEER, &url, &[]);
+    let old = legacy.issue(HASH, 0, PEER, english()).unwrap();
+    let serve = async || {
+        let body = srt(&published).into_bytes();
+        let prober = Prober::for_local_testing();
+        legacy
+            .serve(&prober, &old, FILE, PEER, "application/x-subrip", body)
+            .await
+            .status
+    };
+    assert_eq!(serve().await.offset_ms, Some(-7_800));
+
+    svc.seed_timeline(&film.src, 0, heard(&speech, 1_700, &SAMPLED));
+    let index = Arc::new(index);
+    let entry = SessionSubEntry {
+        id: 0,
+        label: "English".into(),
+        lang: Some("en".into()),
+        forced: false,
+        origin: velvet_proto::SubtitleOrigin::Embedded,
+        role: velvet_proto::SubtitleRole::Full,
+        detail: None,
+        progressive: true,
+        hash_match: false,
+        kind: SessionSubKind::Embedded {
+            track_slot: 0,
+            is_default: true,
+        },
+    };
+    let entries = [entry];
+    let mut shown = crate::watch::display_ordered_subtitles_with_url(
+        &entries,
+        None,
+        |_| String::new(),
+        |_| String::new(),
+    );
+    svc.inventory(
+        &film.src,
+        None,
+        PEER,
+        Some(0),
+        Some(&index),
+        &entries,
+        &mut shown,
+    );
+    let embedded = shown[0].sync_id.clone().unwrap();
+    let status = film.settle(&embedded).await;
+    assert!(
+        (status["offset_ms"].as_i64().unwrap() + 5_000).abs() <= 220,
+        "{status}"
+    );
+
+    // The same lease reconsiders: with its reference gone and nothing to hear, no correction.
+    assert_eq!(film.lease(1), id);
+    assert_eq!(film.poll(&id)["state"], "pending");
+    assert!(
+        svc.retime(&id, "application/x-subrip", srt(&published).as_bytes())
+            .is_none()
+    );
+    svc.ready(&id).await;
+    assert_eq!(film.poll(&id)["state"], "unavailable");
+    // One leased later never hears of the track.
+    let status = film.settle(&film.lease(0)).await;
+    assert!(
+        (status["offset_ms"].as_i64().unwrap() + 12_800).abs() <= 60,
+        "{status}"
+    );
+
+    legacy.reject_reference(&url, 3);
+    assert_eq!(legacy.status(&old, PEER).unwrap().state, "pending");
+    assert_eq!(serve().await.state, "unavailable");
+}
+
+#[tokio::test]
+async fn a_fetch_overtaken_by_a_rejection_is_decided_again() {
+    let speech = dialogue(67, 900);
+    let late: Vec<_> = speech.iter().map(|t| t + 5_000).collect();
+    let (url, _cdn) = cdn(remux_with_cues(&late, 0), false).await;
+    let service = Arc::new(SubSyncService::new());
+    service.remember_stream(HASH, 0, PEER, &url, &[]);
+    let id = service.issue(HASH, 0, PEER, english()).unwrap();
+    let published = srt(&speech);
+
+    // A decision against track 3 is under way...
+    let lease = service.lease(&id).unwrap();
+    let decided = Arc::new(tokio::sync::Notify::new());
+    let begun = Arc::new(tokio::sync::Notify::new());
+    let deciding = tokio::spawn({
+        let (lease, decided, begun) = (lease.clone(), decided.clone(), begun.clone());
+        let content = velvet_artwork::sha256_hex(published.as_bytes());
+        async move {
+            let decide = async {
+                begun.notify_one();
+                decided.notified().await;
+                let model = Model {
+                    ratio: 1.,
+                    offset_ms: 5_000.,
+                };
+                let status = SyncStatus {
+                    state: "timed",
+                    offset_ms: Some(5_000),
+                    ..SyncStatus::pending()
+                };
+                let model = Some(model);
+                (content, Arc::new(Decision { model, status }))
+            };
+            lease.decision.get_or_init(|| decide).await;
+        }
+    });
+    begun.notified().await;
+    // ...and a fetch is waiting on it when the soundtrack rejects that track.
+    let fetch = tokio::spawn({
+        let (service, id, body) = (service.clone(), id.clone(), published.clone().into_bytes());
+        async move {
+            let prober = Prober::for_local_testing();
+            service
+                .serve(&prober, &id, FILE, PEER, "application/x-subrip", body)
+                .await
+        }
+    });
+    while Arc::strong_count(&lease) < 4 {
+        tokio::task::yield_now().await;
+    }
+    service.reject_reference(&url, 3);
+    decided.notify_one();
+    deciding.await.unwrap();
+    let served = fetch.await.unwrap();
+    assert_eq!(served.status.state, "unavailable");
+    assert_eq!(String::from_utf8(served.body).unwrap(), published);
+    assert_eq!(service.status(&id, PEER).unwrap().state, "unavailable");
+}
+
+#[tokio::test]
+async fn a_busy_decoder_is_never_a_verdict() {
+    let speech = dialogue(29, 900);
+    let published: Vec<_> = speech.iter().map(|t| t + 12_800).collect();
+    let film = Film::unreadable(None, &published).await;
+    let svc = film.speech();
+    let id = film.lease(0);
+    tokio::time::pause();
+    // Another play has the decoder for longer than this one may wait.
+    let slot = svc.slot().await;
+    assert_eq!(film.settle(&id).await["state"], "pending");
+    // A Watch Here remux is starting or has stalled.
+    drop(slot);
+    let starting = svc.playback();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(film.settle(&id).await["state"], "pending");
+    drop(starting);
+    assert!(svc.slot_free());
+
+    svc.seed_timeline(&film.src, 0, heard(&speech, 1_700, &SAMPLED));
+    // Not hammered: the next try waits its turn.
+    assert_eq!(film.poll(&id)["state"], "pending");
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(film.settle(&id).await["state"], "timed");
+
+    // A decision outlives the ten minutes a lease may read for...
+    tokio::time::advance(LEASE_IO_WINDOW * 3).await;
+    assert_eq!(film.lease(0), id);
+    tokio::time::advance(LEASE_TTL).await;
+    assert_ne!(film.lease(0), id);
+    // ...while an open question does not.
+    let open = film.lease(1);
+    assert_eq!(film.lease(1), open);
+    tokio::time::advance(LEASE_IO_WINDOW).await;
+    assert_ne!(film.lease(1), open);
+}
+
+#[tokio::test]
+async fn an_ended_play_is_never_sampled_or_answered() {
+    let speech = dialogue(31, 900);
+    let film = Film::unreadable(None, &speech).await;
+    let svc = film.speech();
+    svc.seed_timeline(&film.src, 0, heard(&speech, 1_700, &SAMPLED));
+    let id = film.lease(0);
+    let idle = async || {
+        film.poll(&id);
+        let ready = tokio::time::timeout(Duration::from_millis(300), svc.ready(&id));
+        assert!(ready.await.is_err(), "nothing may start");
+        assert_eq!(film.poll(&id)["state"], "pending");
+    };
+    film.state.watch.release_direct_playback("film");
+    assert!(
+        film.state.watch.source("film").is_some(),
+        "kept for late reports"
+    );
+    idle().await;
+    // Neither re-registering its source nor a straggling report brings it back.
+    film.state.watch.remember_source(film.src.clone());
+    svc.continued("film", false, None);
+    idle().await;
+
+    svc.begin("film");
+    svc.supersede("film", "next");
+    idle().await;
+    svc.abandon("next", None, |_| false);
+    idle().await;
+    svc.begin_on("film", "tv", None);
+    svc.begin_on("next", "tv", None);
+    idle().await;
+    svc.abandon("next", Some("film"), |_| false);
+    assert!(!svc.authorized("next"));
+    assert_eq!(film.settle(&id).await["state"], "unchanged");
+}
+
+#[test]
+fn only_the_play_on_a_screen_or_one_given_back_to_it_may_be_sampled() {
+    let film = |id: &str| {
+        let key = velvet_db::PlayheadKey::for_media("household", id, None, None);
+        Some(key)
+    };
+    let (one, two) = (film("movie:1"), film("movie:2"));
+    let svc = speech::Service::default();
+    let active = |ids: &[&str]| {
+        for id in ["a", "b", "c", "den"] {
+            assert_eq!(svc.authorized(id), ids.contains(&id), "{id} of {ids:?}");
+        }
+    };
+    svc.begin_on("den", "tv-den", one.clone());
+    svc.begin_on("a", "tv", one.clone());
+    svc.begin_on("b", "tv", two.clone());
+    active(&["b", "den"]);
+    // Both still own their title. Only one of them is on.
+    svc.continued("a", true, one.as_ref());
+    active(&["b", "den"]);
+    // The newer one ending does not bring the older one back either.
+    svc.stop("b");
+    svc.continued("a", true, one.as_ref());
+    active(&["den"]);
+    svc.continued("b", true, two.as_ref());
+    active(&["b", "den"]);
+
+    // A start that is dropped leaves the screen to the play it was to replace. One that is older
+    // still stays off, whichever title was dropped and however late it reports.
+    for dropped in [&one, &two, &film("movie:3"), &None] {
+        svc.begin_on("c", "tv", dropped.clone());
+        svc.abandon("c", None, |_| false);
+        active(&["den"]);
+        svc.continued("a", true, one.as_ref());
+        svc.continued("c", false, dropped.as_ref());
+        active(&["den"]);
+        svc.continued("b", true, two.as_ref());
+        svc.continued("a", true, one.as_ref());
+        active(&["b", "den"]);
+    }
+    // That holds for two starts, one after the other or dropped in either order.
+    let begin = |id: &str| svc.begin_on(id, "tv", film(id));
+    let cancel = |id: &str| svc.abandon(id, None, |_| false);
+    let steps: [&[&dyn Fn()]; 3] = [
+        &[&|| begin("c"), &|| cancel("c"), &|| begin("d"), &|| {
+            cancel("d")
+        }],
+        &[&|| begin("c"), &|| begin("d"), &|| cancel("c"), &|| {
+            cancel("d")
+        }],
+        &[&|| begin("c"), &|| begin("d"), &|| cancel("d"), &|| {
+            cancel("c")
+        }],
+    ];
+    for steps in steps {
+        steps.iter().for_each(|step| step());
+        svc.continued("a", true, one.as_ref());
+        active(&["den"]);
+        svc.continued("b", true, two.as_ref());
+        active(&["b", "den"]);
+    }
+
+    // The newest switch dropped, the database knows which play it goes back to.
+    svc.begin_on("a", "tv", one.clone());
+    svc.begin_on("b", "tv", one.clone());
+    svc.begin_on("c", "tv", one.clone());
+    svc.abandon("c", Some("a"), |_| false);
+    active(&["a", "den"]);
+    // ...but not onto a screen that has moved on.
+    svc.begin_on("b", "tv", one.clone());
+    svc.begin_on("c", "tv", two.clone());
+    svc.abandon("b", Some("a"), |_| false);
+    active(&["c", "den"]);
+
+    // One title has one owner, so a report accepted for it settles a switch that never started.
+    svc.begin_on("a", "tv", one.clone());
+    svc.begin_on("b", "tv", one.clone());
+    svc.continued("a", true, one.as_ref());
+    active(&["a", "den"]);
+
+    // A Guest's switch has only its screen to go by, and only for Guest plays.
+    svc.begin_on("b", "tv", None);
+    svc.abandon("b", None, |id| id == "b");
+    active(&["den"]);
+    svc.begin_on("a", "tv", None);
+    svc.begin_on("b", "tv", None);
+    svc.abandon("b", None, |id| id != "den");
+    active(&["a", "den"]);
+    // Nothing is known of their titles, so nothing says one took another's place.
+    svc.begin_on("b", "tv", None);
+    svc.continued("a", true, None);
+    active(&["b", "den"]);
+}
+
+/// Stop, and a switch to another soundtrack, both end a decoder that is already reading.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_running_decoder_ends_with_its_play_or_its_soundtrack() {
+    let speech = dialogue(37, 900);
+    let (url, upstream) = cdn(vec![0; 8 << 20], true).await;
+    let film = Film::new(&url, 8 << 20, None, &speech).await;
+    let svc = film.speech();
+    let first = film.lease(0);
+    film.poll(&first);
+    upstream.received.notified().await;
+    assert!(!svc.slot_free());
+
+    // The newer soundtrack takes over well inside the time it may wait.
+    let second = film.lease(1);
+    let switched = Instant::now();
+    film.poll(&second);
+    svc.ready(&first).await;
+    assert_eq!(film.poll(&first)["state"], "pending");
+    upstream.received.notified().await;
+    assert!(switched.elapsed() < Duration::from_secs(5));
+
+    svc.stop("film");
+    svc.ready(&second).await;
+    assert_eq!(film.poll(&second)["state"], "pending");
+    // The slot comes back only once FFmpeg has been reaped.
+    drop(svc.slot().await);
+}
+
+/// A lease that was decided long ago answers from memory. The soundtrack it belongs to is still
+/// the one playing now.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn returning_to_a_decided_soundtrack_ends_the_decoder_on_the_other() {
+    let speech = dialogue(47, 900);
+    let (url, upstream) = cdn(vec![0; 8 << 20], true).await;
+    let film = Film::new(&url, 8 << 20, None, &speech).await;
+    let svc = film.speech();
+    svc.seed_timeline(&film.src, 0, heard(&speech, 1_700, &SAMPLED));
+    let decided = film.lease(0);
+    assert_eq!(film.settle(&decided).await["state"], "unchanged");
+
+    let other = film.lease(1);
+    film.poll(&other);
+    upstream.received.notified().await;
+    assert!(!svc.slot_free());
+    // A late poll for the old lease changes nothing: nobody chose it again.
+    assert_eq!(film.poll(&decided)["state"], "unchanged");
+    let running = tokio::time::timeout(Duration::from_millis(400), svc.ready(&other));
+    assert!(running.await.is_err());
+
+    assert_eq!(film.lease(0), decided);
+    assert_eq!(film.poll(&decided)["state"], "unchanged");
+    let ended = tokio::time::timeout(Duration::from_secs(2), svc.ready(&other)).await;
+    assert!(ended.is_ok(), "the other soundtrack is still being read");
+    assert_eq!(film.poll(&other)["state"], "pending");
+}
+
+#[tokio::test]
+async fn waiting_for_a_turn_never_settles_for_an_unverified_shift() {
+    let speech = dialogue(53, 900);
+    let late: Vec<_> = speech.iter().map(|t| t + 5_000).collect();
+    let published: Vec<_> = speech.iter().map(|t| t + 12_800).collect();
+    let film = Film::unreadable(Some(two_track_index(&late, &late)), &published).await;
+    let svc = film.speech();
+    let id = film.lease(0);
+    tokio::time::pause();
+    let slot = svc.slot().await;
+    for _ in 0..5 {
+        assert_eq!(film.settle(&id).await["state"], "pending");
+        tokio::time::advance(Duration::from_secs(9)).await;
+    }
+    drop(slot);
+    let starting = svc.playback();
+    for _ in 0..5 {
+        assert_eq!(film.settle(&id).await["state"], "pending");
+        tokio::time::advance(Duration::from_secs(9)).await;
+    }
+    drop(starting);
+    // Its turn comes, and the reference turns out to be the one that was off.
+    svc.seed_timeline(&film.src, 0, heard(&speech, 1_700, &SAMPLED));
+    let status = film.settle(&id).await;
+    assert_eq!(status["source"], SOURCE_AUDIO_VAD, "{status}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_soundtrack_that_keeps_being_cut_off_is_given_up_on_one_budget() {
+    let speech = dialogue(59, 900);
+    let late: Vec<_> = speech.iter().map(|t| t + 5_000).collect();
+    let published: Vec<_> = speech.iter().map(|t| t + 12_800).collect();
+    let (url, upstream) = cdn(vec![0; 8 << 20], true).await;
+    let film = Film::new(
+        &url,
+        8 << 20,
+        Some(two_track_index(&late, &late)),
+        &published,
+    )
+    .await;
+    let svc = film.speech();
+    let id = film.lease(0);
+    let hits = || upstream.hits.load(Ordering::SeqCst);
+    let mut left = crate::watch::sample_proxy::LIMIT;
+    for attempt in 1..=3 {
+        let before = hits();
+        // The backoff between tries is part of the wait.
+        while hits() == before {
+            film.poll(&id);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(svc.bytes_left(&film.src, 0) < left, "one budget for all");
+        left = svc.bytes_left(&film.src, 0);
+        svc.preempt();
+        svc.ready(&id).await;
+        let status = film.poll(&id);
+        if attempt < 3 {
+            assert_eq!(status["state"], "pending");
+        } else {
+            // It cannot be heard. The file's own subtitles are the best there is.
+            assert_eq!(status["source"], SOURCE_MKV_CUES, "{status}");
+            assert_eq!(status["offset_ms"], -7_800);
+        }
+    }
+    // Another subtitle on that soundtrack does not start the reading over.
+    let (other, before) = (FILE.replace('a', "d"), hits());
+    let body = srt(&published).into_bytes();
+    let subtitles = &film.state.subtitles;
+    subtitles.seed_file_for_test(&other, "application/x-subrip", body);
+    let mut subs = [online_sub(&other)];
+    svc.search(&film.src, PEER, Some(0), &mut subs);
+    let status = film.settle(subs[0].sync_id.as_deref().unwrap()).await;
+    assert_eq!(status["source"], SOURCE_MKV_CUES, "{status}");
+    assert_eq!(hits(), before);
+
+    // Nor does anything read past what is left.
+    svc.limit_reading(&film.src, 1, 1_000);
+    let status = film.settle(&film.lease(1)).await;
+    assert_eq!(status["source"], SOURCE_MKV_CUES, "{status}");
+    assert_eq!((hits(), svc.bytes_left(&film.src, 1)), (before, 1_000));
+}
+
+/// Two subtitles on one soundtrack: the second is already waiting for it when the first is cut
+/// off for the last time.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_subtitle_waiting_for_a_soundtrack_given_up_on_does_not_read_it_again() {
+    let speech = dialogue(67, 900);
+    let late: Vec<_> = speech.iter().map(|t| t + 5_000).collect();
+    let published: Vec<_> = speech.iter().map(|t| t + 12_800).collect();
+    let (url, upstream) = cdn(vec![0; 8 << 20], true).await;
+    let index = two_track_index(&late, &late);
+    let film = Film::new(&url, 8 << 20, Some(index), &published).await;
+    let svc = film.speech();
+    let other = FILE.replace('a', "d");
+    let body = srt(&published).into_bytes();
+    let subtitles = &film.state.subtitles;
+    subtitles.seed_file_for_test(&other, "application/x-subrip", body);
+    let mut subs = [online_sub(&other)];
+    svc.search(&film.src, PEER, Some(0), &mut subs);
+    let waiting = subs[0].sync_id.clone().unwrap();
+
+    let id = film.lease(0);
+    let hits = || upstream.hits.load(Ordering::SeqCst);
+    for attempt in 1..=3 {
+        let before = hits();
+        while hits() == before {
+            film.poll(&id);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if attempt == 3 {
+            film.poll(&waiting);
+            while svc.attempts(&film.src, 0) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        svc.preempt();
+        svc.ready(&id).await;
+    }
+    let read = hits();
+    let ended = tokio::time::timeout(Duration::from_secs(5), svc.ready(&waiting)).await;
+    assert!(ended.is_ok(), "it is reading the soundtrack a fourth time");
+    assert_eq!(hits(), read);
+    for id in [&id, &waiting] {
+        let status = film.poll(id);
+        assert_eq!(status["source"], SOURCE_MKV_CUES, "{status}");
+        assert_eq!(status["offset_ms"], -7_800);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_interrupted_reading_keeps_the_windows_it_finished() {
+    use std::os::unix::fs::PermissionsExt;
+    let film = Film::unreadable(None, &dialogue(61, 60)).await;
+    let (state, svc) = (&film.state, film.speech());
+    let dir = film.root.path();
+    let (script, log, hang) = (dir.join("ffmpeg"), dir.join("log"), dir.join("hang"));
+    // Hands back silence at once, except that the third run hangs while `hang` exists.
+    let body = format!(
+        "#!/bin/bash\necho \"$*\" >> '{log}'\n\
+         [ -e '{hang}' ] && [ $(wc -l < '{log}') -gt 2 ] && exec sleep 60\n\
+         head -c 400000 /dev/zero\n",
+        log = log.display(),
+        hang = hang.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::write(&hang, "").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    state
+        .watch
+        .set_ffmpeg_for_test(crate::watch::supervisor::FfmpegInfo {
+            path: script,
+            version: String::new(),
+            supports_readrate_initial_burst: false,
+        });
+    let runs = || {
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        let seek = |line: &str| {
+            line.split("-ss ")
+                .nth(1)?
+                .split(' ')
+                .next()
+                .map(str::to_owned)
+        };
+        log.lines().filter_map(seek).collect::<Vec<_>>()
+    };
+    let probe = state.watch.probed("film").unwrap();
+    let reading = sample::Reading::default();
+    let attempt = async |cues: &[(i64, i64)]| {
+        let (stop, slot) = (svc.stop_signal(), svc.slot().await);
+        sample::sample(state, &film.src, &probe, 0, cues, stop, slot, &reading).await
+    };
+    let interrupt = async {
+        while runs().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        svc.preempt();
+    };
+    let (cut, ()) = tokio::join!(attempt(&[]), interrupt);
+    assert!(cut.is_none());
+    assert_eq!(reading.windows(), 2);
+    assert!(!reading.given_up());
+
+    std::fs::remove_file(&hang).unwrap();
+    // Even for a subtitle that would rather have listened elsewhere.
+    let busy: Vec<_> = (0..400).map(|i| (i * 100, i * 100 + 50)).collect();
+    let windows = attempt(&busy).await.expect("the rest of the windows");
+    let runs = runs();
+    assert_eq!((windows.len(), runs.len()), (6, 7));
+    assert_eq!(runs[2], runs[3], "it carries on where it stopped");
+    let starts: std::collections::HashSet<_> = windows.iter().map(|w| w.start).collect();
+    assert_eq!(starts.len(), 6);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_source_closes_before_ffmpeg_is_reaped_and_the_slot_after() {
+    use crate::watch::sample_proxy::{Projection, Reader};
+    use std::os::unix::fs::PermissionsExt;
+    let film = Film::unreadable(None, &dialogue(41, 60)).await;
+    let state = &film.state;
+    // Writes its audio, closes stdout, then lingers until its input is refused.
+    let script = film.root.path().join("ffmpeg");
+    let body = r#"#!/bin/bash
+[ "$1" = hang ] && exec sleep 60
+port=${1#*127.0.0.1:}; port=${port%%/*}
+head -c 1000 /dev/zero
+exec 1>&-
+for _ in $(seq 60); do
+  (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null || exit 0
+  sleep 0.05
+done
+exit 1
+"#;
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    state
+        .watch
+        .set_ffmpeg_for_test(crate::watch::supervisor::FfmpegInfo {
+            path: script,
+            version: String::new(),
+            supports_readrate_initial_burst: false,
+        });
+    let projection = || Projection {
+        reader: Reader::new(&state.watch, &film.src, 1 << 30),
+        prefix: Arc::default(),
+        base: 0,
+    };
+    let slot = film.speech().slot().await;
+    let mut stop = film.speech().stop_signal();
+    let args = |url: &str| vec![url.to_owned()];
+    let pcm = sample::decode(state, projection(), args, 1000, &mut stop, &slot).await;
+    assert_eq!(
+        pcm.map(|p| p.len()),
+        Some(1000),
+        "the grant outlived the audio"
+    );
+
+    // A job cancelled from outside: the child is still there, and so is its hold on the slot.
+    let hang = |_: &str| vec!["hang".to_owned()];
+    {
+        let decode = sample::decode(state, projection(), hang, 1000, &mut stop, &slot);
+        let cut = tokio::time::timeout(Duration::from_millis(300), decode).await;
+        assert!(cut.is_err());
+    }
+    drop(slot);
+    assert!(!film.speech().slot_free());
+    let next = tokio::time::timeout(Duration::from_secs(5), film.speech().slot()).await;
+    assert!(next.is_ok(), "reaped");
+}
+
+#[tokio::test]
+async fn corrected_windows_overlap_whole_and_end_with_the_film() {
+    use crate::preflight::mkv::subblocks::ExtractedSubEvent;
+    let film = Film::unreadable(None, &dialogue(43, 60)).await;
+    let index = two_track_index(&[10_000], &[0, 0]);
+    let cue = |start_ms, end_ms, payload: &str| ExtractedSubEvent {
+        start_ms,
+        end_ms,
+        payload: payload.into(),
+    };
+    // Two signs share their times, and one line crosses both windows' edges.
+    let line = cue(87_000, 95_000, "Across the edge");
+    let sign = cue(70_000, 72_000, "Sign B");
+    let watch = &film.state.watch;
+    watch.seed_sub_window("film", 3, 0, vec![]);
+    let signs = vec![
+        sign.clone(),
+        cue(70_000, 72_000, "Sign A"),
+        sign,
+        line.clone(),
+    ];
+    watch.seed_sub_window("film", 3, 1, signs);
+    watch.seed_sub_window("film", 3, 2, vec![line]);
+    watch.seed_sub_window("film", 3, 3, vec![cue(196_000, 199_000, "The end")]);
+    let vtt = async |from: Option<f64>, seg: Option<u32>| {
+        let view = crate::watch::SubSource {
+            source: &film.src,
+            cue_index: &index,
+        };
+        let model = Some(Model {
+            ratio: 1.,
+            offset_ms: 1_000.,
+        });
+        crate::watch::routes::embedded_window_vtt(
+            &film.state,
+            view,
+            0,
+            Some(200.),
+            0.,
+            from,
+            seg,
+            0,
+            model,
+        )
+        .await
+        .unwrap()
+    };
+    let first = vtt(Some(0.), None).await;
+    assert!(
+        first.contains("NOTE velvet from=0.000 until=90.000 complete=0"),
+        "{first}"
+    );
+    assert_eq!(first.matches("Sign B").count(), 1);
+    let whole = "00:01:28.000 --> 00:01:36.000";
+    let next = vtt(Some(89.), None).await;
+    assert!(
+        first.contains(whole) && next.contains(whole),
+        "{first}\n{next}"
+    );
+    // An HLS segment stands alone, so its cues keep to it.
+    let segment = vtt(None, Some(1)).await;
+    assert!(segment.contains("00:01:28.000 --> 00:01:36.000"));
+    let segment = vtt(None, Some(2)).await;
+    assert!(!segment.contains("Across the edge"), "{segment}");
+
+    assert!(
+        vtt(Some(150.), None)
+            .await
+            .contains("from=150.000 until=200.000 complete=1")
+    );
+    for from in [199.9999, 200., 260.] {
+        let end = vtt(Some(from), None).await;
+        assert!(
+            end.contains("NOTE velvet from=110.000 until=200.000 complete=1"),
+            "{end}"
+        );
+        assert!(end.contains("The end"));
+    }
 }

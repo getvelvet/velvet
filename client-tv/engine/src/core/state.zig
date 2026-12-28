@@ -102,7 +102,7 @@ pub const RailSubRow = union(enum) {
     toggle_other,
     fetch_external,
     switch_source,
-    /// Escape row beneath the active brain-timed external track ("Original timing" / "Time to this file").
+    /// Escape row beneath the active brain-timed track ("Original timing" / "Time to this file").
     sync_timing,
 };
 
@@ -9632,12 +9632,12 @@ pub const AppState = struct {
         return n;
     }
 
-    /// True when `ti` is the active external subtitle the brain timed (sub-sync escape row target).
+    /// True when `ti` is the active subtitle the brain timed (sub-sync escape row target).
     pub fn railTrackHasSyncRow(self: *const AppState, ti: usize) bool {
         if (!self.playback.sync_timing_available or self.playback.text_disabled) return false;
         if (ti >= self.playback.subtitle_tracks.len) return false;
         const t = self.playback.subtitle_tracks[ti];
-        return t.selected and t.external;
+        return t.selected;
     }
 
     pub fn railSubtitleRows(self: *const AppState, buf: *[RAIL_MAX_ROWS]RailSubRow) []const RailSubRow {

@@ -1821,6 +1821,8 @@ mod tests {
         service
             .search_with_hint(
                 &SubtitleSearchRequest {
+                    playback_id: None,
+                    audio_index: None,
                     kind: MediaKind::Series,
                     imdb_id: Some("tt0360486".into()),
                     tmdb_id: None,
@@ -1884,6 +1886,8 @@ mod tests {
         let res = svc
             .search(
                 &SubtitleSearchRequest {
+                    playback_id: None,
+                    audio_index: None,
                     kind: MediaKind::Movie,
                     imdb_id: Some("tt0360486".into()),
                     tmdb_id: None,
@@ -2027,6 +2031,8 @@ mod tests {
 
         let svc = SubtitleService::for_test(base);
         let req_a = SubtitleSearchRequest {
+            playback_id: None,
+            audio_index: None,
             kind: MediaKind::Movie,
             imdb_id: Some("tt0133093".into()),
             tmdb_id: None,
@@ -2139,6 +2145,8 @@ mod tests {
         let empty_res = svc
             .search(
                 &SubtitleSearchRequest {
+                    playback_id: None,
+                    audio_index: None,
                     kind: MediaKind::Movie,
                     imdb_id: Some("tt1111111".into()),
                     tmdb_id: None,
@@ -2159,6 +2167,8 @@ mod tests {
         let err_res = svc
             .search(
                 &SubtitleSearchRequest {
+                    playback_id: None,
+                    audio_index: None,
                     kind: MediaKind::Series,
                     imdb_id: Some("tt2222222".into()),
                     tmdb_id: None,
@@ -2179,6 +2189,8 @@ mod tests {
         let bare_res = svc
             .search(
                 &SubtitleSearchRequest {
+                    playback_id: None,
+                    audio_index: None,
                     kind: MediaKind::Movie,
                     imdb_id: Some("tt3333333".into()),
                     tmdb_id: None,

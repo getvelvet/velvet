@@ -453,6 +453,12 @@ class MainActivity :
 
     /** Sync ids whose poll cycle finished (decided, unknown, or out of tries) for this item. */
     private val subtitleSyncPolled = HashSet<String>()
+
+    /** How often the Brain has refused the timing it reported, by sync id, for this item. */
+    private val subtitleSyncRefusals = HashMap<String, Int>()
+
+    /** The lease the Brain was last asked about: it goes on reading that one's soundtrack. */
+    private var subtitleSyncAsked: String? = null
     private var syncPollId: String? = null
     private var syncPollTries = 0
     private var syncPollGeneration = 0
@@ -6231,25 +6237,103 @@ class MainActivity :
         engine?.setPlaybackTracksJson(json)
     }
 
-    /**
-     * Cue-Clock copy and the rail's timing escape for the ACTIVE external subtitle, and the
-     * status poll that feeds them: started when a synced copy becomes active, cancelled when
-     * the active track changes.
-     */
+    private var onlineAudio: Int? = null
+    private var syncTarget = ""
+    private var embeddedLease: String? = null
+    private var timedPath: String? = null
+    private var loadedVariant: String? = null
+    private var pendingVariant: String? = null
+
+    private fun resetTimingTarget() {
+        cancelSubtitleSyncPoll()
+        playback.clearTimedCaptions()
+        syncTarget = ""
+        embeddedLease = null
+        timedPath = null
+        loadedVariant = null
+        pendingVariant = null
+    }
+
     private fun decorateSubtitleTiming(catalog: TrackCatalog.BuiltCatalog): TrackCatalog.BuiltCatalog {
-        val active = catalog.subtitleTracks.firstOrNull { it.selected && it.external && !catalog.textDisabled }
-        val syncId = active?.let { playback.externalTrack(it.id) }?.syncId
+        val active = catalog.subtitleTracks.firstOrNull { it.selected && !catalog.textDisabled }
+        val audio = playback.selectedAudioOrdinal()
+        val pid = playback.session?.brainPlaybackId
+        val ext = active?.let { playback.externalTrack(it.id) }
+        val target = "$playbackSessionId|$audio|${active?.id}|${ext?.syncId}|${captionSettings.translateForeign}"
+        if (syncTarget != target) {
+            resetTimingTarget()
+            syncTarget = target
+            if (ext != null && pid != null && audio != onlineAudio && audio != null) {
+                // A lease describes one soundtrack. Keep playing the already attached
+                // original while looking up the same subtitle for the new audio.
+                fetchExternalSubtitles(autoActivate = false, refreshTiming = true)
+                return catalog
+            }
+            if (ext != null) {
+                timedPath = android.net.Uri.parse(ext.url.removePrefix(brainUrl)).encodedPath?.takeIf { it.startsWith("/api/v1/subtitles/file/") }
+            } else if (pid != null && active != null && !active.external && !active.forced &&
+                !active.isBitmap && !active.commentary && active.format != "ASS") {
+                val number = playback.subtitleNumber(active.id)
+                brain.subtitleInventory(pid, audio) { result ->
+                    if (isDestroyed || syncTarget != target) return@subtitleInventory
+                    val rows = result.getOrNull()?.optJSONArray("subtitles")?.objects().orEmpty()
+                    val row = SubtitleSync.embeddedRow(rows, number, active.lang) ?: return@subtitleInventory
+                    timedPath = row.str("vtt_url")?.takeIf { it.startsWith("/api/v1/streams/") } ?: return@subtitleInventory
+                    embeddedLease = row.str("sync_id")
+                    lastTrackCatalog?.let(::pushPlaybackTracks)
+                }
+            }
+        }
+        if (ext != null && pid != null && audio != null && audio != onlineAudio) return catalog
+        val syncId = ext?.syncId ?: embeddedLease
         val original = playback.originalSubtitleTiming
         val status = syncId?.let { subtitleSyncStatus[it] }
+        val variant = status?.variant
+        val path = timedPath
+        if (!original && variant != null && pendingVariant != variant && path != null) {
+            pendingVariant = variant
+            playback.useTimedCaptions({ from, done ->
+                brain.timedCaptions(path, variant, from, ext != null && captionSettings.translateForeign) { result ->
+                    done(result)
+                    if (syncTarget == target && SubtitleSync.refusesTiming(result.exceptionOrNull())) askTimingAgain(syncId)
+                }
+            }) { ready ->
+                if (syncTarget == target) {
+                    loadedVariant = if (ready) variant else null
+                    lastTrackCatalog?.let(::pushPlaybackTracks)
+                }
+            }
+        }
         val wantPoll = syncId != null && !original &&
             (status == null || status.state == SubtitleSync.State.PENDING) &&
             syncId !in subtitleSyncPolled
         if (wantPoll) {
             if (syncPollId != syncId) startSubtitleSyncPoll(syncId!!)
-        } else if (syncPollId != null) {
-            cancelSubtitleSyncPoll()
+        } else {
+            if (syncPollId != null) cancelSubtitleSyncPoll()
+            // Nothing left to learn, but the Brain may still be reading the soundtrack that was on
+            // before. Only an undecided lease could make it start on this one, which the original
+            // timing has no use for.
+            val decided = status != null && status.state != SubtitleSync.State.PENDING
+            if (syncId != null && syncId != subtitleSyncAsked && (decided || !original)) {
+                subtitleSyncAsked = syncId
+                brain.fetchSubtitleSync(syncId) {}
+            }
         }
-        return SubtitleSync.decorate(catalog, active?.id, hasLease = syncId != null, status, original)
+        val shown = status?.takeIf { variant == null || loadedVariant == variant || original }
+        return SubtitleSync.decorate(catalog, active?.id, syncId != null, shown, original)
+    }
+
+    /** The timing this lease was last known to have is gone, so what was decided is forgotten too. */
+    private fun askTimingAgain(syncId: String) {
+        playback.clearTimedCaptions()
+        pendingVariant = null
+        loadedVariant = null
+        subtitleSyncStatus -= syncId
+        val refusals = (subtitleSyncRefusals[syncId] ?: 0) + 1
+        subtitleSyncRefusals[syncId] = refusals
+        if (refusals <= SubtitleSync.MAX_REFUSALS) subtitleSyncPolled -= syncId
+        lastTrackCatalog?.let(::pushPlaybackTracks)
     }
 
     private fun startSubtitleSyncPoll(syncId: String) {
@@ -6270,10 +6354,12 @@ class MainActivity :
 
     /** Item boundary: statuses and leases belong to the outgoing play. */
     private fun resetSubtitleSync() {
-        cancelSubtitleSyncPoll()
+        resetTimingTarget()
         releaseTimingSwitchHold()
         subtitleSyncStatus.clear()
         subtitleSyncPolled.clear()
+        subtitleSyncRefusals.clear()
+        subtitleSyncAsked = null
     }
 
     private fun releaseTimingSwitchHold() {
@@ -6300,6 +6386,7 @@ class MainActivity :
         syncPollTries++
         syncPollInFlight = true
         val generation = syncPollGeneration
+        subtitleSyncAsked = syncId
         brain.fetchSubtitleSync(syncId) { result ->
             if (isDestroyed || generation != syncPollGeneration || syncPollId != syncId) return@fetchSubtitleSync
             syncPollInFlight = false
@@ -6310,10 +6397,12 @@ class MainActivity :
             if (decided || unknownLease || syncPollTries >= SubtitleSync.MAX_POLLS) {
                 finishSubtitleSyncPoll(syncId)
             } else {
-                val delay = if (syncPollExpedite) 0L else SubtitleSync.POLL_INTERVAL_MS
+                val delay = if (syncPollExpedite) 0L else SubtitleSync.pollDelayMs(syncPollTries)
                 syncPollExpedite = false
                 main.postDelayed(syncPollTask, delay)
             }
+            val winner = result.getOrNull()?.str("auto_subtitle")
+            if (decided && !winner.isNullOrBlank() && playback.preferRankedSubtitle("ext:$winner")) return@fetchSubtitleSync
             if (decided) lastTrackCatalog?.let(::pushPlaybackTracks)
         }
     }
@@ -6325,8 +6414,8 @@ class MainActivity :
             if (session == null || session !== playback.session) return@post
             val loadedSyncId = playback.externalTrack(catalogId)?.syncId
             val activeSyncId = lastTrackCatalog?.subtitleTracks
-                ?.firstOrNull { it.selected && it.external }
-                ?.let { playback.externalTrack(it.id)?.syncId }
+                ?.firstOrNull { it.selected }
+                ?.let { playback.externalTrack(it.id)?.syncId ?: embeddedLease }
             if (SubtitleSync.reasksAfterLoad(
                     loadedSyncId = loadedSyncId,
                     activeSyncId = activeSyncId,
@@ -6334,6 +6423,7 @@ class MainActivity :
                     pollFinished = loadedSyncId != null && loadedSyncId in subtitleSyncPolled,
                     status = loadedSyncId?.let { subtitleSyncStatus[it] },
                     original = playback.originalSubtitleTiming,
+                    refusals = loadedSyncId?.let { subtitleSyncRefusals[it] } ?: 0,
                 )
             ) {
                 // The poll ran out before this slow sidecar arrived: one fresh cycle, asked now.
@@ -6366,9 +6456,15 @@ class MainActivity :
         } else {
             // An explicit return to the synced copy may poll its lease again.
             subtitleSyncPolled.clear()
+            subtitleSyncRefusals.clear()
         }
-        val activeId = lastTrackCatalog?.subtitleTracks?.firstOrNull { it.selected && it.external }?.id
-        val reattached = playback.setOriginalSubtitleTiming(original)
+        val activeId = lastTrackCatalog?.subtitleTracks?.firstOrNull { it.selected }?.id
+        val lease = activeId?.let { playback.externalTrack(it)?.syncId } ?: embeddedLease
+        val async = embeddedLease != null || subtitleSyncStatus[lease]?.variant != null ||
+            (session.brainPlaybackId != null && subtitleSyncStatus[lease] == null)
+        pendingVariant = null
+        loadedVariant = null
+        val reattached = playback.setOriginalSubtitleTiming(original, reattach = !async)
         lastTrackCatalog?.let(::pushPlaybackTracks)
         if (reattached && activeId != null) {
             timingSwitchHoldId = activeId
@@ -6381,14 +6477,14 @@ class MainActivity :
     private fun subtitleFileKey(session: VelvetPlaybackController.Session): String =
         SubtitleSync.fileKey(session.infoHash, session.fileIdx, session.releaseFilename, session.url)
 
-    private fun fetchExternalSubtitles(autoActivate: Boolean) {
+    private fun fetchExternalSubtitles(autoActivate: Boolean, refreshTiming: Boolean = false) {
         val sess = playback.session ?: return
         val context = sess.context ?: run {
             playback.updateExternalSubtitles(emptyList(), "unavailable", "No catalog metadata for online search")
             return
         }
         val gen = ++externalSubGeneration
-        playback.updateExternalSubtitles(emptyList(), "loading", "Searching online subtitles…")
+        if (!refreshTiming) playback.updateExternalSubtitles(emptyList(), "loading", "Searching online subtitles…")
 
         val localeLang = java.util.Locale.getDefault().language
         val langs = context.subtitleLanguages(captionSettings.language, localeLang)
@@ -6397,6 +6493,9 @@ class MainActivity :
             .distinct()
         val req = context.subtitleSearchRequest(langs, sess.releaseFilename, sess.infoHash, sess.fileIdx)
 
+        sess.brainPlaybackId?.let { req.put("playback_id", it) }
+        val requestedAudio = playback.selectedAudioOrdinal()
+        requestedAudio?.let { req.put("audio_index", it) }
         brain.searchSubtitles(req) { result ->
             if (gen != externalSubGeneration || playback.mode != VelvetPlaybackController.Mode.MEDIA) return@searchSubtitles
             result.onSuccess { json ->
@@ -6418,13 +6517,17 @@ class MainActivity :
                         hashMatch = o.optBoolean("hash_match", false),
                     )
                 }
-                if (list.isEmpty()) {
+                onlineAudio = requestedAudio
+                if (refreshTiming) {
+                    playback.refreshTimingLeases(list)
+                } else if (list.isEmpty()) {
                     playback.updateExternalSubtitles(emptyList(), "empty", "No matching online subtitles found")
                 } else {
                     val msg = "Found ${list.size} online ${if (list.size == 1) "track" else "tracks"}"
                     playback.updateExternalSubtitles(list, "loaded", msg, autoActivate = autoActivate)
                 }
             }.onFailure { err ->
+                if (refreshTiming) return@onFailure
                 Log.w(TAG, "Online subtitle search failed: ${err.message}")
                 playback.updateExternalSubtitles(emptyList(), "error", "Couldn’t reach subtitle service")
             }
@@ -6823,6 +6926,8 @@ class MainActivity :
     /** Orphans per-item work for a source that failed while playback stays on screen. */
     private fun leaveFailedItem() {
         externalSubGeneration++
+        // The player stays in MEDIA while the next source resolves: end the polls here.
+        resetSubtitleSync()
         cancelActiveChapterProbe()
         playbackQueueGeneration++
         playbackOverlaySkipVisible = false

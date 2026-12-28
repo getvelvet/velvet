@@ -826,6 +826,10 @@ pub struct StreamResolveResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleSearchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_index: Option<usize>,
     pub kind: MediaKind,
     #[serde(default)]
     pub imdb_id: Option<String>,

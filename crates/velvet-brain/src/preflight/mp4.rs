@@ -10,6 +10,8 @@
 //! MP4 seekability lives in `stbl`, which the probe does not read, so `cues` is always
 //! `Unknown` here.
 
+pub(crate) mod subtitles;
+
 use super::codec::{self, Bits, Colour, DoviConfig, HdrEvidence, VideoConfig};
 use super::mkv::{names_commentary, names_forced, names_sdh};
 use super::model::{

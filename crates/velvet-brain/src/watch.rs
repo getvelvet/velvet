@@ -34,6 +34,7 @@ pub mod hls;
 pub mod lanes;
 pub mod proxy;
 pub(crate) mod routes;
+pub(crate) mod sample_proxy;
 pub(crate) mod stream;
 pub mod subtitle_text;
 pub mod supervisor;
@@ -139,6 +140,7 @@ pub struct SourceRecord {
     /// The `playback_id` of the play that resolved it.
     pub source_id: String,
     origin: SourceOrigin,
+    pub(crate) sync_lan: Option<IpAddr>,
     pub filename: Option<String>,
     pub size_bytes: Option<u64>,
     pub info_hash: Option<String>,
@@ -215,6 +217,7 @@ impl SourceRecord {
     ) -> Self {
         Self {
             viewer: velvet_db::viewer::current(),
+            sync_lan: None,
             source_id,
             origin,
             filename,
@@ -724,6 +727,8 @@ pub(crate) fn display_ordered_subtitles_with_url(
     chosen
         .into_iter()
         .map(|e| WatchSubtitle {
+            sync_id: None,
+            track_idx: None,
             id: e.id,
             label: e.label.clone(),
             lang: e.lang.clone(),
@@ -872,6 +877,7 @@ pub struct Session {
     pub source: SourceRecord,
     /// Matroska `Cues` index (with subtitle track metadata & block byte offsets), when probed.
     pub(crate) cue_index: Option<Arc<CueIndex>>,
+    tx3g: tokio::sync::OnceCell<Option<Arc<CueIndex>>>,
     plan: Mutex<PlaybackPlan>,
     pub playback_id: String,
     pub meta: SessionMeta,
@@ -1316,7 +1322,7 @@ pub struct ProbedSource {
 }
 
 /// Maximum decoded subtitle events retained per 60 s window cache entry.
-const MAX_SUB_WINDOW_EVENTS: usize = 4_000;
+pub(crate) const MAX_SUB_WINDOW_EVENTS: usize = 4_000;
 /// Maximum decoded payload bytes retained per 60 s window cache entry (2 MiB).
 const MAX_SUB_WINDOW_EVENT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -1558,6 +1564,7 @@ pub struct WatchService {
     start_keys: StartKeysMap,
     next_start_key_id: AtomicU64,
     ffmpeg: tokio::sync::OnceCell<Option<FfmpegInfo>>,
+    pub(crate) speech: crate::subsync::speech::Service,
     permits: Arc<Semaphore>,
     /// Dedicated range-fetch semaphore for embedded MKV subtitles (isolated from preflight & ffmpeg).
     sub_range_permits: Arc<Semaphore>,
@@ -1594,6 +1601,7 @@ impl WatchService {
             start_keys: Arc::new(Mutex::new(HashMap::new())),
             next_start_key_id: AtomicU64::new(1),
             ffmpeg: tokio::sync::OnceCell::new(),
+            speech: Default::default(),
             permits: Arc::new(Semaphore::new(supervisor::MAX_FFMPEG)),
             sub_range_permits: Arc::new(Semaphore::new(MAX_SUB_RANGE_PERMITS)),
             sub_window_cache: Mutex::new(SubWindowCache::default()),
@@ -1627,12 +1635,38 @@ impl WatchService {
             .clone()
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_ffmpeg_for_test(&self, info: FfmpegInfo) {
+        assert!(self.ffmpeg.set(Some(info)).is_ok());
+    }
+    #[cfg(test)]
+    pub(crate) fn seed_sub_window(
+        &self,
+        source_id: &str,
+        track_idx: u32,
+        window_idx: u32,
+        events: Vec<ExtractedSubEvent>,
+    ) {
+        let cell = self.sub_window_cache.lock().unwrap().get_or_insert((
+            source_id.into(),
+            track_idx,
+            window_idx,
+        ));
+        let window = CachedSubWindow {
+            events,
+            complete: true,
+        };
+        assert!(cell.set(Arc::new(window)).is_ok());
+    }
+
     pub(crate) fn direct_subs(&self) -> &Mutex<direct_subs::DirectSubCache> {
         &self.direct_subs
     }
 
     /// Clear cached direct-play subtitle state and source record on stop or supersession.
+    /// The source itself stays for late reports, so sampling it ends here.
     pub fn release_direct_playback(&self, playback_id: &str) {
+        self.speech.stop(playback_id);
         self.direct_subs.lock().unwrap().remove(playback_id);
         self.sub_validators.lock().unwrap().remove(playback_id);
         self.cluster_hdr_cache.lock().unwrap().remove(playback_id);
@@ -1681,16 +1715,21 @@ impl WatchService {
                         self.sub_validator_for(&src.source.source_id),
                     ),
                 };
-                let extracted = extract_window(
-                    range_src,
-                    src.cue_index,
-                    track,
-                    from_ms,
-                    to_ms,
-                    &hdr_cache,
-                    DEFAULT_WINDOW_BYTE_BUDGET,
-                )
-                .await?;
+                let extracted = if track.sub.codec == crate::preflight::model::SubCodec::Tx3g {
+                    crate::preflight::mp4::subtitles::extract(range_src, track, from_ms, to_ms)
+                        .await?
+                } else {
+                    extract_window(
+                        range_src,
+                        src.cue_index,
+                        track,
+                        from_ms,
+                        to_ms,
+                        &hdr_cache,
+                        DEFAULT_WINDOW_BYTE_BUDGET,
+                    )
+                    .await?
+                };
                 let mut total_bytes = 0usize;
                 let mut capped =
                     Vec::with_capacity(extracted.events.len().min(MAX_SUB_WINDOW_EVENTS));
@@ -1787,6 +1826,24 @@ impl WatchService {
         self.allow_private.store(allow, Ordering::Relaxed);
     }
 
+    /// Sampling gives way while a viewer waits on a remux: at once for its first output, and
+    /// for later media once the wait is long enough to be a stall. A remux that keeps ahead of
+    /// its viewer leaves room for both.
+    fn yield_sampling<'a>(
+        &'a self,
+        held: &mut Option<crate::subsync::speech::Priority<'a>>,
+        started: bool,
+        poll_step: u32,
+    ) {
+        if held.is_none() && (!started || poll_step > STALL_POLL_STEPS) {
+            *held = Some(self.speech.playback());
+        }
+    }
+    pub(crate) fn mark_sync_lan(&self, id: &str, peer: Option<IpAddr>) {
+        if let Some(src) = self.sources.lock().unwrap().get_mut(id) {
+            src.sync_lan = peer.map(|p| p.to_canonical());
+        }
+    }
     pub(crate) fn allows_private(&self) -> bool {
         self.allow_private.load(Ordering::Relaxed)
     }
@@ -1940,10 +1997,13 @@ impl WatchService {
     }
 
     pub fn remember_source(&self, mut record: SourceRecord) {
+        let screen = record.owner_device.as_deref();
+        self.speech.registered(&record.source_id, screen);
         let mut sources = self.sources.lock().unwrap();
         sources.retain(|_, s| s.registered.elapsed() < SOURCE_TTL);
         // Enriching a play's source details must not change who started it.
         if let Some(existing) = sources.get(&record.source_id) {
+            record.sync_lan = existing.sync_lan;
             record.viewer.clone_from(&existing.viewer);
             record.owner_device.clone_from(&existing.owner_device);
         }
@@ -2462,6 +2522,7 @@ impl WatchService {
             }),
             source: new.source,
             cue_index: new.cue_index,
+            tx3g: Default::default(),
             playback_id: new.playback_id,
             meta: new.meta,
             owner_principal: new.owner_principal,
@@ -2491,6 +2552,7 @@ impl WatchService {
             loopback_seq: tokio::sync::watch::channel(0).0,
             sub_prewarmed: AtomicBool::new(false),
         });
+        self.speech.begin(&session.playback_id);
         if session.meta.audience.viewer_id().is_none() {
             self.remember_play(&session.playback_id, true, None);
         }
@@ -2530,6 +2592,7 @@ impl WatchService {
     /// generation there. A parked session is unparked. VOD sessions only unpark (their
     /// segments are absolute). Returns whether a generation was stopped.
     pub async fn reposition(&self, session: &Arc<Session>, position_secs: Option<f64>) -> bool {
+        self.speech.begin(&session.playback_id);
         let position = valid_position(position_secs);
         // Under the slot lock, like the park itself: a poll never sees half a move.
         let mut slot = session.slot.lock().await;
@@ -2666,6 +2729,7 @@ impl WatchService {
         let session = self.sessions.lock().unwrap().remove(sid);
         match session {
             Some(session) => {
+                self.speech.stop(&session.playback_id);
                 session.revoke_tickets();
                 session.cancel_relays();
                 // The session's streams are stopping: its hold on an addon
@@ -2869,6 +2933,8 @@ impl WatchService {
         let deadline = Instant::now() + self.startup_deadline(session);
         let mut spawned_gen: Option<u32> = None;
         let mut poll_step: u32 = 0;
+        let mut waiting = None;
+        let mut started;
         loop {
             {
                 let mut slot = lock_slot_until(&session.slot, deadline).await?;
@@ -2934,6 +3000,7 @@ impl WatchService {
                     session.set_paced(false);
                 }
                 let highest = slot.dir.as_deref().and_then(highest_segment);
+                started = highest.is_some();
                 let alive = slot.child.as_mut().is_some_and(|c| !c.exited());
                 let covers = match segment {
                     None => slot.dir.is_some() && alive,
@@ -2981,6 +3048,7 @@ impl WatchService {
                     return Err(WatchError::Timeout);
                 }
             }
+            self.yield_sampling(&mut waiting, started, poll_step);
             let nap =
                 poll_interval(poll_step).min(deadline.saturating_duration_since(Instant::now()));
             poll_step = poll_step.saturating_add(1);
@@ -3039,6 +3107,7 @@ impl WatchService {
         let deadline = Instant::now() + self.startup_deadline(session);
         let mut spawned_gen: Option<u32> = None;
         let mut poll_step: u32 = 0;
+        let mut waiting = None;
         loop {
             {
                 let mut slot = lock_slot_until(&session.slot, deadline).await?;
@@ -3111,6 +3180,7 @@ impl WatchService {
                     return Err(WatchError::Timeout);
                 }
             }
+            self.yield_sampling(&mut waiting, false, poll_step);
             let nap =
                 poll_interval(poll_step).min(deadline.saturating_duration_since(Instant::now()));
             poll_step = poll_step.saturating_add(1);
@@ -3129,6 +3199,7 @@ impl WatchService {
     ) -> Result<PathBuf, WatchError> {
         let deadline = Instant::now() + self.startup_deadline(session);
         let mut poll_step: u32 = 0;
+        let mut waiting = None;
         loop {
             {
                 let mut slot = lock_slot_until(&session.slot, deadline).await?;
@@ -3172,6 +3243,7 @@ impl WatchService {
             if Instant::now() >= deadline {
                 return Err(WatchError::Timeout);
             }
+            self.yield_sampling(&mut waiting, true, poll_step);
             let nap =
                 poll_interval(poll_step).min(deadline.saturating_duration_since(Instant::now()));
             poll_step = poll_step.saturating_add(1);
@@ -3197,6 +3269,7 @@ impl WatchService {
         let Lane::Remux { playlist, .. } = lane else {
             return;
         };
+        self.speech.preempt();
         if self.permits.available_permits() == 0 {
             return;
         }
@@ -3216,10 +3289,16 @@ impl WatchService {
                 return;
             }
             let due = Instant::now() + svc.startup_deadline(&session);
+            // Nobody has asked for this output yet, but it is still a viewer's start.
+            let _priority = svc.speech.playback();
             if prefer_stream {
-                let _ = svc
+                let started = svc
                     .spawn_stream(&session, &mut slot, session.start_secs(), due)
                     .await;
+                drop(slot);
+                if let Ok(pipe) = started {
+                    let _ = pipe.wait_init(due).await;
+                }
             } else {
                 let start_seg = match (playlist, session.segments()) {
                     (PlaylistKind::Vod, Some(segments)) => {
@@ -3228,6 +3307,15 @@ impl WatchService {
                     _ => 0,
                 };
                 let _ = svc.respawn(&session, &mut slot, start_seg, due).await;
+                let dir = slot.dir.clone();
+                drop(slot);
+                while let Some(dir) = &dir
+                    && dir.exists()
+                    && highest_segment(dir).is_none()
+                    && Instant::now() < due
+                {
+                    tokio::time::sleep(poll_interval(u32::MAX)).await;
+                }
             }
         });
     }
@@ -3349,6 +3437,7 @@ impl WatchService {
                 pipe
             }
         };
+        let _priority = self.speech.playback();
         match pipe.wait_init(deadline).await {
             Ok(()) => {
                 if session.revision() != revision || session.is_closed() {
@@ -3394,6 +3483,7 @@ impl WatchService {
         due: Instant,
         allow_fast_probe: bool,
     ) -> Result<Arc<stream::StreamPipe>, WatchError> {
+        let _priority = self.speech.playback();
         let info = self.ffmpeg().await.cloned().ok_or(WatchError::Failed)?;
         let (lane, audio_index, audio_channels) = {
             let plan = session.plan.lock().unwrap();
@@ -3510,6 +3600,7 @@ impl WatchService {
         start: usize,
         due: Instant,
     ) -> Result<(), WatchError> {
+        let _priority = self.speech.playback();
         let info = self.ffmpeg().await.cloned().ok_or(WatchError::Failed)?;
         let (lane, audio_index, audio_channels) = {
             let plan = session.plan.lock().unwrap();
@@ -3606,6 +3697,9 @@ impl WatchService {
         Ok(())
     }
 }
+
+/// [`poll_interval`] steps after which a wait for media (about 0.8 s) counts as a stall.
+const STALL_POLL_STEPS: u32 = 55;
 
 /// Fast adaptive polling interval while waiting for `ffmpeg` to publish its init/segment
 /// file: 5 ms initially for sub-frame reaction time, ramping smoothly to 40 ms so stalls

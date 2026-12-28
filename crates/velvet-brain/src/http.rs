@@ -2171,17 +2171,34 @@ async fn resolve_stream(
 }
 
 async fn search_subtitles(
+    access: Option<Extension<ClientAccess>>,
     State(state): State<Arc<BrainState>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(request): Json<SubtitleSearchRequest>,
 ) -> Result<Json<SubtitleSearchResponse>, ApiError> {
     let peer = direct_lan_sync_peer(&state, connect.as_ref(), &headers);
+    // A play the brain has no source for (direct URLs, a restart, an old play) still finds its
+    // subtitles. They come as published: there is no soundtrack to time them against.
+    let source = request
+        .playback_id
+        .as_deref()
+        .and_then(|pid| state.watch.source(pid));
+    if let Some(src) = &source {
+        crate::watch::direct_subs::authorize_source(access.as_deref(), src)?;
+    }
     let mut response = state
         .search_subtitles_for_peer(request.clone(), peer)
         .await
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
-    if peer.is_some() {
+    if let Some(src) = source {
+        state.watch.speech.search(
+            &src,
+            direct_peer(connect.as_ref(), &headers),
+            request.audio_index,
+            &mut response.subtitles,
+        );
+    } else if request.playback_id.is_none() && peer.is_some() {
         // Leases only against a stream this same peer played.
         state
             .lease_subtitle_sync(&request, &mut response.subtitles, peer)
@@ -2224,6 +2241,8 @@ pub(crate) fn direct_lan_sync_peer(
 
 #[derive(Deserialize)]
 struct SubtitleFileQuery {
+    v: Option<String>,
+    original: Option<u8>,
     /// A Cue-Clock auto-sync lease (`ExternalSubtitle::sync_id`). Query only:
     /// request spans record the path, never the query.
     sync: Option<String>,
@@ -2268,6 +2287,9 @@ async fn subtitle_sync_status(
         return api_error(StatusCode::BAD_REQUEST, "missing subtitle sync id").into_response();
     };
     let peer = direct_peer(connect.as_ref(), &headers);
+    if let Some(status) = state.watch.speech.status(&state, &query.id, peer) {
+        return Json(status).into_response();
+    }
     state
         .subsync
         .status(&query.id, peer)
@@ -2358,7 +2380,7 @@ async fn subtitle_file(
 ) -> Response {
     // A leased (or attempted-lease) URL is per viewer and per play: no reply to it, an error
     // included, is ever cached.
-    let attempted = query.sync.is_some();
+    let attempted = query.sync.is_some() || query.v.is_some();
     let reply = subtitle_file_reply(state, filename, query, connect, headers)
         .await
         .into_response();
@@ -2376,10 +2398,23 @@ async fn subtitle_file_reply(
     // this file, for the same direct LAN peer whose play it was issued against. Another TV
     // (or a forwarded request) presenting a live lease for this file gets a 404; an unknown
     // or expired id still gets the published timing, so a sidecar never fails to load.
-    let attempted = query.sync.is_some();
+    let attempted = query.sync.is_some() || query.v.is_some();
     let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
     let mut lease = None;
-    if let Some(id) = query.sync {
+    let missing = || api_error(StatusCode::NOT_FOUND, "subtitle not found");
+    if let Some(id) = query.sync.as_ref()
+        && state.watch.speech.accepts(id, &filename, peer) == Some(false)
+    {
+        return Err(missing());
+    }
+    if let Some(id) = query.v.as_ref()
+        && state.watch.speech.accepts(id, &filename, peer) != Some(true)
+    {
+        return Err(missing());
+    }
+    if let Some(id) = query.sync
+        && query.original != Some(1)
+    {
         match state.subsync.redemption(&id, &filename, peer) {
             crate::subsync::Redemption::WrongPeer => {
                 return Err(api_error(StatusCode::NOT_FOUND, "subtitle not found"));
@@ -2400,6 +2435,14 @@ async fn subtitle_file_reply(
     else {
         return Err(api_error(StatusCode::NOT_FOUND, "subtitle not found"));
     };
+    let variant = query.v.filter(|_| query.original != Some(1));
+    if let Some(id) = &variant {
+        state
+            .watch
+            .speech
+            .verify_bytes(id, &bytes)
+            .ok_or_else(missing)?;
+    }
     // Merge verified online Forced companion in the published time base BEFORE Cue-Clock so both
     // Full and Forced ride the Full track's single frozen timing model.
     if query.companion.as_deref() == Some("auto")
@@ -2410,6 +2453,17 @@ async fn subtitle_file_reply(
     {
         mime = merged_mime;
         bytes = merged_bytes;
+    }
+    if let Some(id) = variant {
+        bytes = state
+            .watch
+            .speech
+            .retime(&id, &mime, &bytes)
+            .ok_or_else(missing)?;
+        let vtt = crate::watch::subtitle_text::to_webvtt(&bytes, &mime).ok_or_else(missing)?;
+        mime = "text/vtt".into();
+        bytes = vtt.into_bytes();
+        lease = None;
     }
     let bytes = match lease {
         Some(id) => {
@@ -3271,6 +3325,7 @@ async fn play_stream(
                     ));
                 }
             }
+            let sync_lan = direct_lan_sync_peer(&state, connect.as_ref(), &headers);
             let outcome = match play_stream_inner(
                 state.clone(),
                 access,
@@ -3353,6 +3408,7 @@ async fn play_stream(
                     ));
                 }
             };
+            state.watch.mark_sync_lan(&playback_id, sync_lan);
             // A report about this playback can end the relayed play behind it, as
             // it can release a debrid lease.
             if let Some(lease) = addon_lease {
@@ -13175,6 +13231,19 @@ mod tests {
         );
 
         let now = Utc::now();
+        let search = async |playback: &str, token: &str| {
+            let body = json!({"playback_id": playback, "kind": "movie", "languages": ["en"]});
+            let url = format!("{base}/api/v1/subtitles/search");
+            let request = client.post(url).bearer_auth(token).json(&body);
+            request.send().await.unwrap().status()
+        };
+        // Only a play the brain knows can belong to someone else. One it never resolved, or
+        // has forgotten, still finds its subtitles.
+        assert_eq!(search(pid, &tv2).await, StatusCode::FORBIDDEN);
+        assert_eq!(search(pid, &tv1).await, StatusCode::OK);
+        assert_eq!(search("direct-url-play", &tv2).await, StatusCode::OK);
+        assert!(state.watch.speech.authorized(pid));
+
         // Wrong TV sends playback_stopped for victim's playback_id -> superseded; direct_subs untouched.
         let stale: serde_json::Value = client
             .post(format!("{base}/api/v1/progress"))
@@ -13193,6 +13262,7 @@ mod tests {
             .unwrap();
         assert_eq!(stale["applied"], false);
         assert_eq!(stale["reason"], "superseded");
+        assert!(state.watch.speech.authorized(pid));
         // Verify direct_subs cache still holds the entry by removing source and seeing cache hit.
         assert_eq!(
             client
@@ -13222,6 +13292,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(applied["applied"], true);
+        assert!(!state.watch.speech.authorized(pid));
         // Re-fetching /tracks would have to re-init (direct_subs no longer holds the cached entry).
         assert!(
             state

@@ -1597,6 +1597,34 @@ class VelvetBrainClient(
         executeRequest(api, request, toBrain = false, scope = viewer, parse = ::JSONObject, done = done)
     }
 
+    /** The playing file's own subtitles for a soundtrack. Like every timing call, it never moves this client's reachability. */
+    internal fun subtitleInventory(id: String, audio: Int?, done: (Result<JSONObject>) -> Unit) {
+        if (!verified) return done(Result.failure(IOException("Waiting for Brain verification")))
+        val url = apiUrl("streams", id, "tracks")?.newBuilder()?.apply {
+            if (audio != null) addQueryParameter("audio_index", audio.toString())
+        }?.build() ?: return done(Result.failure(IOException("Invalid playback")))
+        val request = Request.Builder().url(url).apply {
+            bearer?.let { header("Authorization", "Bearer $it") }
+        }.build()
+        executeRequest(api, request, toBrain = false, scope = viewer, parse = ::JSONObject, done = done)
+    }
+
+    internal fun timedCaptions(path: String, variant: String, from: Long, companion: Boolean, done: (Result<SpeechCaptions>) -> Unit) {
+        // Only a path of this Brain's: an absolute URL would take the bearer elsewhere.
+        if (!verified || !path.startsWith("/api/v1/") || !SubtitleSync.isValidSyncId(variant)) {
+            return done(Result.failure(IOException("Invalid subtitle lease")))
+        }
+        val url = BrainUrls.resolve(baseUrl, path)?.toHttpUrlOrNull()?.newBuilder()?.apply {
+            addQueryParameter("v", variant)
+            addQueryParameter("from", (from / 1000.0).toString())
+            if (companion) addQueryParameter("companion", "auto")
+        }?.build() ?: return done(Result.failure(IOException("Invalid subtitle path")))
+        val req = Request.Builder().url(url).apply {
+            bearer?.let { header("Authorization", "Bearer $it") }
+        }.build()
+        executeRequest(api, req, toBrain = false, scope = viewer, parse = SpeechCaptions::parse, done = done)
+    }
+
     fun fetchTrailer(ref: MediaRef, done: (Result<JSONObject>) -> Unit) {
         val tmdb = ref.tmdbId ?: return done(Result.failure(IOException("No TMDb id")))
         val url = BrainUrls.resolve(baseUrl, "/api/v1/trailer/${ref.kind}/$tmdb")

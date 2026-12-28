@@ -419,6 +419,15 @@ async fn at_most_two_children_run_brain_wide_and_ending_a_session_frees_its_slot
     rig.service.vod_file(&a, None).await.unwrap();
     rig.service.vod_file(&b, None).await.unwrap();
     assert_eq!(rig.service.running_children().await, 2);
+    // Two remuxes that are keeping up do not stop subtitles from being timed. One that has
+    // produced nothing does, and so does one its viewer has caught up with.
+    assert!(!rig.service.speech.held_back());
+    for (started, polls, yields) in [(true, 10, false), (true, 60, true), (false, 0, true)] {
+        let mut held = None;
+        rig.service.yield_sampling(&mut held, started, polls);
+        assert_eq!(rig.service.speech.held_back(), yields);
+    }
+    assert!(!rig.service.speech.held_back());
     assert_eq!(
         rig.service.vod_file(&c, None).await,
         Err(WatchError::Busy),

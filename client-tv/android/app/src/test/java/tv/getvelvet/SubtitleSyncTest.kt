@@ -10,6 +10,47 @@ import org.junit.Test
 class SubtitleSyncTest {
     private val timed = SubtitleSync.State.TIMED
 
+    private fun row(id: String, number: Int, lang: String?, origin: String = "embedded") = JSONObject()
+        .put("sync_id", id).put("track_idx", number).put("lang", lang).put("origin", origin)
+
+    @Test
+    fun aKnownContainerTrackIsNeverStoodInForByAnotherInItsLanguage() {
+        val rows = listOf(row("lease-for-3", 3, "en"), row("lease-for-4", 4, "ja"), row("lease-online", 5, "en", "external"))
+        assertEquals("lease-for-3", SubtitleSync.embeddedRow(rows, 3, "en")?.str("sync_id"))
+        assertNull("the one English row is another track", SubtitleSync.embeddedRow(rows, 7, "en"))
+        assertNull(SubtitleSync.embeddedRow(rows, 5, "en"))
+        assertEquals("a number needs no language", "lease-for-4", SubtitleSync.embeddedRow(rows, 4, "und")?.str("sync_id"))
+    }
+
+    @Test
+    fun withoutATrackNumberTheLanguageHasToSingleOneOut() {
+        for ((theirs, ours) in listOf("zh" to "zh-Hans", "pt-BR" to "pt", "spa" to "es-419", "eng" to "en")) {
+            val rows = listOf(row("lease-other", 3, "ja"), row("lease-match", 4, theirs))
+            assertEquals(ours, "lease-match", SubtitleSync.embeddedRow(rows, null, ours)?.str("sync_id"))
+        }
+        val english = listOf(row("lease-for-3", 3, "en"), row("lease-for-4", 4, "en-US"))
+        assertNull("two could be meant", SubtitleSync.embeddedRow(english, null, "en"))
+        assertNull(SubtitleSync.embeddedRow(english, null, "und"))
+        assertEquals("lease-for-3", SubtitleSync.embeddedRow(english.take(1), null, "und")?.str("sync_id"))
+    }
+
+    @Test
+    fun anUntaggedTrackOnEitherSideMatchesTheOnlyRowThereIs() {
+        val untagged = listOf(null, "", " ", "und", "UND")
+        for (theirs in untagged) {
+            val only = listOf(row("lease-only", 3, theirs), row("lease-online", 5, "ja", "external"))
+            for (ours in listOf("en", "zh-Hans", "und", "")) {
+                assertEquals("$theirs / $ours", "lease-only", SubtitleSync.embeddedRow(only, null, ours)?.str("sync_id"))
+            }
+            // It could just as well be the English one.
+            assertNull(SubtitleSync.embeddedRow(only + row("lease-for-4", 4, "en"), null, "en"))
+        }
+        for (ours in untagged.filterNotNull()) {
+            assertEquals("lease-for-3", SubtitleSync.embeddedRow(listOf(row("lease-for-3", 3, "en")), null, ours)?.str("sync_id"))
+        }
+        assertNull("another language is no match", SubtitleSync.embeddedRow(listOf(row("lease-for-3", 3, "ja")), null, "en"))
+    }
+
     @Test
     fun offsetCopyUsesOneDecimalAndAnEnDashForNegatives() {
         assertEquals("Timed to this file · +1.4s", SubtitleSync.timingCopy(SubtitleSync.Status(timed, 1400), false))
@@ -31,7 +72,8 @@ class SubtitleSyncTest {
             finished: Boolean = true,
             status: SubtitleSync.Status? = pending,
             original: Boolean = false,
-        ) = SubtitleSync.reasksAfterLoad(loaded, active, polling, finished, status, original)
+            refusals: Int = 0,
+        ) = SubtitleSync.reasksAfterLoad(loaded, active, polling, finished, status, original, refusals)
         assertTrue(reasks())
         assertTrue(reasks(status = null))
         assertFalse("a running poll is only expedited", reasks(polling = "a"))
@@ -40,6 +82,8 @@ class SubtitleSyncTest {
         assertFalse(reasks(loaded = null))
         assertFalse(reasks(original = true))
         assertFalse("already decided", reasks(status = SubtitleSync.Status(timed, 1400)))
+        assertTrue(reasks(status = null, refusals = SubtitleSync.MAX_REFUSALS))
+        assertFalse("refused for good", reasks(status = null, refusals = SubtitleSync.MAX_REFUSALS + 1))
     }
 
     @Test

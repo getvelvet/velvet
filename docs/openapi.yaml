@@ -1317,7 +1317,10 @@ paths:
           in: query
           description: "Playhead in seconds, to prewarm the first subtitle window."
           schema: {type: number}
-        - {name: audio_index, in: query, description: Selected audio track., schema: {type: integer}}
+        - name: audio_index
+          in: query
+          description: "Selected audio track. Ask again when it changes: each `sync_id` belongs to one soundtrack."
+          schema: {type: integer}
         - name: preferred_subtitle_lang
           in: query
           description: Preferred subtitle language.
@@ -1343,21 +1346,31 @@ paths:
       summary: One subtitle track of a direct play as WebVTT
       description: >-
         Take the URL from `subtitles[].vtt_url`. `id` accepts `3` or `3.vtt`. Embedded tracks are served in 60-second
-        windows around `from`.
+        windows around `from`, or 90-second ones with `v`. The `NOTE velvet from=… until=… complete=…` line names the
+        range a window covers. `complete=1` means nothing follows it.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
         - {name: playback_id, in: path, required: true, schema: {type: string}}
         - {name: id, in: path, required: true, schema: {type: string}}
         - {name: from, in: query, description: "Title time in seconds, 0 to 86400.", schema: {type: number}}
+        - name: v
+          in: query
+          description: >-
+            `variant` from `GET /api/v1/subtitles/sync`, for the corrected timing. Only the device that played the
+            file can use it.
+          schema: {type: string}
+        - {$ref: "#/components/parameters/OriginalTiming"}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
       responses:
-        "200": {description: Subtitle cues., content: {text/vtt: {schema: {type: string}}}}
-        "400": {$ref: "#/components/responses/BadRequest", description: "Malformed ID or `from`."}
+        "200":
+          description: "Subtitle cues, sent with `Cache-Control: private, no-store`."
+          content: {text/vtt: {schema: {type: string}}}
+        "400": {$ref: "#/components/responses/BadRequest", description: "Malformed ID, `from` or `original`."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Error", description: "Another device's play."}
-        "404": {$ref: "#/components/responses/Error", description: Unknown play or track.}
+        "404": {$ref: "#/components/responses/Error", description: "Unknown play, track or `v`."}
         "409": {$ref: "#/components/responses/Error", description: "`profile_changed`."}
         "410": {$ref: "#/components/responses/Error", description: "`PLAYBACK_EXPIRED`."}
         "502": {$ref: "#/components/responses/Error", description: The subtitle could not be read.}
@@ -1458,7 +1471,11 @@ paths:
       operationId: searchSubtitles
       tags: [Subtitles]
       summary: Search online and local subtitles
-      description: "Include `info_hash` and `file_idx` of the playing file for exact matches and automatic retiming."
+      description: >-
+        Include `info_hash` and `file_idx` of the playing file for exact matches. Add `playback_id` and `audio_index` so
+        the results can be timed to the soundtrack that is playing. A `playback_id` the Brain no longer knows still
+        finds subtitles, without a `sync_id`. Without one, results may carry a `sync_id` for `sync=` on the file URL
+        instead.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
@@ -1471,7 +1488,9 @@ paths:
           content: {application/json: {schema: {$ref: "#/components/schemas/SubtitleSearchResponse"}}}
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthorized"}
-        "403": {$ref: "#/components/responses/Forbidden"}
+        "403":
+          $ref: "#/components/responses/Forbidden"
+          description: "`playback_id` belongs to another device. Or an untrusted `Host`."
         "409": {$ref: "#/components/responses/ProfileChanged"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
@@ -1483,12 +1502,22 @@ paths:
       tags: [Subtitles]
       summary: Subtitle file
       description: >-
-        Use the `url` from a search result. Add `sync=<sync_id>` for the version retimed to the playing file.
+        Use the `url` from a search result. For the version timed to the playing file, add `v=<variant>` if you searched
+        with a `playback_id`, or `sync=<sync_id>` if you didn't. With either, every reply is
+        `Cache-Control: private, no-store`.
       x-velvet-auth: public
       security: []
       parameters:
         - {name: filename, in: path, required: true, schema: {type: string}}
-        - {name: sync, in: query, description: "`sync_id` from the search result.", schema: {type: string}}
+        - name: v
+          in: query
+          description: "`variant` from `GET /api/v1/subtitles/sync`. Always answers WebVTT."
+          schema: {type: string}
+        - name: sync
+          in: query
+          description: "`sync_id` from a search without a `playback_id`. An expired one gets the published timing."
+          schema: {type: string}
+        - {$ref: "#/components/parameters/OriginalTiming"}
         - name: companion
           in: query
           description: Merge a matching forced track.
@@ -1504,33 +1533,39 @@ paths:
         "403": {$ref: "#/components/responses/UntrustedHost"}
         "404":
           $ref: "#/components/responses/Error"
-          description: "Unknown file, or a `sync` lease issued to another device."
+          description: >-
+            Unknown file, a `v` or `sync` issued to another device, or a `v` that is unknown, has no correction or was
+            made for a file that has since changed.
         "502": {$ref: "#/components/responses/Error", description: The provider failed.}
 
   /api/v1/subtitles/sync:
     get:
       operationId: getSubtitleSync
       tags: [Subtitles]
-      summary: What automatic retiming did
-      description: Only the device the lease was issued to can read it.
+      summary: "Time a subtitle to the playing file, and read the result"
+      description: >-
+        The first request for a `sync_id` from a play or a Watch Here session starts the check. Poll while `state` is
+        `pending`, and keep showing the published timing. Then pass `variant` as `v` on direct play and file URLs, and
+        as `timing` on Watch Here URLs. A `sync_id` from a search without a `playback_id` has no `variant`: fetching the
+        file with `sync=` does the work. Only the device the `sync_id` was issued to can read it.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
         - name: id
           in: query
           required: true
-          description: "`sync_id` from the search result."
+          description: "`sync_id` from a search result, a direct play's tracks or a `WatchSession`."
           schema: {type: string}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
       responses:
         "200":
-          description: Retiming result.
+          description: "Timing result, sent with `Cache-Control: private, no-store`."
           content: {application/json: {schema: {$ref: "#/components/schemas/SubtitleSyncStatus"}}}
         "400": {$ref: "#/components/responses/BadRequest", description: "Missing `id`."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
-        "404": {$ref: "#/components/responses/Error", description: "Unknown lease, or another device's."}
+        "404": {$ref: "#/components/responses/Error", description: "Unknown or expired `sync_id`, or another device's."}
         "409": {$ref: "#/components/responses/ProfileChanged"}
 
   /api/v1/progress:
@@ -2852,6 +2887,13 @@ paths:
           description: "Window start in seconds, for `progressive` tracks."
           schema: {type: number}
         - {name: seg, in: query, description: "HLS subtitle segment, 0 to 479.", schema: {type: integer}}
+        - name: timing
+          in: query
+          description: >-
+            `variant` from `GET /api/v1/subtitles/sync`, for the corrected timing. A playlist passes it on to its
+            segments, and leaves out one it doesn't know.
+          schema: {type: string}
+        - {$ref: "#/components/parameters/OriginalTiming"}
       responses:
         "200":
           description: Cues or playlist.
@@ -2860,7 +2902,9 @@ paths:
         "403": {$ref: "#/components/responses/UntrustedHost"}
         "404":
           $ref: "#/components/responses/WatchError"
-          description: "Unknown session, wrong capability or a stale revision (`v=`)."
+          description: >-
+            Unknown session or track, wrong capability, a stale revision (`v=`), an unknown `timing`, or cues that could
+            not be read.
 
   /api/v1/pins/{work_id}:
     get:
@@ -4252,6 +4296,11 @@ components:
       description: "`1` for a manual source picker."
       schema: {type: string, enum: ["1"]}
     Range: {name: Range, in: header, description: A single byte range., schema: {type: string}}
+    OriginalTiming:
+      name: original
+      in: query
+      description: "`1` for the published timing. Wins over any corrected one asked for."
+      schema: {type: integer, enum: [1]}
   responses:
     Error:
       description: The request failed.
@@ -4894,7 +4943,11 @@ components:
           type: boolean
           default: false
           description: "OpenSubtitles matched the playing file's hash: timed to this exact file."
-        sync_id: {type: string, description: "Fetch `url?sync=<id>` for the retimed version."}
+        sync_id:
+          type: string
+          description: >-
+            Capability for `GET /api/v1/subtitles/sync`. From a search without a `playback_id`, fetch `url?sync=<id>`
+            for the retimed version instead.
     FeedPageResponse:
       type: object
       required: [feed, title, section, page, has_more, items]
@@ -7125,6 +7178,10 @@ components:
         filename: {type: [string, "null"]}
         info_hash: {type: string, description: The playing release.}
         file_idx: {type: integer, format: uint32, minimum: 0}
+        playback_id:
+          type: [string, "null"]
+          description: "From `POST /api/v1/streams/play`. Lets the results be timed to what is playing."
+        audio_index: {type: [integer, "null"], minimum: 0, description: "Audio track being played, from 0."}
     SubtitleSearchResponse:
       type: object
       required: [elapsed_ms, subtitles]
@@ -7135,14 +7192,35 @@ components:
       type: object
       required: [state, source]
       properties:
-        state: {type: string, description: "`pending`, `timed`, `unchanged` or `unavailable`."}
-        source: {type: string}
-        offset_ms: {type: integer, format: int64, description: Shift at the first cue.}
+        state:
+          type: string
+          enum: [pending, timed, unchanged, unavailable]
+          description: >-
+            `pending`: not decided yet, ask again. `timed`: a correction is ready. `unchanged`: the published timing is
+            already right. `unavailable`: nothing could be trusted to correct it.
+        source:
+          type: string
+          enum: [audio_vad, mkv_cues]
+          description: "What it was timed against: speech in the soundtrack, or the file's own subtitles."
+        variant:
+          type: [string, "null"]
+          description: "Capability for the corrected subtitle, once `timed`. Send it as `v`, or `timing` in Watch Here."
+        offset_ms:
+          type: [integer, "null"]
+          format: int64
+          description: "Shift in milliseconds when `timed`: at the start of the title, or at the first cue for `sync=`."
         from_fps_milli:
-          type: integer
+          type: [integer, "null"]
           format: uint32
           minimum: 0
           description: "Original frame rate × 1000, when the rate was converted."
+        ratio_ppm:
+          type: integer
+          format: int64
+          description: Change in speed, in parts per million. 0 is a plain shift.
+        auto_subtitle:
+          type: [string, "null"]
+          description: ID of a subtitle that fits better. Switch to it only if the viewer hasn't picked one.
         reason: {type: string, description: Why nothing was applied.}
     TestLibraryRequest:
       type: object
@@ -7381,6 +7459,12 @@ components:
         role: {$ref: "#/components/schemas/SubtitleRole"}
         detail: {type: string}
         progressive: {type: boolean, default: false, description: "Fetch in windows with `?from=<secs>`."}
+        sync_id:
+          type: string
+          description: >-
+            Capability for `GET /api/v1/subtitles/sync`, for the selected soundtrack. Absent when the subtitle can't be
+            timed or needs no check.
+        track_idx: {type: integer, format: uint32, minimum: 0, description: Track number in the container.}
     WatchedEpisodeRef:
       type: object
       required: [season, episode]

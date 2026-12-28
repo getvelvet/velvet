@@ -53,17 +53,25 @@ pub(crate) fn parse_readrate_initial_burst_support(help_output: &str) -> bool {
     })
 }
 
+/// A `-version`/`-h` probe. It keeps the brain's environment: a build that finds its shared
+/// libraries through the loader path would otherwise look like no `ffmpeg` at all.
+fn probe_command(path: &Path) -> tokio::process::Command {
+    let mut cmd = process::tokio_command(path);
+    cmd.env_remove("FFREPORT")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
 /// Find and probe `ffmpeg` (`VELVET_FFMPEG`, `PATH`, and macOS Homebrew fallbacks). `None` when absent.
 pub async fn probe_ffmpeg() -> Option<FfmpegInfo> {
     let path = crate::tools::find_ffmpeg()?;
     let output = tokio::time::timeout(
         Duration::from_secs(3),
-        process::tokio_command(&path)
+        probe_command(&path)
             .arg("-hide_banner")
             .arg("-version")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -81,13 +89,10 @@ pub async fn probe_ffmpeg() -> Option<FfmpegInfo> {
         .collect();
     let supports_readrate_initial_burst = tokio::time::timeout(
         Duration::from_secs(3),
-        process::tokio_command(&path)
+        probe_command(&path)
             .arg("-hide_banner")
             .arg("-h")
             .arg("long")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -520,6 +525,37 @@ pub async fn spawn_piped(
     ))
 }
 
+/// What an analysis child needs from the brain's environment just to load and open its
+/// loopback socket. Winsock cannot initialize without the Windows directory.
+#[cfg(windows)]
+const SAMPLE_ENV: &[&str] = &["SystemRoot", "WINDIR"];
+#[cfg(target_os = "macos")]
+const SAMPLE_ENV: &[&str] = &["DYLD_LIBRARY_PATH"];
+#[cfg(all(unix, not(target_os = "macos")))]
+const SAMPLE_ENV: &[&str] = &["LD_LIBRARY_PATH"];
+
+fn sample_env(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    SAMPLE_ENV
+        .iter()
+        .filter_map(move |&name| Some((name, var(name)?)))
+}
+
+/// Short-lived, read-only analysis child. No inherited FFREPORT or proxy credentials.
+pub(crate) fn sample_child(info: &FfmpegInfo, argv: &[String]) -> Option<tokio::process::Child> {
+    process::tokio_command(&info.path)
+        .env_clear()
+        .envs(sample_env(|name| std::env::var_os(name)))
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +580,28 @@ mod tests {
             stream_frag_duration_us: 80_000,
             rw_timeout: RW_TIMEOUT,
         }
+    }
+
+    /// The sampling child starts from an empty environment plus only what the platform needs
+    /// to load it and open a socket; the probe keeps everything but `FFREPORT`.
+    #[test]
+    fn analysis_children_keep_the_loader_environment_and_nothing_private() {
+        let kept: Vec<_> = sample_env(|name| Some(format!("value of {name}").into())).collect();
+        let names: Vec<_> = kept.iter().map(|(name, _)| *name).collect();
+        #[cfg(windows)]
+        assert_eq!(names, ["SystemRoot", "WINDIR"]);
+        #[cfg(target_os = "macos")]
+        assert_eq!(names, ["DYLD_LIBRARY_PATH"]);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(names, ["LD_LIBRARY_PATH"]);
+        assert_eq!(kept[0].1, *format!("value of {}", names[0]));
+        assert_eq!(sample_env(|_| None).count(), 0);
+
+        let probe = probe_command(Path::new("ffmpeg"));
+        let env: Vec<_> = probe.as_std().get_envs().collect();
+        assert_eq!(env, [(std::ffi::OsStr::new("FFREPORT"), None)]);
+        #[cfg(unix)]
+        assert!(!format!("{:?}", probe.as_std()).contains("env -i"));
     }
 
     /// A stream the brain relays from an addon gets 25 s a read where every

@@ -47,7 +47,7 @@ pub(crate) const DEFAULT_WINDOW_BYTE_BUDGET: u64 = 8 * 1024 * 1024;
 /// Cap on merged HTTP Range requests per window extraction.
 const MAX_RANGES_PER_WINDOW: usize = 64;
 /// Maximum concurrent range fetches per extraction.
-const MAX_CONCURRENT_FETCHES: usize = 4;
+pub(crate) const MAX_CONCURRENT_FETCHES: usize = 4;
 /// Default duration fallback (ms) when neither `CueDuration` nor `BlockDuration` is present.
 const DEFAULT_CUE_DURATION_MS: u64 = 4_000;
 /// Maximum cue duration (ms) tolerated for a single subtitle event.

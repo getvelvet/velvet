@@ -185,6 +185,8 @@ async fn kitsu_addon_serves_subtitles_and_streams_for_a_title_without_imdb() {
 
     // No IMDb id: OpenSubtitles is skipped, the addon still answers.
     let search = SubtitleSearchRequest {
+        playback_id: None,
+        audio_index: None,
         kind: MediaKind::Anime,
         imdb_id: None,
         tmdb_id: Some(1429),
@@ -535,6 +537,8 @@ async fn a_rotation_mid_download_still_refuses_an_echo_of_the_old_secret() {
     });
     let client = reqwest::Client::new();
     let search = SubtitleSearchRequest {
+        playback_id: None,
+        audio_index: None,
         kind: MediaKind::Anime,
         imdb_id: None,
         tmdb_id: Some(1429),

@@ -10,8 +10,12 @@
   "use strict";
 
   var MAX_CUES_RETAINED = 1500;
+  var KEEP_BEHIND_SECS = 120;
   var MAX_CUE_TEXT_LEN = 512;
   var LOOKAHEAD_SECS = 28.0;
+  // `complete=1` says nothing follows the window. Whether anything precedes it is up to `from`.
+  var END_OF_TITLE = 1e9;
+  var MAX_SWAP_RETRIES = 8;
 
   function parseVttTime(s) {
     var m = String(s || "").trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?/);
@@ -98,6 +102,25 @@
     return merged;
   }
 
+  // What is left of the covered ranges between `from` and `until`.
+  function clipCoveredRanges(ranges, from, until) {
+    var kept = [];
+    for (var i = 0; i < ranges.length; i++) {
+      var lo = Math.max(ranges[i][0], from);
+      var hi = Math.min(ranges[i][1], until);
+      if (hi > lo) kept.push([lo, hi]);
+    }
+    return kept;
+  }
+
+  // The range a window answers for. Without a note it is a whole file; without either it is
+  // no answer at all.
+  function windowRange(parsed) {
+    if (!parsed.meta) return parsed.cues.length ? [0, END_OF_TITLE] : null;
+    var until = parsed.meta.complete ? END_OF_TITLE : parsed.meta.until;
+    return until > parsed.meta.from ? [parsed.meta.from, until] : null;
+  }
+
   function isTimeCovered(ranges, t) {
     for (var i = 0; i < ranges.length; i++) {
       if (t >= ranges[i][0] - 0.1 && t <= ranges[i][1] + 0.1) return true;
@@ -176,6 +199,12 @@
     this.activeTrackId = null; // null = Off; number 0..N = track id
     this.userPinned = false;
     this.useOriginalTiming = false;
+    this.variant = null;
+    // `useOriginalTiming` and `variant` describe the cues on screen. What the viewer asked
+    // for, by track id, outlives them: a new lease or a trip through Off never changes it.
+    this._wantsOriginal = {};
+    this._swap = null; // the timing change still being loaded
+    this._now = 0;
     this.cues = [];
     this.covered = [];
     this.complete = false;
@@ -212,11 +241,15 @@
   CaptionsEngine.prototype.resetForPlayback = function () {
     this._playGen += 1;
     this._trackGen += 1;
+    this._dropSwap();
     this._cancelInFlight();
+    this._wantsOriginal = {};
+    this._now = 0;
     this.tracks = [];
     this.activeTrackId = null;
     this.userPinned = false;
     this.useOriginalTiming = false;
+    this.variant = null;
     this.cues = [];
     this.covered = [];
     this.complete = false;
@@ -290,11 +323,85 @@
     }
   };
 
+  CaptionsEngine.prototype.prefersOriginal = function () {
+    return !!this._wantsOriginal[this.activeTrackId];
+  };
+
+  CaptionsEngine.prototype._dropSwap = function () {
+    var swap = this._swap;
+    if (!swap) return;
+    this._swap = null;
+    clearTimeout(swap.timer);
+    swap.done(false);
+  };
+
+  // Keep the current cues visible until a window that covers the playhead arrives. Resolves true
+  // once it has, however many tries that takes, or false when another choice replaces it.
+  CaptionsEngine.prototype.swapTiming = function (variant, original, t) {
+    var self = this;
+    this._dropSwap();
+    if (!this.getActiveTrack() || !this.fetcher) return Promise.resolve(false);
+    return new Promise(function (resolve) {
+      self._swap = { variant: variant, original: !!original, tries: 0, timer: null, done: resolve };
+      self._trySwap(t);
+    });
+  };
+
+  // One try at the pending swap, at `t`. A seek calls this again for its new position.
+  CaptionsEngine.prototype._trySwap = function (t) {
+    var self = this;
+    var swap = this._swap;
+    var track = this.getActiveTrack();
+    if (!track) {
+      this._dropSwap();
+      return Promise.resolve();
+    }
+    this._now = t;
+    var generation = ++this._trackGen;
+    this._cancelInFlight();
+    clearTimeout(swap.timer);
+    var url = track.vtt_url + (track.vtt_url.indexOf("?") >= 0 ? "&" : "?") +
+      (swap.variant && !swap.original ? "v=" + encodeURIComponent(swap.variant) : "original=1");
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    this._abort = ctrl;
+    var attempt = this.fetcher(url, t, ctrl ? ctrl.signal : undefined).then(function (raw) {
+      if (!/^WEBVTT/.test(raw)) return null;
+      var parsed = parseWebVtt(raw);
+      var range = windowRange(parsed);
+      // An answer for somewhere else would blank the line on screen, and so would one that ends
+      // just before it: no margin here.
+      var covers = range && range[0] <= self._now && self._now < range[1];
+      return covers ? { raw: raw, parsed: parsed } : null;
+    }).catch(function () { return null; }).then(function (loaded) {
+      if (generation !== self._trackGen || self._swap !== swap || self._inFlight !== attempt) return;
+      self._abort = null;
+      self._inFlight = null;
+      if (!loaded) {
+        if (swap.tries >= MAX_SWAP_RETRIES) return; // the next seek asks again
+        swap.timer = setTimeout(function () {
+          if (self._swap === swap) self._trySwap(self._now);
+        }, Math.min(8000, 1000 * Math.pow(2, swap.tries)));
+        swap.tries += 1;
+        return;
+      }
+      self._swap = null;
+      self.cues = [];
+      self.covered = [];
+      self.complete = false;
+      self.variant = swap.variant;
+      self.useOriginalTiming = swap.variant ? swap.original : self.prefersOriginal();
+      self._ingestVtt(loaded.raw, t, loaded.parsed);
+      self.renderAt(self._now);
+      swap.done(true);
+    });
+    this._inFlight = attempt;
+    return attempt;
+  };
+
   CaptionsEngine.prototype.setOriginalTiming = function (useOriginal, currentTimeSecs) {
-    var next = !!useOriginal;
-    if (next === this.useOriginalTiming) return Promise.resolve();
-    this.useOriginalTiming = next;
-    if (this.activeTrackId === null) return Promise.resolve();
+    if (this.activeTrackId !== null) this._wantsOriginal[this.activeTrackId] = !!useOriginal;
+    var variant = this._swap ? this._swap.variant : this.variant;
+    if (variant) return this.swapTiming(variant, !!useOriginal, currentTimeSecs);
     return this.selectTrack(this.activeTrackId, currentTimeSecs, false);
   };
 
@@ -302,7 +409,17 @@
   // Honors auto_subtitle including id === 0 and explicit null, unless user pinned a choice.
   CaptionsEngine.prototype.applyManifest = function (manifest, currentTimeSecs) {
     if (!manifest) return;
+    var previous = this.getActiveTrack();
     this.tracks = Array.isArray(manifest.subtitles) ? manifest.subtitles : [];
+    var active = this.getActiveTrack();
+    if (previous && active && previous.sync_id !== active.sync_id) {
+      // The same track id can acquire a new clock after an audio switch.
+      this._trackGen += 1;
+      this._dropSwap();
+      this._cancelInFlight();
+      if (this.variant && !this.useOriginalTiming) this.swapTiming(null, true, currentTimeSecs);
+      else this.variant = null;
+    }
     if (!this.userPinned) {
       if (this.defaultMode === "off") {
         if (this.activeTrackId !== null) this.selectTrack(null, currentTimeSecs, false);
@@ -331,7 +448,9 @@
 
   CaptionsEngine.prototype.selectTrack = function (trackId, currentTimeSecs, isUserChoice) {
     if (isUserChoice) this.userPinned = true;
+    if (String(this.activeTrackId) !== String(trackId)) this.variant = null;
     this._trackGen += 1;
+    this._dropSwap();
     this._cancelInFlight();
     this.cues = [];
     this.covered = [];
@@ -341,6 +460,7 @@
 
     if (trackId === null || trackId === undefined || trackId === "off") {
       this.activeTrackId = null;
+      this.useOriginalTiming = false;
       return Promise.resolve();
     }
     var numId = typeof trackId === "number" ? trackId : parseInt(String(trackId), 10);
@@ -353,9 +473,11 @@
     }
     if (!found) {
       this.activeTrackId = null;
+      this.useOriginalTiming = false;
       return Promise.resolve();
     }
     this.activeTrackId = found.id;
+    this.useOriginalTiming = this.prefersOriginal();
     return this.poke(typeof currentTimeSecs === "number" ? currentTimeSecs : 0, true);
   };
 
@@ -371,6 +493,9 @@
     var track = this.getActiveTrack();
     if (!track || !this.fetcher) return Promise.resolve();
     var t = Math.max(0, isFinite(currentTimeSecs) ? currentTimeSecs : 0);
+    this._now = t;
+    // The replacement window has to cover where the viewer is now.
+    if (this._swap && force) return this._trySwap(t);
     if (this.complete) return Promise.resolve();
     if (!force && Math.abs(t - this._lastPokeSec) < 0.9) return Promise.resolve();
     this._lastPokeSec = t;
@@ -391,7 +516,9 @@
     var self = this;
 
     var vttUrl = track.vtt_url;
-    if (this.useOriginalTiming && vttUrl) {
+    if (this.variant && !this.useOriginalTiming && vttUrl) {
+      vttUrl += (vttUrl.indexOf("?") >= 0 ? "&" : "?") + "v=" + encodeURIComponent(this.variant);
+    } else if (this.useOriginalTiming && vttUrl) {
       vttUrl += (vttUrl.indexOf("?") >= 0 ? "&" : "?") + "original=1";
     }
 
@@ -413,16 +540,11 @@
     return p;
   };
 
-  CaptionsEngine.prototype._ingestVtt = function (rawVtt, reqFrom) {
-    var parsed = parseWebVtt(rawVtt);
-    if (parsed.meta) {
-      if (parsed.meta.complete) this.complete = true;
-      if (parsed.meta.until > parsed.meta.from) {
-        this.covered = mergeCoveredRanges(this.covered, parsed.meta.from, parsed.meta.until);
-      }
-    } else if (parsed.cues.length > 0) {
-      this.complete = true;
-    }
+  CaptionsEngine.prototype._ingestVtt = function (rawVtt, reqFrom, parsed) {
+    parsed = parsed || parseWebVtt(rawVtt);
+    var range = windowRange(parsed);
+    if (range) this.covered = mergeCoveredRanges(this.covered, range[0], range[1]);
+    this._updateComplete();
     if (!parsed.cues.length) return;
 
     var seen = {};
@@ -437,12 +559,26 @@
     }
     combined.sort(function (a, b) { return a.start - b.start; });
     if (combined.length > MAX_CUES_RETAINED) {
-      var anchor = typeof reqFrom === "number" ? reqFrom : 0;
-      var pruned = combined.filter(function (c) { return c.end >= anchor - 120; });
-      combined = pruned.length > MAX_CUES_RETAINED ? pruned.slice(0, MAX_CUES_RETAINED) : pruned;
+      // Forgetting cues forgets that their time was covered, so a seek there loads them again.
+      var keepFrom = (typeof reqFrom === "number" ? reqFrom : 0) - KEEP_BEHIND_SECS;
+      var keepUntil = END_OF_TITLE;
+      var kept = combined.filter(function (c) { return c.end >= keepFrom; });
+      if (kept.length === combined.length) keepFrom = 0;
+      if (kept.length > MAX_CUES_RETAINED) {
+        keepUntil = kept[MAX_CUES_RETAINED].start;
+        kept = kept.slice(0, MAX_CUES_RETAINED);
+      }
+      combined = kept;
+      this.covered = clipCoveredRanges(this.covered, keepFrom, keepUntil);
+      this._updateComplete();
     }
     this.cues = combined;
     this._lastRenderedKey = "";
+  };
+
+  // Every second of the title is held, so nothing is left to ask for.
+  CaptionsEngine.prototype._updateComplete = function () {
+    this.complete = this.covered.length === 1 && this.covered[0][0] <= 0.5 && this.covered[0][1] >= END_OF_TITLE;
   };
 
   CaptionsEngine.prototype._clearDom = function () {
@@ -458,6 +594,7 @@
   };
 
   CaptionsEngine.prototype.renderAt = function (t) {
+    this._now = t;
     var active = this.activeTrackId === null ? [] : activeCuesAt(this.cues, t);
     var topLines = [];
     var bottomLines = [];

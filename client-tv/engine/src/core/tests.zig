@@ -6967,7 +6967,13 @@ test "Sub-sync: escape row sits beneath the active timed track and toggles origi
     try expectCmd(&app, "{\"cmd\":\"subtitle_timing\",\"original\":false}");
     try std.testing.expect(app.playback_rail.open);
 
-    // Not available (pending / unavailable / embedded track) -> no row.
+    const embedded = try std.mem.replaceOwned(u8, alloc, timed, "\"external\":true", "\"external\":false");
+    defer alloc.free(embedded);
+    try app.setPlaybackTracksJson(embedded);
+    try std.testing.expect(app.railTrackHasSyncRow(1));
+    try std.testing.expect(!app.railTrackHasSyncRow(0));
+
+    // Pending and unavailable tracks have no timing row.
     const untimed = try std.mem.replaceOwned(u8, alloc, timed, "\"available\":true", "\"available\":false");
     defer alloc.free(untimed);
     try app.setPlaybackTracksJson(untimed);

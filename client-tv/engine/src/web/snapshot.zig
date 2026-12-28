@@ -1008,13 +1008,15 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
                             try w.writeAll("{\"kind\":\"track\",\"label\":");
                             try jstr(w, t.label);
                             try w.writeAll(",\"detail\":");
-                            try jstr(w, if (t.selected) "Active" else t.detail);
+                            try jstr(w, if (t.selected and t.detail.len == 0) "Active" else t.detail);
                             try w.writeAll(",\"active\":");
                             try jbool(w, t.selected);
                             try w.writeAll(",\"tucked\":false}");
                         },
                         .sync_timing => {
-                            try w.writeAll("{\"kind\":\"sync_timing\",\"label\":\"Subtitle timing\",\"detail\":");
+                            try w.writeAll("{\"kind\":\"sync_timing\",\"label\":");
+                            try jstr(w, if (s.playback.sync_timing_original) "Time to this file" else "Original timing");
+                            try w.writeAll(",\"detail\":");
                             try jstr(w, if (s.playback.sync_timing_original) "Original timing" else "Timed to this file");
                             try w.writeAll(",\"active\":false,\"tucked\":true}");
                         },

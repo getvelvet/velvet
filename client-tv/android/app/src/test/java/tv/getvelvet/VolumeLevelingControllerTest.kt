@@ -662,6 +662,115 @@ class VolumeLevelingControllerTest {
         assertEquals("no re-prepare for tracks the switch can't change", preparesBefore, playback.prepares)
     }
 
+    private fun timed(text: String) = SpeechCaptions.parse(
+        "WEBVTT\nNOTE velvet from=0.000 until=600.000 complete=1\n\n00:00:01.000 --> 00:00:30.000\n$text\n\n" +
+            "00:00:31.000 --> 00:00:40.000\nSecond line\n",
+    )
+
+    private fun idle(ms: Long) = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        .idleFor(ms, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+    @Test
+    fun timedCaptionsArePaintedOnlyWhenTheLineChanges() {
+        val playback = PlaybackFixture()
+        playback.load()
+        playback.events(Player.STATE_READY)
+        playback.playWhenReady = true
+        playback.positionMs = 5_000
+        playback.controller.useTimedCaptions({ _, done -> done(Result.success(timed("First line"))) }) {}
+        idle(100)
+        assertEquals(listOf("First line"), playback.visibleCueTexts())
+        val history = playback.mergerHistory()
+
+        // Anything painted from here on would replace this marker.
+        playback.view.setCues(listOf(Cue.Builder().setText("untouched").build()))
+        repeat(100) {
+            playback.positionMs += 30
+            idle(30)
+        }
+        assertEquals(listOf("untouched"), playback.visibleCueTexts())
+        assertEquals(history, playback.mergerHistory())
+
+        playback.positionMs = 32_000
+        idle(100)
+        assertEquals(listOf("Second line"), playback.visibleCueTexts())
+        playback.positionMs = 41_000
+        idle(100)
+        assertEquals(emptyList<String>(), playback.visibleCueTexts())
+        // A translation that arrives in the gap still shows.
+        val sign = Cue.Builder().setText("Exit").build()
+        playback.paint(DualCueSnapshot(emptyList(), listOf(sign), null, null, 41_000_000L))
+        idle(100)
+        assertEquals(listOf("Exit"), playback.visibleCueTexts())
+
+        playback.controller.clearTimedCaptions()
+        playback.positionMs = 5_000
+        playback.controller.useTimedCaptions({ _, done -> done(Result.success(timed("First line"))) }) {}
+        idle(100)
+        assertEquals("a fresh start paints again", listOf("First line"), playback.visibleCueTexts())
+    }
+
+    @Test
+    fun aFallbackOrStopEndsTheTimedCaptionsOfTheOldStream() {
+        for (end in listOf<(VelvetPlaybackController) -> Unit>({ it.holdMediaForFallback() }, { it.stop() })) {
+            val playback = PlaybackFixture()
+            playback.load()
+            playback.positionMs = 5_000
+            var loads = 0
+            val states = ArrayList<Boolean>()
+            playback.controller.useTimedCaptions({ _, done -> loads++; done(Result.success(timed("Old stream"))) }) { states += it }
+            idle(200)
+            assertEquals(listOf("Old stream"), playback.visibleCueTexts())
+            end(playback.controller)
+            assertEquals(emptyList<String>(), playback.visibleCueTexts())
+            playback.load("next")
+            playback.positionMs = 5_000
+            idle(1_000)
+            assertEquals(emptyList<String>(), playback.visibleCueTexts())
+            assertEquals(1, loads)
+            assertEquals(listOf(true), states)
+        }
+    }
+
+    @Test
+    fun theRankedSubtitleStaysThroughTrackUpdatesUntilTheSoundtrackOrTheViewerChanges() {
+        val playback = PlaybackFixture()
+        playback.load()
+        val audio = listOf("en", "fr").map {
+            TrackGroup("a-$it", Format.Builder().setId("a-$it").setLanguage(it).setSampleMimeType(MimeTypes.AUDIO_AAC).build())
+        }
+        val first = subtitleGroup("ext:first")
+        val ranked = subtitleGroup("ext:ranked")
+        fun deliver(soundtrack: Int?, text: TrackGroup? = null) = playback.deliverTracksWithSelected(
+            audio[0] to (soundtrack == 0), audio[1] to (soundtrack == 1), first to (text === first), ranked to (text === ranked),
+        )
+        fun chosen() = playback.parameters.overrides.keys.filter { it.type == C.TRACK_TYPE_TEXT }
+        playback.setExternal(listOf(externalTrack("first", "en", "English"), externalTrack("ranked", "en", "English")), "ext:first")
+        deliver(0)
+        assertEquals(listOf(first), chosen())
+
+        assertTrue(playback.controller.preferRankedSubtitle("ext:ranked"))
+        assertEquals(listOf(ranked), chosen())
+        deliver(0, ranked)
+        assertEquals("the default never undoes it", listOf(ranked), chosen())
+        // Tracks come back with nothing selected after a re-prepare.
+        deliver(null)
+        deliver(0, first)
+        assertEquals(listOf(ranked), chosen())
+
+        // It was ranked against the other soundtrack.
+        deliver(1, ranked)
+        assertEquals(listOf(first), chosen())
+        deliver(0, first)
+        assertEquals("and is not remembered past it", listOf(first), chosen())
+
+        assertTrue(playback.controller.preferRankedSubtitle("ext:ranked"))
+        playback.controller.selectSubtitle("ext:first")
+        deliver(0, first)
+        assertEquals(listOf(first), chosen())
+        assertFalse("a choice by hand is final", playback.controller.preferRankedSubtitle("ext:ranked"))
+    }
+
     private class PlaybackFixture {
         var item: MediaItem? = null
         var positionMs = 0L
@@ -778,6 +887,13 @@ class VolumeLevelingControllerTest {
                 .apply { isAccessible = true }
                 .invoke(controller, snapshot)
         }
+
+        val view get() = field("subtitles").get(controller) as VelvetSubtitleView
+
+        fun mergerHistory(): Int = ForcedOverlayMerger::class.java.getDeclaredField("recentPrimary")
+            .apply { isAccessible = true }
+            .get(field("overlayMerger").get(controller))
+            .let { (it as Collection<*>).size }
 
         @Suppress("UNCHECKED_CAST")
         fun visibleCueTexts(): List<String> {

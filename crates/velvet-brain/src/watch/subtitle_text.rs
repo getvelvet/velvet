@@ -1081,7 +1081,7 @@ pub(crate) fn embedded_events_to_vtt(
                     cues.push(cue);
                 }
             }
-            SubCodec::Srt | SubCodec::Webvtt => {
+            SubCodec::Srt | SubCodec::Webvtt | SubCodec::Tx3g => {
                 let normalized = ev.payload.replace("\r\n", "\n").replace('\r', "\n");
                 let (cleaned, align, is_sign) = clean_srt_vtt_line(&normalized);
                 if !cleaned.trim().is_empty() {

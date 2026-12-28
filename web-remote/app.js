@@ -65,13 +65,18 @@
     rotate: 0,
     subId: -1,
     subTouched: false, // the viewer chose subtitles by hand: never auto-pick over that
+    subtitleClock: null, // timing of the active subtitle for the current soundtrack
+    subOriginal: new Set(), // `sid|id` of subtitles the viewer wants as published
     subAuto: false, // the preferred-language pick already ran for this session (legacy Brain fallback)
     subTrack: null, // single reusable script-owned TextTrack for flicker-free windowed cues
     subState: {
       gen: 0,
       sid: "",
       subId: -1,
-      url: "",
+      url: "", // the timing on screen; `wanted` is the one being loaded
+      wanted: "",
+      request: "",
+      offset: 0,
       progressive: false,
       cuesByKey: new Map(),
       covered: [],
@@ -18143,6 +18148,8 @@
     watch.subBlobUrl = null;
   }
 
+  const END_OF_TITLE = 1e9;
+
   function mergeCoveredRanges(ranges, from, until) {
     if (!Number.isFinite(from) || !Number.isFinite(until) || until <= from) return ranges;
     const next = [...ranges, [from, until]].sort((a, b) => a[0] - b[0]);
@@ -18187,9 +18194,11 @@
 
   function resetScriptSubState() {
     watch.subState.gen += 1;
+    watch.subtitleClock = null;
     watch.subState.sid = "";
     watch.subState.subId = -1;
     watch.subState.url = "";
+    watch.subState.wanted = "";
     watch.subState.progressive = false;
     watch.subState.cuesByKey = new Map();
     watch.subState.covered = [];
@@ -18225,6 +18234,7 @@
     const track = watch.subTrack;
     if (!track || watch.subState.subId < 0) return;
     const offset = watchOffset();
+    watch.subState.offset = offset;
     const list = track.cues ? Array.from(track.cues) : [];
     for (const cue of list) {
       try { track.removeCue(cue); } catch { /* ignore */ }
@@ -18239,10 +18249,28 @@
     track.mode = watch.subId >= 0 ? "showing" : "disabled";
   }
 
+  /** The subtitle and timing a URL asks for, without the media revision and session token. */
+  function subtitleKey(raw) {
+    const url = new URL(raw, location.href);
+    url.searchParams.delete("v");
+    url.searchParams.delete("c");
+    return url.pathname + url.search;
+  }
+
+  /** The cues on screen now have the timing last asked for. */
+  function settleClock(sub) {
+    const clock = watch.subtitleClock;
+    if (!clock?.variant || clock.id !== sub.sync_id || clock.original === clock.nextOriginal) return;
+    clock.original = clock.nextOriginal;
+    renderSubsSheet();
+  }
+
   async function fetchSubtitleWindow(session, sub, fromSecs, { swap = false, gen } = {}) {
     const st = watch.subState;
     if (st.gen !== gen || watch.session?.sid !== session.sid || watch.subId !== sub.id) return;
     st.inflight = true;
+    st.request = sub.vtt_url;
+    const key = subtitleKey(sub.vtt_url);
     const sep = sub.vtt_url.includes("?") ? "&" : "?";
     const reqUrl = new URL(`${sub.vtt_url}${sep}from=${Math.max(0, fromSecs).toFixed(3)}`, location.href).href;
     const prevMaxUntil = st.covered.length ? st.covered[st.covered.length - 1][1] : -1;
@@ -18255,12 +18283,21 @@
       if (!track) return;
       const parsed = parseWebVtt(raw);
       if (swap) {
+        // The cues on screen are only given up for ones that cover the same moment. One that ends
+        // just before it does not: no margin here.
+        const { from, until, complete } = parsed.note || (parsed.cues.length ? { from: 0, until: END_OF_TITLE } : {});
+        const at = Math.max(0, titleTime());
+        if (!(from <= at && at < (complete ? END_OF_TITLE : until))) throw new Error("no captions here yet");
+      }
+      st.url = key;
+      if (swap) {
         clearScriptCues();
         st.cuesByKey = new Map();
         st.covered = [];
         st.complete = false;
       }
       const offset = watchOffset();
+      st.offset = offset;
       for (const c of parsed.cues) {
         const key = `${c.start.toFixed(3)}|${c.end.toFixed(3)}|${c.text}`;
         if (st.cuesByKey.has(key)) continue;
@@ -18273,8 +18310,10 @@
         }
       }
       if (parsed.note) {
-        st.covered = mergeCoveredRanges(st.covered, parsed.note.from, parsed.note.until);
-        st.complete = Boolean(parsed.note.complete);
+        // `complete` means nothing follows the window. What precedes it may still be missing.
+        const until = parsed.note.complete ? END_OF_TITLE : parsed.note.until;
+        st.covered = mergeCoveredRanges(st.covered, parsed.note.from, until);
+        st.complete = st.covered.length === 1 && st.covered[0][0] <= 0.5 && st.covered[0][1] >= END_OF_TITLE;
         const newMaxUntil = st.covered.length ? st.covered[st.covered.length - 1][1] : -1;
         if (!st.complete && newMaxUntil <= prevMaxUntil && !swap) {
           st.backoffMs = st.backoffMs ? Math.min(8000, st.backoffMs * 2) : 2000;
@@ -18287,6 +18326,7 @@
         st.complete = !sub.progressive;
       }
       track.mode = watch.subId === sub.id ? "showing" : "disabled";
+      settleClock(sub);
     } catch {
       if (st.gen === gen) {
         st.backoffMs = st.backoffMs ? Math.min(8000, st.backoffMs * 2) : 2000;
@@ -18300,8 +18340,15 @@
   function pokeSubtitles({ sought = false } = {}) {
     const session = watch.session;
     const st = watch.subState;
-    if (!session || st.subId < 0 || !st.progressive || st.complete || st.inflight) return;
+    if (!session || st.subId < 0 || st.inflight) return;
+    const swapping = st.url !== st.wanted;
+    if (!swapping && (!st.progressive || st.complete)) return;
     if (!sought && Date.now() < st.retryAt) return;
+    if (swapping) {
+      // The last try failed. The old cues stay up until this one lands.
+      addSubtitleTracks(session);
+      return;
+    }
     const sub = (session.subtitles || []).find((s) => s.id === st.subId);
     if (!sub) return;
     const pos = Math.max(0, titleTime());
@@ -18313,8 +18360,67 @@
     }
   }
 
+  function applyTiming(session, sub, original) {
+    const clock = watch.subtitleClock;
+    if (!clock?.variant || clock.id !== sub.sync_id) return;
+    const url = new URL(sub.vtt_url, location.href);
+    url.searchParams.delete("original");
+    url.searchParams.delete("timing");
+    if (original) url.searchParams.set("original", "1");
+    else url.searchParams.set("timing", clock.variant);
+    clock.nextOriginal = original;
+    sub.vtt_url = url.pathname + url.search;
+    addSubtitleTracks(session);
+  }
+
+  function pollSubtitleTiming(session, sub) {
+    const id = sub?.sync_id;
+    if (!id) { watch.subtitleClock = null; return; }
+    const original = watch.subOriginal.has(`${session.sid}|${sub.id}`);
+    const prev = watch.subtitleClock;
+    if (prev?.sid === session.sid && prev.id === id && prev.audio === session.audio_index) {
+      if (prev.variant) {
+        const url = new URL(sub.vtt_url, location.href);
+        url.searchParams.set(prev.nextOriginal ? "original" : "timing", prev.nextOriginal ? "1" : prev.variant);
+        sub.vtt_url = url.pathname + url.search;
+      }
+      return;
+    }
+    const clock = watch.subtitleClock = { sid: session.sid, id, audio: session.audio_index };
+    if (original) {
+      const url = new URL(sub.vtt_url, location.href);
+      url.searchParams.set("original", "1");
+      sub.vtt_url = url.pathname + url.search;
+    }
+    const live = () => watch.subtitleClock === clock && watch.session?.sid === session.sid &&
+      watch.session.audio_index === clock.audio && watch.subId === sub.id;
+    async function poll(left) {
+      if (!live()) return;
+      try {
+        const info = await apiJson("/api/v1/subtitles/sync?id=" + encodeURIComponent(id), { includeSetupToken: false });
+        if (!live()) return;
+        if (info.state === "pending" && left > 1) {
+          // A busy Brain keeps the question open, so ask on, but rarely.
+          setTimeout(() => poll(left - 1), left > 18 ? 1000 : 10000);
+          return;
+        }
+        const active = watch.session.subtitles.find((s) => s.id === sub.id);
+        if (!active || active.sync_id !== id) return;
+        if (!watch.subTouched && info.auto_subtitle != null && watch.session.subtitles.some((s) => s.id === Number(info.auto_subtitle))) {
+          watch.session.auto_subtitle = Number(info.auto_subtitle);
+          if (autoPickSubtitle(watch.session)) { addSubtitleTracks(watch.session); renderWatch(); return; }
+        }
+        if (info.state !== "timed" || !info.variant) return;
+        clock.variant = info.variant;
+        applyTiming(watch.session, active, watch.subOriginal.has(`${session.sid}|${sub.id}`));
+      } catch { /* The published track stays playable. */ }
+    }
+    poll(40);
+  }
+
   function addSubtitleTracks(session) {
     const active = (session?.subtitles || []).find((s) => s.id === watch.subId) || null;
+    pollSubtitleTiming(session, active);
     if (canUseScriptTextTrack()) {
       // Remove any legacy <track> elements once script-owned TextTrack is active.
       if (watch.activeTrackEl) {
@@ -18332,12 +18438,23 @@
         return;
       }
       const st = watch.subState;
-      const sameTrack = st.sid === session.sid && st.subId === active.id;
-      if (sameTrack) {
-        // Offset or URL revision changed on the same subtitle track: rebase in-place without refetching.
-        st.url = active.vtt_url;
+      const wanted = subtitleKey(active.vtt_url);
+      const known = st.sid === session.sid && st.subId === active.id;
+      // Whatever is on screen moves with the player's clock at once, loaded anew or not.
+      if (st.sid === session.sid && st.offset !== watchOffset()) rebaseScriptSubtitles();
+      // A load under an old media revision is refused, so only an identical one is waited for.
+      if (known && (st.url === wanted || (st.inflight && st.request === active.vtt_url))) {
+        if (st.url === wanted) {
+          // Going back to the timing on screen: drop a change that has not landed.
+          if (st.wanted !== wanted) {
+            st.gen += 1;
+            st.inflight = false;
+          }
+          st.wanted = wanted;
+          rebaseScriptSubtitles();
+          settleClock(active);
+        }
         st.progressive = Boolean(active.progressive);
-        rebaseScriptSubtitles();
         applySubs();
         return;
       }
@@ -18345,13 +18462,16 @@
       const swap = st.subId >= 0 && st.sid === session.sid;
       st.gen += 1;
       const gen = st.gen;
+      if (!known || st.wanted !== wanted) {
+        st.backoffMs = 0;
+        st.retryAt = 0;
+      }
+      if (!known) st.url = "";
       st.sid = session.sid;
       st.subId = active.id;
-      st.url = active.vtt_url;
+      st.wanted = wanted;
       st.progressive = Boolean(active.progressive);
       st.inflight = false;
-      st.backoffMs = 0;
-      st.retryAt = 0;
       if (!swap) {
         st.cuesByKey = new Map();
         st.covered = [];
@@ -18874,6 +18994,7 @@
     watch.subId = -1;
     watch.activeTrackEl = null;
     watch.subTouched = false;
+    watch.subOriginal.clear();
     watch.subAuto = false;
     resetScriptSubState();
     watch.audioBusy = false;
@@ -19323,6 +19444,7 @@
               break;
             }
             watch.session = mergeSession(watch.session, next);
+            if (watch.subState.offset !== watchOffset()) rebaseScriptSubtitles();
             watch.mutResumeTarget = item.at;
             watch.pendingSeek = Math.max(0, item.at - watchOffset());
             lastAttach = { at: item.at, recoveryUsed: item.recoveryUsed };
@@ -19475,6 +19597,21 @@
         onPick: () => chooseSubtitle(sub.id),
       })),
     ];
+    const clock = watch.subtitleClock;
+    const idx = subs.findIndex((sub) => sub.id === watch.subId && sub.sync_id === clock?.id);
+    if (idx >= 0 && typeof clock?.original === "boolean") {
+      rows.splice(idx + 2, 0, watchOption({
+        label: clock.original ? "Time to this file" : "Original timing",
+        checked: false,
+        detail: clock.original ? "Original timing" : "Timed to this file",
+        onPick: () => {
+          const key = `${watch.session.sid}|${subs[idx].id}`;
+          if (clock.original) watch.subOriginal.delete(key);
+          else watch.subOriginal.add(key);
+          applyTiming(watch.session, subs[idx], !clock.original);
+        },
+      }));
+    }
     $("watch-subs-list").replaceChildren(...rows);
   }
 

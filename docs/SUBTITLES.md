@@ -54,7 +54,7 @@ Captions never collide with the playback scrub bar, Projectionist Rail, or modal
 - **Resting (`CaptionSafeRect.RESTING`):** `[0, 96, 1920, 980]` (or `1012` Low / `936` Raised) — captions sit comfortably above the bottom overscan margin.
 - **OSD open (`CaptionSafeRect.OSD_OPEN`):** `[0, 196, 1920, 868]` — when the playback HUD opens, the engine sends `caption_safe_rect` and `VelvetSubtitleView` smoothly animates captions upward above the transport bar (or snaps immediately when **Reduced motion** is enabled). The OSD control row is ordered `Pause | Subtitles <live> | Audio <live> | Sources | Stop` and hydrates live track labels from Media3 via `nativeSetPlaybackTracksJson`.
 - **The Projectionist Rail (right-edge `600 px` slide-over):** Pressing **Up** on bare video or **OK** on the OSD `Subtitles` / `Audio` pills opens the right-edge Smoked Espresso rail (`Subtitles` · `Audio` · `Style`), leaving the left 69% of the movie completely undimmed while `caption_safe_rect` reflows live subtitles into `[48, 96, 1280, restingBottom]` so tracks and appearance settings can be auditioned in real time. **Left / Right** step directly between `Subtitles`, `Audio`, and `Style` (`Left` from `Subtitles` closes the rail). `Off` is pinned at row 0 (auto-closes on OK); preferred-language tracks sit immediately beneath it; other languages tuck behind an expandable row (auto-expanded when no preferred-language track exists, alongside **Search online subtitles** and **Switch video source…**).
-- **Timing escape row:** Directly beneath the active online track that Cue-Clock timed (see below), the Subtitles view shows one action row: `Original timing` · `As the subtitle was published` when the shift is on, `Time to this file` · `Match this file's own subtitles` when it is off. OK flips it in place (the rail stays open) and the track detail reads `Timed to this file · +1.4s`, `Timed to this file · from 25 fps` or `Original timing`.
+- **Timing** appears below the selected track once Velvet has loaded a correction. Choose `Original timing` to restore the published cue times. Choose `Time to this file` to restore the correction without closing the rail.
 - **Modal overlays (e.g. Source Picker) and House Lights:** When `hidden = true`, captions fade out cleanly behind the overlay and return when it closes. House Lights (the paused plate after 25 s idle) hides them the same way, with a dedicated `caption_safe_rect` reason.
 
 ## When Subtitle Styling Cannot Take Over
@@ -72,13 +72,29 @@ Projection Glass styles selectable text cues rendered by Velvet (`SRT`, `ASS`/`S
 - **Automatic fallback & on-demand search:** When a stream has zero supported embedded tracks in the viewer's preferred language, Android automatically fetches online sidecar subtitles from Brain and attaches them via `MediaItem.SubtitleConfiguration` while preserving playback position and audio selection. Viewers can also trigger **Search online subtitles** from the Projectionist Rail at any time.
 - **Language-aware ranking:** Stremio scrapers preserve language markers from multi-line descriptions and `velvet-brain` penalizes explicitly foreign-only encodes (`-650`) when the viewer prefers another language, preventing Optical S/PDIF audio scoring from preferring Chinese-only encodes over Western English releases.
 
-## Cue-Clock Auto-Sync
+## Automatic timing
 
-An online subtitle that OpenSubtitles did not hash-match was timed against *some* release, not necessarily the one playing. Cue-Clock re-times it against the playing Matroska file's own subtitle index before Media3 ever sees it, so a WEB-DL subtitle on a Blu-ray remux (or a 25 fps PAL subtitle on a 23.976 fps film) lands on the right frames.
+Playback starts with the published captions. Brain first tries Cue-Clock for online subtitles, using the playing MKV’s dialogue index. Speech-Clock can check an online subtitle against the soundtrack when that index is missing or unusable. It also checks selected embedded SRT, WebVTT and MP4 `tx3g` tracks. Bitmap and styled ASS tracks keep their embedded timing.
+
+### Speech-Clock
+
+Brain samples five or six 10–25 second windows spread across the film. It favors dialogue, compares the center channel with the front speakers on surround mixes, and falls back to vocal-band activity for stereo or a silent center. It compares 20 ms intervals across the seven frame-rate ratios below. A correction needs a distinct match in at least three quarters, including the first and last. Embedded repairs require a consistent shift over 250 ms or confirmed rate drift. Automatic selection can compare up to three matching-language OpenSubtitles cuts until you pick a track yourself.
+
+The selected track’s `sync_id` starts a check on the first authenticated status request. While the state is `pending`, the original stays visible. A `timed` response identifies the corrected WebVTT variant. Direct players request `?v=<variant>`. Watch Here uses `timing=<variant>` alongside its media revision. Use `original=1` for published times. Android draws corrected cues at the current player position. LG webOS, Samsung Tizen and Watch Here swap caption windows once the replacement loads. [API.md](API.md#subtitles) documents the endpoints.
+
+Brain sends FFmpeg a temporary loopback address and keeps audio in memory. Each attempt has an 18 second deadline, and all attempts at the same soundtrack share one 192 MiB read limit. An interrupted attempt keeps the windows it finished. Direct HTTP playback requires the same LAN peer that started the stream, and sampling ends when that play stops, is taken over or moves to another soundtrack. Missing FFmpeg, failed seeks, sparse speech and ambiguous cuts all leave the original in place.
+
+Only those cases answer `unavailable`. While a Watch Here remux is starting or has stalled, playback is rebuffering, or another play has the decoder, the state stays `pending` and a later status request tries again. After three attempts are cut off mid-read, Brain stops trying that soundtrack and settles for Cue-Clock where it can. Waiting for a turn never counts. A decision keeps its `sync_id` for the lease's six hours.
+
+When Cue-Clock would move an online subtitle, Speech-Clock checks it against the soundtrack and wins a clear disagreement. If a check shows that an embedded track is itself off, that track stops being a Cue-Clock reference and anything already timed against it is decided again.
+
+A corrected window ends with `complete=1` when nothing follows it. That says nothing about earlier cues, so clients still load those after a seek back.
+
+### Cue-Clock and legacy clients
 
 **Why the Cues element works.** mkvmerge indexes key frames of video and subtitle tracks by default, and every subtitle block is a key frame, so the `Cues` element already lists the start (and usually the duration) of every line of the file's own subtitles. That is a few hundred KiB at the end of the file, not the file itself.
 
-**Flow.**
+**Legacy requests without a playback ID**
 
 1. `POST /api/v1/subtitles/search` returns `hash_match: true` on hash-matched results. For every result that is neither hash-matched nor forced, the brain may add a `sync_id` lease. It does so only when the request came from a direct LAN peer, the brain remembers that same TV's stream for this exact file (`/streams/play` for the same `info_hash`/file key from the same peer address, kept in memory for 4 h, 64 streams), and stored release facts don't already say the file isn't Matroska or has no Cues.
 2. Android attaches a leased sidecar as `/api/v1/subtitles/file/{token}.{ext}?sync=<id>`. The first fetch reads the Cues lazily (see `docs/BYTE-TRUTH.md` §2.4), aligns, and serves the shifted bytes with `Cache-Control: private, no-store`. Every reply to a `?sync=` request carries that header, errors and 404s included. A live lease for this file presented by any other peer, or through a proxy, is a 404; an unknown or expired id serves the published timing, so a sidecar never fails to load. Without `?sync=`, the same URL serves the published timing.
@@ -97,7 +113,7 @@ When the published timing (offset zero) already explains 80% of the winner's evi
 
 **Capabilities.** A `sync_id` is 128 random bits bound to one subtitle token, one remembered stream and the TV it was issued to (its canonical peer address, so an IPv4-mapped IPv6 peer is the same TV). Another device on the LAN holding the id gets a 404. It can start upstream I/O for 10 minutes and expires after 6 h. The brain re-checks the direct-LAN peer before any upstream read, never logs ids or stream URLs (they carry debrid tokens), redacts `sync_id` from debug output, and keeps stream memory out of the database. Android never logs them either.
 
-**Known gaps.** Only Matroska files with a Cues element are covered; MP4 and Cues-less MKVs keep published timing. Subtitles more than 60 s off, or re-cut for a different edit, are rejected rather than guessed (`partial match`, `timing discontinuity`).
+Both clocks search offsets up to ±60 seconds. A different cut can require edits that a single offset and frame-rate conversion cannot fix.
 
 ## Implementation Files
 

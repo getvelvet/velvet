@@ -3,8 +3,13 @@ package tv.getvelvet
 import android.content.Intent
 import android.os.Looper
 import android.widget.TextView
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.Dispatcher
@@ -68,6 +73,10 @@ class SourceRollbackSeamTest {
     /** Overrides for `/streams/play` by its 1-based count; null is an ordinary success. */
     @Volatile private var playReply: (JSONObject, Int) -> MockResponse? = { _, _ -> null }
     private var positionMs = 0L
+    private var tracks: Tracks? = null
+    private val syncIds = CopyOnWriteArrayList<String>()
+    @Volatile private var syncReply: () -> MockResponse = { json("""{"state":"pending"}""") }
+    @Volatile private var captionReply: () -> MockResponse = { refused(404, "NOT_FOUND") }
 
     private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
 
@@ -115,6 +124,16 @@ class SourceRollbackSeamTest {
                     )
                     "streams/play" -> playReply(body, count) ?: played(count)
                     "progress" -> json("""{"ok":true,"applied":true}""")
+                    "subtitles/sync" -> {
+                        syncIds += request.requestUrl!!.queryParameter("id")!!
+                        syncReply()
+                    }
+                    "subtitles/search" -> {
+                        val lease = if (body.optInt("audio_index") == 0) LEASE else OTHER_LEASE
+                        val url = "/api/v1/subtitles/file/film.srt"
+                        json("""{"subtitles":[{"id":"os1","url":"$url","sync_id":"$lease"}]}""")
+                    }
+                    "subtitles/file/film.srt" -> captionReply()
                     else -> json("{}")
                 }
             }
@@ -175,13 +194,14 @@ class SourceRollbackSeamTest {
     private fun plays() = bodies("streams/play")
     private fun releases() = bodies("streams/release")
 
-    /** Keeps the player's real items and pause state; scripts its position. */
+    /** Keeps the player's real items and pause state; scripts its position and, once set, its tracks. */
     private fun scriptClock() {
         val holder = VelvetPlaybackController::class.java.getDeclaredField("player").apply { isAccessible = true }
         val original = holder.get(playback) as ExoPlayer
         holder.set(playback, object : ExoPlayer by original {
             override fun getCurrentPosition() = positionMs
             override fun getDuration() = 7_200_000L
+            override fun getCurrentTracks() = tracks ?: original.currentTracks
         })
     }
 
@@ -245,6 +265,140 @@ class SourceRollbackSeamTest {
         run(500)
         assertEquals(SourceRollback.notice(reason), notice)
         assertEquals(SourceRollback.State.IDLE, rollback)
+    }
+
+    /** An online English subtitle with a timing lease is on. */
+    private fun showLeasedSubtitle() {
+        settle()
+        val track = TrackCatalog.ExternalTrack(
+            id = "os1", provider = "OpenSubtitles", language = "en", languageName = "English", label = "English",
+            format = "srt", mimeType = "application/x-subrip",
+            url = server.url("/api/v1/subtitles/file/film.srt").toString(),
+            hearingImpaired = false, forced = false, syncId = LEASE,
+        )
+        VelvetPlaybackController::class.java.getDeclaredField("externalSubtitles")
+            .apply { isAccessible = true }.set(playback, listOf(track))
+        val item = TrackCatalog.SubtitleItem(
+            id = "ext:os1", label = "English", detail = "OpenSubtitles", format = "SRT", lang = "en", langName = "English",
+            preferred = true, selected = true, forced = false, sdh = false, commentary = false, external = true, isBitmap = false,
+        )
+        activity.onTracksUpdated(
+            TrackCatalog.BuiltCatalog(
+                audioLabel = "English", subtitleLabel = "English", textDisabled = false, activeIsBitmap = false,
+                unsupportedSubCount = 0, hasPreferredSub = true, preferredLangLabel = "English",
+                externalStatus = "loaded", externalMessage = "", subtitleTracks = listOf(item), audioTracks = emptyList(),
+            ),
+        )
+        settle()
+    }
+
+    private fun syncAsks() = bodies("subtitles/sync").size
+    private fun captionLoads() = bodies("subtitles/file/film.srt").size
+    private fun statuses() = field<Map<String, SubtitleSync.Status>>(activity, "subtitleSyncStatus")
+
+    @Test
+    fun aFailedSourceTakesItsTimingPollsWithIt() {
+        switchToB()
+        showLeasedSubtitle()
+        repeat(3) { run(1_000); settle() }
+        assertTrue("it is being asked about", syncAsks() > 0)
+        assertEquals(SubtitleSync.State.PENDING, statuses()[LEASE]?.state)
+
+        // The way back takes its time, and the player stays in MEDIA meanwhile.
+        playReply = { _, _ -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE) }
+        decodeError()
+        assertEquals(VelvetPlaybackController.Mode.MEDIA, playback.mode)
+        assertTrue(playback.isHoldingMediaForFallback)
+        assertNull(field<String?>(activity, "syncPollId"))
+        assertTrue(statuses().isEmpty())
+        val asked = syncAsks()
+        repeat(5) { run(1_000); settle() }
+        assertEquals(asked, syncAsks())
+    }
+
+    @Test
+    fun refusedTimingIsForgottenAndAskedForAgain() {
+        start()
+        playA()
+        syncReply = { json("""{"state":"timed","variant":"$LEASE","offset_ms":1400}""") }
+        showLeasedSubtitle()
+        run(1_000)
+        await("the refused window") { captionLoads() == 1 }
+        settle()
+        assertTrue("what it said before no longer counts", statuses().isEmpty())
+        assertEquals(LEASE, field<String?>(activity, "syncPollId"))
+        assertNull(field<String?>(activity, "loadedVariant"))
+
+        captionReply = { MockResponse().setBody("WEBVTT\nNOTE velvet from=0.000 until=7200.000 complete=1\n") }
+        run(1_000)
+        await("the new timing") {
+            main.idleFor(Duration.ofMillis(50))
+            field<String?>(activity, "loadedVariant") == LEASE
+        }
+        assertEquals(listOf(2, 2), listOf(syncAsks(), captionLoads()))
+    }
+
+    @Test
+    fun timingThatIsAlwaysRefusedIsLeftAlone() {
+        start()
+        playA()
+        syncReply = { json("""{"state":"timed","variant":"$LEASE","offset_ms":1400}""") }
+        captionReply = { refused(410, "GONE") }
+        showLeasedSubtitle()
+        repeat(12) { run(1_000); settle() }
+        val once = 1 + SubtitleSync.MAX_REFUSALS
+        assertEquals(listOf(once, once), listOf(syncAsks(), captionLoads()))
+        assertTrue(statuses().isEmpty())
+        assertNull(field<String?>(activity, "syncPollId"))
+
+        // The sidecar itself was only slow. That does not earn the lease another round.
+        activity.onExternalSubtitleLoaded("ext:os1")
+        repeat(3) { run(1_000); settle() }
+        assertNull(field<String?>(activity, "syncPollId"))
+        assertEquals(listOf(once, once), listOf(syncAsks(), captionLoads()))
+    }
+
+    @Test
+    fun returningToADecidedSoundtrackTellsTheBrainOnce() {
+        start()
+        playA()
+        syncReply = { json("{\"state\":\"${if (syncIds.last() == LEASE) "unchanged" else "pending"}\"}") }
+        showLeasedSubtitle()
+        hear(0)
+        repeat(4) { settle(); run(1_000) }
+        settle()
+        assertEquals(SubtitleSync.State.UNCHANGED, statuses()[LEASE]?.state)
+        assertEquals("it is settled", listOf(LEASE), syncIds.toList())
+
+        hear(1)
+        await("the other soundtrack's lease") { playback.externalTrack("ext:os1")?.syncId == OTHER_LEASE }
+        repeat(2) { run(1_000); settle() }
+        assertEquals(setOf(LEASE, OTHER_LEASE), syncIds.toSet())
+        assertEquals("it is still being read", SubtitleSync.State.PENDING, statuses()[OTHER_LEASE]?.state)
+        val asked = syncIds.size
+
+        hear(0)
+        await("word that the first is back on") { syncIds.size > asked }
+        repeat(3) { run(1_000); settle() }
+        assertEquals("told once, and no longer asked about the other", listOf(LEASE), syncIds.drop(asked))
+        assertNull(field<String?>(activity, "syncPollId"))
+        assertEquals(SubtitleSync.State.UNCHANGED, statuses()[LEASE]?.state)
+    }
+
+    /** The player is on this soundtrack, for which the Brain has a lease of its own, with the online subtitle. */
+    private fun hear(ordinal: Int) {
+        fun group(id: String, mime: String, selected: Boolean) = Tracks.Group(
+            TrackGroup(id, Format.Builder().setId(id).setSampleMimeType(mime).build()),
+            false, intArrayOf(C.FORMAT_HANDLED), booleanArrayOf(selected),
+        )
+        val audio = (0..1).map { group("$it", MimeTypes.AUDIO_AAC, it == ordinal) }
+        tracks = Tracks(audio + group("ext:os1", MimeTypes.APPLICATION_SUBRIP, true))
+        activity.onTracksUpdated(playback.currentTrackCatalog())
+    }
+
+    private companion object {
+        const val LEASE = "0123456789abcdef0123456789abcdef"
+        const val OTHER_LEASE = "fedcba9876543210fedcba9876543210"
     }
 
     private fun assertStopped() {

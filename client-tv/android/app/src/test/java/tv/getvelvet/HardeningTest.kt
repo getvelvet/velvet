@@ -115,6 +115,60 @@ class HardeningTest {
     }
 
     @Test
+    fun timingCallsReachTheVerifiedBrainWithoutMovingItsStatus() {
+        val statuses = ArrayList<VelvetBrainClient.Status>()
+        reply = { path ->
+            when {
+                path.contains("/subs/") -> MockResponse().setBody("WEBVTT\nNOTE velvet from=0.000 until=90.000 complete=0\n")
+                path.contains("/tracks") -> MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AT_START)
+                path == "/api/v1/devices/register" || path == "/api/v1/home" -> MockResponse().setBody("{}")
+                path == "/ws/remote" -> websocketResponse()
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val app = RuntimeEnvironment.getApplication()
+        val profile = DeviceProfiles.resolve("m", "d", "tv-1", { CodecSupport(false, false, false, false) }, null)
+        var ready = false
+        val client = VelvetBrainClient(
+            app.cacheDir, app.filesDir, profile,
+            object : VelvetBrainClient.Listener {
+                override fun onHome(json: String, home: JSONObject, cached: Boolean) = Unit
+                override fun onStatus(status: VelvetBrainClient.Status) { statuses += status }
+                override fun onPairing(info: JSONObject) = Unit
+                override fun onRemoteCommand(command: RemoteCommand) = Unit
+                override fun onRemoteConnected() { ready = true }
+            },
+        )
+        val lease = "lease-0123456789"
+        var early: Result<*>? = null
+        client.subtitleInventory("play-1", 0) { early = it }
+        assertTrue("nothing leaves before the Brain is verified", early!!.isFailure)
+        client.start(base())
+        await { ready }
+        val before = statuses.size
+
+        var inventory: Result<JSONObject>? = null
+        client.subtitleInventory("play-1", 1) { inventory = it }
+        await { inventory != null }
+        assertTrue(inventory!!.isFailure)
+        // Start-up calls may still report in, but none of them failed to connect.
+        assertTrue("a dropped timing call is not an unreachable Brain", statuses.drop(before).all { it.reachable })
+
+        var captions: Result<SpeechCaptions>? = null
+        client.timedCaptions("/api/v1/streams/play-1/subs/0.vtt", lease, 1_500, companion = true) { captions = it }
+        await { captions != null }
+        assertEquals(90_000L, captions!!.getOrThrow().until)
+        val path = paths.last { it.contains("/subs/") }
+        assertTrue(path, path.startsWith("/api/v1/streams/play-1/subs/0.vtt"))
+
+        // The bearer never follows an absolute URL.
+        var elsewhere: Result<SpeechCaptions>? = null
+        client.timedCaptions("http://203.0.113.9/api/v1/x.vtt", lease, 0, companion = false) { elsewhere = it }
+        assertTrue(elsewhere!!.isFailure)
+        client.shutdown()
+    }
+
+    @Test
     fun studioAndNetworkShelfKeysStayOnePathSegment() {
         reply = { path ->
             when {

@@ -16,14 +16,19 @@
 //!   original bytes, and playback never waits on any of it (Media3 loads sidecars on its own).
 //! * **Frozen.** A lease's decision is computed once (concurrent fetches share the flight) and
 //!   then served and reported identically for the lease's lifetime, and only ever applied to
-//!   the exact bytes it was computed for. Shared caches are keyed by the exact stream as well
+//!   the exact bytes it was computed for. One thing reopens it: Speech-Clock proving that the
+//!   embedded track it was timed against is itself off. Shared caches are keyed by the exact stream as well
 //!   as the file, so a source switch on the same episode never reuses another file's clock.
 //! * **Bounded.** The `Cues` read and the alignment share one deadline; the CPU-bound part runs
 //!   on the blocking pool with a capped amount of work, so a hostile index can never stall the
 //!   brain's request workers.
 
 pub mod align;
+mod correlate;
+mod sample;
+pub(crate) mod speech;
 pub mod timing;
+mod vad;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -58,7 +63,7 @@ const RATE_EPSILON: f64 = 0.002;
 /// References tried per subtitle (the best text track, then one more).
 const MAX_REFERENCES: usize = 2;
 
-/// Where the reference clock came from (the only source today).
+pub const SOURCE_AUDIO_VAD: &str = "audio_vad";
 pub const SOURCE_MKV_CUES: &str = "mkv_cues";
 
 /// The direct LAN peer a play or a request came from (`None` only where no socket address is
@@ -244,6 +249,8 @@ struct State {
     leases: Fifo<String, Arc<Lease>>,
     indexes: Fifo<IndexKey, IndexSlot>,
     decisions: Fifo<((String, i64), String, String), Arc<Decision>>,
+    /// Tracks the soundtrack proved wrong, by stream: never a clock again.
+    rejected: Fifo<String, Vec<u32>>,
 }
 
 /// Insertion-ordered map that forgets its oldest entry past capacity.
@@ -428,6 +435,54 @@ impl SubSyncService {
         Some(id)
     }
 
+    /// Speech-Clock found embedded track `track_idx` of the stream at `url` out of step with
+    /// its own soundtrack. Decisions made for that stream are made again without it.
+    pub(crate) fn reject_reference(&self, url: &str, track_idx: u32) {
+        let stream = velvet_artwork::sha256_hex(url.as_bytes());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tracks = state.rejected.get(&stream).cloned().unwrap_or_default();
+        if tracks.contains(&track_idx) {
+            return;
+        }
+        tracks.push(track_idx);
+        state
+            .rejected
+            .insert(stream.clone(), tracks, STREAM_CAPACITY);
+        let stale: Vec<_> = state
+            .decisions
+            .map
+            .keys()
+            .filter(|key| key.1 == stream)
+            .cloned()
+            .collect();
+        for key in stale {
+            state.decisions.remove(&key);
+        }
+        for lease in state.leases.map.values_mut() {
+            if lease.stream.id == stream {
+                // Same capability and clock, undecided. A fetch already deciding finds its
+                // lease replaced and starts over on this one.
+                *lease = Arc::new(Lease {
+                    file_key: lease.file_key.clone(),
+                    subtitle: lease.subtitle.clone(),
+                    stream: lease.stream.clone(),
+                    issued: lease.issued,
+                    decision: OnceCell::new(),
+                    bytes_changed: AtomicBool::new(false),
+                });
+            }
+        }
+    }
+
+    fn rejected(&self, stream: &str) -> Vec<u32> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .rejected
+            .get(&stream.to_owned())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn lease(&self, id: &str) -> Option<Arc<Lease>> {
         if !valid_lease_id(id) {
             return None;
@@ -498,7 +553,7 @@ impl SubSyncService {
         mime: &str,
         body: Vec<u8>,
     ) -> Served {
-        let Some(lease) = self.redeemable(id, file, peer) else {
+        let Some(mut lease) = self.redeemable(id, file, peer) else {
             return Served {
                 body,
                 status: SyncStatus::unavailable("lease expired"),
@@ -517,14 +572,29 @@ impl SubSyncService {
             };
         };
         let content = velvet_artwork::sha256_hex(text.as_bytes());
-        let (decided_for, decision) = lease
-            .decision
-            .get_or_init(|| async {
-                let decision = self.decide(prober, &lease, text, format, &content).await;
-                (content.clone(), decision)
-            })
-            .await
-            .clone();
+        let (decided_for, decision) = loop {
+            let decided = lease
+                .decision
+                .get_or_init(|| async {
+                    let decision = self.decide(prober, &lease, text, format, &content).await;
+                    (content.clone(), decision)
+                })
+                .await
+                .clone();
+            // Its reference may have been rejected meanwhile. What was decided on that word is
+            // never served: the lease that took this one's place decides again without it. Only
+            // a newly rejected track replaces a lease, so this ends.
+            match self.redeemable(id, file, peer) {
+                Some(current) if Arc::ptr_eq(&current, &lease) => break decided,
+                Some(current) => lease = current,
+                None => {
+                    return Served {
+                        body,
+                        status: SyncStatus::unavailable("lease expired"),
+                    };
+                }
+            }
+        };
         lease
             .bytes_changed
             .store(decided_for != content, Ordering::Relaxed);
@@ -587,6 +657,8 @@ impl SubSyncService {
         };
         // CPU-bound and capped ([`align::MAX_PAIR_VISITS`]), but still off the request workers
         // and inside the same deadline. A miss serves the published timing (not cached).
+        let excluded = self.rejected(&lease.stream.id);
+        let index = without(index, &excluded);
         let subtitle = lease.subtitle.clone();
         let job = tokio::task::spawn_blocking(move || decide_against(&index, &subtitle, &spans));
         let mut decision = match tokio::time::timeout_at(deadline, job).await {
@@ -605,11 +677,12 @@ impl SubSyncService {
             };
         }
         let decision = Arc::new(decision);
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .decisions
-            .insert(decision_key, decision.clone(), DECISION_CAPACITY);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.rejected.get(&lease.stream.id).map_or(0, Vec::len) == excluded.len() {
+            state
+                .decisions
+                .insert(decision_key, decision.clone(), DECISION_CAPACITY);
+        }
         decision
     }
 
@@ -709,6 +782,20 @@ fn classify(err: &anyhow::Error) -> &'static str {
     } else {
         "file index unreadable"
     }
+}
+
+/// The index minus tracks known to be wrong.
+fn without(mut index: Arc<CueIndex>, excluded: &[u32]) -> Arc<CueIndex> {
+    if index
+        .tracks
+        .iter()
+        .any(|t| excluded.contains(&t.sub.track_idx))
+    {
+        Arc::make_mut(&mut index)
+            .tracks
+            .retain(|t| !excluded.contains(&t.sub.track_idx));
+    }
+    index
 }
 
 /// The aligner over the best references the index offers for this subtitle.

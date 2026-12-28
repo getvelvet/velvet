@@ -350,6 +350,10 @@ fn total_from_content_range(value: Option<&reqwest::header::HeaderValue>) -> Opt
         .ok()
 }
 
+/// Internal only, never copied into the loopback or client-facing headers.
+#[derive(Clone)]
+pub(super) struct EntityTag(pub String);
+
 /// Relay `range` of `source`. `HEAD` asks the origin for one byte to learn the size and
 /// answers without a body. `on_bytes` is told how many body bytes went out (idle tracking).
 pub async fn relay(
@@ -451,6 +455,12 @@ pub async fn relay(
     if partial {
         copy_header(upstream.headers(), &mut headers, header::CONTENT_RANGE);
     }
+    let validator = upstream
+        .headers()
+        .get(header::ETAG)
+        .or_else(|| upstream.headers().get(header::LAST_MODIFIED))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| EntityTag(s.to_owned()));
     let stream = futures::stream::unfold(
         (
             Some(upstream),
@@ -499,7 +509,11 @@ pub async fn relay(
     } else {
         StatusCode::OK
     };
-    (code, headers, Body::from_stream(stream)).into_response()
+    let mut response = (code, headers, Body::from_stream(stream)).into_response();
+    if let Some(tag) = validator {
+        response.extensions_mut().insert(tag);
+    }
+    response
 }
 
 /// While lead pacing is engaged on a loopback `ffmpeg` relay, trickle 1 KiB every 2 s

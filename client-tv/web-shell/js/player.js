@@ -472,20 +472,43 @@
   StarfishPlayer.prototype._checkSubtitleSync = function (gen, syncId) {
     var self = this;
     var id = syncId ? String(syncId) : "";
-    if (!id) {
-      this.syncAvailable = false;
-      this._checkedSyncId = "";
-      return;
-    }
-    if (!this.brain || !this.brain.getSubtitleSync || id === this._checkedSyncId) return;
+    if (id === this._checkedSyncId) return;
     this._checkedSyncId = id;
-    this.brain.getSubtitleSync(id).then(function (info) {
-      if (gen !== self.sessionGen || !self.active || !info) return;
-      if (info.synced || info.available || typeof info.offset_ms === "number") {
-        self.syncAvailable = true;
-        self._pushTracksToCore();
-      }
-    });
+    this.syncAvailable = false;
+    var seq = this._syncSeq = (this._syncSeq || 0) + 1;
+    if (!id || !this.brain || !this.brain.getSubtitleSync) return;
+    function live() {
+      return gen === self.sessionGen && self.active && seq === self._syncSeq && self._activeSyncId() === id;
+    }
+    function poll(left) {
+      if (!live()) return;
+      self.brain.getSubtitleSync(id).then(function (info) {
+        if (!live() || !info) return;
+        if (info.state === "pending" && left > 1) {
+          // A busy Brain keeps the question open, so ask on, but rarely.
+          setTimeout(function () { poll(left - 1); }, left > 18 ? 1000 : 10000);
+          return;
+        }
+        var caps = self.captions;
+        var cur = self.video.currentTime || 0;
+        if (!caps.userPinned && info.auto_subtitle != null && String(caps.activeTrackId) !== String(info.auto_subtitle) &&
+            caps.tracks.some(function (track) { return track.id === Number(info.auto_subtitle); })) {
+          self.manifest.auto_subtitle = Number(info.auto_subtitle);
+          caps.applyManifest(self.manifest, cur);
+          self._checkSubtitleSync(gen, self._activeSyncId());
+          self._pushTracksToCore();
+          return;
+        }
+        if (info.state !== "timed" || !info.variant) return;
+        caps.swapTiming(info.variant, caps.prefersOriginal(), cur).then(function (ok) {
+          if (live() && ok) {
+            self.syncAvailable = true;
+            self._pushTracksToCore();
+          }
+        });
+      }).catch(function () {});
+    }
+    poll(40);
   };
 
   StarfishPlayer.prototype.fetchExternalSubtitles = function () {
@@ -539,7 +562,7 @@
         // When the requested language was already enabled we could reuse
         // this first read. Only reconcile a conflicting Brain selection.
         if (audioIndex == null && self._audioIndex != null && manifest && manifest.audio_index != null &&
-            manifest.audio_index !== self._audioIndex && self.captions && !self.captions.userPinned) {
+            manifest.audio_index !== self._audioIndex && self.captions) {
           self._loadDirectTracks(gen, self.video.currentTime || startSecs, self._audioIndex, forceExternals);
           return;
         }
@@ -652,7 +675,7 @@
         label: s.label || "Subtitles",
         lang: s.lang || "",
         lang_name: s.label || "",
-        detail: s.detail || (s.origin === "embedded" ? "Embedded MKV" : (s.origin === "local" ? "Local" : "Online")),
+        detail: sel && this.syncAvailable ? (this.captions.useOriginalTiming ? "Original timing" : "Timed to this file") : s.detail || (s.origin === "embedded" ? "Embedded" : (s.origin === "local" ? "Local" : "Online")),
         format: "vtt",
         selected: sel,
         external: s.origin !== "embedded"
@@ -749,7 +772,11 @@
     this._audioIndex = idx;
     var refresh = previous != null ? previous !== idx :
       (this.manifest ? this.manifest.audio_index !== idx : !before[idx]);
-    if (refresh && this.playbackId && this.captions && !this.captions.userPinned) {
+    if (refresh && this.playbackId && this.captions) {
+      // A pinned subtitle stays, but its timing was worked out for the other soundtrack.
+      this._syncSeq = (this._syncSeq || 0) + 1;
+      this._checkedSyncId = null;
+      this.syncAvailable = false;
       this._loadDirectTracks(this.sessionGen, this.video.currentTime || 0, idx, false);
     }
     this._pushTracksToCore();

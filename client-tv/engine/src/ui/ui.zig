@@ -7378,7 +7378,7 @@ pub const VelvetUi = struct {
                         idx,
                         w,
                         if (original) "Time to this file" else "Original timing",
-                        if (original) "Match this file’s own subtitles" else "As the subtitle was published",
+                        if (original) "Sync to this file" else "As the subtitle was published",
                         "Switch",
                         focused,
                         false,

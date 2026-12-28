@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import ABI from "../../web-shell/js/abi_layout.js";
+import captionsModule from "../../web-shell/js/captions.js";
 import SourceRollback from "../../web-shell/js/source-rollback.js";
 import webos from "../../webos/js/platform.js";
 import { A, B, MOVIE, VIDEO, audio, read, settle, shell } from "./harness.mjs";
@@ -123,6 +124,44 @@ for (const [name, fault, notice, outcomes] of [
     clean(t);
   });
 }
+
+test("subtitles are timed to the soundtrack AVPlay plays, and again after a switch", async () => {
+  const t = shell({ tracks: [VIDEO, audio(5, "eng"), audio(8, "jpn")], current: 5 });
+  const loads = [], polls = [], asked = [];
+  const ready = new Set(["lease-0"]);
+  t.player.captions = new captionsModule.CaptionsEngine({
+    fetcher: async url => {
+      loads.push(url);
+      return `WEBVTT\nNOTE velvet from=0.000 until=7200.000 complete=1\n\n00:00:01.000 --> 01:59:00.000\n${url}\n`;
+    },
+  });
+  t.brain.getDirectTracks = async (_, { audioIndex }) => {
+    asked.push(audioIndex);
+    return { audio_index: audioIndex ?? 0, auto_subtitle: 0,
+      subtitles: [{ id: 0, label: "English", lang: "en", origin: "embedded", sync_id: "lease-" + (audioIndex ?? 0), vtt_url: "/subs/0.vtt" }] };
+  };
+  t.brain.getSubtitleSync = async id => {
+    polls.push(id);
+    return ready.has(id) ? { state: "timed", variant: id } : { state: "pending" };
+  };
+  const timing = () => JSON.parse(t.feeds.filter(([kind]) => kind === ABI.FeedKind.playback_tracks).at(-1)[1]).sync_timing;
+  await t.playA();
+  assert.equal(loads.at(-1), "/subs/0.vtt?v=lease-0");
+  assert.deepEqual(timing(), { available: true, original: false });
+
+  t.player.selectAudio(1);
+  await settle();
+  assert.equal(t.avplay.selected, 8);
+  assert.equal(asked.at(-1), 1);
+  assert.equal(polls.at(-1), "lease-1");
+  assert.equal(timing()?.available ?? false, false, "the other soundtrack's timing is not this one's");
+  ready.add("lease-1");
+  await t.run(1000);
+  assert.equal(loads.at(-1), "/subs/0.vtt?v=lease-1");
+  assert.deepEqual(timing(), { available: true, original: false });
+  t.player.stop(false);
+  clean(t);
+});
 
 test("Home during a trial's prepare: nothing plays behind the other app, and it is there on return", async () => {
   const t = shell();

@@ -1251,9 +1251,11 @@ only its own plays.
 - **Query:**
   - `externals` (number): `1` also searches online subtitles.
   - `start` (number): Playhead in seconds, to prewarm the first subtitle window.
-  - `audio_index` (number): Selected audio track.
+  - `audio_index` (number): Selected audio track. Ask again when it changes: each `sync_id` belongs to one
+    soundtrack.
   - `preferred_subtitle_lang` (string): Preferred subtitle language.
-- **Returns:** `200` `DirectTracksResponse`.
+- **Returns:** `200` `DirectTracksResponse`. A subtitle with a `sync_id` can be
+  [timed to the file](#get-apiv1subtitlessync).
 
   ```ts
   {
@@ -1274,15 +1276,21 @@ only its own plays.
 ### `GET /api/v1/streams/{playback_id}/subs/{id}`
 
 **One subtitle track of a direct play as WebVTT.** Take the URL from `subtitles[].vtt_url`. `id` accepts `3`
-or `3.vtt`. Embedded tracks are served in 60-second windows around `from`.
+or `3.vtt`. Embedded tracks are served in 60-second windows around `from`, or 90-second ones with `v`. The
+`NOTE velvet from=… until=… complete=…` line names the range a window covers. `complete=1` means nothing follows
+it.
 
 - **Auth:** Household.
-- **Query:** `from` (number): Title time in seconds, 0 to 86400.
-- **Returns:** `200` `text/vtt`.
+- **Query:**
+  - `from` (number): Title time in seconds, 0 to 86400.
+  - `v` (string): `variant` from [`GET /api/v1/subtitles/sync`](#get-apiv1subtitlessync), for the corrected
+    timing. Only the device that played the file can use it.
+  - `original` (`1`): Published timing. Wins over `v`.
+- **Returns:** `200` `text/vtt`, sent with `Cache-Control: private, no-store`.
 - **Errors:**
-  - `400` Malformed ID or `from`.
+  - `400` Malformed ID, `from` or `original`.
   - `403` Another device's play.
-  - `404` Unknown play or track.
+  - `404` Unknown play, track or `v`.
   - `409` `profile_changed`.
   - `410` `PLAYBACK_EXPIRED`.
   - `502` The subtitle could not be read.
@@ -1345,7 +1353,9 @@ Search online subtitles and follow automatic retiming.
 ### `POST /api/v1/subtitles/search`
 
 **Search online and local subtitles.** Include `info_hash` and `file_idx` of the playing file for exact
-matches and automatic retiming.
+matches. Add `playback_id` and `audio_index` so the results can be timed to the soundtrack that is playing. A
+`playback_id` the Brain no longer knows still finds subtitles, without a `sync_id`. Without one, results may carry
+a `sync_id` for `sync=` on the file URL instead.
 
 - **Auth:** Household.
 - **Body:** `SubtitleSearchRequest`
@@ -1354,7 +1364,7 @@ matches and automatic retiming.
   {
     kind: "movie" | "series" | "anime", imdb_id?: string | null, tmdb_id?: number | null,
     season?: number | null, episode?: number | null, languages?: string[], filename?: string | null,
-    info_hash?: string, file_idx?: number
+    info_hash?: string, file_idx?: number, playback_id?: string | null, audio_index?: number | null
   }
   ```
 
@@ -1364,37 +1374,64 @@ matches and automatic retiming.
   { elapsed_ms: number, subtitles: ExternalSubtitle[] }
   ```
 
-- **Errors:** `502` `UPSTREAM_ERROR`.
+- **Errors:**
+  - `403` The play belongs to another device.
+  - `502` `UPSTREAM_ERROR`.
 
 ### `GET /api/v1/subtitles/file/{filename}`
 
-**Subtitle file.** Use the `url` from a search result. Add `sync=<sync_id>` for the version retimed to the
-playing file.
+**Subtitle file.** Use the `url` from a search result. For the version timed to the playing file, add
+`v=<variant>` if you searched with a `playback_id`, or `sync=<sync_id>` if you didn't.
 
 - **Auth:** Public.
 - **Query:**
-  - `sync` (string): `sync_id` from the search result.
+  - `v` (string): `variant` from [`GET /api/v1/subtitles/sync`](#get-apiv1subtitlessync). Always answers WebVTT.
+  - `sync` (string): `sync_id` from a search without a `playback_id`. An expired one gets the published timing.
+  - `original` (`1`): Published timing, whatever `v` or `sync` says.
   - `companion` (`auto`): Merge a matching forced track.
-- **Returns:** `200` `text/vtt`, `application/x-subrip`, `text/x-ssa`.
+- **Returns:** `200` `text/vtt`, `application/x-subrip`, `text/x-ssa`. With `v` or `sync`, every reply is
+  `Cache-Control: private, no-store`.
 - **Errors:**
-  - `404` Unknown file, or a `sync` lease issued to another device.
+  - `400` Malformed `original`.
+  - `404` Unknown file, a `v` or `sync` issued to another device, or a `v` that is unknown, has no correction or
+    was made for a file that has since changed.
   - `502` The provider failed.
 
 ### `GET /api/v1/subtitles/sync`
 
-**What automatic retiming did.** Only the device the lease was issued to can read it.
+**Time a subtitle to the playing file, and read the result.** The first request for a `sync_id` from a play or a
+Watch Here session starts the check. Poll while `state` is `pending`, and keep showing the published timing. Only
+the device the `sync_id` was issued to can read it. Replies are `Cache-Control: private, no-store`.
+
+| `state` | Meaning |
+| --- | --- |
+| `pending` | Not decided yet. The decoder or the play may be busy, so ask again, less often as time goes on. |
+| `timed` | A correction is ready. Load the subtitle URL again with `variant`. |
+| `unchanged` | The published timing is already right. |
+| `unavailable` | Nothing could be trusted to correct it. Keep the published timing. |
+
+Pass `variant` as `v` on [direct play](#get-apiv1streamsplayback_idsubsid) and
+[file](#get-apiv1subtitlesfilefilename) URLs, and as `timing` on
+[Watch Here](#get-apiv1watchsidsubsfile) URLs, where `v` is the media revision. A `sync_id` from a search without
+a `playback_id` has no `variant`: fetching the file with `sync=` does the work. How it decides is in
+[Subtitles](SUBTITLES.md#automatic-timing).
 
 - **Auth:** Household.
-- **Query:** `id` (string, required): `sync_id` from the search result.
-- **Returns:** `200` `SubtitleSyncStatus`.
+- **Query:** `id` (string, required): `sync_id` from a search result, a direct play's tracks or a `WatchSession`.
+- **Returns:** `200` `SubtitleSyncStatus`. `auto_subtitle` is the ID of a subtitle that fits better. Switch to it
+  only if the viewer hasn't picked one.
 
   ```ts
-  { state: string, source: string, offset_ms?: number, from_fps_milli?: number, reason?: string }
+  {
+    state: "pending" | "timed" | "unchanged" | "unavailable", source: "audio_vad" | "mkv_cues",
+    variant?: string | null, offset_ms?: number | null, from_fps_milli?: number | null, ratio_ppm?: number,
+    auto_subtitle?: string | null, reason?: string
+  }
   ```
 
 - **Errors:**
   - `400` Missing `id`.
-  - `404` Unknown lease, or another device's.
+  - `404` Unknown or expired `sync_id`, or another device's.
 
 ## History, Saved and Radar
 
@@ -2305,8 +2342,12 @@ Playlists, segments, files and subtitles of a session. Use the URLs from `WatchS
 - **Query:**
   - `from` (number): Window start in seconds, for `progressive` tracks.
   - `seg` (number): HLS subtitle segment, 0 to 479.
+  - `timing` (string): `variant` from [`GET /api/v1/subtitles/sync`](#get-apiv1subtitlessync), for the corrected
+    timing. A playlist passes it on to its segments, and leaves out one it doesn't know.
+  - `original` (`1`): Published timing. Wins over `timing`.
 - **Returns:** `200` `text/vtt`, `application/vnd.apple.mpegurl`.
-- **Errors:** `404` unknown session, wrong capability or a stale revision (`v=`).
+- **Errors:** `404` unknown session or track, wrong capability, a stale revision (`v=`), an unknown `timing`, or
+  cues that could not be read.
 
 ## Print pins
 
@@ -3636,7 +3677,8 @@ type WatchSession = {
 type WatchSubtitle = {
   id: number, label: string, lang?: string, vtt_url: string, playlist_url: string, forced?: boolean,
   origin?: "embedded" | "online" | "local" | "unknown",
-  role?: "full" | "signs" | "forced" | "sdh" | "unknown", detail?: string, progressive?: boolean
+  role?: "full" | "signs" | "forced" | "sdh" | "unknown", detail?: string, progressive?: boolean,
+  sync_id?: string, track_idx?: number
 }
 ```
 

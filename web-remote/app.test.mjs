@@ -6406,9 +6406,12 @@ test("parseWebVtt parses NOTE velvet headers, cue settings, and drops reversed s
 });
 
 test("embedded MKV subtitles render 'In this file' tag, obey Brain auto_subtitle, and stream windowed cues without flicker", async () => {
+  let finishSync;
+  const sync = new Promise((resolve) => { finishSync = resolve; });
   const EMBEDDED_SUBS = [
     {
       id: 0,
+      sync_id: "embedded-clock",
       label: "English",
       lang: "en",
       vtt_url: "/api/v1/watch/s1/subs/0.vtt?c=cap&v=1",
@@ -6466,11 +6469,14 @@ test("embedded MKV subtitles render 'In this file' tag, obey Brain auto_subtitle
       const origFetch = r.sandbox.fetch;
       r.sandbox.fetch = async (url, init) => {
         const s = String(url);
+        if (s.includes("/subtitles/sync?id=embedded-clock")) return sync;
         if (s.includes("/subs/0.vtt")) {
           vttFetches.push(s);
           const fromMatch = /[?&]from=([0-9.]+)/.exec(s);
           const from = fromMatch ? Number(fromMatch[1]) : 0;
-          const body = from >= 80
+          const body = s.includes("timing=embedded-clock")
+            ? "WEBVTT\nNOTE velvet from=0.000 until=120.000 complete=0\n\n00:00:06.000 --> 00:00:08.000\nCorrected\n"
+            : from >= 80
             ? "WEBVTT\nNOTE velvet from=90.000 until=240.000 complete=1\n\n00:02:10.000 --> 00:02:12.000 line:6%\nLater sign\n"
             : "WEBVTT\nNOTE velvet from=0.000 until=120.000 complete=0\n\n00:00:05.000 --> 00:00:07.000\nFirst line\n";
           return { ok: true, status: 200, text: async () => body };
@@ -6536,8 +6542,21 @@ test("embedded MKV subtitles render 'In this file' tag, obey Brain auto_subtitle
   assert.equal(scriptTrack.cues[1].snapToLines, false);
   assert.equal(scriptTrack.cues[1].line, 6);
 
+  finishSync(jsonReply(200, { state: "timed", variant: "embedded-clock" }));
+  await settle();
+  assert.equal(scriptTrack.cues.length, 1);
+  assert.equal(scriptTrack.cues[0].text, "Corrected");
+  assert.match(vttFetches.at(-1), /v=1&timing=embedded-clock/);
+  const toggle = remote.elementById("watch-subs-list").children[2];
+  assert.equal(optionDetail(toggle), "Timed to this file");
+  toggle.dispatch("click", { stopPropagation() {} });
+  await settle();
+  assert.match(vttFetches.at(-1), /original=1/);
+  assert.equal(scriptTrack.cues[0].text, "First line");
+  assert.equal(createdTracks, 1);
+
   // Switching track swaps cues cleanly on ready while reusing the same single TextTrack.
-  rows[2].dispatch("click", { stopPropagation() {} });
+  remote.elementById("watch-subs-list").children[3].dispatch("click", { stopPropagation() {} });
   await settle();
   assert.equal(createdTracks, 1, "still only one TextTrack created");
   assert.equal(api.watchState.subId, 1);
@@ -11320,4 +11339,206 @@ test("Library-only browse auto-lands on Library, preserves A-Z sort across tabs,
   const listChipIds = remote.elementById("shelf-chips").children.map((c) => c.dataset.id);
   assert.ok(listChipIds.includes("hidden_gems"), "ordinary list chip must remain visible");
   assert.ok(!listChipIds.some((id) => (id || "").startsWith("library:")), "duplicate library:* chip must be hidden");
+});
+
+/** Watch Here on an event playlist with one subtitle, whose windows and timing a test controls. */
+async function timedSubtitle({ respond = () => 200, note = () => "from=0.000 until=300.000 complete=0", sync = () => ({ state: "timed", variant: "clock" }) } = {}) {
+  const revision = (v, extra = {}) => ({
+    lane: "remux",
+    playlist: "event",
+    subtitles: [{
+      id: 0, sync_id: "lease", label: "English", lang: "en", origin: "embedded", role: "full", progressive: true,
+      vtt_url: `/api/v1/watch/s1/subs/0.vtt?c=cap${v}&v=${v}`, playlist_url: "", ...extra,
+    }],
+    auto_subtitle: 0,
+    offset_secs: v === 1 ? 0 : 100,
+  });
+  const info = revision(1);
+  const routes = pickerRoutes({ session: { ...revision(1), start_secs: 0, duration_secs: 7200 }, info });
+  const windows = [];
+  const cues = [];
+  const harness = await catchPicker(routes, {
+    navigator: PIXEL,
+    globals: { VTTCue: class { constructor(startTime, endTime, text) { Object.assign(this, { startTime, endTime, text }); } } },
+  }, ({ remote }) => {
+    const fetch = remote.sandbox.fetch;
+    remote.sandbox.fetch = async (url, init) => {
+      const at = new URL(url, "http://127.0.0.1:7420");
+      if (at.pathname.endsWith("/subtitles/sync")) return jsonReply(200, sync(at.searchParams.get("id")));
+      if (!at.pathname.endsWith("/subs/0.vtt")) return fetch(url, init);
+      const q = at.searchParams;
+      const timing = q.get("timing") || (q.get("original") ? "original" : "plain");
+      windows.push(timing);
+      const status = await respond(timing);
+      const text = `WEBVTT\nNOTE velvet ${note(timing)}\n\n00:02:00.000 --> 00:02:02.000\n${timing}\n`;
+      return { ok: status === 200, status, text: async () => text };
+    };
+    const video = remote.elementById("watch-video");
+    const list = [];
+    Object.defineProperty(video, "textTracks", { configurable: true, value: list });
+    video.addTextTrack = () => {
+      const track = { mode: "disabled", cues, addCue: (c) => cues.push(c), removeCue: (c) => cues.splice(cues.indexOf(c), 1) };
+      list.push(track);
+      return track;
+    };
+  });
+  await settle();
+  const { api } = harness.remote;
+  const resumed = async (extra) => {
+    const next = revision(2, extra);
+    Object.assign(info, next);
+    api.watchState.session.offset_secs = next.offset_secs;
+    await api.refreshSessionInfo(api.watchState.session);
+    await settle();
+  };
+  const row = async (match) => {
+    harness.remote.elementById("watch-subs").dispatch("click");
+    await settle();
+    const found = harness.remote.elementById("watch-subs-list").children.find((r) => match.test(optionLabel(r)));
+    found.dispatch("click", { stopPropagation() {} });
+    await settle();
+  };
+  return { ...harness, api, windows, cues, resumed, row };
+}
+
+test("a resumed event playlist moves the captions with it, without loading them again", async () => {
+  const { api, windows, cues, resumed } = await timedSubtitle();
+  assert.equal(cues[0].text, "clock");
+  assert.equal(cues[0].startTime, 120);
+  const before = windows.length;
+  // `/resume` answers with a new revision, a new token and a new zero.
+  await resumed();
+  assert.equal(cues[0].startTime, 20);
+  assert.equal(cues[0].text, "clock");
+  assert.equal(windows.length, before);
+  assert.equal(api.watchState.subtitleClock.original, false);
+
+  // Cues that do need replacing are moved first: the old zero is already gone.
+  let release;
+  const slow = await timedSubtitle({ respond: (timing) => (timing === "next" ? new Promise((r) => { release = r; }) : 200), sync: (id) => ({ state: "timed", variant: id === "lease" ? "clock" : "next" }) });
+  await slow.resumed({ sync_id: "lease-2" });
+  assert.equal(slow.cues[0].startTime, 20);
+  release(200);
+  await settle();
+  assert.equal(slow.cues[0].text, "next");
+});
+
+test("a window still loading when the playlist restarts is asked for again under the new revision", async () => {
+  let first = true;
+  const stuck = await timedSubtitle({
+    sync: () => ({ state: "unavailable" }),
+    respond: () => (first ? ((first = false), new Promise(() => {})) : 200),
+  });
+  assert.deepEqual([stuck.windows.length, stuck.cues.length], [1, 0]);
+  await stuck.resumed();
+  assert.equal(stuck.windows.length, 2);
+  assert.equal(stuck.cues[0].startTime, 20);
+});
+
+test("a timing change that fails to load is tried again and never half applied", async () => {
+  let up = false;
+  const { api, windows, cues } = await timedSubtitle({ respond: (timing) => (timing === "clock" && !up ? 502 : 200) });
+  const state = api.watchState.subState;
+  assert.equal(cues[0].text, "plain");
+  assert.deepEqual(windows, ["plain", "clock"]);
+  api.pokeSubtitles();
+  await settle();
+  assert.equal(windows.length, 2, "not hammered");
+  state.retryAt = 0;
+  api.pokeSubtitles();
+  await settle();
+  assert.deepEqual(windows, ["plain", "clock", "clock"]);
+  assert.ok(state.retryAt > Date.now() + 3000, "waits longer each time");
+  up = true;
+  state.retryAt = 0;
+  api.pokeSubtitles();
+  await settle();
+  assert.deepEqual(cues.map((c) => c.text), ["clock"]);
+  api.pokeSubtitles();
+  await settle();
+  assert.equal(windows.length, 4);
+});
+
+test("a window that covers nothing where the viewer is never replaces the captions there", async () => {
+  // Nothing read yet, then an answer for another part of the film, then the real one.
+  const notes = ["from=0.000 until=0.000 complete=0", "from=600.000 until=900.000 complete=0", "from=0.000 until=300.000 complete=0"];
+  let served = 0;
+  const { api, windows, cues } = await timedSubtitle({
+    note: (timing) => (timing === "clock" ? notes[served] : notes[2]),
+  });
+  const state = api.watchState.subState;
+  for (; served < 2; served += 1) {
+    if (served) {
+      state.retryAt = 0;
+      api.pokeSubtitles();
+      await settle();
+    }
+    assert.deepEqual(cues.map((c) => c.text), ["plain"]);
+    assert.notEqual(state.url, state.wanted, "still to be replaced");
+    assert.ok(state.retryAt > Date.now(), "and asked for again later");
+  }
+  state.retryAt = 0;
+  api.pokeSubtitles();
+  await settle();
+  assert.deepEqual(cues.map((c) => c.text), ["clock"]);
+  assert.equal(state.url, state.wanted);
+  assert.deepEqual(windows, ["plain", "clock", "clock", "clock"]);
+});
+
+test("a window that ends just before the viewer never replaces the captions there", async () => {
+  // [the answer, the playhead, whether it covers it]. A window is half-open, and a complete one never ends.
+  const cases = [
+    ["from=0.000 until=120.000 complete=0", 120.25, false],
+    ["from=0.000 until=120.000 complete=0", 120, false],
+    ["from=120.500 until=240.000 complete=0", 120.25, false],
+    ["from=0.000 until=120.000 complete=0", 119.75, true],
+    ["from=120.000 until=240.000 complete=0", 120, true],
+    ["from=0.000 until=120.000 complete=1", 120.25, true],
+  ];
+  for (const [answer, now, covers] of cases) {
+    const why = `${answer} at ${now}`;
+    let up = false;
+    let clock = answer;
+    const { api, remote, cues } = await timedSubtitle({
+      respond: (timing) => (timing === "clock" && !up ? 502 : 200),
+      note: (timing) => (timing === "clock" ? clock : "from=0.000 until=300.000 complete=0"),
+    });
+    const state = api.watchState.subState;
+    const ask = async () => {
+      state.retryAt = 0;
+      api.pokeSubtitles();
+      await settle();
+    };
+    assert.deepEqual(cues.map((c) => c.text), ["plain"]);
+    remote.elementById("watch-video").currentTime = now;
+    up = true;
+    await ask();
+    assert.deepEqual(cues.map((c) => c.text), [covers ? "clock" : "plain"], why);
+    assert.equal(state.url === state.wanted, covers, why);
+    if (!covers) {
+      assert.ok(state.retryAt > Date.now(), `${why}: asked for again later`);
+      clock = "from=60.000 until=180.000 complete=0";
+      await ask();
+      assert.deepEqual(cues.map((c) => c.text), ["clock"], why);
+    }
+  }
+});
+
+test("Original timing is remembered for the subtitle through Off and a new lease", async () => {
+  const { api, windows, cues, resumed, row } = await timedSubtitle({ sync: (id) => ({ state: "timed", variant: id }) });
+  await row(/Original timing/);
+  assert.equal(windows.at(-1), "original");
+  await row(/^Off/);
+  assert.equal(cues.length, 0);
+  assert.equal(api.watchState.subtitleClock, null);
+  await row(/^English/);
+  assert.equal(windows.at(-1), "original");
+  assert.equal(cues[0].text, "original");
+  assert.equal(api.watchState.subtitleClock.original, true);
+  await resumed({ sync_id: "lease-2" });
+  assert.equal(windows.at(-1), "original");
+  assert.equal(windows.includes("lease-2"), false);
+  await row(/Time to this file/);
+  assert.equal(windows.at(-1), "lease-2");
+  assert.equal(cues[0].text, "lease-2");
 });

@@ -29,6 +29,68 @@ import kotlin.math.abs
 @Config(sdk = [28])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class VelvetSubtitleViewTest {
+    @Test
+    fun timedWindowUsesTitlePositionInBothDirections() {
+        val window = SpeechCaptions.parse(
+            "WEBVTT\nNOTE velvet from=4.000 until=20.000 complete=0\n\n" +
+                "00:00:05.000 --> 00:00:07.000\nSpeech\n",
+        )
+        assertEquals(null, window.at(3999))
+        assertEquals("Speech", window.at(5000)?.single()?.text.toString())
+        assertTrue(window.at(7000)!!.isEmpty())
+        assertEquals("Speech", window.at(6100)?.single()?.text.toString())
+        assertEquals(null, window.at(20000))
+    }
+
+    private fun window(fromSec: Int, untilSec: Int, complete: Int = 0) = SpeechCaptions.parse(
+        "WEBVTT\nNOTE velvet from=$fromSec.000 until=$untilSec.000 complete=$complete\n",
+    )
+
+    @Test
+    fun aLatePrefetchNeverReplacesTheWindowAroundThePlayhead() {
+        var now = 0L
+        val asked = ArrayList<Pair<Long, (Result<SpeechCaptions>) -> Unit>>()
+        val windows = TimedCaptionWindows({ now }) { from, done -> asked += from to done }
+        windows.update(100_000, 0)
+        windows.update(100_030, 0)
+        assertEquals("one request at a time", listOf(97_000L), asked.map { it.first })
+        asked[0].second(Result.success(window(97, 187)))
+        now = 1_000
+        windows.update(176_000, 0)
+        assertEquals(173_000L, asked[1].first)
+
+        // Back a minute while that is loading. Its answer was for somewhere else.
+        windows.onSeek()
+        windows.update(110_000, 0)
+        assertTrue(windows.at(110_000) != null)
+        asked[1].second(Result.success(window(173, 263)))
+        assertTrue("the covering window stays", windows.at(110_000) != null)
+        assertEquals("and needs no replacement", 2, asked.size)
+
+        // Even within one seek, an answer that misses the playhead does not clobber one that covers it.
+        windows.update(176_000, 0)
+        windows.update(110_000, 0)
+        asked[2].second(Result.success(window(173, 263)))
+        assertTrue(windows.at(110_000) != null)
+
+        // Out of the window: asked at once, and a failure keeps the old window and waits.
+        windows.onSeek()
+        windows.update(10_000, 0)
+        asked[3].second(Result.failure(java.io.IOException("502")))
+        windows.update(10_000, 0)
+        assertEquals(4, asked.size)
+        assertTrue(windows.at(110_000) != null)
+        now += 5_000
+        windows.update(10_000, 0)
+        assertEquals(5, asked.size)
+        // The last window has nothing after it, even when the player knows no duration.
+        asked[4].second(Result.success(window(0, 60, complete = 1)))
+        now += 5_000
+        windows.update(59_000, 0)
+        windows.update(61_000, 0)
+        assertEquals(5, asked.size)
+    }
+
 
     private fun render(
         style: CaptionStyle,
