@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use velvet_db::{
     EnrolledRole, FenceOutcome, FencedProgress, HOUSEHOLD_VIEWER, LeaseOwner, Playhead,
-    PlayheadKey, ProgressFence,
+    PlayheadKey, ProgressFence, RetiredPlay,
     viewer::{GuestMarker, LegacyPlay},
 };
 use velvet_proto::{Audience, PlaybackAction, RemoteEvent, WatchLeaseState, WatchProgress};
@@ -261,6 +261,10 @@ pub(crate) struct PlayStarted<'a> {
     /// With `expected_playback_id`: only that exact lease, still held by this device, may be
     /// replaced, so a slow source switch or rollback never retires a newer play on the same TV.
     pub strict_expected: bool,
+    /// With `expected_playback_id`: this play's place among its TV's switches. It is refused
+    /// once a later one has the unit. A strict one may also replace an earlier switch from the
+    /// same play that has not reported.
+    pub switch_seq: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -292,6 +296,46 @@ fn play_owner(state: &BrainState, principal: &Principal, tv: Option<&str>) -> Le
     owner
 }
 
+/// What a source switch or its rollback may take the lease from (`PlayStarted::strict_expected`).
+fn strict_expectation(
+    play: &PlayStarted<'_>,
+    expected: &str,
+    owner: &LeaseOwner,
+) -> velvet_db::LeaseExpectation {
+    velvet_db::LeaseExpectation {
+        playback_id: Some(expected.to_owned()),
+        exact_owner: owner.device.clone(),
+        playing: Some(expected.to_owned()),
+        switch_seq: play.switch_seq,
+        ..Default::default()
+    }
+}
+
+/// What an outage recovery may take the lease from: any lease this TV holds, or the one it names.
+/// `None` when another screen has it.
+fn recovery_expectation(
+    play: &PlayStarted<'_>,
+    expected: &str,
+    tv: Option<&str>,
+    current: Option<&Playhead>,
+) -> Option<velvet_db::LeaseExpectation> {
+    let Some(current) = current else {
+        return Some(velvet_db::LeaseExpectation {
+            playback_id: Some(expected.to_owned()),
+            switch_seq: play.switch_seq,
+            ..Default::default()
+        });
+    };
+    let same_tv = tv.is_some() && current.owner_device.as_deref() == tv;
+    (current.playback_id == expected || same_tv).then(|| velvet_db::LeaseExpectation {
+        playback_id: Some(current.playback_id.clone()),
+        epoch: Some(current.epoch),
+        playing: Some(expected.to_owned()),
+        switch_seq: play.switch_seq,
+        ..Default::default()
+    })
+}
+
 /// Cheap pre-resolve guard for automatic recovery plays so a superseded TV spends
 /// zero debrid or addon quota when another screen already took over the unit.
 pub(crate) async fn check_recovery_playhead(
@@ -321,30 +365,20 @@ pub(crate) async fn check_recovery_playhead(
     };
     let key = PlayheadKey::for_media(&viewer, media_id, play.season, play.episode);
     let current = state.db.playhead(&key).await?;
-    if play.strict_expected {
-        let expectation = velvet_db::LeaseExpectation {
-            playback_id: Some(expected.to_owned()),
-            exact_owner: play_owner(state, principal, tv.as_deref()).device,
-            ..Default::default()
-        };
-        return if expectation.holds(current.as_ref()) {
-            Ok(())
-        } else {
-            Err(AfterPlayError::Superseded {
-                owner_name: current.map(|cur| cur.owner_name),
-            })
-        };
+    let expectation = if play.strict_expected {
+        let owner = play_owner(state, principal, tv.as_deref());
+        Some(strict_expectation(play, expected, &owner))
+    } else {
+        recovery_expectation(play, expected, tv.as_deref(), current.as_ref())
+    };
+    let seq = current.as_ref().and_then(|cur| state.db.switch_seq(cur));
+    if expectation.is_some_and(|expect| expect.holds(current.as_ref(), seq)) {
+        Ok(())
+    } else {
+        Err(AfterPlayError::Superseded {
+            owner_name: current.map(|cur| cur.owner_name),
+        })
     }
-    if let Some(cur) = current {
-        let same_playback = cur.playback_id == expected;
-        let same_tv = tv.is_some() && cur.owner_device == tv;
-        if !same_playback && !same_tv {
-            return Err(AfterPlayError::Superseded {
-                owner_name: Some(cur.owner_name),
-            });
-        }
-    }
-    Ok(())
 }
 
 fn legacy_unit(peer: IpAddr, media: &str, season: Option<u16>, episode: Option<u16>) -> String {
@@ -524,37 +558,23 @@ pub(crate) async fn after_play(
     {
         let key = PlayheadKey::for_media(viewer_id, media_id, play.season, play.episode);
         let owner = play_owner(state, principal, tv.as_deref());
-        let current = state.db.playhead(&key).await?;
-        let expectation = match current {
+        let expectation = if play.strict_expected {
             // The transaction decides: the lease can still move between here and there.
-            _ if play.strict_expected => velvet_db::LeaseExpectation {
-                playback_id: Some(expected.to_owned()),
-                exact_owner: owner.device.clone(),
-                ..Default::default()
-            },
-            Some(ref cur)
-                if cur.playback_id == expected || (tv.is_some() && cur.owner_device == tv) =>
-            {
-                velvet_db::LeaseExpectation {
-                    playback_id: Some(cur.playback_id.clone()),
-                    epoch: Some(cur.epoch),
-                    playing: Some(expected.to_owned()),
-                    ..Default::default()
+            strict_expectation(&play, expected, &owner)
+        } else {
+            let current = state.db.playhead(&key).await?;
+            match recovery_expectation(&play, expected, tv.as_deref(), current.as_ref()) {
+                Some(expectation) => expectation,
+                None => {
+                    state.preflight.debrid_routes.release_failed_attempt_for(
+                        &playback_id,
+                        principal.enrolled().then_some(principal.id.as_str()),
+                    );
+                    return Err(AfterPlayError::Superseded {
+                        owner_name: current.map(|cur| cur.owner_name),
+                    });
                 }
             }
-            Some(cur) => {
-                state.preflight.debrid_routes.release_failed_attempt_for(
-                    &playback_id,
-                    principal.enrolled().then_some(principal.id.as_str()),
-                );
-                return Err(AfterPlayError::Superseded {
-                    owner_name: Some(cur.owner_name),
-                });
-            }
-            None => velvet_db::LeaseExpectation {
-                playback_id: Some(expected.to_owned()),
-                ..Default::default()
-            },
         };
         match state
             .db
@@ -981,19 +1001,22 @@ async fn resolve_report_viewer(
     {
         return Ok(stale());
     }
-    if unleased
-        && let Some(id) = pid
-        && state.db.playback_retired(id).await.map_err(unavailable)?
-    {
-        // The TV is switching away from this play, and the new source has not reported:
-        // the unit is still this screen's, so the report is late and the TV must not yield.
+    if unleased && let Some(id) = pid {
         let writer = play_owner(state, principal, tv.as_deref());
-        let switching = state
+        match state
             .db
-            .switch_pending(id, &writer)
+            .retired_play(id, &viewer, &writer, chrono::Utc::now())
             .await
-            .map_err(unavailable)?;
-        return Ok(Ignore(if switching { "stale" } else { "superseded" }));
+            .map_err(unavailable)?
+        {
+            // Reclaimable: the switch away from this play never reported, so the write
+            // transaction gives the unit back to it.
+            RetiredPlay::No | RetiredPlay::Reclaimable => {}
+            // The TV is switching away from this play, and the new source has not reported:
+            // the unit is still this screen's, so the report is late and the TV must not yield.
+            RetiredPlay::Switching => return Ok(Ignore("stale")),
+            RetiredPlay::Superseded => return Ok(Ignore("superseded")),
+        }
     }
     Ok(Save(viewer))
 }
@@ -1803,6 +1826,7 @@ mod tests {
                 source: None,
                 expected_playback_id: None,
                 strict_expected: false,
+                switch_seq: None,
             },
         )
         .await

@@ -187,8 +187,11 @@
     rollbackTimer: 0,
     // The playGen of a source switch still resolving over the video it would replace.
     pendingSwitch: 0,
-    // Switches the Brain may still be settling: plays in flight and unanswered drops.
-    openSwitches: 0,
+    // Counts every switch and recovery this TV asks for. The Brain never lets an earlier one
+    // take the title from a later one, in whatever order they arrive.
+    switchSeq: 0,
+    // A failed switch waiting for someone to watch before it goes back: { token, reason }.
+    deferredRevert: null,
     code4RetriedKey: "",
     lastHomeRaw: "",
     radarHomeStale: false,
@@ -351,9 +354,9 @@
         media_id: p.mediaId || "",
         title: p.title || "",
         subtitle: null,
-        position_secs: v && isFinite(v.currentTime) ? v.currentTime : 0,
-        duration_secs: v && isFinite(v.duration) ? v.duration : 0,
-        paused: v ? !!v.paused : false,
+        position_secs: p.stalled ? p.stalled.pos : (v && isFinite(v.currentTime) ? v.currentTime : 0),
+        duration_secs: p.stalled ? (p.stalled.duration || 0) : (v && isFinite(v.duration) ? v.duration : 0),
+        paused: p.stalled ? !p.playWhenReady : (v ? !!v.paused : false),
         stream_badge: p.badge || ""
       };
       if (p.playbackId) nowPlaying.playback_id = p.playbackId;
@@ -683,11 +686,27 @@
     state.recoveryHold = null;
   }
 
+  // Changes whenever the player starts, detaches or stops a source: a late answer about one
+  // source never acts on the next.
+  function playerSession() {
+    return state.player ? state.player.sessionGen : 0;
+  }
+
+  // A source picked by hand is still resolving over the video it would replace.
+  function switchPending() {
+    return !!state.pendingSwitch && state.pendingSwitch === state.playGen;
+  }
+
+  // The app is in front and playback was not paused.
+  function watching() {
+    return !document.hidden && !!state.player && !!state.player.playWhenReady;
+  }
+
   // A hold on a source still on trial lives as long as that trial, not as long as playGen:
   // opening Sources over it must not strand it.
   function holdIsStale(hold) {
     return (hold.token ? hold.token !== state.rollback.token : hold.gen !== state.playGen) ||
-      !state.brain || hold.viewer !== state.brain.viewer || !!(state.player && state.player.yielded);
+      hold.session !== playerSession() || !state.brain || hold.viewer !== state.brain.viewer || !!(state.player && state.player.yielded);
   }
 
   function holdCopyForLayer(layer) {
@@ -710,6 +729,7 @@
     var hold = {
       gen: state.playGen,
       token: state.rollback.active() ? state.rollback.token : 0,
+      session: playerSession(),
       viewer: state.brain ? state.brain.viewer : null,
       layer: layer,
       launchOpts: currentLaunch,
@@ -719,7 +739,7 @@
       delayMs: existing ? Math.min(5000, Math.max(2000, existing.delayMs || 2000)) : 2000,
       probeInFlight: false,
       resuming: false,
-      paused: !!(existing && existing.paused),
+      paused: existing ? existing.paused : !watching(),
       expired: false,
       timer: 0
     };
@@ -775,6 +795,11 @@
       expireRecoveryHold(hold);
       return;
     }
+    if (switchPending()) {
+      // The pick decides what plays next. If it fails, the hold is still here.
+      scheduleRecoveryCheck(hold);
+      return;
+    }
     if (state.lanUp === false) {
       hold.layer = "A";
       showToast(holdCopyForLayer("A"), true);
@@ -787,6 +812,10 @@
       if (state.recoveryHold !== hold || hold.resuming || hold.paused || hold.expired) return;
       if (holdIsStale(hold)) {
         clearRecoveryHold();
+        return;
+      }
+      if (switchPending()) {
+        scheduleRecoveryCheck(hold);
         return;
       }
       if (Date.now() - hold.sinceMs >= 600000) {
@@ -851,12 +880,13 @@
     }
     var errGen = state.playGen;
     var errViewer = state.brain.viewer;
+    var errSession = playerSession();
     // During a switch's trial the answer belongs to the trial: opening Sources bumps playGen,
     // and must not drop the new source's failure.
     var token = state.rollback.active() ? state.rollback.token : 0;
     function stale() {
       return (token ? token !== state.rollback.token : errGen !== state.playGen) ||
-        !state.brain || errViewer !== state.brain.viewer || !!(state.player && state.player.yielded);
+        errSession !== playerSession() || !state.brain || errViewer !== state.brain.viewer || !!(state.player && state.player.yielded);
     }
     state.rollback.suspend();
     showToast("Reconnecting\u2026", true);
@@ -872,6 +902,14 @@
         // Going back beats retrying. A code 4 nobody retried is not evidence about the decoder.
         if (state.player && code !== 4) state.player.reportOutcome("network_error");
         sourceFailed("start");
+        return;
+      }
+      if (switchPending()) {
+        // The old source died while the pick that replaces it resolves. A retry could land on
+        // top of that pick, so it ends here.
+        if (state.player && code !== 4) state.player.reportOutcome("network_error");
+        settleFailedPlay(state.player, null);
+        showToast("Starting stream…", true);
         return;
       }
       // Brain and WAN are healthy: genuine source failure (State D).
@@ -930,11 +968,26 @@
       hold.timer = 0;
     }
     hold.paused = true;
+    if (state.player) state.player.playWhenReady = false;
     showToast("Paused — press Play to resume when reconnected.", true);
     return true;
   }
 
+  // A stalled source whose trial ended some other way (a cancelled pick, an Undo) has no loader
+  // left to play. Opens it again where it was.
+  function resumeStalled() {
+    if (!enterRecoveryHold("B", { pos: state.player.position() })) return;
+    showToast("Reconnecting\u2026", true);
+    runRecoveryCheck(state.recoveryHold);
+  }
+
   function playOrReclaim(toggle) {
+    if (state.deferredRevert) {
+      if (toggle) state.player.togglePause();
+      else state.player.play();
+      settleDeferredRevert();
+      return;
+    }
     var hold = state.recoveryHold;
     if (hold) {
       if (toggle && !hold.paused && !hold.expired) {
@@ -945,11 +998,17 @@
       hold.expired = false;
       hold.paused = false;
       hold.delayMs = 2000;
+      if (state.player) state.player.playWhenReady = true;
       showToast(holdCopyForLayer(hold.layer), true);
       runRecoveryCheck(hold);
       return;
     }
     var player = state.player;
+    if (player.active && !player.yielded && player.stalled && !state.rollback.active() && !switchPending()) {
+      player.play();
+      resumeStalled();
+      return;
+    }
     if (!player.active || !player.yielded) return toggle ? player.togglePause() : player.play();
     if (player.viewer !== state.brain.viewer) return;
     // An explicit Play after Catch needs a new lease. Keep the old session
@@ -1684,7 +1743,7 @@
       case "fetch_streams":
         if (!brain.connected) return;
         (function (c) {
-          if (state.pendingSwitch === state.playGen) hideToast();
+          if (switchPending()) hideToast();
           state.playGen += 1;
           var token = beginStreamResolve(state, c);
           var partId = playbackPartId(c);
@@ -2273,7 +2332,7 @@
       startSecs = interrupted.launch.startSecs;
     } else if (!cmd.start_from_beginning && player && player.active && !player.yielded && player.video &&
         player.mediaId === unit.media_id && player.season == unit.season && player.episode == unit.episode) {
-      startSecs = isFinite(player.video.currentTime) ? player.video.currentTime : 0;
+      startSecs = player.stalled ? player.stalled.pos : (isFinite(player.video.currentTime) ? player.video.currentTime : 0);
     } else {
       var resInfo = computeResumeSecs(unit.media_id, unit.season, unit.episode, !!cmd.start_from_beginning);
       startSecs = resInfo.startSecs;
@@ -2392,7 +2451,7 @@
     var video = player && player.video;
     var launch = state.lastLaunchOpts;
     if (!opts.manualChoice || opts.isRecovery || !playbackId || !launch || !video || state.recoveryHold ||
-        !player.active || player.detached || player.yielded || player.viewer !== state.brain.viewer) return null;
+        !player.active || player.detached || player.stalled || player.yielded || player.viewer !== state.brain.viewer) return null;
     var from = launch.candidate || { id: launch.streamId, direct_url: launch.directUrl };
     var to = opts.candidate || { id: opts.streamId, direct_url: opts.directUrl };
     var sameUnit = player.mediaId === req.media_id && player.season == req.season && player.episode == req.episode;
@@ -2403,7 +2462,7 @@
       local: player.streamRoute === "local" || isLocalCandidate(launch.candidate),
       launch: Object.assign({}, launch, {
         candidate: SourceRollback.savedCandidate(launch.candidate),
-        startSecs: video.currentTime > 0 ? video.currentTime : (player.lastGoodPos || 0),
+        startSecs: player.position(),
         isFallback: true
       })
     };
@@ -2428,10 +2487,13 @@
       attached && video.videoWidth > 0 && video.readyState >= 2,
       attached && !player.yielded && !video.paused && !document.hidden);
     if (effect === "restored") showToast(SourceRollback.NOTICES[state.rollback.reason]);
+    else if (effect === "failed") revertFailed(false);
     else if (effect === "check_outage") {
-      // Nothing has moved for a while. It may be the network rather than the source.
+      // Nothing has moved for a while. It may be the network rather than the source. Either way
+      // it must not start again on its own while that is being found out.
+      player.holdStalled();
       diagnoseAndHandlePlaybackError({
-        code: 2, pos: video.currentTime > 0 ? video.currentTime : (player.lastGoodPos || 0), bufferedAhead: 0,
+        code: 2, pos: player.position(), bufferedAhead: 0,
         streamRoute: player.streamRoute || "unknown", playbackId: player.playbackId || ""
       });
     }
@@ -2439,33 +2501,58 @@
 
   // True when the failure was a switch's (or its rollback's) to settle.
   function sourceFailed(reason) {
+    if (state.rollback.armed() && !watching()) {
+      // Nothing starts behind another app or in an empty room. It waits, silent, for Play.
+      state.rollback.suspend();
+      clearRecoveryHold();
+      state.player.holdStalled();
+      state.player.pause();
+      state.deferredRevert = { token: state.rollback.token, reason: reason };
+      showToast("Paused — press Play to resume.", true);
+      return true;
+    }
     var effect = state.rollback.fail(reason);
     if (effect === "revert") revertToPrevious();
     else if (effect === "failed") revertFailed(false);
     return effect !== "none";
   }
 
-  // Without internet, only a source from this house is worth going back to.
+  function settleDeferredRevert() {
+    var deferred = state.deferredRevert;
+    if (!deferred || !watching()) return;
+    state.deferredRevert = null;
+    if (deferred.token === state.rollback.token) sourceFailed(deferred.reason);
+  }
+
+  // Without internet, only a source from this house is worth going back to. Paused or hidden,
+  // the hold stays as it is, and Play comes back through here.
   function revertOnOutage() {
+    if (!watching()) return false;
     if (state.rollback.outage(true) !== "revert") return false;
     revertToPrevious();
     return true;
   }
 
   function revertFailed(alreadyReported) {
-    state.rollback.cancel();
+    cancelTrial();
     clearRecoveryHold();
     state.player.stop(alreadyReported);
     showToast(SourceRollback.NOTICES.failed);
   }
 
+  function cancelTrial() {
+    state.rollback.cancel();
+    state.deferredRevert = null;
+  }
+
   // Nothing is owed to the previous source any more. A revert under way leaves no picture.
   function cancelRollback() {
-    state.rollback.cancel();
+    cancelTrial();
     if (state.player && state.player.detached) state.player.stop(true);
   }
 
-  // One attempt, under the failed source's exact lease: any newer play wins over it.
+  // One attempt, under the failed source's exact lease (the last one the Brain minted for it):
+  // any newer play wins over it.
   function revertToPrevious() {
     var brain = state.brain;
     var player = state.player;
@@ -2473,7 +2560,7 @@
     var opts = state.rollback.saved.launch;
     var viewer = brain.viewer;
     var req = playRequest(opts);
-    req.expected_playback_id = player.playbackId;
+    req.expected_playback_id = player.unstartedId || player.playbackId;
     req.strict_expected_playback_id = true;
     function wanted() { return token === state.rollback.token; }
     clearRecoveryHold();
@@ -2487,7 +2574,11 @@
         return;
       }
       state.rollback.restarting();
-      return startPlayer(opts, req, reply, playableUrl(reply, opts), viewer).then(function () {
+      // Home or Pause was pressed since: the picture is there on return, but nothing plays.
+      var paused = !watching();
+      var started = startPlayer(opts, req, reply, playableUrl(reply, opts), viewer);
+      if (paused) player.pause();
+      return started.then(function () {
         hideToast();
         loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, player.playbackId, opts.partId);
         pushWsDeviceState();
@@ -2508,11 +2599,14 @@
   function cancelSwitchOrRevert() {
     if (state.player && state.player.detached) {
       cancelRollback();
-    } else if (state.pendingSwitch && state.pendingSwitch === state.playGen && state.player && state.player.active) {
+    } else if (switchPending() && state.player && state.player.active) {
       state.playGen += 1;
+      // What the pick was to replace carries on: held, stalled or playing.
+      if (state.recoveryHold) state.recoveryHold.gen = state.playGen;
     } else return false;
     state.pendingSwitch = 0;
     showToast("Cancelled");
+    if (state.player.stalled && !state.recoveryHold) resumeStalled();
     requestFrame();
     return true;
   }
@@ -2524,26 +2618,33 @@
       p.season == req.season && p.episode == req.episode ? p.playbackId : "";
   }
 
-  // A play the TV will not start. If it was to replace one still on screen, that one gets the
-  // playhead back.
+  // A play the TV will not start. If the one it was to replace is still on screen, that one gets
+  // the playhead back. Once anything newer plays, the lease is no longer this reply's to give.
   function dropReply(reply, replaced, viewer) {
     if (!reply) return;
-    if (!replaced || !reply.playback_id) {
-      if (reply.lease_id) state.brain.releaseStream(reply.lease_id, false, viewer);
-      return;
+    var p = state.player;
+    var kept = replaced && reply.playback_id && p && p.active && !p.detached && p.playbackId === replaced;
+    state.brain.releaseStream(reply.lease_id, false, viewer, kept ? reply.playback_id : undefined);
+  }
+
+  // A recovery whose reply cannot be played. If its source is about to give way to the previous
+  // one, that swap has to name this newest lease, so nothing is given back first.
+  function dropUnplayable(reply, opts, replaced, viewer) {
+    if (opts.isRecovery && reply && reply.playback_id && state.rollback.armed()) {
+      state.player.unstartedId = reply.playback_id;
+      replaced = "";
     }
-    state.openSwitches += 1;
-    Promise.resolve(state.brain.releaseStream(reply.lease_id, false, viewer, reply.playback_id)).then(function () {
-      state.openSwitches -= 1;
-    });
+    dropReply(reply, replaced, viewer);
   }
 
   function launchStreamCandidate(opts) {
     var brain = state.brain;
     var viewer = brain.viewer;
     var gen = opts.gen || state.playGen;
+    var session = playerSession();
     function stillWanted() {
       if (opts.isRecovery) {
+        if (session !== playerSession()) return false;
         var activeHold = opts.recoveryHold;
         if (activeHold) {
           if (state.recoveryHold !== activeHold || activeHold.paused || activeHold.expired) {
@@ -2563,17 +2664,19 @@
     var cand = opts.candidate || null;
     var req = playRequest(opts);
     if (cand && cand.season_pin) state.fallbackQueue = [];
-    if (opts.expectedPlaybackId) req.expected_playback_id = opts.expectedPlaybackId;
-    var replaced = opts.isRecovery || opts.isFallback ? "" : playingUnitId(req);
-    if (replaced && opts.isSwitch) {
-      // Exact, so a slow reply can never retire a newer play. While an earlier switch is
-      // unsettled the lease may briefly be that one's: then this TV holding it is enough.
-      req.expected_playback_id = replaced;
-      if (!state.openSwitches) req.strict_expected_playback_id = true;
+    if (opts.expectedPlaybackId) {
+      req.expected_playback_id = opts.expectedPlaybackId;
+      req.switch_seq = ++state.switchSeq;
     }
-    if (replaced) state.openSwitches += 1;
+    var replaced = opts.isRecovery ? opts.expectedPlaybackId : opts.isFallback ? "" : playingUnitId(req);
+    if (replaced && opts.isSwitch) {
+      // Exact, so a slow reply can never retire a newer play. The Brain may still hold an
+      // earlier switch from this same play that was dropped or lost: this later one replaces it.
+      req.expected_playback_id = replaced;
+      req.strict_expected_playback_id = true;
+      req.switch_seq = ++state.switchSeq;
+    }
     function settled() {
-      if (replaced) state.openSwitches -= 1;
       if (state.pendingSwitch === gen) state.pendingSwitch = 0;
       if (opts.recoveryHold) opts.recoveryHold.resuming = false;
     }
@@ -2590,21 +2693,23 @@
         var unconfirmed = cand && cand.season_pin && (!url || !confirmsPrint(cand, req, reply));
         if (unconfirmed || !url) {
           if (opts.recoveryHold && state.recoveryHold === opts.recoveryHold) clearRecoveryHold();
-          dropReply(reply, replaced);
+          dropUnplayable(reply, opts, replaced, viewer);
           if (opts.isRecovery && sourceFailed("start")) return;
           if (unconfirmed) failPinnedEpisode();
           else failStreamCandidate(cand, null, opts.startSecs || 0);
           return;
         }
-        return startPlayer(opts, req, reply, url, viewer).then(function () {
-          if (opts.recoveryHold ? holdIsStale(opts.recoveryHold) : (gen !== state.playGen || viewer !== brain.viewer)) return;
+        var started = startPlayer(opts, req, reply, url, viewer);
+        var attached = playerSession();
+        return started.then(function () {
+          if (attached !== playerSession() || viewer !== brain.viewer || (!opts.recoveryHold && gen !== state.playGen)) return;
           clearRecoveryHold();
           state.automaticGen = null;
           loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, (reply && reply.playback_id) || "", opts.partId);
           pushWsDeviceState();
         }, function (err) {
           // start() rejects an unusable URL before the player takes the lease.
-          dropReply(reply, replaced, viewer);
+          dropUnplayable(reply, opts, replaced, viewer);
           throw err;
         });
       }, function (err) {
@@ -2621,7 +2726,8 @@
           showToast("Playback moved to another device");
           return;
         }
-        if (opts.isRecovery && err && (!err.status || err.code === "BRAIN_NO_INTERNET")) {
+        // Only the connection is worth waiting for. A reply that cannot be played stays so.
+        if (opts.isRecovery && err && (err.networkError || err.timeout || err.code === "BRAIN_NO_INTERNET")) {
           if (err.code === "BRAIN_NO_INTERNET" && revertOnOutage()) return;
           var recLayer = state.lanUp === false ? "A" : (err.code === "BRAIN_NO_INTERNET" ? "C" : "B");
           enterRecoveryHold(recLayer, {
@@ -2690,7 +2796,7 @@
   // Nothing is left to try. A fallback started from a video error keeps the failed element up,
   // so it is stopped; a video that is still playing stays. Returns the text to show.
   function settleFailedPlay(player, err) {
-    if (player && player.active && player.video && player.video.error) {
+    if (player && player.active && ((player.video && player.video.error) || player.stalled)) {
       player.stop(false);
     }
     return formatPlayError(err);
@@ -5560,6 +5666,7 @@
         if (NavSounds && NavSounds.suspend) NavSounds.suspend();
       } else {
         if (NavSounds && NavSounds.resume) NavSounds.resume();
+        settleDeferredRevert();
         if (state.brain && state.brain.connected && !state.brain.wsConnected) {
           state.brain.connectWs();
         }
@@ -6157,7 +6264,7 @@
         // takes this title has it.
         if (!samePlaybackUnit(ev, player) || (ev.owner_device && ev.owner_device === myId)) return;
         cancelRollback();
-        if (ev.position_secs >= 0) {
+        if (typeof ev.position_secs === "number" && isFinite(ev.position_secs) && ev.position_secs >= 0) {
           brain.indexProgress({ media_id: player.mediaId, season: player.season, episode: player.episode,
             position_secs: ev.position_secs }, "catch");
         }

@@ -394,6 +394,68 @@ class SourceRollbackSeamTest {
         assertBackOnA(4, "pb-2", SourceRollback.Reason.START)
     }
 
+    /** B is held by an outage, which ends; its recovery is play 3. */
+    private fun recoverB() {
+        switchToB()
+        health = { MockResponse().setResponseCode(503) }
+        fail(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+        settle()
+        health = { json("""{"status":"ok","wan":"online"}""") }
+        repeat(20) {
+            if (plays().size < 3) {
+                run(1000)
+                settle()
+            }
+        }
+        assertEquals("torz:b", plays()[2].getString("stream_id"))
+    }
+
+    @Test
+    fun aRecoveryThatCannotBePlayedGoesBackUnderTheLeaseItWasGiven() {
+        for (url in listOf("", """"url":"http://169.254.169.254/x.mp4",""")) {
+            requests.clear()
+            playReply = { _, n -> if (n == 3) json("""{$url"playback_id":"pb-3","lease_id":"lease-3"}""") else null }
+            recoverB()
+            assertBackOnA(4, "pb-3", SourceRollback.Reason.START)
+            assertTrue(releases().any { it.optString("lease_id") == "lease-3" && !it.has("abandoned_playback_id") })
+            assertEquals("no retry loop", 4, plays().size)
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun aRecoveryAnsweredAfterPauseGivesTheUnitBackToTheHeldSource() {
+        val gate = CountDownLatch(1)
+        playReply = { _, n ->
+            if (n == 3) gate.await(10, TimeUnit.SECONDS)
+            null
+        }
+        recoverB()
+        activity.onRemoteCommand(RemoteCommand.Dpad(DpadAction.PLAY_PAUSE))
+        gate.countDown()
+        await("given back") { releases().any { it.optString("abandoned_playback_id") == "pb-3" } }
+        assertEquals("pb-2", playback.session?.brainPlaybackId)
+        assertEquals(SourceRollback.State.SUSPENDED, rollback)
+    }
+
+    @Test
+    fun aRestoredSourceThatNeverShowsAPictureEndsInOneNotice() {
+        switchToB()
+        decodeError()
+        play(3)
+        playback.pause()
+        run(60_000)
+        assertEquals("a pause is not a stall", SourceRollback.State.REVERTING, rollback)
+        playback.play()
+        run(24_000)
+        assertEquals(SourceRollback.State.REVERTING, rollback)
+        run(1500)
+        assertEquals(SourceRollback.FAILED_NOTICE, notice)
+        assertStopped()
+        settle()
+        assertEquals("no second revert", 3, plays().size)
+    }
+
     @Test
     fun withoutInternetOnlyALocalSourceComesStraightBack() {
         for (local in listOf(true, false)) {
@@ -490,14 +552,24 @@ class SourceRollbackSeamTest {
         await("other title") { playback.session?.context?.mediaId == "movie:8" }
     }
 
+    private fun switchViewer() {
+        command("""{"cmd":"select_profile","expected_profile_id":"household","profile_id":"profile:b","stop_playback":true}""")
+        await("stopped for the switch") { playback.mode == VelvetPlaybackController.Mode.IDLE }
+    }
+
     @Test
     fun anotherViewerCancelsATrialAndARevert() {
         switchToB()
-        command("""{"cmd":"select_profile","expected_profile_id":"household","profile_id":"profile:b","stop_playback":true}""")
-        await("stopped for the switch") { playback.mode == VelvetPlaybackController.Mode.IDLE }
+        switchViewer()
         assertStopped()
         settle()
         assertEquals(2, plays().size)
+        controller.pause().stop().destroy()
+
+        requests.clear()
+        duringRevert(::switchViewer)
+        assertStopped()
+        assertEquals(3, plays().size)
     }
 
     private fun movedTo(id: String, previous: String?, owner: String? = null) = activity.onRemoteCommand(
@@ -563,9 +635,9 @@ class SourceRollbackSeamTest {
         assertEquals("Cancelled", notice)
         pick("c")
         await("C in flight") { plays().size == 3 }
-        // The lease may be B's for a moment, so this TV holding it has to be enough.
-        assertEquals("pb-1", plays()[2].getString("expected_playback_id"))
-        assertFalse(plays()[2].has("strict_expected_playback_id"))
+        // The lease may be B's for a moment: C outranks it.
+        assertSwitchFrom("pb-1", 1, plays()[1])
+        assertSwitchFrom("pb-1", 2, plays()[2])
         activity.onRemoteCommand(RemoteCommand.Dpad(DpadAction.BACK))
         gates.forEach { it.countDown() }
         await("both given back") { releases().size == 2 }
@@ -578,7 +650,78 @@ class SourceRollbackSeamTest {
         assertEquals("pb-1", playback.session?.brainPlaybackId)
         pick("b")
         play(4)
-        assertTrue(plays()[3].getBoolean("strict_expected_playback_id"))
+        assertSwitchFrom("pb-1", 3, plays()[3])
+    }
+
+    private fun assertSwitchFrom(expected: String, seq: Long, play: JSONObject) {
+        assertEquals(expected, play.getString("expected_playback_id"))
+        assertTrue(play.getBoolean("strict_expected_playback_id"))
+        assertEquals(seq, play.getLong("switch_seq"))
+    }
+
+    @Test
+    fun aCancelledSwitchAnsweredAfterANewerOneStartedGivesNothingBack() {
+        val slow = CountDownLatch(1)
+        playReply = { _, n ->
+            if (n == 2) slow.await(10, TimeUnit.SECONDS)
+            null
+        }
+        start()
+        playA()
+        pick("b")
+        await("B in flight") { plays().size == 2 }
+        activity.onRemoteCommand(RemoteCommand.Dpad(DpadAction.BACK))
+        pick("c")
+        play(3)
+        slow.countDown()
+        await("B released") { releases().any { it.optString("lease_id") == "lease-2" } }
+        settle()
+        // Handing pb-2 back would return the title to A, which C has already replaced.
+        assertTrue(releases().none { it.has("abandoned_playback_id") })
+        assertEquals("pb-3", playback.session?.brainPlaybackId)
+        assertEquals("A is still the way back from C", SourceRollback.State.STARTING, rollback)
+    }
+
+    @Test
+    fun thePickAfterALostReplyIsStillFencedAndOutranksIt() {
+        playReply = { _, n ->
+            if (n == 2) played(2).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY) else null
+        }
+        start()
+        playA()
+        pick("b")
+        await("the lost reply") { notice == "Can’t reach your Velvet Brain." }
+        assertEquals("A plays on", "pb-1", playback.session?.brainPlaybackId)
+        pick("c")
+        play(3)
+        assertSwitchFrom("pb-1", 1, plays()[1])
+        assertSwitchFrom("pb-1", 2, plays()[2])
+    }
+
+    @Test
+    fun aHeldSourceIsNotRecoveredOverThePickThatReplacesIt() {
+        val gate = CountDownLatch(1)
+        playReply = { _, n ->
+            if (n == 2) gate.await(10, TimeUnit.SECONDS)
+            null
+        }
+        start()
+        playA()
+        health = { MockResponse().setResponseCode(503) }
+        fail(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+        await("held") { playback.isHoldingForRecovery }
+        settle()
+        pick("b")
+        await("B in flight") { plays().size == 2 }
+        health = { json("""{"status":"ok","wan":"online"}""") }
+        repeat(8) {
+            run(1000)
+            settle()
+        }
+        gate.countDown()
+        play(2)
+        settle()
+        assertEquals(listOf("torz:a", "torz:b"), plays().map { it.getString("stream_id") })
     }
 
     @Test

@@ -2370,6 +2370,11 @@ struct StreamPlayRequest {
     /// exact id still holds the lease on this same TV, even against a newer play of its own.
     #[serde(default)]
     strict_expected_playback_id: bool,
+    /// Sent with `expected_playback_id`, rising with every switch and recovery this TV asks for.
+    /// A late request never takes the lease from a later one, and a strict switch may replace
+    /// an earlier switch from the same play that never reported.
+    #[serde(default)]
+    switch_seq: Option<u64>,
 }
 
 /// Media kind implied by a media id (`movie:`, `anime:`, `al:`, `work:`, `series:`/`tv:`).
@@ -2981,6 +2986,7 @@ async fn play_stream(
                 source: None,
                 expected_playback_id: expected_playback_id.as_deref(),
                 strict_expected: request.strict_expected_playback_id,
+                switch_seq: request.switch_seq,
             };
             match crate::playhead::check_recovery_playhead(&state, &principal, &planned).await {
                 Ok(()) => {}
@@ -4435,6 +4441,7 @@ struct StreamRelease {
 async fn release_stream(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(release): Json<StreamRelease>,
 ) -> StatusCode {
@@ -4442,7 +4449,7 @@ async fn release_stream(
         &state,
         access.as_ref().map(|Extension(a)| a),
         &headers,
-        None,
+        connect.map(|Extension(ConnectInfo(addr))| addr.ip()),
     );
     if release.lease_id.is_none() && release.abandoned_playback_id.is_none() {
         return StatusCode::UNPROCESSABLE_ENTITY;
@@ -10346,6 +10353,7 @@ mod tests {
                 source: None,
                 expected_playback_id: None,
                 strict_expected: false,
+                switch_seq: None,
             },
         )
         .await
@@ -12277,6 +12285,7 @@ mod tests {
                     source: None,
                     expected_playback_id: None,
                     strict_expected: false,
+                    switch_seq: None,
                 },
             )
         };

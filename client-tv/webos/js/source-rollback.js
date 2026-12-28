@@ -66,9 +66,11 @@
     var moved = positionMs - this._lastPos;
     this._lastNow = nowMs;
     this._lastPos = positionMs;
-    if (this.state === "reverting" && this._restarted && frame) {
+    if (this.state === "reverting" && this._restarted) {
+      if (playing) this._idle += elapsed;
+      if (!frame && this._idle < STALL_MS) return "none";
       this._end();
-      return "restored";
+      return frame ? "restored" : "failed";
     }
     if (!playing || (this.state !== "starting" && this.state !== "proving")) return "none";
     if (this.state === "starting" && frame) {
@@ -94,9 +96,10 @@
     if (this.armed()) this.state = "suspended";
   };
 
-  // The held source plays again, from the start of its trial.
+  // The held source plays again, from the start of its trial, or of its wait for a picture.
   SourceRollback.prototype.resume = function (nowMs) {
     if (this.state === "suspended") this._start(nowMs);
+    else this._idle = 0;
   };
 
   // A real outage. Only a local source is worth going back to without the internet.
@@ -118,9 +121,12 @@
     return "revert";
   };
 
-  // `saved` is in the player and has yet to show a frame.
+  // `saved` is in the player and has yet to show a frame. It gets as long as the source it
+  // stands in for did.
   SourceRollback.prototype.restarting = function () {
-    if (this.state === "reverting") this._restarted = true;
+    if (this.state !== "reverting") return;
+    this._restarted = true;
+    this._idle = 0;
   };
 
   // Back, Stop, another pick, title or viewer, or another screen: nothing is owed any more.

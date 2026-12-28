@@ -489,6 +489,7 @@ async fn a_strict_play_never_retires_a_newer_play_on_the_same_tv() {
             source: None,
             expected_playback_id: Some(&id(&b)),
             strict_expected: true,
+            switch_seq: None,
         },
     )
     .await;
@@ -503,6 +504,71 @@ async fn a_strict_play_never_retires_a_newer_play_on_the_same_tv() {
     other["device_id"] = json!("tv-den");
     let (status, _) = tv_play(&client, &base, other).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A plays. C is picked and cancelled, D is picked and starts, and only then does the Brain
+/// finish resolving C. D keeps the unit, its lease and its reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_cancelled_switch_never_retires_the_one_picked_after_it() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let _lr = tv(&state, "tv-lr", "Living Room");
+    let id = |reply: &Value| reply["playback_id"].as_str().unwrap().to_string();
+    let a = id(&tv_play(&client, &base, json!({})).await.1);
+    let switch = |seq: u64| json!({"expected_playback_id": a, "strict_expected_playback_id": true, "switch_seq": seq});
+    // The reply to the first switch is lost: A plays on and the next pick simply follows it.
+    let (status, lost) = tv_play(&client, &base, switch(1)).await;
+    assert_eq!(status, StatusCode::OK, "{lost}");
+    let (status, d) = tv_play(&client, &base, switch(3)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "never a 409 against this TV itself: {d}"
+    );
+    let (status, refused) = tv_play(&client, &base, switch(2)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+
+    // C had already passed the first check when D arrived: the transaction refuses it too.
+    let caller = crate::playhead::principal(
+        &state,
+        None,
+        &HeaderMap::new(),
+        Some("127.0.0.1".parse().unwrap()),
+    );
+    let raced = crate::playhead::after_play(
+        &state,
+        &caller,
+        crate::playhead::PlayStarted {
+            media_id: Some(MOVIE),
+            season: None,
+            episode: None,
+            claimed_device: Some("tv-lr"),
+            attempt_id: None,
+            source: None,
+            expected_playback_id: Some(&a),
+            strict_expected: true,
+            switch_seq: Some(2),
+        },
+    )
+    .await;
+    assert!(matches!(
+        raced,
+        Err(crate::playhead::AfterPlayError::Superseded { .. })
+    ));
+    let held = held_by(&state).await;
+    assert_eq!(held.playback_id, id(&d));
+    assert_eq!(held.prev_playback_id.as_deref(), Some(a.as_str()));
+    let (_, ack) = post(
+        &client,
+        format!("{base}/api/v1/progress"),
+        progress(
+            610.0,
+            json!({"playback_id": id(&d), "event_seq": 1, "device_id": "tv-lr"}),
+        ),
+    )
+    .await;
+    assert_eq!(ack["applied"], true);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -600,6 +666,7 @@ async fn lan_play(state: &Arc<BrainState>, device: &str, media: &str) -> String 
             source: None,
             expected_playback_id: None,
             strict_expected: false,
+            switch_seq: None,
         },
     )
     .await

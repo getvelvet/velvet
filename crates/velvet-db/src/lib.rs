@@ -34,7 +34,7 @@ pub use releases::{
 };
 pub use works::playheads::{
     Acquired, FenceOutcome, FencedProgress, HOUSEHOLD_VIEWER, LeaseExpectation, LeaseOwner,
-    Playhead, PlayheadKey, ProgressFence,
+    Playhead, PlayheadKey, ProgressFence, RetiredPlay,
 };
 pub use works::{
     ConnectionMembers, EpisodeHint, FranchiseSpine, IdentityMatch, IdentityQuery, LEGACY_NAMESPACE,
@@ -184,6 +184,8 @@ struct DbCache {
     /// Per-title history removal tombstones (`canonical_history_key -> cleared_through`).
     /// Loaded once at open; maintained on remove, restore, and newer-play upserts.
     tombstones: RwLock<ByViewer<HashMap<String, DateTime<Utc>>>>,
+    /// The order of recent source switches (see [`works::playheads::SwitchOrder`]).
+    switch_order: RwLock<works::playheads::SwitchOrder>,
     /// Per-viewer Saved ("save for later") titles, loaded once at open and maintained on write.
     saved: RwLock<ByViewer<saved::SavedCache>>,
     /// Legacy title key ↔ canonical work (Foundation 1), updated after COMMIT.

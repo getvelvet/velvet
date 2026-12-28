@@ -184,6 +184,7 @@ test("app.js outage recovery resumes after automaticGen clears, honors 10m cap P
     api.state.player = {
       active: true,
       yielded: false,
+      playWhenReady: true,
       streamRoute: "brain_online",
       playbackId: "pb-1",
       video: { error: { code: 2 } },

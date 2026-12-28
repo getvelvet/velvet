@@ -146,6 +146,29 @@
         { "event": "fail", "reason": "decode", "state": "idle", "effect": "failed" },
         { "event": "fail", "reason": "decode", "state": "idle" }
       ] },
+    { "name": "a restored source with no picture for twenty-five seconds ends it",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "ticks", "count": 40, "state": "starting" },
+        { "event": "fail", "reason": "start", "state": "reverting", "effect": "revert", "reason_after": "start" },
+        { "event": "ticks", "count": 100, "playing": false, "state": "reverting" },
+        { "event": "restarting", "state": "reverting" },
+        { "event": "ticks", "count": 49, "state": "reverting" },
+        { "event": "ticks", "count": 1, "state": "idle", "effect": "failed" },
+        { "event": "fail", "reason": "start", "state": "idle" }
+      ] },
+    { "name": "the wait for a restored picture freezes while paused and starts over after an outage",
+      "steps": [
+        { "event": "arm", "state": "starting" },
+        { "event": "fail", "reason": "decode", "state": "reverting", "effect": "revert", "reason_after": "decode" },
+        { "event": "restarting", "state": "reverting" },
+        { "event": "ticks", "count": 40, "state": "reverting" },
+        { "event": "ticks", "count": 200, "playing": false, "state": "reverting" },
+        { "event": "ticks", "count": 9, "state": "reverting" },
+        { "event": "resume", "state": "reverting" },
+        { "event": "ticks", "count": 49, "state": "reverting" },
+        { "event": "ticks", "count": 1, "state": "idle", "effect": "failed" }
+      ] },
     { "name": "an outage while the previous source restarts keeps the notice for its first frame",
       "steps": [
         { "event": "arm", "state": "starting" },

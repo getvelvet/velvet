@@ -79,9 +79,11 @@ internal class SourceRollback<T : Any> {
         val moved = positionMs - lastPositionMs
         lastNowMs = nowMs
         lastPositionMs = positionMs
-        if (reverting && restarted && frame) {
+        if (reverting && restarted) {
+            if (playing) idleMs += elapsed
+            if (!frame && idleMs < STALL_MS) return Effect.NONE
             end()
-            return Effect.RESTORED
+            return if (frame) Effect.RESTORED else Effect.FAILED
         }
         if (!playing || (state != State.STARTING && state != State.PROVING)) return Effect.NONE
         if (state == State.STARTING && frame) {
@@ -107,9 +109,9 @@ internal class SourceRollback<T : Any> {
         if (armed) state = State.SUSPENDED
     }
 
-    /** The held source plays again, from the start of its trial. */
+    /** The held source plays again, from the start of its trial, or of its wait for a picture. */
     fun resume(nowMs: Long) {
-        if (state == State.SUSPENDED) start(nowMs)
+        if (state == State.SUSPENDED) start(nowMs) else idleMs = 0L
     }
 
     /** The hold is a real outage. Only a local source is worth going back to without the internet. */
@@ -132,9 +134,14 @@ internal class SourceRollback<T : Any> {
         return Effect.REVERT
     }
 
-    /** [saved] is in the player and has yet to show a frame. */
+    /**
+     * [saved] is in the player and has yet to show a frame. It gets as long as the source it
+     * stands in for did.
+     */
     fun restarting() {
-        if (reverting) restarted = true
+        if (!reverting) return
+        restarted = true
+        idleMs = 0L
     }
 
     /** Back, Stop, another pick, title or viewer, or another screen: nothing is owed any more. */

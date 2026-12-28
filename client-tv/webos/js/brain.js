@@ -1341,6 +1341,12 @@
   // discovery, pairing, device registration and external URLs stay untagged.
   var PERSONAL_API = /^\/api\/v1\/(?:home|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
 
+  // The connection failed, before the reply or part way through its body.
+  function networkFailed(err) {
+    if (err && typeof err === "object" && !err.status) err.networkError = true;
+    throw err;
+  }
+
   BrainClient.prototype.requestRaw = function (path, opts) {
     var self = this;
     if (!this.baseUrl) {
@@ -1366,7 +1372,10 @@
     // it is still the same Brain, even if playback hasn't stopped yet.
     if ((viewer.id != null || viewer !== this.viewer) &&
         (viewer.baseUrl !== this.baseUrl || viewer.brainId !== this.verifiedBrainId)) {
-      return Promise.reject(new Error("Brain changed"));
+      // Nothing was sent. Like an outage, it passes once the reconnect has checked the Brain.
+      var unverified = new Error("Brain changed");
+      unverified.networkError = true;
+      return Promise.reject(unverified);
     }
     var extraHeaders = o.headers;
     if (extraHeaders) {
@@ -1434,13 +1443,8 @@
           return self.requestRaw(path, opts);
         }
         return raw;
-      });
-    }, function (netErr) {
-      if (netErr && typeof netErr === "object" && !netErr.status) {
-        netErr.networkError = true;
-      }
-      throw netErr;
-    });
+      }, networkFailed);
+    }, networkFailed);
     return timeoutMs ? withTimeout(pending, timeoutMs, ctrl) : pending;
   };
 

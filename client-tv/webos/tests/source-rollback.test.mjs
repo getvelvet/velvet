@@ -70,6 +70,7 @@ const B = { id: "torz:b", info_hash: HASH("b"), file_idx: 0, provider: "torbox",
 const C = { id: "torz:c", info_hash: HASH("c"), file_idx: 0, provider: "torbox", cached: true, score: 4 };
 const MOVIE = "movie:7";
 const { copy } = contract;
+const fence = r => [r.expected_playback_id, r.strict_expected_playback_id, r.switch_seq];
 
 /** The shipped shell and player, a scripted video element, Brain and clock. */
 function shell({ viewer = "" } = {}) {
@@ -190,14 +191,22 @@ function shell({ viewer = "" } = {}) {
       t.executeCommand({ cmd: "play_stream", stream_id: cand.id, media_id: MOVIE, resolve_id: state.resolvedSources.resolveId, ...extra });
       await flush();
     },
-    /** A plays to 600 s, then the viewer picks B. */
-    async switchToB() {
+    async playA() {
       t.handleWsEvent({ type: "play_media", media_id: MOVIE });
       await flush();
       t.frame();
       await t.run(6000, { playing: true });
       video.currentTime = 600;
+    },
+    /** A plays to 600 s, then the viewer picks B. */
+    async switchToB() {
+      await t.playA();
       await t.pick(B);
+    },
+    /** Home, or the return from it. Needs bindInput(). */
+    hide(hidden) {
+      context.document.hidden = hidden;
+      docListeners.visibilitychange();
     },
   };
   return t;
@@ -295,6 +304,191 @@ test("no picture for 25 s, or one frame and a stall, both go back; a pause does 
   }
 });
 
+test("data that arrives late cannot play or move behind the hold of a stalled source", async () => {
+  const t = shell();
+  await t.switchToB();
+  t.frame();
+  await t.run(4000, { playing: true });
+  const at = t.video.currentTime;
+  t.onHealth(async () => { throw new Error("offline"); });
+  await t.run(26_000);
+  const reports = t.progress.length;
+  assert.equal(t.state.recoveryHold.layer, "B");
+  assert.equal(t.video.src, "", "the loader is gone");
+  t.frame();
+  t.emit("canplay");
+  t.emit("timeupdate");
+  await t.run(20_000, { playing: true });
+  assert.equal(t.video.paused, true);
+  assert.equal(t.player.active, true);
+  assert.equal(t.player.position(), at);
+  assert.equal(t.state.recoveryHold.pos, at);
+  t.pushWsDeviceState();
+  assert.equal(t.sent.at(-1).now_playing.position_secs, at);
+  assert.equal(t.sent.at(-1).now_playing.paused, false, "still meant to play");
+  assert.equal(t.progress.length, reports, "nothing is reported");
+  // It resumes by itself, from there.
+  t.onHealth(async () => ({ info: { wan: "online" } }));
+  await t.run(6000);
+  assert.equal(t.plays.length, 3);
+  assert.equal(t.plays[2].start_secs, at);
+  assert.equal(t.player.playbackId, "pb-3");
+  assert.equal(t.video.paused, false);
+});
+
+test("Back on a pick made over a stalled source opens that source again where it was", async () => {
+  const t = shell();
+  t.bindInput();
+  await t.switchToB();
+  t.onHealth(async () => { throw new Error("offline"); });
+  await t.run(26_000);
+  assert.equal(t.state.recoveryHold.layer, "B");
+  t.onHealth(async () => ({ info: { wan: "online" } }));
+  t.onPlay(req => (req.stream_id === C.id ? new Promise(() => {}) : {}));
+  await t.pick(C);
+  assert.equal(t.plays[2].start_secs, 600);
+  t.docListeners.keydown({ keyCode: 461, preventDefault() {} });
+  await flush();
+  assert.deepEqual([t.plays[3].stream_id, t.plays[3].start_secs, ...fence(t.plays[3])], [B.id, 600, "pb-2", undefined, 3]);
+  assert.equal(t.player.playbackId, "pb-4");
+  assert.equal(t.video.paused, false);
+});
+
+test("a late answer about the failed source says nothing about the restored one", async () => {
+  for (const healthy of [true, false]) {
+    const t = shell();
+    await t.switchToB();
+    const probe = Promise.withResolvers();
+    t.onHealth(() => probe.promise);
+    t.fail(4);
+    t.fail(3);
+    await t.run(200);
+    assert.equal(t.player.playbackId, "pb-3");
+    if (healthy) probe.resolve({ info: { wan: "online" } });
+    else probe.reject(new Error("offline"));
+    await flush();
+    assert.equal(t.player.active, true);
+    assert.equal(t.state.recoveryHold, null);
+    t.frame();
+    await t.run(600, { playing: true });
+    assert.equal(t.toast(), copy.decode);
+    assert.equal(t.state.rollback.state, "idle");
+  }
+});
+
+test("a restored source that never shows a picture ends in the same notice", async () => {
+  const t = shell();
+  await t.switchToB();
+  t.fail(3);
+  await t.run(200);
+  assert.equal(t.player.playbackId, "pb-3");
+  t.player.pause();
+  await t.run(60_000);
+  assert.equal(t.player.active, true, "a pause is not a stall");
+  t.player.play();
+  await t.run(24_000);
+  assert.equal(t.player.active, true);
+  await t.run(2000);
+  assert.equal(t.player.active, false);
+  assert.equal(t.toast(), copy.failed);
+  assert.equal(t.plays.length, 3, "no second revert");
+});
+
+test("a source that fails with nobody watching goes back once they press Play", async () => {
+  for (const how of ["paused", "hidden"]) {
+    for (const code of [3, 4]) {
+      const name = `${how}, code ${code}`;
+      const t = shell();
+      t.bindInput();
+      await t.switchToB();
+      t.frame();
+      await flush();
+      if (how === "hidden") t.hide(true);
+      else t.player.pause();
+      t.fail(code);
+      await t.run(40_000);
+      assert.equal(t.plays.length, 2, name);
+      assert.equal(t.toast(), "Paused — press Play to resume.", name);
+      if (how === "hidden") {
+        t.handleWsEvent({ type: "playback_control", action: "play" });
+        await t.run(1000);
+        assert.equal(t.plays.length, 2, "not behind another app");
+        t.hide(false);
+      } else {
+        t.handleWsEvent({ type: "play_pause" });
+      }
+      await t.run(200);
+      assert.equal(t.plays[2].stream_id, A.id, name);
+      assert.deepEqual(fence(t.plays[2]), ["pb-2", true, undefined], name);
+      assert.equal(t.video.paused, false, name);
+    }
+  }
+});
+
+test("Home during the revert leaves the restored source paused", async () => {
+  const t = shell();
+  t.bindInput();
+  await t.switchToB();
+  const reply = Promise.withResolvers();
+  t.onPlay(() => reply.promise);
+  t.fail(3);
+  await t.run(200);
+  t.hide(true);
+  reply.resolve({});
+  await flush();
+  assert.equal(t.player.playbackId, "pb-3");
+  assert.equal(t.video.paused, true, "no sound behind another app");
+  await t.run(60_000);
+  assert.equal(t.player.active, true, "nor does it time out there");
+  t.hide(false);
+  t.handleWsEvent({ type: "play_pause" });
+  assert.equal(t.video.paused, false);
+  t.frame();
+  await t.run(600, { playing: true });
+  assert.equal(t.toast(), copy.decode);
+});
+
+test("a recovery that cannot be played goes back once, under the lease it was given", async () => {
+  for (const url of [null, "javascript:alert(1)"]) {
+    const t = shell();
+    await t.switchToB();
+    let up = false;
+    t.onHealth(async () => { if (!up) throw new Error("offline"); return { info: { wan: "online" } }; });
+    t.onPlay(req => (req.stream_id === B.id ? { url } : {}));
+    t.fail(2);
+    await flush();
+    up = true;
+    await t.run(8000);
+    assert.deepEqual(t.plays.map(r => r.stream_id), [A.id, B.id, B.id, A.id], "no retry loop on " + url);
+    assert.deepEqual(fence(t.plays[3]), ["pb-3", true, undefined]);
+    assert.ok(t.releases.includes("lease-3"));
+    assert.equal(t.player.playbackId, "pb-4");
+    assert.equal(t.state.recoveryHold, null);
+  }
+});
+
+test("a recovery answered after Pause gives the title back to the held source", async () => {
+  const t = shell();
+  await t.switchToB();
+  let up = false;
+  t.onHealth(async () => { if (!up) throw new Error("offline"); return { info: { wan: "online" } }; });
+  t.fail(2);
+  await flush();
+  up = true;
+  const reply = Promise.withResolvers();
+  t.onPlay((_req, n) => (n === 3 ? reply.promise : {}));
+  await t.run(4000);
+  assert.equal(t.plays.length, 3);
+  t.handleWsEvent({ type: "playback_control", action: "pause" });
+  reply.resolve({});
+  await flush();
+  assert.deepEqual(t.releases.at(-1), { lease: "lease-3", abandoned: "pb-3" });
+  assert.equal(t.player.playbackId, "pb-2");
+  t.handleWsEvent({ type: "play_pause" });
+  await t.run(1000);
+  assert.equal(t.player.playbackId, "pb-4");
+});
+
 test("a restored source that is gone, or fails too, ends in one clear notice", async () => {
   const errors = [["PLAYBACK_EXPIRED", 410], ["PIN_CONFLICT", 409], [undefined, undefined]];
   for (const [code, status] of errors) {
@@ -348,6 +542,18 @@ test("another screen taking the title during the revert wins over it", async () 
   await flush();
   assert.equal(t.player.active, false);
   assert.deepEqual(t.releases.slice(-1), ["lease-3"]);
+
+  // One that does not say where it got to is no reason to touch the bookmark.
+  t = shell();
+  await t.switchToB();
+  t.onPlay(() => new Promise(() => {}));
+  t.fail(3);
+  await t.run(200);
+  const indexed = [];
+  t.brain.indexProgress = p => indexed.push(p.position_secs);
+  t.handleWsEvent({ ...moved, position_secs: null });
+  assert.equal(t.player.active, false);
+  assert.deepEqual(indexed, []);
 
   // While B is still on trial, the ordinary yield also drops the way back.
   t = shell();
@@ -409,10 +615,9 @@ test("switches dropped before they start give the playhead back and leave the vi
   assert.equal(t.state.lastLaunchOpts.candidate.id, A.id, "B is not what a recovery would replay yet");
   t.docListeners.keydown({ keyCode: 461, preventDefault() {} });
   assert.equal(t.toast(), "Cancelled");
-  // C is picked while B is unanswered: the lease may be B's for a moment, so not strictly.
+  // C is picked while B is unanswered. The lease may be B's for a moment: C outranks it.
   await t.pick(C);
-  assert.equal(t.plays[2].expected_playback_id, "pb-1");
-  assert.equal(t.plays[2].strict_expected_playback_id, undefined);
+  assert.deepEqual(t.plays.slice(1).map(fence), [["pb-1", true, 1], ["pb-1", true, 2]]);
   t.docListeners.keydown({ keyCode: 461, preventDefault() {} });
   pending[0].resolve({});
   pending[1].resolve({});
@@ -420,9 +625,83 @@ test("switches dropped before they start give the playhead back and leave the vi
   assert.deepEqual(t.releases, [{ lease: "lease-2", abandoned: "pb-2" }, { lease: "lease-3", abandoned: "pb-3" }]);
   assert.equal(t.player.playbackId, "pb-1");
   assert.equal(t.player.active, true);
-  assert.equal(t.state.openSwitches, 0);
   await t.pick(B);
-  assert.equal(t.plays[3].strict_expected_playback_id, true);
+  assert.deepEqual(fence(t.plays[3]), ["pb-1", true, 3]);
+});
+
+test("a cancelled switch answered after a newer one started gives nothing back", async () => {
+  const t = shell();
+  t.bindInput();
+  await t.playA();
+  const slow = Promise.withResolvers();
+  t.onPlay(req => (req.stream_id === B.id ? slow.promise : {}));
+  await t.pick(B);
+  t.docListeners.keydown({ keyCode: 461, preventDefault() {} });
+  await t.pick(C);
+  assert.equal(t.player.playbackId, "pb-3");
+  slow.resolve({});
+  await flush();
+  // Handing pb-2 back would return the title to A, which C has already replaced.
+  assert.ok(t.releases.includes("lease-2"));
+  assert.equal(t.releases.some(r => r.abandoned), false);
+  assert.equal(t.player.playbackId, "pb-3");
+  assert.equal(t.state.rollback.state, "starting", "A is still the way back from C");
+});
+
+test("the pick after a lost reply is still fenced, and outranks it", async () => {
+  const t = shell();
+  await t.playA();
+  t.onPlay(() => { throw Object.assign(new Error("reset"), { networkError: true }); });
+  await t.pick(B);
+  assert.equal(t.player.playbackId, "pb-1", "A plays on");
+  t.onPlay(() => ({}));
+  await t.pick(C);
+  assert.deepEqual(t.plays.slice(1).map(fence), [["pb-1", true, 1], ["pb-1", true, 2]]);
+  assert.equal(t.player.playbackId, "pb-3");
+});
+
+test("the old source failing while its replacement resolves never comes back over it", async () => {
+  for (const failsFirst of [true, false]) {
+    for (const wan of ["online", "offline"]) {
+      const t = shell();
+      await t.playA();
+      const probe = Promise.withResolvers(), reply = Promise.withResolvers();
+      t.onHealth(() => probe.promise);
+      t.onPlay(req => (req.stream_id === B.id ? reply.promise : {}));
+      if (failsFirst) t.fail(4);
+      await t.pick(B);
+      if (!failsFirst) t.fail(4);
+      // The Brain's health arrives while B still resolves, or only once B is on screen.
+      if (!failsFirst) probe.resolve({ info: { wan } });
+      await t.run(8000);
+      reply.resolve({});
+      await flush();
+      probe.resolve({ info: { wan } });
+      await t.run(8000);
+      const name = `fails ${failsFirst ? "before" : "after"} the pick, ${wan}`;
+      assert.deepEqual(t.plays.map(r => r.stream_id), [A.id, B.id], name);
+      assert.equal(t.player.playbackId, "pb-2", name);
+      assert.equal(t.player.active, true, name);
+      assert.equal(t.state.recoveryHold, null, name);
+      assert.deepEqual(t.outcomes, [], name);
+    }
+  }
+});
+
+test("a retry of the old source already on its way loses to the pick made meanwhile", async () => {
+  const t = shell();
+  await t.playA();
+  const retry = Promise.withResolvers();
+  t.onPlay(req => (req.stream_id === A.id ? retry.promise : {}));
+  t.fail(4);
+  await flush();
+  assert.deepEqual(fence(t.plays[1]), ["pb-1", undefined, 1]);
+  await t.pick(B);
+  assert.deepEqual(fence(t.plays[2]), ["pb-1", true, 2]);
+  retry.resolve({});
+  await flush();
+  assert.equal(t.player.playbackId, "pb-3");
+  assert.deepEqual(t.releases.filter(r => r === "lease-2" || r.lease === "lease-2"), ["lease-2"]);
 });
 
 test("a phone's play of the same title is not fenced, but dropping it gives the playhead back too", async () => {

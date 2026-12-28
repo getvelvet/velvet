@@ -48,7 +48,7 @@ class SourceRollbackTest {
     @Test
     fun `every contract trace leaves the same states and effects`() {
         val traces = contract.getJSONArray("traces").objects().toList()
-        assertTrue(traces.size >= 15)
+        assertTrue(traces.size >= 17)
         for (trace in traces) {
             val machine = SourceRollback<String>()
             var now = 1000L
