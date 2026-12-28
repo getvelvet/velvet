@@ -24,7 +24,7 @@ One always-on headless brain (`velvet-brain`) handles catalogs, artwork, metadat
 
 ## Third-Party Requests
 
-When you enable metadata or playback providers, Velvet contacts those services directly from your brain host: TMDb, AniList, and Trakt for metadata, the scrapers or Stremio addons you configure, your debrid service, and OpenSubtitles for online subtitles. Requests carry what each lookup needs — title IDs, episode numbers, search queries, release filenames, and file or torrent hashes. Provider keys and tokens are injected by the host only for their authorized provider, never sent to another provider, and remain hidden from Wasm plugins.
+When you enable metadata or playback providers, Velvet contacts those services directly from your brain host: TMDb, AniList, and Trakt for metadata, the scrapers or Stremio addons you configure, your debrid service, and OpenSubtitles for online subtitles. Requests carry what each lookup needs — title IDs, episode numbers, search queries, release filenames, and file or torrent hashes. Host-managed provider keys and tokens are injected only for their authorized provider, never sent to another provider, and remain hidden from Wasm plugins. Custom Stremio addon URLs may contain credentials you embedded yourself; Velvet sends those only to the addon host you configured.
 
 ## Future Direction
 
