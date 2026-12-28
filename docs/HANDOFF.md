@@ -68,12 +68,13 @@ which `playback_id`.
   inside the lease's transaction. Otherwise the reply is `409 {"code":"SUPERSEDED"}`, so a slow
   switch never retires a newer pick or a throw. Without the flag, `expected_playback_id` keeps its
   outage-recovery meaning: any lease this TV holds will do.
-- **Switches keep the order they were picked in.** Each switch and recovery also sends `switch_seq`,
-  a number that rises with every one the TV asks for. While the lease is still an unreported switch
-  from the same `expected_playback_id` on that TV, a switch with a higher `switch_seq` replaces it,
-  so a lost reply or a cancelled pick never blocks the next one. An equal or lower `switch_seq` is
-  refused with the same `409`, so a slow cancelled pick never retires the one made after it. A
-  rollback sends no `switch_seq` and always needs the exact lease. Brain keeps the order in memory.
+- **Switches keep the order they were picked in.** Each switch, recovery and rollback also sends
+  `switch_seq`, a number that rises with every one the TV asks for. While the lease is still an
+  unreported switch or recovery from the same `expected_playback_id` on that TV, a switch or rollback
+  with a higher `switch_seq` replaces it, so a lost reply or a cancelled pick never blocks the next
+  one. An equal or lower `switch_seq` is refused with the same `409`, so a slow cancelled pick never
+  retires the one made after it. A lease minted without a `switch_seq` (a fresh play, a phone's cast)
+  is never replaced this way: that needs the exact lease. Brain keeps the order in memory.
 - **A switch dropped before it starts gives the unit back.** The new lease is minted while the old
   source still plays. If the TV then drops it, `POST /api/v1/streams/release` takes
   `abandoned_playback_id` (with `device_id` on an open LAN; `lease_id` may be omitted). While
@@ -81,7 +82,8 @@ which `playback_id`.
   its `event_seq` floor. Until the new source reports, the old one's progress is answered `stale`,
   not `superseded`, so the TV keeps playing. If the new source has not reported within 60 seconds,
   the old one's next report takes the unit back and is saved, so a lost reply or an older TV that
-  never releases its switch cannot stop progress for good.
+  never releases its switch cannot stop progress for good. A report with `playback_stopped` never
+  does, nor one under a play that belonged to another screen.
 - **Undo** restores the TV's lease with its `event_seq` floor, so a late report from before the
   catch still can't land.
 - **A screen that loses the lease pauses.** The phone pauses on a `superseded` reply or on a

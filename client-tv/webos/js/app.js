@@ -702,10 +702,10 @@
     return !document.hidden && !!state.player && !!state.player.playWhenReady;
   }
 
-  // A hold on a source still on trial lives as long as that trial, not as long as playGen:
-  // opening Sources over it must not strand it.
+  // A hold lives as long as its source, and its trial if it is on one. Not as long as playGen:
+  // opening Sources or picking over it must not strand it.
   function holdIsStale(hold) {
-    return (hold.token ? hold.token !== state.rollback.token : hold.gen !== state.playGen) ||
+    return (!!hold.token && hold.token !== state.rollback.token) ||
       hold.session !== playerSession() || !state.brain || hold.viewer !== state.brain.viewer || !!(state.player && state.player.yielded);
   }
 
@@ -739,7 +739,7 @@
       delayMs: existing ? Math.min(5000, Math.max(2000, existing.delayMs || 2000)) : 2000,
       probeInFlight: false,
       resuming: false,
-      paused: existing ? existing.paused : !watching(),
+      paused: existing ? existing.paused : !(state.player && state.player.playWhenReady),
       expired: false,
       timer: 0
     };
@@ -787,6 +787,8 @@
 
   function runRecoveryCheck(hold) {
     if (!hold || state.recoveryHold !== hold || hold.probeInFlight || hold.resuming || hold.paused || hold.expired) return;
+    // Nothing starts behind another app. Coming back runs this again.
+    if (document.hidden) return;
     if (holdIsStale(hold)) {
       clearRecoveryHold();
       return;
@@ -809,7 +811,7 @@
     hold.probeInFlight = true;
     state.brain.probeHealth(state.brain.baseUrl, 2500, true).then(function (res) {
       hold.probeInFlight = false;
-      if (state.recoveryHold !== hold || hold.resuming || hold.paused || hold.expired) return;
+      if (state.recoveryHold !== hold || hold.resuming || hold.paused || hold.expired || document.hidden) return;
       if (holdIsStale(hold)) {
         clearRecoveryHold();
         return;
@@ -976,7 +978,7 @@
   // A stalled source whose trial ended some other way (a cancelled pick, an Undo) has no loader
   // left to play. Opens it again where it was.
   function resumeStalled() {
-    if (!enterRecoveryHold("B", { pos: state.player.position() })) return;
+    if (!enterRecoveryHold("B", { pos: state.player.position() }) || state.recoveryHold.paused) return;
     showToast("Reconnecting\u2026", true);
     runRecoveryCheck(state.recoveryHold);
   }
@@ -2306,7 +2308,8 @@
     // A newer pick replaces the last one for good: the source before both is not kept.
     var interrupted = state.player && state.player.detached ? state.rollback.saved : null;
     cancelRollback();
-    clearRecoveryHold();
+    // An outage's hold on what plays stays until this pick starts: it may fail. Its trial is over.
+    if (state.recoveryHold) state.recoveryHold.token = 0;
     state.code4RetriedKey = "";
     state.activeResolveGen += 1;
     state.activeRequestId = null;
@@ -2416,6 +2419,8 @@
       });
       state.lastLaunchOpts = saved;
       state.playbackQueueCtx = null;
+      if (!opts.isRecovery) clearRecoveryHold();
+      state.brain.unitStarted(req.media_id, req.season, req.episode, playbackId);
     }
     var started = state.player.start({
       url: url,
@@ -2562,6 +2567,7 @@
     var req = playRequest(opts);
     req.expected_playback_id = player.unstartedId || player.playbackId;
     req.strict_expected_playback_id = true;
+    req.switch_seq = ++state.switchSeq;
     function wanted() { return token === state.rollback.token; }
     clearRecoveryHold();
     showToast("Starting stream…", true);
@@ -2601,12 +2607,12 @@
       cancelRollback();
     } else if (switchPending() && state.player && state.player.active) {
       state.playGen += 1;
-      // What the pick was to replace carries on: held, stalled or playing.
-      if (state.recoveryHold) state.recoveryHold.gen = state.playGen;
     } else return false;
     state.pendingSwitch = 0;
     showToast("Cancelled");
-    if (state.player.stalled && !state.recoveryHold) resumeStalled();
+    // What the pick was to replace carries on: held, stalled or playing.
+    if (state.recoveryHold) runRecoveryCheck(state.recoveryHold);
+    else if (state.player.stalled) resumeStalled();
     requestFrame();
     return true;
   }
@@ -2655,11 +2661,24 @@
             return false;
           }
         }
-        if (activeHold) return !holdIsStale(activeHold) && viewer === brain.viewer;
+        if (activeHold) {
+          return !document.hidden && !switchPending() && !holdIsStale(activeHold) && viewer === brain.viewer;
+        }
         return gen === state.playGen && viewer === brain.viewer && !(state.player && state.player.yielded);
       }
       return currentStart(gen, opts.manualChoice) && viewer === brain.viewer &&
         !(opts.isFallback && state.player.yielded);
+    }
+    // A hold whose recovery came at the wrong moment tries again.
+    function unwanted() {
+      if (stillWanted()) return false;
+      scheduleRecoveryCheck(opts.recoveryHold);
+      return true;
+    }
+    // A retry answered after Pause or Home starts nothing. Its source waits in a hold for Play.
+    function parked() {
+      return !!opts.isRecovery && !opts.recoveryHold && !watching() &&
+        enterRecoveryHold("", { pos: opts.startSecs || 0, playbackId: opts.expectedPlaybackId || "" });
     }
     var cand = opts.candidate || null;
     var req = playRequest(opts);
@@ -2684,7 +2703,7 @@
       .then(function (reply) {
         settled();
         // Stale or cancelled play: release minted lease immediately and abort
-        if (!stillWanted()) {
+        if (unwanted() || parked()) {
           dropReply(reply, replaced, viewer);
           return;
         }
@@ -2717,7 +2736,7 @@
         throw err;
       })
       .catch(function (err) {
-        if (!stillWanted()) return;
+        if (unwanted()) return;
         if (err && err.code === "SUPERSEDED") {
           cancelRollback();
           clearRecoveryHold();
@@ -2726,6 +2745,7 @@
           showToast("Playback moved to another device");
           return;
         }
+        if (parked()) return;
         // Only the connection is worth waiting for. A reply that cannot be played stays so.
         if (opts.isRecovery && err && (err.networkError || err.timeout || err.code === "BRAIN_NO_INTERNET")) {
           if (err.code === "BRAIN_NO_INTERNET" && revertOnOutage()) return;
@@ -2741,7 +2761,7 @@
         // A settings change can invalidate even a learning-only offer.
         // Never spend a grab on a different source from that stale list.
         if (err && err.code === "PIN_CONFLICT") {
-          clearRecoveryHold();
+          if (opts.recoveryHold) clearRecoveryHold();
           state.fallbackQueue = [];
           state.resolvedSources = null;
           settleFailedPlay(state.player, null);
@@ -2794,9 +2814,10 @@
   }
 
   // Nothing is left to try. A fallback started from a video error keeps the failed element up,
-  // so it is stopped; a video that is still playing stays. Returns the text to show.
+  // so it is stopped; a video that is still playing, or held through an outage, stays. Returns
+  // the text to show.
   function settleFailedPlay(player, err) {
-    if (player && player.active && ((player.video && player.video.error) || player.stalled)) {
+    if (player && player.active && !state.recoveryHold && ((player.video && player.video.error) || player.stalled)) {
       player.stop(false);
     }
     return formatPlayError(err);
@@ -5667,6 +5688,7 @@
       } else {
         if (NavSounds && NavSounds.resume) NavSounds.resume();
         settleDeferredRevert();
+        runRecoveryCheck(state.recoveryHold);
         if (state.brain && state.brain.connected && !state.brain.wsConnected) {
           state.brain.connectWs();
         }

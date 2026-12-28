@@ -1591,7 +1591,7 @@ object StreamPayloads {
         expectedPlaybackId: String? = null,
         /** Only that exact lease on this TV: a newer play here wins too (switches and rollbacks). */
         strictExpected: Boolean = false,
-        /** Rises with every switch and recovery: the Brain never lets an earlier one replace a later one. */
+        /** Rises with every switch, recovery and rollback: the Brain never lets an earlier one replace a later one. */
         switchSeq: Long? = null,
     ): JSONObject {
         val wireMediaId = context.effectiveWireMediaId

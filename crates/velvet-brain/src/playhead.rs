@@ -1302,6 +1302,7 @@ pub(crate) async fn progress(
         timer_bookmark_secs: report
             .timer_bookmark_secs
             .filter(|t| t.is_finite() && *t >= 0.0),
+        stopped: report.playback_stopped,
         received_at: chrono::Utc::now(),
     };
     let outcome =

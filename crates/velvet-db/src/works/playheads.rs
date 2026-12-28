@@ -231,7 +231,8 @@ pub struct LeaseExpectation {
     /// earlier switch of the same screen is still resolving.
     pub playing: Option<String>,
     /// Where the acquiring play falls among its TV's switches. It never replaces a later one.
-    /// Under a strict fence it may replace an earlier one that has not reported.
+    /// Under a strict fence it may replace an earlier one that has not reported, but never a
+    /// play that has no place among them (a fresh pick, a phone's cast).
     pub switch_seq: Option<u64>,
 }
 
@@ -248,7 +249,9 @@ impl LeaseExpectation {
                 current.owner_device.as_ref() == Some(owner)
                     && self.playback_id.as_deref().is_some_and(|expected| {
                         current.playback_id == expected
-                            || (self.switch_seq.is_some() && current.replaces_unreported(expected))
+                            || (self.switch_seq.is_some()
+                                && current_seq.is_some()
+                                && current.replaces_unreported(expected))
                     })
             });
         }
@@ -325,6 +328,8 @@ pub struct FencedProgress {
     pub fence: ProgressFence,
     pub writer: LeaseOwner,
     pub timer_bookmark_secs: Option<f64>,
+    /// The writer's last report: it plays no more, so it takes no unit back.
+    pub stopped: bool,
     /// Brain receive clock.
     pub received_at: DateTime<Utc>,
 }
@@ -1352,12 +1357,20 @@ impl VelvetDb {
                     ));
                 }
                 // The old source plays on while its replacement resolves: late, not lost. Once
-                // the replacement has had its time, the unit goes back to what really plays.
-                let reclaimed = if switching && current.switch_lapsed(write.received_at) {
-                    select_retired(conn, playback_id).await?
-                } else {
-                    None
-                };
+                // the replacement has had its time, the unit goes back to what really plays. The
+                // owner may not change here, as `epoch` does not.
+                let reclaimed =
+                    if switching && !write.stopped && current.switch_lapsed(write.received_at) {
+                        select_retired(conn, playback_id).await?.filter(|lease| {
+                            lease.key == current.key
+                                && lease.owner.device == current.owner_device
+                                && lease
+                                    .owner
+                                    .same_as(writer.device.as_deref(), writer.peer.as_deref())
+                        })
+                    } else {
+                        None
+                    };
                 if switching && reclaimed.is_none() {
                     return Ok((FenceOutcome::OutOfOrder, None));
                 }
@@ -1603,6 +1616,7 @@ mod tests {
             fence,
             writer,
             timer_bookmark_secs: None,
+            stopped: false,
             received_at: Utc::now(),
         }
     }
@@ -2391,7 +2405,7 @@ mod tests {
         for late in [
             nth(Some(2), "tv-1"),
             nth(Some(3), "tv-1"),
-            // A rollback, or a client that keeps no order, still needs the exact lease.
+            // A client that keeps no order still needs the exact lease.
             nth(None, "tv-1"),
             nth(Some(9), "tv-2"),
             // Nor does an outage recovery the viewer has since picked past.
@@ -2419,6 +2433,65 @@ mod tests {
         // From then on D is what plays: no switch from A may replace it, however late.
         assert!(take("e", &nth(Some(4), "tv-1")).await.is_none());
         assert_eq!(holder().await.playback_id, "d");
+    }
+
+    /// Only a switch gives way to a later one. A fresh play carries no `switch_seq`, so a slow
+    /// switch from the play before it is refused, however high its own.
+    #[tokio::test]
+    async fn a_slow_switch_never_replaces_an_unreported_fresh_play() {
+        let db = db("switch-fresh").await;
+        let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
+        db.acquire_playhead(&key, &tv(), "a", None).await.unwrap();
+        db.acquire_playhead(&key, &tv(), "fresh", None)
+            .await
+            .unwrap();
+        let slow = LeaseExpectation {
+            playing: Some("a".into()),
+            switch_seq: Some(1),
+            ..exactly("a", "tv-1")
+        };
+        let fresh = db.playhead(&key).await.unwrap().unwrap();
+        assert!(fresh.replaces_unreported("a"));
+        assert!(!slow.holds(Some(&fresh), db.switch_seq(&fresh)));
+        let taken = db
+            .acquire_playhead_expecting(&key, &tv(), "b", None, Some(&slow))
+            .await
+            .unwrap();
+        assert!(taken.is_none());
+        assert_eq!(
+            db.playhead(&key).await.unwrap().unwrap().playback_id,
+            "fresh"
+        );
+    }
+
+    /// B fails while the reply to its recovery R is lost. The rollback only knows B, but comes
+    /// after R. A recovery of B that arrives later still does not take the unit back from it.
+    #[tokio::test]
+    async fn a_sequenced_rollback_replaces_an_unreported_recovery_of_the_failed_source() {
+        let db = db("rollback-recovery").await;
+        let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
+        db.acquire_playhead(&key, &tv(), "b", None).await.unwrap();
+        let recovery = |current: &str, seq: u64| LeaseExpectation {
+            playback_id: Some(current.into()),
+            playing: Some("b".into()),
+            switch_seq: Some(seq),
+            ..Default::default()
+        };
+        let take = async |id: &str, expect: &LeaseExpectation| {
+            db.acquire_playhead_expecting(&key, &tv(), id, None, Some(expect))
+                .await
+                .unwrap()
+        };
+        let r = take("r", &recovery("b", 2)).await.unwrap().playhead;
+        assert_eq!(r.prev_playback_id.as_deref(), Some("b"));
+        let rollback = LeaseExpectation {
+            playing: Some("b".into()),
+            switch_seq: Some(4),
+            ..exactly("b", "tv-1")
+        };
+        assert!(take("a2", &rollback).await.is_some());
+        assert!(take("late", &recovery("a2", 3)).await.is_none());
+        assert_eq!(db.playhead(&key).await.unwrap().unwrap().playback_id, "a2");
     }
 
     /// The switch never reports and nobody drops it (a lost reply, an older client). A's reports
@@ -2479,6 +2552,27 @@ mod tests {
         age(SWITCH_GRACE_SECS + 5).await;
         let late = report(sequenced("a", 11), tv()).await;
         assert!(matches!(late, FenceOutcome::Superseded { .. }));
+    }
+
+    /// After the minute, neither A's last report (it plays no more) nor a report under a play
+    /// that was another screen's takes the unit from the switch.
+    #[tokio::test]
+    async fn a_lapsed_switch_keeps_the_unit_from_a_stop_and_from_another_owners_play() {
+        let db = db("switch-lapse-refused").await;
+        let key = PlayheadKey::for_media(HOUSEHOLD_VIEWER, "series:1399", Some(2), Some(5));
+        let later = Utc::now() + Duration::seconds(SWITCH_GRACE_SECS + 5);
+        for (owner, stopped) in [(tv(), true), (phone(), false)] {
+            let (a, b) = (format!("a-{stopped}"), format!("b-{stopped}"));
+            db.acquire_playhead(&key, &owner, &a, None).await.unwrap();
+            db.acquire_playhead(&key, &tv(), &b, None).await.unwrap();
+            let switch = db.playhead(&key).await.unwrap();
+            let mut report = write(episode(560.0, later), sequenced(&a, 9), tv());
+            report.received_at = later;
+            report.stopped = stopped;
+            let late = db.apply_fenced_progress(report).await.unwrap();
+            assert!(matches!(late, FenceOutcome::OutOfOrder), "{a}: {late:?}");
+            assert_eq!(db.playhead(&key).await.unwrap(), switch);
+        }
     }
 
     #[tokio::test]

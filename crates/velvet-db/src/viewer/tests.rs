@@ -58,6 +58,7 @@ fn play(viewer: &str, pos: f64, number: i64) -> FencedProgress {
             name: "TV".into(),
         },
         timer_bookmark_secs: None,
+        stopped: false,
         received_at: Utc::now(),
     }
 }

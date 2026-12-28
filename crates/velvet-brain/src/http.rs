@@ -2370,9 +2370,9 @@ struct StreamPlayRequest {
     /// exact id still holds the lease on this same TV, even against a newer play of its own.
     #[serde(default)]
     strict_expected_playback_id: bool,
-    /// Sent with `expected_playback_id`, rising with every switch and recovery this TV asks for.
-    /// A late request never takes the lease from a later one, and a strict switch may replace
-    /// an earlier switch from the same play that never reported.
+    /// Sent with `expected_playback_id`, rising with every switch, recovery and rollback this TV
+    /// asks for. A late request never takes the lease from a later one, and a strict one may
+    /// replace an earlier one from the same play that never reported.
     #[serde(default)]
     switch_seq: Option<u64>,
 }

@@ -280,7 +280,7 @@ class MainActivity :
     private var deferredRevert: (() -> Unit)? = null
     private val rollbackTicker = Runnable { tickRollback() }
 
-    /** Counts every switch and recovery this TV asks for (see [StreamPayloads.playRequest]). */
+    /** Counts every switch, recovery and rollback this TV asks for (see [StreamPayloads.playRequest]). */
     private var switchSeq = 0L
 
     /** The Brain's newest lease for the source on trial, when a recovery got one it could not attach. */
@@ -6691,6 +6691,7 @@ class MainActivity :
                 manualChoice = previous.manualChoice,
                 expectedPlaybackId = unstartedPlaybackId ?: failed?.brainPlaybackId,
                 strictExpected = true,
+                switchSeq = ++switchSeq,
             ),
         ) { result ->
             val response = result.getOrNull()

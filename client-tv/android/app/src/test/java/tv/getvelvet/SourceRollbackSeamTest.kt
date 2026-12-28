@@ -237,6 +237,8 @@ class SourceRollbackSeamTest {
         assertEquals("torz:a", back.getString("stream_id"))
         assertEquals(expected, back.getString("expected_playback_id"))
         assertTrue(back.getBoolean("strict_expected_playback_id"))
+        val before = plays().dropLast(1).maxOf { it.optLong("switch_seq") }
+        assertEquals("after every switch and recovery", before + 1, back.getLong("switch_seq"))
         assertEquals(600.0, back.getDouble("start_secs"), 0.01)
         assertTrue(notice != SourceRollback.notice(reason))
         showFrame()

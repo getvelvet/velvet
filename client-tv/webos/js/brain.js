@@ -1939,12 +1939,27 @@
           kind: body.kind, title: body.title, duration_secs: body.duration_secs,
           last_played: isFinite(Date.parse(ack.receipt_at)) ? ack.receipt_at : undefined,
           position_secs: body.position_secs, percent: body.percent, watched: body.watched }, "local", previous);
-      } else if (ack === null && viewer === self.viewer && viewer.id !== "guest" && body.playback_id) {
+      } else if (ack === null && viewer === self.viewer && viewer.id !== "guest" && body.playback_id &&
+          !self._replaced(body)) {
         // Queue the latest failed fenced bookmark so it flushes once Brain reconnects.
         self._queuedFinalProgress = { viewer: viewer, body: body };
       }
       return ack;
     });
+  };
+
+  // `playbackId` now plays this unit. What an older play of it has queued, or fails to send from
+  // here on, is out of date: flushed later, it could take the unit back.
+  BrainClient.prototype.unitStarted = function (mediaId, season, episode, playbackId) {
+    this._startedUnit = { key: this._progressTitle(mediaId), unit: progressUnit(season, episode), playbackId: playbackId };
+    var queued = this._queuedFinalProgress;
+    if (queued && this._replaced(queued.body)) this._queuedFinalProgress = null;
+  };
+
+  BrainClient.prototype._replaced = function (body) {
+    var started = this._startedUnit;
+    return !!started && body.playback_id !== started.playbackId &&
+      this._progressTitle(body.media_id) === started.key && progressUnit(body.season, body.episode) === started.unit;
   };
 
   BrainClient.prototype.flushQueuedProgress = function () {

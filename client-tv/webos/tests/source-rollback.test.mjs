@@ -354,6 +354,190 @@ test("Back on a pick made over a stalled source opens that source again where it
   assert.equal(t.video.paused, false);
 });
 
+test("a pick that fails over an outage's hold leaves the hold to bring the source back", async () => {
+  const offline = async () => { throw new Error("offline"); };
+  const refusals = [{ networkError: true }, { code: "PIN_CONFLICT", status: 409 }, { code: "ADDON_SOURCE_GONE", status: 502 }];
+  for (const stalls of [true, false]) {
+    for (const refusal of refusals) {
+      const name = `${stalls ? "stalled" : "failed"}, ${refusal.code ?? "network"}`;
+      const t = shell();
+      await (stalls ? t.switchToB() : t.playA());
+      const held = t.player.playbackId, source = stalls ? B.id : A.id;
+      t.onHealth(offline);
+      if (stalls) await t.run(26_000);
+      else t.fail(2);
+      await flush();
+      const hold = t.state.recoveryHold;
+      assert.equal(hold.layer, "B", name);
+      t.executeCommand({ cmd: "fetch_streams", media_id: MOVIE, over_video: true });
+      await t.run(20_000);
+      t.onPlay(req => { if (req.stream_id === C.id) throw Object.assign(new Error("no"), refusal); });
+      await t.pick(C);
+      assert.equal(t.state.recoveryHold, hold, name);
+      assert.equal(t.player.active, true, name);
+      assert.equal(t.player.playbackId, held, name);
+      t.onHealth(async () => ({ info: { wan: "online" } }));
+      await t.run(6000);
+      const back = t.plays.at(-1);
+      assert.deepEqual([back.stream_id, back.start_secs, back.expected_playback_id], [source, 600, held], name);
+      assert.equal(t.player.playbackId, "pb-" + t.plays.length, name);
+      assert.equal(t.state.recoveryHold, null, name);
+    }
+  }
+});
+
+test("a recovery answered while a pick resolves loses to it, and is tried again if the pick fails", async () => {
+  for (const fails of [true, false]) {
+    const t = shell();
+    await t.playA();
+    let up = false;
+    t.onHealth(async () => { if (!up) throw new Error("offline"); return { info: { wan: "online" } }; });
+    t.fail(2);
+    await flush();
+    up = true;
+    const recovery = Promise.withResolvers(), pick = Promise.withResolvers();
+    t.onPlay((_req, n) => [, , recovery.promise, pick.promise][n]);
+    await t.run(4000);
+    assert.equal(t.plays.length, 2);
+    await t.pick(B);
+    recovery.resolve({});
+    await flush();
+    assert.equal(t.player.playbackId, "pb-1");
+    assert.deepEqual(t.releases.at(-1), { lease: "lease-2", abandoned: "pb-2" });
+    if (fails) pick.reject(Object.assign(new Error("gone"), { status: 502, code: "ADDON_SOURCE_GONE" }));
+    else pick.resolve({});
+    await t.run(8000);
+    assert.deepEqual(t.plays.map(r => r.stream_id), fails ? [A.id, A.id, B.id, A.id] : [A.id, A.id, B.id]);
+    assert.equal(t.player.playbackId, fails ? "pb-4" : "pb-3");
+    assert.equal(t.state.recoveryHold, null);
+  }
+});
+
+test("Play behind another app opens a held source only once the app is back", async () => {
+  // Held by an outage, already asking for its stream again, or stalled with no hold at all.
+  for (const how of ["held", "resuming", "stalled"]) {
+    const t = shell();
+    t.bindInput();
+    await t.switchToB();
+    t.onHealth(async () => { throw new Error("offline"); });
+    await t.run(26_000);
+    assert.equal(t.state.recoveryHold.layer, "B");
+    assert.ok(t.player.stalled);
+    t.onHealth(async () => ({ info: { wan: "online" } }));
+    const reply = Promise.withResolvers();
+    if (how === "resuming") {
+      t.onPlay((_req, n) => (n === 3 ? reply.promise : {}));
+      await t.run(6000);
+      assert.equal(t.plays.length, 3);
+    }
+    if (how === "stalled") {
+      // What a catch on the phone and its Undo leave behind.
+      t.cancelRollback();
+      t.state.recoveryHold = null;
+    }
+    t.hide(true);
+    t.handleWsEvent({ type: "playback_control", action: "play" });
+    const asked = t.plays.length;
+    reply.resolve({});
+    await t.run(30_000);
+    assert.equal(t.plays.length, asked, how);
+    assert.equal(t.player.playbackId, "pb-2", how);
+    assert.equal(t.video.paused, true, how);
+    t.hide(false);
+    await flush();
+    assert.equal(t.plays.length, asked + 1, how);
+    assert.equal(t.plays.at(-1).stream_id, B.id, how);
+    assert.equal(t.player.playbackId, "pb-" + t.plays.length, how);
+    assert.equal(t.video.paused, false, how);
+  }
+});
+
+test("a stalled source that was paused stays paused, and says so, when its pick is cancelled", async () => {
+  const t = shell();
+  t.bindInput();
+  await t.switchToB();
+  t.onHealth(async () => { throw new Error("offline"); });
+  await t.run(26_000);
+  t.state.recoveryHold = null;
+  t.player.pause();
+  t.onPlay(() => new Promise(() => {}));
+  await t.pick(C);
+  t.docListeners.keydown({ keyCode: 461, preventDefault() {} });
+  await t.run(10_000);
+  assert.equal(t.plays.length, 3);
+  assert.equal(t.toast(), "Paused — press Play to resume when reconnected.");
+});
+
+test("a load-error retry answered after Pause or Home waits for Play", async () => {
+  const press = { pause: t => t.handleWsEvent({ type: "playback_control", action: "pause" }), home: t => t.hide(true) };
+  for (const [how, leave] of Object.entries(press)) {
+    for (const answered of [true, false]) {
+      const name = `${how}, ${answered ? "answered" : "refused"}`;
+      const t = shell();
+      t.bindInput();
+      await t.playA();
+      const retry = Promise.withResolvers();
+      t.onPlay((_req, n) => (n === 2 ? retry.promise : {}));
+      t.fail(4);
+      await flush();
+      assert.equal(t.plays.length, 2, name);
+      leave(t);
+      if (answered) retry.resolve({});
+      else retry.reject(Object.assign(new Error("gone"), { status: 502, code: "ADDON_SOURCE_GONE" }));
+      await t.run(30_000);
+      assert.equal(t.plays.length, 2, name);
+      assert.equal(t.player.playbackId, "pb-1", name);
+      assert.equal(t.state.recoveryHold.paused, true, name);
+      if (answered) assert.deepEqual(t.releases.at(-1), { lease: "lease-2", abandoned: "pb-2" }, name);
+      if (how === "home") t.hide(false);
+      await t.run(1000);
+      assert.equal(t.plays.length, 2, name + ": still paused");
+      t.handleWsEvent({ type: "play_pause" });
+      await flush();
+      assert.deepEqual([t.plays[2].stream_id, t.plays[2].start_secs], [A.id, 600], name);
+      assert.equal(t.player.playbackId, "pb-3", name);
+      assert.equal(t.video.paused, false, name);
+    }
+  }
+});
+
+test("a report the replaced source could not send is not sent once the Brain is back", async () => {
+  for (const when of ["queued before the switch", "failed by the switch"]) {
+    const t = shell();
+    await t.playA();
+    delete t.brain.postProgress;
+    const sent = [];
+    let up = false;
+    t.brain.requestJson = async (path, opts) => {
+      if (!up) throw new Error("offline");
+      sent.push(JSON.parse(opts.body).playback_id);
+      return { applied: true };
+    };
+    if (when === "queued before the switch") {
+      t.player.pause();
+      await flush();
+      assert.equal(t.brain._queuedFinalProgress.body.playback_id, "pb-1");
+    }
+    await t.pick(B);
+    await flush();
+    up = true;
+    t.brain.flushQueuedProgress();
+    await flush();
+    assert.equal(sent.includes("pb-1"), false, when);
+    // B's own last report still waits for the Brain.
+    sent.length = 0;
+    up = false;
+    t.frame();
+    t.video.currentTime = 700;
+    t.executeCommand({ cmd: "stop" });
+    await flush();
+    up = true;
+    t.brain.flushQueuedProgress();
+    await flush();
+    assert.deepEqual(sent, ["pb-2"], when);
+  }
+});
+
 test("a late answer about the failed source says nothing about the restored one", async () => {
   for (const healthy of [true, false]) {
     const t = shell();
@@ -419,7 +603,7 @@ test("a source that fails with nobody watching goes back once they press Play", 
       }
       await t.run(200);
       assert.equal(t.plays[2].stream_id, A.id, name);
-      assert.deepEqual(fence(t.plays[2]), ["pb-2", true, undefined], name);
+      assert.deepEqual(fence(t.plays[2]), ["pb-2", true, 2], name);
       assert.equal(t.video.paused, false, name);
     }
   }
@@ -460,7 +644,7 @@ test("a recovery that cannot be played goes back once, under the lease it was gi
     up = true;
     await t.run(8000);
     assert.deepEqual(t.plays.map(r => r.stream_id), [A.id, B.id, B.id, A.id], "no retry loop on " + url);
-    assert.deepEqual(fence(t.plays[3]), ["pb-3", true, undefined]);
+    assert.deepEqual(fence(t.plays[3]), ["pb-3", true, 3], "the rollback outranks the recovery");
     assert.ok(t.releases.includes("lease-3"));
     assert.equal(t.player.playbackId, "pb-4");
     assert.equal(t.state.recoveryHold, null);
