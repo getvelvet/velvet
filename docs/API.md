@@ -5,8 +5,9 @@ these same routes, so a client you write can do everything they do.
 
 This page explains authentication, viewer context, every endpoint and the `/ws/remote` protocol.
 [`openapi.yaml`](openapi.yaml) is the machine-readable companion: an OpenAPI 3.1 document with every field,
-type and status code, ready for a client generator. The Rust types behind both live in the MIT-licensed
-[`velvet-proto`](../crates/velvet-proto/src/lib.rs) crate.
+type and status code, ready for a client generator. Shared types live in the MIT-licensed
+[`velvet-proto`](../crates/velvet-proto/src/lib.rs); route-specific types live in
+[`velvet-brain`](../crates/velvet-brain/src/http.rs) (AGPL-3.0-only).
 
 **Jump to:** [Quick start](#quick-start) · [Conventions](#conventions) · [Authentication](#authentication) ·
 [Viewer and room context](#viewer-and-room-context) · [Endpoints](#endpoints) · [WebSocket](#websocket-wsremote) ·
@@ -51,9 +52,26 @@ curl -X POST "$BRAIN/api/v1/plans/<plan_id>/commit"
 - **Times.** Timestamps are RFC 3339 in UTC unless a field says Unix seconds. Durations carry their unit in
   the name (`_secs`, `_ms`, `_mins`).
 - **Browsers.** CORS allows origins on loopback, private LAN and Tailscale addresses, plus the Brain's own
-  names. Cross-origin pages can send `Authorization`, `Content-Type`, `X-Velvet-Device`, `X-Velvet-Profile`,
-  `X-Velvet-Parental-Token` and `X-Velvet-Setup-Token`.
-- **Body size.** The limit is 2 MiB unless an endpoint lists its own.
+  names. The packaged LG webOS app's exact origin, `file://tv.getvelvet-webos`, is the only `file://` origin
+  allowed, and never for setup routes. Cross-origin pages can send `Authorization`, `Content-Type`,
+  `X-Velvet-Device`, `X-Velvet-Profile`, `X-Velvet-Parental-Token` and `X-Velvet-Setup-Token`. Some routes
+  [never send CORS headers](#routes-without-cors).
+- **Body size.** The limit is 2 MiB unless an endpoint lists its own. A larger body gets `413`, usually in plain
+  text. Setup routes answer `400` instead, as they do for any body they can't read.
+
+### Routes without CORS
+
+These routes send no `Access-Control-Allow-Origin` to any origin:
+
+- `/`, `/remote` and `/remote/…`
+- `/api/v1/artwork/…` and `/api/v1/subtitles/file/…`
+- [Watch Here media](#watch-here-media): playlists, segments, `/file` and `/subs`
+- Local, media-server and addon media: `/api/v1/local/media/…`, `/api/v1/local/subs/…`,
+  `/api/v1/adapters/media/…`, `/api/v1/adapters/subs/…` and `/api/v1/addons/media/…`
+- LAN streams: `/api/v1/streams/lan/{token}/{filename}`
+
+A page from another origin can still show them in a plain `<img>` or `<video>`. `fetch`, `hls.js`, `<track>` and
+anything with a `crossorigin` attribute need a page served from the Brain's own origin, or a proxy of yours.
 
 ### Speculative requests
 
@@ -87,7 +105,9 @@ important one: `{"code":"BAD_REQUEST","error":"profile_changed"}`.
 Three groups of routes answer differently:
 
 - A body, path or query value that can't be parsed gets `400`, `413`, `415` or `422` with a **plain-text** message.
-- Watch Here session routes (`/api/v1/watch/{sid}…`) answer `{"error": "not found"}`, usually without a `code`.
+- Watch Here routes (`/api/v1/watch` and `/api/v1/watch/{sid}…`) can answer `{"error": "…"}` without a `code`:
+  for an unknown session, a failed or refused audio switch, a media error, or a concurrent start that failed. Go
+  by the status when `code` is missing.
 - Media routes that carry their credential in the URL answer with a status and no body.
 
 Any route can also return `500` or `503`. The endpoint entries list only the statuses with something specific
@@ -112,8 +132,8 @@ Every endpoint below names one of these tiers. `openapi.yaml` carries the same l
 | **Public** | Anyone who can reach the Brain. |
 | **Household** | Anyone on an open Brain. With `require_auth = true`, an enrolled phone or TV. |
 | **Bearer** | An enrolled phone or TV, always. |
-| **First-run** | Same as Setup. Until setup first completes on an open Brain, also any device on the same machine or LAN. |
-| **Setup** | Admin token, setup token, or an enrolled phone on a `require_auth` Brain. |
+| **First-run** | Same as Setup. Until setup first completes on an open Brain, also a direct [local request](#first-run-access). |
+| **Setup** | Admin token, setup token, or an enrolled phone on a `require_auth` Brain. On an open Brain with a household PIN, an [unlock token](#pins) also works on most of these routes. |
 | **Admin** | Admin token, or an enrolled phone on a `require_auth` Brain. |
 | **Watch capability** | The capability of one Watch Here session: `c=` in the URL or the `velvet_watch` cookie. |
 | **Media ticket** | A signed `t=` ticket that is already part of the URL. |
@@ -148,17 +168,40 @@ accept an admin or setup token in place of a bearer.
 | `X-Velvet-Admin-Token` | `admin.token` in the Brain's data directory. It changes every time the Brain starts. |
 | `X-Velvet-Setup-Token` | `POST /api/v1/setup/token` or `velvet-brain setup-url`. Lasts 15 minutes. |
 
-Being on the same machine isn't a credential, and a request with `Forwarded` or `X-Forwarded-*` headers never
-counts as local. A browser's `Origin` must match the Brain. Without an accepted credential, setup routes answer
-`401 SETUP_TOKEN_REQUIRED`.
+Outside [first-run access](#first-run-access), being on the same machine isn't a credential. A browser's `Origin`
+must match the Brain. Without an accepted credential, setup routes answer `401 SETUP_TOKEN_REQUIRED`.
+
+### First-run access
+
+A new Brain accepts provider credentials without a token, so that someone on the LAN can set it up. This covers
+only the endpoints marked **First-run**, and only while all of these are true:
+
+- `require_auth` is off and there is no household PIN.
+- Setup has never completed, and `needs_setup` is still `true`.
+- The connection comes from the same machine or from a private or link-local LAN address. Tailscale addresses
+  don't count.
+- `Host` is `localhost`, or a loopback, private or link-local IP address such as `192.168.1.20:7420`. The Brain's
+  `.local` name doesn't qualify, so use its address.
+- The request wasn't forwarded: it has no `Forwarded`, `X-Forwarded-*` or `X-Real-IP` header.
+
+`GET /api/v1/setup/status` applies the same rules. `setup_token_required: false` means your request qualifies.
 
 ### PINs
 
 A household PIN locks setup routes and profile changes. A locked request gets `403 PIN_REQUIRED` with
 `pin_target` and `pin_length`. Either send the PIN in the request's own `pin` field, where it has one, or
 trade it for a 15-minute token at `POST /api/v1/profiles/unlock` and send that as `X-Velvet-Parental-Token`.
-The token opens the lock but doesn't replace a bearer. An admin or setup token skips the household PIN on setup
-routes and profile edits, but not when switching viewers.
+An admin or setup token skips the household PIN on setup routes and profile edits, but not when switching viewers.
+
+What a household unlock token is worth on setup routes depends on the Brain:
+
+- **Open Brain.** The token is enough on its own for `/api/v1/setup/…`, `/api/v1/admin/reload`,
+  `POST /api/v1/devices/{device_id}/profile` and `DELETE /api/v1/devices/{device_id}`.
+- **`require_auth` Brain.** The token opens the lock, and an enrolled phone's bearer is still needed.
+
+It never stands in for a credential on the **Admin** endpoints, `GET /api/v1/diagnostics`, `GET /api/v1/devices` or
+`GET /api/v1/streams/lan/telemetry`. Reloading plugins or libraries through `/api/v1/admin/reload` always takes the
+admin token. A TV on a restricted profile is refused with or without an unlock token.
 
 ### Media URLs
 
@@ -226,6 +269,7 @@ the viewer the play started with.
 | --- | --- |
 | `playback_id` and rising `event_seq` on progress | A screen that lost the playhead can't write over the one that has it. |
 | `expected_playback_id` on play | A recovering TV can't take the playhead back from another screen. |
+| `strict_expected_playback_id` and rising `switch_seq` on play | A late source switch can't undo a newer one. |
 | `idempotency_key` on plans and Watch Here | A retry returns the first result instead of acting twice. |
 | `expected` revision on pins, `revision` on radar | An edit applies only to the version you saw. |
 
@@ -353,18 +397,17 @@ read it from `GET /api/v1/pairing` on a `require_auth` Brain.
 
 ### `POST /api/v1/pairing/exchange`
 
-**Trade a pair code or link token for a bearer token.** Send `token` (from a pairing link) or `code`.
-`role: "tv"` needs `device_id` and the 8-digit TV code from the Brain host. `role: "remote"` must not send
-`device_id`. Attempts are rate limited.
+**Trade a pair code or link token for a bearer token.** Send `token` (from a pairing link) or `code`. If both are
+there, `token` wins. A TV sends the 8-digit TV code from the Brain host and its `device_id`: 1 to 128 ASCII
+letters, digits, `.`, `_` or `-`. A phone must not send `device_id`. Attempts are rate limited.
 
 - **Auth:** Public.
 - **Body:** `PairingExchangeRequest`
 
   ```ts
-  {
-    code?: string | null, token?: string | null, device_name?: string | null, role?: "remote" | "tv",
-    device_id?: string | null
-  }
+  { code: string } | { token: string }
+  // and
+  { device_name?: string | null, role?: "remote" } | { device_name?: string | null, role: "tv", device_id: string }
   ```
 
 - **Returns:** `200` `PairingToken`. Enrolled. Store the token; it is not shown again.
@@ -836,7 +879,9 @@ this reply only. Body limit 256 KiB.
   }
   ```
 
-- **Errors:** `400` bad coordinates or timeline input.
+- **Errors:**
+  - `400` Bad coordinates or timeline input.
+  - `413` Body over the limit.
 
 ### `GET /api/v1/works/by-media/{media_id}`
 
@@ -949,6 +994,7 @@ this reply only. Body limit 256 KiB.
 - **Errors:**
   - `400` Bad coordinates or timeline input.
   - `404` Unknown work or unit.
+  - `413` Body over the limit.
 
 ### `GET /api/v1/works/{work_id}/prefs`
 
@@ -1042,10 +1088,21 @@ season pack details in a manual picker. Accepts [speculative requests](#speculat
 ### `POST /api/v1/streams/play`
 
 **Turn a chosen source into a playable URL.** Send the candidate you picked as `candidate`, plus `media_id`,
-`season`, `episode` and `device_id`. Every success takes the playhead lease and returns a `playback_id`: use
-it in progress and outcome reports. Prefer `lan_stream_url` when present and fall back to `direct_url`. Treat
-every returned URL as a secret. A recovering player sends `expected_playback_id` so it can't steal the
-playhead back from another screen.
+`season`, `episode` and `device_id`. Every success returns a `playback_id`: use it in progress and outcome
+reports. Prefer `lan_stream_url` when present and fall back to `direct_url`. Treat every returned URL as a secret.
+
+A play normally takes the playhead lease too, but a `playback_id` doesn't prove that it did. Guest night and plays
+without a `media_id` never take one, and an ordinary play still succeeds if the Brain fails to store the lease.
+
+Two guards refuse a play with `409 SUPERSEDED` instead of taking the lease from someone else. Neither applies on
+Guest night or without a `media_id`.
+
+- **Recovering.** Send `expected_playback_id`, so a TV that lost its stream can't steal the playhead back from
+  another screen.
+- **Switching source.** Add `strict_expected_playback_id: true` and a `switch_seq` that rises with every switch.
+  `expected_playback_id` must hold the lease on this TV. The one exception is an earlier switch by this TV away
+  from that same play: if it hasn't reported progress and its `switch_seq` is lower, the new switch replaces it. A
+  switch never replaces one with an equal or higher number.
 
 - **Auth:** Household.
 - **Body:** `StreamPlayRequest`
@@ -1079,6 +1136,10 @@ playhead back from another screen.
 **Release a playback lease or abandon a source switch.** Send `lease_id`, `abandoned_playback_id` or both.
 Releasing an unknown lease is not an error.
 
+Abandoning a switch gives the playhead back to the play it replaced, but only if the abandoned play still holds the
+lease on this TV, never reported progress and replaced a play of the same title, episode and viewer on this TV.
+Otherwise nothing changes and the reply is still `204`, so don't read `204` as proof that the playhead moved back.
+
 - **Auth:** Household.
 - **Body:** `StreamReleaseRequest`
 
@@ -1086,10 +1147,10 @@ Releasing an unknown lease is not an error.
   { lease_id?: string | null, abandoned_playback_id?: string | null, device_id?: string | null }
   ```
 
-- **Returns:** `204` released.
+- **Returns:** `204` handled.
 - **Errors:**
   - `422` Neither ID was sent (empty body), or a field has the wrong type (`text/plain`).
-  - `503` The previous play could not be restored.
+  - `503` Storage failed while restoring the previous play.
 
 ### `POST /api/v1/playback/outcome`
 
@@ -1403,6 +1464,7 @@ Body limit 512 KiB.
   - `400` Missing or inconsistent coordinates.
   - `403` Guest night saves nothing.
   - `404` Unknown title.
+  - `413` Body over the limit.
   - `502` The episode list could not be fetched.
 
 ### `GET /api/v1/saved`
@@ -1438,6 +1500,7 @@ Body limit 512 KiB.
 - **Errors:**
   - `400` Invalid title.
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title. Also returned on Guest night.
+  - `413` Body over the limit.
 
 ### `GET /api/v1/radar`
 
@@ -1481,6 +1544,7 @@ limit it to `ready` or `found`. See [Release Radar](PROFILES-AND-RADAR.md#follow
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title. Also returned for Guest night and
     temporary viewers.
   - `409` The arrival changed, or too many titles are followed. Or `profile_changed`.
+  - `413` Body over the limit.
   - `503` Radar unavailable.
 
 ### `GET /api/v1/radar/measurements`
@@ -1517,7 +1581,7 @@ Viewers, PINs, tonight's audience and shared settings.
 
 **Create or edit a profile.** Omit `id` to create (up to 16). Omitted fields keep their value, and an explicit
 `null` clears `max_maturity` or a language. With a household PIN set, send it as `pin` or present an unlock
-token.
+token. Body limit 8 KiB.
 
 - **Auth:** Household.
 - **Body:** `ProfileSaveRequest`
@@ -1542,6 +1606,7 @@ token.
   - `403` `PIN_REQUIRED` (with `pin_target`, `pin_length`) or `PIN_INVALID` (with `attempts_left`,
     `pin_length`).
   - `409` `name_in_use`, or `profile_changed` for an unknown `id`.
+  - `413` Body over the limit.
   - `429` `PIN_LOCKED`: wait `retry_after` seconds.
   - `503` Profile storage unavailable.
 
@@ -1564,7 +1629,7 @@ token.
 ### `POST /api/v1/profiles/pin`
 
 **Set, change or clear a PIN.** `profile_id: "household"` is the household PIN that protects settings. Omit
-`new_pin` to clear. PINs are 4 to 6 digits.
+`new_pin` to clear. PINs are 4 to 6 digits. Body limit 8 KiB.
 
 - **Auth:** Household.
 - **Body:** `ProfilePinRequest`
@@ -1583,13 +1648,14 @@ token.
   - `400` Bad PIN format, or a profile that can't have one.
   - `403` `PIN_REQUIRED` (with `pin_target`, `pin_length`) or `PIN_INVALID` (with `attempts_left`,
     `pin_length`).
+  - `413` Body over the limit.
   - `429` `PIN_LOCKED`: wait `retry_after` seconds.
   - `503` Profile storage unavailable.
 
 ### `POST /api/v1/profiles/unlock`
 
 **Trade a PIN for a short-lived unlock token.** Send the token as `X-Velvet-Parental-Token`. `profile_id`
-defaults to `household`.
+defaults to `household`. Body limit 8 KiB.
 
 - **Auth:** Household.
 - **Body:** `ProfileUnlockRequest`
@@ -1607,6 +1673,7 @@ defaults to `household`.
 - **Errors:**
   - `400` No PIN configured.
   - `403` `PIN_INVALID` (with `attempts_left`, `pin_length`).
+  - `413` Body over the limit.
   - `429` `PIN_LOCKED`: wait `retry_after` seconds.
   - `503` Profile storage unavailable.
 
@@ -1621,6 +1688,7 @@ defaults to `household`.
 
 **Switch a TV to a viewer.** The TV must be online. If something is playing, the switch is refused unless
 `stop_playback` is true. `expected_profile_id` refuses the switch when the viewer already changed.
+Body limit 8 KiB.
 
 - **Auth:** Household.
 - **Body:** `ProfileSelectRequest`
@@ -1637,11 +1705,12 @@ defaults to `household`.
   - `403` `PIN_REQUIRED` (with `pin_target`, `pin_length`) or `PIN_INVALID` (with `attempts_left`,
     `pin_length`). Also returned when a TV names another TV.
   - `409` `device_offline`, `playback_active`, `stop_unconfirmed` or `profile_changed`.
+  - `413` Body over the limit.
   - `429` `PIN_LOCKED`: wait `retry_after` seconds.
 
 ### `POST /api/v1/profiles/default`
 
-**Choose who a TV wakes up as.** `guest` can't be a default.
+**Choose who a TV wakes up as.** `guest` can't be a default. Body limit 8 KiB.
 
 - **Auth:** Household.
 - **Body:** `ProfileSelectRequest`
@@ -1659,11 +1728,12 @@ defaults to `household`.
   - `403` `PIN_REQUIRED` (with `pin_target`, `pin_length`) or `PIN_INVALID` (with `attempts_left`,
     `pin_length`).
   - `409` `profile_changed`.
+  - `413` Body over the limit.
   - `429` `PIN_LOCKED`: wait `retry_after` seconds.
 
 ### `POST /api/v1/profiles/delete`
 
-**Delete a named profile and its history.** Needs `confirm: true`. This can't be undone.
+**Delete a named profile and its history.** Needs `confirm: true`. This can't be undone. Body limit 8 KiB.
 
 - **Auth:** Household.
 - **Body:** `ProfileDeleteRequest`
@@ -1678,6 +1748,7 @@ defaults to `household`.
   - `403` `PIN_REQUIRED` (with `pin_target`, `pin_length`) or `PIN_INVALID` (with `attempts_left`,
     `pin_length`).
   - `409` `playback_active` or `profile_changed`.
+  - `413` Body over the limit.
   - `429` `PIN_LOCKED`: wait `retry_after` seconds.
   - `503` Profile storage unavailable.
 
@@ -1780,7 +1851,7 @@ Register a TV's hardware and manage known TVs.
 **Register or refresh a TV's hardware profile.** Returns the effective profile, with any overrides applied.
 For a TV that is already online, only its own WebSocket can change the stored profile.
 
-- **Auth:** Household.
+- **Auth:** Household. Phone bearers are refused.
 - **Body:** [`DeviceProfile`](#shared-types).
 - **Returns:** `200` `DeviceProfile`.
 - **Errors:**
@@ -1910,9 +1981,9 @@ Play on this phone or computer. The caller must own the session.
 
 **Start a session on this browser.** `media.media_id` and measured `screen` capabilities are required. The
 Brain picks the source unless `media.stream_id` names one. The playhead isn't taken until `claim`. Supports
-`idempotency_key` and the [framed response](#framed-watch-stream). TV bearers are refused.
+`idempotency_key` and the [framed response](#framed-watch-stream).
 
-- **Auth:** Household.
+- **Auth:** Household. TV bearers are refused.
 - **Body:** `WatchStartRequest`
 
   ```ts
@@ -1926,13 +1997,14 @@ Brain picks the source unless `media.stream_id` names one. The playhead isn't ta
 - **Errors:**
   - `400` Missing `media_id`, bad coordinates, audience or key.
   - `403` TV bearer. Or `CONTENT_BLOCKED`: the active profile can't see this title.
-  - `404` `NO_SOURCE`.
+  - `404` `NO_SOURCE`. No `code` when a reused `idempotency_key` names another viewer's session.
   - `409` `PLAYING_ELSEWHERE` (with `owner_device`, `owner_name`), `IDEMPOTENCY_CONFLICT`, `ADDON_NOT_READY`,
     `ADDON_P2P_REFUSED` or `profile_changed`.
   - `410` `PLAYBACK_EXPIRED`.
   - `429` `TORBOX_MONTHLY_LIMIT`, `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`.
   - `502` The source failed, with the same codes as `POST /api/v1/streams/play`.
-  - `503` `MISSING_DEBRID_KEY`, `ADDON_PLAYBACK_BUSY`, or a concurrent start failed (`Retry-After: 1`).
+  - `503` `MISSING_DEBRID_KEY` or `ADDON_PLAYBACK_BUSY`. No `code` when a concurrent start with the same key
+    failed (`Retry-After: 1`).
 
 ### `GET /api/v1/watch/{sid}`
 
@@ -2035,9 +2107,9 @@ template with the absolute, URL-encoded link.
 - **Errors:**
   - `400` Unknown `audio_index`.
   - `404` Unknown session, or another caller's.
-  - `409` Audio can't be switched here. Or `profile_changed`.
+  - `409` Audio can't be switched here (no `code`). Or `profile_changed`.
   - `502` Remux failed.
-  - `503` Busy. Retry after `Retry-After`.
+  - `503` Busy (no `code`): retry after `Retry-After`. Or profile storage is unavailable.
   - `504` Remux timed out.
 
 ### `POST /api/v1/watch/{sid}/resume`
@@ -2224,6 +2296,7 @@ that aren't episodes. Body limit 6 MiB.
   - `400` Invalid work, unit, hash or ID.
   - `404` `PIN_NOT_FOUND`.
   - `409` `PIN_CONFLICT` or `PIN_QUARANTINED`. Or `profile_changed`.
+  - `413` Body over the limit.
   - `501` `PIN_EXACT_PROVIDER_UNAVAILABLE`.
 
 ### `POST /api/v1/pins/{work_id}/clear`
@@ -2536,16 +2609,12 @@ the play's `lease_id`.
 
 ### `HEAD /api/v1/addons/media/{relay_id}`
 
-**Size and type of a relayed video.**
+**Size and type of a relayed video.** Answered from the resolved size, without asking the addon. A `Range` is
+ignored.
 
 - **Auth:** Media ticket.
 - **Returns:** `200` headers only.
-- **Errors:**
-  - `404` Unknown, expired or released stream, or a bad grant.
-  - `416` Unsatisfiable range.
-  - `502` The addon refused.
-  - `503` Too many streams, or shutting down.
-  - `504` The addon timed out.
+- **Errors:** `404` unknown, expired or released stream, or a bad grant.
 
 ## Setup and administration
 
@@ -2777,7 +2846,7 @@ public HTTPS addons; add LAN addons on the Brain host. `timeout_ms` is 500 to 15
   ```
 
 - **Errors:**
-  - `400` `INVALID_AIOMANAGER`.
+  - `400` `INVALID_AIOMANAGER`, or a body that is malformed or over the limit.
   - `422` `AIOMANAGER_KEY_REJECTED` or `AIOMANAGER_INVALID_RESPONSE`.
   - `429` `RATE_LIMITED`.
   - `502` `AIOMANAGER_UNREACHABLE`.
@@ -2785,7 +2854,7 @@ public HTTPS addons; add LAN addons on the Brain host. `timeout_ms` is 500 to 15
 ### `POST /api/v1/setup/addons/aiomanager/import`
 
 **Import selected addons from a preview.** `keys` are the `key` values of the preview items. Each result
-carries its own `outcome`.
+carries its own `outcome`. Body limit 16 KiB.
 
 - **Auth:** Setup.
 - **Body:** `SetupAioManagerImportRequest`
@@ -2804,7 +2873,7 @@ carries its own `outcome`.
   ```
 
 - **Errors:**
-  - `400` `INVALID_ADDON`.
+  - `400` `INVALID_ADDON`, or a body that is malformed or over the limit.
   - `409` `ADDON_LIMIT` or `IMPORT_IN_PROGRESS`.
   - `410` `ADDON_IMPORT_EXPIRED`.
   - `429` `RATE_LIMITED`.
@@ -2920,7 +2989,7 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
 
 ### `POST /api/v1/setup/local-libraries`
 
-**Add a local library.**
+**Add a local library.** Body limit 16 KiB.
 
 - **Auth:** Setup.
 - **Body:** `AddLibraryRequest`
@@ -2939,13 +3008,14 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
   ```
 
 - **Errors:**
-  - `400` `INVALID_LIBRARY`, or a malformed body.
+  - `400` `INVALID_LIBRARY`, or a body that is malformed or over the limit.
   - `409` `CONFIG_NOT_FILE_BACKED`, `LIBRARY_EXISTS`, `LIBRARY_LIMIT`, `OVERLAPPING_ROOT` or `DUPLICATE_ID`.
   - `422` The folder was refused. `code` is the diagnostic code in upper case.
 
 ### `POST /api/v1/setup/local-libraries/test`
 
 **Check a folder before adding it.** A folder with problems is a `200` with `ok: false`.
+Body limit 16 KiB.
 
 - **Auth:** Setup.
 - **Body:** `TestLibraryRequest`
@@ -2964,12 +3034,12 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
   ```
 
 - **Errors:**
-  - `400` `INVALID_LIBRARY`, or a malformed body.
+  - `400` `INVALID_LIBRARY`, or a body that is malformed or over the limit.
   - `429` `RATE_LIMITED` or `PREFLIGHT_BUSY`.
 
 ### `PATCH /api/v1/setup/local-libraries/{id}`
 
-**Change a local library.** Send only what changes. `sentinel: null` clears it.
+**Change a local library.** Send only what changes. `sentinel: null` clears it. Body limit 16 KiB.
 
 - **Auth:** Setup.
 - **Body:** `PatchLibraryRequest`
@@ -2988,7 +3058,7 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
   ```
 
 - **Errors:**
-  - `400` `INVALID_LIBRARY`, or a malformed body.
+  - `400` `INVALID_LIBRARY`, or a body that is malformed or over the limit.
   - `404` `LIBRARY_NOT_FOUND`.
   - `409` `CONFIG_NOT_FILE_BACKED`, `LIBRARY_EXISTS`, `LIBRARY_LIMIT`, `OVERLAPPING_ROOT` or `DUPLICATE_ID`.
   - `422` The folder was refused. `code` is the diagnostic code in upper case.
@@ -3027,7 +3097,7 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
 
 ### `POST /api/v1/setup/local-libraries/files/{file_id}/match`
 
-**Match a file to a title by hand.** Send `tmdb_id`, `imdb_id` or `clear: true`.
+**Match a file to a title by hand.** Send `tmdb_id`, `imdb_id` or `clear: true`. Body limit 16 KiB.
 
 - **Auth:** Setup.
 - **Body:** `SetFileMatchRequest`
@@ -3047,9 +3117,9 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
   ```
 
 - **Errors:**
-  - `400` `INVALID_FILE_ID`, or a malformed body.
+  - `400` `INVALID_FILE_ID`, or a body that is malformed or over the limit.
   - `404` `FILE_NOT_FOUND`.
-  - `422` `INVALID_MATCH`.
+  - `422` `INVALID_MATCH`, or `MATCH_CONFLICT`: the TMDb and IMDb IDs name different titles.
 
 ### `GET /api/v1/setup/plugins`
 
@@ -3068,6 +3138,7 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
 
 **Install a verified plugin or pack.** `url` must be public HTTPS. The download is checked against `sha256`,
 or against `SHA256SUMS.txt` next to it. A failed load rolls back.
+Body limit 16 KiB.
 
 - **Auth:** Setup.
 - **Body:** `SetupPluginInstallRequest`
@@ -3087,9 +3158,9 @@ or against `SHA256SUMS.txt` next to it. A failed load rolls back.
   ```
 
 - **Errors:**
-  - `400` `INVALID_URL`, or a malformed body.
+  - `400` `INVALID_URL`, or a body that is malformed or over the limit.
   - `409` `ID_RESERVED`, `ID_COLLISION`, `PLUGIN_LIMIT`, `PLUGIN_BUNDLED` or `INSTALL_IN_PROGRESS`.
-  - `413` `TOO_LARGE`.
+  - `413` `TOO_LARGE`: the download, not the request body.
   - `422` `CHECKSUM_MISMATCH`, `SUMS_UNAVAILABLE`, `INVALID_ARCHIVE`, `NOT_A_COMPONENT`, `ID_MISMATCH` or
     `ROLLED_BACK`.
   - `429` `RATE_LIMITED`.
@@ -3163,9 +3234,10 @@ The bundled phone app and the live event socket.
 - **Auth:** Public.
 - **Returns:** `200` `text/html`.
 
-### `GET /remote/{path}`
+### `GET /remote/{*path}`
 
-**Phone remote asset.** `path` can contain slashes. Assets carry an `ETag` and honor `If-None-Match`.
+**Phone remote asset.** `{*path}` is one or more segments, slashes included. Assets carry an `ETag` and
+honor `If-None-Match`.
 
 - **Auth:** Public.
 - **Returns:** `200` `*/*`. Asset; `304` not modified.
@@ -3200,20 +3272,31 @@ happened.
 Browsers can't set headers on a WebSocket, which is what tickets are for. A phone's bearer is accepted only
 through a ticket. Never put a bearer in the URL: `?token=` is refused.
 
+```js
+const brain = "velvet.local:7420";
+const reply = await fetch(`http://${brain}/api/v1/ws/ticket`, {
+  method: "POST",
+  headers: { Authorization: `Bearer ${token}` },
+});
+const { ticket } = await reply.json(); // { ticket: "…", expires_in: 30 }
+const socket = new WebSocket(`ws://${brain}/ws/remote?ticket=${ticket}`);
+```
+
+A ticket works once, within 30 seconds. Get a new one for every reconnect. Send either a ticket or an
+`Authorization` header, not both.
+
+The two requests must also agree on `Origin`: the same value in both, or no `Origin` in either. A page that does
+both itself, as above, always matches. A native client leaves it out of both. If something else mints the ticket for
+a page, it has to send that page's origin:
+
 ```bash
-curl -X POST "$BRAIN/api/v1/ws/ticket" -H "Authorization: Bearer $TOKEN"
+curl -X POST "$BRAIN/api/v1/ws/ticket" -H "Authorization: Bearer $TOKEN" \
+  -H "Origin: http://velvet.local:7420"   # the origin of the page that opens the socket
 # → {"ticket":"…","expires_in":30}
 ```
 
-```js
-const socket = new WebSocket(`ws://velvet.local:7420/ws/remote?ticket=${ticket}`);
-```
-
-A ticket works once, within 30 seconds, from the same `Origin` it was minted from. Get a new one for every
-reconnect. Send either a ticket or an `Authorization` header, not both.
-
 The upgrade fails with `401` for a bad credential, `403` for an untrusted `Origin` and `503` when 32
-connections are open. Clients that aren't browsers can leave `Origin` out.
+connections are open.
 
 ### After the handshake
 
@@ -3500,4 +3583,7 @@ type WatchSubtitle = {
 `python3 scripts/check-contracts.py` reads the router in
 [`http.rs`](../crates/velvet-brain/src/http.rs) and every router it merges, then compares each method and path
 with `openapi.yaml` and with the endpoint headings on this page. A route added, removed or renamed in only one of
-the three fails CI. The check doesn't compare fields, so update schemas along with the types they describe.
+the three fails CI. It follows only the router that `create_router` returns, and it stops with an error on router
+code it can't read. OpenAPI has no syntax for a path parameter that spans several segments, so `openapi.yaml` marks
+axum's `{*name}` with `x-velvet-wildcard-path: true`. The check doesn't compare fields, so update schemas along with
+the types they describe.

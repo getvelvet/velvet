@@ -852,6 +852,7 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "409": {$ref: "#/components/responses/ProfileChanged"}
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
 
@@ -1009,6 +1010,7 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/Error", description: Unknown work or unit.}
         "409": {$ref: "#/components/responses/ProfileChanged"}
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
 
@@ -1171,9 +1173,11 @@ paths:
       summary: Turn a chosen source into a playable URL
       description: >-
         Send the candidate you picked as `candidate`, plus `media_id`, `season`, `episode` and `device_id`. Every
-        success takes the playhead lease and returns a `playback_id`: use it in progress and outcome reports. Prefer
-        `lan_stream_url` when present and fall back to `direct_url`. Treat every returned URL as a secret. A
-        recovering player sends `expected_playback_id` so it can't steal the playhead back from another screen.
+        success returns a `playback_id`: use it in progress and outcome reports. A play normally takes the playhead
+        lease too. It doesn't on Guest night, without a `media_id`, or when an unguarded play can't store the lease;
+        those plays still succeed. Prefer `lan_stream_url` when present and fall back to `direct_url`. Treat every
+        returned URL as a secret. A recovering player sends `expected_playback_id` so it can't steal the playhead back
+        from another screen, and a source switch adds `strict_expected_playback_id` and `switch_seq`.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
@@ -1218,7 +1222,9 @@ paths:
       operationId: releaseStream
       tags: [Streams and playback]
       summary: Release a playback lease or abandon a source switch
-      description: "Send `lease_id`, `abandoned_playback_id` or both. Releasing an unknown lease is not an error."
+      description: >-
+        Send `lease_id`, `abandoned_playback_id` or both. Releasing an unknown lease is not an error, and neither is
+        abandoning a switch that can't be undone: `204` doesn't promise that the playhead moved back.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
@@ -1226,7 +1232,7 @@ paths:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/StreamReleaseRequest"}}}
       responses:
-        "204": {description: Released.}
+        "204": {description: Handled.}
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
@@ -1234,7 +1240,7 @@ paths:
         "422":
           $ref: "#/components/responses/BadRequest"
           description: "Neither ID was sent (empty body), or a field has the wrong type (`text/plain`)."
-        "503": {$ref: "#/components/responses/Empty", description: The previous play could not be restored.}
+        "503": {$ref: "#/components/responses/Empty", description: Storage failed while restoring the previous play.}
 
   /api/v1/playback/outcome:
     post:
@@ -1615,6 +1621,7 @@ paths:
         "403": {$ref: "#/components/responses/Error", description: Guest night saves nothing.}
         "404": {$ref: "#/components/responses/Error", description: Unknown title.}
         "409": {$ref: "#/components/responses/ProfileChanged"}
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
         "502": {$ref: "#/components/responses/Error", description: The episode list could not be fetched.}
@@ -1664,6 +1671,7 @@ paths:
           $ref: "#/components/responses/Error"
           description: "`CONTENT_BLOCKED`: the active profile can't see this title. Also returned on Guest night."
         "409": {$ref: "#/components/responses/ProfileChanged"}
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
 
@@ -1712,6 +1720,7 @@ paths:
         "409":
           $ref: "#/components/responses/Error"
           description: "The arrival changed, or too many titles are followed. Or `profile_changed`."
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
         "503": {$ref: "#/components/responses/Error", description: Radar unavailable.}
@@ -1744,7 +1753,7 @@ paths:
         This is the bootstrap read: it ignores a stale `X-Velvet-Profile`. Always includes `household` (Everyone)
         first and `guest` last.
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
         - name: device_id
           in: query
@@ -1767,9 +1776,9 @@ paths:
       summary: Create or edit a profile
       description: >-
         Omit `id` to create (up to 16). Omitted fields keep their value, and an explicit `null` clears `max_maturity`
-        or a language. With a household PIN set, send it as `pin` or present an unlock token.
+        or a language. With a household PIN set, send it as `pin` or present an unlock token. Body limit 8 KiB.
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -1792,6 +1801,7 @@ paths:
         "409":
           $ref: "#/components/responses/Error"
           description: "`name_in_use`, or `profile_changed` for an unknown `id`."
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
         "429": {$ref: "#/components/responses/Error", description: "`PIN_LOCKED`: wait `retry_after` seconds."}
@@ -1803,7 +1813,7 @@ paths:
       tags: [Profiles and preferences]
       summary: Libraries a profile can be limited to
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -1825,9 +1835,9 @@ paths:
       summary: "Set, change or clear a PIN"
       description: >-
         `profile_id: "household"` is the household PIN that protects settings. Omit `new_pin` to clear. PINs are 4 to
-        6 digits.
+        6 digits. Body limit 8 KiB.
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -1846,6 +1856,7 @@ paths:
           description: >-
             `PIN_REQUIRED` (with `pin_target`, `pin_length`) or `PIN_INVALID` (with `attempts_left`, `pin_length`).
         "409": {$ref: "#/components/responses/ProfileChanged"}
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
         "429": {$ref: "#/components/responses/Error", description: "`PIN_LOCKED`: wait `retry_after` seconds."}
@@ -1856,9 +1867,10 @@ paths:
       operationId: unlockProfile
       tags: [Profiles and preferences]
       summary: Trade a PIN for a short-lived unlock token
-      description: "Send the token as `X-Velvet-Parental-Token`. `profile_id` defaults to `household`."
+      description: >-
+        Send the token as `X-Velvet-Parental-Token`. `profile_id` defaults to `household`. Body limit 8 KiB.
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -1876,6 +1888,7 @@ paths:
           $ref: "#/components/responses/Error"
           description: "`PIN_INVALID` (with `attempts_left`, `pin_length`)."
         "409": {$ref: "#/components/responses/ProfileChanged"}
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
         "429": {$ref: "#/components/responses/Error", description: "`PIN_LOCKED`: wait `retry_after` seconds."}
@@ -1887,7 +1900,7 @@ paths:
       tags: [Profiles and preferences]
       summary: Revoke the presented unlock token
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -1906,9 +1919,9 @@ paths:
       summary: Switch a TV to a viewer
       description: >-
         The TV must be online. If something is playing, the switch is refused unless `stop_playback` is true.
-        `expected_profile_id` refuses the switch when the viewer already changed.
+        `expected_profile_id` refuses the switch when the viewer already changed. Body limit 8 KiB.
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -1930,6 +1943,7 @@ paths:
         "409":
           $ref: "#/components/responses/Error"
           description: "`device_offline`, `playback_active`, `stop_unconfirmed` or `profile_changed`."
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
         "429": {$ref: "#/components/responses/Error", description: "`PIN_LOCKED`: wait `retry_after` seconds."}
@@ -1939,9 +1953,9 @@ paths:
       operationId: setDefaultProfile
       tags: [Profiles and preferences]
       summary: Choose who a TV wakes up as
-      description: "`guest` can't be a default."
+      description: "`guest` can't be a default. Body limit 8 KiB."
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -1960,6 +1974,7 @@ paths:
           description: >-
             `PIN_REQUIRED` (with `pin_target`, `pin_length`) or `PIN_INVALID` (with `attempts_left`, `pin_length`).
         "409": {$ref: "#/components/responses/Error", description: "`profile_changed`."}
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
         "429": {$ref: "#/components/responses/Error", description: "`PIN_LOCKED`: wait `retry_after` seconds."}
@@ -1969,9 +1984,9 @@ paths:
       operationId: deleteProfile
       tags: [Profiles and preferences]
       summary: Delete a named profile and its history
-      description: "Needs `confirm: true`. This can't be undone."
+      description: "Needs `confirm: true`. This can't be undone. Body limit 8 KiB."
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -1990,6 +2005,7 @@ paths:
           description: >-
             `PIN_REQUIRED` (with `pin_target`, `pin_length`) or `PIN_INVALID` (with `attempts_left`, `pin_length`).
         "409": {$ref: "#/components/responses/Error", description: "`playback_active` or `profile_changed`."}
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
         "429": {$ref: "#/components/responses/Error", description: "`PIN_LOCKED`: wait `retry_after` seconds."}
@@ -2114,9 +2130,9 @@ paths:
       summary: "Register or refresh a TV's hardware profile"
       description: >-
         Returns the effective profile, with any overrides applied. For a TV that is already online, only its own
-        WebSocket can change the stored profile.
+        WebSocket can change the stored profile. Phone bearers are refused.
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {tvBearer: []}]
       parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
       requestBody:
         required: true
@@ -2159,10 +2175,14 @@ paths:
       tags: [Devices]
       summary: "Override parts of a TV's hardware profile"
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: device_id, in: path, required: true, description: Device ID., schema: {type: string}}
-        - {$ref: "#/components/parameters/ParentalToken"}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/DeviceProfilePatchRequest"}}}
@@ -2183,10 +2203,14 @@ paths:
       tags: [Devices]
       summary: Forget an offline TV
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: device_id, in: path, required: true, description: Device ID., schema: {type: string}}
-        - {$ref: "#/components/parameters/ParentalToken"}
       responses:
         "200":
           description: Removed.
@@ -2297,10 +2321,10 @@ paths:
       summary: Start a session on this browser
       description: >-
         `media.media_id` and measured `screen` capabilities are required. The Brain picks the source unless
-        `media.stream_id` names one. The playhead isn't taken until `claim`. Supports `idempotency_key` and the
-        `docs/API.md`. TV bearers are refused.
+        `media.stream_id` names one. The playhead isn't taken until `claim`. Supports `idempotency_key` and the framed
+        watch stream (`Accept: application/vnd.velvet.watch-stream`; see `docs/API.md`). TV bearers are refused.
       x-velvet-auth: household
-      security: [{}, {enrolledBearer: []}]
+      security: [{}, {remoteBearer: []}]
       parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
       requestBody:
         required: true
@@ -2327,7 +2351,9 @@ paths:
         "403":
           $ref: "#/components/responses/Error"
           description: "TV bearer. Or `CONTENT_BLOCKED`: the active profile can't see this title."
-        "404": {$ref: "#/components/responses/Error", description: "`NO_SOURCE`."}
+        "404":
+          $ref: "#/components/responses/ApiOrWatchError"
+          description: "`NO_SOURCE`. No `code` when a reused `idempotency_key` names another viewer's session."
         "409":
           $ref: "#/components/responses/Error"
           description: >-
@@ -2343,8 +2369,10 @@ paths:
           $ref: "#/components/responses/Error"
           description: "The source failed, with the same codes as `POST /api/v1/streams/play`."
         "503":
-          $ref: "#/components/responses/Error"
-          description: "`MISSING_DEBRID_KEY`, `ADDON_PLAYBACK_BUSY`, or a concurrent start failed (`Retry-After: 1`)."
+          $ref: "#/components/responses/ApiOrWatchError"
+          description: >-
+            `MISSING_DEBRID_KEY` or `ADDON_PLAYBACK_BUSY`. No `code` when a concurrent start with the same key failed
+            (`Retry-After: 1`).
 
   /api/v1/watch/{sid}:
     get:
@@ -2515,12 +2543,14 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/WatchError", description: "Unknown session, or another caller's."}
         "409":
-          $ref: "#/components/responses/Error"
-          description: "Audio can't be switched here. Or `profile_changed`."
+          $ref: "#/components/responses/ApiOrWatchError"
+          description: "Audio can't be switched here (no `code`). Or `profile_changed`."
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
         "502": {$ref: "#/components/responses/WatchError", description: Remux failed.}
-        "503": {$ref: "#/components/responses/WatchError", description: "Busy. Retry after `Retry-After`."}
+        "503":
+          $ref: "#/components/responses/ApiOrWatchError"
+          description: "Busy (no `code`): retry after `Retry-After`. Or profile storage is unavailable."
         "504": {$ref: "#/components/responses/WatchError", description: Remux timed out.}
 
   /api/v1/watch/{sid}/resume:
@@ -2859,6 +2889,7 @@ paths:
         "409":
           $ref: "#/components/responses/Error"
           description: "`PIN_CONFLICT` or `PIN_QUARANTINED`. Or `profile_changed`."
+        "413": {$ref: "#/components/responses/BodyTooLarge"}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
         "501": {$ref: "#/components/responses/Error", description: "`PIN_EXACT_PROVIDER_UNAVAILABLE`."}
@@ -3304,7 +3335,6 @@ paths:
       responses:
         "200": {description: Whole file., content: {"video/*": {}}}
         "206": {description: Requested range., content: {"video/*": {}}}
-        "400": {$ref: "#/components/responses/BadRequest"}
         "403": {$ref: "#/components/responses/UntrustedHost"}
         "404":
           $ref: "#/components/responses/Empty"
@@ -3317,20 +3347,16 @@ paths:
       operationId: headAddonMedia
       tags: [Libraries and relayed media]
       summary: Size and type of a relayed video
+      description: "Answered from the resolved size, without asking the addon. A `Range` is ignored."
       x-velvet-auth: media-ticket
       security: [{mediaTicket: []}]
       parameters: [{name: relay_id, in: path, required: true, schema: {type: string}}]
       responses:
         "200": {description: Headers only.}
-        "400": {$ref: "#/components/responses/BadRequest"}
         "403": {$ref: "#/components/responses/UntrustedHost"}
         "404":
           $ref: "#/components/responses/Empty"
           description: "Unknown, expired or released stream, or a bad grant."
-        "416": {$ref: "#/components/responses/Empty", description: Unsatisfiable range.}
-        "502": {$ref: "#/components/responses/Empty", description: The addon refused.}
-        "503": {$ref: "#/components/responses/Empty", description: "Too many streams, or shutting down."}
-        "504": {$ref: "#/components/responses/Empty", description: The addon timed out.}
 
   /api/v1/setup/status:
     get:
@@ -3375,8 +3401,13 @@ paths:
         `value`, or `clear: true` to remove it. `validate: true` checks it with the provider first. `session_only`
         with `clear` signs out of Trakt and keeps the app credentials. Values are never returned.
       x-velvet-auth: first-run
-      security: [{}, {adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {}
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/SetupSecretUpdateRequest"}}}
@@ -3399,8 +3430,13 @@ paths:
       summary: Check a credential without storing it
       description: "Omit `value` to check the stored one. A rejected credential is a `200` with `valid: false`."
       x-velvet-auth: first-run
-      security: [{}, {adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {}
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/SetupValidateRequest"}}}
@@ -3419,10 +3455,15 @@ paths:
       summary: Start Real-Debrid or Trakt sign-in
       description: "Show `user_code` and `verification_url`, then poll every `interval_secs`."
       x-velvet-auth: first-run
-      security: [{}, {adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {}
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: provider, in: path, required: true, schema: {type: string, enum: [realdebrid, trakt]}}
-        - {$ref: "#/components/parameters/ParentalToken"}
       requestBody:
         required: false
         content: {application/json: {schema: {$ref: "#/components/schemas/DeviceAuthStartRequest"}}}
@@ -3444,10 +3485,15 @@ paths:
       tags: [Setup and administration]
       summary: "Has the user approved?"
       x-velvet-auth: first-run
-      security: [{}, {adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {}
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: provider, in: path, required: true, schema: {type: string, enum: [realdebrid, trakt]}}
-        - {$ref: "#/components/parameters/ParentalToken"}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/DeviceAuthPollRequest"}}}
@@ -3467,8 +3513,12 @@ paths:
       summary: Configured Stremio addons
       description: "Never returns addon URLs, which often contain keys."
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       responses:
         "200":
           description: Addons.
@@ -3484,8 +3534,12 @@ paths:
         Omit `id` to add. `clear: true` with only `id` removes. HTTP setup accepts public HTTPS addons; add LAN addons
         on the Brain host. `timeout_ms` is 500 to 15000.
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/SetupAddonUpdateRequest"}}}
@@ -3511,8 +3565,12 @@ paths:
       summary: Check an addon and sample its streams
       description: "Send either `id` or `url`. A failed check is a `200` with `valid: false`."
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/SetupAddonValidateRequest"}}}
@@ -3533,8 +3591,12 @@ paths:
       summary: Preview addons from AIOManager
       description: The API key is used once and never stored. Body limit 16 KiB.
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/SetupAioManagerPreviewRequest"}}}
@@ -3542,7 +3604,9 @@ paths:
         "200":
           description: Addons to choose from.
           content: {application/json: {schema: {$ref: "#/components/schemas/SetupAioManagerPreviewResponse"}}}
-        "400": {$ref: "#/components/responses/Error", description: "`INVALID_AIOMANAGER`."}
+        "400":
+          $ref: "#/components/responses/Error"
+          description: "`INVALID_AIOMANAGER`, or a body that is malformed or over the limit."
         "401": {$ref: "#/components/responses/SetupTokenRequired"}
         "403": {$ref: "#/components/responses/SetupForbidden"}
         "422":
@@ -3556,10 +3620,15 @@ paths:
       operationId: importAioManager
       tags: [Setup and administration]
       summary: Import selected addons from a preview
-      description: "`keys` are the `key` values of the preview items. Each result carries its own `outcome`."
+      description: >-
+        `keys` are the `key` values of the preview items. Each result carries its own `outcome`. Body limit 16 KiB.
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/SetupAioManagerImportRequest"}}}
@@ -3567,7 +3636,9 @@ paths:
         "200":
           description: Per-addon results.
           content: {application/json: {schema: {$ref: "#/components/schemas/SetupAioManagerImportResponse"}}}
-        "400": {$ref: "#/components/responses/Error", description: "`INVALID_ADDON`."}
+        "400":
+          $ref: "#/components/responses/Error"
+          description: "`INVALID_ADDON`, or a body that is malformed or over the limit."
         "401": {$ref: "#/components/responses/SetupTokenRequired"}
         "403": {$ref: "#/components/responses/SetupForbidden"}
         "409": {$ref: "#/components/responses/Error", description: "`ADDON_LIMIT` or `IMPORT_IN_PROGRESS`."}
@@ -3580,8 +3651,12 @@ paths:
       tags: [Setup and administration]
       summary: Configured media servers
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       responses:
         "200":
           description: Media servers.
@@ -3597,8 +3672,12 @@ paths:
         Same `id` and `clear` rules as addons. Public HTTPS servers only; add LAN servers on the Brain host. Changing
         the server address needs fresh credentials. `timeout_ms` is 500 to 30000.
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/SetupAdapterUpdateRequest"}}}
@@ -3624,8 +3703,12 @@ paths:
       summary: Check a media server connection
       description: "Send `id`, or `kind` and `url` with credentials. A failed check is a `200` with `valid: false`."
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/SetupAdapterValidateRequest"}}}
@@ -3645,10 +3728,14 @@ paths:
       tags: [Setup and administration]
       summary: Index a media server now
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
-        - {$ref: "#/components/parameters/ParentalToken"}
       responses:
         "200":
           description: Sync receipt.
@@ -3666,8 +3753,12 @@ paths:
       tags: [Setup and administration]
       summary: Local libraries with paths and diagnostics
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       responses:
         "200":
           description: Libraries.
@@ -3680,9 +3771,14 @@ paths:
       operationId: addLibrary
       tags: [Setup and administration]
       summary: Add a local library
+      description: Body limit 16 KiB.
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/AddLibraryRequest"}}}
@@ -3690,7 +3786,9 @@ paths:
         "201":
           description: Created.
           content: {application/json: {schema: {$ref: "#/components/schemas/SetupLocalLibraryMutationResponse"}}}
-        "400": {$ref: "#/components/responses/Error", description: "`INVALID_LIBRARY`, or a malformed body."}
+        "400":
+          $ref: "#/components/responses/Error"
+          description: "`INVALID_LIBRARY`, or a body that is malformed or over the limit."
         "401": {$ref: "#/components/responses/SetupTokenRequired"}
         "403": {$ref: "#/components/responses/SetupForbidden"}
         "409":
@@ -3706,10 +3804,14 @@ paths:
       operationId: testLibrary
       tags: [Setup and administration]
       summary: Check a folder before adding it
-      description: "A folder with problems is a `200` with `ok: false`."
+      description: "A folder with problems is a `200` with `ok: false`. Body limit 16 KiB."
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/TestLibraryRequest"}}}
@@ -3717,7 +3819,9 @@ paths:
         "200":
           description: Diagnostic.
           content: {application/json: {schema: {$ref: "#/components/schemas/LocalLibraryDiagnostic"}}}
-        "400": {$ref: "#/components/responses/Error", description: "`INVALID_LIBRARY`, or a malformed body."}
+        "400":
+          $ref: "#/components/responses/Error"
+          description: "`INVALID_LIBRARY`, or a body that is malformed or over the limit."
         "401": {$ref: "#/components/responses/SetupTokenRequired"}
         "403": {$ref: "#/components/responses/SetupForbidden"}
         "429": {$ref: "#/components/responses/Error", description: "`RATE_LIMITED` or `PREFLIGHT_BUSY`."}
@@ -3727,12 +3831,16 @@ paths:
       operationId: updateLibrary
       tags: [Setup and administration]
       summary: Change a local library
-      description: "Send only what changes. `sentinel: null` clears it."
+      description: "Send only what changes. `sentinel: null` clears it. Body limit 16 KiB."
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
-        - {$ref: "#/components/parameters/ParentalToken"}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/PatchLibraryRequest"}}}
@@ -3740,7 +3848,9 @@ paths:
         "200":
           description: Updated.
           content: {application/json: {schema: {$ref: "#/components/schemas/SetupLocalLibraryMutationResponse"}}}
-        "400": {$ref: "#/components/responses/BadRequest", description: "`INVALID_LIBRARY`, or a malformed body."}
+        "400":
+          $ref: "#/components/responses/BadRequest"
+          description: "`INVALID_LIBRARY`, or a body that is malformed or over the limit."
         "401": {$ref: "#/components/responses/SetupTokenRequired"}
         "403": {$ref: "#/components/responses/SetupForbidden"}
         "404": {$ref: "#/components/responses/Error", description: "`LIBRARY_NOT_FOUND`."}
@@ -3757,10 +3867,14 @@ paths:
       summary: Remove a local library
       description: Files and watch history stay.
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
-        - {$ref: "#/components/parameters/ParentalToken"}
       responses:
         "200":
           description: Removed.
@@ -3778,10 +3892,14 @@ paths:
       summary: Rescan one library
       description: "Joins a scan that is already queued (`coalesced: true`)."
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
-        - {$ref: "#/components/parameters/ParentalToken"}
       responses:
         "202":
           description: Accepted.
@@ -3797,16 +3915,20 @@ paths:
       operationId: matchLocalFile
       tags: [Setup and administration]
       summary: Match a file to a title by hand
-      description: "Send `tmdb_id`, `imdb_id` or `clear: true`."
+      description: "Send `tmdb_id`, `imdb_id` or `clear: true`. Body limit 16 KiB."
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - name: file_id
           in: path
           required: true
           description: "Local file ID, 32 hex characters."
           schema: {type: string}
-        - {$ref: "#/components/parameters/ParentalToken"}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/SetFileMatchRequest"}}}
@@ -3814,11 +3936,15 @@ paths:
         "200":
           description: New match.
           content: {application/json: {schema: {$ref: "#/components/schemas/SetFileMatchResponse"}}}
-        "400": {$ref: "#/components/responses/BadRequest", description: "`INVALID_FILE_ID`, or a malformed body."}
+        "400":
+          $ref: "#/components/responses/BadRequest"
+          description: "`INVALID_FILE_ID`, or a body that is malformed or over the limit."
         "401": {$ref: "#/components/responses/SetupTokenRequired"}
         "403": {$ref: "#/components/responses/SetupForbidden"}
         "404": {$ref: "#/components/responses/Error", description: "`FILE_NOT_FOUND`."}
-        "422": {$ref: "#/components/responses/Error", description: "`INVALID_MATCH`."}
+        "422":
+          $ref: "#/components/responses/Error"
+          description: "`INVALID_MATCH`, or `MATCH_CONFLICT`: the TMDb and IMDb IDs name different titles."
 
   /api/v1/setup/plugins:
     get:
@@ -3826,8 +3952,12 @@ paths:
       tags: [Setup and administration]
       summary: Installed Wasm plugins
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       responses:
         "200":
           description: Plugins.
@@ -3844,10 +3974,14 @@ paths:
       summary: Install a verified plugin or pack
       description: >-
         `url` must be public HTTPS. The download is checked against `sha256`, or against `SHA256SUMS.txt` next to it.
-        A failed load rolls back.
+        A failed load rolls back. Body limit 16 KiB.
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
-      parameters: [{$ref: "#/components/parameters/ParentalToken"}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/SetupPluginInstallRequest"}}}
@@ -3855,13 +3989,15 @@ paths:
         "200":
           description: Installed.
           content: {application/json: {schema: {$ref: "#/components/schemas/PluginInstallOutcome"}}}
-        "400": {$ref: "#/components/responses/Error", description: "`INVALID_URL`, or a malformed body."}
+        "400":
+          $ref: "#/components/responses/Error"
+          description: "`INVALID_URL`, or a body that is malformed or over the limit."
         "401": {$ref: "#/components/responses/SetupTokenRequired"}
         "403": {$ref: "#/components/responses/SetupForbidden"}
         "409":
           $ref: "#/components/responses/Error"
           description: "`ID_RESERVED`, `ID_COLLISION`, `PLUGIN_LIMIT`, `PLUGIN_BUNDLED` or `INSTALL_IN_PROGRESS`."
-        "413": {$ref: "#/components/responses/Error", description: "`TOO_LARGE`."}
+        "413": {$ref: "#/components/responses/Error", description: "`TOO_LARGE`: the download, not the request body."}
         "422":
           $ref: "#/components/responses/Error"
           description: >-
@@ -3877,10 +4013,14 @@ paths:
       tags: [Setup and administration]
       summary: Remove a third-party plugin
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
-        - {$ref: "#/components/parameters/ParentalToken"}
       responses:
         "200":
           description: Removed.
@@ -3902,11 +4042,15 @@ paths:
         Reloads credentials by default. `plugins=1` or `libraries=1` reloads those instead and needs the admin token
         itself.
       x-velvet-auth: setup
-      security: [{adminToken: []}, {setupToken: []}, {remoteBearer: []}]
+      security:
+        - {adminToken: []}
+        - {setupToken: []}
+        - {remoteBearer: []}
+        - {parentalToken: []}
+        - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: plugins, in: query, description: "`1` reloads plugins.", schema: {type: integer}}
         - {name: libraries, in: query, description: "`1` reloads local libraries.", schema: {type: integer}}
-        - {$ref: "#/components/parameters/ParentalToken"}
       responses:
         "200":
           description: Setup status after the reload.
@@ -3958,10 +4102,16 @@ paths:
       operationId: getRemoteAsset
       tags: [Web remote and WebSocket]
       summary: Phone remote asset
-      description: "`path` can contain slashes. Assets carry an `ETag` and honor `If-None-Match`."
+      description: "Assets carry an `ETag` and honor `If-None-Match`."
       x-velvet-auth: public
       security: []
-      parameters: [{name: path, in: path, required: true, schema: {type: string}}]
+      parameters:
+        - name: path
+          in: path
+          required: true
+          description: "One or more segments, such as `fonts/name.woff2`. Don't encode the slashes."
+          x-velvet-wildcard-path: true
+          schema: {type: string}
       responses:
         "200": {description: Asset., content: {"*/*": {}}}
         "304": {description: Not modified.}
@@ -3974,14 +4124,11 @@ paths:
       operationId: openRemoteSocket
       tags: [Web remote and WebSocket]
       summary: Upgrade to the event WebSocket
-      description: "See `docs/API.md` for the handshake and frames."
+      description: >-
+        A TV can send its bearer on the upgrade. A phone's bearer is refused here, so phones connect with a ticket.
+        See `docs/API.md` for the handshake and frames.
       x-velvet-auth: websocket
-      security: [{}, {wsTicket: []}, {enrolledBearer: []}]
-      parameters:
-        - name: ticket
-          in: query
-          description: "Single-use ticket from `POST /api/v1/ws/ticket`."
-          schema: {type: string}
+      security: [{}, {wsTicket: []}, {tvBearer: []}]
       responses:
         "101": {description: Switching protocols.}
         "401": {$ref: "#/components/responses/Error", description: Missing or invalid credential.}
@@ -3997,13 +4144,17 @@ components:
       type: http
       scheme: bearer
       description: >-
-        Token of an enrolled phone or TV. A TV token acts only for its own `device_id`. Required on `household` routes
-        when the Brain runs with `require_auth = true`.
+        Token of an enrolled phone (`remoteBearer`) or TV (`tvBearer`). Required on `household` routes when the Brain
+        runs with `require_auth = true`.
     remoteBearer:
       type: http
       scheme: bearer
       description: >-
         Token of an enrolled phone. Accepted on setup routes only when `require_auth = true`. TV tokens are refused.
+    tvBearer:
+      type: http
+      scheme: bearer
+      description: Token of an enrolled TV. It acts only for its own `device_id`. Phone tokens are refused.
     adminToken:
       type: apiKey
       in: header
@@ -4014,6 +4165,14 @@ components:
       in: header
       name: X-Velvet-Setup-Token
       description: "Temporary token from `POST /api/v1/setup/token` or `velvet-brain setup-url`."
+    parentalToken:
+      type: apiKey
+      in: header
+      name: X-Velvet-Parental-Token
+      description: >-
+        Household unlock token from `POST /api/v1/profiles/unlock`. It works only while a household PIN is set: alone
+        on an open Brain, or together with `remoteBearer` when `require_auth = true`. The caller can't be a TV on a
+        restricted profile.
     watchCapability:
       type: apiKey
       in: query
@@ -4046,7 +4205,8 @@ components:
     ParentalToken:
       name: X-Velvet-Parental-Token
       in: header
-      description: "Unlock token from `POST /api/v1/profiles/unlock`."
+      description: >-
+        Unlock token from `POST /api/v1/profiles/unlock`. It opens a PIN lock but isn't a credential here.
       schema: {type: string}
     Prefetch:
       name: X-Velvet-Prefetch
@@ -4084,6 +4244,14 @@ components:
     ProfileChanged:
       description: "`error` is `profile_changed`: the viewer differs from `X-Velvet-Profile`. Refresh and try again."
       content: {application/json: {schema: {$ref: "#/components/schemas/ApiError"}}}
+    BodyTooLarge:
+      description: The body is over the limit.
+      content: {text/plain: {schema: {type: string}}}
+    ApiOrWatchError:
+      description: "The request failed. `code` can be missing."
+      content:
+        application/json:
+          schema: {anyOf: [{$ref: "#/components/schemas/ApiError"}, {$ref: "#/components/schemas/WatchError"}]}
     WatchError:
       description: The session request failed.
       content: {application/json: {schema: {$ref: "#/components/schemas/WatchError"}}}
@@ -5160,13 +5328,25 @@ components:
     Ok: {type: object, required: [ok], properties: {ok: {const: true}}}
     OpticalAudioBadge: {type: string, enum: [optical_native, optical_downmix, optical_heavy, unknown]}
     PairingExchangeRequest:
+      description: "`code` or `token`, plus a `device_id` for a TV and only for a TV."
       type: object
       properties:
         code: {type: [string, "null"], description: "6-digit phone code or 8-digit TV code."}
-        token: {type: [string, "null"], description: Token from a pairing link.}
+        token: {type: [string, "null"], description: Token from a pairing link. Wins over `code`.}
         device_name: {type: [string, "null"]}
         role: {$ref: "#/components/schemas/PairingRole", description: "Default `remote`."}
         device_id: {type: [string, "null"], description: "Required for `tv`, refused for `remote`."}
+      anyOf:
+        - {required: [code], properties: {code: {type: string, pattern: '\S'}}}
+        - {required: [token], properties: {token: {type: string, pattern: '\S'}}}
+      oneOf:
+        - title: Phone
+          properties: {role: {const: remote}, device_id: {type: "null"}}
+        - title: TV
+          required: [role, device_id]
+          properties:
+            role: {const: tv}
+            device_id: {type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._-]+$'}
     PairingInfo:
       type: object
       required: [brain_name, lan_url, tailscale_url, pair_code, remote_url]
@@ -6735,16 +6915,23 @@ components:
           description: Known byte offset of the resume position.
         expected_playback_id:
           type: [string, "null"]
-          description: "Refuse with `SUPERSEDED` if another screen holds the playhead."
+          description: >-
+            Refuse with `SUPERSEDED` if another screen holds the playhead. Not checked on Guest night or without a
+            `media_id`.
         strict_expected_playback_id:
           type: boolean
           default: false
-          description: "Refuse unless exactly `expected_playback_id` still holds the lease on this TV."
+          description: >-
+            Refuse unless `expected_playback_id` holds the lease on this TV. One other lease is accepted when
+            `switch_seq` is sent: an earlier switch of this TV away from that same play, with a lower `switch_seq` and
+            no progress report yet.
         switch_seq:
           type: [integer, "null"]
           format: uint64
           minimum: 0
-          description: "Rises with every source switch, so a late request can't undo a newer one."
+          description: >-
+            Rises with every source switch on this TV. A switch never replaces one with an equal or higher number, so
+            a late request can't undo a newer one.
     StreamPlayResponse:
       type: object
       required: [direct_url, filename, size_bytes, headers, playback_id, stream_route]
@@ -6772,7 +6959,9 @@ components:
         abandoned_playback_id:
           type: [string, "null"]
           description: >-
-            `playback_id` of a source switch dropped before it started. The previous play gets the playhead back.
+            `playback_id` of a source switch dropped before it started. The previous play gets the playhead back if
+            the abandoned one still holds it on this TV, never reported progress and replaced a play of the same
+            title, episode and viewer on this TV. Otherwise nothing changes and the reply is still `204`.
         device_id: {type: [string, "null"], description: "The releasing TV, on an open Brain."}
     StreamResolveRequest:
       type: object
@@ -6983,7 +7172,7 @@ components:
       required: [error]
       properties:
         error: {type: string}
-        code: {type: string, description: Present on conflicts only.}
+        code: {type: string, description: Often missing. Go by the status then.}
       additionalProperties: true
     WatchLane: {type: string, enum: [direct, remux, sibling, handoff, unavailable]}
     WatchLeaseState:

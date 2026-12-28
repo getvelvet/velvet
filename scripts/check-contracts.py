@@ -1124,6 +1124,7 @@ def check_claude_denies() -> None:
 
 BRAIN_SRC = ROOT / "crates/velvet-brain/src"
 HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
+WILDCARD_PATH = "x-velvet-wildcard-path"
 # Comments and literals, so bracket matching never trips over their contents.
 RUST_OPAQUE = re.compile(
     r"//[^\n]*|/\*.*?\*/"
@@ -1229,7 +1230,7 @@ def _route_methods(path: pathlib.Path, start: int, end: int) -> set[str]:
             raise AssertionError(f"{path.relative_to(ROOT)}: unsupported route handler expression {expr.strip()!r}")
         chained, target = call.groups()
         name = target.rsplit("::", 1)[-1]
-        if name in HTTP_METHODS:
+        if name in HTTP_METHODS and target in (name, f"routing::{name}", f"axum::routing::{name}"):
             methods.add(name.upper())
         elif not chained:
             methods |= _route_methods(*_find_rust_fn(path, target))
@@ -1241,15 +1242,45 @@ def _route_methods(path: pathlib.Path, start: int, end: int) -> set[str]:
     return methods
 
 
-def mounted_routes(path: pathlib.Path, fn: str, prefix: str = "") -> set[tuple[str, str]]:
-    """Every (METHOD, path) a router-building function mounts, following `.merge()` and `.nest()`.
+# Router builders that never add a path of their own.
+ROUTER_PASSTHROUGH = ("layer", "route_layer", "with_state", "fallback", "method_not_allowed_fallback")
 
-    Anything this parser does not understand raises, so a new axum idiom can never hide a route.
+
+def _nested_path(prefix: str, route: str) -> str:
+    """Path of `route` inside `.nest(prefix, ...)`, joined the way axum joins it."""
+    if prefix.endswith("/"):
+        return prefix + route.lstrip("/")
+    return prefix if prefix and route == "/" else prefix + route
+
+
+def mounted_routes(path: pathlib.Path, fn: str) -> set[tuple[str, str]]:
+    """Every (METHOD, path) mounted by the router that `fn` returns.
+
+    Evaluates the returned expression instead of collecting `.route()` calls, so a router that is built but
+    never merged doesn't count. Anything this reader does not understand raises, so no route can hide behind
+    a new axum idiom. Paths keep axum's spelling, including `{*wildcard}`.
     """
     where, start, end = _find_rust_fn(path, fn)
     text, masked = _rust_source(where)
-    label = where.relative_to(ROOT)
-    routes: set[tuple[str, str]] = set()
+    label = f"{where.relative_to(ROOT)}: {fn}()"
+    if re.search(r"\breturn\b", masked[start:end]):
+        raise AssertionError(f"{label} uses `return`, so its routes can't be read from its last expression")
+
+    # Split the body into its top-level statements. What follows the last `;` is the returned router.
+    statements: list[tuple[int, int]] = []
+    at = begin = start
+    while at < end:
+        if masked[at] in "([{":
+            at = _closing(masked, at)
+        elif masked[at] == ";":
+            statements.append((begin, at))
+            begin = at + 1
+        at += 1
+    bindings: dict[str, list[tuple[int, int]]] = {}
+    for lo, hi in statements:
+        if let := re.compile(r"\s*let\s+(?:mut\s+)?(\w+)\s*(?::[^=]*)?=").match(masked, lo, hi):
+            bindings.setdefault(let.group(1), []).append((let.end(), hi))
+    merged: set[str] = set()
 
     def literal(span: tuple[int, int]) -> str:
         raw = text[span[0]:span[1]].strip()
@@ -1257,23 +1288,64 @@ def mounted_routes(path: pathlib.Path, fn: str, prefix: str = "") -> set[tuple[s
             raise AssertionError(f"{label}: route path must be a plain string literal, found {raw!r}")
         return raw[1:-1]
 
-    for call in re.finditer(r"\.\s*(\w+)\s*\(", masked[start:end]):
-        name, open_at = call.group(1), start + call.end() - 1
-        if name == "route":
-            path_arg, handler = _call_args(masked, open_at)
-            route = re.sub(r"\{\*(\w+)\}", r"{\1}", prefix + literal(path_arg))
-            routes |= {(method, route) for method in _route_methods(where, *handler)}
-        elif name in ("merge", "nest"):
-            args = _call_args(masked, open_at)
-            nested = prefix + (literal(args[0]).rstrip("/") if name == "nest" else "")
-            router = masked[args[-1][0]:args[-1][1]].strip()
-            if target := re.match(r"([\w:]+)\s*\(", router):
-                routes |= mounted_routes(where, target.group(1), nested)
-            # A router held in a local: its own `.route()` calls are already in this body.
-            elif name == "nest" or not re.search(rf"\blet\s+(?:mut\s+)?{re.escape(router)}\s*=", masked[start:end]):
-                raise AssertionError(f"{label}: unsupported .{name}({router}) while reading routes")
-        elif name in ("route_service", "nest_service", "fallback_service"):
-            raise AssertionError(f"{label}: .{name}() is not covered by the API contract check")
+    def args(name: str, open_at: int, count: int) -> list[tuple[int, int]]:
+        spans = _call_args(masked, open_at)
+        if len(spans) != count:
+            raise AssertionError(f"{label}: .{name}() takes {count} arguments, found {len(spans)}")
+        return spans
+
+    def router(lo: int, hi: int) -> set[tuple[str, str]]:
+        """Routes of the router expression in `lo..hi`: a known head, then a chain of builder calls."""
+        shown = " ".join(text[lo:hi].split())[:80]
+        head = re.compile(r"\s*([A-Za-z_]\w*(?:::\w+)*)\s*(\(?)").match(masked, lo, hi)
+        if head is None:
+            raise AssertionError(f"{label}: unsupported router expression {shown!r}")
+        target, call = head.groups()
+        if call:
+            close = _closing(masked, head.end() - 1)
+            passed = _call_args(masked, head.end() - 1)
+            at = close + 1
+            if target in ("Router::new", "axum::Router::new") and not passed:
+                routes: set[tuple[str, str]] = set()
+            # State may be handed to a router function. A router may not: the function could change or drop it.
+            elif all(re.fullmatch(r"&?state(?:\.clone\(\))?", masked[a:b].strip()) for a, b in passed):
+                routes = mounted_routes(where, target)
+            else:
+                raise AssertionError(f"{label}: unsupported router wrapper {shown!r}")
+        else:
+            at = head.end()
+            # Exactly one plain `let` and this one use: reassigning or shadowing it would add a third mention.
+            mentions = re.findall(rf"(?<![\w.:]){target}\b(?!\s*::)", masked[start:end])
+            if len(bindings.get(target, [])) != 1 or len(mentions) != 2:
+                raise AssertionError(f"{label}: router `{target}` must be one `let` that is used once")
+            merged.add(target)
+            routes = router(*bindings[target][0])
+
+        builder = re.compile(r"\s*\.\s*(\w+)\s*\(")
+        while masked[at:hi].strip():
+            step = builder.match(masked, at, hi)
+            if step is None:
+                rest = " ".join(text[at:hi].split())[:80]
+                raise AssertionError(f"{label}: unsupported router expression {rest!r}")
+            name, open_at = step.group(1), step.end() - 1
+            if name == "route":
+                path_arg, handler = args(name, open_at, 2)
+                routes |= {(method, literal(path_arg)) for method in _route_methods(where, *handler)}
+            elif name == "merge":
+                routes |= router(*args(name, open_at, 1)[0])
+            elif name == "nest":
+                prefix_arg, inner = args(name, open_at, 2)
+                prefix = literal(prefix_arg)
+                routes |= {(method, _nested_path(prefix, route)) for method, route in router(*inner)}
+            elif name not in ROUTER_PASSTHROUGH:
+                raise AssertionError(f"{label}: .{name}() is not covered by the API contract check")
+            at = _closing(masked, open_at) + 1
+        return routes
+
+    routes = router(begin, end)
+    for name, spans in bindings.items():
+        if name not in merged and any(re.search(r"\bRouter\b", masked[lo:hi]) for lo, hi in spans):
+            raise AssertionError(f"{label}: router `{name}` is built but never merged into the returned router")
     return routes
 
 
@@ -1326,13 +1398,17 @@ def _check_openapi_refs(spec: dict) -> int:
 
 
 def _openapi_routes(spec: dict) -> set[tuple[str, str]]:
+    """Documented (METHOD, path) pairs in axum's spelling.
+
+    OpenAPI templates can't say that a parameter spans several segments, so a path parameter that stands for
+    axum's `{*name}` carries `x-velvet-wildcard-path: true`.
+    """
     routes: set[tuple[str, str]] = set()
     operation_ids: set[str] = set()
     for path, item in spec["paths"].items():
         for method in HTTP_METHODS:
             if method not in item:
                 continue
-            routes.add((method.upper(), path))
             operation = item[method]
             if operation["operationId"] in operation_ids:
                 raise AssertionError(f"docs/openapi.yaml: duplicate operationId {operation['operationId']!r}")
@@ -1348,6 +1424,13 @@ def _openapi_routes(spec: dict) -> set[tuple[str, str]]:
                     f"docs/openapi.yaml: {method.upper()} {path} declares path parameters "
                     f"{sorted(declared)}, expected {sorted(wanted)}"
                 )
+            wildcards = {p["name"] for p in params if WILDCARD_PATH in p}
+            if any(p[WILDCARD_PATH] is not True or p["in"] != "path" for p in params if WILDCARD_PATH in p):
+                raise AssertionError(
+                    f"docs/openapi.yaml: {method.upper()} {path}: {WILDCARD_PATH} must be `true` on a path parameter"
+                )
+            axum_path = re.sub(r"\{(\w+)\}", lambda m: f"{{*{m[1]}}}" if m[1] in wildcards else m[0], path)
+            routes.add((method.upper(), axum_path))
     return routes
 
 
