@@ -197,9 +197,10 @@ class VelvetEngineView(
         VelvetNativeBridge.nativeSetPlaybackState(it.playing, it.paused, it.posSecs, it.durSecs, it.title, it.badge)
     }
     internal var playbackQueueSetter: (String) -> Unit = VelvetNativeBridge::nativeSetPlaybackQueueJson
+    internal var discoverySetter: (String) -> Unit = VelvetNativeBridge::nativeSetDiscoveryJson
 
     // Sticky state: only the latest value matters, and it is replayed after a context loss.
-    @Volatile private var discoveryJson: String? = null
+    @Volatile private var discovery: Pair<Long, String>? = null
     @Volatile private var discoveryDirty = false
     @Volatile private var pairingJson: String? = null
     @Volatile private var pairingDirty = false
@@ -291,9 +292,9 @@ class VelvetEngineView(
         scheduleRender()
     }
 
-    /** Sticky, so it is replayed after a context loss. */
+    /** Sticky, so it is replayed after a context loss, atomically paired with the active viewer generation. */
     override fun setDiscoveryJson(json: String) {
-        discoveryJson = json
+        discovery = requestedViewer to json
         discoveryDirty = true
         scheduleRender()
     }
@@ -551,7 +552,7 @@ class VelvetEngineView(
             lastFrameStatus = 0
             // Home is not replayed here: a home that leads with search results would pull the
             // viewer back to Search. onEngineRecreated republishes it without that.
-            discoveryDirty = discoveryJson != null
+            if (discovery?.first == requestedViewer) discoveryDirty = true
             pairingDirty = pairingJson != null
             playbackQueueDirty = playbackQueueJson != null
             playbackDirty = playback != null
@@ -568,10 +569,19 @@ class VelvetEngineView(
     }
 
     /** GL thread. Keep earlier operations ordered through the viewer change, then apply
-     * that viewer's playhead before skip markers. Leave ordinary input until after both. */
+     * that viewer's discovery, playhead, and skip markers before queued Home/feed ops. */
     internal fun applyViewerAndPlayback() {
         val viewer = requestedViewer
         while (renderedViewer != viewer) (ops.poll() ?: return).invoke()
+        if (discoveryDirty) {
+            discoveryDirty = false
+            val entry = discovery
+            if (viewer != requestedViewer || (entry != null && entry.first > renderedViewer)) {
+                discoveryDirty = true
+                return
+            }
+            if (entry != null && entry.first == renderedViewer) discoverySetter(entry.second)
+        }
         if (playbackDirty) {
             playbackDirty = false
             val state = playback
@@ -598,16 +608,11 @@ class VelvetEngineView(
     override fun onDrawFrame(gl: GL10?) {
         if (failed || destroyed || !initialised) return
         guard("frame") {
-            // Before home and the queued feed pages, which belong to its categories.
-            if (discoveryDirty) {
-                discoveryDirty = false
-                discoveryJson?.let { VelvetNativeBridge.nativeSetDiscoveryJson(it) }
-            }
+            applyViewerAndPlayback()
             if (pairingDirty) {
                 pairingDirty = false
                 pairingJson?.let { VelvetNativeBridge.nativeSetPairingJson(it) }
             }
-            applyViewerAndPlayback()
             if (subtitleSettingsDirty) {
                 subtitleSettingsDirty = false
                 subtitleSettings?.let { (style, size, styling) ->

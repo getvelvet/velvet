@@ -7422,6 +7422,8 @@
     // Opt-in: reachable only while the household has Wrestling on (see `applyWrestling`).
     wrestling: { trending: "wrestling_this_week", trendingLabel: "This Week", groups: [["promotion", "Promotions"], ["show", "Shows"], ["event", "Events"]] },
     saved: { saved: true },
+    // Conditional: shown only when the viewer has local libraries or enabled media-server adapters.
+    library: { library: true },
   };
 
   /**
@@ -7442,10 +7444,30 @@
     ];
   }
 
-  function shelfGroupsFor(section, categories, { lightsOut = DEFAULT_LIGHTS_OUT, includeHistory = false } = {}) {
+  function shelfGroupsFor(section, categories, { lightsOut = DEFAULT_LIGHTS_OUT, includeHistory = false, library = null } = {}) {
     const tonightMins = lightsOut === null ? null : lightsOutMinsFrom(lightsOut) ?? DEFAULT_LIGHTS_OUT;
     const spec = BROWSE_SECTIONS[section];
     if (!spec) return [];
+    if (spec.library) {
+      const sort = browse.librarySort === "az" ? "az" : "recent";
+      const makeGroup = (key, label, scope) => ({
+        key,
+        label,
+        chipsLabel: "Sort",
+        chips: [
+          { id: `library:${scope}`, label: "Recently Added" },
+          { id: `library:${scope}:az`, label: "A–Z" },
+        ],
+        defaultChip: sort === "az" ? `library:${scope}:az` : `library:${scope}`,
+      });
+      const sections = Array.isArray(library?.sections) ? library.sections : [];
+      const any = sections.length > 0;
+      const groups = [makeGroup("all", "All", "all")];
+      if (!any || sections.includes("movies")) groups.push(makeGroup("movies", "Movies", "movies"));
+      if (!any || sections.includes("tv")) groups.push(makeGroup("tv", "Series", "tv"));
+      if (!any || sections.includes("anime")) groups.push(makeGroup("anime", "Anime", "anime"));
+      return groups;
+    }
     if (spec.saved) {
       const groups = [
         { key: "all", label: "All", chips: [], feed: "saved_all" },
@@ -7473,8 +7495,12 @@
     const cats = (Array.isArray(categories) ? categories : [])
       .filter((c) => c && c.section === section && cleanString(c.id) && cleanString(c.label));
     const tonight = section === "movies" && cats.some((c) => c.id === TONIGHT_ENDS_BEFORE);
+    const hideLibraryLists = library?.enabled === true;
     const chipsOf = (group) => cats
-      .filter((c) => c.group === group && c.id !== spec.trending && !(tonight && c.id === TONIGHT_ENDS_BEFORE))
+      .filter((c) => c.group === group
+        && c.id !== spec.trending
+        && !(tonight && c.id === TONIGHT_ENDS_BEFORE)
+        && !(hideLibraryLists && c.id.startsWith("library:")))
       .map((c) => ({ id: c.id, label: c.label.trim() }));
     const groups = [];
     if (tonight) {
@@ -7507,6 +7533,9 @@
   const browse = {
     loaded: false,
     section: "movies",
+    userPickedSection: false,
+    library: { enabled: false, libraryOnly: false, sections: [] },
+    librarySort: "recent",
     groupKey: null,
     chipId: null,
     categories: [],
@@ -7699,9 +7728,26 @@
         categories.push(...main.categories.filter((c) => c?.section === "anime"));
       }
       browse.categories = categories;
+      const libRaw = main?.library;
+      const libEnabled = libRaw?.enabled === true;
+      browse.library = {
+        enabled: libEnabled,
+        libraryOnly: libEnabled && libRaw?.library_only === true,
+        sections: libEnabled && Array.isArray(libRaw?.sections) ? libRaw.sections.filter((s) => typeof s === "string") : [],
+      };
+      const libBtn = $("browse-section-library");
+      if (libBtn) libBtn.hidden = !browse.library.enabled;
+      if (!browse.library.enabled && browse.section === "library") {
+        browse.section = "movies";
+      } else if (browse.library.libraryOnly && !browse.userPickedSection) {
+        browse.section = "library";
+      }
     } catch {
       if (epoch !== profiles.epoch) return;
       browse.categories = [];
+      browse.library = { enabled: false, libraryOnly: false, sections: [] };
+      const libBtn = $("browse-section-library");
+      if (libBtn) libBtn.hidden = true;
     }
     if (!browse.categories.length) {
       browse.loaded = false;
@@ -7803,14 +7849,16 @@
     }
   }
 
-  function selectSection(section, { force = false } = {}) {
+  function selectSection(section, { force = false, user = false } = {}) {
     if (!BROWSE_SECTIONS[section]) return;
     if (section === "wrestling" && !wrestling.enabled) return;
+    if (section === "library" && !browse.library.enabled) return;
+    if (user) browse.userPickedSection = true;
     if (!force && section === browse.section && browse.groupKey) return;
     browse.section = section;
     syncBrowseSectionRadios(section);
     syncBrowseSectionThumb({ scroll: true });
-    const groups = shelfGroupsFor(section, browse.categories, { lightsOut: savedLightsOut(), includeHistory: true });
+    const groups = shelfGroupsFor(section, browse.categories, { lightsOut: savedLightsOut(), includeHistory: true, library: browse.library });
     const remembered = browse.selection.get(section);
     const group = groups.find((g) => g.key === remembered?.groupKey) || groups[0];
     renderShelfGroups(groups);
@@ -7850,8 +7898,10 @@
     const prevChipsScrollLeft = sameGroup ? (row.scrollLeft || 0) : 0;
     row.hidden = group.chips.length === 0;
     row.setAttribute("aria-label", group.chipsLabel || group.label);
-    const active = group.chips.find((c) => c.id === chipId)?.id || group.defaultChip || null;
-    const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime", wrestling: "wrestling", saved: "saved" };
+    const active = browse.section === "library"
+      ? (group.chips.find((c) => (browse.librarySort === "az" ? c.id.endsWith(":az") : !c.id.endsWith(":az")))?.id || group.chips[0]?.id || null)
+      : (group.chips.find((c) => c.id === chipId)?.id || group.defaultChip || null);
+    const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime", wrestling: "wrestling", saved: "saved", library: "library" };
     const labelGrid = (id) => {
       const chipLabel = group.key === "tonight"
         ? id === "lights:off" ? "Tonight" : `Ending before ${group.chips.find((c) => c.id === id)?.label || ""}`
@@ -7887,6 +7937,9 @@
         }
         try { chip.scrollIntoView?.({ inline: "center", block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" }); } catch { /* stub */ }
         browse.selection.set(browse.section, { groupKey: group.key, chipId: c.id });
+        if (browse.section === "library") {
+          browse.librarySort = c.id.endsWith(":az") ? "az" : "recent";
+        }
         labelGrid(c.id);
         const mins = lightsOutFromChip(c.id);
         if (mins === undefined) {
@@ -8126,7 +8179,11 @@
       if (gen !== browse.gen) return;
       const seen = new Set(append ? [...grid.children].map((li) => li.dataset.id) : []);
       const nowMins = minutesOfDay(new Date());
-      const filterWatched = hideWatched && !feed.startsWith("history_") && !feed.startsWith("saved_") && !feed.startsWith("radar_");
+      const filterWatched = hideWatched
+        && !feed.startsWith("history_")
+        && !feed.startsWith("saved_")
+        && !feed.startsWith("radar_")
+        && !feed.startsWith("library:");
       const rawItems = (Array.isArray(res?.items) ? res.items : [])
         .map((item) => ({ item, title: titleFromItem(item) }))
         .filter(({ title }) => title && !removed?.some((matches) => matches(title.mediaId, title.workId))
@@ -8155,6 +8212,7 @@
       else if (feed.startsWith("history_")) setText($("browse-status"), "Nothing watched here yet.");
       else if (feed.startsWith("radar_")) setText($("browse-status"), "Nothing waiting on Release Radar yet. Tap Release Radar on any title to watch for it.");
       else if (feed.startsWith("saved_")) setText($("browse-status"), "Nothing saved here yet. Tap Save on any title to keep it here.");
+      else if (feed.startsWith("library:")) setText($("browse-status"), "Your library is empty. Scan a local folder or sync a media server from Velvet setup to see titles here.");
       else setText($("browse-status"), "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
     } catch (error) {
       if (gen !== browse.gen || abort.signal.aborted) return;
@@ -8213,7 +8271,7 @@
   for (const button of $("browse-sections").children) {
     button.addEventListener("click", () => {
       haptic();
-      selectSection(button.dataset.section);
+      selectSection(button.dataset.section, { user: true });
     });
   }
   $("browse-more").addEventListener("click", () => {
@@ -20048,6 +20106,8 @@
     if (profiles.device !== room) profiles.list = null;
     profiles.device = room;
     profiles.id = id;
+    browse.userPickedSection = false;
+    browse.librarySort = "recent";
     const keepShare = sharedInput && $("search-sheet").open
       && (initialRoom === "devices" || (initialRoom === "profiles" && Boolean(roster)));
     clearPersonalViews(keepShare);

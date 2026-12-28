@@ -11130,3 +11130,120 @@ test("AIOManager import previews, scrubs API key, warns on overlap, imports sele
   assert.match(collectText(section), /1 addon imported/);
   assert.equal(addons.length, 1);
 });
+
+test("Library-only browse auto-lands on Library, preserves A-Z sort across tabs, and hides duplicate library chips in Lists", async () => {
+  const calls = [];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const p = String(url);
+      calls.push(p);
+      if (p.endsWith("/api/v1/discovery")) {
+        return jsonReply(200, {
+          categories: [
+            { id: "library:movies", label: "My Library", group: "list", section: "movies" },
+            { id: "library:tv", label: "My Library", group: "list", section: "tv" },
+            { id: "trending_movies", label: "Trending Now", group: "list", section: "movies" },
+            { id: "hidden_gems", label: "Hidden Gems", group: "list", section: "movies" },
+          ],
+          library: { enabled: true, library_only: true, sections: ["movies", "tv"] },
+        });
+      }
+      if (p.endsWith("/api/v1/anime/discovery")) return jsonReply(200, { categories: [] });
+      if (p.endsWith("/api/v1/home")) return jsonReply(200, { rails: [] });
+      if (p.includes("/api/v1/feed/library%3Aall%3Aaz") || p.includes("/api/v1/feed/library:all:az")) {
+        return jsonReply(200, {
+          feed: "library:all:az",
+          title: "My Library",
+          section: "library",
+          page: 1,
+          has_more: false,
+          items: [{ id: "movie:438631", kind: "movie", title: "Dune", year: 2021, watched: true }],
+        });
+      }
+      if (p.includes("/api/v1/feed/library%3Amovies%3Aaz") || p.includes("/api/v1/feed/library:movies:az")) {
+        return jsonReply(200, {
+          feed: "library:movies:az",
+          title: "My Movies",
+          section: "movies",
+          page: 1,
+          has_more: false,
+          items: [{ id: "movie:438631", kind: "movie", title: "Dune", year: 2021, watched: true }],
+        });
+      }
+      if (p.includes("/api/v1/feed/library%3Aall") || p.includes("/api/v1/feed/library:all")) {
+        return jsonReply(200, {
+          feed: "library:all",
+          title: "My Library",
+          section: "library",
+          page: 1,
+          has_more: false,
+          items: [{ id: "movie:438631", kind: "movie", title: "Dune", year: 2021, watched: true }],
+        });
+      }
+      return jsonReply(200, { items: [], has_more: false });
+    },
+  });
+
+  // Wire the browse section radios in the stub DOM (matching index.html).
+  const seg = remote.elementById("browse-sections");
+  const makeRadio = (section, id) => {
+    const btn = id ? remote.elementById(id) : remote.sandbox.document.createElement("button");
+    btn.dataset.section = section;
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", section === "movies" ? "true" : "false");
+    btn.tabIndex = section === "movies" ? 0 : -1;
+    btn.hidden = section === "wrestling" || section === "library";
+    btn.addEventListener("click", () => remote.api.selectSection(section, { user: true }));
+    return btn;
+  };
+  seg.children = [
+    makeRadio("movies"),
+    makeRadio("tv"),
+    makeRadio("anime"),
+    makeRadio("wrestling", "browse-section-wrestling"),
+    makeRadio("saved", "browse-section-saved"),
+    makeRadio("library", "browse-section-library"),
+  ];
+
+  // Switch to Browse mode: library_only brain auto-lands on Library and loads library:all.
+  remote.elementById("mode-browse").dispatch("click");
+  await settle(25);
+  const libBtn = remote.elementById("browse-section-library");
+  assert.equal(libBtn.hidden, false);
+  assert.equal(libBtn.getAttribute("aria-checked"), "true");
+  assert.ok(calls.some((u) => u.includes("library%3Aall?") || u.includes("library:all?")), calls.join("\n"));
+
+  // Hide watched never hides watched titles inside Library.
+  remote.elementById("pref-hide-watched").dispatch("click");
+  await settle(25);
+  assert.equal(remote.elementById("browse-grid").children.length, 1);
+
+  // Shelf groups prune empty Anime -> All, Movies, Series.
+  const groupLabels = remote.elementById("shelf-groups").children.map((c) => c.textContent);
+  assert.deepEqual(groupLabels, ["All", "Movies", "Series"]);
+
+  // Flip sort to A-Z on All, then switch to Movies -> A-Z persists onto library:movies:az.
+  const azChip = remote.elementById("shelf-chips").children.find((c) => c.textContent === "A–Z");
+  assert.ok(azChip);
+  azChip.dispatch("click");
+  await settle(25);
+  assert.ok(calls.some((u) => u.includes("library%3Aall%3Aaz") || u.includes("library:all:az")), calls.join("\n"));
+
+  const moviesGroup = remote.elementById("shelf-groups").children.find((c) => c.textContent === "Movies");
+  moviesGroup.dispatch("click");
+  await settle(25);
+  assert.ok(calls.some((u) => u.includes("library%3Amovies%3Aaz") || u.includes("library:movies:az")), calls.join("\n"));
+
+  // Switching to Movies section hides duplicate `library:movies` from Lists while keeping ordinary lists.
+  const moviesSectionBtn = [...remote.elementById("browse-sections").children].find((b) => b.dataset.section === "movies");
+  moviesSectionBtn.dispatch("click");
+  await settle(25);
+  const listsGroup = remote.elementById("shelf-groups").children.find((c) => c.textContent === "Lists");
+  assert.ok(listsGroup, "Lists group must exist for ordinary lists");
+  listsGroup.dispatch("click");
+  await settle(25);
+  const listChipIds = remote.elementById("shelf-chips").children.map((c) => c.dataset.id);
+  assert.ok(listChipIds.includes("hidden_gems"), "ordinary list chip must remain visible");
+  assert.ok(!listChipIds.some((id) => (id || "").startsWith("library:")), "duplicate library:* chip must be hidden");
+});

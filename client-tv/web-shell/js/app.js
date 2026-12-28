@@ -3306,7 +3306,7 @@
       var sepInserted = false;
       for (i = 0; i < items.length; i++) {
         var d = items[i];
-        var profile = d.id === 7;
+        var profile = !!d.profile || d.id === ABI.DRAWER_PROFILE_ID;
         var minor = profile || d.id === ABI.Section.search || d.id === ABI.Section.settings;
         if (minor && !sepInserted) {
           sepInserted = true;
@@ -3458,7 +3458,8 @@
 
     var tabBar = $("tab-bar");
     var tabs = b.tabs || [];
-    var tabKey = tabs.map(function (t) { return t.id + ":" + t.label; }).join("|");
+    var sortSuffix = b.library_sort ? ("|sort:" + b.library_sort + ":" + (b.library_sort_label || b.library_sort)) : "";
+    var tabKey = tabs.map(function (t) { return t.id + ":" + t.label; }).join("|") + sortSuffix;
     if (tabKey !== state._browseTabKey) {
       state._browseTabKey = tabKey;
       clearEl(tabBar);
@@ -3469,10 +3470,23 @@
         tEl.dataset.i = String(ti);
         tabBar.appendChild(tEl);
       }
+      if (b.library_sort) {
+        var sortEl = makeEl(
+          "div",
+          "tab-sort" + (b.library_sort_focused ? " focused" : ""),
+          "Sort: " + (b.library_sort_label || (b.library_sort === "az" ? "A–Z" : "Recent"))
+        );
+        sortEl.dataset.z = String(FZ.top_tabs);
+        sortEl.dataset.i = String(tabs.length);
+        tabBar.appendChild(sortEl);
+      }
     } else {
       var tabKids = tabBar.children;
       for (var tj = 0; tj < tabs.length && tj < tabKids.length; tj++) {
         tabKids[tj].classList.toggle("active", tabs[tj].id === b.tab);
+      }
+      if (b.library_sort && tabKids[tabs.length]) {
+        tabKids[tabs.length].classList.toggle("focused", !!b.library_sort_focused);
       }
     }
 
@@ -3517,22 +3531,33 @@
     }
     var title;
     var body;
-    var saved = state.core.u32("section") === ABI.Section.saved;
+    var sec = state.core.u32("section");
+    var saved = sec === ABI.Section.saved;
+    var library = sec === ABI.Section.library;
     // The snapshot carries positions. Newly Ready shifts History one place.
     var current = b.tabs && b.tabs[b.tab];
-    var history = current ? current.label === "History" : b.tab === ABI.FilterTab.history;
+    var history = current ? current.label === "History" : (!library && b.tab === ABI.FilterTab.history);
+    var libCw = library && current && current.label === "Continue Watching";
     if (b.loading || !b.initial_loaded) {
       title = "Loading…";
       body = "Fetching titles from your Velvet Brain.";
     } else if (b.failed) {
       title = "Nothing came back";
       body = "Press OK to try again or check your Brain connection in Settings.";
-    } else if (b.guest && (saved || history || b.tab === ABI.FilterTab.continue_watching)) {
+    } else if (b.guest && (saved || history || libCw || (!library && b.tab === ABI.FilterTab.continue_watching))) {
       title = "Watching as Guest";
       body = saved ? "Switch profiles to save titles for later." : "Switch profiles to keep your place and watch history.";
     } else if (saved) {
       title = "Nothing saved here yet";
       body = "Choose Save on a film or series to find it here.";
+    } else if (library) {
+      if (libCw) {
+        title = "Nothing in progress";
+        body = "Start something from All, Movies or TV Shows.";
+      } else {
+        title = "Your library is empty";
+        body = "Scan a local folder or sync a media server from Velvet setup to see titles here.";
+      }
     } else if (b.tonight_lens === "ends_before" && b.lights_out_empty) {
       title = b.lights_out_empty;
       body = "Adjust Lights out in Settings › Playback for later screenings.";
@@ -5192,7 +5217,10 @@
       setZoneFocus("drawer-nav", fz === FZ.drawer ? (dItems[dIdx] || null) : null);
     }
 
-    syncZoneFocus("tab-bar", fz === FZ.top_tabs, c.u32("tab"));
+    var tabFocusIdx = (snaps.browse && snaps.browse.library_sort_focused)
+      ? (snaps.browse.tabs ? snaps.browse.tabs.length : 0)
+      : c.u32("tab");
+    syncZoneFocus("tab-bar", fz === FZ.top_tabs, tabFocusIdx);
     if (snaps.browse) {
       syncZoneFocus("category-strip", fz === FZ.category_strip, snaps.browse.strip_idx);
     }

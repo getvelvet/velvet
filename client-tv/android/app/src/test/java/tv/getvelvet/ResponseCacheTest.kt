@@ -77,6 +77,7 @@ class ResponseCacheTest {
             "history_movies", "history_tv", "history_anime",
             "saved_all", "saved_movies", "saved_tv", "saved_anime",
             "radar_all", "radar_movies", "radar_tv", "radar_anime",
+            "library:all", "library:movies", "library:tv:az", "library:anime",
         )) {
             assertNull(feed, ResponseCache.feedCacheKey(feed, page = 1, append = false))
         }

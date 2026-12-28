@@ -142,6 +142,7 @@ pub fn served_discovery_catalog(tmdb_catalog: bool) -> &'static DiscoveryCatalog
             .filter(|c| !is_tmdb_only_group(&c.group))
             .cloned()
             .collect(),
+        library: None,
     })
 }
 
@@ -304,7 +305,10 @@ fn build_discovery_catalog() -> DiscoveryCatalog {
         cat("genre:anime:35", "Comedy & Slice of Life", "genre", "anime"),
         cat("genre:anime:18", "Drama", "genre", "anime"),
     ];
-    DiscoveryCatalog { categories: cats }
+    DiscoveryCatalog {
+        categories: cats,
+        library: None,
+    }
 }
 
 fn cat(id: &str, label: &str, group: &str, section: &str) -> DiscoveryCategory {
@@ -330,6 +334,9 @@ pub fn feed_meta(feed: &str) -> (String, String) {
         "radar_tv" => return ("Radar TV Shows".into(), "tv".into()),
         "radar_anime" => return ("Radar Anime".into(), "anime".into()),
         _ => {}
+    }
+    if let Some((title, section)) = crate::library::feed_meta(feed) {
+        return (title.into(), section.into());
     }
     if let Some(c) = discovery_catalog().categories.iter().find(|c| c.id == feed) {
         return (c.label.clone(), c.section.clone());
@@ -839,24 +846,57 @@ struct AdapterSeries {
 
 /// Use the same normalized progress and episode coordinates on both endpoints.
 /// A season-only request need not retrieve the rest of the inventory.
+/// Combines permitted media-server adapter units and online local library units
+/// so TMDb-key-free Brains can open seasons and episodes for any owned show.
 async fn adapter_series(
     state: &Arc<BrainState>,
     tmdb_id: u64,
     filter: Option<u16>,
 ) -> Result<Option<AdapterSeries>> {
+    let profile = state
+        .content_profile()
+        .await
+        .map_err(|_| anyhow!("content profile unavailable"))?;
     let enabled = state.adapters.enabled_adapter_ids();
-    let rows = state
+    let adapter_rows: Vec<_> = state
         .db
         .adapter_series_units_by_tmdb(i64::try_from(tmdb_id)?, &enabled, filter)
-        .await?;
-    let Some((first, _)) = rows.first() else {
+        .await?
+        .into_iter()
+        .filter(|(row, _)| {
+            crate::parental::adapter_library_allowed(&profile, &row.adapter_id, &row.library_keys)
+        })
+        .collect();
+    let local_rows: Vec<_> = if state.has_local_libraries() {
+        state
+            .db
+            .local_series_units_by_tmdb(i64::try_from(tmdb_id)?, filter)
+            .await?
+            .into_iter()
+            .filter(|(file, _)| crate::parental::local_library_allowed(&profile, &file.library_id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let item = if let Some((first, _)) = adapter_rows.first() {
+        crate::adapters::media_item_from_adapter(first, AdaptivePalette::default())
+    } else if let Some((first, _)) = local_rows.first() {
+        let Some(mut card) = crate::http::local_card(first.clone()) else {
+            return Ok(None);
+        };
+        if let Ok(Some(cached)) = state.db.get_catalog_item(&card.id).await {
+            card = cached;
+        }
+        card
+    } else {
         return Ok(None);
     };
-    let item = crate::adapters::media_item_from_adapter(first, AdaptivePalette::default());
+
     let progress = series_progress(state, tmdb_id, Some(item.kind)).await?;
     let mut by_episode = build_progress_map(&progress);
     let mut seasons: BTreeMap<u16, Vec<EpisodeItem>> = BTreeMap::new();
-    for (row, unit) in rows {
+    for (row, unit) in adapter_rows {
         let (Ok(season), Ok(episode)) = (u16::try_from(unit.season), u16::try_from(unit.episode))
         else {
             continue;
@@ -877,6 +917,30 @@ async fn adapter_series(
             still_path: row.backdrop_path,
             progress: by_episode.remove(&(season, episode)),
         });
+    }
+    for (_file, unit) in local_rows {
+        let (Ok(season), Ok(episode)) = (u16::try_from(unit.season), u16::try_from(unit.episode))
+        else {
+            continue;
+        };
+        let episodes = seasons.entry(season).or_default();
+        if episodes.iter().any(|ep| ep.episode == episode) {
+            continue;
+        }
+        episodes.push(EpisodeItem {
+            season,
+            episode,
+            title: format!("Episode {episode}"),
+            overview: String::new(),
+            air_date: None,
+            runtime_mins: None,
+            rating: None,
+            still_path: item.backdrop_path.clone(),
+            progress: by_episode.remove(&(season, episode)),
+        });
+    }
+    for episodes in seasons.values_mut() {
+        episodes.sort_by_key(|ep| ep.episode);
     }
     Ok((!seasons.is_empty()).then_some(AdapterSeries {
         item,

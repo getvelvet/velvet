@@ -3103,6 +3103,10 @@ button {
   font-size: 13.5px;
   padding: 0 7px;
 }
+.segmented:has(> #browse-section-library:not([hidden])) [role="radio"] {
+  font-size: 13.5px;
+  padding: 0 7px;
+}
 .segmented [role="radio"][aria-checked="true"] { color: var(--text); }
 .segmented [role="radio"]:active { transform: scale(var(--press-md)); transition-duration: 0ms; }
 .segmented [role="radio"]:focus-visible { outline-offset: -2px; }

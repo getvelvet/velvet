@@ -266,7 +266,9 @@ paths:
       description: >-
         With no query string this returns the browse catalog, whose `id` values are feeds for `GET
         /api/v1/feed/{feed}`. With any lens parameter it runs a lens and returns a `DiscoveryPage`. Lists are comma
-        separated and unknown parameters are refused.
+        separated and unknown parameters are refused. When the viewer may use at least one local library or enabled
+        media server, the catalog also carries `library`, starts with whichever of the `library:movies`, `library:tv` and
+        `library:anime` categories apply, and is sent with `Cache-Control: private, no-store`.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
@@ -384,6 +386,10 @@ paths:
       operationId: getAnimeDiscovery
       tags: [Browse and discovery]
       summary: "Anime seasons, genres, studios and lists"
+      description: >-
+        Starts with a `library:anime` category when the viewer's own library covers anime, unless the catalog is empty.
+        While any local library or media server is enabled, a catalog with categories is `Cache-Control: private,
+        no-store`.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
@@ -402,21 +408,28 @@ paths:
       tags: [Browse and discovery]
       summary: One page of a feed
       description: >-
-        `feed` is a category `id` from a discovery catalog. `device` lets a phone ask for a TV's `print_ready` badges;
-        a TV bearer always means its own TV.
+        `feed` is a category `id` from a discovery catalog, or a live feed (`history_*`, `saved_*`, `radar_*`,
+        `library:{all,movies,tv,anime}`, or `library:{all,movies,tv,anime}:{recent,az}`). `device` lets a phone ask for
+        a TV's `print_ready` badges; a TV bearer always means its own TV. `library:*` feeds list the viewer's own local
+        and media-server titles, most recently added first unless `:az` or `sort` says otherwise. They are read live on
+        every request and sent with `Cache-Control: private, no-store`.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
         - {name: feed, in: path, required: true, description: Feed ID., schema: {type: string}}
         - {name: page, in: query, description: "1-based page. Default `1`.", schema: {type: integer}}
         - {name: device, in: query, description: TV to evaluate for., schema: {type: string}}
+        - name: sort
+          in: query
+          description: "Overrides the order in a `library:*` feed ID. Other feeds ignore it."
+          schema: {type: string, enum: [recent, az]}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
       responses:
         "200":
           description: Feed page.
           content: {application/json: {schema: {$ref: "#/components/schemas/FeedPageResponse"}}}
-        "400": {$ref: "#/components/responses/BadRequest", description: Unknown studio or network shelf.}
+        "400": {$ref: "#/components/responses/BadRequest", description: "Unknown studio or network shelf, or an unknown `library:*` feed or `sort`."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404":
@@ -4761,6 +4774,18 @@ components:
       required: [categories]
       properties:
         categories: {type: array, items: {$ref: "#/components/schemas/DiscoveryCategory"}}
+        library: {$ref: "#/components/schemas/LibraryDiscoverySummary"}
+    LibraryDiscoverySummary:
+      type: object
+      description: The viewer's local libraries and media servers. Absent when they may use none.
+      required: [enabled]
+      properties:
+        enabled: {type: boolean}
+        library_only: {type: boolean, description: The viewer can use no external streaming source. Absent when false.}
+        sections:
+          type: array
+          description: Kinds the library holds now. Absent while it is empty.
+          items: {type: string, enum: [movies, tv, anime]}
     DiscoveryCategory:
       type: object
       required: [id, label, group, section]

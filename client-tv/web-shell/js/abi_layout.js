@@ -6,6 +6,7 @@
   REGION_COUNT: 12,
   MAX_CARD_ANIM: 64,
   MAX_EPISODE_ANIM: 64,
+  DRAWER_PROFILE_ID: 255,
   OFF: Object.freeze({
     abi_version: 0,
     screen_mode: 4,
@@ -143,6 +144,7 @@
     settings: 4,
     wrestling: 5,
     saved: 6,
+    library: 7,
   }),
   FilterTab: Object.freeze({
     continue_watching: 0,

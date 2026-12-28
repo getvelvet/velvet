@@ -1155,6 +1155,8 @@ struct FeedPageParams {
     page: Option<u32>,
     /// The TV a Phone Remote browses for (a TV bearer always wins).
     device: Option<String>,
+    /// Optional sort override for `library:*` feeds (`recent` | `az`).
+    sort: Option<String>,
 }
 
 async fn feed_page(
@@ -1166,6 +1168,20 @@ async fn feed_page(
     if crate::wrestling::is_wrestling_feed(&feed) {
         // Hidden (404) while the section is off; never a provider call.
         return Ok(crate::wrestling::serve_feed(&state, &feed, params.page.unwrap_or(1)).await);
+    }
+    if crate::library::is_library_feed(&feed) {
+        if crate::library::parse_library_feed(&feed, params.sort.as_deref()).is_none() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "unknown library feed"));
+        }
+        let page = crate::library::fetch_library_feed_page(
+            &state,
+            &feed,
+            params.page.unwrap_or(1),
+            params.sort.as_deref(),
+        )
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+        return Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response());
     }
     if crate::series::is_unknown_shelf_feed(&feed) {
         return Err(api_error(
@@ -1369,10 +1385,26 @@ async fn media_connections(
     ))
 }
 
-async fn anime_discovery(
-    State(state): State<Arc<BrainState>>,
-) -> Json<velvet_proto::anime::AnimeDiscoveryCatalog> {
-    Json(crate::anime::anime_discovery_catalog(&state).await)
+async fn anime_discovery(State(state): State<Arc<BrainState>>) -> Result<Response, ApiError> {
+    let mut catalog = crate::anime::anime_discovery_catalog(&state).await;
+    if !catalog.categories.is_empty()
+        && (state.has_local_libraries() || state.adapters.has_enabled_adapters())
+    {
+        let profile = state.content_profile().await?;
+        if let Some(summary) = crate::library::discovery_summary(&state, &profile).await
+            && let Some(cat) = crate::library::legacy_list_categories(&state, &profile, &summary)
+                .into_iter()
+                .find(|c| c.section == "anime")
+        {
+            catalog.categories.insert(0, cat);
+        }
+        return Ok((
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(catalog),
+        )
+            .into_response());
+    }
+    Ok(Json(catalog).into_response())
 }
 
 fn is_prefetch_request(headers: &HeaderMap) -> bool {
@@ -1702,7 +1734,7 @@ struct SearchParams {
 
 // The catalog can have no row yet for a newly indexed file. Return only
 // display metadata, using the file id for unmatched titles.
-fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem> {
+pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem> {
     let kind = MediaKind::parse(&file.media_kind)?;
     let tmdb = file.tmdb_id.and_then(|id| u64::try_from(id).ok());
     let id = tmdb
@@ -1759,7 +1791,7 @@ async fn merge_local_matches(
         return Ok(());
     }
     let needle = q.trim().to_lowercase();
-    let files = state.db.local_inventory().await.map_err(|_| {
+    let files = state.db.local_browse_rows().await.map_err(|_| {
         api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "local inventory unavailable",
@@ -1768,6 +1800,7 @@ async fn merge_local_matches(
     let mut seen = std::collections::HashSet::new();
     let mut cards = files
         .into_iter()
+        .map(|row| row.file)
         .filter(|f| {
             f.missing_since.is_none()
                 && crate::parental::local_library_allowed(profile, &f.library_id)
@@ -1831,9 +1864,11 @@ async fn search(
         crate::wrestling::retain_visible_works(&state, &mut plugin_results).await;
         let mut plugin_results =
             crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results).await);
+        merge_local_matches(&state, &profile, &mut plugin_results, &params.q, kind).await?;
         for card in adapter_results {
             crate::adapters::merge_search_card(&mut plugin_results, card);
         }
+        crate::wrestling::retain_visible_works(&state, &mut plugin_results).await;
         crate::anime_enrich::unify_anime_cards(&state, &mut plugin_results, Some(&state)).await;
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
         crate::series::stamp_title_watched(&state, &mut plugin_results);
@@ -1851,6 +1886,7 @@ async fn search(
         .search_catalog(&params.q, kind, 32)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    merge_local_matches(&state, &profile, &mut local, &params.q, kind).await?;
     for card in adapter_results {
         crate::adapters::merge_search_card(&mut local, card);
     }

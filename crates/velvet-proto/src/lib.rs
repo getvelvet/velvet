@@ -416,9 +416,30 @@ pub struct DiscoveryCategory {
     pub section: String, // "movies" | "tv" | "anime"
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Presence and scope of owned media (local libraries and enabled media-server adapters)
+/// advertised on `GET /api/v1/discovery`. Omitted when the viewer has no permitted library.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryDiscoverySummary {
+    /// True when the viewer has at least one configured local library or enabled adapter.
+    pub enabled: bool,
+    /// True when the viewer has owned libraries/adapters and no external streaming source
+    /// (no debrid key / playback addon, or external sources disabled by profile policy).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub library_only: bool,
+    /// Browsable sections (`"movies"`, `"tv"`, `"anime"`) currently holding live permitted items.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryCatalog {
     pub categories: Vec<DiscoveryCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<LibraryDiscoverySummary>,
 }
 
 /// Season metadata summary inside a series detail view.

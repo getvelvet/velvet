@@ -403,7 +403,7 @@ pub fn parseResumePrompt(a: Allocator, bytes: []const u8) !types.ResumePromptPay
     return out;
 }
 
-/// Parses `velvet_proto::DiscoveryCatalog` (Genres & curated Lists per section).
+/// Parses `velvet_proto::DiscoveryCatalog` (Genres & curated Lists per section, plus optional Library summary).
 pub fn parseDiscovery(a: Allocator, bytes: []const u8) !types.DiscoveryCatalog {
     var r = try start(a, bytes, error.InvalidDiscovery);
     var list: std.ArrayList(types.DiscoveryCategory) = .empty;
@@ -411,36 +411,65 @@ pub fn parseDiscovery(a: Allocator, bytes: []const u8) !types.DiscoveryCatalog {
         for (list.items) |*cat| cat.deinit(a);
         list.deinit(a);
     }
+    var library = types.LibraryDiscovery{};
     var obj = Object{};
     defer obj.deinit(a);
-    while (try r.field(enum { categories }, &obj)) |_| {
-        if (!try r.begin('[')) continue;
-        var arr = Array{};
-        while (try r.nextElement(&arr)) {
+    while (try r.field(enum { categories, library }, &obj)) |top_key| switch (top_key) {
+        .categories => {
+            if (!try r.begin('[')) continue;
+            var arr = Array{};
+            while (try r.nextElement(&arr)) {
+                if (!try r.begin('{')) continue;
+                var row = Object{};
+                defer row.deinit(a);
+                var id: wire.String = .{};
+                var label: wire.String = .{};
+                var group: wire.String = .{};
+                var section: wire.String = .{};
+                while (try r.field(enum { id, label, group, section }, &row)) |key| switch (key) {
+                    .id => id = try r.text(),
+                    .label => label = try r.text(),
+                    .group => group = try r.text(),
+                    .section => section = try r.text(),
+                };
+                if (id.len == 0) continue;
+                const cat = try list.addOne(a);
+                cat.* = .{ .id = &.{}, .label = &.{}, .group = &.{}, .section = &.{} };
+                cat.id = try id.dupe(a);
+                cat.label = if (label.len == 0) try id.dupe(a) else try label.dupe(a);
+                cat.group = if (group.len == 0) try a.dupe(u8, "genre") else try group.dupe(a);
+                cat.section = if (section.len == 0) try a.dupe(u8, "movies") else try section.dupe(a);
+            }
+        },
+        .library => {
             if (!try r.begin('{')) continue;
-            var row = Object{};
-            defer row.deinit(a);
-            var id: wire.String = .{};
-            var label: wire.String = .{};
-            var group: wire.String = .{};
-            var section: wire.String = .{};
-            while (try r.field(enum { id, label, group, section }, &row)) |key| switch (key) {
-                .id => id = try r.text(),
-                .label => label = try r.text(),
-                .group => group = try r.text(),
-                .section => section = try r.text(),
+            var lib_obj = Object{};
+            defer lib_obj.deinit(a);
+            while (try r.field(enum { enabled, library_only, sections }, &lib_obj)) |lk| switch (lk) {
+                .enabled => library.enabled = (try r.boolean()) orelse false,
+                .library_only => library.library_only = (try r.boolean()) orelse false,
+                .sections => {
+                    if (!try r.begin('[')) continue;
+                    var sarr = Array{};
+                    while (try r.nextElement(&sarr)) {
+                        const s = try r.text();
+                        if (s.len == 0 or s.len > 16) continue;
+                        var sbuf: [16]u8 = undefined;
+                        const view = try s.view(&sbuf);
+                        if (std.mem.eql(u8, view, "movies")) {
+                            library.has_movies = true;
+                        } else if (std.mem.eql(u8, view, "tv")) {
+                            library.has_tv = true;
+                        } else if (std.mem.eql(u8, view, "anime")) {
+                            library.has_anime = true;
+                        }
+                    }
+                },
             };
-            if (id.len == 0) continue;
-            const cat = try list.addOne(a);
-            cat.* = .{ .id = &.{}, .label = &.{}, .group = &.{}, .section = &.{} };
-            cat.id = try id.dupe(a);
-            cat.label = if (label.len == 0) try id.dupe(a) else try label.dupe(a);
-            cat.group = if (group.len == 0) try a.dupe(u8, "genre") else try group.dupe(a);
-            cat.section = if (section.len == 0) try a.dupe(u8, "movies") else try section.dupe(a);
-        }
-    }
+        },
+    };
     try r.finish();
-    return .{ .categories = try list.toOwnedSlice(a) };
+    return .{ .categories = try list.toOwnedSlice(a), .library = library };
 }
 
 /// Parses `velvet_proto::PairingInfo` JSON.

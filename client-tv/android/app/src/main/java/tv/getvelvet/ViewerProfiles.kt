@@ -53,8 +53,9 @@ internal class ViewerScope(
         const val HOUSEHOLD = "household"
 
         private val PERSONAL_ROUTES = setOf(
-            "home", "search", "recall", "playback/prefs", "saved", "watched", "progress",
-            "radar", "profiles/select", "streams/resolve", "streams/play", "playback/outcome",
+            "home", "discovery", "anime/discovery", "search", "recall", "playback/prefs", "saved",
+            "watched", "progress", "radar", "profiles/select", "streams/resolve", "streams/play",
+            "playback/outcome",
         )
         private val PERSONAL_PREFIXES = listOf(
             "feed/", "media/", "connections/", "series/", "works/", "history/", "pins/",

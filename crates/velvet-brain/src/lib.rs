@@ -19,6 +19,7 @@ mod identity;
 pub(crate) mod lan;
 pub mod lan_ignition;
 pub mod lenses;
+pub mod library;
 mod local;
 pub mod mdns;
 pub mod parental;
@@ -1554,6 +1555,14 @@ impl BrainState {
             )
     }
 
+    /// True when Velvet has at least one external streaming playback source
+    /// (a configured debrid provider or a verified `playback_links` custom addon).
+    pub(crate) fn has_external_streaming_source(&self) -> bool {
+        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+        Self::secrets_have_debrid_for_plugins(&secrets, &self.plugins)
+            || self.plugins.has_playback_addon(&secrets.addons)
+    }
+
     /// True when Velvet already has at least one playback-capable source
     /// (local library, media-server adapter, configured debrid provider, or a
     /// verified `playback_links` custom addon).
@@ -1561,9 +1570,7 @@ impl BrainState {
         if self.has_local_libraries() || self.adapters.has_enabled_adapters() {
             return true;
         }
-        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
-        Self::secrets_have_debrid_for_plugins(&secrets, &self.plugins)
-            || self.plugins.has_playback_addon(&secrets.addons)
+        self.has_external_streaming_source()
     }
 
     pub fn reload_secrets_from_disk(&self) -> Result<()> {

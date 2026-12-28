@@ -56,13 +56,14 @@ class ResponseCache(
 
         fun feedKey(feed: String) = "feed:$feed"
 
-        /** First non-append page of a regular feed; `history_`, `saved_`, and `radar_` feeds always bypass the cache. */
+        /** First non-append page of a regular feed; `history_`, `saved_`, `radar_`, and `library:` feeds always bypass the cache. */
         fun feedCacheKey(feed: String, page: Int, append: Boolean): String? =
             feedKey(feed).takeIf {
                 page == 1 && !append &&
                     !feed.startsWith("history_") &&
                     !feed.startsWith("saved_") &&
-                    !feed.startsWith("radar_")
+                    !feed.startsWith("radar_") &&
+                    !feed.startsWith("library:")
             }
 
         fun seriesKey(tmdbId: Long) = "series:$tmdbId"

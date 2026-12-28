@@ -94,6 +94,10 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
     if (kind == .click) {
         s.focus_from_pointer = false;
         if (zone == .top_tabs) {
+            if (s.hasLibrarySortControl() and index == s.topTabCount()) {
+                s.toggleLibrarySort();
+                return true;
+            }
             if (index != s.activeTopTabIndex()) {
                 s.setTopTabIndex(index);
                 return true;
@@ -134,8 +138,14 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .top_tabs => {
+            if (s.hasLibrarySortControl() and index == s.topTabCount()) {
+                s.focus_zone = .top_tabs;
+                s.library_sort_focused = true;
+                return true;
+            }
             if (index >= s.topTabCount()) return false;
             s.focus_zone = .top_tabs;
+            s.library_sort_focused = false;
             return true;
         },
         .category_strip => {

@@ -518,7 +518,7 @@ def check_goose_freshness() -> None:
 def check_discovery_catalog_parity() -> None:
     series_rs = (ROOT / "crates/velvet-brain/src/series.rs").read_text(encoding="utf-8")
     state_zig = (ROOT / "client-tv/engine/src/core/state.zig").read_text(encoding="utf-8")
-    rs_block = re.search(r"fn build_discovery_catalog\(\)[^{]*\{(.*?)DiscoveryCatalog \{ categories", series_rs, re.S)
+    rs_block = re.search(r"fn build_discovery_catalog\(\)[^{]*\{(.*?)DiscoveryCatalog \{\s*categories", series_rs, re.S)
     assert rs_block, "build_discovery_catalog not found in series.rs"
     zig_block = re.search(r"const BUILTIN_CATEGORIES = \[_\]BuiltinCategory\{(.*?)\n\};", state_zig, re.S)
     assert zig_block, "BUILTIN_CATEGORIES not found in state.zig"

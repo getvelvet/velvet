@@ -110,17 +110,45 @@ async fn lens_get(state: &BrainState, query: String, headers: &HeaderMap) -> Res
     response
 }
 
-/// The legacy `GET /api/v1/discovery` catalog: static, except that the
+/// The legacy `GET /api/v1/discovery` catalog: static (byte-identical) when no
+/// local libraries or enabled media-server adapters exist, except that the
 /// Studios / Networks shelves only ship when TMDb can actually serve them.
-fn legacy_catalog(state: &BrainState, headers: &HeaderMap) -> Response {
+/// When the viewer has permitted local/adapter libraries, dynamically includes
+/// `library` metadata (and backwards-compatible `library:*` list entries for
+/// pre-Library-section clients) with `Cache-Control: private, no-store`.
+async fn legacy_catalog(state: &BrainState, headers: &HeaderMap) -> Response {
     static CATALOGS: [OnceLock<Payload>; 2] = [const { OnceLock::new() }; 2];
     let shelves = crate::series::tmdb_serves_shelves(&state.plugins);
-    CATALOGS[usize::from(shelves)]
-        .get_or_init(|| {
-            Payload::json(crate::series::served_discovery_catalog(shelves))
-                .expect("static discovery JSON")
-        })
-        .json_response(headers)
+    let static_reply = || {
+        CATALOGS[usize::from(shelves)]
+            .get_or_init(|| {
+                Payload::json(crate::series::served_discovery_catalog(shelves))
+                    .expect("static discovery JSON")
+            })
+            .json_response(headers)
+    };
+    if !state.has_local_libraries() && !state.adapters.has_enabled_adapters() {
+        return static_reply();
+    }
+    let profile = match state.content_profile().await {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
+    let Some(summary) = crate::library::discovery_summary(state, &profile).await else {
+        return static_reply();
+    };
+    let base = crate::series::served_discovery_catalog(shelves);
+    let mut categories = crate::library::legacy_list_categories(state, &profile, &summary);
+    categories.extend(base.categories.iter().cloned());
+    let catalog = velvet_proto::DiscoveryCatalog {
+        categories,
+        library: Some(summary),
+    };
+    (
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(catalog),
+    )
+        .into_response()
 }
 
 pub async fn discovery_get(
@@ -130,7 +158,7 @@ pub async fn discovery_get(
 ) -> Response {
     match query {
         Some(raw) if !raw.is_empty() => lens_get(&state, raw, &headers).await,
-        _ => legacy_catalog(&state, &headers),
+        _ => legacy_catalog(&state, &headers).await,
     }
 }
 

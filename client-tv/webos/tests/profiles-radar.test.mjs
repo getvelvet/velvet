@@ -253,7 +253,7 @@ test("a failed initial lookup never grants anonymous household access, and a ret
 test("only personal Brain API calls carry the viewer, even with caller-supplied headers", async () => {
   const { start, brain, calls } = shell(sam);
   await start();
-  for (const route of ["discovery", "devices/register", "household/prefs", "wrestling/settings", "pairing", "ws/ticket", "artwork/poster/1", "subtitles/sync"]) {
+  for (const route of ["devices/register", "household/prefs", "wrestling/settings", "pairing", "ws/ticket", "artwork/poster/1", "subtitles/sync"]) {
     await brain.requestRaw("/api/v1/" + route);
     assert.equal(calls.at(-1).headers["X-Velvet-Profile"], undefined, route);
   }
@@ -261,7 +261,7 @@ test("only personal Brain API calls carry the viewer, even with caller-supplied 
     await brain.requestRaw(url, { headers: { "x-Velvet-DEVICE": device, "X-velvet-profile": sam, "X-Test": "kept" } });
     assert.deepEqual({ ...calls.at(-1).headers }, { "X-Test": "kept" });
   }
-  for (const route of ["saved", "progress", "history/remove", "watched", "series/9", "feed/saved_tv", "works/1/units",
+  for (const route of ["discovery", "anime/discovery", "saved", "progress", "history/remove", "watched", "series/9", "feed/saved_tv", "works/1/units",
     "search", "recall", "media/movie:1", "connections/actor/2", "pins/1/clear", "streams/resolve", "streams/play", "playback/outcome"]) {
     await brain.requestRaw("/api/v1/" + route);
     assert.equal(calls.at(-1).headers["X-Velvet-Profile"], sam, route);
@@ -2403,18 +2403,28 @@ test("the drawer, dynamic Newly Ready tab and detail Radar action use supplied l
   const { el, renderChrome, renderBrowse, renderDetail } = shell();
   renderChrome({ drawer_items: [
     { id: ABI.Section.movies, label: "Movies", active: true },
-    { id: ABI.Section.settings, label: "Settings" }, { id: 7, label: "Watching · <Sam>" },
+    { id: ABI.Section.library, label: "Library" },
+    { id: ABI.Section.settings, label: "Settings" }, { id: ABI.DRAWER_PROFILE_ID, profile: true, label: "Watching · <Sam>" },
   ] });
   const profile = el("drawer-nav").children.at(-1);
   assert.match(profile.className, /minor/);
   assert.equal(profile.firstChild.textContent, "Watching · <Sam>");
-  assert.deepEqual(profile.dataset, { z: String(ABI.FocusZone.drawer), i: "2" });
+  assert.deepEqual(profile.dataset, { z: String(ABI.FocusZone.drawer), i: "3" });
+  const libItem = el("drawer-nav").children[1];
+  assert.doesNotMatch(libItem.className, /minor/);
+  assert.equal(libItem.textContent, "Library");
   const tabs = ["Continue Watching", "Newly Ready", "Trending"].map((label, id) => ({ label, id }));
   renderBrowse({ tabs, tab: 1 });
   const ready = el("tab-bar").children[1];
   assert.equal(ready.textContent, "Newly Ready");
   assert.match(ready.className, /active/);
   assert.deepEqual(ready.dataset, { z: String(ABI.FocusZone.top_tabs), i: "1" });
+  const libTabs = ["All", "Movies", "TV Shows"].map((label, id) => ({ label, id }));
+  renderBrowse({ tabs: libTabs, tab: 0, library_sort: "az", library_sort_label: "A–Z", library_sort_focused: true });
+  const sortPill = el("tab-bar").children[3];
+  assert.equal(sortPill.textContent, "Sort: A–Z");
+  assert.match(sortPill.className, /tab-sort.*focused/);
+  assert.deepEqual(sortPill.dataset, { z: String(ABI.FocusZone.top_tabs), i: "3" });
   const detail = { item: { title: "A film" }, actions: [{ id: "play", label: "Play" }, { id: "radar", label: "Radar" }] };
   renderDetail({ ...detail, radar_summary: "Looking for a copy" });
   assert.deepEqual(el("detail-actions").children[1].dataset, { z: String(ABI.FocusZone.detail_actions), i: "1" });

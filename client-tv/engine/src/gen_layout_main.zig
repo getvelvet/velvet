@@ -37,6 +37,7 @@ pub fn main(init: std.process.Init) !void {
     try w.print("  REGION_COUNT: {d},\n", .{fb.REGION_COUNT});
     try w.print("  MAX_CARD_ANIM: {d},\n", .{state_mod.MAX_CARD_ANIM});
     try w.print("  MAX_EPISODE_ANIM: {d},\n", .{state_mod.MAX_EPISODE_ANIM});
+    try w.print("  DRAWER_PROFILE_ID: {d},\n", .{types.Section.DRAWER_PROFILE_ID});
 
     try w.writeAll("  OFF: Object.freeze({\n");
     inline for (@typeInfo(fb.FrameBlock).@"struct".field_names) |f_name| {

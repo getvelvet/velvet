@@ -850,6 +850,34 @@ impl VelvetDb {
         Ok(())
     }
 
+    /// Live indexed items across enabled adapters, including `indexed_at` for unified library browsing.
+    pub async fn adapter_browse_rows(
+        &self,
+        enabled_adapters: &[String],
+    ) -> Result<Vec<(AdapterItem, String)>> {
+        if enabled_adapters.is_empty() {
+            return Ok(Vec::new());
+        }
+        let allowed: HashSet<&str> = enabled_adapters.iter().map(String::as_str).collect();
+        let conn = self.lock_conn().await?;
+        let sql = format!(
+            "SELECT {ITEM_COLS}, i.indexed_at
+             FROM adapter_items i
+             WHERE i.missing_since IS NULL"
+        );
+        let mut rows = conn.query(&sql, ()).await?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().await? {
+            let item = parse_item_row(&r, 0)?;
+            if !allowed.contains(item.adapter_id.as_str()) {
+                continue;
+            }
+            let indexed_at: String = r.get(ITEM_WIDTH)?;
+            out.push((item, indexed_at));
+        }
+        Ok(out)
+    }
+
     pub async fn adapter_feed(
         &self,
         media_kind: Option<&str>,

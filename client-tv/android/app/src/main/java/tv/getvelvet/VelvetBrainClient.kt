@@ -1128,7 +1128,7 @@ class VelvetBrainClient(
         val request = Request.Builder().url(url).apply {
             if (token != null) header("Authorization", "Bearer $token")
         }.build()
-        executeRequest(api, request, toBrain = false, parse = ::JSONObject, done = onResult)
+        executeRequest(api, request, toBrain = false, scope = viewer, parse = ::JSONObject, done = onResult)
     }
 
     /** `FeedPageResponse`. The brain fans out to plugins, so these get the patient client. */

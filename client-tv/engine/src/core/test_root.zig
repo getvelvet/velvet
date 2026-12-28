@@ -6,4 +6,5 @@ comptime {
     _ = @import("household_tests.zig");
     _ = @import("newly_ready_tests.zig");
     _ = @import("wrestling_tests.zig");
+    _ = @import("library_tests.zig");
 }

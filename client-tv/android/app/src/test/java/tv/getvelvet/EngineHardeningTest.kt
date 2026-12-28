@@ -52,6 +52,29 @@ class EngineHardeningTest {
     }
 
     @Test
+    fun discoveryAppliesAfterViewerSwitchAndDropsStaleViewerDiscovery() {
+        val view = VelvetEngineView(RuntimeEnvironment.getApplication(), RecordingListener())
+        val calls = mutableListOf<String>()
+        view.renderRequester = {}
+        view.historyActionSetter = { calls += "viewer:$it" }
+        view.discoverySetter = { calls += "disc:$it" }
+
+        // Stale discovery queued before a viewer switch in the same frame must be dropped.
+        view.setDiscoveryJson("stale-ada")
+        view.setHistoryActionJson("Bo", viewerChanged = true)
+        view.applyViewerAndPlayback()
+        assertEquals(listOf("viewer:Bo"), calls)
+        calls.clear()
+
+        // Discovery queued after a viewer switch in the same frame must run AFTER the viewer reset.
+        view.setHistoryActionJson("Cam", viewerChanged = true)
+        view.setDiscoveryJson("cam-lib")
+        view.applyViewerAndPlayback()
+        assertEquals(listOf("viewer:Cam", "disc:cam-lib"), calls)
+        assertFalse(view.hasPendingOpsOrState())
+    }
+
+    @Test
     fun nativeInitFailureTriggersFallbackOnInitialInitAndDoesNotRender() {
         val listener = RecordingListener()
         val view = VelvetEngineView(RuntimeEnvironment.getApplication(), listener)

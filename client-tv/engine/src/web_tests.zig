@@ -173,7 +173,7 @@ test "webOS personal snapshots expose the active controls and invalidate every o
     try t.expectEqual(27, core.frame.focus_zone);
     try t.expect(core.frame.overlay_mask & fb.OVERLAY_HOUSEHOLD != 0);
     const choice = payload(core.snapshot(bit(.chrome) | bit(.overlays)));
-    try t.expect(std.mem.find(u8, choice, "\"id\":7,\"label\":\"Watching · Everyone\"") != null);
+    try t.expect(std.mem.find(u8, choice, "\"id\":255,\"profile\":true,\"label\":\"Watching · Everyone\"") != null);
     try t.expect(std.mem.find(u8, choice, "\"choice\":{\"title\":\"Who’s watching?\"") != null);
     try t.expect(std.mem.find(u8, choice, "\"index\":1,\"label\":\"Guest night\",\"color\":\"teal\",\"selected\":false,\"focused\":true") != null);
     try t.expectEqual(0, core.onPointer(1, FOCUS_CONTENT_GRID, 0));

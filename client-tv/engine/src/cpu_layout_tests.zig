@@ -566,3 +566,64 @@ test "PIN keypad lays out 13 keys inside the modal, reports counts, and never la
     try expect(!app.household.open());
     try expect(app.household.pin_len == 0 and std.mem.allEqual(u8, &app.household.pin, 0));
 }
+
+
+test "Library drawer entry, tabs, and right-aligned sort pill render unoccluded without overlap" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    app.setReducedMotion(true);
+
+    try app.setDiscoveryJson(
+        \\{"categories":[
+        \\  {"id":"library:movies","label":"My Library","group":"list","section":"movies"},
+        \\  {"id":"library:tv","label":"My Library","group":"list","section":"tv"}
+        \\],"library":{"enabled":true,"library_only":false,"sections":["movies","tv"]}}
+    );
+    app.openDrawer();
+    try settle(cpu);
+    const saved_row = try node(cpu, "drawer.saved");
+    const lib_row = try node(cpu, "drawer.library");
+    try expect(lib_row.visible and !lib_row.clipped and !lib_row.occluded);
+    try expect(lib_row.bounds.y > saved_row.bounds.y);
+
+    // Select Library from the drawer.
+    app.drawer_idx = std.mem.findScalar(core.types.Section, app.drawerSections(), .library).?;
+    app.onDpad(.select);
+    try app.setFeedJson(
+        \\{"feed":"library:all","title":"My Library","section":"library","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:438631","kind":"movie","title":"Dune","year":2021,"overview":"Desert world."},
+        \\  {"id":"series:95396","kind":"series","title":"Severance","year":2022,"overview":"Macrodata."}
+        \\]}
+    , false);
+    try settle(cpu);
+
+    const tab_all = try node(cpu, "library.tab.0");
+    const tab_movies = try node(cpu, "library.tab.1");
+    const tab_tv = try node(cpu, "library.tab.2");
+    const sort_pill = try node(cpu, "library.sort");
+    try expect(tab_all.visible and !tab_all.clipped);
+    try expect(tab_movies.visible and !tab_movies.clipped);
+    try expect(tab_tv.visible and !tab_tv.clipped);
+    try expect(sort_pill.visible and !sort_pill.clipped and !sort_pill.occluded);
+    try expectEqualStrings("Sort: Recent", sort_pill.label);
+    try expectEqualStrings("recent", sort_pill.value);
+    // Right-aligned sort pill must sit cleanly to the right of the last media tab with zero overlap.
+    try expect(sort_pill.bounds.x > tab_tv.bounds.x + tab_tv.bounds.w + 20.0);
+    try expect(sort_pill.bounds.x + sort_pill.bounds.w <= 1920.0);
+
+    // Focus and toggle the sort pill via D-pad.
+    app.focus_zone = .top_tabs;
+    app.onDpad(.right); // Movies
+    app.onDpad(.right); // TV Shows
+    app.onDpad(.right); // Sort pill
+    try settle(cpu);
+    try expectEqualStrings("library.sort", cpu.driver.semantics().publicFocusId() orelse return error.MissingFocus);
+    app.onDpad(.select);
+    try settle(cpu);
+    const flipped = try node(cpu, "library.sort");
+    try expectEqualStrings("Sort: A–Z", flipped.label);
+    try expectEqualStrings("az", flipped.value);
+}

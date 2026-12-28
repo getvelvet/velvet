@@ -748,7 +748,7 @@ pub const VelvetUi = struct {
             if (lens != .none and self.buildLensMetaLine(app, item, size, lens)) return;
         }
         const line_h: u16 = size + 10;
-        const is_history_browse = app.section != .saved and app.tab == .history and app.screen_mode == .browse;
+        const is_history_browse = app.isHistoryTab() and app.screen_mode == .browse;
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(@floatFromInt(line_h)) },
             .childGap = 12,
@@ -791,7 +791,7 @@ pub const VelvetUi = struct {
                     }
                 }
             }
-            const up_next = if (with_ends and ((app.section != .saved and app.tab == .continue_watching) or app.screen_mode == .detail)) item.up_next else null;
+            const up_next = if (with_ends and (app.isContinueWatchingTab() or app.screen_mode == .detail)) item.up_next else null;
             if (up_next) |next| {
                 if (!first) dot(theme.COLOR_PEWTER, size);
                 text(self.fmt("Up Next · S{d} · E{d}", .{ next.season, next.episode }), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
@@ -973,14 +973,19 @@ pub const VelvetUi = struct {
                 const items = if (rail) |r| r.items else &.{};
                 if (app.usesLandscapeRail(rail)) self.buildLandscapeWall(app, items) else self.buildPosterWall(app, items);
                 const focused = app.focusedItem();
-                const from_cw = app.section != .saved and app.tab == .continue_watching;
-                const from_history = app.section != .saved and app.tab == .history;
+                const from_cw = app.isContinueWatchingTab();
+                const from_history = app.isHistoryTab();
                 if (app.drawerT() < 0.35) {
                     // Back names the tier it steps out to: grid -> category (or tabs) -> tabs -> menu.
                     switch (app.focus_zone) {
                         .top_tabs => {
-                            const can_enter = app.tabHasCategoryStrip(app.tab) or focused != null;
-                            self.buildHintsEx("Back", "Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
+                            if (app.hasLibrarySortControl() and app.library_sort_focused) {
+                                const flip = if (app.library_sort == .recent) "Sort A–Z" else "Sort Recent";
+                                self.buildHintsEx("Back", "Menu", flip, "Left  Tabs · Down  Browse", 10);
+                            } else {
+                                const can_enter = app.tabHasCategoryStrip(app.tab) or focused != null;
+                                self.buildHintsEx("Back", "Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
+                            }
                         },
                         .category_strip => {
                             self.buildHintsEx("Back", "Tabs", if (focused != null) "Browse" else "", app.browseCopy(app.tab).switch_hint, 10);
@@ -1024,7 +1029,8 @@ pub const VelvetUi = struct {
     fn buildHero(self: *VelvetUi, app: *const core.AppState) void {
         const item = app.focusedItem() orelse {
             openAbs(PAD_X, HERO_Y + 60, 900, 200, 10, clay.CLAY_TOP_TO_BOTTOM, 14);
-            if (app.household.guest() and (app.section == .saved or app.tab == .history or app.tab == .continue_watching)) {
+            const is_lib_cw = app.section == .library and app.activeLibraryTabKind() == .continue_watching;
+            if (app.household.guest() and (app.section == .saved or is_lib_cw or (app.section != .library and (app.tab == .history or app.tab == .continue_watching)))) {
                 const headline = if (app.section == .saved) "Saved is off for guests" else "History is off for guests";
                 text(headline, theme.FONT_SERIF, 56, theme.COLOR_INK, 66);
                 textWrap("Choose another tab to browse, or switch profiles in the TV menu to save titles and keep your place.", theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_STONE, 34);
@@ -1043,6 +1049,8 @@ pub const VelvetUi = struct {
             const ends_before_empty = !waiting and !app.feed_failed and app.tonightLens() == .ends_before;
             const msg: []const u8 = if (app.section == .saved)
                 (if (waiting) "Gathering saved titles…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else app.savedEmptyHeadline())
+            else if (app.section == .library)
+                (if (waiting) "Gathering your library…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else app.libraryEmptyHeadline())
             else if (app.tab == .history)
                 (if (waiting) "Gathering history…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else empty_history_msg)
             else if (app.tab == .continue_watching)
@@ -1059,6 +1067,13 @@ pub const VelvetUi = struct {
                     "Press Down to try again."
                 else
                     "Press Save on any title to keep it here for later.")
+            else if (app.section == .library)
+                (if (waiting)
+                    "Checking your local folders and media servers."
+                else if (app.feed_failed)
+                    "Press Down to try again."
+                else
+                    app.libraryEmptySub())
             else if (app.tab == .history)
                 (if (waiting)
                     "Checking what you’ve watched on your Velvet Brain."
@@ -1110,6 +1125,7 @@ pub const VelvetUi = struct {
             .floating = rootFloat(PAD_X, TABS_Y, 10),
         });
         const tabs_focused = app.focus_zone == .top_tabs and !app.drawerOpen();
+        const sort_focused = tabs_focused and app.hasLibrarySortControl() and app.library_sort_focused;
         const active_tab = app.activeTopTabIndex();
         for (0..app.topTabCount()) |i| {
             const active = (active_tab == i);
@@ -1117,10 +1133,15 @@ pub const VelvetUi = struct {
             // Every cell is sized to its BOLD width so moving focus never reflows its neighbours.
             const cell_w = self.measure(lbl, theme.FONT_BOLD, theme.SIZE_TAB);
             open(.{ .id = if (self.observing()) self.semanticId(.{
-                .id = if (app.section == .saved) self.fmt("saved.tab.{d}", .{i}) else self.fmt("browse.tab.{s}", .{@tagName(app.tabAt(i))}),
+                .id = if (app.section == .saved)
+                    self.fmt("saved.tab.{d}", .{i})
+                else if (app.section == .library)
+                    self.fmt("library.tab.{d}", .{i})
+                else
+                    self.fmt("browse.tab.{s}", .{@tagName(app.tabAt(i))}),
                 .label = lbl,
                 .role = .tab,
-                .focused = tabs_focused and active,
+                .focused = tabs_focused and !sort_focused and active,
                 .value = if (active) "selected" else "",
                 .actions = activate,
             }) else .{}, .layout = .{
@@ -1131,14 +1152,41 @@ pub const VelvetUi = struct {
             } });
             const col = if (active) theme.COLOR_INK else theme.COLOR_STONE;
             text(lbl, if (active) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_TAB, col, 34);
-            const ul = if (active and tabs_focused) theme.COLOR_FOCUS_RING else if (active) self.dyeLine(1.0) else theme.COLOR_TRANSPARENT;
-            const ul_h: f32 = if (active and tabs_focused) 4.0 else 3.0;
+            const ul = if (active and tabs_focused and !sort_focused) theme.COLOR_FOCUS_RING else if (active) self.dyeLine(1.0) else theme.COLOR_TRANSPARENT;
+            const ul_h: f32 = if (active and tabs_focused and !sort_focused) 4.0 else 3.0;
             open(.{
                 .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(ul_h) } },
                 .backgroundColor = ul,
                 .cornerRadius = clay_wrap.cornerRadius(ul_h * 0.5),
             });
             close();
+            close();
+        }
+        if (app.hasLibrarySortControl()) {
+            growX();
+            const sort_lbl = self.fmt("Sort: {s}", .{app.library_sort.label()});
+            const pill_w = self.measure(sort_lbl, theme.FONT_BOLD, theme.SIZE_METADATA) + 32.0;
+            open(.{
+                .id = if (self.observing()) self.semanticId(.{
+                    .id = "library.sort",
+                    .label = sort_lbl,
+                    .role = .button,
+                    .focused = sort_focused,
+                    .value = app.library_sort.wire(),
+                    .actions = activate,
+                }) else .{},
+                .layout = .{
+                    .sizing = fixed(pill_w, 38),
+                    .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+                },
+                .backgroundColor = if (sort_focused) theme.COLOR_BASALT else theme.withAlpha(theme.COLOR_ESPRESSO, 180),
+                .cornerRadius = clay_wrap.cornerRadius(19),
+                .border = .{
+                    .color = if (sort_focused) theme.COLOR_FOCUS_RING else theme.COLOR_DIVIDER,
+                    .width = .{ .left = if (sort_focused) 2 else 1, .right = if (sort_focused) 2 else 1, .top = if (sort_focused) 2 else 1, .bottom = if (sort_focused) 2 else 1 },
+                },
+            });
+            text(sort_lbl, if (sort_focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_METADATA, if (sort_focused) theme.COLOR_INK else theme.COLOR_STONE, 28);
             close();
         }
         close();

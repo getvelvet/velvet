@@ -129,7 +129,7 @@ to say.
 ### Caching
 
 - Replies about a selected viewer, and every reply from `/api/v1/profiles` and `/api/v1/radar`, are
-  `Cache-Control: private, no-store`.
+  `Cache-Control: private, no-store`. So are `library:*` feeds and any discovery catalog that reflects a library.
 - Plans, Watch Here, household and playback preferences, Saved, wrestling, and local, media-server and addon
   routes also add `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`. This covers their
   errors too, because even a refusal says something about the household.
@@ -515,10 +515,25 @@ Home rails, feeds, genre catalogs and lenses.
 are feeds for `GET /api/v1/feed/{feed}`. With any lens parameter it runs a lens and returns a `DiscoveryPage`.
 Lists are comma separated and unknown parameters are refused.
 
+When the viewer may use at least one local library or enabled media server, the catalog also carries `library`,
+starts with whichever of the `library:movies`, `library:tv` and `library:anime` categories apply, and is sent with
+`Cache-Control: private, no-store`. Otherwise `library` is absent.
+
 - **Auth:** Household.
 - **Query:** the `LensParams` fields, listed under [`POST /api/v1/discovery`](#post-apiv1discovery).
 - **Returns:** `200` `DiscoveryCatalog` or `DiscoveryPage`. `DiscoveryCatalog` without a query string, else
   `DiscoveryPage`.
+
+  ```ts
+  // DiscoveryCatalog
+  { categories: DiscoveryCategory[], library?: LibraryDiscoverySummary }
+  // LibraryDiscoverySummary
+  { enabled: boolean, library_only?: boolean, sections?: ("movies" | "tv" | "anime")[] }
+  ```
+
+  `library_only` is `true` when the viewer can use no external streaming source, and absent otherwise. `sections`
+  lists the kinds the library holds now, and is absent while it is empty.
+
 - **Errors:**
   - `400` `INVALID_LENS`: unknown or malformed parameter, or a stale cursor.
   - `503` `UNAVAILABLE`: the lens query failed.
@@ -568,7 +583,9 @@ sending `next_cursor` back as `cursor`.
 
 ### `GET /api/v1/anime/discovery`
 
-**Anime seasons, genres, studios and lists.**
+**Anime seasons, genres, studios and lists.** Starts with a `library:anime` category when the viewer's own library
+covers anime, unless the catalog is empty. While any local library or media server is enabled, a catalog with
+categories is `Cache-Control: private, no-store`.
 
 - **Auth:** Household.
 - **Returns:** `200` `AnimeDiscoveryCatalog`.
@@ -579,16 +596,21 @@ sending `next_cursor` back as `cursor`.
 
 ### `GET /api/v1/feed/{feed}`
 
-**One page of a feed.** `feed` is a category `id` from a discovery catalog. `device` lets a phone ask for a
-TV's `print_ready` badges; a TV bearer always means its own TV.
+**One page of a feed.** `feed` is a category `id` from a discovery catalog, or a live personal/library feed
+(`history_*`, `saved_*`, `radar_*`, or `library:{all,movies,tv,anime}` / `library:{all,movies,tv,anime}:{recent,az}`).
+`device` lets a phone ask for a TV's `print_ready` badges; a TV bearer always means its own TV.
+
+`library:*` feeds list the viewer's own local and media-server titles, most recently added first unless `:az` or
+`sort` says otherwise. They are read live on every request and sent with `Cache-Control: private, no-store`.
 
 - **Auth:** Household.
 - **Query:**
   - `page` (number): 1-based page. Default `1`.
   - `device` (string): TV to evaluate for.
+  - `sort` (string): `recent` or `az`. Overrides the order in a `library:*` feed ID. Other feeds ignore it.
 - **Returns:** `200` `FeedPageResponse`.
 - **Errors:**
-  - `400` Unknown studio or network shelf.
+  - `400` Unknown studio or network shelf, or an unknown `library:*` feed or `sort`.
   - `404` Unknown wrestling feed, or the wrestling section is off.
   - `502` `UPSTREAM_ERROR`: the catalog provider failed.
 

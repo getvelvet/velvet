@@ -367,7 +367,7 @@ fn brainStatusLabel(s: *const AppState) []const u8 {
 }
 
 fn writeChrome(s: *const AppState, w: anytype) !void {
-    const sections = types.Section.drawerSections(s.wrestling_enabled);
+    const sections = s.drawerSections();
     var clock_buf: [16]u8 = undefined;
     const clock_str = s.clock.formatNow(&clock_buf);
     try w.writeAll("{\"section_label\":");
@@ -402,7 +402,7 @@ fn writeChrome(s: *const AppState, w: anytype) !void {
     }
     if (s.household.available()) {
         var buf: [192]u8 = undefined;
-        try w.writeAll(",{\"id\":7,\"label\":");
+        try w.print(",{{\"id\":{d},\"profile\":true,\"label\":", .{types.Section.DRAWER_PROFILE_ID});
         try jstr(w, std.fmt.bufPrint(&buf, "Watching · {s}", .{s.household.activeName()}) catch "Profiles");
         try w.writeAll(",\"active\":false}");
     }
@@ -439,7 +439,13 @@ fn writeBrowse(s: *const AppState, w: anytype) !void {
         try jstr(w, s.topTabLabelAt(i));
         try w.writeByte('}');
     }
-    try w.writeAll("],\"strip_idx\":");
+    try w.writeAll("],\"library_sort\":");
+    try jopt(w, if (s.hasLibrarySortControl()) s.library_sort.wire() else null);
+    try w.writeAll(",\"library_sort_label\":");
+    try jopt(w, if (s.hasLibrarySortControl()) s.library_sort.label() else null);
+    try w.writeAll(",\"library_sort_focused\":");
+    try jbool(w, s.hasLibrarySortControl() and s.library_sort_focused and s.focus_zone == .top_tabs and !s.drawerOpen());
+    try w.writeAll(",\"strip_idx\":");
     const strip_idx = s.categoryIndex(s.tab);
     try w.print("{d},\"strip\":[", .{strip_idx});
     const cat_count = s.categoryCount(s.tab);

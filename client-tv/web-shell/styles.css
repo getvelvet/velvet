@@ -523,6 +523,27 @@ body.playing .app {
   background: var(--focus-ring);
 }
 
+.tab-sort {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  height: 38px;
+  padding: 0 18px;
+  border-radius: 19px;
+  font-size: 20px;
+  font-weight: 500;
+  color: var(--pewter);
+  background: rgba(19, 17, 16, 0.72);
+  border: 1px solid var(--hairline);
+  cursor: pointer;
+}
+
+.tab-sort.focused {
+  color: var(--ink);
+  background: var(--basalt);
+  border: 2px solid var(--focus-ring);
+}
+
 /* Optional 30px Fraunces Category Strip (horizontally scrollable, Chromium 68 safe underline) */
 .category-strip-wrap {
   position: absolute;

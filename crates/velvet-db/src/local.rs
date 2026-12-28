@@ -163,6 +163,12 @@ pub struct LocalFile {
     pub certification: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct LocalBrowseRow {
+    pub file: LocalFile,
+    pub indexed_at: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LocalUnit {
     pub season: i64,
@@ -272,6 +278,55 @@ impl VelvetDb {
     pub async fn local_inventory(&self) -> Result<Vec<LocalFile>> {
         self.query_local(&format!("SELECT {COLS} FROM local_files f"), ())
             .await
+    }
+
+    /// Live files across online local libraries, including `indexed_at` for browse sorting.
+    pub async fn local_browse_rows(&self) -> Result<Vec<LocalBrowseRow>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(&format!("SELECT {COLS}, f.indexed_at {LIVE}"), ())
+            .await?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().await? {
+            let file = file_row(&r)?;
+            let indexed_at: String = r.get(19)?;
+            out.push(LocalBrowseRow { file, indexed_at });
+        }
+        Ok(out)
+    }
+
+    /// List live indexed episode units for a show `tmdb_id` across online local libraries
+    /// (used for TMDb-free series and season detail fallback alongside enabled adapters).
+    pub async fn local_series_units_by_tmdb(
+        &self,
+        tmdb_id: i64,
+        season: Option<u16>,
+    ) -> Result<Vec<(LocalFile, LocalUnit)>> {
+        let conn = self.lock_conn().await?;
+        let sql = format!(
+            "SELECT {COLS}, u.season, u.episode, u.abs_episode
+             FROM local_files f
+             JOIN local_libraries l USING(library_id)
+             JOIN local_file_units u ON u.file_id = f.file_id
+             WHERE l.status = 'online' AND f.missing_since IS NULL
+               AND f.tmdb_id = ?1
+               AND (?2 IS NULL OR u.season = ?2)
+             ORDER BY u.season ASC, u.episode ASC, f.mtime_ns DESC, f.file_id ASC"
+        );
+        let mut rows = conn
+            .query(&sql, params![tmdb_id, season.map(i64::from)])
+            .await?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().await? {
+            let file = file_row(&r)?;
+            let unit = LocalUnit {
+                season: r.get(19)?,
+                episode: r.get(20)?,
+                abs_episode: r.get(21)?,
+            };
+            out.push((file, unit));
+        }
+        Ok(out)
     }
 
     /// Read only the selected roots' files and subtitles, including missing rows

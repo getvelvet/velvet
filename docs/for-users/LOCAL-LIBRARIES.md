@@ -8,7 +8,7 @@ Keep your existing storage and video files. Local folders can live on Linux, mac
 
 ## What Velvet adds
 
-Velvet indexes your files for browsing and makes them available across connected screens. Libraries can sit beside other sources, and Velvet keeps viewing progress for playback through Velvet. Your phone can control the TV or play through Watch Here.
+Velvet indexes your files into a unified **Library** section on supported TVs and your Phone Remote, sorted by recently added or A–Z and filterable by Movies, TV Shows, and Anime. When no streaming provider is configured, TVs and the Phone Remote open straight into your Library. Libraries can also sit beside other sources (where local copies are preferred automatically during playback), and Velvet keeps viewing progress across connected screens. Your phone can control the TV or play through Watch Here.
 
 ## What needs setup
 

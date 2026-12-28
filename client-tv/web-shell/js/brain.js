@@ -1337,9 +1337,10 @@
     });
   }
 
-  // Only Brain endpoints that read or mutate a viewer's data. Artwork, subtitles,
-  // discovery, pairing, device registration and external URLs stay untagged.
-  var PERSONAL_API = /^\/api\/v1\/(?:home|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
+  // Only Brain endpoints that read or mutate a viewer's data (including discovery,
+  // whose `library` summary is profile-scoped). Artwork, subtitles, pairing, device
+  // registration and external URLs stay untagged.
+  var PERSONAL_API = /^\/api\/v1\/(?:home|discovery|anime\/discovery|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
 
   // The connection failed, before the reply or part way through its body.
   function networkFailed(err) {
@@ -1547,7 +1548,7 @@
     var index = this._progressRead();
     var q = page > 0 ? ("?page=" + encodeURIComponent(String(page))) : "";
     var cacheKey = "feed:" + feedKey + ":" + String(page || 0);
-    var cacheable = !/^(history|saved|radar|newly_ready)(_|$)/.test(feedKey);
+    var cacheable = !/^(?:(?:history|saved|radar|newly_ready)(?:_|$)|library:)/.test(feedKey);
     if (cacheable) {
       var hit = this._cacheGet(cacheKey);
       if (hit) {

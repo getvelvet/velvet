@@ -1131,6 +1131,30 @@ pub const AppState = struct {
     saved_tab_idx: usize = 0,
     /// Active media-type sub-filter inside `Saved -> Radar` (0=All, 1=Movies, 2=TV Shows, 3=Anime).
     radar_filter_idx: usize = 0,
+    /// Unified owned-media `Library` section metadata from `/api/v1/discovery`.
+    library_enabled: bool = false,
+    library_only: bool = false,
+    library_has_movies: bool = false,
+    library_has_tv: bool = false,
+    library_has_anime: bool = false,
+    /// Active tab index inside the `Library` left-drawer section.
+    library_tab_idx: usize = 0,
+    /// Active sort order inside `Library` (`Recent` vs `A–Z`).
+    library_sort: types.LibrarySort = .recent,
+    /// True when focus in `.top_tabs` is parked on the right-aligned Library sort pill.
+    library_sort_focused: bool = false,
+    /// True once initial library-only auto-landing has run for the current viewer session.
+    library_landing_applied: bool = false,
+    /// True once the viewer has explicitly navigated sections/tabs (prevents late auto-landing from stealing focus).
+    user_navigated: bool = false,
+    /// Combined Continue Watching rail for `Library` on library-only Brains (shallow copies owned by `self.home`).
+    library_continue_rail: types.HomeRail = .{
+        .id = @constCast("continue-library"),
+        .section = @constCast("library"),
+        .title = @constCast("Continue Watching"),
+        .card_style = .landscape,
+        .items = &.{},
+    },
     /// Arrival status preserved for the duration of a Detail or Series Detail visit after silent acknowledgment.
     acknowledged_arrival: ?personal.RadarItem = null,
     /// Set when an item was locally spliced out of an active `saved_*` feed so pagination reloads cleanly.
@@ -1350,6 +1374,7 @@ pub const AppState = struct {
     }
 
     pub fn deinit(self: *AppState) void {
+        self.clearLibraryContinueRail();
         self.household.deinit(self.allocator);
         if (self.home) |*h| h.deinit(self.allocator);
         self.home = null;
@@ -1987,8 +2012,9 @@ pub const AppState = struct {
         var focused_id: []const u8 = "";
         const prev_focused_idx = self.focused_item_idx;
         const home_tab = self.tab;
+        const was_cw = self.isContinueWatchingTab();
         if (self.section.isBrowsable() and self.section != .saved and
-            (home_tab == .continue_watching or home_tab == .newly_ready))
+            (was_cw or home_tab == .newly_ready))
         {
             if (self.activeRail()) |rail| {
                 if (home_tab == .newly_ready or isContinueWatchingRail(rail)) {
@@ -2003,6 +2029,7 @@ pub const AppState = struct {
         }
         if (self.home) |*old| old.deinit(self.allocator);
         self.home = next;
+        self.rebuildLibraryContinueRail();
         if (self.tab == .newly_ready and self.readyRail() == null) {
             self.tab = .continue_watching;
             self.focused_item_idx = 0;
@@ -2037,6 +2064,7 @@ pub const AppState = struct {
         }
         const first_home = !self.initial_home_loaded;
         self.initial_home_loaded = true;
+        self.maybeApplyLibraryLanding();
         if (first_home and self.screen_mode == .browse and !self.drawer.open and
             !self.playback.active and !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open and
             self.section == .movies and self.tab == .continue_watching and
@@ -2046,7 +2074,7 @@ pub const AppState = struct {
         }
         self.clampSelection();
         var reanchored_shift = false;
-        if (focused_id.len > 0 and self.tab == home_tab) {
+        if (focused_id.len > 0 and (self.isContinueWatchingTab() or self.tab == home_tab)) {
             if (self.activeRail()) |rail| {
                 if (home_tab == .newly_ready or isContinueWatchingRail(rail)) {
                     for (rail.items, 0..) |item, idx| {
@@ -2174,6 +2202,13 @@ pub const AppState = struct {
         self.history_spliced_dirty = false;
         self.saved_spliced_dirty = false;
         self.syncSavedArrivalFlags();
+        if (self.library_only and self.section == .library and !self.user_navigated and
+            self.screen_mode == .browse and !self.drawer.open and
+            !self.playback.active and !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open and
+            self.focus_zone == .top_tabs and !self.library_sort_focused and self.gridCount() > 0)
+        {
+            self.focus_zone = .content_grid;
+        }
         self.clampSelection();
         self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
@@ -2216,7 +2251,8 @@ pub const AppState = struct {
         return self.hide_watched and
             !std.mem.startsWith(u8, feed_id, "history_") and
             !std.mem.startsWith(u8, feed_id, "saved_") and
-            !std.mem.startsWith(u8, feed_id, "radar_");
+            !std.mem.startsWith(u8, feed_id, "radar_") and
+            !std.mem.startsWith(u8, feed_id, "library:");
     }
 
     /// The destination may start at the beginning of the incoming page. Each
@@ -2263,7 +2299,9 @@ pub const AppState = struct {
         if (self.hide_watched == enabled) return;
         self.hide_watched = enabled;
         const f = &(self.feed orelse return);
-        if (std.mem.startsWith(u8, f.id, "history_") or std.mem.startsWith(u8, f.id, "saved_")) return;
+        if (std.mem.startsWith(u8, f.id, "history_") or
+            std.mem.startsWith(u8, f.id, "saved_") or
+            std.mem.startsWith(u8, f.id, "library:")) return;
         // On screen: refetch now. Otherwise drop the cached wall, since every way back
         // (tab switch, section change, leaving Details) reuses a feed whose id still matches.
         if (self.screen_mode == .browse and self.isFeedActive()) {
@@ -2282,12 +2320,49 @@ pub const AppState = struct {
         var old_key_copy: [96]u8 = undefined;
         @memcpy(old_key_copy[0..old_key_len], old_key);
         const cat = try json_parse.parseDiscovery(self.allocator, json_bytes);
+        const prev_sections = self.drawerSections();
+        const on_profiles = self.household.available() and self.drawer_idx == prev_sections.len;
+        const keep_sec = if (!on_profiles and prev_sections.len > 0) prev_sections[@min(self.drawer_idx, prev_sections.len - 1)] else self.section;
+        const had_discovery = self.discovery != null;
         if (self.discovery) |*old| old.deinit(self.allocator);
         self.discovery = cat;
+        const lib = self.discovery.?.library;
+        const was_library_enabled = self.library_enabled;
+        const prev_lib_tab = self.activeLibraryTabKind();
+        self.library_enabled = lib.enabled;
+        self.library_only = lib.enabled and lib.library_only;
+        self.library_has_movies = lib.has_movies;
+        self.library_has_tv = lib.has_tv;
+        self.library_has_anime = lib.has_anime;
+        if (was_library_enabled and !self.library_enabled and self.section == .library) {
+            self.section = .movies;
+            self.library_tab_idx = 0;
+            self.library_sort_focused = false;
+            self.focused_item_idx = 0;
+            if (self.tab != .continue_watching and self.tab != .newly_ready) self.requestFeed(1, false);
+        } else if (self.section == .library) {
+            self.reanchorLibraryTab(prev_lib_tab);
+            if (!self.hasLibrarySortControl()) self.library_sort_focused = false;
+            const tab_changed = self.activeLibraryTabKind() != prev_lib_tab;
+            if (tab_changed) self.focused_item_idx = 0;
+            if (self.activeLibraryTabKind() != .continue_watching and (tab_changed or had_discovery)) {
+                if (self.screen_mode == .browse) {
+                    self.requestFeed(1, false);
+                } else {
+                    self.clearFeed();
+                    self.feed_has_more = false;
+                    self.browse_feed_stale = true;
+                }
+            }
+        }
+        if (was_library_enabled != self.library_enabled and self.drawer.open) {
+            self.drawer_idx = if (on_profiles) self.drawerSections().len else self.drawerIndexOf(keep_sec);
+        }
         self.genre_idx = @min(self.genre_idx, self.categoryCount(.genres) -| 1);
         self.list_idx = @min(self.list_idx, self.categoryCount(.lists) -| 1);
         self.trending_strip_idx = @min(self.trending_strip_idx, self.categoryCount(.trending) -| 1);
         self.popular_strip_idx = @min(self.popular_strip_idx, self.categoryCount(.popular) -| 1);
+        self.maybeApplyLibraryLanding();
         if (self.screen_mode == .browse and self.section.isBrowsable()) self.ensureValidBrowseFocus();
         // When a tab promotion (Anime This Season / Studios, Movies Studios, Series Networks)
         // arrives or leaves asynchronously after mount, refresh the active feed if its key changed:
@@ -2712,8 +2787,9 @@ pub const AppState = struct {
     fn applyLocalHistoryRemoval(self: *AppState, media_id: []const u8) void {
         const active_before = self.activeRail();
         const active_is_feed = if (self.feed) |*f| (active_before != null and active_before.? == f) else false;
+        const active_is_lib_cw = active_before != null and active_before.? == @as(*const types.HomeRail, &self.library_continue_rail);
         var active_home_rail_idx: ?usize = null;
-        if (!active_is_feed and active_before != null) {
+        if (!active_is_feed and !active_is_lib_cw and active_before != null) {
             if (self.home) |*h| {
                 for (h.rails, 0..) |*r, ri| {
                     if (r == active_before.?) {
@@ -2726,6 +2802,14 @@ pub const AppState = struct {
         const old_grid_count = self.gridCount();
         var active_removed_idx: ?usize = null;
         var removed_before_focus: usize = 0;
+        if (active_is_lib_cw) {
+            for (self.library_continue_rail.items, 0..) |*it, i| {
+                if (mediaIdsMatch(it.id, media_id)) {
+                    if (active_removed_idx == null) active_removed_idx = i;
+                    if (i < self.focused_item_idx) removed_before_focus += 1;
+                }
+            }
+        }
 
         if (self.feed) |*f| {
             if (std.mem.startsWith(u8, f.id, "history_")) {
@@ -2763,6 +2847,7 @@ pub const AppState = struct {
                     }
                 }
             }
+            self.rebuildLibraryContinueRail();
         }
 
         const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
@@ -2863,8 +2948,23 @@ pub const AppState = struct {
         self.history_needs_refresh_on_detail_close = false;
         self.saved_tab_idx = 0;
         self.radar_filter_idx = 0;
+        self.library_enabled = false;
+        self.library_only = false;
+        self.library_has_movies = false;
+        self.library_has_tv = false;
+        self.library_has_anime = false;
+        self.library_tab_idx = 0;
+        self.library_sort = .recent;
+        self.library_sort_focused = false;
+        self.library_landing_applied = false;
+        self.user_navigated = false;
+        if (self.section == .library) self.section = .movies;
+        self.tab = .continue_watching;
+        if (self.discovery) |*d| d.deinit(self.allocator);
+        self.discovery = null;
         self.acknowledged_arrival = null;
         self.initial_home_loaded = false;
+        self.clearLibraryContinueRail();
         if (self.home) |*h| h.deinit(self.allocator);
         self.home = null;
         self.clearFeed();
@@ -3130,7 +3230,7 @@ pub const AppState = struct {
                         const is_movie = std.mem.startsWith(u8, payload.media_id, "movie:");
                         self.mirrorTitleProgress(payload.media_id, rp, is_movie and rp.watched);
                     }
-                    if (self.tab == .history and self.section.isBrowsable()) {
+                    if (self.isHistoryTab()) {
                         if (self.screen_mode == .detail) {
                             self.history_needs_refresh_on_detail_close = true;
                         } else {
@@ -3287,7 +3387,7 @@ pub const AppState = struct {
                     .settings_options => self.focusedSettingsRow().optionCount() > 0,
                     else => false,
                 },
-                .movies, .tv_shows, .anime, .wrestling, .saved => switch (z) {
+                .movies, .tv_shows, .anime, .wrestling, .saved, .library => switch (z) {
                     .top_tabs => true,
                     .category_strip => self.tabHasCategoryStrip(self.tab),
                     .content_grid => self.gridCount() > 0,
@@ -4288,7 +4388,7 @@ pub const AppState = struct {
                 } else {
                     self.restoreScreenFocus(self.playback_return_zone);
                 }
-                if (self.tab == .history and self.section.isBrowsable()) {
+                if (self.isHistoryTab()) {
                     self.requestFeed(1, false);
                 }
             }
@@ -4391,7 +4491,7 @@ pub const AppState = struct {
         self.playback_stop_pending_secs = 0.0;
         self.teardownPlaybackState(true);
         self.restoreScreenFocus(self.playback_return_zone);
-        if (self.tab == .history and self.section.isBrowsable()) {
+        if (self.isHistoryTab()) {
             self.requestFeed(1, false);
         }
         self.syncCaptionSafeRect();
@@ -4459,13 +4559,183 @@ pub const AppState = struct {
                 .lists => .{ .group = "event", .label = "Events", .noun = "event" },
                 else => null,
             },
-            .search, .settings, .saved => null,
+            .search, .settings, .saved, .library => null,
         };
     }
 
     /// Separate `Newly Ready` Home rails are retired; arrivals graduate straight into `Saved`.
     fn readyRail(_: *const AppState) ?*const types.HomeRail {
         return null;
+    }
+
+    fn clearLibraryContinueRail(self: *AppState) void {
+        if (self.library_continue_rail.items.len > 0) {
+            self.allocator.free(self.library_continue_rail.items);
+            self.library_continue_rail.items = &.{};
+        }
+    }
+
+    fn rebuildLibraryContinueRail(self: *AppState) void {
+        self.clearLibraryContinueRail();
+        const home = if (self.home) |*h| h else return;
+        var list: std.ArrayList(types.MediaItem) = .empty;
+        defer list.deinit(self.allocator);
+        for (home.rails) |*r| {
+            if (!isContinueWatchingRail(r)) continue;
+            for (r.items) |it| {
+                var dup = false;
+                for (list.items) |existing| {
+                    if (mediaIdsMatch(existing.id, it.id)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) list.append(self.allocator, it) catch return;
+            }
+        }
+        std.mem.sort(types.MediaItem, list.items, {}, struct {
+            fn lessThan(_: void, a: types.MediaItem, b: types.MediaItem) bool {
+                const ta = if (a.progress) |p| (p.last_played_epoch orelse 0) else 0;
+                const tb = if (b.progress) |p| (p.last_played_epoch orelse 0) else 0;
+                return ta > tb;
+            }
+        }.lessThan);
+        self.library_continue_rail.items = list.toOwnedSlice(self.allocator) catch return;
+    }
+
+    fn maybeApplyLibraryLanding(self: *AppState) void {
+        if (!self.library_only or !self.initial_home_loaded or self.library_landing_applied or self.user_navigated) return;
+        if (self.screen_mode != .browse or self.drawer.open or self.playback.active or
+            self.source_picker.open or self.pairing.open or self.resume_prompt.open or self.household.open()) return;
+        if (self.section != .movies or self.tab != .continue_watching) return;
+        self.library_landing_applied = true;
+        self.section = .library;
+        self.library_sort_focused = false;
+        self.focused_item_idx = 0;
+        self.library_tab_idx = self.defaultLibraryTabIndex();
+        if (self.activeLibraryTabKind() == .continue_watching) {
+            self.focus_zone = if (self.gridCount() > 0) .content_grid else .top_tabs;
+        } else {
+            self.focus_zone = .top_tabs;
+            self.requestFeed(1, false);
+        }
+        self.clampSelection();
+        self.syncFocusTargets(false);
+        self.snapGridScroll();
+    }
+
+    pub const LibraryTabKind = enum {
+        continue_watching,
+        all,
+        movies,
+        tv,
+        anime,
+
+        pub fn label(self: LibraryTabKind) []const u8 {
+            return switch (self) {
+                .continue_watching => "Continue Watching",
+                .all => "All",
+                .movies => "Movies",
+                .tv => "TV Shows",
+                .anime => "Anime",
+            };
+        }
+    };
+
+    pub fn libraryTabs(self: *const AppState, buf: *[5]LibraryTabKind) []const LibraryTabKind {
+        var n: usize = 0;
+        if (self.library_only) {
+            buf[n] = .continue_watching;
+            n += 1;
+        }
+        buf[n] = .all;
+        n += 1;
+        const any_section = self.library_has_movies or self.library_has_tv or self.library_has_anime;
+        if (!any_section or self.library_has_movies) {
+            buf[n] = .movies;
+            n += 1;
+        }
+        if (!any_section or self.library_has_tv) {
+            buf[n] = .tv;
+            n += 1;
+        }
+        if (!any_section or self.library_has_anime) {
+            buf[n] = .anime;
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    pub fn activeLibraryTabKind(self: *const AppState) LibraryTabKind {
+        var buf: [5]LibraryTabKind = undefined;
+        const tabs = self.libraryTabs(&buf);
+        return tabs[@min(self.library_tab_idx, tabs.len - 1)];
+    }
+
+    fn defaultLibraryTabIndex(self: *const AppState) usize {
+        var buf: [5]LibraryTabKind = undefined;
+        const tabs = self.libraryTabs(&buf);
+        if (self.library_only and self.library_continue_rail.items.len > 0) {
+            return 0;
+        }
+        for (tabs, 0..) |t, i| {
+            if (t == .all) return i;
+        }
+        return 0;
+    }
+
+    fn reanchorLibraryTab(self: *AppState, want: LibraryTabKind) void {
+        var buf: [5]LibraryTabKind = undefined;
+        const tabs = self.libraryTabs(&buf);
+        for (tabs, 0..) |t, i| {
+            if (t == want) {
+                self.library_tab_idx = i;
+                return;
+            }
+        }
+        self.library_tab_idx = self.defaultLibraryTabIndex();
+    }
+
+    pub fn isContinueWatchingTab(self: *const AppState) bool {
+        if (self.section == .saved) return false;
+        if (self.section == .library) return self.activeLibraryTabKind() == .continue_watching;
+        return self.section.isBrowsable() and self.tab == .continue_watching;
+    }
+
+    pub fn isHistoryTab(self: *const AppState) bool {
+        if (self.section == .saved or self.section == .library) return false;
+        return self.section.isBrowsable() and self.tab == .history;
+    }
+
+    pub fn hasLibrarySortControl(self: *const AppState) bool {
+        return self.section == .library and self.activeLibraryTabKind() != .continue_watching;
+    }
+
+    pub fn toggleLibrarySort(self: *AppState) void {
+        if (!self.hasLibrarySortControl()) return;
+        self.stopTrailerIfActive();
+        self.library_sort = if (self.library_sort == .recent) .az else .recent;
+        self.focused_item_idx = 0;
+        self.requestFeed(1, false);
+        self.syncFocusTargets(false);
+        self.snapGridScroll();
+    }
+
+    pub fn libraryEmptyHeadline(self: *const AppState) []const u8 {
+        return switch (self.activeLibraryTabKind()) {
+            .continue_watching => "Nothing in progress yet",
+            .all => "Your library is empty",
+            .movies => "No movies in your library",
+            .tv => "No shows in your library",
+            .anime => "No anime in your library",
+        };
+    }
+
+    pub fn libraryEmptySub(self: *const AppState) []const u8 {
+        return switch (self.activeLibraryTabKind()) {
+            .continue_watching => "Start something from All, Movies or TV Shows.",
+            else => "Scan a local folder or sync a media server from Velvet setup to see titles here.",
+        };
     }
 
     pub fn savedRadarTabIndex(self: *const AppState) ?usize {
@@ -4482,6 +4752,10 @@ pub const AppState = struct {
             const base: usize = if (self.wrestling_enabled) 5 else 4;
             return base + @as(usize, @intFromBool(self.household.canMonitor()));
         }
+        if (self.section == .library) {
+            var buf: [5]LibraryTabKind = undefined;
+            return self.libraryTabs(&buf).len;
+        }
         return types.FilterTab.count - 1;
     }
 
@@ -4492,6 +4766,7 @@ pub const AppState = struct {
 
     pub fn activeTopTabIndex(self: *const AppState) usize {
         if (self.section == .saved) return @min(self.saved_tab_idx, self.topTabCount() - 1);
+        if (self.section == .library) return @min(self.library_tab_idx, self.topTabCount() - 1);
         if (self.tab == .newly_ready) return 0;
         return @backingInt(self.tab);
     }
@@ -4508,11 +4783,17 @@ pub const AppState = struct {
                 else => "All",
             };
         }
+        if (self.section == .library) {
+            var buf: [5]LibraryTabKind = undefined;
+            const tabs = self.libraryTabs(&buf);
+            return if (idx < tabs.len) tabs[idx].label() else "";
+        }
         if (idx >= self.topTabCount()) return "";
         return self.tabLabel(self.tabAt(idx));
     }
 
     pub fn setTopTabIndex(self: *AppState, idx: usize) void {
+        self.user_navigated = true;
         if (self.section == .saved) {
             const count = self.topTabCount();
             if (idx >= count or idx == self.saved_tab_idx) return;
@@ -4520,6 +4801,20 @@ pub const AppState = struct {
             self.saved_tab_idx = idx;
             self.focused_item_idx = 0;
             self.requestFeed(1, false);
+            self.syncFocusTargets(false);
+            self.snapGridScroll();
+            return;
+        }
+        if (self.section == .library) {
+            const count = self.topTabCount();
+            if (idx >= count or idx == self.library_tab_idx) return;
+            self.stopTrailerIfActive();
+            self.library_tab_idx = idx;
+            self.library_sort_focused = false;
+            self.focused_item_idx = 0;
+            if (self.activeLibraryTabKind() != .continue_watching) {
+                self.requestFeed(1, false);
+            }
             self.syncFocusTargets(false);
             self.snapGridScroll();
             return;
@@ -4561,6 +4856,7 @@ pub const AppState = struct {
 
     pub fn tabHasCategoryStrip(self: *const AppState, tab: types.FilterTab) bool {
         if (self.section == .saved) return self.isSavedRadarTab();
+        if (self.section == .library) return false;
         return tab.hasCategoryStrip() or self.activeTabPromotion(tab) != null;
     }
 
@@ -4587,8 +4883,9 @@ pub const AppState = struct {
 
     /// True while the current browse surface is still waiting on its feed (as opposed to settled empty or failed).
     pub fn browseWaiting(self: *const AppState) bool {
+        const lib_feed = self.section == .library and self.activeLibraryTabKind() != .continue_watching;
         return self.feedPendingForCurrent() or
-            ((self.section == .saved or self.tabHasCategoryStrip(self.tab) or self.tab == .history) and self.activeRail() == null and !self.feed_failed);
+            ((self.section == .saved or lib_feed or self.tabHasCategoryStrip(self.tab) or self.tab == .history) and self.activeRail() == null and !self.feed_failed);
     }
 
     pub fn continueEmptyHeadline(self: *const AppState) []const u8 {
@@ -4660,6 +4957,19 @@ pub const AppState = struct {
             @memcpy(buf[0..n], key[0..n]);
             return buf[0..n];
         }
+        if (self.section == .library) {
+            const scope: []const u8 = switch (self.activeLibraryTabKind()) {
+                .continue_watching => return "",
+                .all => "all",
+                .movies => "movies",
+                .tv => "tv",
+                .anime => "anime",
+            };
+            return if (self.library_sort == .az)
+                (std.fmt.bufPrint(buf, "library:{s}:az", .{scope}) catch "")
+            else
+                (std.fmt.bufPrint(buf, "library:{s}", .{scope}) catch "");
+        }
         const sec = self.section.railSectionKey();
         if (self.tabHasCategoryStrip(self.tab)) {
             const cat = self.selectedCategory(self.tab) orelse return "";
@@ -4707,6 +5017,7 @@ pub const AppState = struct {
             .section = self.section.railSectionKey(),
             .group = self.groupKey(tab),
             .hide_ends_before = self.lights_out.isOff(),
+            .hide_library_lists = self.library_enabled,
         };
     }
 
@@ -4724,6 +5035,8 @@ pub const AppState = struct {
         group: []const u8,
         /// Lights out is Off: the Ends Before lens leaves the strip (Under 95 / Miniseries stay).
         hide_ends_before: bool = false,
+        /// Dedicated Library drawer section is active: hide backwards-compat `library:*` chips from Lists.
+        hide_library_lists: bool = false,
         index: usize = 0,
 
         pub fn next(self: *CategoryIterator) ?CategoryRef {
@@ -4751,6 +5064,7 @@ pub const AppState = struct {
 
         fn matches(self: *const CategoryIterator, section: []const u8, group: []const u8, id: []const u8) bool {
             if (self.hide_ends_before and std.mem.eql(u8, id, ENDS_BEFORE_FEED)) return false;
+            if (self.hide_library_lists and std.mem.startsWith(u8, id, "library:")) return false;
             return std.mem.eql(u8, self.section, section) and std.mem.eql(u8, self.group, group);
         }
     };
@@ -4789,6 +5103,18 @@ pub const AppState = struct {
             const home = &(self.home orelse return null);
             for (home.rails) |*r| {
                 if (std.mem.eql(u8, r.section, "search") or std.mem.eql(u8, r.id, "search")) return r;
+            }
+            return null;
+        }
+
+        if (self.section == .library) {
+            if (self.activeLibraryTabKind() == .continue_watching) {
+                return &self.library_continue_rail;
+            }
+            var key_buf: [96]u8 = undefined;
+            const want = self.desiredFeedKey(&key_buf);
+            if (self.feed) |*f| {
+                if (want.len > 0 and std.mem.eql(u8, f.id, want)) return f;
             }
             return null;
         }
@@ -4852,11 +5178,13 @@ pub const AppState = struct {
 
     pub fn isLandscapeMode(self: *const AppState) bool {
         if (self.section == .saved) return false;
+        if (self.section == .library) return self.activeLibraryTabKind() == .continue_watching;
         return self.usesLandscapeRail(if (self.tab == .continue_watching) self.activeRail() else null);
     }
 
     pub fn usesLandscapeRail(self: *const AppState, rail: ?*const types.HomeRail) bool {
         if (!self.section.isBrowsable() or self.section == .saved) return false;
+        if (self.section == .library) return self.activeLibraryTabKind() == .continue_watching;
         if (self.tab == .continue_watching) {
             if (rail) |r| return r.card_style == .landscape or std.mem.find(u8, r.id, "continue") != null;
             return true;
@@ -5005,6 +5333,9 @@ pub const AppState = struct {
         tab: types.FilterTab,
         saved_tab_idx: usize,
         radar_filter_idx: usize,
+        library_tab_idx: usize,
+        library_sort: types.LibrarySort,
+        library_sort_focused: bool,
         household_index: usize,
         focus_zone: types.FocusZone,
         drawer_open: bool,
@@ -5048,6 +5379,9 @@ pub const AppState = struct {
             .tab = self.tab,
             .saved_tab_idx = self.saved_tab_idx,
             .radar_filter_idx = self.radar_filter_idx,
+            .library_tab_idx = self.library_tab_idx,
+            .library_sort = self.library_sort,
+            .library_sort_focused = self.library_sort_focused,
             .household_index = self.household.index,
             .focus_zone = self.focus_zone,
             .drawer_open = self.drawer.open,
@@ -5284,10 +5618,17 @@ pub const AppState = struct {
         self.series.clear(self.allocator);
         self.screen_mode = .browse;
         self.drawer.set(false, self.reduced_motion);
-        self.section = .movies;
-        self.tab = .continue_watching;
-        self.focus_zone = .content_grid;
+        self.library_sort_focused = false;
         self.focused_item_idx = 0;
+        self.tab = .continue_watching;
+        if (self.library_only) {
+            self.section = .library;
+            self.library_tab_idx = self.defaultLibraryTabIndex();
+            if (self.activeLibraryTabKind() != .continue_watching) self.requestFeed(1, false);
+        } else {
+            self.section = .movies;
+        }
+        self.focus_zone = .content_grid;
         self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
         self.syncCaptionSafeRect();
@@ -5298,7 +5639,7 @@ pub const AppState = struct {
     /// The drawer's sections in order: the exact pre-wrestling five while wrestling is off,
     /// with `.wrestling` right after `.anime` once the household opts in.
     pub fn drawerSections(self: *const AppState) []const types.Section {
-        return types.Section.drawerSections(self.wrestling_enabled);
+        return types.Section.drawerSections(self.wrestling_enabled, self.library_enabled);
     }
 
     pub fn drawerCount(self: *const AppState) usize {
@@ -5586,7 +5927,7 @@ pub const AppState = struct {
         return switch (self.section) {
             .search => .search_keyboard,
             .settings => .content_grid,
-            .movies, .tv_shows, .anime, .wrestling, .saved => .top_tabs,
+            .movies, .tv_shows, .anime, .wrestling, .saved, .library => .top_tabs,
         };
     }
 
@@ -5625,9 +5966,11 @@ pub const AppState = struct {
     }
 
     fn changeSection(self: *AppState, next: types.Section) void {
+        self.user_navigated = true;
         self.stopTrailerIfActive();
         self.browse_feed_stale = false;
         self.section = next;
+        self.library_sort_focused = false;
         if (self.tab == .newly_ready and self.readyRail() == null) self.tab = .continue_watching;
         self.focused_item_idx = 0;
         self.genre_idx = 0;
@@ -5639,7 +5982,12 @@ pub const AppState = struct {
         self.settings_option_idx = 0;
         self.settings_reset_armed = false;
         self.settings_scroll_y.snap(0.0);
-        if (next == .saved or (next.isBrowsable() and self.tab != .continue_watching and self.tab != .newly_ready)) self.requestFeed(1, false);
+        if (next == .library) {
+            self.library_tab_idx = self.defaultLibraryTabIndex();
+            if (self.activeLibraryTabKind() != .continue_watching) self.requestFeed(1, false);
+        } else if (next == .saved or (next.isBrowsable() and self.tab != .continue_watching and self.tab != .newly_ready)) {
+            self.requestFeed(1, false);
+        }
         self.clampSelection();
         self.syncFocusTargets(false);
         self.snapGridScroll();
@@ -5648,6 +5996,7 @@ pub const AppState = struct {
     // ---------------------------------------------------------------- Tabs & category strip
     fn setTab(self: *AppState, t: types.FilterTab) void {
         if (t == self.tab) return;
+        self.user_navigated = true;
         self.stopTrailerIfActive();
         self.tab = t;
         self.focused_item_idx = 0;
@@ -5668,12 +6017,43 @@ pub const AppState = struct {
     fn handleTopTabsDpad(self: *AppState, action: types.DpadAction) void {
         const cur = self.activeTopTabIndex();
         const count = self.topTabCount();
+        if (self.hasLibrarySortControl() and self.library_sort_focused) {
+            switch (action) {
+                .left => {
+                    self.library_sort_focused = false;
+                },
+                .select => {
+                    self.toggleLibrarySort();
+                },
+                .down => {
+                    self.library_sort_focused = false;
+                    if (self.gridCount() > 0) {
+                        self.focus_zone = .content_grid;
+                        self.clampSelection();
+                    } else {
+                        self.maybeLoadMore();
+                        self.retryFeedIfMissing();
+                    }
+                    self.syncFocusTargets(false);
+                },
+                .back, .long_select => {
+                    self.library_sort_focused = false;
+                    self.openDrawer();
+                },
+                else => {},
+            }
+            return;
+        }
         switch (action) {
             .left => {
                 if (cur > 0) self.setTopTabIndex(cur - 1) else self.openDrawer();
             },
             .right => {
-                if (cur + 1 < count) self.setTopTabIndex(cur + 1);
+                if (cur + 1 < count) {
+                    self.setTopTabIndex(cur + 1);
+                } else if (self.hasLibrarySortControl()) {
+                    self.library_sort_focused = true;
+                }
             },
             .down, .select => {
                 if (self.tabHasCategoryStrip(self.tab)) {
@@ -5807,8 +6187,12 @@ pub const AppState = struct {
             .select => {
                 if (self.focusedItem()) |item| {
                     self.stopTrailerIfActive();
-                    const from_cw = !in_search and self.section != .saved and self.tab == .continue_watching;
-                    if (from_cw or !item.isEpisodic()) {
+                    const from_cw = !in_search and self.isContinueWatchingTab();
+                    const direct_file_card = (std.mem.startsWith(u8, item.id, "local:") or
+                        std.mem.startsWith(u8, item.id, "adapter:")) and
+                        (item.work_id orelse 0) <= 0 and
+                        (item.ids.tmdb orelse 0) == 0;
+                    if (from_cw or !item.isEpisodic() or direct_file_card) {
                         self.requestPlayMedia(item);
                     } else {
                         self.openSeries(item, .browse);
@@ -5859,7 +6243,7 @@ pub const AppState = struct {
         const rows = (count + cols - 1) / cols;
         const row = self.focused_item_idx / cols;
         if (rows - 1 - @min(row, rows - 1) <= 2) {
-            if ((self.history_spliced_dirty and self.tab == .history) or
+            if ((self.history_spliced_dirty and self.isHistoryTab()) or
                 (self.saved_spliced_dirty and self.section == .saved))
             {
                 // Local removals shifted server offsets; reload page 1 cleanly so no title is skipped.
@@ -5870,9 +6254,9 @@ pub const AppState = struct {
         }
     }
 
-    /// The current genre/list/trending/saved feed never arrived (failed or timed out): ask again.
+    /// The current genre/list/trending/saved/library feed never arrived (failed or timed out): ask again.
     fn retryFeedIfMissing(self: *AppState) void {
-        if ((self.section != .saved and self.tab == .continue_watching) or !self.section.isBrowsable()) return;
+        if (!self.section.isBrowsable()) return;
         if (self.feedPendingForCurrent()) return;
         var key_buf: [96]u8 = undefined;
         const want = self.desiredFeedKey(&key_buf);
@@ -6914,7 +7298,7 @@ pub const AppState = struct {
         self.clampSelection();
         self.ensureValidBrowseFocus();
         self.reloadStaleBrowseFeed();
-        if (self.history_needs_refresh_on_detail_close and self.tab == .history and self.section.isBrowsable()) {
+        if (self.history_needs_refresh_on_detail_close and self.isHistoryTab()) {
             self.history_needs_refresh_on_detail_close = false;
             self.requestFeed(1, false);
         }
@@ -7880,6 +8264,7 @@ pub const AppState = struct {
                     if (mediaIdsMatch(it.id, media_id)) it.saved = saved;
                 }
             }
+            self.rebuildLibraryContinueRail();
         }
         const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
         for (walls) |slot| {
@@ -7958,6 +8343,7 @@ pub const AppState = struct {
                     }
                 }
             }
+            self.rebuildLibraryContinueRail();
         }
         const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
         for (walls) |slot| {
@@ -7998,6 +8384,7 @@ pub const AppState = struct {
                     it.watched = true;
                 }
             }
+            self.rebuildLibraryContinueRail();
         }
         const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
         for (walls) |slot| {
@@ -8038,6 +8425,7 @@ pub const AppState = struct {
                     if (mediaIdsMatch(it.id, media_id)) it.watched = watched;
                 }
             }
+            self.rebuildLibraryContinueRail();
         }
         const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
         for (walls) |slot| {
@@ -8354,11 +8742,11 @@ pub const AppState = struct {
         self.syncFocusTargets(false);
     }
 
-    /// Back on Browse after discovery re-keyed the promoted tab underneath Details / Seasons.
+    /// Back on Browse after discovery re-keyed or refreshed a feed underneath Details / Seasons.
     fn reloadStaleBrowseFeed(self: *AppState) void {
         if (!self.browse_feed_stale) return;
         self.browse_feed_stale = false;
-        self.retryFeedIfMissing();
+        if (self.section.isBrowsable()) self.requestFeed(1, false);
     }
 
     fn seriesMatches(self: *const AppState, media_id: []const u8, tmdb: u64, request_id: ?[]const u8) bool {
