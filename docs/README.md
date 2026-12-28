@@ -35,7 +35,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 - **[Print Pins & Structural Timeline v2](PINS-AND-TIMELINE.md)** — Pack inventory and playback binding, exact-file verification, IntroDB/AniSkip/chapter timeline merging, Up Next stinger suppression, Chapter Snap, and seamless binge adoption.
 - **[LAN Read-Ahead Benchmark](READAHEAD-BENCHMARK.md)** — How to enable single-response buffering, measure CDN dips on a finite TV buffer and test the parallel-range scheduler.
 - **[TV Client & Zig Engine](TV-CLIENT.md)** — Surface layering, build-time pre-baked font atlas, GLES 3.0 compiled shader binary cache, headless EGL simulator, and Android cross-compilation.
-- **[Multi-OS TV & Client Architecture](MULTI-OS-CLIENTS.md)** — Shared Zig `core/` across Android TV/Fire TV (GLES), LG webOS (Path A2 `wasm32` + retained DOM), and planned Tizen, tvOS, and Desktop targets.
+- **[Multi-OS TV & Client Architecture](MULTI-OS-CLIENTS.md)** — Shared Zig `core/` across Android TV/Fire TV (GLES), LG webOS and Samsung Tizen (Path A2 `wasm32` + retained DOM), and planned tvOS, and Desktop targets.
 - **[Android TV / Fire TV Shell & JNI Contract](../client-tv/android/README.md)** — Zero-GMS Kotlin + Media3 host, exact JNI symbol/command contract, texture prefetch budgets, remote keys, network guards, and hardware verification checklist.
 
 ## Brand, Contributing & Policies

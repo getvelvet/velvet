@@ -214,6 +214,17 @@ body.playing .app {
   z-index: 0;
 }
 
+/* Tizen: the window onto the AVPlay plane, which has to stay see-through. */
+.avplay-plane {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1920px;
+  height: 1080px;
+  background: transparent;
+  z-index: 0;
+}
+
 .stage {
   position: relative;
   width: 1920px;

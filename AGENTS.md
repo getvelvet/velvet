@@ -17,7 +17,8 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 | `plugins/` | Built-in MoonBit Wasm catalog/metadata plugins (TMDb, Trakt, AniList); optional scraper/debrid plugins live in the separate MIT-licensed [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) repo |
 | `client-tv/engine` | Zig (`0.17.1`) TV UI/layout/GL/Wasm core + desktop `velvet-sim` |
 | `client-tv/android` | Kotlin Android TV / Fire TV shell (package `tv.getvelvet`, provisioning action `tv.getvelvet.ACTION_PROVISION`, Zero-GMS, Media3 ExoPlayer, JNI bridge) |
-| `client-tv/webos` | LG webOS TV shell (`wasm32` Zig core + retained-DOM shell) |
+| `client-tv/web-shell` | Shared LG webOS + Samsung Tizen shell (`wasm32` Zig core + retained DOM); `scripts/stage-web-tv.py` overlays a platform on it |
+| `client-tv/webos`, `client-tv/tizen` | Per-TV manifest and `js/platform.js` (the `VelvetPlatform` contract); Tizen adds `js/avplay-video.js`, AVPlay behind a media-element surface |
 | `web-remote/` | Phone web remote and setup UI served by `velvet-brain` |
 | `site/` | `getvelvet.tv` Cloudflare Worker site, installers (`/install.sh`, `/install.ps1`), and agent discovery (`/llms.txt`, `/SKILL.md`, `/PROFILE.md`) |
 | `skills/` | End-user AI agent skills: guided onboarding (`velvet-setup/`) and redacted hardware/environment profiling (`velvet-profile/`) |
@@ -83,7 +84,7 @@ bash scripts/check-hygiene.sh
 python3 scripts/check-contracts.py
 VELVET_SKIP_PLUGINS=1 cargo test --workspace --locked
 (cd client-tv/engine && zig build test)
-./scripts/verify.sh --lane zig   # builds Wasm, syncs client-tv/webos/wasm/, and runs webOS tests
+./scripts/verify.sh --lane zig   # builds Wasm, syncs client-tv/web-shell/, and runs webOS + Tizen tests
 node --test web-remote/app.test.mjs
 (cd site && npm ci && npm run typecheck && npm test)
 ```

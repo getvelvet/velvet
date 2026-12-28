@@ -43,6 +43,7 @@ def _synthetic_checksums(extra: list[str] | None = None, reverse: bool = False) 
         "velvet-plugins.tar.gz",
         "velvet-tv.apk",
         "velvet-webos.ipk",
+        "velvet-tizen-unsigned.wgt",
         "THIRD_PARTY_NOTICES.md",
     ]
     if extra:

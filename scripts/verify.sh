@@ -93,7 +93,7 @@ run_site() {
   if [[ -f "$ROOT/web-remote/app.test.mjs" ]]; then
     node --test "$ROOT/web-remote/app.test.mjs"
   fi
-  for js in "$ROOT"/client-tv/{web-shell,webos}/js/*.js "$ROOT"/site/public/assets/site.js; do
+  for js in "$ROOT"/client-tv/{web-shell,webos,tizen}/js/*.js "$ROOT"/site/public/assets/site.js; do
     [[ -f "$js" ]] && node --check "$js"
   done
   if [[ -d "$ROOT/site" ]]; then
@@ -128,13 +128,13 @@ run_site() {
 }
 
 run_zig_tests() {
-  echo "==> [zig] Core + text/UI unit tests and LG webOS Wasm32 core"
+  echo "==> [zig] Core + text/UI unit tests, Wasm32 core, and the LG webOS and Samsung Tizen shells"
   (cd "$ROOT/client-tv/engine" && zig build test wasm --summary all)
   python3 "$ROOT/scripts/stage-web-tv.py" --sync-core
   if command -v node >/dev/null 2>&1; then
-    node --test "$ROOT"/client-tv/webos/tests/*.test.mjs
+    node --test "$ROOT"/client-tv/{webos,tizen}/tests/*.test.mjs
   else
-    echo "error: node is required to run LG webOS tests" >&2
+    echo "error: node is required to run the LG webOS and Samsung Tizen tests" >&2
     return 1
   fi
 }

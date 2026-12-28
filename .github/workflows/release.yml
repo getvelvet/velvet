@@ -17,6 +17,7 @@
 #   velvet-plugins.tar.gz          core catalog and metadata components
 #   velvet-tv.apk                  multi-ABI (armeabi-v7a + arm64-v8a) Android TV / Fire TV
 #   velvet-webos.ipk               LG webOS TV client (Path A2 Wasm32)
+#   velvet-tizen-unsigned.wgt      Samsung Tizen TV client; each owner signs it for their own TV
 #   THIRD_PARTY_NOTICES.md         third-party attributions and licenses (also inside the APK and webOS IPK)
 #   SHA256SUMS.txt                 checksums for every asset above
 #
@@ -82,7 +83,7 @@ on:
         type: boolean
         default: false
       apk_only:
-        description: "Dry run only: build and verify only the Android APK (+ webOS .ipk), skipping brain/Docker jobs"
+        description: "Dry run only: build and verify only the Android APK (+ webOS .ipk and Tizen .wgt), skipping brain/Docker jobs"
         type: boolean
         default: false
 
@@ -395,7 +396,7 @@ jobs:
           python3 scripts/test_tv_qa_matrix.py
           python3 -m unittest discover -s packaging/tests -p 'test_*.py'
           node --check web-remote/app.js
-          for js in client-tv/{web-shell,webos}/js/*.js site/public/assets/site.js; do
+          for js in client-tv/{web-shell,webos,tizen}/js/*.js site/public/assets/site.js; do
             [[ -f "$js" ]] && node --check "$js"
           done
           node --test web-remote/app.test.mjs
@@ -1622,6 +1623,20 @@ jobs:
           PY
           ls -lh dist/release/velvet-webos.ipk
 
+      # Unsigned by design: Samsung TVs accept only a certificate that lists their own device ID, so
+      # no signature made here could install anywhere. This job holds no Samsung credentials.
+      - name: Package Samsung Tizen .wgt (Path A2 Wasm32, unsigned)
+        shell: bash
+        env:
+          TIZEN_VERSION: ${{ needs.meta.outputs.webos_version }}
+        run: |
+          set -euo pipefail
+          node --test client-tv/tizen/tests/*.test.mjs
+          python3 scripts/stage-web-tv.py --platform tizen --version "$TIZEN_VERSION" --wgt dist/release/velvet-tizen-unsigned.wgt
+          # Gates the app ID, version parity, required files, all three licenses, and safe paths.
+          python3 scripts/stage-web-tv.py --check-wgt dist/release/velvet-tizen-unsigned.wgt --version "$TIZEN_VERSION"
+          ls -lh dist/release/velvet-tizen-unsigned.wgt
+
       - name: Align + sign
         id: sign
         shell: bash
@@ -1742,6 +1757,7 @@ jobs:
           path: |
             dist/release/velvet-tv.apk
             dist/release/velvet-webos.ipk
+            dist/release/velvet-tizen-unsigned.wgt
             dist/release/THIRD_PARTY_NOTICES.md
           if-no-files-found: error
           retention-days: 7
@@ -2226,10 +2242,11 @@ jobs:
           - **Android TV / Fire TV:** [velvet-tv.apk]($dl/velvet-tv.apk) (armeabi-v7a + arm64-v8a). $apk_note
             $fire_tv_note
           - **LG webOS (Preview):** [velvet-webos.ipk]($dl/velvet-webos.ipk) (webOS 6+, Wasm32 Path A2). Install over Developer Mode or rooted SSH with \`scripts/sideload-webos.sh\`.
+          - **Samsung Tizen (Beta):** [velvet-tizen-unsigned.wgt]($dl/velvet-tizen-unsigned.wgt) (Tizen 5.5+, 2020 and newer). **Not signed, so it does not install as downloaded:** Samsung TVs accept only an app signed with a certificate made for that TV. \`scripts/sideload-tizen.sh\` signs it with yours and installs it; see [the Tizen guide]($repo/blob/$TAG/client-tv/tizen/README.md).
 
           Core packages ship TMDb, Trakt, and AniList. For scraper and debrid plugins, install the [companion provider pack](https://github.com/getvelvet/provider-pack): \`velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz\`.
 
-          Each tarball holds \`velvet-brain\` (+ \`velvet\` symlink), \`plugins/*.component.wasm\`, \`velvet.example.toml\`, and its own \`SHA256SUMS.txt\`. Verify downloads with \`sha256sum -c --ignore-missing SHA256SUMS.txt\`. Velvet is licensed under AGPL-3.0-only, with the \`velvet-proto\` wire protocol and \`wit/\` plugin ABI under MIT ([License & brand]($repo/blob/$TAG/README.md#license--brand)). Third-party attributions and licenses are in [THIRD_PARTY_NOTICES.md]($dl/THIRD_PARTY_NOTICES.md) (also bundled inside \`velvet-tv.apk\` under \`assets/licenses/\` and inside \`velvet-webos.ipk\`).
+          Each tarball holds \`velvet-brain\` (+ \`velvet\` symlink), \`plugins/*.component.wasm\`, \`velvet.example.toml\`, and its own \`SHA256SUMS.txt\`. Verify downloads with \`sha256sum -c --ignore-missing SHA256SUMS.txt\`. Velvet is licensed under AGPL-3.0-only, with the \`velvet-proto\` wire protocol and \`wit/\` plugin ABI under MIT ([License & brand]($repo/blob/$TAG/README.md#license--brand)). Third-party attributions and licenses are in [THIRD_PARTY_NOTICES.md]($dl/THIRD_PARTY_NOTICES.md) (also bundled inside \`velvet-tv.apk\` under \`assets/licenses/\` and inside \`velvet-webos.ipk\` and \`velvet-tizen-unsigned.wgt\`).
 
           Then: \`velvet-brain init --json\` → \`velvet-brain doctor --json --probe\` → open the link from \`velvet-brain setup-url\` to add provider keys in your browser. Full guide: [docs/AGENT-SETUP.md]($repo/blob/$TAG/docs/AGENT-SETUP.md).
           EOF
@@ -2252,6 +2269,7 @@ jobs:
             dist/velvet-plugins.tar.gz
             dist/velvet-tv.apk
             dist/velvet-webos.ipk
+            dist/velvet-tizen-unsigned.wgt
             dist/THIRD_PARTY_NOTICES.md
             dist/SHA256SUMS.txt
 

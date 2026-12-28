@@ -9,7 +9,7 @@ That's standard practice for open-source projects, and the AGPL expects it: sect
 BREAD reserves the following, whether or not any of them is registered:
 
 - **The Velvet name** as the name of a media, streaming, or living-room software product or service.
-- **The Notched Swatch and brand marks:** the Notched Swatch symbol, the lowercase `velvet` wordmark, the horizontal lockup, the app icons, the TV launcher banner, the title card, and the visual trade dress they define. The masters live in [`assets/brand/`](../../assets/brand/BRAND.md). Copies and renders of them live in `assets/icon.svg`, `web-remote/icons/`, `client-tv/webos/assets/`, `site/public/assets/brand/`, and the Android `ic_velvet_*` and `velvet_banner` drawables.
+- **The Notched Swatch and brand marks:** the Notched Swatch symbol, the lowercase `velvet` wordmark, the horizontal lockup, the app icons, the TV launcher banner, the title card, and the visual trade dress they define. The masters live in [`assets/brand/`](../../assets/brand/BRAND.md). Copies and renders of them live in `assets/icon.svg`, `web-remote/icons/`, `client-tv/webos/assets/` (and, from `web-remote/icons/`, the Samsung Tizen package), `site/public/assets/brand/`, and the Android `ic_velvet_*` and `velvet_banner` drawables.
 - **The official website and domain:** [getvelvet.tv](https://getvelvet.tv).
 - **The official repository and releases:** [github.com/getvelvet/velvet](https://github.com/getvelvet/velvet), plus the release assets and container images published from it.
 - **Official app store listings:** any Velvet listing on the Apple App Store, Google Play, the Amazon Appstore, or another store that BREAD publishes and links from getvelvet.tv.

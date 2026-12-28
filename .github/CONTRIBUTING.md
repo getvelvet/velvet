@@ -71,7 +71,8 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 | `plugins/` | MoonBit → WIT | 3 core catalog/metadata plugins (`tmdb`, `trakt`, `anilist`) + test fixtures under `fixtures/`; optional scraper/debrid plugins live in [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) (MIT) |
 | `client-tv/engine` | Zig + Clay + GLES 3.0 | TV cinema UI engine, build-time pre-baked LZ4 font atlas, shader binary cache, headless EGL simulator |
 | `client-tv/android` | Kotlin + Media3 | Zero-GMS Android TV / Fire TV shell, JNI bridge, zero-copy `SurfaceView`, Projection Glass subtitles |
-| `client-tv/webos` | Wasm32 + JS/CSS | LG webOS 6+ TV shell (`wasm32` Zig core + retained-DOM cinema UI) |
+| `client-tv/web-shell` | Wasm32 + JS/CSS | Cinema UI shared by LG webOS and Samsung Tizen (`wasm32` Zig core + retained DOM) |
+| `client-tv/webos`, `client-tv/tizen` | JS | LG webOS 6+ and Samsung Tizen 5.5+ manifests and platform adapters |
 | `web-remote/` | Vanilla HTML/CSS/JS | Self-hosted zero-install companion PWA and `/remote#setup` wizard |
 | `site/` | TypeScript (Cloudflare Worker) | `getvelvet.tv` landing page, hosted installers (`/install.sh`, `/install.ps1`, `/apk`), roadmap probe, and 1-click `/cla` |
 | `assets/brand/` | SVG / PNG | Nap × Oxblood (v3) brand identity assets (Notched Swatch mark, wordmark) and usage rules |
@@ -98,7 +99,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 - **Web Remote (`web-remote/`):**
   - No build step and no npm dependencies. Edit HTML, CSS, or JS directly and reload `/remote`. Node.js is required to run `node --test` and `./scripts/verify.sh`.
 - **Site (`site/`):** Node.js >= 22.18 and npm. Install the locked dependencies with `npm ci` in `site/`.
-- **LG webOS (`client-tv/webos`):** Zig 0.17.1 builds the Wasm cores, and Node.js runs the shell and Wasm tests. No TV or LG SDK is required for these tests.
+- **LG webOS and Samsung Tizen (`client-tv/web-shell`, `webos`, `tizen`):** Zig 0.17.1 builds the Wasm cores, and Node.js runs the shell and Wasm tests. No TV and no LG or Samsung SDK is required for these tests.
 - **Cross-layer contract checks (`scripts/check-contracts.py`):**
   - Python 3 with `PyYAML` (`python3 -m pip install pyyaml` or your distro's `python3-yaml` / `python-yaml` package).
   - To inspect Android libraries, the verifier can use the NDK’s `llvm-nm` and `llvm-readelf`. Set `ANDROID_NDK_HOME` for a custom NDK location. The usual Android SDK directories are detected automatically.
@@ -128,7 +129,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 # Site (including a fresh checkout)
 (cd site && npm ci && npm run typecheck && npm test)
 
-# LG webOS shell and Wasm tests (builds Wasm, syncs client-tv/webos/wasm/, and runs tests)
+# LG webOS and Samsung Tizen shell and Wasm tests (builds Wasm, syncs client-tv/web-shell/, and runs tests)
 ./scripts/verify.sh --lane zig
 
 # Android TV / Fire TV shell unit tests + lint

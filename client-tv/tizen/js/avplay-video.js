@@ -1,0 +1,595 @@
+// Samsung AVPlay behind the part of HTMLVideoElement that js/player.js and js/app.js use, so the
+// shared player, its rollback and its outage recovery run unchanged (strict ES5 / Chromium 69).
+//
+// AVPlay accepts no other call until a pending prepare, seek or restore has settled. Everything
+// here therefore only records what is wanted; _pump() is the one place that drives the TV toward
+// it, and it waits while an operation is in flight.
+(function (root) {
+  "use strict";
+
+  var TICK_MS = 250;
+  // An operation whose callback never comes counts as failed. Opening gets longer than the 25 s
+  // the shell gives a manual switch, which decides about its own trial first.
+  var OPEN_TIMEOUT_MS = 45000;
+  var SEEK_TIMEOUT_MS = 15000;
+  // A source nobody wants any more may hang in prepare. Past this it is closed regardless.
+  var TEARDOWN_WAIT_MS = 3000;
+  // AVPlay cannot seek to the very start or end.
+  var SEEK_EDGE_MS = 1000;
+  // Ticks to wait for track info before playing on without it.
+  var TRACK_TRIES = 8;
+  var TIMED_OUT = {};
+  // No Samsung TV since 2020 decodes these.
+  var UNDECODABLE = /^\s*(dts|dca|mlp|trhd|truehd)/i;
+
+  // MediaError codes, as js/app.js reads them: 2 network, 3 decode, 4 cannot open (ambiguous).
+  function errorCode(err, proved) {
+    var text = err && typeof err === "object" ? String(err.name) + " " + String(err.message) : String(err);
+    if (/CONNECTION_FAILED|NO_SUCH_FILE/.test(text)) return 2;
+    if (/NOT_SUPPORTED_(FILE|FORMAT)/.test(text)) return proved ? 3 : 4;
+    return 4;
+  }
+
+  function Emitter() {
+    this._listeners = {};
+  }
+  Emitter.prototype.addEventListener = function (name, fn) {
+    (this._listeners[name] = this._listeners[name] || []).push(fn);
+  };
+  Emitter.prototype.removeEventListener = function (name, fn) {
+    this._listeners[name] = (this._listeners[name] || []).filter(function (f) { return f !== fn; });
+  };
+  Emitter.prototype._fire = function (name) {
+    (this._listeners[name] || []).slice().forEach(function (fn) { fn({ type: name }); });
+  };
+
+  // An AudioTrackList: indexed by position among the audio tracks, which is how the shell and
+  // the Brain's manifest count them. AVPlay's own index is private to each track.
+  function trackList() {
+    var list = [];
+    list._listeners = {};
+    list.addEventListener = Emitter.prototype.addEventListener;
+    list.removeEventListener = Emitter.prototype.removeEventListener;
+    list._fire = Emitter.prototype._fire;
+    return list;
+  }
+
+  function parseInfo(raw) {
+    if (raw && typeof raw === "object") return raw;
+    try {
+      return JSON.parse(raw) || {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function AvplayVideo(avplay, element, doc) {
+    var self = this;
+    Emitter.call(this);
+    this._av = avplay;
+    this._element = element;
+    this._doc = doc;
+    this._src = "";
+    // Bumped by load(): events and results of an earlier source never reach the next one.
+    this._gen = 0;
+    // Bumped whenever the native player closes, also when the same source will open again.
+    this._life = 0;
+    this._op = null;
+    this._stale = false;
+    this._teardownTimer = 0;
+    this._fit = "contain";
+    this.style = Object.defineProperty({}, "objectFit", {
+      get: function () { return self._fit; },
+      set: function (value) {
+        self._fit = value === "cover" ? "cover" : "contain";
+        self._pump();
+      }
+    });
+    this.audioTracks = trackList();
+    // AVPlay does not say how much it has buffered.
+    this.buffered = { length: 0 };
+    this._resetNative();
+    this._resetMedia();
+  }
+
+  AvplayVideo.prototype = Object.create(Emitter.prototype);
+  AvplayVideo.prototype.constructor = AvplayVideo;
+
+  Object.defineProperties(AvplayVideo.prototype, {
+    src: {
+      get: function () { return this._src; },
+      set: function (url) { this._src = String(url || ""); }
+    },
+    hidden: {
+      get: function () { return this._element.hidden; },
+      set: function (value) { this._element.hidden = !!value; }
+    },
+    // The viewer's wish. True play may lag behind it, and a source stuck in prepare must still
+    // count as one that should be advancing.
+    paused: { get: function () { return !this._wantPlay; } },
+    currentTime: {
+      // While seeking, where it is going: the next relative seek adds to that.
+      get: function () {
+        if (this._target !== null) return this._target;
+        return this._flight !== null ? this._flight : this._position;
+      },
+      set: function (secs) {
+        if (!isFinite(secs) || !this._loaded || this._failed) return;
+        this.ended = false;
+        this.seeking = true;
+        this._target = Math.max(0, Number(secs));
+        this._pump();
+      }
+    }
+  });
+
+  AvplayVideo.prototype.removeAttribute = function (name) {
+    if (name === "src") this._src = "";
+  };
+
+  AvplayVideo.prototype._resetNative = function () {
+    this._opened = false;
+    this._prepared = false;
+    this._playing = false;
+    // play() has run, so AVPlay is PLAYING or PAUSED and can be suspended.
+    this._started = false;
+    this._suspended = false;
+    this._fitApplied = "";
+    this._proved = false;
+    this._clock = -1;
+    this._tracksRead = false;
+    this._trackTries = 0;
+    this._audioApplied = -1;
+  };
+
+  AvplayVideo.prototype._resetMedia = function () {
+    this._wantPlay = false;
+    this._loaded = false;
+    this._failed = false;
+    this._position = 0;
+    this._target = null;
+    this._flight = null;
+    this._seekRetried = false;
+    this._seekOncePlaying = false;
+    this._audioPick = -1;
+    this.audioTracks.length = 0;
+    this.error = null;
+    this.ended = false;
+    this.seeking = false;
+    this.readyState = 0;
+    this.duration = NaN;
+    this.videoWidth = 0;
+    this.videoHeight = 0;
+  };
+
+  AvplayVideo.prototype.load = function () {
+    this._gen += 1;
+    this._stopTicking();
+    this._stale = this._opened;
+    this._resetMedia();
+    this._loaded = !!this._src;
+    this._pump();
+  };
+
+  AvplayVideo.prototype.play = function () {
+    if (this._loaded && !this._failed && !this._wantPlay) {
+      if (this.ended) this.currentTime = 0;
+      this._wantPlay = true;
+      this._emit("play");
+      this._pump();
+    }
+    return Promise.resolve();
+  };
+
+  AvplayVideo.prototype.pause = function () {
+    if (!this._wantPlay) return;
+    this._wantPlay = false;
+    this._emit("pause");
+    this._pump();
+  };
+
+  // The app went behind another one, or came back: _pump() reads document.hidden.
+  AvplayVideo.prototype.visibilityChanged = function () {
+    this._pump();
+  };
+
+  // Leaves nothing playing, whatever is in flight.
+  AvplayVideo.prototype.destroy = function () {
+    this._gen += 1;
+    this._stopTicking();
+    this._resetMedia();
+    this._dropOp();
+    this._close();
+  };
+
+  // Like a media element's: after the caller is done, in order, and only for this source.
+  AvplayVideo.prototype._emit = function (name) {
+    this._later(function () { this._fire(name); });
+  };
+
+  AvplayVideo.prototype._later = function (fn) {
+    var self = this;
+    var gen = this._gen;
+    setTimeout(function () {
+      if (gen === self._gen) fn.call(self);
+    }, 0);
+  };
+
+  // `expired`: the source itself was fine, only its link did not survive the time away.
+  AvplayVideo.prototype._fail = function (code, expired) {
+    if (this._failed) return;
+    this._failed = true;
+    this._stopTicking();
+    // Free the decoder now. The place stays readable for whoever picks up from here.
+    this._stale = this._opened;
+    this._later(function () {
+      this.error = { code: code, expired: !!expired };
+      this._fire("error");
+    });
+    this._pump();
+  };
+
+  // ---------------- Driving AVPlay ----------------
+
+  AvplayVideo.prototype._pump = function () {
+    if (this._op) {
+      if (this._stale) this._closeSoon();
+      return;
+    }
+    if (this._stale) this._close();
+    if (!this._loaded || this._failed || this.ended) return;
+    if (this._doc.hidden) this._park();
+    else if (!this._opened) this._open();
+    else if (this._suspended) this._restore();
+    else if (this._prepared) {
+      this._applyFit();
+      if (this._target !== null && (this._playing || !this._seekOncePlaying)) this._seek();
+      else {
+        this._applyPlay();
+        this._applyAudio();
+      }
+    }
+  };
+
+  // Runs one asynchronous operation. Its result counts only for the source that asked.
+  AvplayVideo.prototype._run = function (start, done, failed, timeoutMs) {
+    var self = this;
+    var gen = this._gen;
+    var op = this._op = { timer: 0 };
+    function settle(handler) {
+      return function (arg) {
+        if (self._op !== op) return;
+        self._dropOp();
+        if (gen === self._gen && !self._failed) handler.call(self, arg);
+        self._pump();
+      };
+    }
+    op.timer = setTimeout(function () { settle(failed)(TIMED_OUT); }, timeoutMs);
+    try {
+      start(settle(done), settle(failed));
+    } catch (err) {
+      settle(failed)(err);
+    }
+  };
+
+  AvplayVideo.prototype._dropOp = function () {
+    if (this._op) clearTimeout(this._op.timer);
+    this._op = null;
+    clearTimeout(this._teardownTimer);
+    this._teardownTimer = 0;
+  };
+
+  AvplayVideo.prototype._closeSoon = function () {
+    var self = this;
+    if (this._teardownTimer) return;
+    this._teardownTimer = setTimeout(function () {
+      self._dropOp();
+      self._pump();
+    }, TEARDOWN_WAIT_MS);
+  };
+
+  AvplayVideo.prototype._close = function () {
+    this._stale = false;
+    this._life += 1;
+    this._stopTicking();
+    if (!this._opened) return;
+    this._resetNative();
+    try { this._av.stop(); } catch (_) {}
+    try { this._av.close(); } catch (_) {}
+  };
+
+  AvplayVideo.prototype._open = function () {
+    var self = this;
+    this._opened = true;
+    try {
+      this._av.open(this._src);
+      this._av.setListener(this._listener());
+      this._av.setDisplayRect(0, 0, 1920, 1080);
+      this._applyFit();
+    } catch (err) {
+      this._fail(errorCode(err, false));
+      return;
+    }
+    // Captions come from the Brain. Older sets may refuse this here; then nothing listens anyway.
+    try { this._av.setSilentSubtitle(true); } catch (_) {}
+    this._run(function (ok, no) {
+      self._av.prepareAsync(ok, no);
+    }, this._onPrepared, function (err) {
+      this._fail(err === TIMED_OUT ? 2 : errorCode(err, false));
+    }, OPEN_TIMEOUT_MS);
+  };
+
+  AvplayVideo.prototype._onPrepared = function () {
+    var life = this._life;
+    // A listener may still seek or pause on `loadedmetadata`; only then does anything start.
+    this._later(function () {
+      if (life !== this._life || this._failed) return;
+      var ms = 0;
+      try { ms = this._av.getDuration(); } catch (_) {}
+      this.duration = ms > 0 ? ms / 1000 : NaN;
+      if (this.readyState < 1) this.readyState = 1;
+      this._fire("loadedmetadata");
+      if (life !== this._life) return;
+      this._prepared = true;
+      this._pump();
+    });
+  };
+
+  // Behind another app. AVPlay saves a source it has started; any other opens again on return.
+  AvplayVideo.prototype._park = function () {
+    if (!this._opened || this._suspended) return;
+    // So that it also comes back paused.
+    if (!this._wantPlay) this._applyPlay();
+    this._stopTicking();
+    if (this._started) {
+      try {
+        this._av.suspend();
+        this._suspended = true;
+        this._playing = false;
+        return;
+      } catch (_) {}
+    }
+    if (this._target === null && this._position > 0) {
+      this._target = this._position;
+      this.seeking = true;
+    }
+    this._close();
+  };
+
+  AvplayVideo.prototype._restore = function () {
+    var self = this;
+    this._run(function (ok, no) {
+      self._av.restoreAsync(self._src, Math.round(self._position * 1000), false, ok, no);
+    }, function () {
+      this._suspended = false;
+      this._clock = -1;
+      // AVPlay decides what it comes back as; _applyPlay() then holds it to the viewer's wish.
+      try { this._playing = this._av.getState() === "PLAYING"; } catch (_) {}
+      if (this._playing) this._startTicking();
+      if (this._audioPick >= 0) this._audioApplied = -1;
+    }, function () {
+      // Links expire while the app is away. The shell asks the Brain for a new one.
+      this._fail(2, true);
+    }, OPEN_TIMEOUT_MS);
+  };
+
+  AvplayVideo.prototype._seek = function () {
+    var self = this;
+    var target = this._target;
+    var ms = Math.round(target * 1000);
+    if (this.duration > 0) ms = Math.min(ms, Math.round(this.duration * 1000) - SEEK_EDGE_MS);
+    ms = Math.max(SEEK_EDGE_MS, ms);
+    this._target = null;
+    this._flight = target;
+    this._seekOncePlaying = false;
+    this._run(function (ok, no) {
+      self._av.seekTo(ms, ok, no);
+    }, function () {
+      this._flight = null;
+      this._position = target;
+      this._seekSettled();
+    }, function () {
+      this._flight = null;
+      if (!this._proved) {
+        // Resuming. Starting over instead would overwrite the viewer's bookmark, so try once more
+        // with the source running, then give it up.
+        if (this._seekRetried) {
+          this._position = target;
+          return this._fail(4);
+        }
+        this._seekRetried = this._seekOncePlaying = true;
+        if (this._target === null) this._target = target;
+        return;
+      }
+      // It keeps playing where it was, and the clock below says where that is.
+      this._seekSettled();
+    }, SEEK_TIMEOUT_MS);
+  };
+
+  AvplayVideo.prototype._seekSettled = function () {
+    this._clock = -1;
+    if (this._target !== null) return;
+    this.seeking = false;
+    this._emit("seeked");
+  };
+
+  AvplayVideo.prototype._applyPlay = function () {
+    if (this._wantPlay === this._playing) return;
+    if (this._wantPlay) {
+      try {
+        this._av.play();
+      } catch (err) {
+        this._fail(errorCode(err, this._proved));
+        return;
+      }
+      this._playing = this._started = true;
+      this._startTicking();
+      return;
+    }
+    // If the TV refuses, the next tick asks again: sound must not go on behind a paused screen.
+    try {
+      this._av.pause();
+      this._playing = false;
+      this._stopTicking();
+    } catch (_) {}
+  };
+
+  // Fill crops to the edges. Samsung's web documentation lists no such mode, so a TV may refuse it;
+  // the picture then stays letterboxed rather than stretched.
+  AvplayVideo.prototype._applyFit = function () {
+    if (this._fitApplied === this._fit) return;
+    this._fitApplied = this._fit;
+    if (this._fit === "cover") {
+      try {
+        this._av.setDisplayMethod("PLAYER_DISPLAY_MODE_CROPPED_FULL");
+        return;
+      } catch (_) {}
+    }
+    try { this._av.setDisplayMethod("PLAYER_DISPLAY_MODE_LETTER_BOX"); } catch (_) {}
+  };
+
+  AvplayVideo.prototype._listener = function () {
+    var self = this;
+    var gen = this._gen;
+    var life = this._life;
+    function live(fn) {
+      return function (arg) {
+        if (gen === self._gen && life === self._life && !self._failed && !self.ended) fn.call(self, arg);
+      };
+    }
+    return {
+      onbufferingstart: live(function () { this._emit("waiting"); }),
+      onbufferingcomplete: live(function () { this._emit("canplay"); }),
+      onstreamcompleted: live(function () {
+        this.ended = true;
+        this.seeking = false;
+        this._target = this._flight = null;
+        this._wantPlay = false;
+        if (this.duration > 0) this._position = this.duration;
+        this._stopTicking();
+        this._emit("pause");
+        this._emit("ended");
+        // Frees the decoder. Playing or seeking from here opens the source again.
+        this._stale = true;
+        this._pump();
+      }),
+      onerror: live(function (type) {
+        // The seek's own callback decides about that one.
+        if (/SEEK_FAILED/.test(String(type))) return;
+        this._fail(errorCode(type, this._proved));
+      })
+    };
+  };
+
+  // ---------------- Clock, first frame and tracks ----------------
+
+  AvplayVideo.prototype._startTicking = function () {
+    var self = this;
+    if (!this._ticker) this._ticker = setInterval(function () { self._tick(); }, TICK_MS);
+  };
+
+  AvplayVideo.prototype._stopTicking = function () {
+    if (this._ticker) clearInterval(this._ticker);
+    this._ticker = 0;
+  };
+
+  AvplayVideo.prototype._tick = function () {
+    this._pump();
+    if (this._op || !this._playing || this._failed) return;
+    var ms;
+    try { ms = this._av.getCurrentTime(); } catch (_) { return; }
+    if (!this._tracksRead) this._readTracks();
+    if (this._failed) return;
+    var step = this._clock < 0 ? 0 : ms - this._clock;
+    this._clock = ms;
+    if (!this._proved) {
+      // Prepared, or even playing, does not yet mean a picture: only a clock that runs does. A
+      // jump is AVPlay reaching the start position.
+      if (!this._tracksRead || step <= 0 || step > 8 * TICK_MS) return;
+      this._proved = true;
+      this._position = ms / 1000;
+      this.readyState = 4;
+      this.videoWidth = this._size.width;
+      this.videoHeight = this._size.height;
+      this._fire("playing");
+      this.audioTracks._fire("addtrack");
+      return;
+    }
+    if (this.seeking) return;
+    this._position = ms / 1000;
+    this._fire("timeupdate");
+  };
+
+  // AVPlay lists tracks only once it plays. Fails the source when it has sound and none of it can
+  // be decoded: AVPlay itself would play on in silence.
+  AvplayVideo.prototype._readTracks = function () {
+    var found = [];
+    var current = -1;
+    try { found = this._av.getTotalTrackInfo() || []; } catch (_) {}
+    if (!found.length && ++this._trackTries < TRACK_TRIES) return;
+    try {
+      (this._av.getCurrentStreamInfo() || []).forEach(function (stream) {
+        if (stream.type === "AUDIO") current = Number(stream.index);
+      });
+    } catch (_) {}
+    this._tracksRead = true;
+    // Nothing but a clock to go by: call it the plain 16:9 picture it most likely is.
+    var size = found.length ? { width: 0, height: 0 } : { width: 1920, height: 1080 };
+    var audio = [];
+    for (var i = 0; i < found.length; i++) {
+      if (!found[i] || !(Number(found[i].index) >= 0)) continue;
+      var info = parseInfo(found[i].extra_info);
+      if (found[i].type === "VIDEO") {
+        size = { width: parseInt(info.Width, 10) || 1920, height: parseInt(info.Height, 10) || 1080 };
+      } else if (found[i].type === "AUDIO") {
+        audio.push({ native: Number(found[i].index), language: String(info.language || ""), decodable: !UNDECODABLE.test(String(info.fourCC || "")) });
+      }
+    }
+    this._size = size;
+    this.audioTracks.length = 0;
+    var firstDecodable = -1;
+    for (var j = 0; j < audio.length; j++) {
+      this.audioTracks.push(this._audioTrack(j, audio[j]));
+      if (audio[j].native === current) this._audioApplied = j;
+      if (firstDecodable < 0 && audio[j].decodable) firstDecodable = j;
+    }
+    if (!audio.length) return;
+    if (firstDecodable < 0) return this._fail(3);
+    if (this._audioApplied < 0) this._audioApplied = 0;
+    if (this._audioPick < 0 && !audio[this._audioApplied].decodable) this._audioPick = firstDecodable;
+    this._applyAudio();
+  };
+
+  AvplayVideo.prototype._audioTrack = function (position, info) {
+    var self = this;
+    return Object.defineProperty({
+      language: info.language, label: "", kind: "", native: info.native, decodable: info.decodable
+    }, "enabled", {
+      enumerable: true,
+      // A pick made while paused counts at once; AVPlay takes it when playback continues.
+      get: function () { return (self._audioPick >= 0 ? self._audioPick : self._audioApplied) === position; },
+      // Only one track plays, so turning one off is what turning on another does.
+      set: function (on) {
+        if (!on || !info.decodable) return;
+        self._audioPick = position;
+        if (!self._op) self._applyAudio();
+      }
+    });
+  };
+
+  AvplayVideo.prototype._applyAudio = function () {
+    var pick = this._audioPick;
+    if (pick < 0 || pick === this._audioApplied || !this._playing || !this.audioTracks[pick]) return;
+    try {
+      this._av.setSelectTrack("AUDIO", this.audioTracks[pick].native);
+      this._audioApplied = pick;
+    } catch (_) {
+      // Whatever plays, plays on; the track menu shows it again.
+      this._audioPick = -1;
+      this._later(function () { this.audioTracks._fire("addtrack"); });
+    }
+  };
+
+  root.VelvetAvplayVideo = AvplayVideo;
+  if (typeof module !== "undefined" && module.exports) module.exports = AvplayVideo;
+})(typeof globalThis !== "undefined" ? globalThis : this);

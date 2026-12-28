@@ -890,6 +890,9 @@
       if (state.player) state.player.reportOutcome("decoder_error");
       return sourceFailed("decode") || tryNextFallback(info ? info.pos : 0);
     }
+    // Back from another app to a link that lapsed: the same source, from a new link, once the
+    // viewer wants it to play.
+    if (info && info.expired) return enterRecoveryHold(state.lanUp === false ? "A" : "", info);
     // Code 2 (network) or code 4 (ambiguous load/src): diagnose TV/Brain/WAN first
     // before burning backups or poisoning decoder_fails.
     if (state.lanUp === false) {

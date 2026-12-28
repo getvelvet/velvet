@@ -1103,6 +1103,70 @@ def check_focus_lamp_parity() -> None:
     print("  [ok] Focus & lamp parity: Quiet Champagne (#E9DABB) locked across Zig TV, webOS, Web Remote, Site, and Android")
 
 
+# Samsung's remote: registered key name -> the code it sends.
+TIZEN_KEY_CODES = {
+    "MediaPlayPause": 10252, "MediaPlay": 415, "MediaPause": 19, "MediaStop": 413,
+    "MediaRewind": 412, "MediaFastForward": 417, "MediaTrackPrevious": 10232, "MediaTrackNext": 10233, "Info": 457,
+} | {str(digit): 48 + digit for digit in range(10)}
+
+
+def check_web_tv_platforms() -> None:
+    """LG and Samsung share one shell: what it asks of a platform, both must answer."""
+    app_js = (ROOT / "client-tv/web-shell/js/app.js").read_text(encoding="utf-8")
+    abi_zig = (ROOT / "client-tv/engine/src/web/abi.zig").read_text(encoding="utf-8")
+    scripts = {name: (ROOT / f"client-tv/{name}/js/platform.js").read_text(encoding="utf-8") for name in ("webos", "tizen")}
+    used = set(re.findall(r"\bPlatform\.(\w+)", app_js))
+    for name, source in scripts.items():
+        exported = re.search(r"var exported = \{(.*?)\n  \};", source, re.S)
+        members = set(re.findall(r"^    (\w+):", exported.group(1), re.M)) if exported else set()
+        if missing := used - members:
+            raise AssertionError(f"client-tv/{name}/js/platform.js lacks {sorted(missing)}, which web-shell/js/app.js uses")
+        flag = extract_one(source, r"coreFlag: (\d+)", f"{name} coreFlag")
+        if f"if ((flags & {flag}) != 0) self.state.web_platform = .{name};" not in abi_zig:
+            raise AssertionError(f"{name} core flag {flag} does not match client-tv/engine/src/web/abi.zig")
+
+    tizen = scripts["tizen"]
+    keys = re.search(r"var KEYS = \[(.*?)\];", tizen, re.S)
+    key_map = {int(a): int(b) for a, b in re.findall(r"^    (\d+): (\d+)", tizen, re.M)}
+    names = re.findall(r'"(\w+)"', keys.group(1)) if keys else []
+    if set(names) != set(TIZEN_KEY_CODES):
+        raise AssertionError(f"Tizen registers {sorted(set(names) ^ set(TIZEN_KEY_CODES))} differently than the shell handles")
+    for key in names:
+        code = key_map.get(TIZEN_KEY_CODES[key], TIZEN_KEY_CODES[key])
+        if not (48 <= code <= 57 or f"kc === {code}" in app_js):
+            raise AssertionError(f"Tizen claims {key} from the TV, but web-shell/js/app.js ignores key code {code}")
+    if key_map.get(10009) != 461:
+        raise AssertionError("Samsung's Back (10009) must reach the shell as 461")
+
+    ns = {"w": "http://www.w3.org/ns/widgets", "t": "http://tizen.org/ns/widgets"}
+    widget = ET.parse(ROOT / "client-tv/tizen/config.xml").getroot()
+    app = widget.find("t:application", ns)
+    setting = widget.find("t:setting", ns)
+    access = widget.find("w:access", ns)
+    checks = {
+        # An installed app updates only under the same ID.
+        "app id": app.get("id") == "getvelvet0.Velvet" and app.get("package") == "getvelvet0",
+        "required_version": app.get("required_version") == "5.5",
+        "TV profile": widget.find("t:profile", ns).get("name") == "tv-samsung",
+        "hwkey-event (Back reaches the page)": setting.get("hwkey-event") == "enable",
+        "access origin (the Brain's address is the user's own)": access.get("origin") == "*" and access.get("subdomains") == "true",
+    }
+    if failed := [name for name, ok in checks.items() if not ok]:
+        raise AssertionError(f"Tizen config.xml: {', '.join(failed)}")
+    privileges = {p.get("name") for p in widget.findall("t:privilege", ns)}
+    needed = {"http://tizen.org/privilege/internet"}
+    for api, privilege in {
+        "tvinputdevice.": "http://tizen.org/privilege/tv.inputdevice",
+        "w.productinfo.": "http://developer.samsung.com/privilege/productinfo",
+        "w.network.": "http://developer.samsung.com/privilege/network.public",
+    }.items():
+        if api in tizen:
+            needed.add(privilege)
+    if privileges != needed:
+        raise AssertionError(f"Tizen config.xml privileges differ from the APIs platform.js calls: {sorted(privileges ^ needed)}")
+    print("  [ok] Web TV platforms: contract members, core flags, remote keys, and Tizen config.xml agree")
+
+
 def check_claude_denies() -> None:
     # `.claude/settings.json` Read() denies are a case-sensitive agent guardrail that
     # complements, not replaces, the case-insensitive tracked-file gate in
@@ -1506,6 +1570,7 @@ def main() -> int:
     check_jni_parity([pathlib.Path(p) for p in args.so])
     check_claude_denies()
     check_focus_lamp_parity()
+    check_web_tv_platforms()
     check_enum_parity()
     check_caption_enum_parity()
     check_art_container_parity()

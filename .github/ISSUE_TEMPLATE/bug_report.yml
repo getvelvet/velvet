@@ -19,6 +19,7 @@ body:
         - Media servers (Jellyfin / Plex / WebDAV) & Local Libraries
         - Android TV / Fire TV client (`client-tv/android` + `client-tv/engine`)
         - LG webOS client (`client-tv/webos`)
+        - Samsung Tizen client (`client-tv/tizen`)
         - Web Remote & Watch Here (`web-remote/`)
         - Provider plugins / Stremio addons (`velvet-plugins` / `plugins/`)
         - Stream ranker (`velvet-ranker`)

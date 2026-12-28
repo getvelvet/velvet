@@ -43,6 +43,7 @@ Release assets (stable names, so `releases/latest/download/<asset>` always works
 | `velvet-plugins.tar.gz` | The three core catalog and metadata components on their own |
 | `velvet-tv.apk` | Android TV / Fire TV client, `armeabi-v7a` + `arm64-v8a` |
 | `velvet-webos.ipk` | LG webOS TV client |
+| `velvet-tizen-unsigned.wgt` | Samsung Tizen TV client (beta). Unsigned: it installs only after the owner signs it for their TV |
 | `THIRD_PARTY_NOTICES.md` | Third-party attributions and licenses |
 | `SHA256SUMS.txt` | Checksums for every asset above |
 
@@ -477,6 +478,12 @@ ignore launch-intent extras (`am start … --es brain_url`); those work only on 
 
 ```text
 bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <tv-ip> [--key PATH]
+```
+
+**Samsung Tizen TV (Beta, 2020 and newer).** The TV accepts only packages signed with a Samsung certificate that lists its own device ID, so the user has to create one first in Samsung's Certificate Manager; an agent cannot do that step for them. With the certificate profile, Developer Mode, and the release asset `velvet-tizen-unsigned.wgt` in place, run this from a Velvet checkout ([full guide](../client-tv/tizen/README.md)):
+
+```text
+bash scripts/sideload-tizen.sh --wgt velvet-tizen-unsigned.wgt --profile <certificate-profile> --tv <tv-ip>
 ```
 
 ### `import`

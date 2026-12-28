@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<widget xmlns="http://www.w3.org/ns/widgets" xmlns:tizen="http://tizen.org/ns/widgets" id="https://getvelvet.tv/tizen" version="0.1.0" viewmodes="maximized">
+  <name>Velvet</name>
+  <author href="https://getvelvet.tv">Velvet</author>
+  <description>Cinema client for your own Velvet Brain.</description>
+  <license href="https://www.gnu.org/licenses/agpl-3.0.txt">AGPL-3.0-only</license>
+  <content src="index.html"/>
+  <icon src="icon.png"/>
+  <!-- The Brain's address is the user's own, so it cannot be listed here. -->
+  <access origin="*" subdomains="true"/>
+  <feature name="http://tizen.org/feature/screen.size.normal.1080.1920"/>
+  <tizen:application id="getvelvet0.Velvet" package="getvelvet0" required_version="5.5"/>
+  <tizen:profile name="tv-samsung"/>
+  <tizen:privilege name="http://tizen.org/privilege/internet"/>
+  <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
+  <tizen:privilege name="http://developer.samsung.com/privilege/productinfo"/>
+  <tizen:privilege name="http://developer.samsung.com/privilege/network.public"/>
+  <tizen:setting screen-orientation="landscape" context-menu="enable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
+</widget>

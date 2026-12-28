@@ -281,6 +281,7 @@
       var legacyOutcome = errCode === 3 ? "decoder_error" : (errCode === 2 ? "network_error" : null);
       if (typeof self.onPlaybackError === "function" && self.onPlaybackError({
         code: errCode,
+        expired: !!(v.error && v.error.expired),
         outcome: legacyOutcome,
         pos: pos,
         bufferedAhead: bufferedAhead,
