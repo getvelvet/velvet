@@ -703,26 +703,19 @@ async fn diagnostics(
     let slots = futures::future::join_all(inputs.into_iter().map(|(spec, configured)| {
         let state = &state;
         async move {
-            let (status, account) = if !configured {
-                (ProviderStatus::Missing, None)
+            let status = if !configured {
+                ProviderStatus::Missing
+            } else if allow_probe {
+                let probe = state.poll_account(spec.name, spec.role == "debrid", true);
+                match tokio::time::timeout(std::time::Duration::from_secs(7), probe).await {
+                    Ok(Some(r)) => r.status,
+                    _ => state
+                        .health
+                        .last_probe(spec.name)
+                        .unwrap_or(ProviderStatus::Unreachable),
+                }
             } else {
-                let mut status = ProviderStatus::Unchecked;
-                let mut account = None;
-                if allow_probe {
-                    let probe = state.poll_account(spec.name, spec.role == "debrid", true);
-                    match tokio::time::timeout(std::time::Duration::from_secs(7), probe).await {
-                        Ok(Some(r)) => {
-                            status = r.status;
-                            account = r.account;
-                        }
-                        Ok(None) => {}
-                        Err(_) => status = ProviderStatus::Unreachable,
-                    }
-                }
-                if !guardian_locked && spec.name == "trakt" && account.is_none() {
-                    account = state.cached_trakt_account();
-                }
-                (status, account)
+                ProviderStatus::Unchecked
             };
             let (mut health, subscription) = state.health.snapshot(spec.name);
             if guardian_locked
@@ -741,7 +734,8 @@ async fn diagnostics(
                 label: spec.label.into(),
                 role: spec.role.into(),
                 status,
-                account: if guardian_locked { None } else { account },
+                // Account identity belongs only in authenticated setup.
+                account: None,
             }
         }
     }));
@@ -2252,7 +2246,7 @@ mod tests {
             "guardian-locked diagnostics?probe=1 must skip live addon probes"
         );
 
-        // Unlocked caller via Guardian grant sees Trakt account and can run probes.
+        // An unlock allows probes without exposing identity.
         let grant = state.pin_auth.issue_unlock_token("household").unwrap();
         let mut granted_headers = HeaderMap::new();
         granted_headers.insert(
@@ -2267,17 +2261,9 @@ mod tests {
         .await
         .map_err(|e| e.status())
         .unwrap();
-        assert_eq!(
-            unlocked
-                .slots
-                .iter()
-                .find(|s| s.slot == "trakt")
-                .and_then(|s| s.account.as_ref())
-                .map(|a| a.username.as_str()),
-            Some("privateuser")
-        );
+        assert!(unlocked.slots.iter().all(|s| s.account.is_none()));
 
-        // Privileged caller (setup/admin token) also sees account and runs probes normally.
+        // Privileged diagnostics can probe without returning identity.
         let mut priv_headers = HeaderMap::new();
         let setup_tok = state.mint_setup_token().unwrap().token;
         priv_headers.insert(
@@ -2298,15 +2284,12 @@ mod tests {
             .find(|s| s.slot == "trakt")
             .unwrap();
         assert_eq!(priv_trakt.status, ProviderStatus::Ok);
-        assert_eq!(
-            priv_trakt.account.as_ref().map(|a| a.username.as_str()),
-            Some("privateuser")
-        );
+        assert!(priv_trakt.account.is_none());
         assert_eq!(trakt_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(privileged_probe.addons[0].status, ProviderStatus::Ok);
         assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 2);
 
-        // Non-Guardian users retain normal diagnostics account display with empty headers.
+        // Open diagnostics also omit identity.
         state.db.clear_profile_pin("household").await.unwrap();
         let Json(open_report) = diagnostics(
             State(state.clone()),
@@ -2316,15 +2299,7 @@ mod tests {
         .await
         .map_err(|e| e.status())
         .unwrap();
-        assert_eq!(
-            open_report
-                .slots
-                .iter()
-                .find(|s| s.slot == "trakt")
-                .and_then(|s| s.account.as_ref())
-                .map(|a| a.username.as_str()),
-            Some("privateuser")
-        );
+        assert!(open_report.slots.iter().all(|s| s.account.is_none()));
 
         trakt_server.abort();
     }

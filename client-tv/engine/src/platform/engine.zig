@@ -331,6 +331,7 @@ pub const VelvetEngine = struct {
 
     pub fn setServiceStatusJson(self: *VelvetEngine, json: []const u8) void {
         self.mutableState().setServiceStatusJson(json);
+        self.frame_status |= 1;
     }
 
     pub fn setBrainUpdateJson(self: *VelvetEngine, json: []const u8) void {

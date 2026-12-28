@@ -2391,7 +2391,7 @@ paths:
           $ref: "#/components/responses/Error"
           description: >-
             `PLAYING_ELSEWHERE` (with `owner_device`, `owner_name`), `IDEMPOTENCY_CONFLICT`, `ADDON_NOT_READY`,
-            `ADDON_P2P_REFUSED` or `profile_changed`.
+            `ADDON_P2P_REFUSED`, `PROVIDER_CHANGED`, `SOURCE_UNCACHED` or `profile_changed`.
         "410": {$ref: "#/components/responses/Error", description: "`PLAYBACK_EXPIRED`."}
         "415": {$ref: "#/components/responses/BadRequest"}
         "422": {$ref: "#/components/responses/BadRequest"}
@@ -2404,7 +2404,7 @@ paths:
         "503":
           $ref: "#/components/responses/ApiOrWatchError"
           description: >-
-            `MISSING_DEBRID_KEY` or `ADDON_PLAYBACK_BUSY`. No `code` when a concurrent start with the same key failed
+            `MISSING_DEBRID_KEY`, `RESOLVE_BUSY` or `ADDON_PLAYBACK_BUSY`. No `code` when a concurrent start with the same key failed
             (`Retry-After: 1`).
 
   /api/v1/watch/{sid}:

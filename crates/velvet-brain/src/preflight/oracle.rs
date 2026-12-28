@@ -485,7 +485,16 @@ pub(crate) async fn check_cached_for(
     if generation != state.plugins.provider_generation() {
         return Ok(CacheCheckReport::default());
     }
-    if denied {
+    finish_checks(cached, failures, denied, &originals)
+}
+
+fn finish_checks(
+    cached: HashMap<String, String>,
+    failures: Vec<velvet_proto::ProviderIssue>,
+    denied: bool,
+    originals: &HashMap<String, String>,
+) -> Result<CacheCheckReport, SpeculativeDebridDenied> {
+    if denied && cached.is_empty() {
         return Err(SpeculativeDebridDenied);
     }
     Ok(CacheCheckReport {
@@ -495,6 +504,26 @@ pub(crate) async fn check_cached_for(
             .filter_map(|(hash, provider)| Some((originals.get(&hash)?.clone(), provider)))
             .collect(),
     })
+}
+
+#[test]
+fn a_shed_background_check_preserves_usable_sibling_hits() {
+    let failures = vec![velvet_proto::ProviderIssue {
+        provider: "torbox".into(),
+        reason: "check_incomplete".into(),
+        retry_after_secs: None,
+    }];
+    let originals = HashMap::from([("abc".into(), "ABC".into())]);
+    assert!(finish_checks(HashMap::new(), failures.clone(), true, &originals).is_err());
+    let report = finish_checks(
+        HashMap::from([("abc".into(), "premiumize".into())]),
+        failures,
+        true,
+        &originals,
+    )
+    .unwrap();
+    assert_eq!(report.cached["ABC"], "premiumize");
+    assert_eq!(report.failures[0].reason, "check_incomplete");
 }
 
 /// Start a detached account refresh tick for every provider that offers
@@ -580,7 +609,7 @@ async fn check_provider(
         }
         let check = state
             .plugins
-            .check_debrid_cache_until(Some(&scope), batch, deadline - started)
+            .check_debrid_cache_until(Some(&scope), batch, deadline)
             .await;
         let used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
         if generation != state.plugins.provider_generation() {
@@ -642,7 +671,9 @@ async fn check_provider(
                     .unwrap_or(Duration::from_secs(30));
                 state.preflight.budget.penalize(id, wait);
                 result.retry = Some(wait.as_secs());
-                result.failure = Some("rate_limited");
+                if !meter.monthly_limit {
+                    result.failure = Some("rate_limited");
+                }
             }
         }
         // Unused prepaid requests go back to this provider's bucket.
@@ -657,16 +688,21 @@ async fn check_provider(
         if result.failure.is_some() {
             break;
         }
+        if check.meters.iter().any(|(_, meter)| meter.unavailable) {
+            break;
+        }
         if batches.peek().is_some() {
             if started.elapsed() >= SLOW && playable {
                 result.failure = Some("slow");
                 break;
             }
-            if check.outcomes.iter().all(|(_, answers)| {
-                answers
-                    .as_ref()
-                    .is_ok_and(|a| a.iter().all(|v| matches!(v, CacheAnswer::Unknown)))
-            }) {
+            if provider != "realdebrid"
+                && check.outcomes.iter().all(|(_, answers)| {
+                    answers
+                        .as_ref()
+                        .is_ok_and(|a| a.iter().all(|v| matches!(v, CacheAnswer::Unknown)))
+                })
+            {
                 result.failure = Some("check_incomplete");
                 break;
             }

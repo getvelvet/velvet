@@ -119,11 +119,13 @@ pub enum FetchFailure {
 }
 
 pub trait HealthObserver: Send + Sync + std::fmt::Debug {
+    fn revision(&self, id: &str) -> u64;
     fn public_response(&self);
     fn completed(
         &self,
         id: &str,
         generation: u64,
+        revision: u64,
         meter: MeterSnapshot,
         elapsed: Duration,
         public: bool,
@@ -135,8 +137,10 @@ pub trait HealthObserver: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default)]
 pub struct CallMeter {
     pub(crate) cache_check: std::sync::atomic::AtomicBool,
-    pub(crate) observer: std::sync::OnceLock<(Arc<dyn HealthObserver>, u64)>,
+    pub(crate) observer: std::sync::OnceLock<(Arc<dyn HealthObserver>, u64, u64)>,
+    unavailable: std::sync::atomic::AtomicBool,
     failure: std::sync::Mutex<Option<FetchFailure>>,
+    guest: std::sync::OnceLock<DebridFailure>,
     status: AtomicU32,
     started: std::sync::OnceLock<tokio::time::Instant>,
     requests: AtomicU32,
@@ -161,13 +165,76 @@ fn cache_check_observes_invalid_body_even_when_guest_answers_unknown() {
     let meter = CallMeter::default();
     meter.cache_check.store(true, Ordering::Relaxed);
     meter.dispatched_untagged();
-    meter.body(200, br#"{"result":[]}"#, false);
+    meter.body(200, br#"{"result":[]}"#, false, false);
     assert_eq!(meter.snapshot().failure, None);
-    meter.body(200, b"<html>", false);
+    meter.body(200, b"<html>", false, false);
     assert_eq!(meter.snapshot().failure, Some(FetchFailure::Malformed));
     meter.observe(429, &[("retry-after".into(), "72".into())]);
     assert_eq!(meter.snapshot().retry_after, Some(Duration::from_secs(72)));
     assert_eq!(meter.snapshot().requests, 1);
+}
+
+#[test]
+fn disabled_rd_endpoint_is_not_an_auth_failure_and_redirects_cannot_supply_cache_truth() {
+    let rd = CallMeter::default();
+    rd.cache_check.store(true, Ordering::Relaxed);
+    rd.observe(403, &[]);
+    rd.body(
+        403,
+        br#"{"error":"disabled_endpoint","error_code":37}"#,
+        true,
+        true,
+    );
+    assert!(rd.snapshot().unavailable);
+    assert_eq!(rd.snapshot().failure, None);
+
+    for status in [302, 401, 402, 403, 500] {
+        let check = CallMeter::default();
+        check.cache_check.store(true, Ordering::Relaxed);
+        check.observe(status, &[]);
+        check.body(status, br#"{"error":"bad_token"}"#, true, true);
+        assert_eq!(check.snapshot().failure, Some(FetchFailure::Http(status)));
+        assert!(!check.snapshot().unavailable);
+    }
+    let anilist = CallMeter::default();
+    for status in [404, 410, 200] {
+        anilist.observe(status, &[]);
+        assert_eq!(anilist.snapshot().failure, None);
+    }
+}
+
+#[test]
+fn a_guest_rejection_replaces_an_http_success_before_publication() {
+    #[derive(Default, Debug)]
+    struct Samples(std::sync::Mutex<Vec<MeterSnapshot>>);
+    impl HealthObserver for Samples {
+        fn revision(&self, _: &str) -> u64 {
+            1
+        }
+        fn public_response(&self) {}
+        fn completed(&self, _: &str, _: u64, _: u64, sample: MeterSnapshot, _: Duration, _: bool) {
+            self.0.lock().unwrap().push(sample);
+        }
+    }
+    let samples = Arc::new(Samples::default());
+    for err in [
+        DebridFailure::AuthFailed,
+        DebridFailure::RateLimited {
+            retry_after: Some(Duration::from_secs(18)),
+        },
+    ] {
+        let meter = CallMeter::default();
+        meter.observer.set((samples.clone(), 1, 1)).unwrap();
+        meter.dispatched_untagged();
+        meter.observe(200, &[]);
+        meter.guest_failure(&err);
+        meter.finish("torbox", true);
+    }
+    let seen = samples.0.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].failure, Some(FetchFailure::Http(401)));
+    assert!(seen[1].rate_limited);
+    assert_eq!(seen[1].retry_after, Some(Duration::from_secs(18)));
 }
 
 impl CallMeter {
@@ -178,12 +245,44 @@ impl CallMeter {
         self.failure.lock().unwrap().get_or_insert(reason);
     }
     pub(crate) fn finish(&self, id: &str, public: bool) {
-        if let Some((observer, generation)) = self.observer.get() {
+        if let Some((observer, generation, revision)) = self.observer.get() {
             let elapsed = self.started.get().map(|t| t.elapsed()).unwrap_or_default();
-            observer.completed(id, *generation, self.snapshot(), elapsed, public);
+            let mut sample = self.snapshot();
+            // Preserve the transport meter for cache and playback decisions.
+            // Fold guest evidence only into the single passive health sample.
+            match self.guest.get() {
+                Some(DebridFailure::AuthFailed) => sample.failure = Some(FetchFailure::Http(401)),
+                Some(DebridFailure::RateLimited { retry_after }) => {
+                    sample.rate_limited = true;
+                    sample.retry_after = sample.retry_after.or(*retry_after);
+                }
+                Some(DebridFailure::Upstream(_) | DebridFailure::Host(_))
+                    if sample.failure.is_none() =>
+                {
+                    sample.failure = Some(FetchFailure::Malformed);
+                }
+                _ => {}
+            }
+            observer.completed(id, *generation, *revision, sample, elapsed, public);
         }
     }
-    pub(crate) fn body(&self, status: u16, body: &[u8], json: bool) {
+    pub(crate) fn guest_failure(&self, error: &DebridFailure) {
+        let _ = self.guest.set(error.clone());
+    }
+
+    pub(crate) fn body(&self, status: u16, body: &[u8], json: bool, rd_availability: bool) {
+        // The transport observes headers before the body. Only this removed
+        // endpoint can turn a cache-check 403 into a capability miss.
+        if self.cache_check.load(Ordering::Relaxed) && status == 403 {
+            if rd_availability
+                && serde_json::from_slice::<serde_json::Value>(body)
+                    .is_ok_and(|v| v["error_code"] == 37 || v["error"] == "disabled_endpoint")
+            {
+                self.unavailable.store(true, Ordering::Relaxed);
+            } else {
+                self.fail(FetchFailure::Http(status));
+            }
+        }
         if (json || self.cache_check.load(Ordering::Relaxed))
             && (200..=299).contains(&status)
             && (!matches!(
@@ -204,7 +303,11 @@ impl CallMeter {
     /// (whose delta-seconds wait is kept, the longest one winning).
     pub(crate) fn observe(&self, status: u16, headers: &[(String, String)]) {
         self.status.store(status as u32, Ordering::Relaxed);
-        if status >= 400 {
+        let cache = self.cache_check.load(Ordering::Relaxed);
+        if matches!(status, 401 | 402 | 429 | 500..=599)
+            || (!cache && status == 403)
+            || (cache && !(200..300).contains(&status) && !matches!(status, 403 | 404 | 410))
+        {
             self.fail(FetchFailure::Http(status));
         }
         if !matches!(status, 429 | 503) {
@@ -277,6 +380,7 @@ impl CallMeter {
 
     pub fn snapshot(&self) -> MeterSnapshot {
         MeterSnapshot {
+            unavailable: self.unavailable.load(Ordering::Relaxed),
             failure: *self.failure.lock().unwrap(),
             status: self.status.load(Ordering::Relaxed) as u16,
             requests: self.requests.load(Ordering::Relaxed),
@@ -296,6 +400,8 @@ impl CallMeter {
 /// `304 Not Modified` answers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MeterSnapshot {
+    /// The provider explicitly disabled this cache endpoint.
+    pub unavailable: bool,
     pub failure: Option<FetchFailure>,
     pub status: u16,
     pub requests: u32,
@@ -317,6 +423,7 @@ pub struct MeterSnapshot {
 impl MeterSnapshot {
     /// Add another call's counts (a resolve that tried several providers).
     pub fn absorb(&mut self, other: &MeterSnapshot) {
+        self.unavailable |= other.unavailable;
         self.failure = self.failure.or(other.failure);
         self.status = self.status.max(other.status);
         self.requests += other.requests;
@@ -811,6 +918,8 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         resp.status,
         &resp.body,
         op == op_index(h2::OpTag::CacheCheck),
+        slot == Some("realdebrid")
+            && url_path.starts_with("/rest/1.0/torrents/instantAvailability/"),
     );
     let created_by = (200..300).contains(&resp.status) && method == "POST";
     let creating = slot.and_then(|slot| {

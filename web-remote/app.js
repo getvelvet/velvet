@@ -1158,7 +1158,7 @@
 
   // Only attach a viewer to personal Brain routes. Setup, artwork, provider URLs
   // and an already-issued Watch Here lease must never inherit a new room.
-  const PERSONAL_PATH = /^\/api\/v1\/(?:home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
+  const PERSONAL_PATH = /^\/api\/v1\/(?:system\/status|diagnostics|home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
   const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|diagnostics|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/(?:audience|profile))?(?:\?|$)/;
   const SETUP_PIN_RETRY_PATH = /^\/api\/v1\/(?:setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/profile)?(?:\?|$)/;
 
@@ -20055,7 +20055,30 @@
     seasonData = null;
   }
 
+  function clearDiagnostics() {
+    diagnosticsReqId += 1;
+    diagnosticsData = null;
+    lanTelemetryData = null;
+    seasonData = null;
+    diagnosticsProbed = false;
+    $("diag-loading").hidden = true;
+    if (diagnosticsProbing) {
+      diagnosticsProbing = false;
+      const probeBtn = $("diag-probe");
+      if (probeBtn) {
+        probeBtn.disabled = false;
+        probeBtn.removeAttribute("aria-busy");
+      }
+      setText($("diag-probe-label"), "Run live provider checks");
+    }
+    $("diag-content")?.replaceChildren();
+    $("diag-copy").disabled = true;
+    $("tab-diag-badge").hidden = true;
+    renderInlineAlert($("diag-error"), null);
+  }
+
   function clearPersonalViews(keepShare) {
+    clearDiagnostics();
     cancelReturnToRemote();
     hideToast();
     hideThrow();
@@ -20081,7 +20104,6 @@
     radar.writing = null;
     radar.dirty = false;
     if (setupSheet.open && activeSetupTab === "diagnostics") {
-      renderDiagnostics();
       loadDiagnostics();
     }
     playbackPrefs = profiles.id === "household" ? readCachedPlaybackPrefs() : { ...DEFAULT_PLAYBACK_PREFS };
@@ -20399,19 +20421,7 @@
     resetSourceForms();
     setupStatusReqId += 1;
     setupStatus = null;
-    diagnosticsReqId += 1;
-    diagnosticsData = null;
-    diagnosticsProbed = false;
-    if (diagnosticsProbing) {
-      diagnosticsProbing = false;
-      const probeBtn = $("diag-probe");
-      if (probeBtn) {
-        probeBtn.disabled = false;
-        probeBtn.removeAttribute("aria-busy");
-      }
-      setText($("diag-probe-label"), "Run live provider checks");
-    }
-    $("diag-content")?.replaceChildren();
+    clearDiagnostics();
     if (setupSheet?.open) {
       renderInlineAlert($("setup-error"), null);
       renderInlineAlert($("diag-error"), null);

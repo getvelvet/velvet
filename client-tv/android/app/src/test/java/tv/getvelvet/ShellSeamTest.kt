@@ -3625,10 +3625,21 @@ class ShellSeamTest {
 
     @Test
     fun speculativeResolveFailureAfterConfirmationRetriesNormally() {
+        assertPreparedRetry(MockResponse().setResponseCode(500))
+    }
+
+    @Test
+    fun attachedDegradedPrepareRetriesInteractively() {
+        assertPreparedRetry(json("""{"candidates":[],"degraded_providers":[{"provider":"torbox","reason":"timeout"}]}"""))
+        assertEquals("1", prefetchHeaders.filter { it.first == "POST /api/v1/streams/resolve" }.first().second)
+        assertNull(prefetchHeaders.last { it.first == "POST /api/v1/streams/resolve" }.second)
+    }
+
+    private fun assertPreparedRetry(reply: MockResponse) {
         val release = CountDownLatch(1)
         resolveReply = {
             release.await(5, TimeUnit.SECONDS)
-            MockResponse().setResponseCode(500)
+            reply
         }
         try {
             openCue()

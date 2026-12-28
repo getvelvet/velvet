@@ -144,6 +144,7 @@ class MainActivity :
     }
 
     private fun fetchServices() {
+        if (brain.viewer == null) return
         val now = SystemClock.elapsedRealtime()
         if (serviceCheckedAt?.let { now - it < 60_000 } == true) return
         serviceCheckedAt = now
@@ -151,6 +152,7 @@ class MainActivity :
         brain.fetchServiceStatus { raw ->
             if (generation != serviceGeneration || isDestroyed) return@fetchServiceStatus
             serviceStatusJson = BrainUpdateCheck.engineJson(raw)
+            if (serviceStatusJson.isBlank()) serviceCheckedAt = null
             engine?.setServiceStatusJson(serviceStatusJson)
         }
     }
@@ -4520,11 +4522,14 @@ class MainActivity :
                 preparePlayCall = null
                 prepareInFlightKey = null
                 val attach = pendingPreparedAttach
+                val retry = retryPreparedResolve
                 pendingPreparedAttach = null
                 retryPreparedResolve = null
-                if (attach != null) {
+                if (ServiceNotices.incomplete(resolved.json)) {
+                    retry?.invoke()
+                } else if (attach != null) {
                     attach(resolveId, ctx, resolved)
-                } else if (!resolved.json.has("resolve_status") && !resolved.json.has("degraded_providers")) {
+                } else {
                     preparedPlay = PreparedPlay(key, resolveId, ctx, resolved, SystemClock.elapsedRealtime())
                     resolved.json.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)?.let { top ->
                         playback.prefetchCapsuleAsync(top.str("info_hash"), top.intOrNull("file_idx"), brain.viewer)
@@ -4709,6 +4714,7 @@ class MainActivity :
         startFromBeginning: Boolean = false,
     ) {
         val response = resolved.json
+        val engineJson = ServiceNotices.pickerJson(resolved.engineJson, streamId)
         val protectedBookmarkSecs = if (startFromBeginning) context.resumeSecs() else 0.0
         val startSecs = initialStart ?: context.resumeSecs()
         autoPlayFallbacks.clear()
@@ -4741,21 +4747,21 @@ class MainActivity :
                 generation,
                 startSecs,
                 pin = confirmingPin,
-                pickerJson = resolved.engineJson,
+                pickerJson = engineJson,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 suppressAutoSkip = startSecs > 0.0,
             )
         } else {
             finishPendingPlay()
             closeResumePromptOverlay()
-            if (resolved.engineJson.isNotEmpty()) {
+            if (engineJson.isNotEmpty()) {
                 pickerMayBeOpen = true
                 sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
-                engine?.setStreamsJson(resolved.engineJson)
+                engine?.setStreamsJson(engineJson)
                 showNotice("Choose a source")
             } else {
                 sources = null
-                showNotice(ServiceNotices.resolve(response) ?: "No streams found for ${context.title}")
+                showNotice((if (streamId == null) ServiceNotices.resolve(response) else null) ?: "No streams found for ${context.title}")
             }
         }
     }
@@ -5187,7 +5193,7 @@ class MainActivity :
                     closeResumePromptOverlay()
                     releaseHeldFallbackPlayback()
                     showNotice(
-                        brainError?.provider?.let { ServiceNotices.names[it] }?.let { name ->
+                        brainError?.takeUnless { it.code == "TORBOX_MONTHLY_LIMIT" }?.provider?.let { ServiceNotices.names[it] }?.let { name ->
                             name + " · " + brainError.serverMessage.orEmpty()
                         } ?: AutoFallbackPolicy.failureNotice(
                             brainError?.code,

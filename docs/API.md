@@ -2059,11 +2059,11 @@ Brain picks the source unless `media.stream_id` names one. The playhead isn't ta
   - `403` TV bearer. Or `CONTENT_BLOCKED`: the active profile can't see this title.
   - `404` `NO_SOURCE`. No `code` when a reused `idempotency_key` names another viewer's session.
   - `409` `PLAYING_ELSEWHERE` (with `owner_device`, `owner_name`), `IDEMPOTENCY_CONFLICT`, `ADDON_NOT_READY`,
-    `ADDON_P2P_REFUSED` or `profile_changed`.
+    `ADDON_P2P_REFUSED`, `PROVIDER_CHANGED`, `SOURCE_UNCACHED` or `profile_changed`.
   - `410` `PLAYBACK_EXPIRED`.
   - `429` `PROVIDER_QUOTA`, `PROVIDER_RATE_LIMITED`, `TORBOX_MONTHLY_LIMIT`, `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`.
   - `502` The source failed, with the same codes as `POST /api/v1/streams/play`.
-  - `503` `MISSING_DEBRID_KEY` or `ADDON_PLAYBACK_BUSY`. No `code` when a concurrent start with the same key
+  - `503` `MISSING_DEBRID_KEY`, `RESOLVE_BUSY` or `ADDON_PLAYBACK_BUSY`. No `code` when a concurrent start with the same key
     failed (`Retry-After: 1`).
 
 ### `GET /api/v1/watch/{sid}`

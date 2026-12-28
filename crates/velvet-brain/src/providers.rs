@@ -253,8 +253,8 @@ pub(crate) async fn probe(
         .get("retry-after")
         .and_then(|h| h.to_str().ok()?.parse::<u64>().ok());
     match response.status() {
-        StatusCode::UNAUTHORIZED => return Probe::failure(Auth),
-        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => return Probe::failure(Forbidden),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Probe::failure(Auth),
+        StatusCode::BAD_REQUEST => return Probe::failure(Forbidden),
         StatusCode::PAYMENT_REQUIRED => return Probe::failure(Quota),
         s if s == StatusCode::TOO_MANY_REQUESTS
             || (s == StatusCode::SERVICE_UNAVAILABLE && retry.is_some()) =>
@@ -269,14 +269,14 @@ pub(crate) async fn probe(
     };
     let outcome = match slot {
         "premiumize" | "alldebrid" if v["status"] == "success" => Ok,
-        "premiumize" | "alldebrid" if v["status"] == "error" => Forbidden,
+        "premiumize" | "alldebrid" if v["status"] == "error" => Auth,
         "torbox" if v["success"] == true => Ok,
         "torbox" if v["error"] == "MONTHLY_LIMIT" => Quota,
-        "torbox" if v["success"] == false => Forbidden,
+        "torbox" if v["success"] == false => Auth,
         "tmdb" if v.get("images").is_some() => Ok,
         "realdebrid" if v.get("id").is_some() => Ok,
         "trakt" if v.is_array() || v.get("user").is_some() => Ok,
-        "mdblist" if v.get("error").is_some() || v["response"] == false => Forbidden,
+        "mdblist" if v.get("error").is_some() || v["response"] == false => Auth,
         "mdblist" if v.is_object() => Ok,
         _ => Malformed,
     };
@@ -499,8 +499,14 @@ mod tests {
                     json!({"status": "success"})
                 }
                 "/user" if query == "apikey=test%2Bkey" => json!({"user": "mock"}),
+                "/api/account/info" if query == "apikey=forbidden" => {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                "/v4/user" => json!({"status":"error","error":{"code":"AUTH_BAD_APIKEY"}}),
+                "/v1/api/user/me" => json!({"success":false,"error":"BAD_TOKEN"}),
+                "/user" => json!({"response":false,"error":"Invalid API key"}),
                 "/api/account/info" if query.starts_with("apikey=denied") => {
-                    json!({"status": "error", "message": query})
+                    json!({"status": "error", "message": "not logged in"})
                 }
                 "/api/account/info" if query.starts_with("apikey=down") => {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -540,6 +546,20 @@ mod tests {
             .await,
             ProviderStatus::Ok
         );
+        for (slot, secret) in [
+            ("premiumize", "denied"),
+            ("premiumize", "forbidden"),
+            ("alldebrid", "bad"),
+            ("torbox", "bad"),
+            ("mdblist", "bad"),
+        ] {
+            assert_eq!(
+                probe(&client, slot, secret, None, Some(&base), None)
+                    .await
+                    .outcome,
+                Outcome::Auth
+            );
+        }
         for (secret, expected) in [
             ("", ProviderStatus::Missing),
             ("denied-secret", ProviderStatus::Invalid),

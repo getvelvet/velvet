@@ -253,6 +253,9 @@ test("a failed initial lookup never grants anonymous household access, and a ret
 test("only personal Brain API calls carry the viewer, even with caller-supplied headers", async () => {
   const { start, brain, calls } = shell(sam);
   await start();
+  await brain.getServiceStatusRaw();
+  assert.equal(calls.at(-1).headers["X-Velvet-Profile"], sam);
+  assert.equal(calls.at(-1).headers["X-Velvet-Device"], device);
   for (const route of ["devices/register", "household/prefs", "wrestling/settings", "pairing", "ws/ticket", "artwork/poster/1", "subtitles/sync"]) {
     await brain.requestRaw("/api/v1/" + route);
     assert.equal(calls.at(-1).headers["X-Velvet-Profile"], undefined, route);

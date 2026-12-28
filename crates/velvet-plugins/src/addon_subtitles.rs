@@ -521,7 +521,7 @@ pub(crate) async fn search(
                 Ok(result) => result,
                 Err(_) => Err(AddonError::Timeout(addon.timeout.as_millis() as u64)),
             };
-            (order, addon.id.clone(), result)
+            (order, result)
         });
     }
     let mut outcomes = Vec::with_capacity(addons.len());
@@ -534,15 +534,19 @@ pub(crate) async fn search(
     }
     outcomes.sort_by_key(|(order, ..)| *order);
     let mut out = Vec::new();
-    for (_, addon_id, result) in outcomes {
+    for (order, result) in outcomes {
         match result {
             Ok(Some(found)) => {
-                tracing::debug!(addon = %addon_id, subtitles = found.len(), "addon subtitles found");
+                tracing::debug!(
+                    addon_index = order,
+                    subtitles = found.len(),
+                    "addon subtitles found"
+                );
                 out.extend(found);
             }
             Ok(None) => {}
             Err(err) => {
-                tracing::warn!(addon = %addon_id, error = %err, "addon subtitle search failed")
+                tracing::warn!(addon_index = order, error = %err, "addon subtitle search failed")
             }
         }
     }
@@ -645,7 +649,7 @@ pub(crate) async fn fetch(
         )
         .await;
         if let Err(err) = &result {
-            tracing::warn!(addon = %addon.id, error = %err, "addon subtitle fetch failed");
+            tracing::warn!(error = %err, "addon subtitle fetch failed");
         }
         result.map(|bytes| {
             Some(FetchedSubtitle {

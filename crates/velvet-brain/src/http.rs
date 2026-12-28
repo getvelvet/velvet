@@ -787,6 +787,18 @@ fn is_lan_direct_url(raw: &str) -> bool {
     !h.contains('.') && !h.is_empty()
 }
 
+fn public_addon_transport(
+    scope: Option<velvet_plugins::NetworkScope>,
+    error: velvet_plugins::PlaybackError,
+) -> bool {
+    use velvet_plugins::{AddonError, NetworkScope, PlaybackError};
+    scope == Some(NetworkScope::Public)
+        && matches!(
+            error,
+            PlaybackError::Addon(AddonError::Network | AddonError::Timeout(_))
+        )
+}
+
 fn is_upstream_transport_api_error(err: &ApiError) -> bool {
     let status = err.0;
     if !matches!(
@@ -797,7 +809,7 @@ fn is_upstream_transport_api_error(err: &ApiError) -> bool {
     }
     matches!(
         err.1.code.as_str(),
-        "PROVIDER_TIMEOUT" | "PROVIDER_UNREACHABLE" | "ADDON_PLAYBACK_FAILED"
+        "PROVIDER_TIMEOUT" | "PROVIDER_UNREACHABLE"
     )
 }
 
@@ -2542,7 +2554,7 @@ pub(crate) fn provider_error(
     let reason = crate::provider_health::failure_reason(m, Some(err));
     let expired = sub.is_some_and(|s| !s.stale && s.state == "expired");
     let (status, code, message) = match reason {
-        Some("quota_exceeded") if id == "torbox" => return torbox_monthly_limit(state),
+        Some("quota_exceeded") if id == "torbox" => return torbox_monthly_limit(),
         Some("quota_exceeded") => (
             429,
             "PROVIDER_QUOTA",
@@ -2597,7 +2609,7 @@ pub(crate) fn provider_error(
             "The provider could not open this source.",
         ),
     };
-    let mut fields = json!({"provider":public,"skip_provider":code.starts_with("PROVIDER_") && state.plugins.debrid_provider_ids().len()<=1});
+    let mut fields = json!({"provider":public,"skip_provider":code.starts_with("PROVIDER_")});
     if code == "PROVIDER_RATE_LIMITED" {
         let wait = m
             .retry_after
@@ -2616,16 +2628,14 @@ pub(crate) fn provider_error(
 
 const PROVIDER_CHANGED: &str = "provider configuration changed during playback resolution";
 
-pub(crate) fn torbox_monthly_limit(state: &BrainState) -> ApiError {
+pub(crate) fn torbox_monthly_limit() -> ApiError {
     coded_error(
         StatusCode::TOO_MANY_REQUESTS,
         "TORBOX_MONTHLY_LIMIT",
         TORBOX_MONTHLY_LIMIT,
         Some("Try another source or wait for your TorBox allowance to reset."),
     )
-    .with_fields(
-        json!({"provider":"torbox","skip_provider":state.plugins.debrid_provider_ids().len() <= 1}),
-    )
+    .with_fields(json!({"provider":"torbox","skip_provider":true}))
 }
 
 type PlayResolveResult = (
@@ -2824,6 +2834,21 @@ async fn resolve_debrid_budgeted(
 > {
     use velvet_plugins::DebridFailure;
     let started = chrono::Utc::now();
+    let cooldown = || {
+        state.preflight.budget.cooldown(provider).map(|wait| {
+            PlayFailure::Provider(
+                DebridFailure::RateLimited {
+                    retry_after: Some(std::time::Duration::from_secs(
+                        wait.as_millis().div_ceil(1000) as u64,
+                    )),
+                },
+                Box::default(),
+            )
+        })
+    };
+    if let Some(error) = cooldown() {
+        return Err(error);
+    }
     let permit = state
         .preflight
         .budget
@@ -2834,7 +2859,7 @@ async fn resolve_debrid_budgeted(
             (tokio::time::Instant::now() + PROVIDER_BUDGET_WAIT).min(deadline),
         )
         .await
-        .map_err(|_| PlayFailure::Local("debrid budget unavailable"))?;
+        .map_err(|_| cooldown().unwrap_or(PlayFailure::Local("debrid budget unavailable")))?;
     if state.plugins.provider_generation() != generation {
         permit.settle(0.);
         return Err(PROVIDER_CHANGED.into());
@@ -2890,11 +2915,6 @@ async fn resolve_debrid_budgeted(
                 elapsed_ms = (chrono::Utc::now() - started).num_milliseconds(),
                 "debrid attempt failed"
             );
-            if matches!(err, DebridFailure::AuthFailed) && m.failure.is_none() && m.refused == 0 {
-                state
-                    .health
-                    .record(provider, velvet_proto::HealthState::AuthFailed, None);
-            }
             Err(PlayFailure::Provider(err, Box::new(m)))
         }
     }
@@ -3248,9 +3268,40 @@ async fn play_stream(
                     ));
                 }
             }
-            let outcome =
-                play_stream_inner(state.clone(), access, connect, headers, &principal, request)
-                    .await?;
+            let outcome = match play_stream_inner(
+                state.clone(),
+                access,
+                connect,
+                headers.clone(),
+                &principal,
+                request,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(err)
+                    if matches!(
+                        err.1.code.as_str(),
+                        "PROVIDER_EXPIRED" | "PROVIDER_QUOTA" | "TORBOX_MONTHLY_LIMIT"
+                    ) =>
+                {
+                    let p = state.content_profile().await?;
+                    if p.is_restricted()
+                        || !crate::parental::external_sources_allowed(&p)
+                        || (crate::profiles::guardian_length(&state).await?.is_some()
+                            && !crate::profiles::granted(&state, &headers, "household"))
+                    {
+                        let mut generic = api_error(
+                            StatusCode::BAD_GATEWAY,
+                            "The provider could not open this source.",
+                        );
+                        generic.2 = err.2;
+                        return Err(generic);
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             let addon_lease = outcome.addon_lease;
             let mut body = outcome.body;
             let attempt_id = body
@@ -3583,11 +3634,18 @@ async fn play_stream_inner(
             .as_ref()
             .is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
     {
+        let generation = state.plugins.provider_generation();
+        let scope = velvet_plugins::PluginHost::playback_stream_addon(stream_id)
+            .and_then(|id| state.configured_addon(id))
+            .map(|a| a.scope());
         let playback = match state.plugins.resolve_playback(stream_id).await {
             Ok(pb) => pb,
             Err(err) => {
                 let mapped = playback_error(err.for_remote());
-                if is_upstream_transport_api_error(&mapped) && state.wan.confirm_offline().await {
+                if generation == state.plugins.provider_generation()
+                    && public_addon_transport(scope, err)
+                    && state.wan.confirm_offline().await
+                {
                     return Err(brain_no_internet_error());
                 }
                 return Err(mapped);
@@ -3890,30 +3948,28 @@ async fn resolve_heuristic(
         file_idx,
         origin,
     };
-    let mut result = play.resolve(state, (play_season, play_episode)).await;
-    if let (Err(err), Some(m)) = (&result, mapped)
-        && m.remapped
-        && no_file(err)
-    {
-        // Anime batch packs sometimes use absolute numbering (e.g. "- 59") or TMDb's S01E59;
-        // retry with absolute episode then original TMDb coordinates before failing.
-        if let Some(abs_ep) = m.absolute {
-            result = play.resolve(state, (None, Some(abs_ep))).await;
-        }
-        if let Err(err2) = &result
-            && no_file(err2)
-        {
-            result = play.resolve(state, (request.season, request.episode)).await;
+    // Remapped packs can use absolute episodes or the original TMDb
+    // numbering. Only the most recent round decides whether to retry, but
+    // earlier supplier failures still determine the final error.
+    let remapped = mapped.filter(|m| m.remapped);
+    let coords = std::iter::once((play_season, play_episode))
+        .chain(remapped.and_then(|m| m.absolute).map(|ep| (None, Some(ep))))
+        .chain(remapped.map(|_| (request.season, request.episode)))
+        .chain(native_plan.into_iter().skip(1));
+    let mut attempts = Attempts::new();
+    for coordinate in coords {
+        match play.resolve(state, coordinate).await {
+            Ok(result) => return Ok(result),
+            Err(round) => {
+                let retry = no_file(&round);
+                attempts.extend(round);
+                if !retry {
+                    break;
+                }
+            }
         }
     }
-    for &(season, episode) in native_plan.iter().skip(1) {
-        let Err(err) = &result else { break };
-        if !no_file(err) {
-            break;
-        }
-        result = play.resolve(state, (season, episode)).await;
-    }
-    result
+    Err(attempts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4243,11 +4299,14 @@ pub(crate) struct WatchResolveError {
 
 /// Sources that are not addon tickets (local files, media servers, Velvet's
 /// own debrid) keep the rule they always had: a 503 or 410 from the brain
-/// means it cannot play anything now (no debrid key) or the selection is
+/// (except a busy provider) means it cannot play anything now or the selection is
 /// stale, so the queue stops; anything else is that one source's problem.
 impl From<ApiError> for WatchResolveError {
     fn from(error: ApiError) -> Self {
         let fallback = match error.status() {
+            StatusCode::SERVICE_UNAVAILABLE if error.1.code == "RESOLVE_BUSY" => {
+                SourceFallback::Continue
+            }
             StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE => SourceFallback::Stop,
             _ => SourceFallback::Continue,
         };
@@ -7548,6 +7607,68 @@ mod tests {
         assert_eq!(state.plugins.active_addon_count(), 1);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_public_addon_transport_errors_confirm_wan_and_busy_allows_fallback() {
+        use velvet_plugins::{AddonError, NetworkScope::*, PlaybackError::*};
+        assert!(public_addon_transport(
+            Some(Public),
+            Addon(AddonError::Network)
+        ));
+        assert!(!public_addon_transport(
+            Some(PrivateOptIn),
+            Addon(AddonError::Timeout(1000))
+        ));
+        for error in [
+            UnsafeTarget,
+            LeaksSecret,
+            NoRedirect,
+            Addon(AddonError::Blocked),
+        ] {
+            assert!(!public_addon_transport(Some(Public), error));
+        }
+        for (code, fallback) in [
+            ("RESOLVE_BUSY", SourceFallback::Continue),
+            ("MISSING_DEBRID_KEY", SourceFallback::Stop),
+        ] {
+            let e = WatchResolveError::from(coded_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                code,
+                "busy",
+                None,
+            ));
+            assert_eq!(e.fallback, fallback);
+        }
+    }
+
+    #[tokio::test]
+    async fn bound_supplier_reports_remaining_budget_cooldown_without_dispatch() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let id = "torbox";
+        state
+            .preflight
+            .budget
+            .penalize(id, std::time::Duration::from_secs(50));
+        let now = tokio::time::Instant::now();
+        let Err(PlayFailure::Provider(err, meter)) = resolve_debrid_budgeted(
+            &state,
+            id,
+            &"a".repeat(40),
+            &velvet_plugins::FileSelector::Best(None),
+            now,
+            state.plugins.provider_generation(),
+        )
+        .await
+        else {
+            panic!("expected provider cooldown")
+        };
+        let e = provider_error(&state, id, &err, *meter);
+        assert_eq!(e.1.code, "PROVIDER_RATE_LIMITED");
+        let fields = e.2.unwrap();
+        assert_eq!(fields["provider"], id);
+        assert_eq!(fields["skip_provider"], true);
+        assert!((1..=50).contains(&fields["retry_after"].as_u64().unwrap()));
     }
 
     #[test]

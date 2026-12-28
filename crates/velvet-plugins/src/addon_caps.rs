@@ -775,7 +775,7 @@ impl CapsCache {
                 tokio::spawn(async move {
                     let result = fetching.await;
                     if let Err(err) = &result {
-                        tracing::debug!(addon = %key.id, error = %err, "addon manifest refresh failed");
+                        tracing::debug!(error = %err, "addon manifest refresh failed");
                     }
                     cache.publish(&key, epoch, result, true);
                     drop(done);

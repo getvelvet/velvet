@@ -336,6 +336,7 @@ impl PrefetchCoordinator {
     /// can itself report hundreds of misses, so never restart every flight.
     pub(crate) fn forget_sources(&self, lost: impl Fn(&str, &str) -> bool) {
         let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
+        let before = state.cache.len();
         state.cache.retain(|_, entry| {
             !entry.response.0.candidates.iter().any(|c| {
                 c.debrid_provider
@@ -344,6 +345,10 @@ impl PrefetchCoordinator {
                     .is_some_and(|(p, h)| lost(p, h))
             })
         });
+        if state.cache.len() != before {
+            // Wakeups may already hold a completed ranking outside the cache.
+            state.revision += 1;
+        }
     }
 
     // These inputs are inherited during gather, outside the request key.
@@ -806,6 +811,23 @@ mod tests {
                 assert_eq!(answer.0.candidates.len(), 2);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn loss_after_completion_fences_a_sleeping_follower() {
+        let c = PrefetchCoordinator::new();
+        let key = ResolveKey::from_request(&sample_request("movie:1"), None);
+        let mut leader = std::pin::pin!(c.resolve_single_flight(key.clone(), || async {
+            tokio::task::yield_now().await;
+            Ok(sample_response(1))
+        }));
+        let mut follower =
+            std::pin::pin!(c.resolve_single_flight(key, || async { Ok(sample_response(2)) }));
+        assert!(futures::poll!(&mut leader).is_pending());
+        assert!(futures::poll!(&mut follower).is_pending());
+        leader.await.unwrap();
+        c.forget_sources(|p, _| p == "realdebrid");
+        assert_eq!(follower.await.unwrap().candidates.len(), 2);
     }
 
     #[tokio::test]

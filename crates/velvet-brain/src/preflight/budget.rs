@@ -322,6 +322,15 @@ impl DebridBudgetPool {
         bucket.cooldown_until = Some(bucket.cooldown_until.map_or(until, |at| at.max(until)));
     }
 
+    pub(crate) fn cooldown(&self, provider: &str) -> Option<Duration> {
+        self.lock()
+            .buckets
+            .get(provider)?
+            .cooldown_until?
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    }
+
     /// Permits not currently granted.
     pub fn available(&self) -> usize {
         self.lock().available

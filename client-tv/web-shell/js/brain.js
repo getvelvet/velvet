@@ -1288,7 +1288,7 @@
     if (!parsed || typeof parsed !== "object") return err;
     if (typeof parsed.code === "string" && /^[A-Z0-9_]{1,64}$/.test(parsed.code)) err.code = parsed.code;
     if (typeof parsed.provider === "string" && /^(premiumize|realdebrid|alldebrid|torbox)$/.test(parsed.provider)) err.provider = parsed.provider;
-    err.skipProvider = parsed.skip_provider === true && /^(PROVIDER_(TIMEOUT|AUTH_FAILED|EXPIRED|RATE_LIMITED|QUOTA|UNREACHABLE)|TORBOX_MONTHLY_LIMIT)$/.test(err.code);
+    err.skipProvider = parsed.skip_provider === true && /^(UPSTREAM_ERROR|PROVIDER_(TIMEOUT|AUTH_FAILED|EXPIRED|RATE_LIMITED|QUOTA|UNREACHABLE)|TORBOX_MONTHLY_LIMIT)$/.test(err.code);
     var message = cleanErrorText(parsed.error);
     var hint = cleanErrorText(parsed.hint);
     if (message) err.serverMessage = message;
@@ -1342,7 +1342,7 @@
   // Only Brain endpoints that read or mutate a viewer's data (including discovery,
   // whose `library` summary is profile-scoped). Artwork, subtitles, pairing, device
   // registration and external URLs stay untagged.
-  var PERSONAL_API = /^\/api\/v1\/(?:home|discovery|anime\/discovery|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
+  var PERSONAL_API = /^\/api\/v1\/(?:system\/status|home|discovery|anime\/discovery|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
 
   // The connection failed, before the reply or part way through its body.
   function networkFailed(err) {
@@ -1863,13 +1863,8 @@
 
   BrainClient.prototype.getServiceStatusRaw = function (timeoutMs) {
     if (!this.baseUrl || !this.connected) return Promise.reject(new Error("Brain not connected"));
-    return this._fetchWithTimeout(
-      this.baseUrl + "/api/v1/system/status",
-      { method: "GET", headers: this._headers(), cache: "no-store" },
-      timeoutMs || 4000,
-      "HTTP",
-      function (r) { return r.text(); }
-    );
+    if (!this.viewer || !this.viewer.id) return Promise.reject(new Error("No viewer"));
+    return this.requestRaw("/api/v1/system/status", { cache: "no-store", timeoutMs: timeoutMs || 4000 });
   };
 
   BrainClient.prototype.resolveStreamsRaw = function (req, picker) {

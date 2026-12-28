@@ -693,7 +693,7 @@
   }
 
   function formatPlayError(err) {
-    if (err && err.provider && err.serverMessage) return serviceName(err.provider) + " · " + err.serverMessage;
+    if (err && err.code !== "TORBOX_MONTHLY_LIMIT" && err.provider && err.serverMessage) return serviceName(err.provider) + " · " + err.serverMessage;
     if (contentBlocked(err)) return blockedText(err);
     if (err && err.code === "BRAIN_NO_INTERNET") return "Velvet Brain has no internet. Check your router.";
     if (err && err.code === "SUPERSEDED") return "Playback moved to another device";
@@ -5877,17 +5877,20 @@
     if (!serviceRead) return;
     serviceRead = null;
     if (state.core && ABI.FeedKind.service_status) state.core.feed(ABI.FeedKind.service_status, "{}", 0);
+    requestFrame();
   }
 
   function fetchServiceStatus() {
     var brain = state.brain, kind = ABI.FeedKind.service_status;
     if (!brain || !brain.connected || !kind || !brain.getServiceStatusRaw) return;
     var viewer = brain.viewer, now = Date.now();
+    if (!viewer || !viewer.id) return;
     if (serviceRead && serviceRead.viewer === viewer && now - serviceRead.time < 60000) return;
     var read = serviceRead = { viewer: viewer, time: now, connection: state.connectionSeq };
     brain.getServiceStatusRaw(4000).catch(function () { return ""; }).then(function (body) {
       if (serviceRead !== read || state.connectionSeq !== read.connection || brain.viewer !== viewer) return;
-      state.core.feed(kind, body || "{}", 0);
+      if (!body || !body.trim()) return clearServices();
+      state.core.feed(kind, body, 0);
       requestFrame();
     });
   }

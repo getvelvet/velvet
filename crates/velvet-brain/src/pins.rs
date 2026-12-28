@@ -1960,6 +1960,16 @@ pub(crate) async fn exact_playback(
         Priority::Interactive
     };
     let acquire_permit = |cost: f64| async move {
+        if let Some(wait) = budget.cooldown(provider) {
+            return Err(crate::http::provider_error(
+                state,
+                provider,
+                &velvet_plugins::DebridFailure::RateLimited {
+                    retry_after: Some(Duration::from_secs(wait.as_millis().div_ceil(1000) as u64)),
+                },
+                Default::default(),
+            ));
+        }
         budget
             .acquire(
                 &[provider],
@@ -1983,15 +1993,30 @@ pub(crate) async fn exact_playback(
     if inspect {
         let (inventory, meter) = plugins.inspect_debrid(provider, &identity.info_hash).await;
         spent += f64::from(meter.requests);
-        if meter.rate_limited {
+        let typed = match &inventory {
+            Err(velvet_plugins::DebridFailure::RateLimited { retry_after }) => Some(*retry_after),
+            _ => None,
+        };
+        if meter.rate_limited || typed.is_some() {
             budget.penalize(
                 provider,
-                meter.retry_after.unwrap_or(Duration::from_secs(30)),
+                meter
+                    .retry_after
+                    .or(typed.flatten())
+                    .unwrap_or(Duration::from_secs(30)),
             );
         }
         if meter.monthly_limit {
             permit.settle(spent);
-            return Err(crate::http::torbox_monthly_limit(state));
+            return Err(crate::http::torbox_monthly_limit());
+        }
+        if let Err(err) = &inventory
+            && (meter.rate_limited
+                || typed.is_some()
+                || matches!(err, velvet_plugins::DebridFailure::AuthFailed))
+        {
+            permit.settle(spent);
+            return Err(crate::http::provider_error(state, provider, err, meter));
         }
         let verified = inventory.ok().is_some_and(|inventory| {
             let mut files = inventory
@@ -2056,7 +2081,16 @@ pub(crate) async fn exact_playback(
             *rate_limited = true;
             budget.penalize(
                 provider,
-                outcome.meter.retry_after.unwrap_or(Duration::from_secs(30)),
+                outcome
+                    .meter
+                    .retry_after
+                    .or(match &outcome.result {
+                        Err(velvet_plugins::DebridFailure::RateLimited { retry_after }) => {
+                            *retry_after
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(Duration::from_secs(30)),
             );
         }
         if outcome.meter.monthly_limit {
@@ -2151,7 +2185,7 @@ pub(crate) async fn exact_playback(
     }
     permit.settle(spent);
     if monthly_limit {
-        return Err(crate::http::torbox_monthly_limit(state));
+        return Err(crate::http::torbox_monthly_limit());
     }
     let cleanup = outcome.take_cleanup();
     if mode == ExactMode::Season

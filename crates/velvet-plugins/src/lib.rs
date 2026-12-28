@@ -445,6 +445,10 @@ impl wit_http::Host for PluginState {
         tracing::debug!(plugin = %self.plugin_id, %method, host = url.host_str().unwrap_or(""), "plugin fetch");
         // Counted for the caller's budget settlement; v1 policy is unchanged.
         self.call.meter.dispatched_untagged();
+        let rd_availability = req.auth_slot.as_deref() == Some("realdebrid")
+            && url
+                .path()
+                .starts_with("/rest/1.0/torrents/instantAvailability/");
         let outbound = OutboundRequest {
             method,
             url,
@@ -478,7 +482,9 @@ impl wit_http::Host for PluginState {
         // Observational for v1: the brain's backoff sees a 429 however the
         // guest words its error.
         self.call.meter.observe(resp.status, &resp.headers);
-        self.call.meter.body(resp.status, &resp.body, false);
+        self.call
+            .meter
+            .body(resp.status, &resp.body, false, rd_availability);
         if resp.body.len() > MAX_RESPONSE_BYTES {
             return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
         }
@@ -961,6 +967,12 @@ impl Inner {
         allowed_hosts: Arc<Vec<String>>,
         call: CallContext,
     ) -> Store<PluginState> {
+        // Read the revision before the credential snapshot. Rotation between
+        // the two reads can only discard a sample, never revive an old one.
+        let observer = self
+            .observer
+            .get()
+            .map(|o| (o.clone(), o.revision(plugin_id)));
         let state = PluginState {
             plugin_id: plugin_id.to_string(),
             roles,
@@ -971,12 +983,12 @@ impl Inner {
             radar: None,
             call,
         };
-        if let Some(observer) = self.observer.get() {
+        if let Some((observer, revision)) = observer {
             let _ = state
                 .call
                 .meter
                 .observer
-                .set((observer.clone(), state.ctx.generation));
+                .set((observer, state.ctx.generation, revision));
         }
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -1291,7 +1303,7 @@ impl Inner {
             // streams are still offered and still play.
             Err(failure) => {
                 let error = failure.error;
-                tracing::info!(addon = %addon.id, reason = %error, "addon playback link did not resolve");
+                tracing::info!(reason = %error, "addon playback link did not resolve");
                 // A cool-down or a spent budget is the brain's own answer:
                 // counting it would extend the very limit that produced it.
                 if !failure.local {
@@ -1378,7 +1390,7 @@ impl Inner {
         match classified {
             // Checked before it is kept or returned.
             addons::Classified::Direct(target) if self.target_leaks(admitted, &target) => {
-                tracing::warn!(addon = %addon.id, "addon playback target carries a configured credential; refused");
+                tracing::warn!("addon playback target carries a configured credential; refused");
                 Err(PlaybackError::LeaksSecret.into())
             }
             addons::Classified::Direct(target) => Ok(addons::Played::Direct(target)),
@@ -1396,7 +1408,7 @@ impl Inner {
                 if served.via != addons::ServedVia::CdnRedirect
                     && relay::refused_engine_torrent(addon, &entry.url, &served.target) =>
             {
-                tracing::info!(addon = %addon.id, "addon would stream a torrent from its own engine; refused");
+                tracing::info!("addon would stream a torrent from its own engine; refused");
                 Err(PlaybackError::P2pRefused.into())
             }
             // Only the brain can play this, by relaying it: its link is a
@@ -1434,6 +1446,22 @@ fn v2_resolve_allowance(provider: &str) -> u32 {
     }
 }
 
+fn v1_resolve_failure(message: String) -> DebridFailure {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("no file matches") {
+        DebridFailure::NoMatchingFile
+    } else if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+    {
+        DebridFailure::RateLimited {
+            retry_after: retry_after_from_message(&message),
+        }
+    } else {
+        DebridFailure::Upstream(cap_str(message))
+    }
+}
+
 /// One linear memory per store makes `MAX_PLUGIN_MEMORY` a true total cap.
 fn plugin_store_limits() -> StoreLimits {
     StoreLimitsBuilder::new()
@@ -1445,28 +1473,47 @@ fn plugin_store_limits() -> StoreLimits {
         .build()
 }
 
-/// Run `fut` with a deadline, flattening timeout + plugin errors into one
-/// string. The guest-call permit is acquired inside the deadline so a queued
-/// call cannot wait forever; the epoch ticker runs while the call is active.
+#[derive(Clone, Copy)]
+struct CallDeadline {
+    at: tokio::time::Instant,
+    limit: Duration,
+}
+impl From<Duration> for CallDeadline {
+    fn from(limit: Duration) -> Self {
+        Self {
+            at: tokio::time::Instant::now() + limit,
+            limit,
+        }
+    }
+}
+
 async fn with_timeout<T>(
     inner: &Inner,
     plugin_id: &str,
-    limit: Duration,
+    deadline: impl Into<CallDeadline>,
     meter: Arc<v2::CallMeter>,
     fut: impl Future<Output = wasmtime::Result<Result<T, String>>>,
 ) -> Result<T, String> {
+    let CallDeadline { at, limit } = deadline.into();
+    let mut truncated = false;
     let guarded = async {
         let _permit = inner
             .call_permits
             .acquire()
             .await
             .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        let now = tokio::time::Instant::now();
+        if now >= at {
+            return std::future::pending().await;
+        }
+        truncated =
+            meter.cache_check.load(std::sync::atomic::Ordering::Relaxed) && now + limit > at;
         let _active = inner.ticker.enter();
         fut.await
     };
-    let result = tokio::time::timeout(limit, guarded).await;
+    let result = tokio::time::timeout_at(at, guarded).await;
     if result.is_err() {
-        meter.fail(if meter.requests() == 0 {
+        meter.fail(if meter.requests() == 0 || truncated {
             FetchFailure::Busy
         } else {
             FetchFailure::Timeout
@@ -1531,7 +1578,7 @@ async fn with_exec_timeout<T>(
         Err(Exec::TimedOut) => meter.fail(FetchFailure::Timeout),
         _ => {}
     }
-    meter.finish(plugin_id, true);
+    // Resolve callers publish once the guest result has been interpreted.
     match result {
         Ok(Ok(Ok(v))) => Ok(v),
         Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {}", inner.redact_error(e))),
@@ -2183,7 +2230,7 @@ impl PluginHost {
     async fn fan_out<T, F, Fut>(
         &self,
         plugins: &[Arc<LoadedPlugin>],
-        timeout: Duration,
+        deadline: impl Into<CallDeadline>,
         (mode, allowance): (CallMode, Option<u32>),
         call: F,
     ) -> Vec<FanOut<T>>
@@ -2192,6 +2239,7 @@ impl PluginHost {
         F: Fn(Arc<LoadedPlugin>, Store<PluginState>) -> Fut + Send + Sync + Clone + 'static,
         Fut: std::future::Future<Output = wasmtime::Result<Result<T, String>>> + Send + 'static,
     {
+        let deadline = deadline.into();
         let mut set = JoinSet::new();
         for (order, plugin) in plugins.iter().cloned().enumerate() {
             let inner = self.inner.clone();
@@ -2202,7 +2250,7 @@ impl PluginHost {
                 let meter = store.data().call.meter.clone();
                 let id = plugin.info.id.clone();
                 let result =
-                    with_timeout(&inner, &id, timeout, meter.clone(), call(plugin, store)).await;
+                    with_timeout(&inner, &id, deadline, meter.clone(), call(plugin, store)).await;
                 (
                     order,
                     FanOut {
@@ -2382,6 +2430,7 @@ impl PluginHost {
         if radar.is_some() {
             builtin.retain(|plugin| !self.inner.radar_cooldowns.active(&plugin.info.id));
         }
+        let planned = radar.is_some();
         let fetched = self
             .fan_out(
                 &builtin,
@@ -2457,7 +2506,7 @@ impl PluginHost {
             .await;
         let incomplete = fetched
             .iter()
-            .any(|o| o.meter.failure.is_some() || o.meter.refused > 0);
+            .any(|o| o.meter.failure.is_some() || (!planned && o.meter.refused > 0));
         let outcomes = fetched
             .into_iter()
             .map(|o| {
@@ -2513,7 +2562,11 @@ impl PluginHost {
                 let meter = Arc::new(v2::CallMeter::default());
                 let public = addon.scope == NetworkScope::Public;
                 if public && let Some(observer) = inner.observer.get() {
-                    let _ = meter.observer.set((observer.clone(), mint_ctx.generation));
+                    let _ = meter.observer.set((
+                        observer.clone(),
+                        mint_ctx.generation,
+                        observer.revision(&addon.id),
+                    ));
                 }
                 let scrape = async {
                     let cold = candidates.cold_policy(addon.timeout);
@@ -2528,19 +2581,17 @@ impl PluginHost {
                     let title: Arc<str> =
                         Arc::from(format!("{}/{}", pair.target.kind, pair.target.id));
                     Ok((
-                        addon
-                            .scrape(transport.as_ref(), &pair.target, pair.episode)
+                        transport::RESPONSE_OBSERVER
+                            .scope(
+                                meter.clone(),
+                                addon.scrape(transport.as_ref(), &pair.target, pair.episode),
+                            )
                             .await?,
                         tmdb_numbered,
                         title,
                     ))
                 };
-                let res = match tokio::time::timeout(
-                    addon.timeout,
-                    transport::RESPONSE_OBSERVER.scope(meter.clone(), scrape),
-                )
-                .await
-                {
+                let res = match tokio::time::timeout(addon.timeout, scrape).await {
                     Ok(res) => res,
                     Err(_) => Err(AddonError::Timeout(addon.timeout.as_millis() as u64)),
                 }
@@ -2592,7 +2643,7 @@ impl PluginHost {
                     _ => {
                         // AddonError is a closed set of fixed text and numeric
                         // status/duration values. Never log a URL or response body.
-                        tracing::warn!(error = %format_args!("{}: {e}", addon.id), "scraper failed");
+                        tracing::warn!(addon_index = order, error = %e, "scraper failed");
                         Err("addon lookup failed".to_string())
                     }
                 });
@@ -2987,7 +3038,7 @@ impl PluginHost {
         let target = match found {
             Found::Direct(target) => target,
             Found::Relay(relay, hold) => {
-                tracing::debug!(addon = %addon.id, "addon playback link resolved to a relay");
+                tracing::debug!("addon playback link resolved to a relay");
                 return Ok(AddonPlayback::Relay(relay, hold));
             }
         };
@@ -3001,12 +3052,12 @@ impl PluginHost {
             {
                 *play = addons::TicketPlay::Idle;
             }
-            tracing::warn!(addon = %addon.id, "addon playback target carries a configured credential; refused");
+            tracing::warn!("addon playback target carries a configured credential; refused");
             return Err(PlaybackError::LeaksSecret);
         }
         // The filename is scrubbed with the same pair.
         let current = self.inner.context();
-        tracing::debug!(addon = %addon.id, "addon playback link resolved");
+        tracing::debug!("addon playback link resolved");
         Ok(AddonPlayback::Direct(ResolvedPlayback::direct(
             target.to_string(),
             Vec::new(),
@@ -3442,12 +3493,7 @@ fn merge_scrape_outcomes(
     let mut fused_hints: HashMap<String, ScrapeHints> = HashMap::new();
     let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
     for (plugin_id, elapsed_ms, outcome) in outcomes {
-        tracing::debug!(
-            plugin = %plugin_id,
-            elapsed_ms,
-            ok = outcome.is_ok(),
-            "scrape finished"
-        );
+        tracing::debug!(elapsed_ms, ok = outcome.is_ok(), "scrape finished");
         let streams = match outcome {
             Ok(s) => s,
             Err(_) => {
@@ -3494,7 +3540,7 @@ fn merge_scrape_outcomes(
                 || hash_folds_a_secret
                 || reveals(scraped.raw.direct_url.as_deref())
             {
-                tracing::warn!(plugin = %plugin_id, "stream dropped: its hash or URL carries a configured credential");
+                tracing::warn!("stream dropped: its hash or URL carries a configured credential");
                 continue;
             }
             let tmdb_numbered = scraped.tmdb_numbered;
@@ -3708,15 +3754,19 @@ impl PluginHost {
         providers: Option<&[String]>,
         info_hashes: &[String],
     ) -> DebridCacheCheck {
-        self.check_debrid_cache_until(providers, info_hashes, CACHE_CHECK_TIMEOUT)
-            .await
+        self.check_debrid_cache_until(
+            providers,
+            info_hashes,
+            tokio::time::Instant::now() + CACHE_CHECK_TIMEOUT,
+        )
+        .await
     }
 
     pub async fn check_debrid_cache_until(
         &self,
         providers: Option<&[String]>,
         info_hashes: &[String],
-        limit: Duration,
+        deadline: tokio::time::Instant,
     ) -> DebridCacheCheck {
         let mut check = DebridCacheCheck::default();
         for h in info_hashes {
@@ -3743,7 +3793,10 @@ impl PluginHost {
         let outcomes = self
             .fan_out(
                 &debrids,
-                limit.min(CACHE_CHECK_TIMEOUT),
+                CallDeadline {
+                    at: deadline.min(tokio::time::Instant::now() + CACHE_CHECK_TIMEOUT),
+                    limit: CACHE_CHECK_TIMEOUT,
+                },
                 (CallMode::ReadOnly, Some(allowance)),
                 move |plugin, mut store| {
                     let hashes = hashes.clone();
@@ -3794,23 +3847,41 @@ impl PluginHost {
                             }
                             _ => unreachable!("only debrid plugins are routed here"),
                         };
+                        let meter = &store.data().call.meter;
+                        let observed = meter.snapshot();
+                        let answer = match answer {
+                            Ok(_) if observed.unavailable => {
+                                Ok(vec![CacheAnswer::Unknown; hashes.len()])
+                            }
+                            Ok(_)
+                                if !observed.rate_limited
+                                    && observed.status != 0
+                                    && !(200..300).contains(&observed.status) =>
+                            {
+                                Err(DebridFailure::Host("unexpected cache response".into()))
+                            }
+                            Ok(answers) if answers.len() != hashes.len() => {
+                                Err(DebridFailure::Host(format!(
+                                    "returned {} answers for {} hashes",
+                                    answers.len(),
+                                    hashes.len()
+                                )))
+                            }
+                            other => other,
+                        };
+                        if let Err(err) = &answer {
+                            meter.guest_failure(err);
+                        }
                         Ok(Ok(answer))
                     }
                 },
             )
             .await;
-        let expected = check.hashes.len();
         for outcome in outcomes {
             check.meters.push((outcome.id.clone(), outcome.meter));
-            let answer = match outcome.result {
-                Ok(Ok(answers)) if answers.len() == expected => Ok(answers),
-                Ok(Ok(answers)) => Err(DebridFailure::Host(format!(
-                    "returned {} answers for {expected} hashes",
-                    answers.len()
-                ))),
-                Ok(Err(failure)) => Err(failure),
-                Err(host) => Err(DebridFailure::Host(host)),
-            };
+            let answer = outcome
+                .result
+                .unwrap_or_else(|host| Err(DebridFailure::Host(host)));
             check.outcomes.push((outcome.id, answer));
         }
         check
@@ -3921,7 +3992,12 @@ impl PluginHost {
                         },
                     )
                     .await;
-                    meter.absorb(&store.data().call.meter.snapshot());
+                    let call = &store.data().call.meter;
+                    if let Err(message) = &res {
+                        call.guest_failure(&v1_resolve_failure(message.clone()));
+                    }
+                    call.finish(&plugin.info.id, true);
+                    meter.absorb(&call.snapshot());
                     match res {
                         Ok(stream) if valid_direct_url(&stream.direct_url) => {
                             return Ok(ResolvedPlayback::direct(
@@ -4026,7 +4102,7 @@ impl PluginHost {
         DebridResolveOutcome {
             result: metered
                 .result
-                .map_err(|e| DebridFailure::Upstream(cap_str(format!("{e:#}")))),
+                .map_err(|e| v1_resolve_failure(format!("{e:#}"))),
             meter: metered.meter,
             generation: metered.generation,
             cleanup: None,
@@ -4353,6 +4429,10 @@ impl PluginHost {
         // takes the add flow instead. A rate limit says nothing about the
         // ref, and neither does a call that never sent a request (refused
         // while queueing).
+        if let Err(failure) = &result {
+            meter.guest_failure(failure);
+        }
+        meter.finish(id, true);
         let sent = meter.snapshot();
         if let Err(failure) = &result
             && account_ref.is_some()
@@ -4419,16 +4499,21 @@ impl PluginHost {
             meter.clone(),
             async {
                 let inst = pre.instantiate_async(&mut store).await?;
-                Ok(Ok(inst
+                let answer = inst
                     .velvet_provider_debrid_provider()
                     .call_inspect(&mut store, &hash)
-                    .await?))
+                    .await?
+                    .map_err(|e| DebridFailure::from_wit(e, &needles, meter.retry_after()));
+                if let Err(error) = &answer {
+                    meter.guest_failure(error);
+                }
+                Ok(Ok(answer))
             },
         )
         .await;
         let result = match res {
             Ok(Ok(inv)) => Ok(TorrentInventory::from_wit(inv)),
-            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles, meter.retry_after())),
+            Ok(Err(e)) => Err(e),
             Err(host) => Err(DebridFailure::Host(host)),
         };
         (result, meter.snapshot())
@@ -4489,16 +4574,21 @@ impl PluginHost {
             meter.clone(),
             async {
                 let inst = pre.instantiate_async(&mut store).await?;
-                Ok(Ok(inst
+                let answer = inst
                     .velvet_provider_debrid_provider()
                     .call_account_hashes(&mut store, cursor)
-                    .await?))
+                    .await?
+                    .map_err(|e| DebridFailure::from_wit(e, &needles, meter.retry_after()));
+                if let Err(error) = &answer {
+                    meter.guest_failure(error);
+                }
+                Ok(Ok(answer))
             },
         )
         .await;
         let result = match res {
             Ok(Ok(page)) => Ok(HashPage::from_wit(page)),
-            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles, meter.retry_after())),
+            Ok(Err(e)) => Err(e),
             Err(host) => Err(DebridFailure::Host(host)),
         };
         if let Ok(page) = &result {
@@ -6556,5 +6646,36 @@ mod tests {
         assert!(reply.unwrap_err().contains("timed out"));
         assert_eq!(live.inner.call_permits.available_permits(), before);
         assert_eq!(live.inner.ticker.state.lock().unwrap().active, 0);
+
+        let meter = Arc::new(v2::CallMeter::default());
+        meter
+            .cache_check
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let deadline = CallDeadline {
+            at: tokio::time::Instant::now() + Duration::from_millis(20),
+            limit: CACHE_CHECK_TIMEOUT,
+        };
+        let result = with_timeout::<()>(&live.inner, "test", deadline, meter.clone(), async {
+            meter.dispatched_untagged();
+            std::future::pending().await
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(meter.snapshot().failure, Some(FetchFailure::Busy));
+        let expired = Arc::new(v2::CallMeter::default());
+        let result = with_timeout::<()>(&live.inner, "test", deadline, expired.clone(), async {
+            panic!("an expired fan-out must not dispatch");
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(expired.snapshot().failure, Some(FetchFailure::Busy));
+    }
+
+    #[test]
+    fn v1_coordinate_misses_are_retryable() {
+        assert_eq!(
+            v1_resolve_failure("plugin: no file matches episode".into()),
+            DebridFailure::NoMatchingFile
+        );
     }
 }

@@ -576,7 +576,7 @@ impl ReqwestTransport {
                         .is_some_and(|a| velvet_proto::net::is_public_ip(a.ip()))
                     {
                         let _ = RESPONSE_OBSERVER.try_with(|m| {
-                            if let Some((observer, _)) = m.observer.get() {
+                            if let Some((observer, _, _)) = m.observer.get() {
                                 observer.public_response()
                             }
                         });

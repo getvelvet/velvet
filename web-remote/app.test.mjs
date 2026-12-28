@@ -3172,6 +3172,32 @@ function profileFixture(extra = {}, options = {}) {
   return { ...harness, roster: list, setRoom, connect, node: remote.elementById };
 }
 
+test("Diagnostics bind the viewer and discard pending responses on a room switch", async () => {
+  const requests = [];
+  const { connect, remote, node, setRoom } = profileFixture({
+    "GET /api/v1/diagnostics": (_body, _calls, init) => new Promise(resolve => {
+      requests.push({ headers: init.headers, finish: () => resolve([200, { slots: [], devices: [] }]) });
+    }),
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.api.openSetupSheet("diagnostics");
+  await settle();
+  assert.equal(requests.at(-1).headers["X-Velvet-Device"], TV.device_id);
+  assert.equal(requests.at(-1).headers["X-Velvet-Profile"], ALEX.id);
+  requests.at(-1).finish();
+  await settle();
+  assert.equal(node("diag-copy").disabled, false);
+  remote.api.setActiveSetupTab("diagnostics", { load: true });
+  await settle();
+  const previous = requests.at(-1);
+  setRoom(null);
+  assert.equal(node("diag-copy").disabled, true);
+  previous.finish();
+  await settle();
+  assert.equal(node("diag-content").children.length, 0);
+  assert.equal(requests.at(-1).headers["X-Velvet-Profile"], EVERYONE.id);
+});
+
 test("Profiles bind the startup Throw once to the first room and discard late results on the next switch", async () => {
   const requests = [];
   let finish;

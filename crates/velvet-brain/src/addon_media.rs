@@ -1151,10 +1151,10 @@ async fn serve_media(
 }
 
 /// Why a range did not open, as a status and nothing else. The reason goes
-/// to the log by its fixed text, with the addon's id.
-pub(crate) fn open_failed(relay: &AddonRelay, err: PlaybackError) -> Response {
+/// to the log by its fixed text.
+pub(crate) fn open_failed(_relay: &AddonRelay, err: PlaybackError) -> Response {
     let err = err.for_remote();
-    tracing::info!(addon = %relay.addon_id(), reason = %err, "addon relay range did not open");
+    tracing::info!(reason = %err, "addon relay range did not open");
     sandbox_status(match err {
         // The relay or its addon went while the request was on its way.
         PlaybackError::Expired | PlaybackError::AddonChanged => StatusCode::NOT_FOUND,

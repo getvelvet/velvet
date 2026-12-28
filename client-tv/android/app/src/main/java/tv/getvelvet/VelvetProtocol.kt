@@ -3546,9 +3546,19 @@ class YieldedPlayhead {
 }
 
 internal object ServiceNotices {
+    fun incomplete(body: JSONObject) = body.has("resolve_status") || body.has("degraded_providers")
+
+    fun pickerJson(raw: String, streamId: String?): String {
+        if (streamId == null || raw.isEmpty()) return raw
+        return JSONObject(raw).apply {
+            remove("resolve_status")
+            remove("degraded_providers")
+        }.toString()
+    }
+
     val names = mapOf("realdebrid" to "Real-Debrid", "premiumize" to "Premiumize",
         "torbox" to "TorBox", "alldebrid" to "AllDebrid")
-    fun providerFailure(code: String?) = code in setOf("PROVIDER_TIMEOUT", "PROVIDER_UNREACHABLE",
+    fun providerFailure(code: String?) = code in setOf("UPSTREAM_ERROR", "PROVIDER_TIMEOUT", "PROVIDER_UNREACHABLE",
         "PROVIDER_AUTH_FAILED", "PROVIDER_EXPIRED", "PROVIDER_RATE_LIMITED", "PROVIDER_QUOTA", "TORBOX_MONTHLY_LIMIT")
 
     fun resolve(body: JSONObject): String? {

@@ -12,6 +12,22 @@ import org.junit.Test
 
 class OutageRecoveryTest {
     @Test
+    fun statusAndPreparedResultsStayScoped() {
+        val scope = ViewerScope("http://brain", "fp", "tv", "guest")
+        val request = scope.bind(okhttp3.Request.Builder().url("http://brain/api/v1/system/status").build())
+        assertEquals("tv", request.header("X-Velvet-Device"))
+        assertEquals("guest", request.header("X-Velvet-Profile"))
+        for (field in listOf("resolve_status", "degraded_providers")) {
+            val body = JSONObject().put(field, "issue").put("id", "pick")
+            assertTrue(ServiceNotices.incomplete(body))
+            assertEquals(body.toString(), ServiceNotices.pickerJson(body.toString(), null))
+            val pick = JSONObject(ServiceNotices.pickerJson(body.toString(), "pick"))
+            assertFalse(ServiceNotices.incomplete(pick))
+            assertEquals("pick", pick.getString("id"))
+        }
+    }
+
+    @Test
     fun providerBackoffIsScopedAndUnknownNamesStayPrivate() {
         fun read(code: String, id: String) = BrainHttpFailure.read(
             502, "/api/v1/streams/play",

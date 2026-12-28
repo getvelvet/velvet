@@ -774,7 +774,7 @@ pub(crate) fn resolve_addons(
                     Err(err) => err.to_string(),
                     Ok(_) => unreachable!(),
                 });
-                tracing::warn!(addon = %id, %problem, "custom addon skipped");
+                tracing::warn!("custom addon skipped");
                 out.listing.push(AddonInfo {
                     id,
                     name,

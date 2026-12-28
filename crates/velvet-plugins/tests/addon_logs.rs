@@ -179,7 +179,7 @@ async fn addon_failures_and_config_problems_never_log_urls() {
     let secrets = SecretConfig {
         addons: [
             (
-                "down",
+                "family-room-custom",
                 addon(&format!("https://down.example.com/{ADDON_SECRET}")),
             ),
             (
@@ -244,21 +244,23 @@ async fn addon_failures_and_config_problems_never_log_urls() {
         "{logs}"
     );
     assert!(
-        logs.contains("down: HTTP 500") && logs.contains("timed out after 500 ms"),
+        !logs.contains("family-room-custom")
+            && logs.contains("HTTP 500")
+            && logs.contains("timed out after 500 ms"),
         "{logs}"
     );
     assert_no_addon_secret("logs", &logs);
     assert_no_addon_secret("probe listing", &serde_json::to_string(&probed).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
     let status = |id: &str| probed.iter().find(|a| a.id == id).unwrap().status;
-    assert_eq!(status("down"), ProviderStatus::Unreachable);
+    assert_eq!(status("family-room-custom"), ProviderStatus::Unreachable);
     assert_eq!(status("junk"), ProviderStatus::Invalid);
     assert_eq!(status("plain"), ProviderStatus::Invalid);
     assert_eq!(status("loop"), ProviderStatus::Invalid);
 }
 
 /// Manifest refreshes, `kitsu:` routing, subtitle searches and subtitle
-/// fetches (Foundation 3B) log addon ids and fixed texts only, and nothing a
+/// fetches (Foundation 3B) log fixed texts only, and nothing a
 /// caller gets back (subtitles, tickets, errors) carries the URL. A file
 /// that downloads fine but echoes the URL in its cues is flagged by the
 /// source's secret check (the brain refuses to serve or cache it; the
@@ -458,7 +460,7 @@ impl HttpTransport for PlaybackMock {
     }
 }
 
-/// A play that fails logs the addon's id and a fixed reason: never the
+/// A play that fails logs a fixed reason: never the
 /// link, the redirect target, the host it named, or a clip name.
 #[tokio::test]
 async fn failed_plays_log_the_addon_and_a_fixed_reason_only() {
@@ -516,10 +518,10 @@ async fn failed_plays_log_the_addon_and_a_fixed_reason_only() {
         "addon playback link did not resolve",
         "addon serves this stream itself",
         "this source is missing or incomplete",
-        "addon=aio",
     ] {
         assert!(logs.contains(expected), "missing {expected:?}: {logs}");
     }
+    assert!(!logs.contains("addon=aio"));
     for (label, text) in [("logs", &logs), ("errors", &errors)] {
         assert_no_addon_secret(label, text);
         for planted in [
@@ -806,10 +808,10 @@ async fn a_relays_whole_life_logs_no_link_no_address_and_no_id() {
         "addon relay target did not refresh",
         "this source is missing or incomplete",
         "the file behind an addon relay changed; relay ended",
-        "addon=home",
     ] {
         assert!(logs.contains(expected), "missing {expected:?}: {logs}");
     }
+    assert!(!logs.contains("addon=home"));
     let ids = [relay.id().to_hex(), other.id().to_hex()];
     for (label, text) in [("logs", &logs), ("errors and handles", &shown)] {
         assert_no_addon_secret(label, text);
