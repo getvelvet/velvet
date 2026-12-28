@@ -62,32 +62,66 @@ test("pause before prepare settles is honoured; play then starts it", () => {
   clean(t);
 });
 
-test("teardown waits for a pending operation, a hung one is closed after 3 s, and the next source follows", () => {
-  const t = facade();
-  t.start("http://a/1");
-  t.start("http://a/2");
-  assert.equal(names(t).filter(n => n === "open").length, 1, "nothing else while the first prepares");
-  t.clock.run(1500);
-  assert.equal(t.avplay.url, "http://a/2");
-  assert.equal(t.avplay.state, "PLAYING");
-  assert.equal(t.avplay.forcedCloses, 0);
+test("teardown waits for a pending operation, however slow, and the next source follows", () => {
+  for (const opMs of [400, 5000, 20_000, 32_000, 38_000]) {
+    const t = facade({ opMs });
+    t.start("http://a/1");
+    t.clock.run(100);
+    t.avplay.media.opMs = 400;
+    t.start("http://a/2");
+    t.clock.run(opMs - 200);
+    assert.equal(t.avplay.url, "http://a/1");
+    assert.equal(names(t).at(-1), "prepareAsync", "nothing else while the first prepares");
+    t.clock.run(1500);
+    assert.equal(t.avplay.url, "http://a/2");
+    assert.equal(t.avplay.state, "PLAYING");
+    assert.equal(t.avplay.forcedCloses, 0);
+    assert.equal(t.events.filter(e => e === "loadedmetadata").length, 1, "only the second one's");
+    clean(t);
+  }
+});
 
-  t.avplay.media.prepare = "hang";
-  t.start("http://a/3");
-  t.video.removeAttribute("src");
-  t.video.load();
-  t.clock.run(2900);
-  assert.equal(t.avplay.url, "http://a/3");
-  t.clock.run(200);
-  assert.equal(t.avplay.state, "NONE", "the decoder is free");
+test("an operation that never answers is closed after 40 s; one the TV still holds then keeps it until it lets go", () => {
+  const t = facade({ prepare: "hang" });
+  t.start("http://a/1");
+  t.avplay.media.prepare = "ok";
+  t.start("http://a/2");
+  t.clock.run(39_000);
+  assert.equal(t.avplay.url, "http://a/1");
+  t.clock.run(2500);
   assert.equal(t.avplay.forcedCloses, 1);
+  assert.deepEqual([t.avplay.url, t.avplay.state], ["http://a/2", "PLAYING"]);
+  clean(t);
+
+  const u = facade({ opMs: 70_000 });
+  u.start("http://a/1");
+  u.avplay.media.opMs = 400;
+  u.start("http://a/2");
+  u.clock.run(69_000);
+  assert.equal(names(u).filter(n => n === "open").length, 1, "a refused close never counts as closed");
+  assert.deepEqual([...new Set(u.avplay.violations)], ["stop during prepareAsync", "close during prepareAsync"], "asked again, nothing more");
+  u.clock.run(3000);
+  assert.deepEqual([u.avplay.url, u.avplay.state], ["http://a/2", "PLAYING"]);
+});
+
+test("an error on the listener frees the player soon, also when the pending callback never comes", () => {
+  const t = facade({ opMs: 20_000 });
+  t.start("http://a/1");
+  t.clock.run(1000);
+  t.avplay.raise("PLAYER_ERROR_CONNECTION_FAILED");
+  t.clock.run(10);
+  assert.equal(t.video.error.code, 2);
+  t.avplay.media.opMs = 400;
+  t.start("http://a/2");
+  t.clock.run(5000);
+  assert.deepEqual([t.avplay.url, t.avplay.state], ["http://a/2", "PLAYING"]);
   clean(t);
 });
 
 test("an open or a restore that never answers ends as a network error, not as an endless wait", () => {
   const t = facade({ prepare: "hang" });
   t.start();
-  t.clock.run(44_000);
+  t.clock.run(39_000);
   assert.equal(t.video.error, null);
   t.clock.run(2000);
   assert.equal(t.video.error.code, 2);
@@ -96,10 +130,27 @@ test("an open or a restore that never answers ends as a network error, not as an
   u.clock.run(3000);
   u.hide(true);
   u.hide(false);
-  u.clock.run(46_000);
-  assert.equal(u.video.error.code, 2);
-  clean(t);
-  clean(u);
+  u.clock.run(41_000);
+  assert.deepEqual([u.video.error.code, u.video.error.expired], [2, true]);
+  for (const x of [t, u]) {
+    assert.equal(x.avplay.state, "NONE");
+    clean(x);
+  }
+});
+
+test("time behind Home never counts against a pending open, frozen or not", () => {
+  for (const away of ["run", "freeze"]) {
+    const t = facade({ opMs: 65_000 });
+    t.start();
+    t.clock.run(100);
+    t.hide(true);
+    t.clock[away](60_000);
+    t.hide(false);
+    t.clock.run(8000);
+    assert.equal(t.video.error, null, away);
+    assert.equal(t.avplay.state, "PLAYING", away);
+    clean(t);
+  }
 });
 
 test("emptying the element releases AVPlay and forgets the source", () => {
@@ -156,19 +207,48 @@ test("errors while playing keep the place and say whether it was the network or 
   }
 });
 
-test("a failed seek during playback goes on from where it is; one that never answers is given up", () => {
-  for (const seek of ["fail", "hang", "throw"]) {
+test("a failed seek during playback goes on from where it is", () => {
+  for (const seek of ["fail", "throw"]) {
     const t = facade();
     t.start();
     t.clock.run(3000);
     t.avplay.media.seek = seek;
     t.video.currentTime = 500;
-    t.clock.run(seek === "hang" ? 15_500 : 900);
+    t.clock.run(900);
     assert.equal(t.video.seeking, false, seek);
     assert.ok(t.video.currentTime < 20, seek);
     assert.equal(t.video.error, null);
     clean(t);
   }
+});
+
+test("a slow seek is over when AVPlay says so, and nothing is asked of it before", () => {
+  const t = facade();
+  t.start();
+  t.clock.run(3000);
+  t.avplay.media.opMs = 28_000;
+  t.video.currentTime = 500;
+  const asked = names(t).length;
+  t.clock.run(27_500);
+  assert.equal(names(t).length, asked);
+  assert.equal(names(t).at(-1), "seekTo");
+  assert.deepEqual([t.video.seeking, t.video.currentTime, t.events.includes("seeked")], [true, 500, false]);
+  t.clock.run(1500);
+  assert.deepEqual([t.video.seeking, t.video.error, t.events.filter(e => e === "seeked").length], [false, null, 1]);
+  assert.ok(t.video.currentTime >= 500 && t.video.currentTime < 502);
+  clean(t);
+
+  const u = facade();
+  u.start();
+  u.clock.run(3000);
+  u.avplay.media.seek = "hang";
+  u.video.currentTime = 500;
+  u.clock.run(39_000);
+  assert.deepEqual([u.video.seeking, u.video.error, u.events.includes("seeked")], [true, null, false]);
+  u.clock.run(2000);
+  assert.equal(u.video.error.code, 4, "the shell opens the same source again");
+  assert.deepEqual([u.video.currentTime, u.events.includes("seeked"), u.avplay.state], [500, false, "NONE"], "at the target");
+  clean(u);
 });
 
 test("resuming never starts over: a refused seek is retried once in playback, then the source fails", () => {
@@ -196,6 +276,8 @@ test("sound guard: fails only when there is sound and none of it can be decoded"
   const cases = [
     ["DTS only", [VIDEO, audio(1, "eng", "DTS")], 1, 3],
     ["TrueHD and DTS-HD", [VIDEO, audio(1, "eng", "TRUEHD"), audio(2, "eng", "dtsh")], 1, 3],
+    ["Matroska's codec names", [VIDEO, audio(1, "eng", "A_DTS"), audio(2, "eng", "A_TRUEHD"), audio(3, "eng", " a_mlp")], 1, 3],
+    ["Matroska's AC-3", [VIDEO, audio(1, "eng", "A_AC3")], 1, null],
     ["video only", [VIDEO], null, null],
     ["no metadata at all", [], null, null],
     ["unreadable metadata", [VIDEO, { index: 1, type: "AUDIO", extra_info: "{oops" }], 1, null],
@@ -225,6 +307,51 @@ test("a silent default track gives way to one that can be heard before playback 
   clean(t);
 });
 
+test("a silent default: every track that can be heard is tried, and if AVPlay takes none the source fails unproved", () => {
+  const tracks = [VIDEO, audio(1, "eng", "DTS"), audio(2, "eng", "AAC"), audio(3, "eng", "TrueHD"), audio(4, "spa", "AC-3")];
+  const picks = t => t.avplay.calls.filter(c => c[0] === "setSelectTrack").map(c => c[2]);
+  const t = facade({ tracks, refuses: [2] });
+  t.start();
+  t.clock.run(2000);
+  assert.deepEqual(picks(t), [2, 4]);
+  assert.deepEqual([t.avplay.selected, t.video.error, t.events.includes("playing")], [4, null, true]);
+  clean(t);
+
+  const u = facade({ tracks, refuses: [2, 4] });
+  u.start();
+  u.clock.run(4000);
+  assert.deepEqual(picks(u), [2, 4]);
+  assert.deepEqual([u.video.error.code, u.events.includes("playing"), u.video.videoWidth, u.avplay.state], [3, false, 0, "NONE"]);
+  clean(u);
+
+  // Home puts the TV's own choice back, and now it refuses to leave it.
+  const v = facade({ tracks });
+  v.start();
+  v.clock.run(3000);
+  v.hide(true);
+  v.avplay.media.refuses = [2, 4];
+  v.hide(false);
+  v.clock.run(1000);
+  assert.equal(v.video.error.code, 3, "not silent after a restore either");
+  clean(v);
+});
+
+test("a source with sound but no picture fails before it counts as playing; a late picture is waited for", () => {
+  const t = facade({ tracks: [audio(1, "eng"), audio(2, "jpn")] });
+  t.start();
+  t.clock.run(1500);
+  assert.equal(t.video.error, null);
+  t.clock.run(2500);
+  assert.deepEqual([t.video.error.code, t.events.includes("playing"), t.video.readyState, t.avplay.state], [3, false, 1, "NONE"]);
+  clean(t);
+
+  const u = facade({ videoAfter: 5 });
+  u.start();
+  u.clock.run(4000);
+  assert.deepEqual([u.video.error, u.video.videoWidth, u.events.includes("playing")], [null, 3840, true]);
+  clean(u);
+});
+
 test("audio tracks: by position for the shell, by raw index for AVPlay, and only while playing", () => {
   const t = facade({ tracks: [audio(3, "eng"), VIDEO, audio(9, "jpn")], current: 3 });
   t.start();
@@ -238,7 +365,7 @@ test("audio tracks: by position for the shell, by raw index for AVPlay, and only
   t.video.play();
   assert.equal(t.avplay.selected, 9);
 
-  t.avplay.media.select = "throw";
+  t.avplay.media.refuses = [3];
   t.video.audioTracks[0].enabled = true;
   assert.deepEqual([...t.video.audioTracks].map(a => a.enabled), [false, true], "a refused pick is not shown as made");
   clean(t);
@@ -273,6 +400,54 @@ test("buffering and the end reach the page; the end frees the decoder and can be
   assert.equal(t.avplay.state, "PLAYING");
   assert.ok(t.video.currentTime > 30 && t.video.currentTime < 33);
   clean(t);
+});
+
+test("buffering ends with a running clock or a return from Home, whether or not AVPlay says so", () => {
+  const t = facade();
+  t.start();
+  t.clock.run(2000);
+  t.avplay.media.stalled = true;
+  t.avplay.listener.onbufferingstart();
+  t.clock.run(5000);
+  assert.equal(t.events.at(-1), "waiting", "not while it stands still");
+  t.avplay.media.stalled = false;
+  t.clock.run(600);
+  assert.equal(t.events.at(-1), "playing");
+  t.clock.run(5000);
+  assert.equal(t.events.filter(e => e === "playing").length, 2, "said once");
+  t.avplay.listener.onbufferingstart();
+  t.avplay.listener.onbufferingcomplete();
+  t.clock.run(2000);
+  assert.equal(t.events.at(-1), "canplay", "nothing to add when it does say so");
+
+  t.avplay.listener.onbufferingstart();
+  t.doc.hidden = true;
+  t.video.pause();
+  t.video.visibilityChanged();
+  t.clock.run(5000);
+  t.hide(false);
+  t.clock.run(1000);
+  assert.deepEqual(t.events.slice(-3), ["waiting", "pause", "canplay"], "paused, with nothing left to wait for");
+  t.video.play();
+  t.clock.run(2000);
+  assert.equal(t.events.at(-1), "play");
+  clean(t);
+});
+
+test("Fill and the silenced native subtitles are asked for again after Home", () => {
+  for (const [fit, method] of [["cover", "PLAYER_DISPLAY_MODE_CROPPED_FULL"], ["contain", "PLAYER_DISPLAY_MODE_LETTER_BOX"]]) {
+    const t = facade({ cropped: true });
+    t.start();
+    t.video.style.objectFit = fit;
+    t.clock.run(2000);
+    t.hide(true);
+    t.clock.run(5000);
+    t.hide(false);
+    t.clock.run(1000);
+    assert.equal(names(t).filter(n => n === "restoreAsync").length, 1);
+    assert.deepEqual([t.avplay.displayMethod, t.avplay.silentSubtitle], [method, true]);
+    clean(t);
+  }
 });
 
 test("Home: suspended from playback, restored paused at the same place, silent throughout", () => {
@@ -341,9 +516,38 @@ test("Home with nothing open touches nothing, and a dead link on return is a net
   t.avplay.media.restore = "fail";
   t.hide(false);
   t.clock.run(1000);
-  assert.equal(t.video.error.code, 2);
+  assert.deepEqual([t.video.error.code, t.video.error.expired], [2, true]);
   assert.ok(t.video.currentTime > 1.5, "with its place");
   clean(t);
+});
+
+test("a link that lapsed is the same news from the listener as from the restore, before or during it", () => {
+  for (const when of ["suspended", "restoring"]) {
+    const t = facade({ restore: "fail" });
+    t.start();
+    t.clock.run(3000);
+    t.hide(true);
+    if (when === "suspended") t.avplay.raise("PLAYER_ERROR_CONNECTION_FAILED");
+    t.hide(false);
+    if (when === "restoring") {
+      assert.equal(t.avplay.pending.kind, "restoreAsync");
+      t.avplay.raise("PLAYER_ERROR_CONNECTION_FAILED");
+    }
+    t.clock.run(1000);
+    assert.deepEqual([t.video.error.code, t.video.error.expired], [2, true], when);
+    assert.equal(t.events.filter(e => e === "error").length, 1);
+    assert.equal(t.avplay.state, "NONE");
+    clean(t);
+  }
+  const t = facade();
+  t.start();
+  t.clock.run(3000);
+  t.hide(true);
+  t.hide(false);
+  t.clock.run(1000);
+  t.avplay.raise("PLAYER_ERROR_CONNECTION_FAILED");
+  t.clock.run(10);
+  assert.equal(t.video.error.expired, false, "once restored, an error is an error");
 });
 
 // ---------------- The same script on a plain <video> ----------------
@@ -449,7 +653,7 @@ test("the shared player behaves the same on AVPlay as on a plain <video>", () =>
 
 test("any interleaving of actions, faults and late answers keeps Samsung's rules and settles where asked", () => {
   const seeds = Number(process.env.TIZEN_EXPLORER_SEEDS || 600);
-  let forced = 0, failures = 0, ended = 0, restored = 0;
+  let forced = 0, failures = 0, ended = 0, restored = 0, outlived = 0;
   for (let seed = 1; seed <= seeds; seed++) {
     let s = seed;
     const random = () => { s = (s + 0x6d2b79f5) | 0; let x = Math.imul(s ^ (s >>> 15), 1 | s); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
@@ -457,11 +661,16 @@ test("any interleaving of actions, faults and late answers keeps Samsung's rules
     const t = facade({ durationMs: pick([20_000, 7_200_000]) });
     const { video, avplay, clock } = t;
     const trail = [];
+    const slowOps = new Set();
     let url = "", n = 0, errors = 0;
     video.addEventListener("error", () => { errors += 1; });
-    video.addEventListener("playing", () => { assert.equal(avplay.url, url, "an event of an earlier source"); });
+    video.addEventListener("playing", () => {
+      assert.equal(avplay.url, url, "an event of an earlier source");
+      assert.ok(video.videoWidth > 0, "playing without a picture");
+      assert.ok(!/DTS/.test(avplay.tracks.find(a => a.index === avplay.selected)?.extra_info), "playing in silence");
+    });
     const actions = {
-      load() { url = "http://a/" + ++n; errors = 0; avplay.media.stalled = false; t.start(url); },
+      load() { if (avplay.pending) slowOps.add(avplay.pending); url = "http://a/" + ++n; errors = 0; avplay.media.stalled = false; t.start(url); },
       loadPaused() { actions.load(); video.pause(); },
       empty() { url = ""; errors = 0; video.pause(); video.removeAttribute("src"); video.load(); },
       play: () => video.play(),
@@ -474,11 +683,14 @@ test("any interleaving of actions, faults and late answers keeps Samsung's rules
       track() { const list = video.audioTracks; if (list.length) list[Math.floor(random() * list.length)].enabled = true; },
       fit() { video.style.objectFit = pick(["cover", "contain"]); },
       buffer() { avplay.listener.onbufferingstart?.(); },
-      nativeError() { avplay.listener.onerror?.(pick(["PLAYER_ERROR_CONNECTION_FAILED", "PLAYER_ERROR_INVALID_OPERATION", "PLAYER_ERROR_SEEK_FAILED"])); },
+      nativeError() { avplay.raise(pick(["PLAYER_ERROR_CONNECTION_FAILED", "PLAYER_ERROR_INVALID_OPERATION", "PLAYER_ERROR_SEEK_FAILED"])); },
       faults() { for (const op of ["prepare", "seek", "restore"]) avplay.media[op] = pick(["ok", "ok", "fail", "hang", "throw"]); },
       heal() { Object.assign(avplay.media, { prepare: "ok", seek: "ok", restore: "ok" }); },
-      slow() { avplay.media.opMs = pick([0, 50, 400, 2500]); },
-      codecs() { avplay.media.tracks = pick([[VIDEO, audio(1, "eng"), audio(2, "jpn")], [VIDEO, audio(1, "eng", "DTS"), audio(2, "jpn")], [VIDEO]]); },
+      slow() { avplay.media.opMs = pick([0, 50, 400, 2500, 5000, 12_000, 20_000, 32_000, 35_000]); },
+      // A trial nobody waits for any longer: what replaces it is quick, but has to wait its turn.
+      rollBack() { actions.load(); clock.run(pick([3500, 16_000, 25_500])); actions.heal(); avplay.media.opMs = 400; actions.load(); },
+      refuse() { avplay.media.refuses = pick([[], [], [1], [2], [1, 2]]); },
+      codecs() { avplay.media.tracks = pick([[VIDEO, audio(1, "eng"), audio(2, "jpn")], [VIDEO, audio(1, "eng", "DTS"), audio(2, "jpn")], [VIDEO], [audio(1, "eng"), audio(2, "jpn")]]); },
     };
     try {
       for (let i = 0; i < 40; i++) {
@@ -486,14 +698,17 @@ test("any interleaving of actions, faults and late answers keeps Samsung's rules
         trail.push(name);
         actions[name]();
         assert.ok(errors <= 1, "one error per source");
-        clock.run(pick([0, 0, 10, 300, 1200, 4000]));
+        clock.run(pick([0, 0, 10, 300, 1200, 4000, 26_000]));
+        for (const op of slowOps) if (avplay.pending !== op) { slowOps.delete(op); outlived += op.dead ? 0 : 1; }
       }
       actions.heal();
       avplay.media.opMs = 100;
       avplay.media.stalled = true;
       t.hide(false);
+      // One dead operation, given up after its full time, and the source that waits behind it.
       clock.run(50_000);
       assert.deepEqual(avplay.violations, []);
+      assert.equal(avplay.pending, null);
       if (!url || video.error || video.ended) {
         assert.equal(avplay.state, "NONE", "nothing wanted, nothing open");
       } else {
@@ -514,5 +729,5 @@ test("any interleaving of actions, faults and late answers keeps Samsung's rules
     restored += avplay.calls.some(c => c[0] === "restoreAsync") ? 1 : 0;
   }
   // The walk has to have been somewhere for its silence to mean anything.
-  assert.ok(forced > 0 && failures > 0 && ended > 0 && restored > 0, JSON.stringify({ forced, failures, ended, restored }));
+  assert.ok(forced > 0 && failures > 0 && ended > 0 && restored > 0 && outlived > 0, JSON.stringify({ forced, failures, ended, restored, outlived }));
 });

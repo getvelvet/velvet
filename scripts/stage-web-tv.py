@@ -24,6 +24,7 @@ import stat
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,7 +34,9 @@ CORES = ("velvet_core.wasm", "velvet_core_simd.wasm")
 
 SHELL_TOP = {"index.html", "styles.css", "audio", "fonts", "js", "wasm"}
 PLATFORMS = {
-    "webos": {"dir": ROOT / "client-tv/webos", "top": {"appinfo.json", "assets", "js"}, "manifest": "appinfo.json"},
+    "webos": {"dir": ROOT / "client-tv/webos", "top": {"appinfo.json", "assets", "js"}, "manifest": "appinfo.json",
+              # Generated here before web-shell/ existed, and ignored by git, so old checkouts still have it.
+              "legacy": {"wasm"}},
     "tizen": {"dir": ROOT / "client-tv/tizen", "top": {"config.xml", "js"}, "manifest": "config.xml"},
 }
 TIZEN_APP_ID = "getvelvet0.Velvet"
@@ -68,10 +71,10 @@ def sync_core() -> None:
         shutil.copyfile(src, dst)
 
 
-def collect(base: Path, allowed: set[str]) -> dict[str, bytes]:
+def collect(base: Path, allowed: set[str], legacy: set[str] = frozenset()) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for top in sorted(base.iterdir()):
-        if top.name in NOT_SHIPPED:
+        if top.name in NOT_SHIPPED or top.name in legacy:
             continue
         if top.name not in allowed:
             raise StageError(f"unexpected entry {top.relative_to(ROOT)}; add it to the platform's list or move it out")
@@ -89,6 +92,28 @@ def replace_once(files: dict[str, bytes], name: str, pattern: str, replacement: 
     if count != 1:
         raise StageError(f"expected exactly one match for {pattern!r} in {name}, found {count}")
     files[name] = out.encode("utf-8")
+
+
+class PageFiles(HTMLParser):
+    """The app's own scripts and stylesheets that a page loads, as paths from the app root."""
+
+    def __init__(self, html: bytes) -> None:
+        super().__init__()
+        self.names: list[str] = []
+        self.feed(html.decode("utf-8", "replace"))
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = dict(attrs)
+        if tag == "script":
+            url = attr.get("src")
+        elif tag == "link" and "stylesheet" in (attr.get("rel") or "").lower().split():
+            url = attr.get("href")
+        else:
+            return
+        # $WEBAPIS is Samsung's, on the TV itself.
+        if url and not re.match(r"\$WEBAPIS/|https?:|//", url, re.I):
+            self.names.append(re.sub(r"^(\./|/)+|[?#].*$", "", url))
 
 
 def stamp_webos(files: dict[str, bytes], version: str | None, debug: bool) -> str:
@@ -128,7 +153,7 @@ def build(platform: str, version: str | None = None, debug: bool = False) -> dic
     """Every file of the app root, by relative path."""
     spec = PLATFORMS[platform]
     files = collect(SHELL, SHELL_TOP)
-    overlay = collect(spec["dir"], spec["top"])
+    overlay = collect(spec["dir"], spec["top"], spec.get("legacy", frozenset()))
     clash = sorted(files.keys() & overlay.keys())
     if clash:
         raise StageError(f"{platform} redefines shared files: {', '.join(clash)}")
@@ -204,6 +229,8 @@ def read_wgt(path: Path, version: str | None) -> dict[str, bytes]:
 
     needed = ["config.xml", "index.html", "icon.png", "js/app.js", "js/platform.js", "js/avplay-video.js", *LICENSES]
     needed += [f"wasm/{name}" for name in CORES]
+    # Without any one of its scripts the app does not start.
+    needed += [name for name in PageFiles(files.get("index.html", b"")).names if name not in needed]
     empty = [name for name in needed if not files.get(name)]
     if empty:
         raise refuse(f"missing or empty {', '.join(empty)}")

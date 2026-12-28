@@ -3,24 +3,25 @@
 //
 // AVPlay accepts no other call until a pending prepare, seek or restore has settled. Everything
 // here therefore only records what is wanted; _pump() is the one place that drives the TV toward
-// it, and it waits while an operation is in flight.
+// it, and it waits while an operation is in flight. The operation keeps the player until its
+// callback comes or a close went through, also when nobody wants its source any more.
 (function (root) {
   "use strict";
 
   var TICK_MS = 250;
-  // An operation whose callback never comes counts as failed. Opening gets longer than the 25 s
-  // the shell gives a manual switch, which decides about its own trial first.
-  var OPEN_TIMEOUT_MS = 45000;
-  var SEEK_TIMEOUT_MS = 15000;
-  // A source nobody wants any more may hang in prepare. Past this it is closed regardless.
-  var TEARDOWN_WAIT_MS = 3000;
+  // An operation this old will never answer, so its source is given up and closed. That is longer
+  // than the 25 s the shell gives a manual switch, which decides about its own trial first, and
+  // leaves the source it goes back to enough of its own 25 s.
+  var ANSWER_MS = 40000;
+  // How soon to close after AVPlay reported an error but left an operation pending, and how often
+  // to ask again when it refuses to close.
+  var RELEASE_MS = 3000;
   // AVPlay cannot seek to the very start or end.
   var SEEK_EDGE_MS = 1000;
-  // Ticks to wait for track info before playing on without it.
+  // Ticks to wait for track info, or for a picture among the tracks, before judging without it.
   var TRACK_TRIES = 8;
-  var TIMED_OUT = {};
   // No Samsung TV since 2020 decodes these.
-  var UNDECODABLE = /^\s*(dts|dca|mlp|trhd|truehd)/i;
+  var UNDECODABLE = /^\s*(?:a_)?(dts|dca|mlp|trhd|truehd)/i;
 
   // MediaError codes, as js/app.js reads them: 2 network, 3 decode, 4 cannot open (ambiguous).
   function errorCode(err, proved) {
@@ -74,9 +75,10 @@
     this._gen = 0;
     // Bumped whenever the native player closes, also when the same source will open again.
     this._life = 0;
+    // Who has the native player: an unsettled operation, or a close AVPlay has yet to accept.
     this._op = null;
+    // What is open is no longer wanted. Nothing opens before it has closed.
     this._stale = false;
-    this._teardownTimer = 0;
     this._fit = "contain";
     this.style = Object.defineProperty({}, "objectFit", {
       get: function () { return self._fit; },
@@ -137,9 +139,12 @@
     this._fitApplied = "";
     this._proved = false;
     this._clock = -1;
+    this._buffering = false;
     this._tracksRead = false;
     this._trackTries = 0;
     this._audioApplied = -1;
+    // What AVPlay plays when nobody picks, also after a restore.
+    this._audioDefault = -1;
   };
 
   AvplayVideo.prototype._resetMedia = function () {
@@ -188,18 +193,18 @@
     this._pump();
   };
 
-  // The app went behind another one, or came back: _pump() reads document.hidden.
+  // The app went behind another one, or came back: _pump() reads document.hidden. The TV may have
+  // frozen the app meanwhile, so an operation still pending gets its full time again.
   AvplayVideo.prototype.visibilityChanged = function () {
+    if (this._op && !this._doc.hidden) this._watch(this._op.waitMs);
     this._pump();
   };
 
-  // Leaves nothing playing, whatever is in flight.
+  // The app is exiting: leaves nothing playing, whatever is in flight.
   AvplayVideo.prototype.destroy = function () {
     this._gen += 1;
-    this._stopTicking();
     this._resetMedia();
-    this._dropOp();
-    this._close();
+    this._release();
   };
 
   // Like a media element's: after the caller is done, in order, and only for this source.
@@ -232,11 +237,8 @@
   // ---------------- Driving AVPlay ----------------
 
   AvplayVideo.prototype._pump = function () {
-    if (this._op) {
-      if (this._stale) this._closeSoon();
-      return;
-    }
-    if (this._stale) this._close();
+    if (this._op) return;
+    if (this._stale) return this._release();
     if (!this._loaded || this._failed || this.ended) return;
     if (this._doc.hidden) this._park();
     else if (!this._opened) this._open();
@@ -251,20 +253,21 @@
     }
   };
 
-  // Runs one asynchronous operation. Its result counts only for the source that asked.
-  AvplayVideo.prototype._run = function (start, done, failed, timeoutMs) {
+  // Runs one asynchronous operation. Its result counts only for the source that asked, and only
+  // while that source is wanted. `silent`: no answer came in time; has to give the source up.
+  AvplayVideo.prototype._run = function (start, done, failed, silent) {
     var self = this;
     var gen = this._gen;
-    var op = this._op = { timer: 0 };
+    var op = this._op = { timer: 0, waitMs: 0, silent: silent };
     function settle(handler) {
       return function (arg) {
         if (self._op !== op) return;
         self._dropOp();
-        if (gen === self._gen && !self._failed) handler.call(self, arg);
+        if (gen === self._gen && !self._stale) handler.call(self, arg);
         self._pump();
       };
     }
-    op.timer = setTimeout(function () { settle(failed)(TIMED_OUT); }, timeoutMs);
+    this._watch(ANSWER_MS);
     try {
       start(settle(done), settle(failed));
     } catch (err) {
@@ -272,30 +275,54 @@
     }
   };
 
+  // Gives whatever holds the player this long, then takes the player back. A late callback still
+  // counts as settled until that has worked.
+  AvplayVideo.prototype._watch = function (ms) {
+    var self = this;
+    var op = this._op;
+    clearTimeout(op.timer);
+    op.waitMs = ms;
+    op.timer = setTimeout(function () {
+      // Behind another app neither AVPlay nor this timer can be relied on.
+      if (self._doc.hidden) return self._watch(ms);
+      if (!self._stale) op.silent.call(self);
+      self._release();
+    }, ms);
+  };
+
   AvplayVideo.prototype._dropOp = function () {
     if (this._op) clearTimeout(this._op.timer);
     this._op = null;
-    clearTimeout(this._teardownTimer);
-    this._teardownTimer = 0;
   };
 
-  AvplayVideo.prototype._closeSoon = function () {
-    var self = this;
-    if (this._teardownTimer) return;
-    this._teardownTimer = setTimeout(function () {
-      self._dropOp();
-      self._pump();
-    }, TEARDOWN_WAIT_MS);
+  // Closes the player and moves on, or keeps everything waiting until AVPlay does let go.
+  AvplayVideo.prototype._release = function () {
+    this._stale = true;
+    if (this._close()) {
+      this._dropOp();
+      this._pump();
+      return;
+    }
+    if (!this._op) this._op = { timer: 0, waitMs: 0 };
+    this._watch(RELEASE_MS);
   };
 
+  // Whether nothing is open any more. A refused close leaves the source open and stale.
   AvplayVideo.prototype._close = function () {
-    this._stale = false;
     this._life += 1;
     this._stopTicking();
-    if (!this._opened) return;
-    this._resetNative();
-    try { this._av.stop(); } catch (_) {}
-    try { this._av.close(); } catch (_) {}
+    if (this._opened) {
+      this._resetNative();
+      try { this._av.stop(); } catch (_) {}
+      try {
+        this._av.close();
+      } catch (_) {
+        this._opened = true;
+        return false;
+      }
+    }
+    this._stale = false;
+    return true;
   };
 
   AvplayVideo.prototype._open = function () {
@@ -315,8 +342,10 @@
     this._run(function (ok, no) {
       self._av.prepareAsync(ok, no);
     }, this._onPrepared, function (err) {
-      this._fail(err === TIMED_OUT ? 2 : errorCode(err, false));
-    }, OPEN_TIMEOUT_MS);
+      this._fail(errorCode(err, false));
+    }, function () {
+      this._fail(2);
+    });
   };
 
   AvplayVideo.prototype._onPrepared = function () {
@@ -353,11 +382,13 @@
       this._target = this._position;
       this.seeking = true;
     }
-    this._close();
+    this._release();
   };
 
   AvplayVideo.prototype._restore = function () {
     var self = this;
+    // Links expire while the app is away. The shell asks the Brain for a new one.
+    function lapsed() { this._fail(2, true); }
     this._run(function (ok, no) {
       self._av.restoreAsync(self._src, Math.round(self._position * 1000), false, ok, no);
     }, function () {
@@ -366,11 +397,16 @@
       // AVPlay decides what it comes back as; _applyPlay() then holds it to the viewer's wish.
       try { this._playing = this._av.getState() === "PLAYING"; } catch (_) {}
       if (this._playing) this._startTicking();
-      if (this._audioPick >= 0) this._audioApplied = -1;
-    }, function () {
-      // Links expire while the app is away. The shell asks the Brain for a new one.
-      this._fail(2, true);
-    }, OPEN_TIMEOUT_MS);
+      // It may come back with its own defaults. _pump() sets the picture and the language again.
+      this._fitApplied = "";
+      this._audioApplied = this._audioDefault;
+      try { this._av.setSilentSubtitle(true); } catch (_) {}
+      // The end of a wait from before may never be reported.
+      if (this._buffering) {
+        this._buffering = false;
+        this._emit("canplay");
+      }
+    }, lapsed, lapsed);
   };
 
   AvplayVideo.prototype._seek = function () {
@@ -403,7 +439,10 @@
       }
       // It keeps playing where it was, and the clock below says where that is.
       this._seekSettled();
-    }, SEEK_TIMEOUT_MS);
+    }, function () {
+      // The target stays its place, for the shell to open the source there again.
+      this._fail(4);
+    });
   };
 
   AvplayVideo.prototype._seekSettled = function () {
@@ -458,8 +497,16 @@
       };
     }
     return {
-      onbufferingstart: live(function () { this._emit("waiting"); }),
-      onbufferingcomplete: live(function () { this._emit("canplay"); }),
+      onbufferingstart: live(function () {
+        this._buffering = true;
+        // Only progress from here on says that it is over.
+        this._clock = -1;
+        this._emit("waiting");
+      }),
+      onbufferingcomplete: live(function () {
+        this._buffering = false;
+        this._emit("canplay");
+      }),
       onstreamcompleted: live(function () {
         this.ended = true;
         this.seeking = false;
@@ -476,7 +523,12 @@
       onerror: live(function (type) {
         // The seek's own callback decides about that one.
         if (/SEEK_FAILED/.test(String(type))) return;
-        this._fail(errorCode(type, this._proved));
+        // Suspended, or being restored, it is the link that lapsed. AVPlay may say so here before
+        // the restore's own callback does.
+        if (this._suspended) this._fail(2, true);
+        else this._fail(errorCode(type, this._proved));
+        // The callback of whatever is pending normally follows. It must not hold up the next source.
+        if (this._op) this._watch(RELEASE_MS);
       })
     };
   };
@@ -517,53 +569,60 @@
     }
     if (this.seeking) return;
     this._position = ms / 1000;
+    if (this._buffering && step > 0) {
+      // It plays, whether or not AVPlay said that buffering ended.
+      this._buffering = false;
+      this._fire("playing");
+      return;
+    }
     this._fire("timeupdate");
   };
 
-  // AVPlay lists tracks only once it plays. Fails the source when it has sound and none of it can
-  // be decoded: AVPlay itself would play on in silence.
+  // AVPlay lists tracks only once it plays. Fails a source that has sound but no picture.
   AvplayVideo.prototype._readTracks = function () {
     var found = [];
     var current = -1;
     try { found = this._av.getTotalTrackInfo() || []; } catch (_) {}
-    if (!found.length && ++this._trackTries < TRACK_TRIES) return;
+    var size = null;
+    var audio = [];
+    for (var i = 0; i < found.length; i++) {
+      if (!found[i]) continue;
+      var info = parseInfo(found[i].extra_info);
+      if (found[i].type === "VIDEO") {
+        size = { width: parseInt(info.Width, 10) || 1920, height: parseInt(info.Height, 10) || 1080 };
+      } else if (found[i].type === "AUDIO" && Number(found[i].index) >= 0) {
+        audio.push({ native: Number(found[i].index), language: String(info.language || ""), decodable: !UNDECODABLE.test(String(info.fourCC || "")) });
+      }
+    }
+    if (!size) {
+      if (++this._trackTries < TRACK_TRIES) return;
+      if (audio.length) return this._fail(3);
+      // Nothing but a clock to go by: call it the plain 16:9 picture it most likely is.
+      size = { width: 1920, height: 1080 };
+    }
     try {
       (this._av.getCurrentStreamInfo() || []).forEach(function (stream) {
         if (stream.type === "AUDIO") current = Number(stream.index);
       });
     } catch (_) {}
     this._tracksRead = true;
-    // Nothing but a clock to go by: call it the plain 16:9 picture it most likely is.
-    var size = found.length ? { width: 0, height: 0 } : { width: 1920, height: 1080 };
-    var audio = [];
-    for (var i = 0; i < found.length; i++) {
-      if (!found[i] || !(Number(found[i].index) >= 0)) continue;
-      var info = parseInfo(found[i].extra_info);
-      if (found[i].type === "VIDEO") {
-        size = { width: parseInt(info.Width, 10) || 1920, height: parseInt(info.Height, 10) || 1080 };
-      } else if (found[i].type === "AUDIO") {
-        audio.push({ native: Number(found[i].index), language: String(info.language || ""), decodable: !UNDECODABLE.test(String(info.fourCC || "")) });
-      }
-    }
     this._size = size;
     this.audioTracks.length = 0;
-    var firstDecodable = -1;
+    if (audio.length) this._audioDefault = 0;
     for (var j = 0; j < audio.length; j++) {
       this.audioTracks.push(this._audioTrack(j, audio[j]));
-      if (audio[j].native === current) this._audioApplied = j;
-      if (firstDecodable < 0 && audio[j].decodable) firstDecodable = j;
+      if (audio[j].native === current) this._audioDefault = j;
     }
-    if (!audio.length) return;
-    if (firstDecodable < 0) return this._fail(3);
-    if (this._audioApplied < 0) this._audioApplied = 0;
-    if (this._audioPick < 0 && !audio[this._audioApplied].decodable) this._audioPick = firstDecodable;
+    this._audioApplied = this._audioDefault;
     this._applyAudio();
   };
 
   AvplayVideo.prototype._audioTrack = function (position, info) {
     var self = this;
     return Object.defineProperty({
-      language: info.language, label: "", kind: "", native: info.native, decodable: info.decodable
+      language: info.language, label: "", kind: "", native: info.native, decodable: info.decodable,
+      // AVPlay turned it down. The viewer may ask for it again; the shell does not on its own.
+      refused: false
     }, "enabled", {
       enumerable: true,
       // A pick made while paused counts at once; AVPlay takes it when playback continues.
@@ -577,17 +636,36 @@
     });
   };
 
+  // Brings AVPlay to the picked track. With or without a pick, what plays must be a track that can
+  // be decoded: AVPlay itself would go on in silence. Fails the source when there is none.
   AvplayVideo.prototype._applyAudio = function () {
+    var tracks = this.audioTracks;
     var pick = this._audioPick;
-    if (pick < 0 || pick === this._audioApplied || !this._playing || !this.audioTracks[pick]) return;
-    try {
-      this._av.setSelectTrack("AUDIO", this.audioTracks[pick].native);
-      this._audioApplied = pick;
-    } catch (_) {
+    if (!this._playing || !this._tracksRead || !tracks.length) return;
+    if (pick >= 0 && pick !== this._audioApplied && !(tracks[pick] && this._selectTrack(pick))) {
       // Whatever plays, plays on; the track menu shows it again.
       this._audioPick = -1;
       this._later(function () { this.audioTracks._fire("addtrack"); });
     }
+    if (tracks[this._audioApplied].decodable) return;
+    for (var i = 0; i < tracks.length; i++) {
+      if (i === pick || !tracks[i].decodable || !this._selectTrack(i)) continue;
+      this._audioPick = i;
+      return;
+    }
+    this._fail(3);
+  };
+
+  AvplayVideo.prototype._selectTrack = function (position) {
+    var track = this.audioTracks[position];
+    try {
+      this._av.setSelectTrack("AUDIO", track.native);
+      this._audioApplied = position;
+      track.refused = false;
+    } catch (_) {
+      track.refused = true;
+    }
+    return !track.refused;
   };
 
   root.VelvetAvplayVideo = AvplayVideo;

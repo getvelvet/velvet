@@ -12,6 +12,8 @@ client-tv/android/local.properties
 client-tv/webos/dist/
 client-tv/tizen/dist/
 client-tv/web-shell/wasm/*.wasm
+# Where builds before web-shell/ put the cores.
+client-tv/webos/wasm/*.wasm
 plugins/**/_build/
 plugins/**/target/
 *.component.wasm

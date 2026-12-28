@@ -706,7 +706,8 @@
     for (var i = 0; i < list.length; i++) {
       var track = list[i];
       var entry = tracks[i];
-      if (!track) continue;
+      // Samsung's list also names tracks the TV cannot decode, or has just refused to play.
+      if (!track || track.decodable === false || track.refused) continue;
       var lang = language(track.language) || language(entry && entry.lang);
       var rank = lang === target ? 2 : (prefs.mode === "dual" && original && lang === original ? 1 : 0);
       if (!rank || rank < best) continue;

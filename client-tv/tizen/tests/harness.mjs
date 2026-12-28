@@ -23,13 +23,18 @@ export class Clock {
       setInterval: (fn, ms) => set(fn, ms, ms), clearInterval: clear,
     };
   }
+  /** The TV froze the app: time passed, and every timer due by now runs late. */
+  freeze(ms) { this.now += ms; }
   *steps(ms) {
     const end = this.now + ms;
+    let still = 0;
     for (;;) {
       let id = 0, next = null;
       for (const [key, timer] of this.timers) if (timer.at <= end && (!next || timer.at < next.at)) [id, next] = [key, timer];
       const at = next ? next.at : end;
+      if (at <= this.now && ++still > 1000) throw new Error("the page keeps scheduling itself without time passing");
       if (at > this.now) {
+        still = 0;
         const gone = at - this.now;
         this.now = at;
         this.onAdvance(gone);
@@ -62,14 +67,17 @@ const LIVE = ["PLAYING", "PAUSED"];
  * webapis.avplay with Samsung's documented rules turned into errors. Any call a TV may refuse is
  * thrown *and* kept in `violations`, because the facade is allowed to survive one but not to make
  * one: a wrong state, a call during a pending prepare / seek / restore, a seek to the very start
- * or end.
+ * or end. `opMs` is how long an operation takes. One that hangs never answers and never lets go,
+ * except to a close.
  */
 export class StrictAvplay {
   constructor(clock, media = {}) {
     this.clock = clock;
     this.media = {
       durationMs: 7_200_000, tracks: [VIDEO, audio(1, "eng"), audio(2, "jpn")], current: 1,
-      prepare: "ok", seek: "ok", restore: "ok", opMs: 400, restoresTo: null, cropped: false, stalled: false, ...media,
+      prepare: "ok", seek: "ok", restore: "ok", opMs: 400, restoresTo: null, cropped: false, stalled: false,
+      // Raw indexes setSelectTrack refuses, and how many track lists come without the picture.
+      refuses: [], videoAfter: 0, ...media,
     };
     this.state = "NONE";
     this.suspendedFrom = null;
@@ -82,6 +90,8 @@ export class StrictAvplay {
     this.calls = [];
     this.selected = null;
     this.displayMethod = null;
+    this.silentSubtitle = false;
+    this.tracks = [];
   }
   _call(name, states, ...args) {
     this.calls.push([name, ...args]);
@@ -94,16 +104,20 @@ export class StrictAvplay {
   }
   _async(kind, mode, ok, no, error, done) {
     if (mode === "throw") throw Object.assign(new Error(error), { name: "InvalidAccessError" });
-    const op = this.pending = { kind, hung: mode === "hang" };
-    // A dead operation frees the player in the end, but its callback never comes.
+    const op = this.pending = { kind, dead: mode === "hang" };
+    if (op.dead) return;
     this.clock.globals.setTimeout(() => {
       if (this.pending !== op) return;
       this.pending = null;
-      if (op.hung) return;
-      if (mode === "ok") { done(); ok(); } else no({ name: "UnknownError", message: error });
-    }, op.hung ? 14_900 : this.media.opMs);
+      if (mode === "ok" && !op.dead) { done(); ok(); } else no({ name: "UnknownError", message: error });
+    }, this.media.opMs);
   }
-  open(url) { this._call("open", ["NONE", "IDLE"], url); if (this.media.open === "throw") throw new Error("PLAYER_ERROR_INVALID_URI"); this.url = url; this.state = "IDLE"; this.pos = 0; }
+  /** An error on the listener. Whatever was pending cannot succeed after it, and may be closed. */
+  raise(type) {
+    if (this.pending && !/SEEK_FAILED/.test(type)) this.pending.dead = true;
+    this.listener.onerror?.(type);
+  }
+  open(url) { this._call("open", ["NONE", "IDLE"], url); if (this.media.open === "throw") throw new Error("PLAYER_ERROR_INVALID_URI"); this.url = url; this.state = "IDLE"; this.pos = 0; this.tracks = this.media.tracks; }
   setListener(listener) { this._call("setListener", ANY); this.listener = listener; }
   setDisplayRect(...rect) { this._call("setDisplayRect", OPEN, ...rect); }
   setDisplayMethod(method) {
@@ -112,7 +126,7 @@ export class StrictAvplay {
     if (!known.includes(method) && !this.media.cropped) throw Object.assign(new Error(method), { name: "TypeMismatchError" });
     this.displayMethod = method;
   }
-  setSilentSubtitle(on) { this._call("setSilentSubtitle", OPEN, on); }
+  setSilentSubtitle(on) { this._call("setSilentSubtitle", OPEN, on); this.silentSubtitle = on; }
   prepareAsync(ok, no) {
     this._call("prepareAsync", ["IDLE"]);
     this._async("prepareAsync", this.media.prepare, ok, no, this.media.error ?? "PLAYER_ERROR_CONNECTION_FAILED", () => { this.state = "READY"; });
@@ -121,7 +135,7 @@ export class StrictAvplay {
   pause() { this._call("pause", LIVE); this.state = "PAUSED"; }
   _end(name) {
     // Closing over an operation that will never answer is the only way out of it.
-    if (this.pending?.hung) { this.forcedCloses += 1; this.pending = null; }
+    if (this.pending?.dead) { this.forcedCloses += 1; this.pending = null; }
     this._call(name, ANY);
     this.suspendedFrom = this.selected = null;
   }
@@ -135,11 +149,11 @@ export class StrictAvplay {
   getCurrentTime() { this._call("getCurrentTime", ANY); return Math.round(this.pos); }
   getDuration() { this._call("getDuration", ANY); return this.media.durationMs; }
   getState() { this._call("getState", ANY); return this.suspendedFrom ? "NONE" : this.state; }
-  getTotalTrackInfo() { this._call("getTotalTrackInfo", LIVE); return this.media.tracks; }
-  getCurrentStreamInfo() { this._call("getCurrentStreamInfo", ["READY", ...LIVE]); return this.media.tracks.filter(t => t.type === "VIDEO" || t.index === this.selected); }
+  getTotalTrackInfo() { this._call("getTotalTrackInfo", LIVE); return this.media.videoAfter-- > 0 ? this.tracks.filter(t => t.type !== "VIDEO") : this.tracks; }
+  getCurrentStreamInfo() { this._call("getCurrentStreamInfo", ["READY", ...LIVE]); return this.tracks.filter(t => t.type === "VIDEO" || t.index === this.selected); }
   setSelectTrack(type, index) {
     this._call("setSelectTrack", ["PLAYING"], type, index);
-    if (this.media.select === "throw") throw new Error("PLAYER_ERROR_INVALID_OPERATION");
+    if (this.media.refuses.includes(index)) throw new Error("PLAYER_ERROR_INVALID_OPERATION");
     this.selected = index;
   }
   suspend() { this._call("suspend", LIVE); this.suspendedFrom = this.state; }
@@ -149,6 +163,10 @@ export class StrictAvplay {
       this.state = this.media.restoresTo ?? this.suspendedFrom;
       this.suspendedFrom = null;
       this.pos = ms;
+      // Samsung does not say what else survives. Assume nothing does.
+      this.displayMethod = null;
+      this.silentSubtitle = false;
+      this.selected = this.media.current;
     });
   }
   /** Time passes for whatever plays. */

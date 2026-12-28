@@ -49,6 +49,46 @@ test("plays the chosen language by AVPlay's own index and reports the real pictu
   clean(t);
 });
 
+test("the viewer's language is found behind a track the TV cannot decode", async () => {
+  const cases = [
+    [[VIDEO, audio(1, "eng", "DTS"), audio(2, "spa", "AC-3"), audio(3, "eng", "AC-3")], "en"],
+    [[VIDEO, audio(1, "spa", "AC-3"), audio(2, "eng", "DTS"), audio(3, "eng", "AC-3")], "en"],
+    [[VIDEO, audio(1, "jpn", "TRUEHD"), audio(2, "eng", "AC-3"), audio(3, "jpn", "AC-3")], "ja"],
+  ];
+  for (const [tracks, original_language] of cases) {
+    const t = shell({ tracks });
+    t.brain.resolveStreamsRaw = async () => JSON.stringify({ auto_play: A, candidates: [A, B], audio_mode: "sub", original_language });
+    await t.playA();
+    assert.equal(t.avplay.selected, 3, tracks[1].extra_info);
+    assert.deepEqual([...t.video.audioTracks].map(a => a.enabled), [false, false, true], "still one entry for each of the Brain's");
+    clean(t);
+  }
+});
+
+test("a language AVPlay refuses is asked for once; the next track in it gets its turn, and the viewer may insist", async () => {
+  const picks = t => t.avplay.calls.filter(c => c[0] === "setSelectTrack").map(c => c[2]);
+  for (const [extra, refuses, asked, playing] of [
+    [[], [2], [2], 1],
+    [[audio(3, "jpn")], [2], [2, 3], 3],
+    [[audio(3, "jpn")], [2, 3], [2, 3], 1],
+  ]) {
+    const t = shell({ tracks: [VIDEO, audio(1, "eng"), audio(2, "jpn"), ...extra], refuses });
+    t.brain.resolveStreamsRaw = async () => JSON.stringify({ auto_play: A, candidates: [A, B], audio_mode: "sub", original_language: "ja" });
+    await t.playA();
+    // Everything that makes the shell look at the languages again.
+    t.avplay.listener.onbufferingstart();
+    await t.run(5000);
+    assert.deepEqual(picks(t), asked);
+    assert.deepEqual([t.avplay.selected, t.avplay.state, t.video.error], [playing, "PLAYING", null]);
+    const menu = JSON.parse(t.feeds.filter(([kind]) => kind === ABI.FeedKind.playback_tracks).at(-1)[1]);
+    assert.equal(menu.audio_tracks.findIndex(a => a.selected), playing - 1, "the menu shows what plays");
+    t.avplay.media.refuses = [];
+    t.player.selectAudio(1);
+    assert.equal(t.avplay.selected, 2);
+    clean(t);
+  }
+});
+
 // ---------------- #94: going back when a manual switch fails ----------------
 
 for (const [name, fault, notice, outcomes] of [
@@ -56,7 +96,10 @@ for (const [name, fault, notice, outcomes] of [
   ["cannot be opened", { open: "throw" }, NOTICES.start, []],
   ["is refused by AVPlay", { prepare: "fail", error: "PLAYER_ERROR_NOT_SUPPORTED_FILE" }, NOTICES.start, []],
   ["has only DTS sound", { tracks: [VIDEO, audio(1, "eng", "DTS")] }, NOTICES.decode, ["pb-2:decoder_error"]],
-  ["plays no picture", { tracks: [audio(1, "eng")] }, NOTICES.start, ["pb-2:network_error"]],
+  ["plays no picture", { tracks: [audio(1, "eng")] }, NOTICES.decode, ["pb-2:decoder_error"]],
+  ["needs 32 s to prepare", { opMs: 32_000 }, NOTICES.start, ["pb-2:network_error"]],
+  ["has DTS sound and an AC-3 track AVPlay will not switch to", { tracks: [VIDEO, audio(1, "eng", "DTS"), audio(2, "eng")], refuses: [2] },
+    NOTICES.decode, ["pb-2:decoder_error"]],
 ]) {
   test(`a picked source that ${name} gives way to the previous one, at its place`, async () => {
     const t = shell();
@@ -159,6 +202,8 @@ test("a link that lapsed behind Home comes back as a new one, on Play, as often 
     assert.equal(t.avplay.suspendedFrom, "PAUSED");
     t.avplay.media.restore = "fail";
     await t.hide(false);
+    // The second time, the listener hears of it before the restore's own callback.
+    if (round === 2) t.avplay.raise("PLAYER_ERROR_CONNECTION_FAILED");
     await t.run(30_000);
     assert.equal(t.plays.length, round, "not before the viewer wants it");
     assert.equal(t.player.active, true);
@@ -171,6 +216,26 @@ test("a link that lapsed behind Home comes back as a new one, on Play, as often 
     assert.equal(t.avplay.state, "PLAYING");
   }
   assert.deepEqual(t.outcomes, [], "and nobody is blamed");
+  clean(t);
+});
+
+test("the buffering pill does not outlast the wait, through Home or an end AVPlay never reports", async () => {
+  const t = shell();
+  t.bindInput();
+  await t.playA();
+  t.avplay.listener.onbufferingstart();
+  await t.run(10);
+  assert.equal(t.player.buffering, true);
+  await t.run(1000);
+  assert.equal(t.player.buffering, false);
+  t.avplay.listener.onbufferingstart();
+  await t.run(10);
+  await t.hide(true);
+  await t.run(5000);
+  assert.equal(t.player.buffering, true);
+  await t.hide(false);
+  await t.run(1000);
+  assert.deepEqual([t.player.buffering, t.avplay.state], [false, "PAUSED"]);
   clean(t);
 });
 

@@ -87,7 +87,8 @@ with zipfile.ZipFile(src) as a, zipfile.ZipFile(dst, "w") as b:
     for i in a.infolist():
         data = a.read(i)
         if how == "id" and i.filename == "config.xml": data = data.replace(b"getvelvet0", b"somebody00")
-        if how == "missing" and i.filename == "LICENSE": continue
+        if how == "without:" + i.filename: continue
+        if how == "empty:" + i.filename: data = b""
         if how == "doctype" and i.filename == "config.xml": data = data.replace(b"<widget", b'<!DOCTYPE x [<!ENTITY a "b">]><widget', 1)
         b.writestr(i, data)
     if how == "traversal": b.writestr("../evil.js", "x")
@@ -96,9 +97,13 @@ with zipfile.ZipFile(src) as a, zipfile.ZipFile(dst, "w") as b:
     if how == "signed":
         b.writestr("author-signature.xml", "x"); b.writestr("signature1.xml", "x")
 `;
-  for (const [how, why] of [["id", /app id 'somebody00\.Velvet'/], ["missing", /missing or empty LICENSE/], ["doctype", /unexpected config\.xml/],
+  for (const [how, why] of [["id", /app id 'somebody00\.Velvet'/], ["without:LICENSE", /missing or empty LICENSE$/m],
+    // Whatever index.html loads.
+    ...["js/core-host.js", "js/player.js", "js/abi_layout.js", "styles.css"].flatMap(name =>
+      ["without:", "empty:"].map(how => [how + name, new RegExp(`missing or empty ${name.replace(".", "\\.")}$`, "m")])),
+     ["doctype", /unexpected config\.xml/],
     ["traversal", /unexpected path/], ["symlink", /links and special files/], ["signed", null]]) {
-    const bad = path.join(dir, how + ".wgt"), out = path.join(dir, how);
+    const bad = path.join(dir, how.replace(/\W/g, "-") + ".wgt"), out = bad + ".d";
     execFileSync("python3", ["-c", edit, good, bad, how]);
     const result = stage("--check-wgt", bad, "--out", out);
     if (why) {

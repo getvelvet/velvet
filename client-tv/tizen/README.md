@@ -49,9 +49,9 @@ The same files give the same unsigned `.wgt`, byte for byte, on any machine.
 
 AVPlay allows no other call while a prepare, seek or restore is pending, and it says "playing" before there is a picture. `avplay-video.js` keeps those rules in one place:
 
-- Callers only change what is wanted. `_pump()` alone talks to AVPlay, one operation at a time, and waits for a pending one even to close it. One that never answers is closed after three seconds.
+- Callers only change what is wanted. `_pump()` alone talks to AVPlay, one operation at a time, and waits for a pending one even to close it. One that has not answered after 40 seconds is given up. The next source opens only once AVPlay has really closed the last one.
 - `playing` fires once the clock really moves. The automatic return to the previous source depends on that.
-- Before that, it checks the sound. Samsung TVs play neither DTS nor TrueHD and would go on in silence, so it switches to a track that can be heard, or reports a decode error so the next source gets its turn. A film without sound, or without track details, is left alone.
+- Before that, it checks the sound. Samsung TVs play neither DTS nor TrueHD and would go on in silence, so it switches to a track that can be heard, or reports a decode error so the next source gets its turn. A source with sound but no picture ends the same way. A film without sound, or without track details, is left alone.
 - Home suspends playback. It comes back paused. If the link has lapsed meanwhile, Play fetches a new one.
 
 ## Known limits
@@ -70,7 +70,7 @@ Please report these with the TV's model and Tizen version:
 3. A 4K HDR10 MKV plays, resumes where you left it, and seeks forward and back.
 4. Another audio language can be picked, and a film with only DTS sound moves on to another source.
 5. Fill crops the picture, or leaves it letterboxed. It must not stretch it.
-6. Home and back returns paused, and Play goes on from there.
+6. Home and back returns paused, and Play goes on from there, still filling the screen if Fill was on. Also try Home while a source is still opening, and stay away for a few minutes: the TV may freeze Velvet meanwhile, and the source must still open on return.
 7. Back closes the on-screen keyboard first, and leaves Velvet only from the top of the first screen.
 
 ## Tests
