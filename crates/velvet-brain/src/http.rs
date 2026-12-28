@@ -40,7 +40,7 @@ use velvet_artwork::{
     sniff_content_type, upgrade_legacy_bytes,
 };
 use velvet_db::EnrolledRole;
-use velvet_plugins::ResolvedPlayback;
+use velvet_plugins::{ResolvedPlayback, is_definitive_miss};
 use velvet_proto::{
     ApiErrorBody, DeviceProfile, HistoryRemoveRequest, HistoryRemoveResponse,
     HistoryRestoreRequest, HistoryRestoreResponse, MediaItem, MediaKind, RemoteEvent,
@@ -3006,37 +3006,6 @@ const RATE_LIMIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(
 fn is_rate_limited(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
-}
-
-/// One provider's own failure is a definitive "not cached" answer. The plugin
-/// host wraps a guest error as `debrid resolve failed: {plugin_id}: {guest}`,
-/// and both debrid guests write `{slug}: torrent is not cached ...`. Only that
-/// exact shape counts: a host-made trap or timeout, a rate limit, or an HTTP
-/// error that merely quotes the wording never clears cache truth.
-fn is_definitive_miss(provider: &str, message: &str) -> bool {
-    let rest = message.trim();
-    let rest = rest.strip_prefix("debrid resolve failed: ").unwrap_or(rest);
-    let Some(guest) = rest.strip_prefix(&format!("{provider}: ")) else {
-        return false;
-    };
-    if guest.starts_with("trapped: ") || guest.starts_with("timed out") {
-        return false;
-    }
-    let reason = match guest.split_once(": ") {
-        Some((slug, reason))
-            if !slug.is_empty()
-                && slug
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
-        {
-            reason
-        }
-        _ => guest,
-    };
-    reason
-        .to_ascii_lowercase()
-        .starts_with("torrent is not cached")
-        && !is_rate_limited(message)
 }
 
 /// A request a reverse proxy forwarded: its socket peer is the proxy, not the TV.

@@ -524,6 +524,8 @@ impl wit_types::Host for PluginState {}
 
 #[derive(Clone)]
 enum PluginKind {
+    #[cfg(test)]
+    TestScraper,
     Catalog(catalog::CatalogPluginPre<PluginState>),
     Scraper(scraper::ScraperPluginPre<PluginState>),
     Debrid(debrid::DebridPluginPre<PluginState>),
@@ -541,6 +543,8 @@ enum PluginKind {
 impl PluginKind {
     fn world_roles(&self) -> &'static [&'static str] {
         match self {
+            #[cfg(test)]
+            PluginKind::TestScraper => &["scraper"],
             PluginKind::Catalog(_) | PluginKind::EvidenceV2(..) => policy::CATALOG_ROLES,
             PluginKind::Scraper(_) | PluginKind::ScraperV2(..) => &["scraper"],
             PluginKind::Debrid(_) | PluginKind::DebridV2(..) => policy::DEBRID_ROLES,
@@ -549,6 +553,8 @@ impl PluginKind {
 
     fn abi(&self) -> Abi {
         match self {
+            #[cfg(test)]
+            PluginKind::TestScraper => Abi::V1,
             PluginKind::Catalog(_) | PluginKind::Scraper(_) | PluginKind::Debrid(_) => Abi::V1,
             PluginKind::EvidenceV2(..) | PluginKind::ScraperV2(..) | PluginKind::DebridV2(..) => {
                 Abi::V2
@@ -594,6 +600,9 @@ impl LoadedPlugin {
 /// Credential-dependent plugin routing, swapped atomically with secrets.
 #[derive(Default)]
 struct PluginRoutes {
+    /// Stamped under the context write lock so every route selection reads
+    /// the component and its provider generation in one snapshot.
+    generation: u64,
     plugins: Arc<[Arc<LoadedPlugin>]>,
     scrapers: Arc<[Arc<LoadedPlugin>]>,
     /// Configured catalog plugins, TMDb first.
@@ -966,6 +975,7 @@ impl Inner {
     fn store(
         &self,
         plugin_id: &str,
+        generation: u64,
         roles: Arc<Vec<String>>,
         allowed_hosts: Arc<Vec<String>>,
         call: CallContext,
@@ -991,7 +1001,7 @@ impl Inner {
                 .call
                 .meter
                 .observer
-                .set((observer, state.ctx.generation, revision));
+                .set((observer, generation, revision));
         }
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -1013,18 +1023,20 @@ impl Inner {
         ))
     }
 
-    fn plugin_store(&self, plugin: &LoadedPlugin) -> Store<PluginState> {
-        self.plugin_store_with(plugin, CallMode::Standard, None)
+    fn plugin_store(&self, plugin: &LoadedPlugin, generation: u64) -> Store<PluginState> {
+        self.plugin_store_with(plugin, generation, CallMode::Standard, None)
     }
 
     fn plugin_store_with(
         &self,
         plugin: &LoadedPlugin,
+        generation: u64,
         mode: CallMode,
         allowance: Option<u32>,
     ) -> Store<PluginState> {
         self.store(
             &plugin.info.id,
+            generation,
             plugin.roles.clone(),
             plugin.allowed_hosts.clone(),
             plugin.call(mode, allowance),
@@ -1066,6 +1078,7 @@ impl Inner {
         let plugin_ids: HashSet<String> = plugins.iter().map(|p| p.info.id.clone()).collect();
         let addons = addons::resolve_addons(&secrets.addons, &plugin_ids);
         PluginRoutes {
+            generation: 0,
             plugins,
             scrapers: scrapers.into(),
             catalogs: catalogs.into(),
@@ -1076,6 +1089,7 @@ impl Inner {
     }
 
     fn publish_routes(&self, mut routes: PluginRoutes, ctx: &HostContext) {
+        routes.generation = ctx.generation;
         // Every addon that stays as it was keeps its incarnation; one that
         // is new, re-added, re-pointed or re-scoped gets a number never
         // used before. Held until the routes are live.
@@ -1449,19 +1463,64 @@ fn v2_resolve_allowance(provider: &str) -> u32 {
     }
 }
 
-fn v1_resolve_failure(message: String) -> DebridFailure {
+/// Only a guest's own miss can retire cache truth. The host may prefix its
+/// id and the guest may repeat it as a slug (e.g. realdebrid: real-debrid).
+pub fn is_definitive_miss(provider: &str, message: &str) -> bool {
+    let rest = message.trim();
+    let rest = rest.strip_prefix("debrid resolve failed: ").unwrap_or(rest);
+    let Some(guest) = rest
+        .strip_prefix(provider)
+        .and_then(|s| s.strip_prefix(": "))
+    else {
+        return false;
+    };
+    let reason = match guest.split_once(": ") {
+        Some((slug, reason)) if slug.replace(['-', '_'], "").eq_ignore_ascii_case(provider) => {
+            reason
+        }
+        _ => guest,
+    };
+    // Unknown status text may be an upstream failure, not a cache answer.
+    matches!(
+        reason.to_ascii_lowercase().as_str(),
+        "not cached"
+            | "torrent is not cached"
+            | "torrent is not cached (status: magnet_conversion)"
+            | "torrent is not cached (status: waiting_files_selection)"
+            | "torrent is not cached (status: queued)"
+            | "torrent is not cached (status: downloading)"
+    )
+}
+
+fn v1_resolve_failure(provider: &str, message: String) -> DebridFailure {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("no file matches") {
-        DebridFailure::NoMatchingFile
-    } else if lower.contains("not cached") {
-        DebridFailure::NotCached
-    } else if lower.contains("429")
+    if lower.contains("429")
         || lower.contains("rate limit")
+        || lower.contains("rate-limit")
         || lower.contains("too many requests")
     {
         DebridFailure::RateLimited {
             retry_after: retry_after_from_message(&message),
         }
+    } else if [
+        "http 401",
+        "unauthorized",
+        "authentication failed",
+        "auth failed",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        DebridFailure::AuthFailed
+    } else if lower.contains("http ") || lower.contains("quota") || lower.contains("monthly limit")
+    {
+        DebridFailure::Upstream(cap_str(message))
+    } else if lower.contains("no file matches") {
+        DebridFailure::NoMatchingFile
+    } else if matches!(lower.trim(), "not cached" | "torrent is not cached")
+        || is_definitive_miss(provider, &message)
+    {
+        DebridFailure::NotCached
     } else {
         DebridFailure::Upstream(cap_str(message))
     }
@@ -2217,7 +2276,8 @@ impl PluginHost {
     /// prefix (`"trakt/trending_movies"`); otherwise catalog plugins are tried
     /// in priority order (TMDb first) and the first non-empty result wins.
     pub async fn fetch_feed(&self, feed: &str, page: u32) -> Result<Vec<MediaItem>> {
-        let catalogs = self.catalogs();
+        let routes = self.inner.routes();
+        let catalogs = &routes.catalogs;
         let (targets, feed_name) = match feed.split_once('/') {
             Some((id, rest)) => {
                 let p = catalogs
@@ -2234,7 +2294,10 @@ impl PluginHost {
         let mut errors = Vec::new();
         let mut any_ok = false;
         for plugin in targets {
-            match self.call_feed(plugin, feed_name, page).await {
+            match self
+                .call_feed(plugin, routes.generation, feed_name, page)
+                .await
+            {
                 Ok(items) if !items.is_empty() => return Ok(items),
                 Ok(_) => any_ok = true,
                 Err(e) => errors.push(e),
@@ -2250,13 +2313,14 @@ impl PluginHost {
     async fn call_feed(
         &self,
         plugin: &LoadedPlugin,
+        generation: u64,
         feed: &str,
         page: u32,
     ) -> Result<Vec<MediaItem>, String> {
         let PluginKind::Catalog(pre) = &plugin.kind else {
             return Err("not a catalog plugin".into());
         };
-        let mut store = self.inner.plugin_store(plugin);
+        let mut store = self.inner.plugin_store(plugin, generation);
         let items = with_timeout(
             &self.inner,
             &plugin.info.id,
@@ -2284,6 +2348,7 @@ impl PluginHost {
     async fn fan_out<T, F, Fut>(
         &self,
         plugins: &[Arc<LoadedPlugin>],
+        generation: u64,
         deadline: impl Into<CallDeadline>,
         (mode, allowance): (CallMode, Option<u32>),
         call: F,
@@ -2300,7 +2365,7 @@ impl PluginHost {
             let call = call.clone();
             set.spawn(async move {
                 let started = std::time::Instant::now();
-                let store = inner.plugin_store_with(&plugin, mode, allowance);
+                let store = inner.plugin_store_with(&plugin, generation, mode, allowance);
                 let meter = store.data().call.meter.clone();
                 let id = plugin.info.id.clone();
                 let result =
@@ -2338,7 +2403,8 @@ impl PluginHost {
     /// Search every configured catalog plugin in parallel; TMDb results first,
     /// duplicates (same kind + TMDb/IMDb id) merged.
     pub async fn search(&self, query: &str, kind: Option<MediaKind>) -> Result<Vec<MediaItem>> {
-        let catalogs = self.catalogs();
+        let routes = self.inner.routes();
+        let catalogs = &routes.catalogs;
         if catalogs.is_empty() {
             bail!("no configured catalog plugins loaded");
         }
@@ -2346,7 +2412,8 @@ impl PluginHost {
         let query = Arc::<str>::from(query);
         let outcomes = self
             .fan_out(
-                &catalogs,
+                catalogs,
+                routes.generation,
                 CATALOG_TIMEOUT,
                 (CallMode::Standard, None),
                 move |plugin, mut store| {
@@ -2447,9 +2514,9 @@ impl PluginHost {
             || target.relative_episode.is_some()
             || target.absolute_episode.is_some();
         let is_anime_target = target.is_anime_target();
+        let routes = self.inner.routes();
         let mut builtin: Vec<Arc<LoadedPlugin>> = if self.builtin_scrapers_enabled() {
-            self.inner
-                .routes()
+            routes
                 .scrapers
                 .iter()
                 .filter(|p| {
@@ -2488,6 +2555,7 @@ impl PluginHost {
         let fetched = self
             .fan_out(
                 &builtin,
+                routes.generation,
                 SCRAPE_TIMEOUT,
                 (CallMode::Standard, None),
                 move |plugin, mut store| {
@@ -3846,8 +3914,9 @@ impl PluginHost {
             return check;
         }
         let hashes = Arc::new(check.hashes.clone());
-        let debrids: Vec<Arc<LoadedPlugin>> = self
-            .debrids()
+        let routes = self.inner.routes();
+        let debrids: Vec<Arc<LoadedPlugin>> = routes
+            .debrids
             .iter()
             .filter(|p| providers.is_none_or(|ids| ids.iter().any(|id| id == &p.info.id)))
             .cloned()
@@ -3857,6 +3926,7 @@ impl PluginHost {
         let outcomes = self
             .fan_out(
                 &debrids,
+                routes.generation,
                 deadline,
                 (CallMode::ReadOnly, Some(allowance)),
                 move |plugin, mut store| {
@@ -3995,10 +4065,9 @@ impl PluginHost {
         else {
             bail!("invalid info hash '{info_hash}'");
         };
-        let debrids = self.debrids();
+        let routes = self.inner.routes();
         let candidates: Vec<Arc<LoadedPlugin>> = match debrid_id {
             Some(id) => {
-                let routes = self.inner.routes();
                 let p = routes
                     .plugins
                     .iter()
@@ -4009,7 +4078,7 @@ impl PluginHost {
                 }
                 vec![p.clone()]
             }
-            None => debrids.to_vec(),
+            None => routes.debrids.to_vec(),
         };
         if candidates.is_empty() {
             bail!("no configured debrid plugins loaded");
@@ -4019,7 +4088,7 @@ impl PluginHost {
         for plugin in &candidates {
             match &plugin.kind {
                 PluginKind::Debrid(pre) => {
-                    let mut store = self.inner.plugin_store(plugin);
+                    let mut store = self.inner.plugin_store(plugin, routes.generation);
                     *generation = store.data().ctx.generation;
                     let res = with_exec_timeout(
                         &self.inner,
@@ -4036,7 +4105,7 @@ impl PluginHost {
                     .await;
                     let call = &store.data().call.meter;
                     if let Err(message) = &res {
-                        call.guest_failure(&v1_resolve_failure(message.clone()));
+                        call.guest_failure(&v1_resolve_failure(&plugin.info.id, message.clone()));
                     }
                     call.finish(&plugin.info.id, true);
                     meter.absorb(&call.snapshot());
@@ -4067,7 +4136,13 @@ impl PluginHost {
                 }
                 PluginKind::DebridV2(..) => {
                     let mut outcome = self
-                        .resolve_v2(plugin, &hash, &selector, CallMode::Mutating)
+                        .resolve_v2(
+                            plugin,
+                            routes.generation,
+                            &hash,
+                            &selector,
+                            CallMode::Mutating,
+                        )
                         .await;
                     meter.absorb(&outcome.meter);
                     *generation = outcome.generation;
@@ -4099,7 +4174,8 @@ impl PluginHost {
         info_hash: &str,
         selector: &FileSelector,
     ) -> DebridResolveOutcome {
-        let generation = self.provider_generation();
+        let routes = self.inner.routes();
+        let generation = routes.generation;
         let failed = |failure| DebridResolveOutcome {
             result: Err(failure),
             meter: MeterSnapshot::default(),
@@ -4109,8 +4185,8 @@ impl PluginHost {
         let Some(hash) = canonical_info_hash(info_hash) else {
             return failed(DebridFailure::Host("invalid info hash".into()));
         };
-        let Some(plugin) = self
-            .debrids()
+        let Some(plugin) = routes
+            .debrids
             .iter()
             .find(|p| p.info.id == provider)
             .cloned()
@@ -4124,7 +4200,7 @@ impl PluginHost {
         let (file_idx, season, episode) = match (&plugin.kind, selector) {
             (PluginKind::DebridV2(..), _) => {
                 return self
-                    .resolve_v2(&plugin, &hash, selector, CallMode::Mutating)
+                    .resolve_v2(&plugin, generation, &hash, selector, CallMode::Mutating)
                     .await;
             }
             (_, FileSelector::Exact { .. }) => return failed(DebridFailure::Unsupported),
@@ -4144,7 +4220,7 @@ impl PluginHost {
         DebridResolveOutcome {
             result: metered
                 .result
-                .map_err(|e| v1_resolve_failure(format!("{e:#}"))),
+                .map_err(|e| v1_resolve_failure(provider, format!("{e:#}"))),
             meter: metered.meter,
             generation: metered.generation,
             cleanup: None,
@@ -4165,14 +4241,21 @@ impl PluginHost {
         info_hash: &str,
         selector: &FileSelector,
     ) -> DebridResolveOutcome {
+        let routes = self.inner.routes();
         if let Some(hash) = canonical_info_hash(info_hash)
-            && let Some(plugin) = self
-                .debrids()
+            && let Some(plugin) = routes
+                .debrids
                 .iter()
                 .find(|p| p.info.id == provider && matches!(p.kind, PluginKind::DebridV2(..)))
         {
             return self
-                .resolve_v2(plugin, &hash, selector, CallMode::ExistingPlayback)
+                .resolve_v2(
+                    plugin,
+                    routes.generation,
+                    &hash,
+                    selector,
+                    CallMode::ExistingPlayback,
+                )
                 .await;
         }
         DebridResolveOutcome {
@@ -4186,6 +4269,7 @@ impl PluginHost {
     async fn resolve_v2(
         &self,
         plugin: &LoadedPlugin,
+        route_generation: u64,
         hash: &str,
         selector: &FileSelector,
         mode: CallMode,
@@ -4194,9 +4278,12 @@ impl PluginHost {
         // very call runs with: a rotation between the lookup and the store
         // can never hand one account's ref to another account's key.
         let id = plugin.info.id.as_str();
-        let mut store = self
-            .inner
-            .plugin_store_with(plugin, mode, Some(v2_resolve_allowance(id)));
+        let mut store = self.inner.plugin_store_with(
+            plugin,
+            route_generation,
+            mode,
+            Some(v2_resolve_allowance(id)),
+        );
         let generation = store.data().ctx.generation;
         let failed = |failure| DebridResolveOutcome {
             result: Err(failure),
@@ -4510,8 +4597,9 @@ impl PluginHost {
                 MeterSnapshot::default(),
             );
         };
-        let Some(plugin) = self
-            .debrids()
+        let routes = self.inner.routes();
+        let Some(plugin) = routes
+            .debrids
             .iter()
             .find(|p| p.info.id == provider)
             .cloned()
@@ -4529,9 +4617,12 @@ impl PluginHost {
         if !caps.inspect {
             return (Err(DebridFailure::Unsupported), MeterSnapshot::default());
         }
-        let mut store =
-            self.inner
-                .plugin_store_with(&plugin, CallMode::ReadOnly, Some(INSPECT_ALLOWANCE));
+        let mut store = self.inner.plugin_store_with(
+            &plugin,
+            routes.generation,
+            CallMode::ReadOnly,
+            Some(INSPECT_ALLOWANCE),
+        );
         let meter = store.data().call.meter.clone();
         let needles = store.data().ctx.redactions.clone();
         let res = with_timeout(
@@ -4579,8 +4670,9 @@ impl PluginHost {
         if cursor.is_some_and(|c| !v2::printable(c, v2::MAX_GUEST_CURSOR_BYTES)) {
             return failed(DebridFailure::Host("invalid cursor".into()));
         }
-        let Some(plugin) = self
-            .debrids()
+        let routes = self.inner.routes();
+        let Some(plugin) = routes
+            .debrids
             .iter()
             .find(|p| p.info.id == provider)
             .cloned()
@@ -4595,9 +4687,12 @@ impl PluginHost {
         if !caps.account_hashes {
             return failed(DebridFailure::Unsupported);
         }
-        let mut store =
-            self.inner
-                .plugin_store_with(&plugin, CallMode::ReadOnly, Some(ACCOUNT_PAGE_ALLOWANCE));
+        let mut store = self.inner.plugin_store_with(
+            &plugin,
+            routes.generation,
+            CallMode::ReadOnly,
+            Some(ACCOUNT_PAGE_ALLOWANCE),
+        );
         let generation = store.data().ctx.generation;
         // A cursor read under other credentials never goes out with these.
         if expected_generation.is_some_and(|expected| expected != generation) {
@@ -4685,9 +4780,8 @@ impl PluginHost {
         if let Err(e) = evidence::validate_op(op) {
             return (Err(e), none);
         }
-        let Some(plugin) = self
-            .inner
-            .routes()
+        let routes = self.inner.routes();
+        let Some(plugin) = routes
             .plugins
             .iter()
             .find(|p| p.info.id == provider && matches!(p.kind, PluginKind::EvidenceV2(..)))
@@ -4706,9 +4800,9 @@ impl PluginHost {
         if !evidence::has_capability(caps, op) {
             return (Err(EvidenceFailure::Unsupported), none);
         }
-        let mut store = self
-            .inner
-            .plugin_store_with(&plugin, CallMode::Standard, None);
+        let mut store =
+            self.inner
+                .plugin_store_with(&plugin, routes.generation, CallMode::Standard, None);
         let generation = store.data().ctx.generation;
         let needles = store.data().ctx.redactions.clone();
         let meter = store.data().call.meter.clone();
@@ -4974,6 +5068,7 @@ impl Inner {
         };
         let mut store = self.store(
             "<loading>",
+            self.context().generation,
             Arc::new(Vec::new()),
             Arc::new(Vec::new()),
             init,
@@ -6569,6 +6664,7 @@ mod tests {
         let host = PluginHost::load_from_dir(&dir, secrets).await.unwrap();
         let _store = host.inner.store(
             "v1-test",
+            host.provider_generation(),
             Arc::new(vec![]),
             Arc::new(vec![]),
             CallContext::v1(),
@@ -6663,6 +6759,88 @@ mod tests {
         std::fs::create_dir(&candidates).unwrap();
         sibling.reload_components(&candidates).await.unwrap();
         assert_eq!(live.inner.shared.remembered_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn reload_between_selection_and_store_cannot_relabel_health_samples() {
+        #[derive(Debug, Default)]
+        struct Samples(Mutex<Vec<u64>>);
+        impl HealthObserver for Samples {
+            fn revision(&self, _: &str) -> u64 {
+                0
+            }
+            fn public_response(&self) {}
+            fn completed(
+                &self,
+                _: &str,
+                generation: u64,
+                _: u64,
+                _: MeterSnapshot,
+                _: Duration,
+                _: bool,
+            ) {
+                self.0.lock().unwrap().push(generation);
+            }
+        }
+        let scratch = Scratch::new("health-reload");
+        let host = PluginHost::load_with_options(
+            &scratch.0,
+            SecretConfig::default(),
+            Arc::new(CountingTransport(Default::default())),
+            None,
+        )
+        .await
+        .unwrap();
+        let samples = Arc::new(Samples::default());
+        host.observe_health(samples.clone());
+        // Select a synthetic scraper, then remove it via a real empty reload
+        // before the fan-out task has a chance to create its store.
+        let scraper = Arc::new(LoadedPlugin {
+            info: LoadedPluginInfo {
+                id: "fixture".into(),
+                name: String::new(),
+                version: String::new(),
+                roles: vec![],
+                path: "fixture.component.wasm".into(),
+                abi: "0.1".into(),
+                allowed_hosts: vec![],
+            },
+            roles: Arc::default(),
+            allowed_hosts: Arc::default(),
+            kind: PluginKind::TestScraper,
+            digest: [0; 8],
+            sha256: [0; 32],
+            trusted_curation: false,
+        });
+        host.update_secrets(SecretConfig::default());
+        {
+            let ctx = host.inner.ctx.write().unwrap();
+            host.inner.publish_routes(
+                PluginRoutes {
+                    scrapers: vec![scraper].into(),
+                    ..Default::default()
+                },
+                &ctx,
+            );
+        }
+        let selected = host.inner.routes();
+        let generation = host.provider_generation();
+        host.reload_components(&scratch.0).await.unwrap();
+        assert_eq!(host.provider_generation(), generation + 1);
+        host.fan_out(
+            &selected.scrapers,
+            selected.generation,
+            SCRAPE_TIMEOUT,
+            (CallMode::Standard, None),
+            |_, store| async move {
+                store.data().call.meter.dispatched_untagged();
+                Ok(Ok(()))
+            },
+        )
+        .await;
+        let seen = samples.0.lock().unwrap();
+        assert_eq!(*seen, [generation]);
+        assert!(host.guard_provider_generation(seen[0]).is_none());
     }
 
     #[tokio::test]
@@ -6782,12 +6960,47 @@ mod tests {
     }
 
     #[test]
-    fn v1_coordinate_misses_are_retryable() {
-        for message in ["torrent is not cached", "plugin: NOT CACHED"] {
-            assert_eq!(v1_resolve_failure(message.into()), DebridFailure::NotCached);
+    fn v1_mixed_failures_never_evict_cached_sources() {
+        for message in [
+            "torrent is not cached, HTTP 429",
+            "plugin: torrent is not cached, rate-limited",
+        ] {
+            assert!(matches!(
+                v1_resolve_failure("plugin", message.into()),
+                DebridFailure::RateLimited { .. }
+            ));
         }
         assert_eq!(
-            v1_resolve_failure("plugin: no file matches episode".into()),
+            v1_resolve_failure("plugin", "plugin: torrent is not cached, HTTP 401".into()),
+            DebridFailure::AuthFailed
+        );
+        for reason in [
+            "HTTP 503: torrent is not cached",
+            "trapped: torrent is not cached",
+            "torrent is not cached, quota exceeded",
+            "torrent is not cached (status: quota_exceeded)",
+            "torrent is not cached, HTTP 502",
+            "possibly not cached",
+        ] {
+            let message = format!("debrid resolve failed: plugin: {reason}");
+            assert!(!is_definitive_miss("plugin", &message));
+            assert!(matches!(
+                v1_resolve_failure("plugin", message),
+                DebridFailure::Upstream(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn v1_coordinate_misses_are_retryable() {
+        for message in ["torrent is not cached", "plugin: NOT CACHED"] {
+            assert_eq!(
+                v1_resolve_failure("plugin", message.into()),
+                DebridFailure::NotCached
+            );
+        }
+        assert_eq!(
+            v1_resolve_failure("plugin", "plugin: no file matches episode".into()),
             DebridFailure::NoMatchingFile
         );
     }
