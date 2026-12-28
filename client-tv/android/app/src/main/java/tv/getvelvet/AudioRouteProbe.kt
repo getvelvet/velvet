@@ -25,8 +25,7 @@ import androidx.media3.exoplayer.audio.AudioCapabilities
  * Thin Android SDK / Media3 adapter that collects raw audio route and bitstream capability facts
  * into a pure [AudioRouteCapabilities] snapshot for [DeviceProfiles.detectAutoAudioOutput].
  *
- * Never uses Google Play Services; all API 29/30/31/33/34 calls and constants are isolated behind
- * `@TargetApi` helpers gated by `Build.VERSION.SDK_INT` checks so `minSdk = 28` lint stays clean.
+ * Newer device types, encodings and routing calls are gated by `Build.VERSION.SDK_INT`.
  */
 object AudioRouteProbe {
     private const val SETTING_ENCODED_SURROUND_OUTPUT = "encoded_surround_output"
@@ -92,7 +91,7 @@ object AudioRouteProbe {
             )
         }
 
-        // API 28: delegate passthrough encoding discovery to Media3 `AudioCapabilities`, which
+        // API 25–28: delegate passthrough encoding discovery to Media3 `AudioCapabilities`, which
         // reads sticky `ACTION_HDMI_AUDIO_PLUG` while respecting Bluetooth and Amazon/Xiaomi
         // `use_external_surround_sound_flag`.
         val directEncodings = readMedia3LosslessEncodings(context, media3Attrs)
@@ -225,6 +224,12 @@ object AudioRouteProbe {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Api30.mapDeviceType(type)?.let { return it }
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) {
+            return AudioSinkKind.BLUETOOTH
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET) {
+            return AudioSinkKind.USB_OR_WIRED
+        }
         return when (type) {
             AudioDeviceInfo.TYPE_HDMI -> AudioSinkKind.HDMI
             AudioDeviceInfo.TYPE_HDMI_ARC -> AudioSinkKind.HDMI_ARC
@@ -232,11 +237,9 @@ object AudioRouteProbe {
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> AudioSinkKind.BUILTIN_SPEAKER
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-            AudioDeviceInfo.TYPE_HEARING_AID,
             -> AudioSinkKind.BLUETOOTH
             AudioDeviceInfo.TYPE_USB_ACCESSORY,
             AudioDeviceInfo.TYPE_USB_DEVICE,
-            AudioDeviceInfo.TYPE_USB_HEADSET,
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
             AudioDeviceInfo.TYPE_LINE_ANALOG,
@@ -254,10 +257,12 @@ object AudioRouteProbe {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             Api29.mapEncoding(encoding)?.let { return it }
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && encoding == AudioFormat.ENCODING_E_AC3_JOC) {
+            return AudioPassthroughEncoding.EAC3_JOC
+        }
         return when (encoding) {
             AudioFormat.ENCODING_DOLBY_TRUEHD -> AudioPassthroughEncoding.DOLBY_TRUEHD
             AudioFormat.ENCODING_DTS_HD -> AudioPassthroughEncoding.DTS_HD
-            AudioFormat.ENCODING_E_AC3_JOC -> AudioPassthroughEncoding.EAC3_JOC
             AudioFormat.ENCODING_E_AC3 -> AudioPassthroughEncoding.EAC3
             AudioFormat.ENCODING_AC3 -> AudioPassthroughEncoding.AC3
             AudioFormat.ENCODING_DTS -> AudioPassthroughEncoding.DTS

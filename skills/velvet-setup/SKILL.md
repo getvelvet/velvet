@@ -343,6 +343,8 @@ For provider setup, poll `velvet doctor --json` every 10 seconds (up to ~15 minu
 
 #### Android TV / Fire TV
 
+The APK requires Android 7.1+ or Fire OS 6+ (`minSdk 25`) and OpenGL ES 3.0+. Hardware tests cover Android 9+ and Fire OS 7+. The community validated the Fire OS 6 Stick (`AFTMM`), with full hardware testing still pending.
+
 The Android app discovers the brain over mDNS (`_velvet._tcp.local.`) on the same LAN.
 
 **Option A — sideload over ADB (you do it).** Needs `adb` on the host (Linux: `android-tools` / `android-platform-tools`; macOS: `brew install --cask android-platform-tools`) and ADB debugging on the TV:
@@ -375,7 +377,7 @@ Then the user opens Velvet on the TV. It should find the brain within a few seco
 velvet doctor --json | jq '.devices[] | {device_id, name, screen}'   # or MCP velvet_list_devices
 ```
 
-If the TV doesn't appear (mDNS blocked), point it at the brain once over ADB. This works on release builds at every supported Android level (API 28 through 34+), Fire TV included:
+If the TV doesn't appear (mDNS blocked), point it at the brain once over ADB. This works on release builds on all supported devices, including Fire TV:
 
 ```bash
 adb shell am broadcast -n tv.getvelvet/.ProvisioningReceiver -a tv.getvelvet.ACTION_PROVISION \

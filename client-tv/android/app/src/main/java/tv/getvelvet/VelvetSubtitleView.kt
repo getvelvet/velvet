@@ -18,10 +18,12 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Region
 import android.graphics.Shader
 import android.graphics.Typeface
 import kotlin.math.abs
 import kotlin.math.hypot
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.Layout
@@ -620,12 +622,7 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                         }
                         if (!bumped) break
                     }
-                    val slot = if (positionedRectCount < positionedRects.size) {
-                        positionedRects[positionedRectCount]
-                    } else {
-                        RectF().also { positionedRects += it }
-                    }
-                    slot.set(left, y, right, y + plateH)
+                    positionedRects[positionedRectCount].set(left, y, right, y + plateH)
                     positionedRectCount++
                     y
                 }
@@ -659,7 +656,12 @@ open class VelvetSubtitleView @JvmOverloads constructor(
 
         // Outside-only shadow so translucent espresso fill is never muddied
         canvas.save()
-        canvas.clipOutPath(platePath)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            canvas.clipOutPath(platePath)
+        } else {
+            @Suppress("DEPRECATION")
+            canvas.clipPath(platePath, Region.Op.DIFFERENCE)
+        }
         shadePaint.alpha = (contentAlpha * 255f).roundToInt().coerceIn(0, 255)
         shadePaint.setShadowLayer(22f * s, 0f, 8f * s, scaleAlpha(VelvetCaptionTokens.PLATE_SHADOW_COLOR, contentAlpha))
         canvas.drawPath(platePath, shadePaint)
@@ -934,6 +936,8 @@ open class VelvetSubtitleView @JvmOverloads constructor(
                 contourPath = entry.contourPath,
             )
         }
+        val positioned = result.count { it.region.band == CaptionBand.POSITIONED }
+        while (positionedRects.size < positioned) positionedRects += RectF()
         prepared = result
     }
 

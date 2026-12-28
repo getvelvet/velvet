@@ -26,7 +26,7 @@ Velvet is a free, open-source home cinema you run on a computer you already own.
 
 | Surface | Supported |
 | :--- | :--- |
-| **TVs** | Android TV 9+ · Google TV · Fire TV (Fire OS 7+) · LG webOS 6+ *(Preview)* |
+| **TVs** | Android TV 7.1+ · Google TV · Fire TV (Fire OS 6+) · LG webOS 6+ *(Preview)* |
 | **Phones & Laptops** | Zero-install browser remote & bedside player (Safari / Chrome at `/remote`) |
 | **Home Brain** | Linux (`x86_64` / `arm64`) · macOS (Apple silicon / Intel) · Windows 10/11 · Docker |
 
@@ -166,7 +166,7 @@ Velvet is deliberately narrow. Here is what it runs on, what it does and doesn't
 
 ### TV hardware
 
-- **Android TV, Google TV, or Fire TV on Android 9+** (`minSdk 28`) with an OpenGL ES 3.0+ GPU (Fire OS 7+ on Fire TV; Amazon's Linux-based Vega OS doesn't run Android apps). Android 8 and GPUs below GLES 3.0 aren't supported.
+- **Android TV 7.1+, Google TV, or Fire OS 6+** (`minSdk 25`) with OpenGL ES 3.0+. Hardware tests cover Android 9+ and Fire OS 7+. The community confirmed Velvet works on the Fire OS 6 Stick (`AFTMM`), with full hardware testing still pending. Amazon's Vega OS doesn't run Android apps.
 - **Tuned presets + automatic probe:** Insignia Fire TV (`AFTDCT31`) and Chromecast with Google TV 4K (`sabrina`) ship tuned presets. Other devices probe decoders, HDR10, physical display resolution, and lossless HDMI eARC passthrough automatically (override any TV in Settings or via the [device profile API](docs/AGENT-SETUP.md#discovery-and-diagnostics); see [how the probe works](client-tv/android/README.md#device-profiles)).
 - **"Chromecast" means Chromecast with Google TV** (the model with a remote). Classic Cast-only dongles don't run Android apps.
 - **LG webOS (Preview):** webOS 6+ TVs can sideload [`velvet-webos.ipk`](https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk), running the same Zig core as `wasm32` inside a retained-DOM cinema shell with native `<video>` hardware decode and Magic Remote + D-pad parity.

@@ -248,7 +248,7 @@ The tables and license texts below are generated from [`Cargo.lock`](../../Cargo
 
 ### Android TV / Fire TV Runtime Dependencies
 
-Distributed inside `velvet-tv.apk` (zero Google Play Services or Firebase dependencies). All runtime Android libraries are licensed under **Apache-2.0** (full text below).
+Runtime libraries and core library desugaring configuration for `velvet-tv.apk`. The APK has no Google Play Services or Firebase dependencies.
 
 | Artifact | Version | License | Copyright / Project |
 | :--- | :--- | :--- | :--- |
@@ -277,6 +277,8 @@ Distributed inside `velvet-tv.apk` (zero Google Play Services or Firebase depend
 | `androidx.lifecycle:lifecycle-runtime` | `2.3.1` | `Apache-2.0` | The Android Open Source Project |
 | `androidx.recyclerview:recyclerview` | `1.3.0` | `Apache-2.0` | The Android Open Source Project |
 | `androidx.versionedparcelable:versionedparcelable` | `1.1.1` | `Apache-2.0` | The Android Open Source Project |
+| `com.android.tools:desugar_jdk_libs` | `2.1.5` | `GPL-2.0-with-classpath-exception` | [OpenJDK desugared libraries](https://github.com/google/desugar_jdk_libs/blob/master/LICENSE) |
+| `com.android.tools:desugar_jdk_libs_configuration` | `2.1.5` | `BSD-3-Clause` | [Copyright (c) 2016, the R8 project authors](https://r8.googlesource.com/r8/+/refs/heads/main/LICENSE) |
 | `com.google.guava:guava` | `33.3.1-android` | `Apache-2.0` | Google LLC |
 | `com.google.guava:failureaccess` | `1.0.2` | `Apache-2.0` | Google LLC |
 | `com.squareup.okhttp3:okhttp` | `4.12.0` | `Apache-2.0` | Square, Inc. |

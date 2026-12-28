@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!-- Media3 is pinned to the tested compileSdk 35 / AGP 8.7.3 stack. -->
+    <issue id="GradleDependency">
+        <ignore regexp="androidx[.]media3:media3-[a-z-]+ than 1[.]6[.]1 " />
+    </issue>
+    <!-- This is the full outlined wordmark, drawn at fixed bounds on the fallback screen. -->
+    <issue id="VectorRaster,VectorPath">
+        <ignore path="src/main/res/drawable/velvet_lockup.xml" />
+    </issue>
+    <!-- The full-bleed Notched Swatch leaves masking to the launcher. -->
+    <issue id="IconLauncherShape">
+        <ignore path="src/main/res/mipmap-*/ic_launcher.png" />
+    </issue>
+    <!-- The monochrome layer lives in the API 33 resource, where themed icons start. -->
+    <issue id="MonochromeLauncherIcon">
+        <ignore path="src/main/res/mipmap-anydpi-v26/ic_launcher.xml" />
+    </issue>
+</lint>

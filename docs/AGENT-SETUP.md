@@ -444,15 +444,19 @@ velvet-brain tv sideload <HOST> [--apk PATH] [--brain-url URL] [--json]
 velvet-brain tv profile <DEVICE_ID> --audio-output <optical_spdif|hdmi_earc|stereo_pcm> [--max-bitrate-mbps N] [--name NAME] [--brain URL] [--config PATH] [--json]
 ```
 
+The APK supports Android 7.1+ and Fire OS 6+ (`minSdk 25`) with OpenGL ES 3.0+.
+Hardware tests cover Android 9+ and Fire OS 7+. The community validated the Fire OS 6 Stick
+(`AFTMM`). Full hardware testing is still pending for that model.
+
 `discover` scans the LAN for Android TV / Fire TV devices and lists their host, model, and whether ADB
 is reachable. `sideload` connects over ADB (`HOST` or `HOST:5555`), installs or upgrades the APK, and
 launches Velvet. The first connection needs the user to accept the "Allow debugging" prompt on the TV.
 Requires `adb` on the host running the command.
 
 With `--brain-url`, `sideload` provisions the brain address before launching the app, through the TV
-app's ADB-only provisioning receiver. That works on release builds on every supported Android level,
-API 28 through 34+, Fire TV included. If the TV doesn't accept the URL, it fails with
-`provision_failed`; the APK stays installed. To do the same by hand:
+app's ADB-only provisioning receiver. This works on all supported release builds, including Fire TV.
+If the TV rejects the URL, `sideload` returns `provision_failed` and leaves the APK installed.
+To set the address by hand, run
 
 ```bash
 adb shell am broadcast -n tv.getvelvet/.ProvisioningReceiver -a tv.getvelvet.ACTION_PROVISION \

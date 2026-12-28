@@ -32,6 +32,15 @@ def _ndk_roots():
         yield from sorted(versions, key=lambda d: tuple(map(int, d.name.split("."))), reverse=True)
 
 
+def ndk_sysroot() -> Path | None:
+    """Use the same NDK preference as the engine and the ELF tools."""
+    for ndk in _ndk_roots():
+        for root in (ndk / "toolchains/llvm/prebuilt").glob("*/sysroot"):
+            if root.is_dir():
+                return root
+    return None
+
+
 def binutil(name: str) -> str:
     """Prefer host binutils on Linux. Apple's nm is for Mach-O, so try LLVM first there."""
     if name == "windres":

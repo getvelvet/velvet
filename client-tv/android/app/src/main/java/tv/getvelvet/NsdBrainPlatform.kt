@@ -21,7 +21,7 @@ import java.util.concurrent.Executor
  *
  * Resolution is version-split. API 34+ uses `registerServiceInfoCallback`, the supported
  * replacement for the deprecated `resolveService`, which also returns every address of a
- * multi-homed brain. API 28–33 (Fire OS 7 and 8 included) uses `resolveService`, which is the
+ * multi-homed brain. API 25–33 (Fire OS 6–8 included) uses `resolveService`, which is the
  * only resolver they have; it returns one address and allows one resolve at a time.
  */
 class NsdBrainPlatform(
@@ -119,7 +119,7 @@ class NsdBrainPlatform(
         stopBrowse()
     }
 
-    /** API 28–33. There is no way to cancel it, so a cancelled one just goes unheard. */
+    /** API 25–33. There is no way to cancel it, so a cancelled one just goes unheard. */
     private inner class LegacyResolve(
         manager: NsdManager,
         info: NsdServiceInfo,

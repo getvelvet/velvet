@@ -3,7 +3,7 @@
 Velvet's TV app splits cleanly into two halves:
 
 - **`client-tv/engine`** — A modular **Zig + Clay + OpenGL ES 3.0+** cinema UI compiled to native shared libraries (`libvelvet_engine.so` for 32-bit `armeabi-v7a` and 64-bit `arm64-v8a`) plus a headless Linux EGL simulator (`velvet-sim`).
-- **`client-tv/android`** — A thin, zero-GMS Kotlin + **Media3 (`ExoPlayer`)** shell targeting the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, `armeabi-v7a`) and Chromecast with Google TV (`sabrina`, `arm64-v8a`).
+- **`client-tv/android`** is a thin, zero-GMS Kotlin + **Media3 (`ExoPlayer`)** shell for Android 7.1+ and Fire OS 6+ (`minSdk 25`). The community validated the Fire OS 6 Stick (`AFTMM`), which still awaits the full hardware test matrix. Hardware tests on Fire OS 7+ and Android 9+ cover the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, `armeabi-v7a`) and Chromecast with Google TV (`sabrina`, `arm64-v8a`).
 
 For the exact JNI symbol signatures, texture prefetch budgets, remote key mappings, network guards, and hardware verification checklist, see [`client-tv/android/README.md`](../client-tv/android/README.md).
 
@@ -65,7 +65,7 @@ zig build
 # Capture real TMDb artwork fixtures through the simulator
 zig build sim -- --real-art /path/to/art-dir
 
-# Cross-compile native Android libraries (auto-detects NDK from ANDROID_NDK_HOME / ANDROID_HOME, API 28)
+# Cross-compile native Android libraries (auto-detects NDK from ANDROID_NDK_HOME / ANDROID_HOME, API 25)
 zig build android-armv7   # zig-out/android-armv7/libvelvet_engine.so (Fire TV AFTDCT31)
 zig build android-arm64   # zig-out/android-arm64/libvelvet_engine.so (Chromecast sabrina)
 ```

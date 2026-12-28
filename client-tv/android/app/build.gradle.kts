@@ -53,13 +53,17 @@ android {
 
     defaultConfig {
         applicationId = "tv.getvelvet"
-        minSdk = 28
+        minSdk = 25
+        // Keep the target paired with compileSdk until the next SDK upgrade.
+        //noinspection OldTargetApi
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("String", "DEFAULT_BRAIN_URL", "\"$defaultBrainUrl\"")
         ndk {
             // Fire TV AFTDCT31 is 32-bit only; sabrina runs either.
+            // The Zig engine ships only for ARM TVs.
+            //noinspection ChromeOsAbiSupport
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }
     }
@@ -82,6 +86,7 @@ android {
     }
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -107,7 +112,7 @@ android {
             val cachedRobolectricSdks = robolectricCache.listFiles()
                 ?.count { dir -> dir.isDirectory && dir.list()?.any { name -> name.endsWith(".jar") } == true }
                 ?: 0
-            if (cachedRobolectricSdks >= 3) {
+            if (cachedRobolectricSdks >= 4) {
                 it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
             }
         }
@@ -136,6 +141,8 @@ configurations.configureEach {
 }
 
 dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+
     val media3 = "1.6.1" // newest 1.6.x line on compileSdk 35 / AGP 8.7.3
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")

@@ -1,6 +1,7 @@
 const std = @import("std");
 const kiln_build = @import("kiln");
 
+const android_api_level: u32 = 25;
 const DEFAULT_NDK_VERSION = "27.2.12479018";
 
 fn pathExists(io: std.Io, path: []const u8) bool {
@@ -332,7 +333,7 @@ pub fn build(b: *std.Build) void {
     const ndk_sysroot = resolveNdkSysroot(b);
 
     // -------------------------------------------------------------------------
-    // 3. `zig build android-armv7` — Fire TV AFTDCT31 (32-bit armeabi-v7a, API 28)
+    // 3. `zig build android-armv7` — Fire TV (32-bit armeabi-v7a)
     // -------------------------------------------------------------------------
     const armv7_step = b.step("android-armv7", "Build Android armeabi-v7a libvelvet_engine.so");
     addAndroidSharedLib(b, armv7_step, ndk_sysroot, baked_atlas, .{
@@ -342,7 +343,7 @@ pub fn build(b: *std.Build) void {
             .cpu_arch = .arm,
             .os_tag = .linux,
             .abi = .androideabi,
-            .android_api_level = 28,
+            .android_api_level = android_api_level,
             .cpu_model = .{ .explicit = &std.Target.arm.cpu.generic },
             .cpu_features_add = std.Target.arm.featureSet(&.{ .v7a, .vfp3, .neon }),
         }),
@@ -350,7 +351,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // -------------------------------------------------------------------------
-    // 4. `zig build android-arm64` — Chromecast sabrina (64-bit arm64-v8a, API 28)
+    // 4. `zig build android-arm64` — Chromecast sabrina (64-bit arm64-v8a)
     // -------------------------------------------------------------------------
     const arm64_step = b.step("android-arm64", "Build Android arm64-v8a libvelvet_engine.so");
     addAndroidSharedLib(b, arm64_step, ndk_sysroot, baked_atlas, .{
@@ -360,7 +361,7 @@ pub fn build(b: *std.Build) void {
             .cpu_arch = .aarch64,
             .os_tag = .linux,
             .abi = .android,
-            .android_api_level = 28,
+            .android_api_level = android_api_level,
         }),
         .optimize = if (optimize == .debug) .fast else optimize,
     });
@@ -472,7 +473,7 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[
     };
     const include_dir = b.fmt("{s}/usr/include", .{ndk_sysroot});
     const sys_include_dir = b.fmt("{s}/usr/include/{s}", .{ ndk_sysroot, spec.triple_dir });
-    const crt_dir = b.fmt("{s}/usr/lib/{s}/28", .{ ndk_sysroot, spec.triple_dir });
+    const crt_dir = b.fmt("{s}/usr/lib/{s}/{d}", .{ ndk_sysroot, spec.triple_dir, android_api_level });
     const base_lib_dir = b.fmt("{s}/usr/lib/{s}", .{ ndk_sysroot, spec.triple_dir });
 
     const libc_contents = b.fmt(
@@ -494,7 +495,7 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[
     const kiln_android_dep = b.dependency("kiln", .{
         .target = spec.target,
         .optimize = spec.optimize,
-        .android_api_level = @as(u32, 28),
+        .android_api_level = android_api_level,
     });
     const kiln_mod = kiln_android_dep.module("kiln");
     const kiln_core_mod = kiln_android_dep.module("kiln-core");

@@ -31,12 +31,12 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Boots the real activity at Fire OS 7's API level with no native engine, against a fake
+ * Boots the real activity at Fire OS 6 and 7 API levels and API 35 with no native engine, against a fake
  * brain: the standalone path an APK takes before libvelvet_engine.so is copied in.
  * Frames of the fallback canvas are written to build/reports/velvet-frames/.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28, 35], qualifiers = "w960dp-h540dp-land-xhdpi")
+@Config(sdk = [25, 28, 35], qualifiers = "w960dp-h540dp-land-xhdpi")
 class StandaloneBootTest {
     private val server = MockWebServer()
     private val identity = TestBrainIdentity()

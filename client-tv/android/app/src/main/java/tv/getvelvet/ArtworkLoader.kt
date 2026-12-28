@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.os.Build
 import android.util.Log
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -510,6 +511,7 @@ internal fun decodeArt(
 }
 
 private fun decodeBitmap(encoded: ByteArray, maxWidth: Int): Bitmap? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return decodeBitmapFactory(encoded, maxWidth)
     try {
         val source = ImageDecoder.createSource(ByteBuffer.wrap(encoded))
         val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->

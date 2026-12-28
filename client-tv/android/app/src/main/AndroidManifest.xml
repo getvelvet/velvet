@@ -19,10 +19,11 @@
     <!-- usesCleartextTraffic: the brain is plain HTTP/WS on the LAN or inside Tailscale. -->
     <application
         android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:banner="@drawable/velvet_banner"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
-        android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@style/Theme.Velvet"
         android:usesCleartextTraffic="true">
@@ -30,6 +31,7 @@
             android:shell="true"
             tools:targetApi="29" />
 
+        <!-- The TV compositor uses a landscape viewport. -->
         <activity
             android:name=".MainActivity"
             android:banner="@drawable/velvet_banner"
@@ -37,6 +39,7 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi"
             android:windowSoftInputMode="stateAlwaysHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

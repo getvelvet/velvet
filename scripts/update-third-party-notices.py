@@ -56,9 +56,9 @@ AUDITED_LICENSE_FILES = {
     ("cfg_block", "LICENSE"): "Apache-2.0",
 }
 
-# Runtime Android dependencies resolved from `:app:dependencies --configuration releaseRuntimeClasspath`
+# Android dependencies from releaseRuntimeClasspath and coreLibraryDesugaring
 # (excluding test-only JUnit / Robolectric / MockWebServer). Versions keyed to build.gradle.kts
-# variables (`{media3}`, `{okhttp}`, `{kotlin}`) are substituted dynamically and verified by --check.
+# variables (`{media3}`, `{okhttp}`, `{kotlin}`, `{desugar}`) are substituted dynamically and verified by --check.
 ANDROID_RUNTIME_DEPS = [
     ("androidx.media3:media3-exoplayer", "{media3}", "Apache-2.0", "The Android Open Source Project"),
     ("androidx.media3:media3-exoplayer-hls", "{media3}", "Apache-2.0", "The Android Open Source Project"),
@@ -85,6 +85,8 @@ ANDROID_RUNTIME_DEPS = [
     ("androidx.lifecycle:lifecycle-runtime", "2.3.1", "Apache-2.0", "The Android Open Source Project"),
     ("androidx.recyclerview:recyclerview", "1.3.0", "Apache-2.0", "The Android Open Source Project"),
     ("androidx.versionedparcelable:versionedparcelable", "1.1.1", "Apache-2.0", "The Android Open Source Project"),
+    ("com.android.tools:desugar_jdk_libs", "{desugar}", "GPL-2.0-with-classpath-exception", "[OpenJDK desugared libraries](https://github.com/google/desugar_jdk_libs/blob/master/LICENSE)"),
+    ("com.android.tools:desugar_jdk_libs_configuration", "{desugar}", "BSD-3-Clause", "[Copyright (c) 2016, the R8 project authors](https://r8.googlesource.com/r8/+/refs/heads/main/LICENSE)"),
     ("com.google.guava:guava", "33.3.1-android", "Apache-2.0", "Google LLC"),
     ("com.google.guava:failureaccess", "1.0.2", "Apache-2.0", "Google LLC"),
     ("com.squareup.okhttp3:okhttp", "{okhttp}", "Apache-2.0", "Square, Inc."),
@@ -184,6 +186,8 @@ def parse_gradle_versions() -> dict[str, str]:
     root_gradle = (ROOT / "client-tv/android/build.gradle.kts").read_text(encoding="utf-8")
 
     m_media3 = re.search(r'val\s+media3\s*=\s*"([^"]+)"', app_gradle)
+    m_desugar = re.search(r'coreLibraryDesugaring\("com\.android\.tools:desugar_jdk_libs:([^"]+)"', app_gradle)
+    assert m_desugar, "could not parse desugar_jdk_libs version from client-tv/android/app/build.gradle.kts"
     m_okhttp = re.search(r'com\.squareup\.okhttp3:okhttp:([^"]+)"', app_gradle)
     m_kotlin = re.search(r'id\("org\.jetbrains\.kotlin\.android"\)\s+version\s+"([^"]+)"', root_gradle)
     assert m_media3, "could not parse media3 version from client-tv/android/app/build.gradle.kts"
@@ -197,6 +201,7 @@ def parse_gradle_versions() -> dict[str, str]:
 
     return {
         "media3": m_media3.group(1),
+        "desugar": m_desugar.group(1),
         "okhttp": m_okhttp.group(1),
         "kotlin": m_kotlin.group(1),
     }
@@ -352,7 +357,7 @@ def generate_section() -> str:
         "",
         "### Android TV / Fire TV Runtime Dependencies",
         "",
-        "Distributed inside `velvet-tv.apk` (zero Google Play Services or Firebase dependencies). All runtime Android libraries are licensed under **Apache-2.0** (full text below).",
+        "Runtime libraries and core library desugaring configuration for `velvet-tv.apk`. The APK has no Google Play Services or Firebase dependencies.",
         "",
         "| Artifact | Version | License | Copyright / Project |",
         "| :--- | :--- | :--- | :--- |",
@@ -472,9 +477,9 @@ def check_notices() -> None:
 
     # 3. Verify Android direct versions and MoonBit/wit-bindgen pins match build.gradle.kts & ci.yml.
     gradle_vers = parse_gradle_versions()
-    for coord, ver_tmpl, _lic, _holder in ANDROID_RUNTIME_DEPS:
+    for coord, ver_tmpl, lic, holder in ANDROID_RUNTIME_DEPS:
         ver = ver_tmpl.format(**gradle_vers)
-        needle = f"| `{coord}` | `{ver}` |"
+        needle = f"| `{coord}` | `{ver}` | `{lic}` | {holder} |"
         if needle not in block:
             raise AssertionError(
                 f"docs/legal/THIRD_PARTY_NOTICES.md missing Android dependency entry {needle!r}. "

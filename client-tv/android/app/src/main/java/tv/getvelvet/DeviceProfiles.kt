@@ -99,12 +99,12 @@ data class AudioRouteCapabilities(
     /**
      * Direct passthrough encodings matching Media3 1.6.1's playback oracle:
      * - API 33+: non-IEC61937 `AudioManager.getDirectProfilesForAttributes`
-     * - API 28: Media3 `AudioCapabilities.getCapabilities` (respects Bluetooth and external surround)
+     * - API 25–28: Media3 `AudioCapabilities.getCapabilities` (respects Bluetooth and external surround)
      */
     val directEncodings: Set<AudioPassthroughEncoding> = emptySet(),
     /**
      * True on API 29–32 where `AudioTrack.isDirectPlaybackSupported` is the active Media3 oracle
-     * (rather than API 28's `AudioCapabilities` sticky-intent path).
+     * (rather than API 25–28's `AudioCapabilities` sticky-intent path).
      */
     val hasDirectPlaybackProbe: Boolean = false,
     /**
@@ -219,7 +219,7 @@ object DeviceProfiles {
             // API 29–32: require `AudioTrack.isDirectPlaybackSupported` confirmation (matching Media3).
             if (capabilities.directPlaybackLosslessConfirmed) AudioOutput.HDMI_EARC else AudioOutput.STEREO_PCM
         } else {
-            // API 28: require Media3 `AudioCapabilities` confirmation.
+            // API 25–28: require Media3 `AudioCapabilities` confirmation.
             if (directLossless) AudioOutput.HDMI_EARC else AudioOutput.STEREO_PCM
         }
     }

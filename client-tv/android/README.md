@@ -2,7 +2,9 @@
 
 The Kotlin host for the Velvet TV client, with no Google Play Services. Media3 decodes straight into a full-screen `SurfaceView`, and the Zig + Clay engine draws on a translucent `GLSurfaceView` above it, so video never takes a trip through GL.
 
-It targets the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, 32-bit `armeabi-v7a`) and Chromecast with Google TV (`sabrina`). It builds and boots without `libvelvet_engine.so`: you get a status and pairing screen, and the phone remote can still start playback.
+Velvet supports Android 7.1+ and Fire OS 6+ (`minSdk 25`) with OpenGL ES 3.0+. Community testing confirmed the Fire OS 6 Stick (`AFTMM`) works. Full hardware verification is pending for that model. It uses live codec, display and audio probes.
+
+Hardware testing on Fire OS 7+ and Android 9+ includes the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, 32-bit `armeabi-v7a`) and Chromecast with Google TV (`sabrina`). It builds and boots without `libvelvet_engine.so`: you get a status and pairing screen, and the phone remote can still start playback.
 
 ## Build
 
@@ -18,13 +20,13 @@ cd client-tv/android
 ./gradlew lintDebug
 ```
 
-`assembleRelease` is the default for `scripts/build-all.sh` and `scripts/sideload-tv.sh`. It's minified with R8, shrinks resources, and is signed with the local debug keystore so it sideloads. `proguard-rules.pro` keeps all 32 JNI entry points and the ADB `ProvisioningReceiver`; everything else on the wire is parsed by hand with `org.json`, so nothing needs reflection. GMS and Firebase are excluded from every configuration, transitively too.
+`assembleRelease` is the default for `scripts/build-all.sh` and `scripts/sideload-tv.sh`. It's minified with R8, shrinks resources, and is signed with the local debug keystore so it sideloads. `proguard-rules.pro` keeps all JNI entry points and the ADB `ProvisioningReceiver`; everything else on the wire is parsed by hand with `org.json`, so nothing needs reflection. GMS and Firebase are excluded from every configuration, transitively too.
 
 To bundle the engine, copy it into `app/src/main/jniLibs/{armeabi-v7a,arm64-v8a}/libvelvet_engine.so` (`scripts/build-all.sh` does this). Those files are gitignored.
 
 Gradle also stages `LICENSE` (AGPL-3.0-only), `docs/legal/LICENSE-MIT` (the `velvet-proto` wire protocol and `wit/` plugin ABI), and `docs/legal/THIRD_PARTY_NOTICES.md` into `assets/licenses/` inside every debug and release APK (covering the bundled SIL OFL fonts and Clay in `libvelvet_engine.so`) without duplicating those files under `client-tv/android/`.
 
-The standalone boot test runs the real activity under Robolectric at API 28 against a fake brain, and writes frames of the fallback screen to `app/build/reports/velvet-frames/`.
+The standalone boot test runs the real activity under Robolectric at APIs 25, 28 and 35 against a fake brain. With `velvet.dumpRenders=true` in the test JVM, it writes frames of the fallback screen to `app/build/reports/velvet-frames/`.
 
 ## Device profiles
 
@@ -32,7 +34,7 @@ The Insignia Fire TV (`AFTDCT31`) preset reports 4K at 65 Mbps and defaults to o
 
 The ranking bitrate cap is 65 Mbps at 2160p and above, 25 Mbps below 1080p, and 40 Mbps in between. If Android reports no usable mode, Velvet falls back to 1920×1080 at 40 Mbps. The result depends on the modes exposed by the TV or HDMI connection.
 
-When `audio_output` is `auto` on `sabrina` or other non-`AFTDCT31` devices, Velvet probes `AudioManager` (and Media3 `AudioCapabilities` on API 28) and promotes to `hdmi_earc` only when the HDMI / HDMI eARC output confirms Media3-usable lossless passthrough (Dolby TrueHD or DTS-HD via `getDirectProfilesForAttributes` on API 33+, `AudioTrack.isDirectPlaybackSupported` on API 29–32, or Media3 `AudioCapabilities` on API 28). Plain HDMI, HDMI ARC, DD+/AC-3-only eARC chains, Bluetooth/USB/wired/optical outputs, built-in TV speakers without API 33+ routing confirmation, and non-Auto Android TV Surround Sound overrides (`Never`/`Always`/`Manual`) stay conservatively on `stereo_pcm`. Explicit `audio_output` settings in Settings or provisioning always take precedence.
+When `audio_output` is `auto` on `sabrina` or other non-`AFTDCT31` devices, Velvet probes `AudioManager` (and Media3 `AudioCapabilities` on API 25–28) and promotes to `hdmi_earc` only when the HDMI / HDMI eARC output confirms Media3-usable lossless passthrough (Dolby TrueHD or DTS-HD via `getDirectProfilesForAttributes` on API 33+, `AudioTrack.isDirectPlaybackSupported` on API 29–32, or Media3 `AudioCapabilities` on API 25–28). Plain HDMI, HDMI ARC, DD+/AC-3-only eARC chains, Bluetooth/USB/wired/optical outputs, built-in TV speakers without API 33+ routing confirmation, and non-Auto Android TV Surround Sound overrides (`Never`/`Always`/`Manual`) stay conservatively on `stereo_pcm`. Explicit `audio_output` settings in Settings or provisioning always take precedence.
 
 ## Point it at a brain
 
@@ -314,6 +316,6 @@ The tests cover the wire format, input handling and the standalone boot path. Th
 - House Lights on an OLED panel; a discrete `MEDIA_PAUSE` on an already paused film never reaches the engine, so the plate stays lit until another key (Play/Pause works)
 - remote key codes and long-press feel, cold boot time and memory use
 
-Playback → Match frame rate is off by default. During full playback, Velvet requests a same-resolution mode using the decoded video format’s frame rate and restores the previous preference on exit. It uses Android’s window display-mode API on Fire OS 7 and newer Android TV releases. Available modes depend on the display and HDMI chain. The picture may briefly go dark during HDMI resync. Velvet disables Media3’s automatic surface refresh-rate votes so previews and opt-out playback keep the normal display mode.
+Playback → Match frame rate is off by default. During full playback, Velvet requests a same-resolution mode using the decoded video format’s frame rate and restores the previous preference on exit. It uses Android’s window display-mode API on Fire OS and Android TV. Available modes depend on the display and HDMI chain. The picture may briefly go dark during HDMI resync. Velvet disables Media3’s automatic surface refresh-rate votes so previews and opt-out playback keep the normal display mode.
 
 There’s no `MediaSession`, so don’t expect Alexa or Assistant transport commands to work.

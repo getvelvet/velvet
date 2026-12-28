@@ -325,7 +325,7 @@ export function renderHome(model: HomeModel): string {
         <details class="screen-disclosure" name="screen" open>
           <summary>Fire TV, Google TV &amp; Android TV</summary>
           <div class="screen-disclosure-body">
-            <p>For Android 9 or newer and Fire OS 7 or newer. The address always serves the newest signed APK.</p>
+            <p>For Android 7.1+ or Fire OS 6+. We’ve tested Android 9+ and Fire OS 7+ on hardware. The community confirmed Fire OS 6 on the AFTMM Stick, with full testing still pending. The address always serves the newest signed APK.</p>
             <div class="tv-grid">
               <div class="tv-col">
                 <p class="micro-caps tv-label">With Downloader</p>

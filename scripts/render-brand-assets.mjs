@@ -57,7 +57,17 @@ const JOBS = [
   { out: "assets/brand/velvet-play-feature-1024x500.png", kind: "banner", w: 1024, h: 500, fiber: 0.92, lockupFrac: 0.60, hairline: false, palette8: true },
   { out: "assets/brand/velvet-tv-banner-1280x720.png", kind: "banner", w: 1280, h: 720, fiber: 0.94, lockupFrac: 0.62, hairline: false, palette8: true },
 
-  // 2. Android Adaptive & TV Launcher Drawables (nodpi)
+  // 2. Android pre-O launcher bitmaps (48 dp), adaptive layers & TV banner
+  ...[
+    ["mdpi", 48, 0.10],
+    ["hdpi", 72, 0.15],
+    ["xhdpi", 96, 0.20],
+    ["xxhdpi", 144, 0.32],
+    ["xxxhdpi", 192, 0.44],
+  ].map(([density, size, fiber]) => ({
+    out: `client-tv/android/app/src/main/res/mipmap-${density}/ic_launcher.png`,
+    kind: "icon_full", w: size, h: size, scale: size < 128 ? 0.70 : 0.66, fiber, micro: size < 128,
+  })),
   { out: "client-tv/android/app/src/main/res/drawable-nodpi/ic_velvet_background.png", kind: "adaptive_bg", w: 432, h: 432, fiber: 0.92 },
   { out: "client-tv/android/app/src/main/res/drawable-nodpi/ic_velvet_foreground.png", kind: "adaptive_fg", w: 432, h: 432, scale: 0.56, fiber: 0.85, micro: false },
   { out: "client-tv/android/app/src/main/res/drawable-nodpi/velvet_banner.png", kind: "banner", w: 1280, h: 720, fiber: 0.92, lockupFrac: 0.62, hairline: false, palette8: true },

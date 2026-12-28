@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 
-from ndk_tools import binutil
+from ndk_tools import binutil, ndk_sysroot
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -106,10 +106,52 @@ def parse_zig_jni_exports(path: pathlib.Path) -> dict[str, tuple[list[str], str]
 ARM64_LOAD_ALIGN = 0x4000  # Android 15+ 16 KiB page size; matches build.zig `link_z_max_page_size`.
 
 
-def check_android_so_elf(so: pathlib.Path) -> None:
-    """Kiln's full Android API 28 TLS gate plus the arm64 16 KiB LOAD alignment gate.
+@functools.lru_cache(maxsize=1)
+def android_api_level() -> str:
+    gradle = (ROOT / "client-tv/android/app/build.gradle.kts").read_text(encoding="utf-8")
+    zig = (ROOT / "client-tv/engine/build.zig").read_text(encoding="utf-8")
+    sdk = extract_unique(strip_comments(gradle), r"\bminSdk\s*=\s*(\d+)\b", "Gradle minSdk")
+    native = extract_unique(strip_comments(zig), r"const\s+android_api_level\s*:\s*u32\s*=\s*(\d+);", "Zig Android API")
+    if sdk != native:
+        raise AssertionError(f"Android API drift: Gradle minSdk {sdk} != build.zig android_api_level {native}")
+    return sdk
 
-    API 28 bionic refuses to `dlopen` a `-shared` library that uses native ELF TLS (added in API 29),
+
+def check_android_imports(so: pathlib.Path, machine: str, undef: str) -> None:
+    root = ndk_sysroot()
+    if root is None:
+        print(f"  [skip] {so}: no Android NDK sysroot for import checks")
+        return
+    triple = {"ARM": "arm-linux-androideabi", "AArch64": "aarch64-linux-android"}.get(machine)
+    if not triple:
+        raise AssertionError(f"{so}: unsupported Android ELF machine {machine}")
+    api = android_api_level()
+    directory = root / "usr/lib" / triple / api
+    # nm -D -u marks strong imports U and optional weak references w/v.
+    imports = {fields[1] for line in undef.splitlines() if (fields := line.split()) and fields[0] == "U"}
+    exports = set()
+    for library in ("libc.so", "liblog.so", "libGLESv3.so"):
+        stub = directory / library
+        if not stub.is_file():
+            raise AssertionError(f"Missing Android API {api} NDK stub: {stub}")
+        symbols = subprocess.run(
+            [binutil("nm"), "-D", "--defined-only", str(stub)], capture_output=True, text=True, check=True
+        ).stdout
+        for line in symbols.splitlines():
+            if line.strip():
+                # A default definition foo@@LIBC satisfies both foo and foo@LIBC.
+                name = line.split()[-1]
+                exports.add(name.replace("@@", "@"))
+                exports.add(name.partition("@@")[0])
+    if missing := imports - exports:
+        raise AssertionError(f"{so}: strong imports missing from Android API {api} {triple} stubs: {sorted(missing)}")
+    print(f"  [ok] {triple}: {len(imports)} strong imports resolved against Android API {api} NDK stubs")
+
+
+def check_android_so_elf(so: pathlib.Path) -> None:
+    """Kiln's full Android pre-29 TLS gate plus the arm64 16 KiB LOAD alignment gate.
+
+    Pre-29 bionic refuses to `dlopen` a `-shared` library that uses native ELF TLS (added in API 29),
     so any `PT_TLS` segment, `.tdata`/`.tbss` section, TLS-typed relocation (TPOFF/DTPMOD/DTPOFF/
     TLSDESC/...) or `__tls_get_addr` import is fatal. Emulated TLS (`__emutls_*`, used by Clay's C
     `-femulated-tls` globals) rides ordinary ABS/GLOB_DAT/JUMP_SLOT relocations and stays allowed.
@@ -157,15 +199,17 @@ def check_android_so_elf(so: pathlib.Path) -> None:
         problems.append(f"{len(tls_relocs)} TLS relocation(s) {kinds}")
 
     undef = subprocess.run([binutil("nm"), "-D", "-u", str(so)], capture_output=True, text=True, check=True).stdout
+    check_android_imports(so, machine.group(1), undef)
     tls_imports = [line.split()[-1] for line in undef.splitlines() if line.strip() and "__tls_get_addr" in line]
     if tls_imports:
         problems.append(f"API 29+ ELF TLS import(s) {tls_imports}")
 
     if problems:
-        raise AssertionError(f"{so} fails the Android ELF gate (API 28 bionic has no native ELF TLS; arm64 needs 16 KiB LOAD alignment): " + "; ".join(problems))
+        raise AssertionError(f"{so} fails the Android ELF gate (pre-29 bionic has no native ELF TLS; arm64 needs 16 KiB LOAD alignment): " + "; ".join(problems))
 
 
 def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
+    api = android_api_level()
     kt_path = ROOT / "client-tv/android/app/src/main/java/tv/getvelvet/VelvetNativeBridge.kt"
     zig_path = ROOT / "client-tv/engine/src/platform/jni.zig"
     kt = parse_kotlin_natives(kt_path)
@@ -196,7 +240,7 @@ def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
         if missing:
             raise AssertionError(f"{so} is missing exported JNI symbols: {missing}")
         check_android_so_elf(so)
-    print(f"  [ok] JNI parity: {len(kt)} exports match VelvetNativeBridge.kt <-> jni.zig" + (f" + {len(so_paths)} .so ELF(s) (API 28 TLS-free, arm64 16 KiB LOAD-aligned)" if so_paths else ""))
+    print(f"  [ok] Android API {api}, JNI parity: {len(kt)} exports match VelvetNativeBridge.kt <-> jni.zig" + (f" + {len(so_paths)} .so ELF(s) (pre-29 TLS-free, arm64 16 KiB LOAD-aligned)" if so_paths else ""))
 
 
 def check_enum_parity() -> None:
@@ -967,7 +1011,7 @@ def check_claude_denies() -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify (JNI exports, API 28 TLS gate, arm64 16 KiB LOAD alignment)")
+    ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify (JNI exports, NDK imports, pre-29 TLS gate, arm64 16 KiB LOAD alignment)")
     ap.add_argument("--so-only", action="store_true", help="Only run JNI/ELF checks against the supplied --so files (skip static repo/workflow contract checks)")
     args = ap.parse_args()
     if args.so_only:

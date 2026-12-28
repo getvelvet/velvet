@@ -2,6 +2,7 @@ package tv.getvelvet
 
 import android.content.Context
 import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.BitmapDrawable
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -17,6 +18,14 @@ import org.robolectric.annotation.Config
 class BrandResourcesTest {
     private val context: Context
         get() = RuntimeEnvironment.getApplication()
+
+    @Test
+    @Config(sdk = [25], qualifiers = "w960dp-h540dp-land-xhdpi")
+    fun launcherIconResolvesToLegacyBitmap() {
+        val launcher = context.getDrawable(context.applicationInfo.icon) as BitmapDrawable
+        assertEquals(96, launcher.bitmap.width)
+        assertEquals(96, launcher.bitmap.height)
+    }
 
     @Test
     fun launcherIconIsAdaptiveWithNotchedSwatchLayers() {
