@@ -720,7 +720,7 @@ paths:
       operationId: setReceptionSettings
       tags: [Titles]
       summary: Turn community reviews on or off
-      description: "Broadcasts `reception_prefs`. Body limit 4 KiB."
+      description: "Broadcasts `reception_prefs`. Body limit 4 KiB; a larger body gets `400`, not `413`."
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
@@ -731,7 +731,7 @@ paths:
         "200":
           description: Stored setting.
           content: {application/json: {schema: {$ref: "#/components/schemas/ReceptionPrefs"}}}
-        "400": {$ref: "#/components/responses/Error", description: Malformed body.}
+        "400": {$ref: "#/components/responses/Error", description: "Malformed body, or a body over the limit."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "409": {$ref: "#/components/responses/ProfileChanged"}
@@ -1174,10 +1174,12 @@ paths:
       description: >-
         Send the candidate you picked as `candidate`, plus `media_id`, `season`, `episode` and `device_id`. Every
         success returns a `playback_id`: use it in progress and outcome reports. A play normally takes the playhead
-        lease too. It doesn't on Guest night, without a `media_id`, or when an unguarded play can't store the lease;
-        those plays still succeed. Prefer `lan_stream_url` when present and fall back to `direct_url`. Treat every
-        returned URL as a secret. A recovering player sends `expected_playback_id` so it can't steal the playhead back
-        from another screen, and a source switch adds `strict_expected_playback_id` and `switch_seq`.
+        lease too. It doesn't on Guest night, or when an unguarded play can't store the lease; those plays still
+        succeed. Without a `media_id`, a local-library or media-server play takes the lease under `local:<file_id>` or
+        `adapter:<item_uid>`, and any other play takes none. Prefer `lan_stream_url` when present and fall back to
+        `direct_url`. Treat every returned URL as a secret. A recovering player sends `expected_playback_id` so it
+        can't steal the playhead back from another screen, and a source switch adds `strict_expected_playback_id` and
+        `switch_seq`.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
@@ -6796,7 +6798,12 @@ components:
           type: boolean
           default: false
           description: An addon that supplies playback links is configured.
-        setup_token_required: {type: boolean, default: false}
+        setup_token_required:
+          type: boolean
+          default: false
+          description: >-
+            False when first-run access is open to this connection. The request's `Origin` can still be refused, so
+            check `setup_unlocked`.
         setup_unlocked: {type: boolean, default: false, description: This caller may use the setup routes.}
         brain_name: {type: string}
         lan_url: {type: string}
@@ -6916,8 +6923,8 @@ components:
         expected_playback_id:
           type: [string, "null"]
           description: >-
-            Refuse with `SUPERSEDED` if another screen holds the playhead. Not checked on Guest night or without a
-            `media_id`.
+            Refuse with `SUPERSEDED` if another screen holds the playhead. Not checked on Guest night. Without a
+            `media_id`, checked only for local-library and media-server plays, after the source is resolved.
         strict_expected_playback_id:
           type: boolean
           default: false

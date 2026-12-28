@@ -1218,6 +1218,22 @@ def _find_rust_fn(path: pathlib.Path, dotted: str) -> tuple[pathlib.Path, int, i
     raise AssertionError(f"{where.relative_to(ROOT)}: expected one definition of fn {name}, found {len(found)}")
 
 
+@functools.lru_cache(maxsize=None)
+def _router_fns() -> frozenset[str]:
+    """Names of the crate's functions that return an axum `Router`, such as `routes`."""
+    names = set()
+    for path in BRAIN_SRC.rglob("*.rs"):
+        if "Router" not in path.read_text(encoding="utf-8"):
+            continue
+        _, masked = _rust_source(path)
+        for fn in re.finditer(r"\bfn\s+(\w+)", masked):
+            after_params = _closing(masked, masked.index("(", fn.end())) + 1
+            returns = re.compile(r"\s*->[^{;]*").match(masked, after_params)
+            if returns and re.search(r"\bRouter\b", returns.group()):
+                names.add(fn.group(1))
+    return frozenset(names)
+
+
 def _route_methods(path: pathlib.Path, start: int, end: int) -> set[str]:
     """HTTP methods of an axum `MethodRouter` expression such as `get(a).post(b).layer(c)`."""
     _, masked = _rust_source(path)
@@ -1343,8 +1359,10 @@ def mounted_routes(path: pathlib.Path, fn: str) -> set[tuple[str, str]]:
         return routes
 
     routes = router(begin, end)
+    # By name, not by resolved path: a false match fails loudly, a missed router would not.
+    builds_router = re.compile(rf"\bRouter\b|\b(?:{'|'.join(sorted(_router_fns()))})\s*\(")
     for name, spans in bindings.items():
-        if name not in merged and any(re.search(r"\bRouter\b", masked[lo:hi]) for lo, hi in spans):
+        if name not in merged and any(builds_router.search(masked, lo, hi) for lo, hi in spans):
             raise AssertionError(f"{label}: router `{name}` is built but never merged into the returned router")
     return routes
 

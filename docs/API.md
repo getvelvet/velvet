@@ -53,11 +53,17 @@ curl -X POST "$BRAIN/api/v1/plans/<plan_id>/commit"
   the name (`_secs`, `_ms`, `_mins`).
 - **Browsers.** CORS allows origins on loopback, private LAN and Tailscale addresses, plus the Brain's own
   names. The packaged LG webOS app's exact origin, `file://tv.getvelvet-webos`, is the only `file://` origin
-  allowed, and never for setup routes. Cross-origin pages can send `Authorization`, `Content-Type`,
+  allowed. CORS only lets a page read the reply; it doesn't authorize the request. The webOS app can read the public
+  `GET /api/v1/setup/status`, but **First-run**, **Setup** and **Admin** endpoints refuse its origin with
+  `403 untrusted origin`, whatever credential it sends. Cross-origin pages can send `Authorization`, `Content-Type`,
   `X-Velvet-Device`, `X-Velvet-Profile`, `X-Velvet-Parental-Token` and `X-Velvet-Setup-Token`. Some routes
   [never send CORS headers](#routes-without-cors).
 - **Body size.** The limit is 2 MiB unless an endpoint lists its own. A larger body gets `413`, usually in plain
-  text. Setup routes answer `400` instead, as they do for any body they can't read.
+  text. These routes answer a JSON `400` instead, as they do for any body they can't read:
+  - Setup routes (`/api/v1/setup/…`)
+  - `POST /api/v1/reception/settings`, which has a 4 KiB limit
+  - `POST /api/v1/household/prefs`, `POST /api/v1/playback/prefs` and `POST /api/v1/wrestling/settings`
+  - `POST /api/v1/devices/{device_id}/profile`
 
 ### Routes without CORS
 
@@ -105,6 +111,7 @@ important one: `{"code":"BAD_REQUEST","error":"profile_changed"}`.
 Three groups of routes answer differently:
 
 - A body, path or query value that can't be parsed gets `400`, `413`, `415` or `422` with a **plain-text** message.
+  The routes listed under [Body size](#conventions) answer a bad body with a JSON `400`.
 - Watch Here routes (`/api/v1/watch` and `/api/v1/watch/{sid}…`) can answer `{"error": "…"}` without a `code`:
   for an unknown session, a failed or refused audio switch, a media error, or a concurrent start that failed. Go
   by the status when `code` is missing.
@@ -180,11 +187,13 @@ only the endpoints marked **First-run**, and only while all of these are true:
 - Setup has never completed, and `needs_setup` is still `true`.
 - The connection comes from the same machine or from a private or link-local LAN address. Tailscale addresses
   don't count.
-- `Host` is `localhost`, or a loopback, private or link-local IP address such as `192.168.1.20:7420`. The Brain's
-  `.local` name doesn't qualify, so use its address.
+- `Host` is `localhost`, or a loopback or private IP address such as `192.168.1.20:7420`. The Brain's `.local` name
+  doesn't qualify, so use its address.
 - The request wasn't forwarded: it has no `Forwarded`, `X-Forwarded-*` or `X-Real-IP` header.
 
-`GET /api/v1/setup/status` applies the same rules. `setup_token_required: false` means your request qualifies.
+`GET /api/v1/setup/status` applies the same rules and reports `setup_token_required: false` when they all hold. That
+doesn't cover the request's `Origin`, which can still be refused. Check `setup_unlocked` instead: it is `true` only
+when the `Origin` is accepted too.
 
 ### PINs
 
@@ -778,7 +787,8 @@ Movies, series, anime works, episodes, connections, reception and artwork.
 
 ### `POST /api/v1/reception/settings`
 
-**Turn community reviews on or off.** Broadcasts `reception_prefs`. Body limit 4 KiB.
+**Turn community reviews on or off.** Broadcasts `reception_prefs`. Body limit 4 KiB; a larger body gets `400`, not
+`413`.
 
 - **Auth:** Household.
 - **Body:** `ReceptionPrefsPatch`
@@ -794,7 +804,7 @@ Movies, series, anime works, episodes, connections, reception and artwork.
   ```
 
 - **Errors:**
-  - `400` Malformed body.
+  - `400` Malformed body, or a body over the limit.
   - `503` Setting unavailable.
 
 ### `GET /api/v1/series/{tmdb_id}`
@@ -1091,11 +1101,14 @@ season pack details in a manual picker. Accepts [speculative requests](#speculat
 `season`, `episode` and `device_id`. Every success returns a `playback_id`: use it in progress and outcome
 reports. Prefer `lan_stream_url` when present and fall back to `direct_url`. Treat every returned URL as a secret.
 
-A play normally takes the playhead lease too, but a `playback_id` doesn't prove that it did. Guest night and plays
-without a `media_id` never take one, and an ordinary play still succeeds if the Brain fails to store the lease.
+A play normally takes the playhead lease too, but a `playback_id` doesn't prove that it did. Guest night never takes
+one, and an ordinary play still succeeds if the Brain fails to store the lease.
 
-Two guards refuse a play with `409 SUPERSEDED` instead of taking the lease from someone else. Neither applies on
-Guest night or without a `media_id`.
+Without a `media_id`, it depends on the source. A local-library or media-server play gets an ID from its file or item
+(`local:<file_id>` or `adapter:<item_uid>`) and takes the lease under that ID. Any other play takes no lease.
+
+Two guards refuse a play with `409 SUPERSEDED` instead of taking the lease from someone else. They apply to every play
+that takes a lease. If the Brain had to supply the ID, it checks them after it resolves the source, not before.
 
 - **Recovering.** Send `expected_playback_id`, so a TV that lost its stream can't steal the playhead back from
   another screen.
