@@ -59,7 +59,8 @@ class Api25CompatibilityTest {
     @Test
     fun fireStickUsesGenericCodecAndAudioProbes() {
         val route = checkNotNull(AudioRouteProbe.probe(context))
-        assertFalse(route.hasDirectPlaybackProbe)
+        assertEquals(null, route.routedSinks)
+        assertTrue(route.directEncodings.isEmpty())
         assertEquals(AudioSinkKind.HDMI, AudioRouteProbe.mapDeviceType(AudioDeviceInfo.TYPE_HDMI))
         assertEquals(AudioPassthroughEncoding.AC3, AudioRouteProbe.mapEncoding(AudioFormat.ENCODING_AC3))
         assertTrue(DeviceProfiles.usesAutoAudioProbe("AFTMM", null))

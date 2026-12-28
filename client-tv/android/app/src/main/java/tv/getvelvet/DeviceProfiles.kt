@@ -40,7 +40,7 @@ enum class AudioOutput(
     }
 }
 
-/** What the platform decoders report; only consulted for devices without a preset. */
+/** What the platform decoders report; also used for Dolby Vision on unidentified Shield generations. */
 data class CodecSupport(
     val hevc: Boolean,
     val av1: Boolean,
@@ -99,19 +99,10 @@ data class AudioRouteCapabilities(
     /**
      * Direct passthrough encodings matching Media3 1.6.1's playback oracle:
      * - API 33+: non-IEC61937 `AudioManager.getDirectProfilesForAttributes`
+     * - API 29–32: per-encoding `AudioTrack.isDirectPlaybackSupported`
      * - API 25–28: Media3 `AudioCapabilities.getCapabilities` (respects Bluetooth and external surround)
      */
     val directEncodings: Set<AudioPassthroughEncoding> = emptySet(),
-    /**
-     * True on API 29–32 where `AudioTrack.isDirectPlaybackSupported` is the active Media3 oracle
-     * (rather than API 25–28's `AudioCapabilities` sticky-intent path).
-     */
-    val hasDirectPlaybackProbe: Boolean = false,
-    /**
-     * True when `AudioTrack.isDirectPlaybackSupported` (API 29–32) or `getDirectProfilesForAttributes`
-     * (API 33+) confirmed Media3-usable lossless bitstream passthrough (TrueHD or DTS-HD).
-     */
-    val directPlaybackLosslessConfirmed: Boolean = false,
     /**
      * True when Android TV's global `encoded_surround_output` setting is not Auto (0):
      * Never (1) explicitly requests PCM, Always (2) forces all formats regardless of sink,
@@ -162,66 +153,47 @@ object DeviceProfiles {
     )
 
     /**
-     * True when this device/override combination uses live HDMI eARC auto-detection rather than
+     * True when this device/override combination uses live audio detection rather than
      * a fixed hardware preset (`AFTDCT31`) or explicit user override.
      */
     fun usesAutoAudioProbe(model: String, audioOverride: String?): Boolean =
         !model.equals("AFTDCT31", ignoreCase = true) && AudioOutput.fromWire(audioOverride) == null
 
-    /**
-     * Classifies auto audio output conservatively from a probed [AudioRouteCapabilities] snapshot.
-     *
-     * Promotes to [AudioOutput.HDMI_EARC] only when:
-     * 1. Android TV's `encoded_surround_output` is Auto (neither Never, Always, nor Manual).
-     * 2. Movie audio is unambiguously routed over `HDMI` or `HDMI_EARC` (never `HDMI_ARC`,
-     *    built-in speakers, Bluetooth, USB, wired, or optical).
-     * 3. The same direct-playback oracle that Media3 1.6.1 consults confirms Dolby TrueHD or
-     *    DTS-HD passthrough (raw sink EDID profiles alone never promote).
-     */
+    /** Only the playback probe confirms passthrough. Sink advertisements alone are insufficient. */
     fun detectAutoAudioOutput(capabilities: AudioRouteCapabilities?): AudioOutput {
         if (capabilities == null || capabilities.surroundSettingUntrusted) {
             return AudioOutput.STEREO_PCM
         }
-        val directLossless = capabilities.directEncodings.any { it in LOSSLESS_PASSTHROUGH_ENCODINGS }
+        // Before API 33 we only know what is connected. Ignore incidental endpoints (e.g.
+        // telephony), but any possible speaker/headphone route makes passthrough ambiguous.
+        val sinks = capabilities.routedSinks
+            ?: capabilities.connectedSinks.filterNot { it.kind == AudioSinkKind.OTHER }
+        if (sinks.isEmpty()) return AudioOutput.STEREO_PCM
 
-        val routed = capabilities.routedSinks
-        if (routed != null) {
-            if (routed.isEmpty()) return AudioOutput.STEREO_PCM
-            val allHdmiOrEarc = routed.all {
-                it.kind == AudioSinkKind.HDMI || it.kind == AudioSinkKind.HDMI_EARC
+        var losslessPath = true
+        for (sink in sinks) {
+            when (sink.kind) {
+                AudioSinkKind.HDMI, AudioSinkKind.HDMI_EARC -> Unit
+                AudioSinkKind.HDMI_ARC, AudioSinkKind.OPTICAL_SPDIF -> losslessPath = false
+                else -> return AudioOutput.STEREO_PCM
             }
-            if (!allHdmiOrEarc) return AudioOutput.STEREO_PCM
-            return if (directLossless) {
-                AudioOutput.HDMI_EARC
-            } else {
-                AudioOutput.STEREO_PCM
-            }
         }
 
-        // API < 33 fallback (no authoritative routed-device API): fail closed when any competing
-        // output or built-in TV speaker coexists with HDMI (pre-33 `isDirectPlaybackSupported`
-        // evaluates all available paths, not only the active route).
-        val hdmiSinks = capabilities.connectedSinks.filter {
-            it.kind == AudioSinkKind.HDMI || it.kind == AudioSinkKind.HDMI_EARC
+        val direct = capabilities.directEncodings
+        // Both the ranker and the player prefer TrueHD/DTS-HD on eARC and AC-3/DTS on
+        // optical. E-AC-3 (including JOC) alone establishes neither capability.
+        return when {
+            losslessPath && direct.any { it in LOSSLESS_PASSTHROUGH_ENCODINGS } -> AudioOutput.HDMI_EARC
+            AudioPassthroughEncoding.AC3 in direct || AudioPassthroughEncoding.DTS in direct -> AudioOutput.OPTICAL_SPDIF
+            else -> AudioOutput.STEREO_PCM
         }
-        if (hdmiSinks.isEmpty()) return AudioOutput.STEREO_PCM
+    }
 
-        val hasCompetingOutput = capabilities.connectedSinks.any {
-            it.kind == AudioSinkKind.BLUETOOTH ||
-                it.kind == AudioSinkKind.USB_OR_WIRED ||
-                it.kind == AudioSinkKind.OPTICAL_SPDIF ||
-                it.kind == AudioSinkKind.BUILTIN_SPEAKER ||
-                it.kind == AudioSinkKind.HDMI_ARC
-        }
-        if (hasCompetingOutput) return AudioOutput.STEREO_PCM
-
-        return if (capabilities.hasDirectPlaybackProbe) {
-            // API 29–32: require `AudioTrack.isDirectPlaybackSupported` confirmation (matching Media3).
-            if (capabilities.directPlaybackLosslessConfirmed) AudioOutput.HDMI_EARC else AudioOutput.STEREO_PCM
-        } else {
-            // API 25–28: require Media3 `AudioCapabilities` confirmation.
-            if (directLossless) AudioOutput.HDMI_EARC else AudioOutput.STEREO_PCM
-        }
+    private enum class Shield(val codename: String, val label: String, val dolbyVision: Boolean) {
+        FOSTER("foster", "2015", false),
+        DARCY("darcy", "2017", false),
+        SIF("sif", "2019 Tube", true),
+        MDARCY("mdarcy", "2019 Pro", true),
     }
 
     /**
@@ -255,6 +227,24 @@ object DeviceProfiles {
         val resolvedAudio = override
             ?: detectAutoAudioOutput(runCatching { audioCapabilities() }.getOrNull())
 
+        val shield = Shield.entries.firstOrNull { device.equals(it.codename, ignoreCase = true) }
+            ?: Shield.entries.firstOrNull { model.equals(it.codename, ignoreCase = true) }
+        if (shield != null || model.equals("SHIELD Android TV", ignoreCase = true)) {
+            val resolution = highestResolution(displayModes(), fallback = DisplayResolution(3840, 2160))
+            // Brain scores average bitrate and vetoes trusted streams at 116% of this budget.
+            // 120 Mbps puts 72–100 Mbps UHD remuxes in the best-fit band. Keep the standard
+            // budget for the lower-memory Tube, unidentified generations and sub-4K displays.
+            val remux = shield != null && shield != Shield.SIF && resolution.height >= 2160
+            return VelvetDeviceProfile(
+                deviceId, shield?.let { "NVIDIA Shield TV (${it.label})" } ?: "NVIDIA Shield TV",
+                shield?.codename ?: model, resolution.width, resolution.height,
+                supportsHevc = true, supportsAv1 = false, supportsDolbyVision = shield?.dolbyVision ?: probe().dolbyVision,
+                supportsHdr10 = true, audioOutput = resolvedAudio,
+                maxBitrateMbps = if (remux) 120 else bitrateCapForHeight(resolution.height),
+                hasHi10pHw = false,
+            )
+        }
+
         return when {
             model.equals("sabrina", ignoreCase = true) ||
                 device.equals("sabrina", ignoreCase = true) -> {
@@ -274,7 +264,6 @@ object DeviceProfiles {
                     deviceId, "Velvet TV ($model)", model, resolution.width, resolution.height,
                     supportsHevc = codecs.hevc, supportsAv1 = codecs.av1,
                     supportsDolbyVision = codecs.dolbyVision, supportsHdr10 = codecs.hdr10,
-                    // Stereo is the safe baseline on unknown hardware unless eARC/lossless HDMI is confirmed.
                     audioOutput = resolvedAudio, maxBitrateMbps = bitrateCapForHeight(resolution.height),
                     hasHi10pHw = codecs.hi10pHw,
                 )

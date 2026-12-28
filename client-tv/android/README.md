@@ -30,11 +30,28 @@ The standalone boot test runs the real activity under Robolectric at APIs 25, 28
 
 ## Device profiles
 
-The Insignia Fire TV (`AFTDCT31`) preset reports 4K at 65 Mbps and defaults to optical SPDIF. Chromecast with Google TV (`sabrina`) is HDMI-only and probes the attached display's supported modes (falling back to 4K at 65 Mbps if none are reported). At launch on other devices, Velvet probes the available decoders and uses the highest valid physical resolution Android reports for the attached display. That includes supported modes, so a box with a 1080p interface can still report 4K to the Brain for stream ranking.
+Velvet reports the highest valid physical mode the display supports. A box with a 1080p interface can still report 4K to the Brain. The standard ranking budget is 65 Mbps at 2160p and above, 40 Mbps from 1080p through 2159p and 25 Mbps below 1080p. If Android reports no usable mode, generic devices fall back to 1080p. Chromecast with Google TV (`sabrina`) and Shield TV fall back to 4K. The Insignia Fire TV (`AFTDCT31`) has a fixed 4K preset at 65 Mbps.
 
-The ranking bitrate cap is 65 Mbps at 2160p and above, 25 Mbps below 1080p, and 40 Mbps in between. If Android reports no usable mode, Velvet falls back to 1920×1080 at 40 Mbps. The result depends on the modes exposed by the TV or HDMI connection.
+NVIDIA Shield TV presets report HEVC and HDR10 across generations. None advertise AV1 or hardware H.264 Hi10p decoding.
 
-When `audio_output` is `auto` on `sabrina` or other non-`AFTDCT31` devices, Velvet probes `AudioManager` (and Media3 `AudioCapabilities` on API 25–28) and promotes to `hdmi_earc` only when the HDMI / HDMI eARC output confirms Media3-usable lossless passthrough (Dolby TrueHD or DTS-HD via `getDirectProfilesForAttributes` on API 33+, `AudioTrack.isDirectPlaybackSupported` on API 29–32, or Media3 `AudioCapabilities` on API 25–28). Plain HDMI, HDMI ARC, DD+/AC-3-only eARC chains, Bluetooth/USB/wired/optical outputs, built-in TV speakers without API 33+ routing confirmation, and non-Auto Android TV Surround Sound overrides (`Never`/`Always`/`Manual`) stay conservatively on `stereo_pcm`. Explicit `audio_output` settings in Settings or provisioning always take precedence.
+| Shield TV | Android codename | Dolby Vision | 4K ranking budget |
+| --- | --- | --- | --- |
+| 2015 / 2017 | `foster` / `darcy` | No | 120 Mbps |
+| 2019 Tube | `sif` | Yes | 65 Mbps |
+| 2019 Pro | `mdarcy` | Yes | 120 Mbps |
+| `SHIELD Android TV` with unknown codename | Other | Probe the decoder | 65 Mbps |
+
+The 120 Mbps budget gives high-bitrate UHD remuxes room in the Brain’s ranking. Actual network throughput and playback still need [hardware verification](../../docs/HARDWARE-VERIFICATION.md#nvidia-shield-tv-and-digital-audio).
+
+### Automatic audio output
+
+Explicit settings in Velvet or provisioning always win. In `auto`, the Insignia preset keeps `optical_spdif`. Other devices use the first matching rule below when Android Surround Sound is set to Auto.
+
+1. HDMI or HDMI eARC with confirmed Dolby TrueHD or DTS-HD passthrough selects `hdmi_earc`.
+2. Confirmed AC-3 or DTS passthrough over optical S/PDIF or any HDMI connection (including ARC and eARC) selects `optical_spdif`. This gives AC-3 and DTS priority even on HDMI.
+3. Everything else uses `stereo_pcm`. Dolby Digital Plus (E-AC-3), including Atmos (JOC), alone confirms neither lossless nor AC-3/DTS passthrough.
+
+Velvet checks Media3 `AudioCapabilities` on API 25–28 and `AudioTrack.isDirectPlaybackSupported` on API 29–32. On these versions a connected speaker, Bluetooth, USB or wired audio device makes the route ambiguous, so Velvet uses stereo. On API 33+ Velvet checks the routed movie devices and direct profiles. A missing route, speaker or headphone playback, and Android Surround Sound set to Never, Always or Manual all give stereo.
 
 ## Point it at a brain
 
@@ -306,6 +323,7 @@ The tests cover the wire format, input handling and the standalone boot path. Th
 
 - 4K HEVC, AV1 and Dolby Vision decode, plus HDR switching
 - the display-mode probe on non-preset boxes (does a 1080p-UI box report its 4K mode?)
+- Shield TV 2019 Dolby Vision Profile 5 and Profile 8 playback and TrueHD/DTS-HD passthrough to a compatible receiver
 - what actually comes out of optical SPDIF, including AC-3 and DTS passthrough
 - HDMI eARC bitstreaming of TrueHD, DTS-HD MA and DD+ Atmos, which depends on what each box's audio HAL reports (not yet tried on eARC/AVR gear)
 - layering of the video and engine surfaces, and subtitles above them

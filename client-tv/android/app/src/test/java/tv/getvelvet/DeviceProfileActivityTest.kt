@@ -31,6 +31,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.AudioDeviceInfoBuilder
 import org.robolectric.shadows.AudioProfileBuilder
+import org.robolectric.shadows.ShadowAudioTrack
+import org.robolectric.shadows.ShadowBuild
 import org.robolectric.shadows.ShadowDisplayManager
 import java.time.Duration
 
@@ -73,8 +75,6 @@ class DeviceProfileActivityTest {
             AudioSinkCapabilities(AudioSinkKind.HDMI_EARC, setOf(AudioPassthroughEncoding.DOLBY_TRUEHD)),
         ),
         directEncodings = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD),
-        hasDirectPlaybackProbe = true,
-        directPlaybackLosslessConfirmed = true,
     )
 
     @Test
@@ -130,7 +130,7 @@ class DeviceProfileActivityTest {
     }
 
     @Test
-    fun audioRouteProbeDetectsLosslessHdmiEarcAndRejectsLossyIec61937AndBluetooth() {
+    fun audioRouteProbeDistinguishesLosslessAndAc3AndRejectsIec61937AndBluetooth() {
         val app = RuntimeEnvironment.getApplication()
         val audioManager = app.getSystemService(AudioManager::class.java)!!
         val shadowAudio = shadowOf(audioManager)
@@ -212,7 +212,7 @@ class DeviceProfileActivityTest {
                 DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
             )
 
-            // Lossy DD+ Atmos (E_AC3_JOC) + AC3 over TYPE_HDMI stays STEREO_PCM.
+            // Lossy DD+ Atmos (E_AC3_JOC) + AC3 over TYPE_HDMI selects the optical track order.
             val lossyHdmi = AudioDeviceInfoBuilder.newBuilder()
                 .setType(AudioDeviceInfo.TYPE_HDMI)
                 .setProfiles(
@@ -232,7 +232,7 @@ class DeviceProfileActivityTest {
             shadowAudio.setAudioDevicesForAttributes(movieAttrs, ImmutableList.of(lossyHdmi))
             shadowAudio.addOutputDeviceWithDirectProfiles(lossyHdmi)
             assertEquals(
-                AudioOutput.STEREO_PCM,
+                AudioOutput.OPTICAL_SPDIF,
                 DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
             )
 
@@ -297,7 +297,7 @@ class DeviceProfileActivityTest {
                 )
             }
 
-            // Sticky HDMI plug with only E-AC-3 JOC / AC-3 stays STEREO_PCM.
+            // Sticky HDMI plug with only E-AC-3 JOC / AC-3 selects the optical track order.
             shadowAudio.setOutputDevices(listOf(hdmi))
             @Suppress("DEPRECATION")
             app.sendStickyBroadcast(
@@ -309,9 +309,97 @@ class DeviceProfileActivityTest {
                     ),
             )
             assertEquals(
-                AudioOutput.STEREO_PCM,
+                AudioOutput.OPTICAL_SPDIF,
                 DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
             )
+        }
+    }
+
+    @Test
+    @Config(sdk = [25, 28, 30, 33])
+    fun moviePassthroughAcrossAndroidVersions() {
+        val app = RuntimeEnvironment.getApplication()
+        val audio = shadowOf(app.getSystemService(AudioManager::class.java)!!)
+        val attrs = VelvetPlaybackController.movieAudio.audioAttributesV21.audioAttributes
+        fun device(type: Int) = AudioDeviceInfoBuilder.newBuilder().setType(type).build()
+
+        @Suppress("DEPRECATION")
+        fun stickyHdmi(encoding: Int) {
+            app.sendStickyBroadcast(
+                Intent(AudioManager.ACTION_HDMI_AUDIO_PLUG)
+                    .putExtra(AudioManager.EXTRA_AUDIO_PLUG_STATE, 1)
+                    .putExtra(AudioManager.EXTRA_ENCODINGS, intArrayOf(encoding)),
+            )
+        }
+
+        fun checkRoute(type: Int, encoding: Int, expected: AudioOutput) {
+            val sink = device(type)
+            audio.setOutputDevices(listOf(sink))
+            val route = when {
+                Build.VERSION.SDK_INT >= 33 -> {
+                    audio.setAudioDevicesForAttributes(attrs, ImmutableList.of(sink))
+                    val profile = AudioProfileBuilder.newBuilder().setFormat(encoding)
+                        .setEncapsulationType(AudioProfile.AUDIO_ENCAPSULATION_TYPE_NONE).build()
+                    val direct = AudioDeviceInfoBuilder.newBuilder().setType(type).setProfiles(listOf(profile)).build()
+                    audio.addOutputDeviceWithDirectProfiles(direct)
+                    try {
+                        AudioRouteProbe.probe(app)
+                    } finally {
+                        audio.removeOutputDeviceWithDirectProfiles(direct)
+                    }
+                }
+                Build.VERSION.SDK_INT >= 29 -> {
+                    // ShadowAudioTrack only registers encoded formats. PCM is the default.
+                    if (encoding != AudioFormat.ENCODING_PCM_16BIT) {
+                        val format = AudioFormat.Builder().setEncoding(encoding).setSampleRate(48_000)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build()
+                        ShadowAudioTrack.addDirectPlaybackSupport(format, attrs)
+                    }
+                    try {
+                        AudioRouteProbe.probe(app)
+                    } finally {
+                        ShadowAudioTrack.clearDirectPlaybackSupportedFormats()
+                    }
+                }
+                else -> {
+                    stickyHdmi(encoding)
+                    AudioRouteProbe.probe(app)
+                }
+            }
+            checkNotNull(route)
+            if (Build.VERSION.SDK_INT >= 29 && encoding != AudioFormat.ENCODING_PCM_16BIT) {
+                assertEquals(setOf(AudioRouteProbe.mapEncoding(encoding)), route.directEncodings)
+            }
+            assertEquals("route=$type format=$encoding", expected, DeviceProfiles.detectAutoAudioOutput(route))
+        }
+
+        // A stale HDMI broadcast must not leak into direct playback queries on newer Android.
+        if (Build.VERSION.SDK_INT >= 29) stickyHdmi(AudioFormat.ENCODING_DOLBY_TRUEHD)
+        checkRoute(AudioDeviceInfo.TYPE_HDMI, AudioFormat.ENCODING_PCM_16BIT, AudioOutput.STEREO_PCM)
+        checkRoute(AudioDeviceInfo.TYPE_HDMI, AudioFormat.ENCODING_DOLBY_TRUEHD, AudioOutput.HDMI_EARC)
+        checkRoute(AudioDeviceInfo.TYPE_HDMI, AudioFormat.ENCODING_DTS_HD, AudioOutput.HDMI_EARC)
+        for (type in listOf(AudioDeviceInfo.TYPE_LINE_DIGITAL, AudioDeviceInfo.TYPE_HDMI_ARC, AudioDeviceInfo.TYPE_HDMI)) {
+            checkRoute(type, AudioFormat.ENCODING_AC3, AudioOutput.OPTICAL_SPDIF)
+            checkRoute(type, AudioFormat.ENCODING_DTS, AudioOutput.OPTICAL_SPDIF)
+            checkRoute(type, AudioFormat.ENCODING_E_AC3, AudioOutput.STEREO_PCM)
+            if (Build.VERSION.SDK_INT >= 28) {
+                checkRoute(type, AudioFormat.ENCODING_E_AC3_JOC, AudioOutput.STEREO_PCM)
+            }
+        }
+        for (type in listOf(
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+        )) {
+            checkRoute(type, AudioFormat.ENCODING_AC3, AudioOutput.STEREO_PCM)
+        }
+        try {
+            for (mode in 1..3) {
+                Settings.Global.putInt(app.contentResolver, "encoded_surround_output", mode)
+                checkRoute(AudioDeviceInfo.TYPE_LINE_DIGITAL, AudioFormat.ENCODING_DTS, AudioOutput.STEREO_PCM)
+            }
+        } finally {
+            Settings.Global.putInt(app.contentResolver, "encoded_surround_output", 0)
         }
     }
 
@@ -400,8 +488,11 @@ class DeviceProfileActivityTest {
     @Test
     fun mainActivityExplicitOverrideIgnoresAutoHotplugAndSettingsSwitchReconcilesProbing() {
         val app = RuntimeEnvironment.getApplication()
-        val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
-        prefs.edit().putString(MainActivity.PREF_AUDIO_OUTPUT, "stereo_pcm").commit()
+        ShadowBuild.setDevice("mdarcy")
+        ShadowBuild.setModel("SHIELD Android TV")
+        ProvisioningReceiver().onReceive(
+            app, Intent(ProvisioningReceiver.ACTION_PROVISION).putExtra("audio_output", "stereo_pcm"),
+        )
 
         val audioManager = app.getSystemService(AudioManager::class.java)!!
         val shadowAudio = shadowOf(audioManager)
@@ -418,6 +509,7 @@ class DeviceProfileActivityTest {
         try {
             val activity = controller.get()
             activity.engine = recordingEngine(recordedSettings)
+            assertEquals("mdarcy", activity.currentProfile.model)
             assertEquals(AudioOutput.STEREO_PCM, activity.currentProfile.audioOutput)
             val hdmiDevice = AudioDeviceInfoBuilder.newBuilder()
                 .setType(AudioDeviceInfo.TYPE_HDMI)

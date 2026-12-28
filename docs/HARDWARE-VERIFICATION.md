@@ -4,6 +4,7 @@ Repeatable, non-intrusive hardware QA workflow for verifying Velvet across physi
 
 - **Amazon Fire TV** (e.g. `AFTDCT31`, Fire OS 7 / API 28, `armeabi-v7a`, optical S/PDIF)
 - **Chromecast with Google TV 4K** (`sabrina`, Android 14 / API 34, HDMI eARC)
+- **NVIDIA Shield TV** (manual checks below, including Android 11 / API 30)
 - **LG webOS TV** (webOS 6–25, Path A2 Wasm32 + retained-DOM shell)
 
 ## Quick Start
@@ -53,6 +54,14 @@ Hardware telemetry verifies codecs, HAL passthrough formats, `VET2` compression,
 - **TV picture-mode badge:** Confirm TV displays `HDR10` or `Dolby Vision` banner on 4K HDR/DV P8 direct play and switches refresh rate (`24p`) cleanly when Match Frame Rate is enabled.
 - **AVR / soundbar display:** Confirm optical S/PDIF shows Dolby Digital (`AC-3`) / `DTS 5.1` and HDMI eARC receiver shows `Dolby TrueHD` / `DTS-HD MA` / `DD+ Atmos` with zero lip-sync drift.
 - **LG Magic Remote ergonomics:** Confirm physical pointer wake/sleep, wheel scroll, and Back button feel natural from the couch.
+
+### NVIDIA Shield TV and digital audio
+
+1. Record the Android version, Shield codename and HDMI chain. Check the [device profile](../client-tv/android/README.md#device-profiles) against the highest supported display mode. Try a 1080p display and a 4K display with a 1080p interface.
+2. On a 2019 Tube (`sif`) or Pro (`mdarcy`), direct-play known Dolby Vision Profile 5 and Profile 8.1 clips on a Dolby Vision display. Confirm the TV’s Dolby Vision badge and correct colors for each. On 2015 (`foster`) and 2017 (`darcy`) units, verify HDR10 and check that the Brain profile leaves Dolby Vision off.
+3. Set both Velvet audio output and Android surround sound to Auto. With a compatible HDMI receiver or eARC chain, check the `VelvetState` event `audio_route_resolved` for `source=probed` and `resolved=hdmi_earc`. Play separate TrueHD and DTS-HD MA tracks and verify both formats on the receiver. On the full-size models, also seek through a high-bitrate UHD remux and check for stalls or audio drift.
+4. Try a TV feeding an optical soundbar or an ARC receiver. When Android confirms AC-3 or DTS passthrough without lossless support, expect `optical_spdif`. Play each supported format and verify the receiver’s 5.1 indicator. A DD+-only or PCM-only route should resolve to `stereo_pcm`.
+5. Connect Bluetooth headphones, check for stereo, then disconnect and confirm the digital profile returns. Repeat with an explicit Velvet override and verify it survives the route change. Restore the original settings.
 
 ### Household profiles and Release Radar
 
