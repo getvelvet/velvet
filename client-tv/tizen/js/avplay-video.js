@@ -18,7 +18,8 @@
   var RELEASE_MS = 3000;
   // AVPlay cannot seek to the very start or end.
   var SEEK_EDGE_MS = 1000;
-  // Ticks to wait for track info, or for a picture among the tracks, before judging without it.
+  // Ticks to wait for track info, for a picture among the tracks, or after a restore for the
+  // track that plays, before judging without it.
   var TRACK_TRIES = 8;
   // No Samsung TV since 2020 decodes these.
   var UNDECODABLE = /^\s*(?:a_)?(dts|dca|mlp|trhd|truehd)/i;
@@ -150,6 +151,7 @@
     this._audioDefault = -1;
     // Restored, and AVPlay has yet to say which track it came back with.
     this._audioUnsure = false;
+    this._audioTries = 0;
   };
 
   AvplayVideo.prototype._resetMedia = function () {
@@ -162,6 +164,8 @@
     this._seekRetried = false;
     this._seekOncePlaying = false;
     this._audioPick = -1;
+    // The last track known to play: what to go back to after Home or a refused pick.
+    this._audioHeard = -1;
     this.audioTracks.length = 0;
     this.error = null;
     this.ended = false;
@@ -404,10 +408,9 @@
       if (this._playing) this._startTicking();
       // It may come back with its own defaults. _pump() sets the picture and the language again.
       this._fitApplied = "";
-      // What was heard before is what to go back to, whoever chose it.
-      if (this._audioPick < 0) this._audioPick = this._audioApplied;
       this._audioApplied = this._audioDefault;
       this._audioUnsure = true;
+      this._audioTries = 0;
       try { this._av.setSilentSubtitle(true); } catch (_) {}
       // The end of a wait from before may never be reported.
       if (this._buffering) {
@@ -563,13 +566,17 @@
     var ms;
     try { ms = this._av.getCurrentTime(); } catch (_) { return; }
     if (!this._tracksRead) this._readTracks();
+    else if (this._audioUnsure) this._audioTries += 1;
     if (this._failed) return;
     var step = this._clock < 0 ? 0 : ms - this._clock;
     this._clock = ms;
+    // After Home it may take a moment to know whether there is sound. Until then nothing "plays".
+    var track = this.audioTracks[this._audioApplied];
+    var unheard = !!track && !track.decodable;
     if (!this._proved) {
       // Prepared, or even playing, does not yet mean a picture: only a clock that runs does. A
       // jump is AVPlay reaching the start position.
-      if (!this._tracksRead || step <= 0 || step > 8 * TICK_MS) return;
+      if (!this._tracksRead || unheard || step <= 0 || step > 8 * TICK_MS) return;
       this._proved = true;
       this._position = ms / 1000;
       this.readyState = 4;
@@ -581,7 +588,7 @@
     }
     if (this.seeking) return;
     this._position = ms / 1000;
-    if (this._buffering && step > 0) {
+    if (this._buffering && !unheard && step > 0) {
       // It plays, whether or not AVPlay said that buffering ended.
       this._buffering = false;
       this._fire("playing");
@@ -647,17 +654,18 @@
       // Only one track plays, so turning one off is what turning on another does.
       set: function (on) {
         if (!on || !info.decodable) return;
+        this.refused = false;
         self._audioPick = position;
         if (!self._op) self._applyAudio();
       }
     });
   };
 
-  // Brings AVPlay to the picked track. With or without a pick, what plays must be a track that can
-  // be decoded: AVPlay itself would go on in silence. Fails the source when there is none.
+  // Brings AVPlay to the picked track, or back to the one heard before when it refuses. What plays
+  // must be a track that can be decoded: AVPlay itself would go on in silence. Fails the source
+  // when there is none.
   AvplayVideo.prototype._applyAudio = function () {
     var tracks = this.audioTracks;
-    var pick = this._audioPick;
     if (!this._playing || !this._tracksRead || !tracks.length) return;
     if (this._audioUnsure) {
       // Until it says, this asks again on every tick.
@@ -665,20 +673,44 @@
       if (active >= 0) {
         this._audioApplied = active;
         this._audioUnsure = false;
+        tracks[active].refused = false;
       }
     }
-    if (pick >= 0 && pick !== this._audioApplied && !(tracks[pick] && this._selectTrack(pick))) {
-      // Whatever plays, plays on, also after Home; the track menu shows it again.
-      this._audioPick = this._audioApplied;
-      this._later(function () { this.audioTracks._fire("addtrack"); });
+    var asked = this._audioPick;
+    var heard = this._audioHeard;
+    var pick = -1;
+    if (this._takesTrack(asked)) pick = asked;
+    else if (heard !== asked && this._takesTrack(heard)) pick = heard;
+    else {
+      var audible = tracks[this._audioApplied].decodable;
+      if (this._audioUnsure && (audible || this._audioTries < TRACK_TRIES)) {
+        // _audioApplied is only a guess, neither a track to go back to nor proof of silence: the
+        // one heard before may well be playing.
+        pick = heard;
+      } else if (audible) {
+        // Whatever plays, plays on.
+        pick = this._audioApplied;
+      } else {
+        for (var i = 0; i < tracks.length && pick < 0; i++) {
+          if (i !== asked && i !== heard && tracks[i].decodable && this._selectTrack(i)) pick = i;
+        }
+        if (pick < 0) return this._fail(3);
+      }
     }
-    if (tracks[this._audioApplied].decodable) return;
-    for (var i = 0; i < tracks.length; i++) {
-      if (i === pick || !tracks[i].decodable || !this._selectTrack(i)) continue;
-      this._audioPick = i;
-      return;
-    }
-    this._fail(3);
+    this._audioPick = pick;
+    if (!this._audioUnsure) this._audioHeard = pick;
+    // The track menu shows what became of the pick.
+    if (asked >= 0 && pick !== asked) this._later(function () { this.audioTracks._fire("addtrack"); });
+  };
+
+  // Whether AVPlay plays this track, as far as known, or now agrees to. While it does not say what
+  // it plays, a track it keeps refusing is asked for only so often.
+  AvplayVideo.prototype._takesTrack = function (position) {
+    var track = this.audioTracks[position];
+    if (!track || !track.decodable) return false;
+    if (position === this._audioApplied) return true;
+    if (track.refused && this._audioUnsure && this._audioTries >= TRACK_TRIES) return false;
+    return this._selectTrack(position);
   };
 
   AvplayVideo.prototype._selectTrack = function (position) {

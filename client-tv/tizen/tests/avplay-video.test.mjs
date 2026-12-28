@@ -430,6 +430,81 @@ test("a refused pick leaves the one before it standing, through Home too", () =>
   clean(u);
 });
 
+test("after Home, a refused reselection proves no silence until AVPlay says what plays, or never does", () => {
+  const tracks = [VIDEO, audio(1, "eng", "DTS"), audio(2, "eng"), audio(3, "spa")];
+  const back = (media, mute, before = 3000) => {
+    const t = facade({ tracks, ...media });
+    t.start();
+    t.clock.run(before);
+    t.hide(true);
+    Object.assign(t.avplay.media, { mute, refuses: [2, 3], ...media });
+    t.hide(false);
+    return t;
+  };
+  // It came back with the track from before, which it will not be told to select again.
+  for (const mute of [0, 1, 4, 7]) {
+    const t = back({ restoredCurrent: 2 }, mute);
+    t.clock.run(5000);
+    assert.deepEqual([t.video.error, t.avplay.state, t.avplay.selected], [null, "PLAYING", 2], `mute ${mute}`);
+    assert.deepEqual([...t.video.audioTracks].map(a => [a.enabled, a.refused]), [[false, false], [true, false], [false, false]]);
+    assert.ok(!t.avplay.calls.some(c => c[0] === "setSelectTrack" && c[2] === 3), "no other language meanwhile");
+    clean(t);
+  }
+  // It says that it plays the silent one, or never says anything.
+  for (const [mute, early] of [[2, 400], [Infinity, 2000]]) {
+    const t = back({}, mute);
+    t.clock.run(400 + early);
+    assert.equal(t.video.error, null, "not before that is known");
+    t.clock.run(1000);
+    assert.deepEqual([t.video.error?.code, t.avplay.state], [3, "NONE"], `mute ${mute}`);
+    clean(t);
+  }
+  // Never says, but takes another track in the end.
+  const u = back({ refuses: [2] }, Infinity);
+  u.clock.run(4000);
+  assert.deepEqual([u.video.error, u.avplay.selected], [null, 3]);
+  clean(u);
+
+  // Home before the tracks were known: nothing counts as playing while that is open.
+  const v = back({}, 4, 450);
+  assert.equal(v.video.audioTracks.length, 0);
+  v.clock.run(5000);
+  assert.deepEqual([v.video.error?.code, v.events.includes("playing")], [3, false]);
+  clean(v);
+});
+
+test("a pick refused after Home goes back to the track from before, not to AVPlay's default", () => {
+  const tracks = [VIDEO, audio(1, "eng"), audio(2, "jpn"), audio(3, "spa")];
+  // Whichever track it came back with, and however late it says so.
+  for (const restoredCurrent of [1, 2]) {
+    for (const mute of [0, 1, 4, 20, Infinity]) {
+      for (const refuses of [[3], [2, 3]]) {
+        const t = facade({ tracks, restoredCurrent });
+        t.start();
+        t.clock.run(2000);
+        t.video.audioTracks[1].enabled = true;
+        t.doc.hidden = true;
+        t.video.pause();
+        t.video.visibilityChanged();
+        t.clock.run(5000);
+        Object.assign(t.avplay.media, { mute, refuses });
+        t.hide(false);
+        t.clock.run(2000);
+        t.video.audioTracks[2].enabled = true;
+        t.video.play();
+        t.clock.run(8000);
+        const where = `back on ${restoredCurrent}, mute ${mute}, refuses ${refuses}`;
+        const selected = refuses.includes(2) ? restoredCurrent : 2;
+        assert.deepEqual([t.avplay.selected, t.avplay.state, t.video.error], [selected, "PLAYING", null], where);
+        if (mute < 20) assert.deepEqual([...t.video.audioTracks].map(a => a.enabled), [1, 2, 3].map(n => n === selected), where);
+        assert.ok(!t.avplay.calls.some(c => c[0] === "setSelectTrack" && c[2] === 1), where + ": never asked for the default");
+        assert.ok(t.avplay.calls.filter(c => c[0] === "setSelectTrack").length < 15, where + ": and not asked forever");
+        clean(t);
+      }
+    }
+  }
+});
+
 test("a source with sound but no picture fails before it counts as playing; a late picture is waited for", () => {
   const t = facade({ tracks: [audio(1, "eng"), audio(2, "jpn")] });
   t.start();
@@ -765,6 +840,12 @@ test("any interleaving of actions, faults and late answers keeps Samsung's rules
     const slowOps = new Set();
     let url = "", n = 0, errors = 0;
     video.addEventListener("error", () => { errors += 1; });
+    const fail = video._fail;
+    video._fail = function (code, expired) {
+      const heard = avplay.tracks.find(a => a.type === "AUDIO" && a.index === avplay.selected);
+      if (code === 3 && avplay.tracks.includes(VIDEO)) assert.match(heard?.extra_info ?? "", /DTS/, "failed as silent while it could be heard");
+      return fail.call(this, code, expired);
+    };
     video.addEventListener("playing", () => {
       assert.equal(avplay.url, url, "an event of an earlier source");
       assert.ok(video.videoWidth > 0, "playing without a picture");
@@ -791,6 +872,14 @@ test("any interleaving of actions, faults and late answers keeps Samsung's rules
       // A trial nobody waits for any longer: what replaces it is quick, but has to wait its turn.
       rollBack() { actions.load(); clock.run(pick([3500, 16_000, 25_500])); actions.heal(); avplay.media.opMs = 400; actions.load(); },
       restoredTrack() { avplay.media.restoredCurrent = pick([null, 1, 2]); avplay.media.mute = pick([0, 0, 1, 3]); },
+      // Back from Home on a source with a silent default, which AVPlay then will not leave or name.
+      silentReturn() {
+        actions.heal();
+        Object.assign(avplay.media, { opMs: 400, refuses: [], mute: 0, tracks: [VIDEO, audio(1, "eng", "DTS"), audio(2, "jpn")] });
+        t.hide(false); actions.load(); clock.run(pick([600, 3000])); t.hide(true);
+        Object.assign(avplay.media, { refuses: [2], restoredCurrent: pick([1, 2]), mute: pick([0, 1, 3, 6]) });
+        t.hide(false);
+      },
       refuse() { avplay.media.refuses = pick([[], [], [1], [2], [1, 2]]); },
       codecs() { avplay.media.tracks = pick([[VIDEO, audio(1, "eng"), audio(2, "jpn")], [VIDEO, audio(1, "eng", "DTS"), audio(2, "jpn")], [VIDEO], [audio(1, "eng"), audio(2, "jpn")]]); },
     };
