@@ -815,6 +815,8 @@ fn use_a_fresh_matching_file_for_next_and_preserve_pins_manual_order_and_vetoes(
     let next = torrent(2, "0000000000000000000000000000000000000002");
     let hint = test_hint(2, &next);
     let mut response = StreamResolveResponse {
+        resolve_status: None,
+        degraded_providers: Vec::new(),
         audio_mode: None,
         preferred_audio_lang: None,
         preferred_subtitle_lang: None,

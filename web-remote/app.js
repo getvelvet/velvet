@@ -15115,7 +15115,9 @@
     const diagAddons = Array.isArray(d.addons) ? d.addons.map(toAddonInfo).filter(Boolean) : null;
     const diagAdapters = Array.isArray(d.adapters) ? d.adapters.map(toServerInfo).filter(Boolean) : [];
     const hasProviderFault = providers.some(
-      (p) => p && (p.status === "invalid" || p.status === "unreachable"),
+      (p) => p && (p.status === "invalid" || p.status === "unreachable" ||
+        (p.runtime_health && !["unknown", "healthy"].includes(p.runtime_health.state)) ||
+        (!p.subscription?.stale && p.subscription?.days_remaining <= 7)),
     ) || (diagAddons || []).some((a) => a.status === "invalid" || a.status === "unreachable")
       || diagAdapters.some((a) => a.enabled && (a.status === "invalid" || a.status === "unreachable"));
     const noScrapers = d.builtin_scrapers === false && !(diagAddons || []).some(addonIsUsable);
@@ -15285,6 +15287,17 @@
         nameWrap.append(element("span", "diag-row-name", p.label || p.slot));
         const roleParts = [p.role, p.account?.username ? `@${p.account.username}` : null].filter(Boolean);
         if (roleParts.length) nameWrap.append(element("span", "diag-row-role", roleParts.join(" · ")));
+        const health = p.runtime_health;
+        const sub = p.subscription;
+        const details = [];
+        if (health?.state && health.state !== "unknown") details.push(health.state.replaceAll("_", " "));
+        if (health?.retry_after_secs > 0) details.push("Retry in " + health.retry_after_secs + "s");
+        if (sub?.plan) details.push(sub.plan);
+        if (sub?.state === "expired") details.push("Subscription expired");
+        else if (Number.isInteger(sub?.days_remaining)) details.push(sub.days_remaining + " days left");
+        if (Number.isFinite(sub?.quota_used_pct)) details.push(Math.round(sub.quota_used_pct) + "% used");
+        if (sub?.stale) details.push("Last known status");
+        if (details.length) nameWrap.append(element("span", "diag-row-role", details.join(" · ")));
         const info = formatStatusPill(p.status, p.configured);
         const pill = element("span", "status-pill", info.label);
         pill.dataset.tone = info.tone;

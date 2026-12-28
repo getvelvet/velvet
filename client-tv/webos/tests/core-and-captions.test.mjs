@@ -933,3 +933,38 @@ test("Wasm32 core exports POSTER_SIZES table, updates browse cols for compact, a
   assert.equal(b1.cols, 8);
   assert.equal(host.u32("grid_cols"), 8);
 });
+
+test("service status renders a bounded System inspector and clears account warnings", async () => {
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(readWasm("velvet_core.wasm"), 0);
+  host.feed(ABI.FeedKind.home, fs.readFileSync(path.join(repoRoot, "testdata/contract/home.json"), "utf8"), 0);
+  const press = (key, count = 1) => {
+    for (let i = 0; i < count; i++) host.dpad(ABI.DpadAction[key], false);
+    host.tick(0.016);
+  };
+  press("left");
+  press("down", 5);
+  press("select");
+  press("left");
+  press("down", 4);
+  press("right");
+  const settings = () => host.readSnapshot(1 << ABI.Region.settings).settings;
+  assert.equal(settings().tab, 4);
+  const idx = settings().rows.findIndex(r => r.label === "Service status");
+  assert.ok(idx >= 0);
+  press("down", idx);
+  assert.equal(ABI.FeedKind.service_status, 21);
+  const status = { summary: "degraded", providers: [
+    { provider: "premiumize", kind: "debrid", runtime_health: { state: "expired" } },
+    { provider: "private", kind: "addon", runtime_health: { state: "unknown" } },
+  ] };
+  assert.equal(host.feed(ABI.FeedKind.service_status, JSON.stringify(status), 0), 0);
+  host.tick(0.016);
+  assert.equal(settings().rows[idx].warning, "expired");
+  assert.match(JSON.stringify(settings().inspector), /Premiumize/);
+  assert.doesNotMatch(JSON.stringify(settings().inspector), /private/);
+  host.feed(ABI.FeedKind.service_status, "{}", 0);
+  host.tick(0.016);
+  assert.equal(settings().rows[idx].warning, undefined);
+  assert.doesNotMatch(JSON.stringify(settings().inspector), /Premiumize/);
+});

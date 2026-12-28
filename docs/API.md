@@ -368,6 +368,20 @@ no query parameters.
 
 - **Errors:** `400` any query string was sent.
 
+### `GET /api/v1/system/status`
+
+**Cached service health.** Household access, including enrolled TVs. No query parameters, no outbound
+requests and no HTTP caching. Returns `200` with `summary` (unknown, healthy, attention, degraded or offline),
+`internet` (unknown, online or offline) and `providers`, ordered by severity. Each row has a public
+`provider` identifier or generic alias, `kind`, `runtime_health` and optional `subscription`. Unknown
+means there is no recent observation. HTTP errors follow the update endpoint above.
+
+Runtime health includes `state`, optional `observed_at` and `retry_after_secs`. Subscription data includes
+`state` (active, free, expired or unknown), UTC `checked_at`, `stale` and optional `plan`, `expires_at`,
+`days_remaining`, `auto_renews`, `quota_used_pct` and `quota_reset_at`. A locked household omits
+subscriptions. Restricted viewers also omit external source services. Diagnostics provider slots expose
+the same optional health and subscription fields separately from credential validation.
+
 ### `GET /api/v1/diagnostics`
 
 **Runtime report: slots, plugins, devices, recent resolves.** `probe=1` makes live provider and addon checks.
@@ -1129,6 +1143,11 @@ season pack details in a manual picker. Accepts [speculative requests](#speculat
 `season`, `episode` and `device_id`. Every success returns a `playback_id`: use it in progress and outcome
 reports. Prefer `lan_stream_url` when present and fall back to `direct_url`. Treat every returned URL as a secret.
 
+Provider errors may include `provider` and `skip_provider`. Skip that debrid supplier only when
+`skip_provider` is true. `SOURCE_UNCACHED` applies to one source. A rate limit can carry `Retry-After`
+in seconds and matching `retry_after` and `retry_after_secs` fields. A partial resolve can still
+autoplay. Only explain `degraded_providers` when automatic selection falls back to the picker.
+
 A play normally takes the playhead lease too, but a `playback_id` doesn't prove that it did. Guest night never takes
 one, and an ordinary play still succeeds if the Brain fails to store the lease.
 
@@ -1165,12 +1184,12 @@ that takes a lease. If the Brain had to supply the ID, it checks them after it r
   - `400` No playable reference, or `episode` and `unit` disagree.
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title.
   - `409` `SUPERSEDED` (with `reason`, `owner_name`): another screen took over. `PIN_CONFLICT`: the chosen
-    print changed. `ADDON_NOT_READY`, `ADDON_P2P_REFUSED`. Or `profile_changed`.
+    print changed. `PROVIDER_CHANGED`, `SOURCE_UNCACHED`, `ADDON_NOT_READY`, `ADDON_P2P_REFUSED`. Or `profile_changed`.
   - `410` `PLAYBACK_EXPIRED`: resolve again. Also returned when a local or adapter file is gone.
-  - `429` `TORBOX_MONTHLY_LIMIT`, `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`.
-  - `502` `UPSTREAM_ERROR`, `ADDON_ACCOUNT`, `ADDON_SOURCE_GONE`, `ADDON_STREAM_UNSUPPORTED`,
+  - `429` `PROVIDER_QUOTA`, `PROVIDER_RATE_LIMITED`, `TORBOX_MONTHLY_LIMIT`, `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`.
+  - `502` `PROVIDER_TIMEOUT`, `PROVIDER_UNREACHABLE`, `PROVIDER_AUTH_FAILED`, `PROVIDER_EXPIRED`, `UPSTREAM_ERROR`, `ADDON_ACCOUNT`, `ADDON_SOURCE_GONE`, `ADDON_STREAM_UNSUPPORTED`,
     `ADDON_BASE_URL_MISMATCH`, `ADDON_PLAYBACK_FAILED`.
-  - `503` `BRAIN_NO_INTERNET`, `MISSING_DEBRID_KEY`, `ADDON_PLAYBACK_BUSY`.
+  - `503` `RESOLVE_BUSY`, `BRAIN_NO_INTERNET`, `MISSING_DEBRID_KEY`, `ADDON_PLAYBACK_BUSY`.
 
 ### `POST /api/v1/streams/release`
 
@@ -2042,7 +2061,7 @@ Brain picks the source unless `media.stream_id` names one. The playhead isn't ta
   - `409` `PLAYING_ELSEWHERE` (with `owner_device`, `owner_name`), `IDEMPOTENCY_CONFLICT`, `ADDON_NOT_READY`,
     `ADDON_P2P_REFUSED` or `profile_changed`.
   - `410` `PLAYBACK_EXPIRED`.
-  - `429` `TORBOX_MONTHLY_LIMIT`, `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`.
+  - `429` `PROVIDER_QUOTA`, `PROVIDER_RATE_LIMITED`, `TORBOX_MONTHLY_LIMIT`, `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`.
   - `502` The source failed, with the same codes as `POST /api/v1/streams/play`.
   - `503` `MISSING_DEBRID_KEY` or `ADDON_PLAYBACK_BUSY`. No `code` when a concurrent start with the same key
     failed (`Retry-After: 1`).
@@ -3593,6 +3612,8 @@ type StreamResolveRequest = {
   work_id?: number, unit?: number, audio_mode?: string, screen?: ScreenCaps
 }
 type StreamResolveResponse = {
+  resolve_status?: "degraded" | "brain_offline",
+  degraded_providers?: {provider: string, reason: string, retry_after_secs?: number}[],
   audio_mode?: string, preferred_audio_lang?: string, preferred_subtitle_lang?: string,
   season_plan?: SeasonPlan, elapsed_ms: number, auto_play: StreamCandidate | null,
   auto_fallback_indices?: number[], candidates: StreamCandidate[], original_language?: string

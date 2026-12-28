@@ -120,11 +120,33 @@ impl ResolveKey {
 
 /// Keep the exact device and track policy that produced the order. Volatile
 /// inventory, playback choices and pin revisions are applied *after* a cache hit.
-pub(crate) type Ranked = (StreamResolveResponse, Option<Arc<crate::season::Context>>);
+pub(crate) type Ranked = (
+    StreamResolveResponse,
+    Option<Arc<crate::season::Context>>,
+    GatherStatus,
+);
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GatherStatus {
+    pub retry: Option<StreamResolveRequest>,
+    pub scraper_incomplete: bool,
+    pub failures: Vec<velvet_proto::ProviderIssue>,
+}
+
+impl GatherStatus {
+    pub fn incomplete(&self) -> bool {
+        self.scraper_incomplete || !self.failures.is_empty()
+    }
+}
+
+use crate::preflight::budget::Priority;
+type Completion = Arc<std::sync::OnceLock<(Arc<Ranked>, Priority, u64)>>;
 
 #[derive(Debug, Clone)]
 struct CachedResolve {
     stored_at: Instant,
+    ttl: Duration,
+    priority: Priority,
     used: u64,
     protected: bool,
     response: Arc<Ranked>,
@@ -336,6 +358,7 @@ impl PrefetchCoordinator {
 
     fn clear_where(&self, affected: impl Fn(&ResolveKey) -> bool) {
         let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
+        state.revision += 1;
         state.cache.retain(|key, _| !affected(key));
         for (key, flight) in &mut state.flights {
             if affected(key) {
@@ -349,6 +372,7 @@ impl PrefetchCoordinator {
     pub(crate) async fn resolve_gathered<P, G, Gather, R, H, Hook>(
         &self,
         key: ResolveKey,
+        priority: Priority,
         mut gather: G,
         mut rank: R,
         mut after_rank: H,
@@ -363,16 +387,18 @@ impl PrefetchCoordinator {
         let guard = loop {
             let access = {
                 let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
-                let cached = state
-                    .cache
-                    .get(&key)
-                    .filter(|e| e.stored_at.elapsed() < self.resolve_ttl);
+                let cached = state.cache.get(&key).filter(|e| {
+                    e.stored_at.elapsed() < e.ttl
+                        && !(priority == Priority::Interactive
+                            && e.priority == Priority::Background
+                            && e.response.2.incomplete())
+                });
                 if let Some(entry) = cached {
                     CacheAccess::Hit(Arc::clone(&entry.response))
                 } else if let Some(flight) = state.flights.get(&key) {
                     let mut wait = Box::pin(flight.notify.clone().notified_owned());
                     wait.as_mut().enable();
-                    CacheAccess::Wait(wait)
+                    CacheAccess::Wait(wait, flight.completion.clone())
                 } else {
                     state.cache.remove(&key);
                     state.flights.insert(key.clone(), Flight::default());
@@ -397,9 +423,22 @@ impl PrefetchCoordinator {
                         return Ok(response);
                     }
                 }
-                CacheAccess::Wait(wait) => {
+                CacheAccess::Wait(wait, completion) => {
                     self.stats.in_flight_joins.fetch_add(1, Ordering::Relaxed);
                     wait.await;
+                    if let Some((response, leader, revision)) = completion.get()
+                        && !(priority == Priority::Interactive
+                            && *leader == Priority::Background
+                            && response.2.incomplete())
+                    {
+                        let mut answer = (**response).clone();
+                        let state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.revision == *revision && state.writes == 0 {
+                            answer.0.elapsed_ms = 0;
+                            self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(answer);
+                        }
+                    }
                 }
                 CacheAccess::Lead => {
                     break InFlightGuard {
@@ -448,7 +487,7 @@ impl PrefetchCoordinator {
                     drop(guard);
                     return Ok(response);
                 };
-                let cached = cacheable(&response.0).then(|| Arc::new(response.clone()));
+                let shared = Arc::new(response.clone());
                 let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
                 if state.flights[&key].regather {
                     continue 'gather;
@@ -461,9 +500,12 @@ impl PrefetchCoordinator {
                     drop(guard);
                     return Ok(response);
                 }
-                if let Some(response) = cached {
-                    self.store(&mut state, key.clone(), response);
+                if cacheable(&response.0) && response.2.failures.is_empty() {
+                    self.store(&mut state, key.clone(), shared.clone(), priority);
                 }
+                let _ = state.flights[&key]
+                    .completion
+                    .set((shared, priority, revision));
                 drop(state);
                 drop(guard);
                 return Ok(response);
@@ -471,11 +513,17 @@ impl PrefetchCoordinator {
         }
     }
 
-    fn store(&self, state: &mut Resolves, key: ResolveKey, response: Arc<Ranked>) {
+    fn store(
+        &self,
+        state: &mut Resolves,
+        key: ResolveKey,
+        response: Arc<Ranked>,
+        priority: Priority,
+    ) {
         let now = Instant::now();
         state
             .cache
-            .retain(|_, entry| now.duration_since(entry.stored_at) < self.resolve_ttl);
+            .retain(|_, entry| now.duration_since(entry.stored_at) < entry.ttl);
         if !state.cache.contains_key(&key)
             && state.cache.len() >= self.max_cache_entries
             && let Some(oldest) = state
@@ -491,6 +539,12 @@ impl PrefetchCoordinator {
             key,
             CachedResolve {
                 stored_at: now,
+                priority,
+                ttl: if response.2.scraper_incomplete {
+                    self.resolve_ttl.min(Duration::from_secs(12))
+                } else {
+                    self.resolve_ttl
+                },
                 used: state.used,
                 protected: false,
                 response,
@@ -539,13 +593,17 @@ impl Resolves {
 
 #[derive(Default)]
 struct Flight {
+    completion: Completion,
     notify: Arc<Notify>,
     regather: bool,
 }
 
 enum CacheAccess {
     Hit(Arc<Ranked>),
-    Wait(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+    Wait(
+        std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>,
+        Completion,
+    ),
     Lead,
 }
 
@@ -621,8 +679,9 @@ mod tests {
         {
             self.resolve_gathered(
                 key,
+                Priority::Interactive,
                 work,
-                |response| Box::pin(async { Ok((response.clone(), None)) }),
+                |response| Box::pin(async { Ok((response.clone(), None, Default::default())) }),
                 || std::future::ready(()),
             )
             .await
@@ -680,6 +739,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         StreamResolveResponse {
+            resolve_status: None,
+            degraded_providers: Vec::new(),
             audio_mode: None,
             preferred_audio_lang: None,
             preferred_subtitle_lang: None,
@@ -689,6 +750,61 @@ mod tests {
             candidates,
             elapsed_ms: 420,
             original_language: Some("en".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn degraded_completion_is_shared_once_but_never_cached() {
+        for leader in [Priority::Interactive, Priority::Background] {
+            let c = PrefetchCoordinator::new();
+            let request = sample_request("shared");
+            let key = ResolveKey::from_request(&request, None);
+            let first = c.resolve_gathered(
+                key.clone(),
+                leader,
+                || async {
+                    tokio::task::yield_now().await;
+                    Ok(())
+                },
+                |_| {
+                    Box::pin(async {
+                        Ok((
+                            sample_response(1),
+                            None,
+                            GatherStatus {
+                                retry: Some(sample_request("hydrated")),
+                                failures: vec![velvet_proto::ProviderIssue {
+                                    provider: "torbox".into(),
+                                    reason: "timeout".into(),
+                                    retry_after_secs: None,
+                                }],
+                                ..Default::default()
+                            },
+                        ))
+                    })
+                },
+                || async {},
+            );
+            let follower = c.resolve_gathered(
+                key.clone(),
+                Priority::Interactive,
+                || async { Ok(()) },
+                |_| Box::pin(async { Ok((sample_response(2), None, Default::default())) }),
+                || async {},
+            );
+            let (a, b) = tokio::join!(biased; first, follower);
+            assert!(a.unwrap().2.incomplete());
+            let answer = b.unwrap();
+            if leader == Priority::Interactive {
+                assert_eq!(answer.2.retry.unwrap().media_id, "hydrated");
+                let retry = c
+                    .resolve_single_flight(key, || async { Ok(sample_response(3)) })
+                    .await
+                    .unwrap();
+                assert_eq!(retry.candidates.len(), 3);
+            } else {
+                assert_eq!(answer.0.candidates.len(), 2);
+            }
         }
     }
 
@@ -748,6 +864,7 @@ mod tests {
                 coordinator
                     .resolve_gathered(
                         key,
+                        Priority::Interactive,
                         || {
                             gathered.fetch_add(1, Ordering::Relaxed);
                             std::future::ready(Ok(sample_response(1)))
@@ -756,7 +873,7 @@ mod tests {
                             let count = commits.load(Ordering::Relaxed);
                             let mut response = prepared.clone();
                             response.candidates[0].score = count as i32;
-                            Box::pin(std::future::ready(Ok((response, None))))
+                            Box::pin(std::future::ready(Ok((response, None, Default::default()))))
                         },
                         || async {
                             if commits.load(Ordering::Relaxed) == 0 {
@@ -1144,7 +1261,12 @@ mod tests {
             .unwrap();
         {
             let mut state = coordinator.resolves.lock().unwrap();
-            coordinator.store(&mut state, k1.clone(), Arc::new((sample_response(2), None)));
+            coordinator.store(
+                &mut state,
+                k1.clone(),
+                Arc::new((sample_response(2), None, Default::default())),
+                Priority::Interactive,
+            );
             assert_eq!(state.cache.len(), 2);
             assert!(state.cache.contains_key(&k1));
             assert!(state.cache.contains_key(&k2));

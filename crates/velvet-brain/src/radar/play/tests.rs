@@ -26,15 +26,19 @@ pub(crate) async fn rank(
     state: &BrainState,
     req: &StreamResolveRequest,
     candidates: Vec<StreamCandidate>,
-) -> crate::prefetch::Ranked {
+) -> (
+    StreamResolveResponse,
+    Option<std::sync::Arc<crate::season::Context>>,
+) {
     let device = if let Some(screen) = &req.screen {
         DeviceProfile::for_screen(screen, 40)
     } else {
         DeviceProfile::fire_tv_aftdct31(req.device_id.as_deref().unwrap_or("unknown"))
     };
-    state
+    let (r, c, _) = state
         .rank_gathered(
             &GatheredResolve {
+                status: Default::default(),
                 request: req.clone(),
                 started: std::time::Instant::now(),
                 device,
@@ -49,7 +53,8 @@ pub(crate) async fn rank(
             },
             (false, req.preferred_subtitle_lang.is_some()),
         )
-        .await
+        .await;
+    (r, c)
 }
 
 async fn resolve(

@@ -681,6 +681,13 @@ fn writePicker(s: *const AppState, w: anytype) !void {
     try jstr(w, s.source_picker.title_buf[0..s.source_picker.title_len]);
     try w.writeAll(",\"subtitle\":");
     try jstr(w, s.source_picker.subtitle_buf[0..s.source_picker.subtitle_len]);
+    if (s.source_picker.response) |*resp| {
+        var buf: [128]u8 = undefined;
+        if (resp.notice(&buf)) |notice| {
+            try w.writeAll(",\"notice\":");
+            try jstr(w, notice);
+        }
+    }
     try w.writeAll(",\"has_inline_cue\":");
     try jbool(w, has_cue);
     try w.writeAll(",\"start_fresh\":");
@@ -1249,7 +1256,7 @@ fn settingsRowTucked(row: types.SettingsRowId) bool {
 fn settingsRowKind(row: types.SettingsRowId) []const u8 {
     if (row.isChoice()) return "choice";
     if (row.isToggle()) return "toggle";
-    if (row == .device_codecs or row == .about_velvet) return "info";
+    if (row.isReadOnly()) return "info";
     return "action";
 }
 
@@ -1507,6 +1514,12 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
                 else => "Probed live from LG webOS Luna services and Starfish codec support.",
             };
         },
+        .service_status => {
+            eyebrow = "SYSTEM";
+            title = "Service status";
+            desc = s.service_status.summary;
+            footer = s.service_status.footer();
+        },
         .about_velvet => {
             eyebrow = "THIS TV";
             title = "About Velvet";
@@ -1707,6 +1720,12 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             try writeSettingSpec(w, &spec_first, "Audio route", s.effectiveAudioOutput().label(), false);
             try writeSettingSpec(w, &spec_first, "Device ID", s.runtime.deviceId(), false);
         },
+        .service_status => {
+            for (s.service_status.visible()) |service| {
+                var buf: [64]u8 = undefined;
+                try writeSettingSpec(w, &spec_first, service.name, service.detail(&buf), false);
+            }
+        },
         .about_velvet => {
             try writeSettingSpec(w, &spec_first, "TV Client", s.runtime.appVersion(), false);
             if (s.brain_update.current().len > 0) {
@@ -1828,6 +1847,10 @@ fn writeSettings(s: *const AppState, w: anytype) !void {
         if (settingsRowToggleState(s, row)) |on| try jbool(w, on) else try w.writeAll("null");
         try w.writeAll(",\"armed\":");
         try jbool(w, row == .reset_settings and s.settings_reset_armed);
+        if (row == .service_status and s.service_status.pip) {
+            try w.writeAll(",\"warning\":");
+            try jstr(w, if (s.service_status.critical) "expired" else "attention");
+        }
         try w.writeAll(",\"value\":");
         try jstr(w, settingsRowValue(s, row, &vbuf));
         try w.writeByte('}');
@@ -1879,6 +1902,7 @@ fn settingsRowLabel(row: types.SettingsRowId) []const u8 {
         .blur_unwatched => "Blur unwatched episodes",
         .wrestling_section => "Wrestling",
         .device_codecs => "Device & codecs",
+        .service_status => "Service status",
         .about_velvet => "About Velvet",
         .clear_cache => "Clear local cache",
         .reset_settings => "Reset settings",
@@ -1924,6 +1948,7 @@ fn settingsRowValue(s: *const AppState, row: types.SettingsRowId, buf: *[48]u8) 
         .blur_unwatched => if (s.blur_unwatched_episodes) "On" else "Off",
         .wrestling_section => if (s.wrestling_enabled) "On" else "Off",
         .device_codecs => s.runtime.deviceModel(),
+        .service_status => s.service_status.summary,
         .about_velvet => if (s.brain_update.notice() != null)
             "Update available"
         else

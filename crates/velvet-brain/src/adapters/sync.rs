@@ -495,6 +495,30 @@ pub(crate) async fn sync_adapter_timed(
     };
 
     times.crawl_ms = ms_since(crawl_started);
+    if state
+        .adapters
+        .enabled_adapter_ids()
+        .iter()
+        .any(|id| id == adapter_id)
+    {
+        use velvet_proto::HealthState as H;
+        let h = match &crawled {
+            Ok(_) => Some(H::Healthy),
+            Err(AdapterError::Unauthorized) => Some(H::AuthFailed),
+            Err(AdapterError::Status(429)) => Some(H::RateLimited),
+            Err(AdapterError::Timeout | AdapterError::Network | AdapterError::Tls) => {
+                Some(H::Unreachable)
+            }
+            _ => None,
+        };
+        if let Some(h) = h
+            && (h == H::Healthy || !secret.allow_private_network)
+        {
+            state
+                .health
+                .record(&format!("server:{adapter_id}"), h, None);
+        }
+    }
     let (probe_res, raw_items, complete) = match crawled {
         Ok(res) => res,
         Err(err) => {

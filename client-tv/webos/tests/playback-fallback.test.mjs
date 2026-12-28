@@ -204,3 +204,14 @@ test("requests without a timeout are left alone", () =>
       assert.equal(await client.requestRaw("/api/v1/home"), "{}");
     },
   ));
+
+test("debrid fallback respects other suppliers and source-scoped misses", () => {
+  const failed = { debrid_provider: "torbox" };
+  const candidates = [failed, { debrid_provider: "premiumize" }, { provider: "addon" }];
+  const error = { provider: "torbox", skipProvider: true, serverMessage: "Try again." };
+  assert.deepEqual(pruneFallbackQueue("PROVIDER_TIMEOUT", failed, candidates, {}, error), candidates.slice(1));
+  assert.deepEqual(pruneFallbackQueue("PROVIDER_TIMEOUT", failed, candidates, {}, { skipProvider: true }), candidates.slice(1));
+  assert.deepEqual(pruneFallbackQueue("PROVIDER_TIMEOUT", failed, candidates, {}, { skipProvider: false }), candidates);
+  assert.deepEqual(pruneFallbackQueue("SOURCE_UNCACHED", failed, candidates, {}, error), candidates);
+  assert.equal(formatPlayError(error), "TorBox · Try again.");
+});

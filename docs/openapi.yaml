@@ -94,6 +94,24 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "409": {$ref: "#/components/responses/ProfileChanged"}
 
+  /api/v1/system/status:
+    get:
+      operationId: getSystemStatus
+      tags: [Service]
+      summary: Cached provider health and subscription status
+      description: "Reads the cached result. It never triggers an outbound check, and it takes no query parameters."
+      x-velvet-auth: household
+      security: [{}, {enrolledBearer: []}]
+      parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
+      responses:
+        "200":
+          description: TV-safe snapshot. Locked households omit subscriptions. Restricted viewers also omit external source services.
+          content: {application/json: {schema: {$ref: "#/components/schemas/SystemStatus"}}}
+        "400": {$ref: "#/components/responses/Error", description: Any query string was sent.}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {$ref: "#/components/responses/ProfileChanged"}
+
   /api/v1/diagnostics:
     get:
       operationId: getDiagnostics
@@ -1214,7 +1232,7 @@ paths:
           $ref: "#/components/responses/Error"
           description: >-
             `SUPERSEDED` (with `reason`, `owner_name`): another screen took over. `PIN_CONFLICT`: the chosen print
-            changed. `ADDON_NOT_READY`, `ADDON_P2P_REFUSED`. Or `profile_changed`.
+            changed. `PROVIDER_CHANGED`, `SOURCE_UNCACHED`, `ADDON_NOT_READY`, `ADDON_P2P_REFUSED`. Or `profile_changed`.
         "410":
           $ref: "#/components/responses/Error"
           description: "`PLAYBACK_EXPIRED`: resolve again. Also returned when a local or adapter file is gone."
@@ -1222,15 +1240,15 @@ paths:
         "422": {$ref: "#/components/responses/BadRequest"}
         "429":
           $ref: "#/components/responses/Error"
-          description: "`TORBOX_MONTHLY_LIMIT`, `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`."
+          description: "`PROVIDER_QUOTA`, `PROVIDER_RATE_LIMITED`, `TORBOX_MONTHLY_LIMIT`, `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`."
         "502":
           $ref: "#/components/responses/Error"
           description: >-
-            `UPSTREAM_ERROR`, `ADDON_ACCOUNT`, `ADDON_SOURCE_GONE`, `ADDON_STREAM_UNSUPPORTED`,
+            `PROVIDER_TIMEOUT`, `PROVIDER_UNREACHABLE`, `PROVIDER_AUTH_FAILED`, `PROVIDER_EXPIRED`, `UPSTREAM_ERROR`, `ADDON_ACCOUNT`, `ADDON_SOURCE_GONE`, `ADDON_STREAM_UNSUPPORTED`,
             `ADDON_BASE_URL_MISMATCH`, `ADDON_PLAYBACK_FAILED`.
         "503":
           $ref: "#/components/responses/Error"
-          description: "`BRAIN_NO_INTERNET`, `MISSING_DEBRID_KEY`, `ADDON_PLAYBACK_BUSY`."
+          description: "`RESOLVE_BUSY`, `BRAIN_NO_INTERNET`, `MISSING_DEBRID_KEY`, `ADDON_PLAYBACK_BUSY`."
 
   /api/v1/streams/release:
     post:
@@ -2379,7 +2397,7 @@ paths:
         "422": {$ref: "#/components/responses/BadRequest"}
         "429":
           $ref: "#/components/responses/Error"
-          description: "`TORBOX_MONTHLY_LIMIT`, `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`."
+          description: "`PROVIDER_QUOTA`, `PROVIDER_RATE_LIMITED`, `TORBOX_MONTHLY_LIMIT`, `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED`."
         "502":
           $ref: "#/components/responses/Error"
           description: "The source failed, with the same codes as `POST /api/v1/streams/play`."
@@ -4237,6 +4255,10 @@ components:
   responses:
     Error:
       description: The request failed.
+      headers:
+        Retry-After:
+          description: Optional cooldown in seconds, also supplied as retry_after for compatible clients.
+          schema: {type: integer, minimum: 0}
       content: {application/json: {schema: {$ref: "#/components/schemas/ApiError"}}}
     Unauthorized:
       description: Missing or invalid credential.
@@ -4481,6 +4503,10 @@ components:
       required: [code, error]
       properties:
         code: {type: string, description: "Stable, machine-readable code."}
+        provider: {type: string}
+        skip_provider: {type: boolean}
+        retry_after: {type: integer, minimum: 0}
+        retry_after_secs: {type: integer, minimum: 0}
         error: {type: string, description: Human-readable message.}
         hint: {type: string, description: What to do about it.}
       additionalProperties: true
@@ -5992,10 +6018,54 @@ components:
         private: {type: boolean}
         joined_at: {type: string}
         avatar_url: {type: string}
+    RuntimeHealth:
+      type: object
+      required: [state]
+      properties:
+        state: {type: string, enum: [unknown, healthy, slow, degraded, rate_limited, auth_failed, expired, quota_exceeded, unreachable]}
+        retry_after_secs: {type: integer, minimum: 0}
+        observed_at: {type: string, format: date-time}
+    Subscription:
+      type: object
+      required: [state, checked_at, stale]
+      properties:
+        state: {type: string, enum: [unknown, free, active, expired]}
+        plan: {type: string}
+        expires_at: {type: string, format: date-time}
+        days_remaining: {type: integer, minimum: 0}
+        auto_renews: {type: boolean}
+        quota_used_pct: {type: number, minimum: 0, maximum: 100}
+        quota_reset_at: {type: string, format: date-time}
+        checked_at: {type: string, format: date-time}
+        stale: {type: boolean}
+    ServiceStatus:
+      type: object
+      required: [provider, kind, runtime_health]
+      properties:
+        provider: {type: string, description: Public provider identifier or generic alias.}
+        kind: {type: string, enum: [catalog, metadata, debrid, scraper, addon, media_server]}
+        runtime_health: {$ref: "#/components/schemas/RuntimeHealth"}
+        subscription: {$ref: "#/components/schemas/Subscription"}
+    SystemStatus:
+      type: object
+      required: [summary, internet, providers]
+      properties:
+        summary: {type: string, enum: [unknown, healthy, attention, degraded, offline]}
+        internet: {type: string, enum: [unknown, online, offline]}
+        providers: {type: array, items: {$ref: "#/components/schemas/ServiceStatus"}}
+    ProviderIssue:
+      type: object
+      required: [provider, reason]
+      properties:
+        provider: {type: string}
+        reason: {type: string, enum: [timeout, unreachable, slow, degraded, rate_limited, auth_failed, expired, quota_exceeded, check_incomplete]}
+        retry_after_secs: {type: integer, minimum: 0}
     ProviderSlotStatus:
       type: object
       required: [slot, configured, label, role, status]
       properties:
+        runtime_health: {$ref: "#/components/schemas/RuntimeHealth"}
+        subscription: {$ref: "#/components/schemas/Subscription"}
         slot: {type: string}
         configured: {type: boolean}
         label: {type: string}
@@ -7018,6 +7088,8 @@ components:
       type: object
       required: [elapsed_ms, auto_play, candidates]
       properties:
+        resolve_status: {type: string, enum: [degraded, brain_offline]}
+        degraded_providers: {type: array, items: {$ref: "#/components/schemas/ProviderIssue"}}
         audio_mode: {type: string, description: Audio mode this ranking used. Play with it.}
         preferred_audio_lang: {type: string}
         preferred_subtitle_lang: {type: string}

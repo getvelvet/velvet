@@ -283,6 +283,7 @@ sealed interface EngineCommand {
 
     /** Settings › Remote & Brain › Brain address: open the manual address dialog. */
     data object EditBrainUrl : EngineCommand
+    data object FetchServiceStatus : EngineCommand
     data object RefreshHome : EngineCommand
     data object ClearCache : EngineCommand
     data object ResetSettings : EngineCommand
@@ -638,6 +639,7 @@ sealed interface EngineCommand {
                 )
                 "reconnect_brain" -> ReconnectBrain
                 "edit_brain_url" -> EditBrainUrl
+                "fetch_service_status" -> FetchServiceStatus
                 "refresh_home" -> RefreshHome
                 "clear_cache" -> ClearCache
                 "reset_settings" -> ResetSettings
@@ -2816,13 +2818,21 @@ object AutoFallbackPolicy {
         failed: JSONObject,
         queue: List<JSONObject>,
         retriedProviders: MutableSet<String>,
-    ): List<JSONObject> = prune(
+        skipDebrid: Boolean = false,
+        debrid: String? = null,
+    ): List<JSONObject> {
+        if (skipDebrid && ServiceNotices.providerFailure(code)) {
+            val id = debrid ?: failed.str("debrid_provider") ?: return queue
+            return queue.filterNot { it.str("debrid_provider") == id }
+        }
+        return prune(
         code = code,
         failedProvider = failed.str("provider"),
         queue = queue,
         retriedProviders = retriedProviders,
         isLocal = StreamPayloads::isLocalOrAdapterCandidate,
     ) { it.str("provider") }
+    }
 
     /** The notice shown when a play fails and nothing is left to try. */
     fun failureNotice(code: String?, serverMessage: String?, hint: String?, fallbackMessage: String?): String = when {
@@ -3532,5 +3542,27 @@ class YieldedPlayhead {
         mediaIds = emptySet()
         unit = null to null
         lastPlayed = Instant.EPOCH
+    }
+}
+
+internal object ServiceNotices {
+    val names = mapOf("realdebrid" to "Real-Debrid", "premiumize" to "Premiumize",
+        "torbox" to "TorBox", "alldebrid" to "AllDebrid")
+    fun providerFailure(code: String?) = code in setOf("PROVIDER_TIMEOUT", "PROVIDER_UNREACHABLE",
+        "PROVIDER_AUTH_FAILED", "PROVIDER_EXPIRED", "PROVIDER_RATE_LIMITED", "PROVIDER_QUOTA", "TORBOX_MONTHLY_LIMIT")
+
+    fun resolve(body: JSONObject): String? {
+        if (body.optString("resolve_status") == "brain_offline") return "Velvet Brain can’t reach the internet."
+        val issue = body.optJSONArray("degraded_providers")?.optJSONObject(0) ?: return null
+        val provider = names[issue.optString("provider")] ?: "A source service"
+        return when (issue.optString("reason")) {
+            "expired" -> "$provider subscription has expired."
+            "quota_exceeded" -> "$provider has reached its download limit."
+            "auth_failed" -> "$provider needs to be reconnected."
+            "rate_limited" -> "$provider is limiting requests. Try again shortly."
+            "unreachable" -> "$provider can’t be reached."
+            "timeout", "slow" -> "$provider is slow. Try again shortly."
+            else -> "$provider couldn’t check every source."
+        }
     }
 }

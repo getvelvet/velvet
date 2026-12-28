@@ -318,6 +318,19 @@ pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetBrainUpdateJson(
     }.call);
 }
 
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetServiceStatusJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.c) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setServiceStatusJson(s);
+        }
+    }.call);
+}
+
 pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetPlaybackTracksJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,

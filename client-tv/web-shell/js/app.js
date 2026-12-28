@@ -624,8 +624,12 @@
   // Returns the queue to keep after `failed` failed with `code`. `retried` maps providers that
   // already spent their one extra try in this play; it is updated in place. Codes outside the
   // table, and no code, keep today's order.
-  function pruneFallbackQueue(code, failed, queue, retried) {
+  function pruneFallbackQueue(code, failed, queue, retried, error) {
     var list = Array.isArray(queue) ? queue : [];
+    if (error && error.skipProvider && code !== "SOURCE_UNCACHED") {
+      var debrid = error.provider || (failed && failed.debrid_provider);
+      if (debrid) return list.filter(function (c) { return c.debrid_provider !== debrid; });
+    }
     var key = code && Object.prototype.hasOwnProperty.call(FALLBACK_STOP, code) ? "stop" :
       code && Object.prototype.hasOwnProperty.call(FALLBACK_SKIP_PROVIDER, code) ? "skip" :
       code && Object.prototype.hasOwnProperty.call(FALLBACK_ONE_MORE, code) ? "one" : "";
@@ -662,7 +666,34 @@
     return true;
   }
 
+  function serviceName(id) {
+    switch (id) {
+      case "realdebrid": return "Real-Debrid";
+      case "premiumize": return "Premiumize";
+      case "torbox": return "TorBox";
+      case "alldebrid": return "AllDebrid";
+      default: return "A source service";
+    }
+  }
+
+  function resolveNotice(res) {
+    if (res.resolve_status === "brain_offline") return "Velvet Brain can’t reach the internet.";
+    var issue = res.degraded_providers && res.degraded_providers[0];
+    if (!issue) return "";
+    var name = serviceName(issue.provider);
+    switch (issue.reason) {
+      case "expired": return name + " subscription has expired.";
+      case "auth_failed": return name + " needs to be reconnected.";
+      case "quota_exceeded": return name + " has reached its download limit.";
+      case "unreachable": return name + " can’t be reached.";
+      case "rate_limited": return name + " is limiting requests. Try again shortly.";
+      case "timeout": case "slow": return name + " is slow. Try again shortly.";
+      default: return name + " couldn’t check every source.";
+    }
+  }
+
   function formatPlayError(err) {
+    if (err && err.provider && err.serverMessage) return serviceName(err.provider) + " · " + err.serverMessage;
     if (contentBlocked(err)) return blockedText(err);
     if (err && err.code === "BRAIN_NO_INTERNET") return "Velvet Brain has no internet. Check your router.";
     if (err && err.code === "SUPERSEDED") return "Playback moved to another device";
@@ -1473,6 +1504,7 @@
   }
 
   function clearViewer() {
+    clearServices();
     cancelPlayback();
     stopDetailTrailer();
     cancelSearch();
@@ -1578,6 +1610,7 @@
           .catch(function () {});
         break;
 
+      case "fetch_service_status": fetchServiceStatus(); return;
       case "refresh_home":
       case "load_home":
       case "refresh_library":
@@ -2272,7 +2305,17 @@
       if (!queue.length) {
         state.automaticGen = null;
         hideToast();
+        if (!cmd.stream_id && !(res.candidates || []).length && resolveNotice(res)) {
+          showToast(resolveNotice(res));
+          return;
+        }
+        // The engine needs an unsolicited reply to open this picker even
+        // for a stale explicit selection. Only auto-play gets attribution.
         res.unsolicited = true;
+        if (cmd.stream_id) {
+          delete res.degraded_providers;
+          delete res.resolve_status;
+        }
         res.media_id = cmd.media_id;
         res.season = cmd.season;
         res.episode = cmd.episode;
@@ -2846,7 +2889,7 @@
       return;
     }
     if (cand && state.fallbackQueue && state.fallbackQueue.length) {
-      state.fallbackQueue = pruneFallbackQueue(code, cand, state.fallbackQueue, state.fallbackRetried);
+      state.fallbackQueue = pruneFallbackQueue(code, cand, state.fallbackQueue, state.fallbackRetried, err);
     }
     if (tryNextFallback(pos)) return;
     showToast(settleFailedPlay(state.player, err));
@@ -3996,7 +4039,7 @@
     if (!p.loading && !p.failed && p.candidates && p.candidates.length) {
       subText = p.candidates.length + " sources" + (p.elapsed_ms ? (" · " + p.elapsed_ms + " ms") : "");
     }
-    $("picker-subtitle").textContent = subText;
+    $("picker-subtitle").textContent = p.notice || subText;
 
     var cueEl = $("picker-inline-cue");
     if (p.has_inline_cue) {
@@ -4550,6 +4593,7 @@
       }
       var rowCls = "settings-row" + (row.tucked ? " tucked" : "") + (row.armed ? " armed" : "");
       var rowEl = makeEl("div", rowCls);
+      if (row.warning) rowEl.classList.add(row.warning === "expired" ? "expired" : "attention");
       rowEl.dataset.z = String(FZ.content_grid);
       rowEl.dataset.i = String(r);
       rowEl.appendChild(makeEl("span", "", row.label));
@@ -5828,6 +5872,26 @@
   var BRAIN_UPDATE_DELAY_MS = 12000;
   var BRAIN_UPDATE_TIMEOUT_MS = 4000;
   var brainUpdateTimer = null;
+  var serviceRead = null;
+  function clearServices() {
+    if (!serviceRead) return;
+    serviceRead = null;
+    if (state.core && ABI.FeedKind.service_status) state.core.feed(ABI.FeedKind.service_status, "{}", 0);
+  }
+
+  function fetchServiceStatus() {
+    var brain = state.brain, kind = ABI.FeedKind.service_status;
+    if (!brain || !brain.connected || !kind || !brain.getServiceStatusRaw) return;
+    var viewer = brain.viewer, now = Date.now();
+    if (serviceRead && serviceRead.viewer === viewer && now - serviceRead.time < 60000) return;
+    var read = serviceRead = { viewer: viewer, time: now, connection: state.connectionSeq };
+    brain.getServiceStatusRaw(4000).catch(function () { return ""; }).then(function (body) {
+      if (serviceRead !== read || state.connectionSeq !== read.connection || brain.viewer !== viewer) return;
+      state.core.feed(kind, body || "{}", 0);
+      requestFrame();
+    });
+  }
+
   function scheduleBrainUpdateCheck() {
     var kind = ABI.FeedKind.brain_update;
     var connection = state.connectionSeq;
@@ -5836,6 +5900,7 @@
     brainUpdateTimer = setTimeout(function () {
       brainUpdateTimer = null;
       if (connection !== state.connectionSeq) return;
+      fetchServiceStatus();
       state.brain.getUpdateStatusRaw(BRAIN_UPDATE_TIMEOUT_MS)
         .catch(function () { return ""; }).then(function (raw) {
           if (connection !== state.connectionSeq) return;
@@ -6002,6 +6067,7 @@
   }
 
   function suspendViewer() {
+    clearServices();
     state.audienceKey = null;
     if (state.brain.viewer.id == null) return;
     clearViewer();
@@ -6282,6 +6348,7 @@
     var brain = state.brain;
     if (kind === "device_list") return syncDeviceAudience(ev.devices);
     if (kind === "profiles_changed") {
+      clearServices();
       // An unrelated rename also triggers this event. Cancel only a pending
       // automatic choice, preserving manual sources and live Up Next reads.
       if (state.automaticGen === state.playGen && !state.toastTimer) hideToast();

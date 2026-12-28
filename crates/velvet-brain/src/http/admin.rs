@@ -182,6 +182,11 @@ async fn index() -> Json<serde_json::Value> {
         ),
         (
             "GET",
+            "/api/v1/system/status",
+            "Cached provider health and service status",
+        ),
+        (
+            "GET",
             "/api/v1/system/update",
             "Cached release update status (read-only; never triggers outbound requests)",
         ),
@@ -665,6 +670,9 @@ async fn diagnostics(
     let guardian_locked = crate::profiles::guardian_length(&state).await?.is_some()
         && !privileged(&state, &headers)
         && !crate::profiles::granted(&state, &headers, "household");
+    let p = state.content_profile().await?;
+    let restricted = p.is_restricted() || !crate::parental::external_sources_allowed(&p);
+    let guardian_locked = guardian_locked || restricted;
     let allow_probe = query.probe == 1 && !guardian_locked;
     let (needs_setup, inputs) = {
         let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
@@ -672,12 +680,7 @@ async fn diagnostics(
             .iter()
             .map(|spec| {
                 let key = secret_for_slot(spec.name, &secrets);
-                let probe = if allow_probe {
-                    key.map(|key| (key.to_owned(), configured_trakt_token(spec.name, &secrets)))
-                } else {
-                    None
-                };
-                (spec, key.is_some(), probe)
+                (spec, key.is_some())
             })
             .collect::<Vec<_>>();
         (
@@ -697,94 +700,42 @@ async fn diagnostics(
         };
         state.plugins.diagnose_addons(granted).await
     };
-    let slots = futures::future::join_all(inputs.into_iter().map(|(spec, configured, probe)| {
-        let http = &state.provider_http;
+    let slots = futures::future::join_all(inputs.into_iter().map(|(spec, configured)| {
         let state = &state;
         async move {
-            let (status, account) = match probe {
-                Some((key, token)) => {
-                    let probe_fut = async {
-                        let initial_token = token.clone();
-                        let (mut key, mut token) = if spec.name == "trakt" && token.is_some() {
-                            match state.refresh_trakt_token_if_needed(None).await {
-                                Some((k, t)) => (k, Some(t)),
-                                None => (key, token),
-                            }
-                        } else {
-                            (key, token)
-                        };
-                        let already_rotated =
-                            spec.name == "trakt" && token.is_some() && token != initial_token;
-                        let base = (spec.name == "trakt").then(|| state.trakt_api_base());
-                        let (mut status, mut acct) = providers::validate_with_account(
-                            http,
-                            spec.name,
-                            &key,
-                            token.as_deref(),
-                            base.as_deref(),
-                        )
-                        .await;
-                        if spec.name == "trakt"
-                            && !already_rotated
-                            && status == ProviderStatus::Invalid
-                            && let Some(ref prev_tok) = token
-                            && let Some((k2, t2)) =
-                                state.refresh_trakt_token_if_needed(Some(prev_tok)).await
-                            && &t2 != prev_tok
-                        {
-                            key = k2;
-                            token = Some(t2);
-                            let retry = providers::validate_with_account(
-                                http,
-                                spec.name,
-                                &key,
-                                token.as_deref(),
-                                base.as_deref(),
-                            )
-                            .await;
-                            status = retry.0;
-                            acct = retry.1;
+            let (status, account) = if !configured {
+                (ProviderStatus::Missing, None)
+            } else {
+                let mut status = ProviderStatus::Unchecked;
+                let mut account = None;
+                if allow_probe {
+                    let probe = state.poll_account(spec.name, spec.role == "debrid", true);
+                    match tokio::time::timeout(std::time::Duration::from_secs(7), probe).await {
+                        Ok(Some(r)) => {
+                            status = r.status;
+                            account = r.account;
                         }
-                        if spec.name == "trakt"
-                            && status == ProviderStatus::Ok
-                            && let Some(ref tok) = token
-                            && let Some(ref acct) = acct
-                        {
-                            let fp = crate::setup::trakt_session_fingerprint(&key, tok);
-                            state
-                                .set_trakt_account_for_session(Some(&fp), Some(acct.clone()))
-                                .await;
-                        }
-                        (
-                            status,
-                            acct.or_else(|| {
-                                (spec.name == "trakt" && token.is_some())
-                                    .then(|| state.cached_trakt_account())
-                                    .flatten()
-                            }),
-                        )
-                    };
-                    // Bound total Trakt probe + refresh retry within CLI `doctor --probe` 10s budget.
-                    if spec.name == "trakt" {
-                        match tokio::time::timeout(std::time::Duration::from_secs(7), probe_fut)
-                            .await
-                        {
-                            Ok(res) => res,
-                            Err(_) => (ProviderStatus::Unreachable, state.cached_trakt_account()),
-                        }
-                    } else {
-                        probe_fut.await
+                        Ok(None) => {}
+                        Err(_) => status = ProviderStatus::Unreachable,
                     }
                 }
-                None if configured => (
-                    ProviderStatus::Unchecked,
-                    (!guardian_locked && spec.name == "trakt")
-                        .then(|| state.cached_trakt_account())
-                        .flatten(),
-                ),
-                None => (ProviderStatus::Missing, None),
+                if !guardian_locked && spec.name == "trakt" && account.is_none() {
+                    account = state.cached_trakt_account();
+                }
+                (status, account)
             };
+            let (mut health, subscription) = state.health.snapshot(spec.name);
+            if guardian_locked
+                && matches!(
+                    health.state,
+                    velvet_proto::HealthState::Expired | velvet_proto::HealthState::QuotaExceeded
+                )
+            {
+                health.state = velvet_proto::HealthState::Degraded;
+            }
             ProviderSlotStatus {
+                runtime_health: configured.then_some(health),
+                subscription: subscription.filter(|_| configured && !guardian_locked),
                 slot: spec.name.into(),
                 configured,
                 label: spec.label.into(),
@@ -813,6 +764,13 @@ async fn diagnostics(
             .plugins
             .loaded_plugins()
             .into_iter()
+            .filter(|plugin| {
+                !restricted
+                    || !plugin
+                        .roles
+                        .iter()
+                        .any(|r| matches!(r.as_str(), "debrid" | "scraper"))
+            })
             .map(|plugin| DiagnosticPlugin {
                 id: plugin.id,
                 name: plugin.name,
@@ -820,11 +778,14 @@ async fn diagnostics(
                 roles: plugin.roles,
             })
             .collect(),
-        slots,
+        slots: slots
+            .into_iter()
+            .filter(|s| !restricted || s.role != "debrid")
+            .collect(),
         devices: state.hub.list_devices(),
         recent_resolves: state.resolve_traces(),
         builtin_scrapers: state.plugins.builtin_scrapers_enabled(),
-        addons,
+        addons: if restricted { Vec::new() } else { addons },
         adapters,
         ffmpeg,
         update: Some(state.update_checker.snapshot()),

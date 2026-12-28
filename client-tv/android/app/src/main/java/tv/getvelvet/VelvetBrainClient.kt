@@ -1008,14 +1008,23 @@ class VelvetBrainClient(
      * 401 or 404 here never marks the Brain unreachable or surfaces an error.
      */
     fun fetchUpdateStatus(done: (String?) -> Unit) {
-        val url = BrainUrls.resolve(baseUrl, BrainUpdateCheck.PATH)
+        fetchCachedStatus(BrainUpdateCheck.PATH, null, done)
+    }
+
+    fun fetchServiceStatus(done: (String?) -> Unit) {
+        val scope = viewer ?: return done(null)
+        fetchCachedStatus("/api/v1/system/status", scope, done)
+    }
+
+    private fun fetchCachedStatus(path: String, scope: ViewerScope?, done: (String?) -> Unit) {
+        val url = BrainUrls.resolve(baseUrl, path)
         if (!verified || url == null) {
             main.post { done(null) }
             return
         }
         val request = Request.Builder().url(url).header("Cache-Control", "no-store")
         bearer?.let { request.header("Authorization", "Bearer $it") }
-        executeRequest(updateClient, request.build(), toBrain = false, parse = { it }) { done(it.getOrNull()) }
+        executeRequest(updateClient, request.build(), toBrain = false, scope = scope, parse = { it }) { done(it.getOrNull()) }
     }
 
     /** Re-registers the active profile on the verified Brain, carrying the enrolled TV bearer if any. */

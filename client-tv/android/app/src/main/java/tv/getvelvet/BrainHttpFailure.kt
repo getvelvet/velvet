@@ -20,6 +20,8 @@ internal class BrainHttpFailure private constructor(
     val pinLength: Int? = null,
     val pinError: String? = null,
     val ownerName: String? = null,
+    val provider: String? = null,
+    val skipProvider: Boolean = false,
 ) : IOException(serverMessage ?: fallback) {
     val isContentBlocked: Boolean
         get() = status == 403 && code == "CONTENT_BLOCKED"
@@ -85,6 +87,8 @@ internal class BrainHttpFailure private constructor(
                 pinLength = pinLength,
                 pinError = pinError,
                 ownerName = cleanText(detail?.opt("owner_name")),
+                provider = (detail?.opt("provider") as? String)?.takeIf { it in ServiceNotices.names },
+                skipProvider = detail?.opt("skip_provider") == true && ServiceNotices.providerFailure(code),
             )
         }
 

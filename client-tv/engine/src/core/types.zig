@@ -537,6 +537,9 @@ pub const StreamCandidate = struct {
 };
 
 pub const StreamResolveResponse = struct {
+    issue: ?Service = null,
+    offline: bool = false,
+
     can_forget_print: bool = false,
     elapsed_ms: u64 = 0,
     candidates: []StreamCandidate = &.{},
@@ -552,6 +555,12 @@ pub const StreamResolveResponse = struct {
     percent: ?f32 = null,
     close: bool = false,
 
+    pub fn notice(self: *const StreamResolveResponse, buf: []u8) ?[]const u8 {
+        if (self.unsolicited != true) return null;
+        if (self.offline) return "Velvet Brain can’t reach the internet.";
+        const issue = self.issue orelse return null;
+        return std.fmt.bufPrint(buf, "{s} {s}", .{ issue.name, issue.reason }) catch null;
+    }
     pub fn deinit(self: *StreamResolveResponse, allocator: std.mem.Allocator) void {
         for (self.candidates) |*c| c.deinit(allocator);
         if (self.candidates.len > 0) allocator.free(self.candidates);
@@ -969,6 +978,7 @@ pub const SettingsRowId = enum {
     wrestling_section,
     clear_cache,
     reset_settings,
+    service_status,
 
     pub fn isTucked(self: SettingsRowId) bool {
         return switch (self) {
@@ -1041,7 +1051,7 @@ pub const SettingsRowId = enum {
 
     pub fn isReadOnly(self: SettingsRowId) bool {
         return switch (self) {
-            .device_codecs, .about_velvet => true,
+            .device_codecs, .about_velvet, .service_status => true,
             else => false,
         };
     }
@@ -3098,3 +3108,42 @@ pub fn sanitizeDurSecs(v: f64) ?f64 {
 pub fn sanitizePercent(v: f32) f32 {
     return if (std.math.isFinite(v)) std.math.clamp(v, 0.0, 100.0) else 0.0;
 }
+
+pub const Service = struct {
+    name: []const u8 = "Provider",
+    reason: []const u8 = "couldn’t check every source.",
+    state: []const u8 = "No recent activity",
+    debrid: bool = false,
+    days: ?u32 = null,
+    quota: ?u8 = null,
+    stale: bool = false,
+    warning: bool = false,
+    expired: bool = false,
+    pub fn detail(self: Service, buf: []u8) []const u8 {
+        if (self.warning or self.stale) return self.state;
+        if (self.days) |days| {
+            if (self.quota) |pct| return std.fmt.bufPrint(buf, "{d}d left · {d}% used", .{ days, pct }) catch self.state;
+            return std.fmt.bufPrint(buf, "{d} days left", .{days}) catch self.state;
+        }
+        if (self.quota) |pct| return std.fmt.bufPrint(buf, "{d}% used", .{pct}) catch self.state;
+        return self.state;
+    }
+};
+
+pub const ServiceStatus = struct {
+    summary: []const u8 = "Unavailable",
+    rows: [32]Service = @splat(.{}),
+    count: usize = 0,
+    page: usize = 0,
+    pip: bool = false,
+    critical: bool = false,
+    pub fn visible(self: *const ServiceStatus) []const Service {
+        return self.rows[self.page..@min(self.page + 6, self.count)];
+    }
+    pub fn advance(self: *ServiceStatus) void {
+        self.page = if (self.page + 6 < self.count) self.page + 6 else 0;
+    }
+    pub fn footer(self: *const ServiceStatus) []const u8 {
+        return if (self.count > 6) "Press OK for more services." else "Based on recent activity on your Velvet Brain.";
+    }
+};

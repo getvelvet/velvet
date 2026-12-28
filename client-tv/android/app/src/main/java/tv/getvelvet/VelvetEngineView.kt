@@ -105,6 +105,7 @@ interface EngineLink {
     fun setSettingsJson(json: String) = Unit
 
     /** `GET /api/v1/system/update` body (`""` clears the About notice); see [BrainUpdateCheck]. */
+    fun setServiceStatusJson(json: String) = Unit
     fun setBrainUpdateJson(json: String) = Unit
 
     fun setPlaybackTracksJson(json: String) = Unit
@@ -212,6 +213,8 @@ class VelvetEngineView(
     @Volatile private var navSoundDirty = false
     @Volatile private var settingsJson: String? = null
     @Volatile private var settingsDirty = false
+    @Volatile private var serviceStatusJson: String? = null
+    @Volatile private var serviceStatusDirty = false
     @Volatile private var brainUpdateJson: String? = null
     @Volatile private var brainUpdateDirty = false
     @Volatile private var playbackQueueJson: String? = null
@@ -379,6 +382,12 @@ class VelvetEngineView(
         scheduleRender()
     }
 
+    override fun setServiceStatusJson(json: String) {
+        if (json == serviceStatusJson) return
+        serviceStatusJson = json
+        serviceStatusDirty = true
+        scheduleRender()
+    }
     override fun setBrainUpdateJson(json: String) {
         if (json == brainUpdateJson) return
         brainUpdateJson = json
@@ -559,6 +568,7 @@ class VelvetEngineView(
             subtitleSettingsDirty = subtitleSettings != null
             navSoundDirty = navSound != null
             settingsDirty = settingsJson != null
+            serviceStatusDirty = serviceStatusJson != null
             brainUpdateDirty = brainUpdateJson != null
             playbackTracksDirty = playbackTracksJson != null
             playbackInfoDirty = playbackInfoJson != null
@@ -626,6 +636,10 @@ class VelvetEngineView(
             if (settingsDirty) {
                 settingsDirty = false
                 settingsJson?.let { VelvetNativeBridge.nativeSetSettingsJson(it) }
+            }
+            if (serviceStatusDirty) {
+                serviceStatusDirty = false
+                serviceStatusJson?.let { VelvetNativeBridge.setServiceStatusJson(it) }
             }
             if (brainUpdateDirty) {
                 brainUpdateDirty = false
@@ -698,6 +712,7 @@ class VelvetEngineView(
     internal fun hasPendingOpsOrState(): Boolean =
         !ops.isEmpty() || discoveryDirty || pairingDirty || playbackQueueDirty ||
             playbackDirty || subtitleSettingsDirty || navSoundDirty || settingsDirty ||
+            serviceStatusDirty ||
             brainUpdateDirty || playbackTracksDirty || playbackInfoDirty || videoGeometryDirty
 
     /** Spreads artwork across frames without overshooting budget so Mali stays at 60 fps. */

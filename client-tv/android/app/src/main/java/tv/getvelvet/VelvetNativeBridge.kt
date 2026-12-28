@@ -32,6 +32,7 @@ object VelvetNativeBridge {
     @Volatile private var videoGeometrySupported = true
     @Volatile private var compressedArtSupported = true
     @Volatile private var brainUpdateSupported = true
+    @Volatile private var serviceStatusSupported = true
 
     /** Null when the library loaded; otherwise why the shell is running its fallback canvas. */
     val loadError: String? = try {
@@ -244,6 +245,16 @@ object VelvetNativeBridge {
         }
     }
 
+    fun setServiceStatusJson(json: String) {
+        if (!serviceStatusSupported) return
+        try {
+            nativeSetServiceStatusJson(json)
+        } catch (_: UnsatisfiedLinkError) {
+            serviceStatusSupported = false
+            Log.d(TAG, "nativeSetServiceStatusJson not exported by this lib$LIBRARY.so")
+        }
+    }
+
     /** Video aspect + applied Fit / Fill on the GL thread; a no-op on a `.so` without the export. */
     fun setVideoGeometryJson(json: String) {
         if (!videoGeometrySupported) return
@@ -308,6 +319,7 @@ object VelvetNativeBridge {
 
     /** `GET /api/v1/system/update` body verbatim (`""` clears); see [BrainUpdateCheck]. */
     external fun nativeSetBrainUpdateJson(json: String)
+    external fun nativeSetServiceStatusJson(json: String)
 
     /** Live playback audio & subtitle tracks + OSD pill labels for the Projectionist Rail. */
     external fun nativeSetPlaybackTracksJson(json: String)

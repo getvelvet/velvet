@@ -329,6 +329,10 @@ pub const VelvetEngine = struct {
         self.frame_status |= 1;
     }
 
+    pub fn setServiceStatusJson(self: *VelvetEngine, json: []const u8) void {
+        self.mutableState().setServiceStatusJson(json);
+    }
+
     pub fn setBrainUpdateJson(self: *VelvetEngine, json: []const u8) void {
         self.mutableState().setBrainUpdateJson(json) catch |err| {
             std.log.debug("Velvet setBrainUpdateJson ignored: {}", .{err});

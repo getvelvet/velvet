@@ -1,0 +1,665 @@
+//! Passive observations and bounded, credential-free account snapshots.
+//! Only the configured inventory can allocate entries. No network I/O under a lock.
+use crate::{
+    BrainState,
+    preflight::budget::Priority,
+    providers::{self, Outcome},
+};
+use chrono::Utc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+use tokio::time::Instant;
+use velvet_plugins::{
+    DebridFailure as D, FetchFailure as F, KNOWN_SLOTS, MeterSnapshot, SecretConfig,
+    secret_for_slot,
+};
+use velvet_proto::{HealthState as H, RuntimeHealth, ServiceStatus, Subscription, SystemStatus};
+
+const WINDOW: Duration = Duration::from_secs(300);
+const TTL: Duration = Duration::from_secs(8 * 3600);
+const DEBOUNCE: Duration = Duration::from_secs(900);
+
+pub(crate) fn public_id(id: &str) -> &str {
+    match id {
+        "realdebrid" | "premiumize" | "torbox" | "alldebrid" | "trakt" | "tmdb" | "mdblist"
+        | "anilist" | "nyaa" | "seadex" => id,
+        _ => "provider",
+    }
+}
+
+pub(crate) fn failure_reason(m: MeterSnapshot, err: Option<&D>) -> Option<&'static str> {
+    if m.monthly_limit {
+        return Some("quota_exceeded");
+    }
+    if m.rate_limited || matches!(err, Some(D::RateLimited { .. })) {
+        return Some("rate_limited");
+    }
+    if matches!(err, Some(D::AuthFailed)) {
+        return Some("auth_failed");
+    }
+    Some(match m.failure {
+        Some(F::Http(401)) => "auth_failed",
+        Some(F::Timeout) => "timeout",
+        Some(F::Transport) => "unreachable",
+        Some(F::Busy | F::Policy) => "check_incomplete",
+        Some(_) => "degraded",
+        None if m.refused > 0 || err.is_some() => "check_incomplete",
+        None => return None,
+    })
+}
+
+#[derive(Default)]
+struct Entry {
+    revision: u64,
+    samples: VecDeque<(Instant, H)>,
+    observed: Option<chrono::DateTime<Utc>>,
+    cooldown: Option<Instant>,
+    account: Option<Subscription>,
+    // An explicit account rejection survives idle time between long-TTL polls.
+    rejection: Option<(Instant, H)>,
+    next: Option<Instant>,
+    reactive: Option<Instant>,
+    pending: bool,
+    inflight: bool,
+}
+impl Entry {
+    fn record(&mut self, now: Instant, h: H, wait: Option<Duration>) {
+        self.observed = Some(Utc::now());
+        if self.samples.len() == 32 {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((now, h));
+        if h == H::RateLimited {
+            self.cooldown = self
+                .cooldown
+                .max(Some(now + wait.unwrap_or(Duration::from_secs(30))));
+        }
+        if matches!(
+            h,
+            H::AuthFailed | H::QuotaExceeded | H::Unreachable | H::Degraded
+        ) && !self.inflight
+            && self.reactive.is_none_or(|at| now >= at)
+        {
+            self.pending = true;
+        }
+    }
+    fn snapshot(&self, now: Instant) -> (RuntimeHealth, Option<Subscription>) {
+        let utc = Utc::now();
+        let mut sub = self
+            .account
+            .clone()
+            .filter(|s| utc.signed_duration_since(s.checked_at).num_hours() < 24);
+        if let Some(s) = &mut sub {
+            s.stale |= utc.signed_duration_since(s.checked_at).num_hours() >= 9;
+            if let Some(end) = s.expires_at {
+                s.days_remaining =
+                    Some(((end - utc).num_seconds().max(0) as u64).div_ceil(86400) as u32);
+                if !s.stale && end <= utc {
+                    s.state = "expired".into();
+                }
+            }
+            if s.quota_reset_at.is_some_and(|at| at <= utc) {
+                s.quota_used_pct = None;
+            }
+        }
+        let retry = self
+            .cooldown
+            .filter(|at| *at > now)
+            .map(|at| (at - now).as_millis().div_ceil(1000) as u64);
+        let mut state = H::Unknown;
+        let mut recent = VecDeque::new();
+        for &(t, h) in self
+            .samples
+            .iter()
+            .filter(|(t, _)| now.duration_since(*t) < WINDOW)
+        {
+            if h == H::RateLimited {
+                continue;
+            }
+            recent.push_front((t, h));
+            recent.truncate(5);
+            let normal = recent.iter().take_while(|(_, s)| *s == H::Healthy).count();
+            state = if matches!(h, H::AuthFailed | H::QuotaExceeded) {
+                h
+            } else if normal >= 2 {
+                H::Healthy
+            } else if h == H::Unreachable
+                && recent.get(1).is_some_and(|(at, s)| {
+                    *s == h && t.duration_since(*at) <= Duration::from_secs(60)
+                })
+            {
+                H::Unreachable
+            } else if recent
+                .iter()
+                .filter(|(_, s)| matches!(s, H::Unreachable | H::Degraded))
+                .count()
+                >= 2
+            {
+                H::Degraded
+            } else if recent.iter().filter(|(_, s)| *s == H::Slow).count() >= 3 {
+                H::Slow
+            } else if matches!(h, H::Healthy | H::Slow) {
+                H::Healthy
+            } else {
+                state
+            };
+        }
+        if let Some((at, rejection)) = self.rejection
+            && now.duration_since(at) < TTL + DEBOUNCE
+        {
+            state = rejection;
+        }
+        if retry.is_some() {
+            state = H::RateLimited;
+        }
+        if let Some(s) = &sub
+            && !s.stale
+        {
+            if s.quota_used_pct == Some(100.) {
+                state = H::QuotaExceeded;
+            }
+            if s.state == "expired" {
+                state = H::Expired;
+            }
+        }
+        (
+            RuntimeHealth {
+                state,
+                retry_after_secs: retry,
+                observed_at: self.observed,
+            },
+            sub,
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProviderHealthTracker {
+    entries: Mutex<HashMap<String, Entry>>,
+    failures: Mutex<HashMap<String, Instant>>,
+    wake: tokio::sync::Notify,
+}
+
+impl ProviderHealthTracker {
+    pub fn changed(&self, old: &SecretConfig, new: &SecretConfig) {
+        let mut entries = self.entries.lock().unwrap();
+        for slot in KNOWN_SLOTS {
+            let id = slot.name;
+            if secret_for_slot(id, old) != secret_for_slot(id, new)
+                || (id == "trakt"
+                    && crate::setup::trakt_fingerprint_from_secrets(old)
+                        != crate::setup::trakt_fingerprint_from_secrets(new))
+            {
+                let entry = entries.entry(id.into()).or_default();
+                *entry = Entry {
+                    revision: entry.revision + 1,
+                    ..Default::default()
+                };
+            }
+        }
+        entries.retain(|k, _| {
+            if let Some(id) = k.strip_prefix("server:") {
+                old.adapters.get(id) == new.adapters.get(id)
+            } else {
+                old.addons.get(k) == new.addons.get(k)
+            }
+        });
+        self.wake.notify_one();
+    }
+    pub fn snapshot(&self, id: &str) -> (RuntimeHealth, Option<Subscription>) {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|e| e.snapshot(Instant::now()))
+            .unwrap_or_default()
+    }
+    pub fn record(&self, id: &str, h: H, wait: Option<Duration>) {
+        let mut entries = self.entries.lock().unwrap();
+        let e = entries.entry(id.into()).or_default();
+        e.record(Instant::now(), h, wait);
+        if e.pending
+            && KNOWN_SLOTS
+                .iter()
+                .any(|slot| slot.name == id && slot.role == "debrid")
+        {
+            self.wake.notify_one();
+        }
+    }
+    fn suspect(&self, id: &str, wan: &Arc<crate::wan::WanMonitor>) {
+        // Unknown plugins and aliases cannot establish independent public origins.
+        if public_id(id) == "provider" {
+            return;
+        }
+        let mut failures = self.failures.lock().unwrap();
+        failures.retain(|_, t| t.elapsed() < Duration::from_secs(30));
+        failures.insert(id.into(), Instant::now());
+        if failures.len() >= 2 {
+            failures.clear();
+            wan.suspect();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Observer(pub Weak<BrainState>);
+impl velvet_plugins::HealthObserver for Observer {
+    fn public_response(&self) {
+        if let Some(b) = self.0.upgrade() {
+            b.health.failures.lock().unwrap().clear();
+            b.wan.note_ok();
+        }
+    }
+    fn completed(
+        &self,
+        id: &str,
+        generation: u64,
+        m: MeterSnapshot,
+        elapsed: Duration,
+        public: bool,
+    ) {
+        let Some(b) = self.0.upgrade() else { return };
+        if generation != b.plugins.provider_generation()
+            || m.requests == 0
+            || (m.refused > 0 && m.failure.is_none() && !m.rate_limited && !m.monthly_limit)
+            || !public
+            || matches!(m.failure, Some(F::Busy | F::Policy))
+        {
+            return;
+        }
+        let threshold = if m.op("cache-check") > 0 {
+            1500
+        } else if m.requests > 1 {
+            8000
+        } else {
+            3000
+        };
+        let h = match failure_reason(m, None) {
+            Some("auth_failed") => H::AuthFailed,
+            Some("quota_exceeded") => H::QuotaExceeded,
+            Some("rate_limited") => H::RateLimited,
+            Some("timeout" | "unreachable") => {
+                if m.status == 0 {
+                    b.health.suspect(id, &b.wan);
+                }
+                H::Unreachable
+            }
+            Some(_) => H::Degraded,
+            None if elapsed.as_millis() >= threshold => H::Slow,
+            None => H::Healthy,
+        };
+        b.health.record(id, h, m.retry_after);
+    }
+}
+
+impl BrainState {
+    pub(crate) fn system_status(&self, restricted: bool, locked: bool) -> SystemStatus {
+        let mut rows = Vec::new();
+        let mut add = |id: &str, name: &str, kind: &str| {
+            if restricted && matches!(kind, "debrid" | "addon" | "scraper") {
+                return;
+            }
+            let (mut runtime_health, sub) = self.health.snapshot(id);
+            if (locked || restricted)
+                && matches!(runtime_health.state, H::Expired | H::QuotaExceeded)
+            {
+                runtime_health.state = H::Degraded;
+            }
+            rows.push(ServiceStatus {
+                provider: name.into(),
+                kind: kind.into(),
+                runtime_health,
+                subscription: sub.filter(|_| !locked && !restricted),
+            });
+        };
+        let secrets = self.secrets.read().unwrap();
+        for slot in KNOWN_SLOTS {
+            if secret_for_slot(slot.name, &secrets).is_some() {
+                add(slot.name, slot.name, slot.role);
+            }
+        }
+        for plugin in self.plugins.loaded_plugins() {
+            if KNOWN_SLOTS.iter().any(|s| s.name == plugin.id) {
+                continue;
+            }
+            if let Some(role) = plugin
+                .roles
+                .iter()
+                .find(|r| matches!(r.as_str(), "catalog" | "metadata" | "scraper" | "debrid"))
+            {
+                if role == "scraper" && !self.plugins.builtin_scrapers_enabled() {
+                    continue;
+                }
+                add(&plugin.id, public_id(&plugin.id), role);
+            }
+        }
+        for (i, id) in secrets.addons.keys().enumerate() {
+            add(id, &format!("addon_{}", i + 1), "addon");
+        }
+        for (i, id) in self.adapters.enabled_adapter_ids().iter().enumerate() {
+            add(
+                &format!("server:{id}"),
+                &format!("server_{}", i + 1),
+                "media_server",
+            );
+        }
+        let severity = |r: &ServiceStatus| {
+            if !matches!(r.runtime_health.state, H::Unknown | H::Healthy) {
+                3
+            } else if r
+                .subscription
+                .as_ref()
+                .is_some_and(|s| !s.stale && s.days_remaining.is_some_and(|n| n <= 7))
+            {
+                2
+            } else if r.runtime_health.state == H::Healthy {
+                1
+            } else {
+                0
+            }
+        };
+        rows.sort_by_key(|r| std::cmp::Reverse(severity(r)));
+        let summary = if self.wan.is_offline() {
+            "offline"
+        } else {
+            match rows.first().map(severity) {
+                Some(3) => "degraded",
+                Some(2) => "attention",
+                Some(1) => "healthy",
+                _ => "unknown",
+            }
+        };
+        SystemStatus {
+            summary: summary.into(),
+            internet: self.wan.state().as_str().into(),
+            providers: rows,
+        }
+    }
+
+    pub fn spawn_account_health(self: &Arc<Self>) -> tokio::task::AbortHandle {
+        let b = self.clone();
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            loop {
+                if !b.wan.is_offline() {
+                    futures::stream::iter(KNOWN_SLOTS)
+                        .for_each_concurrent(2, |slot| async {
+                            if slot.name != "tmdb" {
+                                b.poll_account(slot.name, slot.role == "debrid", false)
+                                    .await;
+                            }
+                        })
+                        .await;
+                }
+                tokio::select! {
+                    _ = b.health.wake.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                }
+            }
+        })
+        .abort_handle()
+    }
+
+    // Manual diagnostics and the quiet poller share claims, budgets and publication.
+    pub(crate) async fn poll_account(
+        self: &Arc<Self>,
+        id: &str,
+        debrid: bool,
+        manual: bool,
+    ) -> Option<providers::Probe> {
+        let now = Instant::now();
+        let (revision, key, token, fp) = {
+            let secrets = self.secrets.read().unwrap();
+            let key = secret_for_slot(id, &secrets)?;
+            let mut entries = self.health.entries.lock().unwrap();
+            let e = entries.entry(id.into()).or_default();
+            let reactive = debrid && e.pending && e.reactive.is_none_or(|t| t <= now);
+            if e.inflight
+                || e.cooldown.is_some_and(|t| t > now)
+                || (!manual && !reactive && e.next.is_some_and(|t| t > now))
+            {
+                return None;
+            }
+            e.inflight = true;
+            e.pending = false;
+            if reactive {
+                e.reactive = Some(now + DEBOUNCE);
+            }
+            e.next = Some(now + Duration::from_secs(60));
+            (
+                e.revision,
+                key.to_owned(),
+                (id == "trakt")
+                    .then(|| secret_for_slot("trakt_access_token", &secrets).map(str::to_owned))
+                    .flatten(),
+                (id == "trakt")
+                    .then(|| crate::setup::trakt_fingerprint_from_secrets(&secrets))
+                    .flatten(),
+            )
+        };
+        let _claim = Claim(&self.health, id, revision);
+        if let Some(previous) = token.as_deref() {
+            let (_, current) = self.refresh_trakt_token_if_needed(None).await?;
+            if previous != current {
+                // Rotation publishes a new revision. Reclaim that slot.
+                return self.probe_rotated_trakt(&current, manual).await;
+            }
+        }
+        let permit = if debrid {
+            let Ok(p) = self
+                .preflight
+                .budget
+                .acquire(&[id], Priority::Background, 1., Instant::now())
+                .await
+            else {
+                return None;
+            };
+            Some(p)
+        } else {
+            None
+        };
+        let base = (id == "trakt").then(|| self.trakt_api_base());
+        let r = providers::probe(
+            &self.provider_http,
+            id,
+            &key,
+            token.as_deref(),
+            base.as_deref(),
+            Some(&self.wan),
+        )
+        .await;
+        if let Some(prev) = token.as_deref()
+            && r.status == velvet_proto::ProviderStatus::Invalid
+            && let Some((_, current)) = self.refresh_trakt_token_if_needed(Some(prev)).await
+            && current != prev
+        {
+            return self.probe_rotated_trakt(&current, manual).await;
+        }
+        if manual && let Some(acct) = &r.account {
+            self.set_trakt_account_for_session(fp.as_deref(), Some(acct.clone()))
+                .await;
+        }
+        let result = self.publish_probe(id, revision, fp.as_deref(), r);
+        if let Some(p) = permit {
+            if let Some(Outcome::RateLimited(s)) = result.as_ref().map(|r| r.outcome) {
+                self.preflight.budget.penalize(id, Duration::from_secs(s));
+            }
+            p.settle(1.);
+        }
+        result
+    }
+
+    async fn probe_rotated_trakt(
+        self: &Arc<Self>,
+        token: &str,
+        manual: bool,
+    ) -> Option<providers::Probe> {
+        let id = "trakt";
+        let (key, revision) = {
+            let secrets = self.secrets.read().unwrap();
+            if secret_for_slot("trakt_access_token", &secrets) != Some(token) {
+                return None;
+            }
+            let key = secret_for_slot(id, &secrets)?.to_owned();
+            let mut entries = self.health.entries.lock().unwrap();
+            let e = entries.entry(id.into()).or_default();
+            if e.inflight {
+                return None;
+            }
+            e.inflight = true;
+            (key, e.revision)
+        };
+        let _claim = Claim(&self.health, id, revision);
+        let fp = crate::setup::trakt_session_fingerprint(&key, token);
+        let r = providers::probe(
+            &self.provider_http,
+            id,
+            &key,
+            Some(token),
+            Some(&self.trakt_api_base()),
+            Some(&self.wan),
+        )
+        .await;
+        if manual && let Some(acct) = &r.account {
+            self.set_trakt_account_for_session(Some(&fp), Some(acct.clone()))
+                .await;
+        }
+        self.publish_probe(id, revision, Some(&fp), r)
+    }
+
+    fn publish_probe(
+        &self,
+        id: &str,
+        revision: u64,
+        fp: Option<&str>,
+        r: providers::Probe,
+    ) -> Option<providers::Probe> {
+        let secrets = self.secrets.read().unwrap();
+        if id == "trakt" && crate::setup::trakt_fingerprint_from_secrets(&secrets).as_deref() != fp
+        {
+            return None;
+        }
+        let mut entries = self.health.entries.lock().unwrap();
+        let e = entries.get_mut(id)?;
+        if e.revision != revision {
+            return None;
+        }
+        let now = Instant::now();
+        let mut delay = None;
+        let h = match r.outcome {
+            Outcome::Ok => {
+                e.account = r.subscription.clone();
+                H::Healthy
+            }
+            Outcome::Auth => H::AuthFailed,
+            Outcome::Quota => H::QuotaExceeded,
+            Outcome::RateLimited(s) => {
+                delay = Some(Duration::from_secs(s));
+                H::RateLimited
+            }
+            Outcome::Transport => {
+                self.health.suspect(id, &self.wan);
+                H::Unreachable
+            }
+            _ => H::Degraded,
+        };
+        match h {
+            H::Healthy => e.rejection = None,
+            H::AuthFailed | H::QuotaExceeded => e.rejection = Some((now, h)),
+            _ => {}
+        }
+        if h != H::Healthy
+            && let Some(s) = e.account.as_mut()
+        {
+            s.stale = true;
+        }
+        let interval = if matches!(h, H::Degraded | H::Unreachable | H::RateLimited) {
+            DEBOUNCE
+        } else {
+            TTL
+        };
+        e.next = Some(
+            now + interval + Duration::from_secs(Utc::now().timestamp_subsec_millis() as u64 % 901),
+        );
+        e.record(now, h, delay);
+        Some(r)
+    }
+}
+
+struct Claim<'a>(&'a ProviderHealthTracker, &'a str, u64);
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Some(e) = self.0.entries.lock().unwrap().get_mut(self.1)
+            && e.revision == self.2
+        {
+            e.inflight = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_recovery_backoff_and_expiry() {
+        let mut e = Entry::default();
+        let now = Instant::now();
+        assert_eq!(e.snapshot(now).0.state, H::Unknown);
+        for _ in 0..3 {
+            e.record(now, H::Slow, None);
+        }
+        assert_eq!(e.snapshot(now).0.state, H::Slow);
+        for _ in 0..2 {
+            e.record(now, H::Unreachable, None);
+        }
+        assert_eq!(e.snapshot(now).0.state, H::Unreachable);
+        assert!(e.pending);
+        e.record(now, H::RateLimited, Some(Duration::from_secs(10)));
+        for _ in 0..2 {
+            e.record(now, H::Healthy, None);
+        }
+        assert_eq!(e.snapshot(now).0.retry_after_secs, Some(10));
+        e.account = Some(Subscription {
+            checked_at: Utc::now(),
+            expires_at: Some(Utc::now() - chrono::Duration::seconds(1)),
+            ..Default::default()
+        });
+        assert_eq!(e.snapshot(now).0.state, H::Expired);
+        e.account.as_mut().unwrap().stale = true;
+        assert_eq!(e.snapshot(now).0.state, H::RateLimited);
+        assert_eq!(
+            e.snapshot(now + Duration::from_secs(10)).0.state,
+            H::Healthy
+        );
+        assert_eq!(e.snapshot(now + WINDOW).0.state, H::Unknown);
+    }
+
+    #[test]
+    fn rotating_one_slot_keeps_other_accounts_and_fences_old_claims() {
+        let tracker = ProviderHealthTracker::default();
+        let mut entries = tracker.entries.lock().unwrap();
+        entries.entry("torbox".into()).or_default().inflight = true;
+        entries.entry("tmdb".into()).or_default().inflight = true;
+        drop(entries);
+        let old = SecretConfig::default();
+        let mut new = old.clone();
+        new.tmdb_api_key = Some("test".into());
+        tracker.changed(&old, &new);
+        let entries = tracker.entries.lock().unwrap();
+        assert_eq!(entries["tmdb"].revision, 1);
+        assert!(!entries["tmdb"].inflight);
+        assert!(entries["torbox"].inflight);
+        assert_eq!(entries["torbox"].revision, 0);
+    }
+
+    #[test]
+    fn user_labels_never_become_public_ids() {
+        assert_eq!(public_id("my-personal-addon"), "provider");
+        assert_eq!(public_id("torbox"), "torbox");
+    }
+}

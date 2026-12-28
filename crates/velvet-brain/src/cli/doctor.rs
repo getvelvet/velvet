@@ -913,14 +913,17 @@ async fn offline(
         let trakt = secret_for_slot("trakt_access_token", &secrets);
         let http = &http;
         async move {
-            let (status, account) = match secret {
-                None => (ProviderStatus::Missing, None),
+            let (status, account, subscription) = match secret {
+                None => (ProviderStatus::Missing, None, None),
                 Some(key) if probe => {
-                    providers::validate_with_account(http, spec.name, key, trakt, None).await
+                    let r = providers::probe(http, spec.name, key, trakt, None, None).await;
+                    (r.status, r.account, r.subscription)
                 }
-                Some(_) => (ProviderStatus::Unchecked, None),
+                Some(_) => (ProviderStatus::Unchecked, None, None),
             };
             ProviderSlotStatus {
+                runtime_health: None,
+                subscription,
                 slot: spec.name.into(),
                 configured: secret.is_some(),
                 label: spec.label.into(),

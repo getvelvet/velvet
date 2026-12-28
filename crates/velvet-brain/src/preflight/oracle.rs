@@ -30,7 +30,9 @@ use crate::BrainState;
 pub const READY_TTL: Duration = Duration::from_secs(6 * 3600);
 pub const UNAVAILABLE_TTL: Duration = Duration::from_secs(30 * 60);
 /// How long a cache check may wait for the debrid budget.
-const CHECK_BUDGET_WAIT: Duration = Duration::from_secs(4);
+const CHECK_BUDGET_WAIT: Duration = Duration::from_millis(250);
+const CHECK_PHASE: Duration = Duration::from_secs(5);
+const SLOW: Duration = Duration::from_millis(1500);
 
 /// Rows have no account identity. Give the whole table one owner and
 /// serialize its handoff with every read and detached write. The provider
@@ -263,6 +265,7 @@ pub fn absorb(
         // counts any subsequent attempts it blocks as refusals. A limit on
         // the first request leaves no earlier answers to keep.
         if answers.len() != check.hashes.len()
+            || (meter.failure.is_some() && !meter.rate_limited)
             || meter.monthly_limit
             || meter.mutation_blocked
             || (meter.rate_limited && meter.requests < 2)
@@ -355,16 +358,32 @@ impl std::error::Error for SpeculativeDebridDenied {}
 /// `debrid_cache_state` rows first and asking the plugins only about the rest
 /// (through the interactive debrid budget). Keys keep the caller's spelling.
 pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<String, String> {
-    check_cached_for(state, hashes, Priority::Interactive)
+    check_cached_for(state, hashes, Priority::Interactive, &HashSet::new())
         .await
         .unwrap_or_default()
+        .cached
+}
+
+#[derive(Default)]
+pub(crate) struct CacheCheckReport {
+    pub cached: HashMap<String, String>,
+    pub failures: Vec<velvet_proto::ProviderIssue>,
+}
+#[derive(Default)]
+struct BatchResult {
+    found: HashMap<String, String>,
+    rows: Vec<CacheStateRow>,
+    failure: Option<&'static str>,
+    denied: bool,
+    retry: Option<u64>,
 }
 
 pub(crate) async fn check_cached_for(
     state: &BrainState,
     hashes: &[String],
     priority: Priority,
-) -> Result<HashMap<String, String>, SpeculativeDebridDenied> {
+    eligible: &HashSet<String>,
+) -> Result<CacheCheckReport, SpeculativeDebridDenied> {
     let generation = state.plugins.provider_generation();
     let providers = state.plugins.debrid_provider_ids();
     let mut originals: HashMap<String, String> = HashMap::new();
@@ -377,7 +396,7 @@ pub(crate) async fn check_cached_for(
         }
     }
     if providers.is_empty() || normalized.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(CacheCheckReport::default());
     }
     let now = Utc::now();
     let fresh = state
@@ -389,7 +408,7 @@ pub(crate) async fn check_cached_for(
             Vec::new()
         });
     if generation != state.plugins.provider_generation() {
-        return Ok(HashMap::new());
+        return Ok(CacheCheckReport::default());
     }
     let mut plan = plan(&normalized, &providers, &fresh);
     // Hashes already in the user's own clouds (fresh, generation-fenced,
@@ -417,24 +436,43 @@ pub(crate) async fn check_cached_for(
     });
     refresh_accounts(state, &providers, generation, now);
     let mut cached = plan.cached;
+    let mut failures = Vec::new();
+    let mut denied = false;
+    let deadline = tokio::time::Instant::now() + CHECK_PHASE;
     if !plan.ask.is_empty() {
         // Each provider is asked under its own budget, in bounded batches,
         // only for hashes it has no fresh answer for, so a rate-limited
         // provider only delays its own answers.
         let checks = providers.iter().map(|provider| {
             let ask = asks_for(provider, &plan.ask, &fresh);
-            async move { check_provider(state, provider, &ask, now, priority, generation).await }
+            async move {
+                check_provider(
+                    state, provider, &ask, priority, generation, deadline, eligible,
+                )
+                .await
+            }
         });
         let mut rows = Vec::new();
-        // `try_join_all` keeps provider (load) order, so the first provider wins.
-        for (found, provider_rows) in futures::future::try_join_all(checks).await? {
-            rows.extend(provider_rows);
-            for (hash, provider) in found {
+        // A shed speculative call must not discard its healthy siblings.
+        for (id, out) in providers
+            .iter()
+            .zip(futures::future::join_all(checks).await)
+        {
+            denied |= out.denied;
+            if let Some(reason) = out.failure {
+                failures.push(velvet_proto::ProviderIssue {
+                    provider: crate::provider_health::public_id(id).into(),
+                    reason: reason.into(),
+                    retry_after_secs: out.retry,
+                });
+            }
+            rows.extend(out.rows);
+            for (hash, provider) in out.found {
                 cached.entry(hash).or_insert(provider);
             }
         }
         if generation != state.plugins.provider_generation() {
-            return Ok(HashMap::new());
+            return Ok(CacheCheckReport::default());
         }
         let losses = unavailable_sources(&rows);
         if !losses.is_empty() {
@@ -445,12 +483,18 @@ pub(crate) async fn check_cached_for(
             .store(generation, rows, state.preflight.take_prune_slot());
     }
     if generation != state.plugins.provider_generation() {
-        return Ok(HashMap::new());
+        return Ok(CacheCheckReport::default());
     }
-    Ok(cached
-        .into_iter()
-        .filter_map(|(hash, provider)| Some((originals.get(&hash)?.clone(), provider)))
-        .collect())
+    if denied {
+        return Err(SpeculativeDebridDenied);
+    }
+    Ok(CacheCheckReport {
+        failures,
+        cached: cached
+            .into_iter()
+            .filter_map(|(hash, provider)| Some((originals.get(&hash)?.clone(), provider)))
+            .collect(),
+    })
 }
 
 /// Start a detached account refresh tick for every provider that offers
@@ -478,55 +522,65 @@ fn refresh_accounts(state: &BrainState, providers: &[String], generation: u64, n
     }
 }
 
-/// Hashes per cache-check call: about four upstream requests per batch.
-const CHECK_BATCH: usize = 160;
+#[test]
+fn a_check_batch_matches_one_provider_request() {
+    assert_eq!(batch_size("realdebrid"), 40);
+    assert_eq!(batch_size("premiumize"), 100);
+    assert_eq!(batch_size("torbox"), 80);
+    assert_eq!(batch_size("future"), 39);
+}
 
-/// One provider's answers for `hashes`, batch by batch, each batch under the
-/// interactive budget for that provider alone.
+fn batch_size(provider: &str) -> usize {
+    match provider {
+        "realdebrid" => 40,
+        "torbox" => 80,
+        "premiumize" => 100,
+        _ => 39,
+    }
+}
+
 async fn check_provider(
     state: &BrainState,
     provider: &str,
     hashes: &[String],
-    now: DateTime<Utc>,
     priority: Priority,
     generation: u64,
-) -> Result<(HashMap<String, String>, Vec<CacheStateRow>), SpeculativeDebridDenied> {
-    let mut found = HashMap::new();
-    let mut rows = Vec::new();
-    let scope = [provider.to_string()];
-    let now_mono = tokio::time::Instant::now();
-    // `acquire` checks for an immediately grantable permit before the deadline.
-    let deadline = match priority {
-        Priority::Interactive => now_mono + CHECK_BUDGET_WAIT,
-        Priority::Background => now_mono,
-    };
-    if hashes.is_empty() {
-        return Ok((found, rows));
-    }
-    for batch in hashes.chunks(CHECK_BATCH) {
-        let permit = match state
+    deadline: tokio::time::Instant,
+    eligible: &HashSet<String>,
+) -> BatchResult {
+    use tokio::time::Instant;
+    let mut result = BatchResult::default();
+    let scope = [provider.to_owned()];
+    let mut batches = hashes.chunks(batch_size(provider)).peekable();
+    while let Some(batch) = batches.next() {
+        let now = Instant::now();
+        if deadline.saturating_duration_since(now) < Duration::from_millis(500) {
+            result.failure = Some("check_incomplete");
+            break;
+        }
+        let acquire_by = match priority {
+            Priority::Interactive => (now + CHECK_BUDGET_WAIT).min(deadline),
+            Priority::Background => now,
+        };
+        let Ok(permit) = state
             .preflight
             .budget
-            .acquire(&[provider], priority, check_cost(batch.len()), deadline)
+            .acquire(&[provider], priority, check_cost(batch.len()), acquire_by)
             .await
-        {
-            Ok(permit) => permit,
-            Err(err) => {
-                tracing::debug!(plugin = provider, error = %err, "debrid cache check skipped");
-                return if priority == Priority::Background {
-                    Err(SpeculativeDebridDenied)
-                } else {
-                    Ok((found, rows))
-                };
-            }
+        else {
+            result.denied = priority == Priority::Background;
+            result.failure = Some("check_incomplete");
+            break;
         };
-        if generation != state.plugins.provider_generation() {
+        let started = Instant::now();
+        if generation != state.plugins.provider_generation() || started >= deadline {
             permit.settle(0.);
+            result.failure = Some("check_incomplete");
             break;
         }
         let check = state
             .plugins
-            .check_debrid_cache_with(Some(&scope), batch)
+            .check_debrid_cache_until(Some(&scope), batch, deadline - started)
             .await;
         let used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
         if generation != state.plugins.provider_generation() {
@@ -552,8 +606,27 @@ async fn check_provider(
                 let lower = text.to_ascii_lowercase();
                 lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
             });
-            if let Err(err) = outcome {
-                tracing::warn!(plugin = %id, error = %err, "debrid cache check failed");
+            result.failure = crate::provider_health::failure_reason(meter, outcome.as_ref().err());
+            if matches!(
+                result.failure,
+                Some("auth_failed" | "degraded" | "check_incomplete")
+            ) && !matches!(
+                meter.failure,
+                Some(velvet_plugins::FetchFailure::Busy | velvet_plugins::FetchFailure::Policy)
+            ) && meter.requests > 0
+            {
+                result.failure = match state.health.snapshot(id).0.state {
+                    velvet_proto::HealthState::Expired => Some("expired"),
+                    velvet_proto::HealthState::QuotaExceeded => Some("quota_exceeded"),
+                    _ => result.failure,
+                };
+            }
+            if let Some(reason) = result.failure {
+                tracing::warn!(
+                    provider = crate::provider_health::public_id(id),
+                    reason,
+                    "debrid cache check incomplete"
+                );
             }
             if meter.rate_limited || typed.is_some() || worded {
                 let said = match outcome {
@@ -568,15 +641,38 @@ async fn check_provider(
                     .or(said)
                     .unwrap_or(Duration::from_secs(30));
                 state.preflight.budget.penalize(id, wait);
+                result.retry = Some(wait.as_secs());
+                result.failure = Some("rate_limited");
             }
         }
         // Unused prepaid requests go back to this provider's bucket.
         permit.settle(f64::from(used));
-        let (batch_found, batch_rows) = absorb(&check, now);
-        found.extend(batch_found);
-        rows.extend(batch_rows);
+        if check.outcomes.is_empty() {
+            result.failure = Some("check_incomplete");
+        }
+        let (found, rows) = absorb(&check, Utc::now());
+        let playable = found.keys().any(|h| eligible.contains(h));
+        result.found.extend(found);
+        result.rows.extend(rows);
+        if result.failure.is_some() {
+            break;
+        }
+        if batches.peek().is_some() {
+            if started.elapsed() >= SLOW && playable {
+                result.failure = Some("slow");
+                break;
+            }
+            if check.outcomes.iter().all(|(_, answers)| {
+                answers
+                    .as_ref()
+                    .is_ok_and(|a| a.iter().all(|v| matches!(v, CacheAnswer::Unknown)))
+            }) {
+                result.failure = Some("check_incomplete");
+                break;
+            }
+        }
     }
-    Ok((found, rows))
+    result
 }
 
 /// Cache-state keys retain the caller's spelling. Source identities, account
@@ -662,6 +758,17 @@ pub type ResolveKey = (
     u64,
 );
 
+#[derive(Clone, Debug)]
+pub(crate) enum PlayFailure {
+    Local(&'static str),
+    Provider(DebridFailure, Box<velvet_plugins::MeterSnapshot>),
+}
+impl From<&'static str> for PlayFailure {
+    fn from(s: &'static str) -> Self {
+        Self::Local(s)
+    }
+}
+
 type Flight = Shared<
     BoxFuture<
         'static,
@@ -670,7 +777,7 @@ type Flight = Shared<
                 ResolvedPlayback,
                 Option<velvet_plugins::CreatedTorrentGuard>,
             ),
-            String,
+            PlayFailure,
         >,
     >,
 >;
@@ -775,7 +882,7 @@ impl ResolveMemo {
                         ResolvedPlayback,
                         Option<velvet_plugins::CreatedTorrentGuard>,
                     ),
-                    String,
+                    PlayFailure,
                 >,
             > + Send
             + 'static,
@@ -848,7 +955,7 @@ impl ResolveMemo {
         });
         let flight = async move {
             task.await
-                .unwrap_or_else(|err| Err(format!("resolve task failed: {err}")))
+                .unwrap_or_else(|_| Err("resolve task failed".into()))
         }
         .boxed()
         .shared();
@@ -873,10 +980,15 @@ impl ResolveMemo {
     {
         self.resolve_guarded(key, move || {
             let fut = start();
-            async move { fut.await.map(|playback| (playback, None)) }
+            async move {
+                fut.await
+                    .map(|playback| (playback, None))
+                    .map_err(|_| PlayFailure::Local("resolve failed"))
+            }
         })
         .await
         .map(|(playback, _)| playback)
+        .map_err(|_| "resolve failed".to_string())
     }
 
     /// A delivery may finish after withdrawal or a new flight for this key.
@@ -912,7 +1024,7 @@ impl ResolveMemo {
     /// still armed so the caller keeps it only once the response is ready to
     /// deliver. If every caller disconnects before completion, the guard drops
     /// immediately and deletes the torrent.
-    pub async fn resolve_guarded<F, Fut>(
+    pub(crate) async fn resolve_guarded<F, Fut>(
         &self,
         key: ResolveKey,
         start: F,
@@ -921,7 +1033,7 @@ impl ResolveMemo {
             ResolvedPlayback,
             Option<velvet_plugins::CreatedTorrentGuard>,
         ),
-        String,
+        PlayFailure,
     >
     where
         F: FnOnce() -> Fut,
@@ -931,7 +1043,7 @@ impl ResolveMemo {
                         ResolvedPlayback,
                         Option<velvet_plugins::CreatedTorrentGuard>,
                     ),
-                    String,
+                    PlayFailure,
                 >,
             > + Send
             + 'static,
@@ -941,7 +1053,7 @@ impl ResolveMemo {
 
     /// Like [`Self::resolve_guarded`], additionally requiring cached entries
     /// (such as relayed debrid handles) to satisfy `is_live` before reuse.
-    pub async fn resolve_guarded_live<L, F, Fut>(
+    pub(crate) async fn resolve_guarded_live<L, F, Fut>(
         &self,
         key: ResolveKey,
         is_live: L,
@@ -951,7 +1063,7 @@ impl ResolveMemo {
             ResolvedPlayback,
             Option<velvet_plugins::CreatedTorrentGuard>,
         ),
-        String,
+        PlayFailure,
     >
     where
         L: Fn(&ResolvedPlayback) -> bool,
@@ -962,7 +1074,7 @@ impl ResolveMemo {
                         ResolvedPlayback,
                         Option<velvet_plugins::CreatedTorrentGuard>,
                     ),
-                    String,
+                    PlayFailure,
                 >,
             > + Send
             + 'static,

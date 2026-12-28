@@ -91,9 +91,9 @@ pub use transport::{
     OutboundResponse, ReqwestTransport, StreamError, StreamRequest, StreamResponse,
 };
 pub use v2::{
-    Abi, AccountHash, CacheAnswer, DebridCaps, DebridFailure, FileSelector, HashPage,
-    InventoryFile, MAX_ACCOUNT_HASHES_PER_PAGE, MAX_INVENTORY_FILES, MeterSnapshot, OP_NAMES,
-    ScrapeHints, SelectedFile, TorrentInventory, canonical_info_hash,
+    Abi, AccountHash, CacheAnswer, DebridCaps, DebridFailure, FetchFailure, FileSelector, HashPage,
+    HealthObserver, InventoryFile, MAX_ACCOUNT_HASHES_PER_PAGE, MAX_INVENTORY_FILES, MeterSnapshot,
+    OP_NAMES, ScrapeHints, SelectedFile, TorrentInventory, canonical_info_hash,
 };
 use v2::{CallContext, CallMode};
 
@@ -463,8 +463,12 @@ impl wit_http::Host for PluginState {
         let send = transport::RESPONSE_OBSERVER.scope(self.call.meter.clone(), dispatched);
         let resp = match tokio::time::timeout(timeout + transport::TRANSPORT_GRACE, send).await {
             Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => return Err(policy::redact_str(&e, needles)),
+            Ok(Err(e)) => {
+                self.call.meter.fail(FetchFailure::Transport);
+                return Err(policy::redact_str(&e, needles));
+            }
             Err(_) => {
+                self.call.meter.fail(FetchFailure::Timeout);
                 return Err(format!(
                     "request timed out after {} ms",
                     timeout.as_millis()
@@ -474,6 +478,7 @@ impl wit_http::Host for PluginState {
         // Observational for v1: the brain's backoff sees a 429 however the
         // guest words its error.
         self.call.meter.observe(resp.status, &resp.headers);
+        self.call.meter.body(resp.status, &resp.body, false);
         if resp.body.len() > MAX_RESPONSE_BYTES {
             return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
         }
@@ -615,6 +620,7 @@ impl PluginRoutes {
 }
 
 struct Inner {
+    observer: std::sync::OnceLock<Arc<dyn HealthObserver>>,
     /// The engine, its epoch ticker and compiled components, shared with
     /// this host's validation siblings.
     shared: Arc<EngineShared>,
@@ -965,6 +971,13 @@ impl Inner {
             radar: None,
             call,
         };
+        if let Some(observer) = self.observer.get() {
+            let _ = state
+                .call
+                .meter
+                .observer
+                .set((observer.clone(), state.ctx.generation));
+        }
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
         // Every guest lift (v1 and v2, import arguments and export results) is
@@ -1439,6 +1452,7 @@ async fn with_timeout<T>(
     inner: &Inner,
     plugin_id: &str,
     limit: Duration,
+    meter: Arc<v2::CallMeter>,
     fut: impl Future<Output = wasmtime::Result<Result<T, String>>>,
 ) -> Result<T, String> {
     let guarded = async {
@@ -1450,7 +1464,16 @@ async fn with_timeout<T>(
         let _active = inner.ticker.enter();
         fut.await
     };
-    match tokio::time::timeout(limit, guarded).await {
+    let result = tokio::time::timeout(limit, guarded).await;
+    if result.is_err() {
+        meter.fail(if meter.requests() == 0 {
+            FetchFailure::Busy
+        } else {
+            FetchFailure::Timeout
+        });
+    }
+    meter.finish(plugin_id, true);
+    match result {
         Ok(Ok(Ok(v))) => Ok(v),
         Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {}", inner.redact_error(e))),
         Ok(Err(trap)) => Err(format!(
@@ -1495,13 +1518,21 @@ async fn with_exec_timeout<T>(
     inner: &Inner,
     plugin_id: &str,
     limit: Duration,
+    meter: Arc<v2::CallMeter>,
     fut: impl Future<Output = wasmtime::Result<Result<T, String>>>,
 ) -> Result<T, String> {
     let run = async {
         let _active = inner.ticker.enter();
         fut.await
     };
-    match exec_after_permit(&inner.call_permits, RESOLVE_QUEUE_WAIT, limit, run).await {
+    let result = exec_after_permit(&inner.call_permits, RESOLVE_QUEUE_WAIT, limit, run).await;
+    match result {
+        Err(Exec::Busy) => meter.fail(FetchFailure::Busy),
+        Err(Exec::TimedOut) => meter.fail(FetchFailure::Timeout),
+        _ => {}
+    }
+    meter.finish(plugin_id, true);
+    match result {
         Ok(Ok(Ok(v))) => Ok(v),
         Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {}", inner.redact_error(e))),
         Ok(Err(trap)) => Err(format!(
@@ -1789,6 +1820,7 @@ impl PluginHost {
         })));
 
         let inner = Inner {
+            observer: Default::default(),
             shared,
             engine,
             ctx,
@@ -2051,6 +2083,10 @@ impl PluginHost {
         Ok(infos)
     }
 
+    pub fn observe_health(&self, observer: Arc<dyn HealthObserver>) {
+        let _ = self.inner.observer.set(observer);
+    }
+
     pub fn loaded_plugins(&self) -> Vec<LoadedPluginInfo> {
         self.inner
             .routes()
@@ -2120,12 +2156,18 @@ impl PluginHost {
             return Err("not a catalog plugin".into());
         };
         let mut store = self.inner.plugin_store(plugin);
-        let items = with_timeout(&self.inner, &plugin.info.id, CATALOG_TIMEOUT, async {
-            let inst = pre.instantiate_async(&mut store).await?;
-            inst.velvet_provider_catalog_provider()
-                .call_fetch_feed(&mut store, feed, page)
-                .await
-        })
+        let items = with_timeout(
+            &self.inner,
+            &plugin.info.id,
+            CATALOG_TIMEOUT,
+            store.data().call.meter.clone(),
+            async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                inst.velvet_provider_catalog_provider()
+                    .call_fetch_feed(&mut store, feed, page)
+                    .await
+            },
+        )
         .await?;
         Ok(items
             .into_iter()
@@ -2159,7 +2201,8 @@ impl PluginHost {
                 let store = inner.plugin_store_with(&plugin, mode, allowance);
                 let meter = store.data().call.meter.clone();
                 let id = plugin.info.id.clone();
-                let result = with_timeout(&inner, &id, timeout, call(plugin, store)).await;
+                let result =
+                    with_timeout(&inner, &id, timeout, meter.clone(), call(plugin, store)).await;
                 (
                     order,
                     FanOut {
@@ -2279,13 +2322,15 @@ impl PluginHost {
         let request_ctx = self.inner.context();
         let wasm = self.scrape_builtins(target, None);
         let custom = self.scrape_addons(target);
-        let ((mut outcomes, _), (custom, addon_ctx)) = tokio::join!(wasm, custom);
+        let ((mut outcomes, incomplete), (custom, addon_ctx)) = tokio::join!(wasm, custom);
         outcomes.extend(custom);
         // Client-visible text is scrubbed against the credentials in force
         // when the scrape began and now: an addon can echo its own config
         // into a stream title or filename.
         let current = self.inner.context();
-        merge_scrape_outcomes(outcomes, &[&request_ctx, &addon_ctx, &current])
+        let mut result = merge_scrape_outcomes(outcomes, &[&request_ctx, &addon_ctx, &current]);
+        result.incomplete |= incomplete;
+        result
     }
 
     async fn scrape_builtins(
@@ -2410,14 +2455,21 @@ impl PluginHost {
                 },
             )
             .await;
+        let incomplete = fetched
+            .iter()
+            .any(|o| o.meter.failure.is_some() || o.meter.refused > 0);
         let outcomes = fetched
             .into_iter()
             .map(|o| {
                 self.inner.radar_cooldowns.observe(&o.id, o.meter);
+                if o.result.is_err() {
+                    // Guest error strings can contain arbitrary upstream bodies.
+                    tracing::warn!(cause = ?o.meter.failure, "scraper failed");
+                }
                 (o.id, o.elapsed_ms, o.result)
             })
             .collect();
-        (outcomes, total != builtin.len())
+        (outcomes, incomplete || total != builtin.len())
     }
 
     /// Scrape every configured custom addon concurrently, each under its own
@@ -2458,6 +2510,11 @@ impl PluginHost {
                 let started = std::time::Instant::now();
                 // Waiting for a cold manifest (bounded, non-IMDb targets only)
                 // and for a permit counts against the addon's own budget.
+                let meter = Arc::new(v2::CallMeter::default());
+                let public = addon.scope == NetworkScope::Public;
+                if public && let Some(observer) = inner.observer.get() {
+                    let _ = meter.observer.set((observer.clone(), mint_ctx.generation));
+                }
                 let scrape = async {
                     let cold = candidates.cold_policy(addon.timeout);
                     let caps = addon_caps::caps_for(&caps, &addon, &transport, cold).await;
@@ -2465,6 +2522,7 @@ impl PluginHost {
                         .for_streams(caps.as_deref())
                         .ok_or(AddonError::MissingId)?;
                     let _permit = permits.acquire().await.map_err(|_| AddonError::Network)?;
+                    meter.dispatched_untagged();
                     let tmdb_numbered = remapped && pair.target.id.starts_with("tmdb:");
                     // What the addon itself calls this title or episode.
                     let title: Arc<str> =
@@ -2477,10 +2535,23 @@ impl PluginHost {
                         title,
                     ))
                 };
-                let res = match tokio::time::timeout(addon.timeout, scrape).await {
+                let res = match tokio::time::timeout(
+                    addon.timeout,
+                    transport::RESPONSE_OBSERVER.scope(meter.clone(), scrape),
+                )
+                .await
+                {
                     Ok(res) => res,
                     Err(_) => Err(AddonError::Timeout(addon.timeout.as_millis() as u64)),
                 }
+                .inspect_err(|err| match err {
+                    AddonError::Timeout(_) if meter.requests() > 0 => {
+                        meter.fail(FetchFailure::Timeout)
+                    }
+                    AddonError::InvalidResponse => meter.fail(FetchFailure::Malformed),
+                    AddonError::Network => meter.fail(FetchFailure::Transport),
+                    _ => {}
+                })
                 .map(|(found, tmdb_numbered, title)| {
                     let mut out: Vec<Scraped> = found
                         .torrents
@@ -2516,7 +2587,18 @@ impl PluginHost {
                     drop(tickets);
                     out
                 })
-                .map_err(|e| format!("{}: {e}", addon.id));
+                .or_else(|e| match e {
+                    AddonError::MissingId | AddonError::NeedsEpisode => Ok(Vec::new()),
+                    _ => {
+                        // AddonError is a closed set of fixed text and numeric
+                        // status/duration values. Never log a URL or response body.
+                        tracing::warn!(error = %format_args!("{}: {e}", addon.id), "scraper failed");
+                        Err("addon lookup failed".to_string())
+                    }
+                });
+                if meter.requests() > 0 {
+                    meter.finish(&addon.id, public);
+                }
                 (
                     order,
                     addon.id.clone(),
@@ -3368,9 +3450,8 @@ fn merge_scrape_outcomes(
         );
         let streams = match outcome {
             Ok(s) => s,
-            Err(e) => {
+            Err(_) => {
                 incomplete = true;
-                tracing::warn!(plugin = %plugin_id, error = %e, "scraper failed");
                 continue;
             }
         };
@@ -3627,6 +3708,16 @@ impl PluginHost {
         providers: Option<&[String]>,
         info_hashes: &[String],
     ) -> DebridCacheCheck {
+        self.check_debrid_cache_until(providers, info_hashes, CACHE_CHECK_TIMEOUT)
+            .await
+    }
+
+    pub async fn check_debrid_cache_until(
+        &self,
+        providers: Option<&[String]>,
+        info_hashes: &[String],
+        limit: Duration,
+    ) -> DebridCacheCheck {
         let mut check = DebridCacheCheck::default();
         for h in info_hashes {
             // Keys keep the caller's (lowercased) spelling, the one persisted
@@ -3652,10 +3743,16 @@ impl PluginHost {
         let outcomes = self
             .fan_out(
                 &debrids,
-                CACHE_CHECK_TIMEOUT,
+                limit.min(CACHE_CHECK_TIMEOUT),
                 (CallMode::ReadOnly, Some(allowance)),
                 move |plugin, mut store| {
                     let hashes = hashes.clone();
+                    store
+                        .data()
+                        .call
+                        .meter
+                        .cache_check
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     // The store's own credential snapshot scrubs its errors.
                     let needles = store.data().ctx.redactions.clone();
                     async move {
@@ -3811,14 +3908,19 @@ impl PluginHost {
                 PluginKind::Debrid(pre) => {
                     let mut store = self.inner.plugin_store(plugin);
                     *generation = store.data().ctx.generation;
-                    let res =
-                        with_exec_timeout(&self.inner, &plugin.info.id, RESOLVE_TIMEOUT, async {
+                    let res = with_exec_timeout(
+                        &self.inner,
+                        &plugin.info.id,
+                        RESOLVE_TIMEOUT,
+                        store.data().call.meter.clone(),
+                        async {
                             let inst = pre.instantiate_async(&mut store).await?;
                             inst.velvet_provider_debrid_provider()
                                 .call_resolve(&mut store, &spelled, file_idx, season, episode)
                                 .await
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
                     meter.absorb(&store.data().call.meter.snapshot());
                     match res {
                         Ok(stream) if valid_direct_url(&stream.direct_url) => {
@@ -4027,14 +4129,20 @@ impl PluginHost {
         } else {
             None
         };
-        let res = with_exec_timeout(&self.inner, id, RESOLVE_TIMEOUT, async {
-            let inst = pre.instantiate_async(&mut store).await?;
-            let answer = inst
-                .velvet_provider_debrid_provider()
-                .call_resolve(&mut store, hash, &wit_selector, account_ref.as_deref())
-                .await?;
-            Ok(Ok(answer))
-        })
+        let res = with_exec_timeout(
+            &self.inner,
+            id,
+            RESOLVE_TIMEOUT,
+            store.data().call.meter.clone(),
+            async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                let answer = inst
+                    .velvet_provider_debrid_provider()
+                    .call_resolve(&mut store, hash, &wit_selector, account_ref.as_deref())
+                    .await?;
+                Ok(Ok(answer))
+            },
+        )
         .await;
         enum PendingResolve {
             Ready(ResolvedPlayback),
@@ -4304,13 +4412,19 @@ impl PluginHost {
                 .plugin_store_with(&plugin, CallMode::ReadOnly, Some(INSPECT_ALLOWANCE));
         let meter = store.data().call.meter.clone();
         let needles = store.data().ctx.redactions.clone();
-        let res = with_timeout(&self.inner, provider, INSPECT_TIMEOUT, async {
-            let inst = pre.instantiate_async(&mut store).await?;
-            Ok(Ok(inst
-                .velvet_provider_debrid_provider()
-                .call_inspect(&mut store, &hash)
-                .await?))
-        })
+        let res = with_timeout(
+            &self.inner,
+            provider,
+            INSPECT_TIMEOUT,
+            meter.clone(),
+            async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                Ok(Ok(inst
+                    .velvet_provider_debrid_provider()
+                    .call_inspect(&mut store, &hash)
+                    .await?))
+            },
+        )
         .await;
         let result = match res {
             Ok(Ok(inv)) => Ok(TorrentInventory::from_wit(inv)),
@@ -4368,13 +4482,19 @@ impl PluginHost {
         }
         let meter = store.data().call.meter.clone();
         let needles = store.data().ctx.redactions.clone();
-        let res = with_timeout(&self.inner, provider, INSPECT_TIMEOUT, async {
-            let inst = pre.instantiate_async(&mut store).await?;
-            Ok(Ok(inst
-                .velvet_provider_debrid_provider()
-                .call_account_hashes(&mut store, cursor)
-                .await?))
-        })
+        let res = with_timeout(
+            &self.inner,
+            provider,
+            INSPECT_TIMEOUT,
+            meter.clone(),
+            async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                Ok(Ok(inst
+                    .velvet_provider_debrid_provider()
+                    .call_account_hashes(&mut store, cursor)
+                    .await?))
+            },
+        )
         .await;
         let result = match res {
             Ok(Ok(page)) => Ok(HashPage::from_wit(page)),
@@ -4472,61 +4592,67 @@ impl PluginHost {
                 Err(e) => return (Err(e), none),
             }
         };
-        let res = with_timeout(&self.inner, provider, CATALOG_TIMEOUT, async {
-            let inst = pre.instantiate_async(&mut store).await?;
-            let guest = inst.velvet_provider_evidence_provider();
-            let answer = match op {
-                EvidenceOp::Lookup { ids, kind } => {
-                    guest
-                        .call_lookup_work(
-                            &mut store,
-                            &evidence::ids_to_wit(ids),
-                            kind.map(evidence::media_kind_to_wit),
-                            &request,
-                        )
-                        .await?
-                }
-                EvidenceOp::Search { query, kind } => {
-                    guest
-                        .call_search(
-                            &mut store,
-                            query,
-                            kind.map(evidence::media_kind_to_wit),
-                            &request,
-                        )
-                        .await?
-                }
-                EvidenceOp::ReadLens { lens } => {
-                    guest.call_read_lens(&mut store, lens, &request).await?
-                }
-                EvidenceOp::Credits { ids, kind } => {
-                    guest
-                        .call_credits(
-                            &mut store,
-                            &evidence::ids_to_wit(ids),
-                            kind.map(evidence::media_kind_to_wit),
-                            &request,
-                        )
-                        .await?
-                }
-                EvidenceOp::Relations { ids, kind } => {
-                    guest
-                        .call_relations(
-                            &mut store,
-                            &evidence::ids_to_wit(ids),
-                            kind.map(evidence::media_kind_to_wit),
-                            &request,
-                        )
-                        .await?
-                }
-                EvidenceOp::Changes { since_epoch } => {
-                    guest
-                        .call_changes(&mut store, *since_epoch, &request)
-                        .await?
-                }
-            };
-            Ok(Ok(answer))
-        })
+        let res = with_timeout(
+            &self.inner,
+            provider,
+            CATALOG_TIMEOUT,
+            store.data().call.meter.clone(),
+            async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                let guest = inst.velvet_provider_evidence_provider();
+                let answer = match op {
+                    EvidenceOp::Lookup { ids, kind } => {
+                        guest
+                            .call_lookup_work(
+                                &mut store,
+                                &evidence::ids_to_wit(ids),
+                                kind.map(evidence::media_kind_to_wit),
+                                &request,
+                            )
+                            .await?
+                    }
+                    EvidenceOp::Search { query, kind } => {
+                        guest
+                            .call_search(
+                                &mut store,
+                                query,
+                                kind.map(evidence::media_kind_to_wit),
+                                &request,
+                            )
+                            .await?
+                    }
+                    EvidenceOp::ReadLens { lens } => {
+                        guest.call_read_lens(&mut store, lens, &request).await?
+                    }
+                    EvidenceOp::Credits { ids, kind } => {
+                        guest
+                            .call_credits(
+                                &mut store,
+                                &evidence::ids_to_wit(ids),
+                                kind.map(evidence::media_kind_to_wit),
+                                &request,
+                            )
+                            .await?
+                    }
+                    EvidenceOp::Relations { ids, kind } => {
+                        guest
+                            .call_relations(
+                                &mut store,
+                                &evidence::ids_to_wit(ids),
+                                kind.map(evidence::media_kind_to_wit),
+                                &request,
+                            )
+                            .await?
+                    }
+                    EvidenceOp::Changes { since_epoch } => {
+                        guest
+                            .call_changes(&mut store, *since_epoch, &request)
+                            .await?
+                    }
+                };
+                Ok(Ok(answer))
+            },
+        )
         .await;
         let result = match res {
             Ok(Ok(page_result)) => {
@@ -6423,6 +6549,7 @@ mod tests {
             &live.inner,
             "test",
             Duration::from_millis(50),
+            Arc::default(),
             std::future::pending(),
         )
         .await;

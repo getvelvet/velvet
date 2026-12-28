@@ -1991,7 +1991,7 @@ pub(crate) async fn exact_playback(
         }
         if meter.monthly_limit {
             permit.settle(spent);
-            return Err(crate::http::torbox_monthly_limit());
+            return Err(crate::http::torbox_monthly_limit(state));
         }
         let verified = inventory.ok().is_some_and(|inventory| {
             let mut files = inventory
@@ -2151,7 +2151,7 @@ pub(crate) async fn exact_playback(
     }
     permit.settle(spent);
     if monthly_limit {
-        return Err(crate::http::torbox_monthly_limit());
+        return Err(crate::http::torbox_monthly_limit(state));
     }
     let cleanup = outcome.take_cleanup();
     if mode == ExactMode::Season
@@ -2176,15 +2176,16 @@ pub(crate) async fn exact_playback(
                 "This print has changed. Choose a source again.",
                 None,
             )
-        } else if rate_limited {
-            coded_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "PIN_PROVIDER_BUSY",
-                "The provider is busy. Try again shortly.",
-                None,
-            )
         } else {
-            upstream_error("provider could not resolve the selected file")
+            let failure = crate::http::provider_error(state, provider, &err, outcome.meter);
+            tracing::warn!(
+                provider = crate::provider_health::public_id(provider),
+                operation = "resolve_exact",
+                status = failure.status().as_u16(),
+                cause = crate::provider_health::failure_reason(outcome.meter, Some(&err)),
+                "bound source failed"
+            );
+            failure
         }
     })?;
     Ok((file, cleanup))

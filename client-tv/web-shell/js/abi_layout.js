@@ -78,6 +78,7 @@
     playback_meta: 18,
     search_query: 19,
     brain_update: 20,
+    service_status: 21,
   }),
   PointerKind: Object.freeze({
     hover: 0,

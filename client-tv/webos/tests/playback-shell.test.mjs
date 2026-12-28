@@ -608,3 +608,18 @@ test("a pinned stream rejected before the player takes its lease is released", a
   assert.deepEqual(attempts, [print.id]);
   assert.deepEqual(releases, ["unused"]);
 });
+
+test("only an unsolicited auto-play fallback explains a slow provider in the picker", async () => {
+  for (const manualChoice of [false, true]) {
+    const { brain, state, handleWsEvent } = shell();
+    const host = state.core = await loadCore();
+    brain.resolveStreamsRaw = async () => JSON.stringify({
+      candidates: [manual], resolve_status: "degraded",
+      degraded_providers: [{ provider: "premiumize", reason: "timeout" }],
+    });
+    handleWsEvent(manualChoice ? { ...movie, stream_id: "gone" } : movie);
+    await flush();
+    const picker = host.readSnapshot(1 << ABI.Region.picker).picker;
+    assert.equal(picker.notice, manualChoice ? undefined : "Premiumize is slow. Some sources couldn’t be checked.");
+  }
+});

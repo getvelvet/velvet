@@ -10400,7 +10400,9 @@ test("Trakt Setup card shows app credentials when missing, upgrades Client-ID-on
           plugins: [],
           slots: [
             { slot: "tmdb", label: "TMDb", role: "catalog", configured: true, status: "ok" },
-            { slot: "trakt", label: "Trakt", role: "catalog", configured: true, status: "ok", account: diagAccount },
+            { slot: "trakt", label: "Trakt", role: "catalog", configured: true, status: "ok", account: diagAccount,
+              runtime_health: { state: "rate_limited", retry_after_secs: 32 },
+              subscription: { plan: "VIP", days_remaining: 6, quota_used_pct: 73 } },
           ],
           devices: [],
           recent_resolves: [],
@@ -10469,6 +10471,7 @@ test("Trakt Setup card shows app credentials when missing, upgrades Client-ID-on
   await settle();
   const diagText = allText(remote.elementById("diag-content"));
   assert.match(diagText, /@cinephile/);
+  assert.match(diagText, /rate limited · Retry in 32s · VIP · 6 days left · 73% used/);
 
   // 5) Sign out sends session_only: true so Client ID stays saved, and Replace on Client-ID-only opens manual entry.
   const secretPosts = [];

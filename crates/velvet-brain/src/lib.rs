@@ -32,6 +32,7 @@ pub mod prefetch;
 pub mod preflight;
 pub(crate) mod process;
 pub(crate) mod profiles;
+mod provider_health;
 pub mod providers;
 pub(crate) mod radar;
 pub mod readahead;
@@ -118,6 +119,7 @@ pub enum RemoveDeviceOutcome {
 }
 
 struct GatheredResolve {
+    status: prefetch::GatherStatus,
     request: StreamResolveRequest,
     started: Instant,
     device: DeviceProfile,
@@ -132,6 +134,7 @@ struct GatheredResolve {
 }
 
 pub struct BrainState {
+    health: provider_health::ProviderHealthTracker,
     pub config: BrainConfig,
     secrets: RwLock<SecretConfig>,
     secret_updates: Mutex<()>,
@@ -764,6 +767,7 @@ impl BrainState {
             reception_write: tokio::sync::Mutex::new(()),
             reception: reception::ReceptionService::default(),
             update_checker,
+            health: Default::default(),
             plugin_install: plugin_install::PluginInstallService::default(),
             artwork_cache: ArtworkCache::new(&config.data_dir),
             config,
@@ -1686,6 +1690,7 @@ impl BrainState {
                 entry.fingerprint = next_fp;
             }
         }
+        self.health.changed(&current, &secrets);
         *current = secrets;
     }
 
@@ -2042,6 +2047,7 @@ impl BrainState {
                     .unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
+        self.health.changed(&current, &secrets);
         *current = secrets;
     }
 
@@ -3613,11 +3619,11 @@ impl BrainState {
             // Empty rankings have no season context and are never cached. Keep
             // the final gather's hydrated IDs and normalized episode for the
             // picker without repeating hydration or caching a manual choice.
-            let mut retry_request = None;
-            let (mut response, context) = self
+            let (mut response, context, status) = self
                 .prefetch
                 .resolve_gathered(
                     key.clone(),
+                    priority,
                     || {
                         // A leader can be sent back to gather after a mapping
                         // change. Its new rows belong to the new marker.
@@ -3633,10 +3639,6 @@ impl BrainState {
                         )
                     },
                     |gathered| {
-                        retry_request = (gathered.candidates.is_empty()
-                            && planning != season::Mode::Off
-                            && priority == preflight::budget::Priority::Interactive)
-                            .then(|| gathered.request.clone());
                         let brain = self.clone();
                         Box::pin(async move { Ok(brain.rank_gathered(gathered, required).await) })
                     },
@@ -3689,7 +3691,9 @@ impl BrainState {
                 );
             }
             if response.candidates.is_empty()
-                && let Some(lookup) = retry_request
+                && planning != season::Mode::Off
+                && priority == preflight::budget::Priority::Interactive
+                && let Some(lookup) = status.retry
             {
                 let mut retained = self.retained_adapter_candidates(&lookup).await?;
                 if let Some(p) = policy {
@@ -3712,6 +3716,25 @@ impl BrainState {
                     &response.candidates,
                 )
             {
+                if status.scraper_incomplete || !status.failures.is_empty() {
+                    response.resolve_status = Some(if self.wan.is_offline() {
+                        velvet_proto::ResolveStatus::BrainOffline
+                    } else {
+                        velvet_proto::ResolveStatus::Degraded
+                    });
+                    if response.auto_play.is_none() && external && policy.is_none() {
+                        response.degraded_providers = status.failures;
+                        if response.degraded_providers.is_empty() && status.scraper_incomplete {
+                            response
+                                .degraded_providers
+                                .push(velvet_proto::ProviderIssue {
+                                    provider: "scraper".into(),
+                                    reason: "check_incomplete".into(),
+                                    retry_after_secs: None,
+                                });
+                        }
+                    }
+                }
                 return Ok(response);
             }
         }
@@ -4072,6 +4095,7 @@ impl BrainState {
         } else {
             Default::default()
         };
+        let mut scraper_incomplete = scraped.incomplete;
         let mut candidates = scraped.candidates;
         let mut scrape_hints = scraped.hints;
         // Torrents only TMDb-numbered routes found (a `tmdb:` addon pair at
@@ -4141,6 +4165,7 @@ impl BrainState {
                 "remapped scrape returned 0 candidates; falling back to original TMDb episode"
             );
             let retried = self.plugins.scrape_all_target_numbered(&retry).await;
+            scraper_incomplete |= retried.incomplete;
             candidates = retried.candidates;
             scrape_hints.extend(retried.hints);
             // Their files are numbered like TMDb: a play of them must not be
@@ -4162,20 +4187,34 @@ impl BrainState {
                 }
             }
         }
-        let hashes: Vec<String> = candidates
+        // Rank a disposable projection. The authoritative v2 pass below still
+        // sees the original order, ownership and actual cache evidence.
+        let mut preview: Vec<_> = candidates
             .iter()
-            .filter_map(|c| c.info_hash.clone())
+            .filter(|c| c.info_hash.is_some())
+            .cloned()
             .collect();
+        for c in &mut preview {
+            c.cached = true;
+        }
+        velvet_ranker::rank_candidates(&mut preview, &device);
+        let eligible = preview
+            .iter()
+            .filter(|c| c.score > 0)
+            .filter_map(|c| c.info_hash.as_deref())
+            .map(preflight::normalize_hash)
+            .collect();
+        let hashes: Vec<String> = preview.into_iter().filter_map(|c| c.info_hash).collect();
         // Fresh `debrid_cache_state` rows answer first; only the rest reach the
         // debrid plugins, through the calling request's budget class.
         let cache = if external {
-            preflight::oracle::check_cached_for(self, &hashes, priority).await?
+            preflight::oracle::check_cached_for(self, &hashes, priority, &eligible).await?
         } else {
             Default::default()
         };
         for candidate in &mut candidates {
             if let Some(hash) = &candidate.info_hash
-                && let Some(provider) = cache.get(hash)
+                && let Some(provider) = cache.cached.get(hash)
             {
                 candidate.cached = true;
                 candidate.debrid_provider = Some(provider.clone());
@@ -4256,6 +4295,11 @@ impl BrainState {
             }
         };
         Ok(GatheredResolve {
+            status: prefetch::GatherStatus {
+                scraper_incomplete,
+                failures: cache.failures,
+                retry: candidates.is_empty().then(|| request.clone()),
+            },
             request,
             started,
             device,
@@ -4301,6 +4345,8 @@ impl BrainState {
         let (audio_mode, preferred_audio_lang, preferred_subtitle_lang) =
             Self::playback_languages(&gathered.request, gathered.original_language.as_deref());
         let response = StreamResolveResponse {
+            resolve_status: None,
+            degraded_providers: Vec::new(),
             audio_mode: Some(audio_mode.to_owned()),
             preferred_audio_lang,
             preferred_subtitle_lang,
@@ -4314,6 +4360,7 @@ impl BrainState {
         (
             response,
             season::Context::for_rank(gathered, required, confirmed_movies),
+            gathered.status.clone(),
         )
     }
 
@@ -7173,6 +7220,8 @@ mod tests {
                     )
                     .await;
                 velvet_proto::StreamResolveResponse {
+                    resolve_status: None,
+                    degraded_providers: Vec::new(),
                     audio_mode: None,
                     preferred_audio_lang: None,
                     preferred_subtitle_lang: None,
@@ -7222,6 +7271,8 @@ mod tests {
         assert!(!connections::verified_cached_4k(&brain, &verified, Some(&other_year)).await);
         // A winner the TV would not auto-play never counts.
         let no_winner = velvet_proto::StreamResolveResponse {
+            resolve_status: None,
+            degraded_providers: Vec::new(),
             auto_play: None,
             ..verified
         };

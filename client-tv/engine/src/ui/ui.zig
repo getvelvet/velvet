@@ -1960,6 +1960,7 @@ pub const VelvetUi = struct {
             .adaptive_color => "Adaptive color",
             .poster_size => "Poster size",
             .device_codecs => "Device & codecs",
+            .service_status => "Service status",
             .about_velvet => "About Velvet",
             .hide_watched => "Hide watched",
             .blur_unwatched => "Blur unwatched episodes",
@@ -2018,6 +2019,7 @@ pub const VelvetUi = struct {
             .clear_cache => "Clear",
             .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Restore",
             .device_codecs => app.runtime.deviceModel(),
+            .service_status => app.service_status.summary,
             .about_velvet => if (app.brain_update.notice() != null) "Update available" else self.fmt("v{s}", .{app.runtime.appVersion()}),
             .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .blur_unwatched, .wrestling_section => "",
         };
@@ -2384,7 +2386,7 @@ pub const VelvetUi = struct {
         const value = self.settingsRowValue(app, row);
         if (row.isReadOnly()) {
             const value_col = if (focused) self.dyeMuted(1.0) else theme.COLOR_PEWTER;
-            if (row == .about_velvet and app.brain_update.notice() != null) {
+            if ((row == .about_velvet and app.brain_update.notice() != null) or (row == .service_status and app.service_status.pip)) {
                 // A single quiet ivory pip: present, never shouting (no dye, no amber, no motion).
                 open(.{ .layout = .{
                     .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
@@ -2392,7 +2394,7 @@ pub const VelvetUi = struct {
                     .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                     .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 } });
-                rect(6, 6, if (focused) self.dyeInk(1.0) else theme.withAlpha(theme.COLOR_INK, 200), 3);
+                rect(6, 6, if (row == .service_status) (if (app.service_status.critical) theme.rgba(193, 95, 83, 255) else theme.rgba(212, 161, 95, 255)) else if (focused) self.dyeInk(1.0) else theme.withAlpha(theme.COLOR_INK, 200), 3);
                 text(value, theme.FONT_REGULAR, theme.SIZE_BODY, if (focused) self.dyeMuted(1.0) else theme.COLOR_STONE, 28);
                 close();
                 return;
@@ -3474,6 +3476,16 @@ pub const VelvetUi = struct {
             return;
         }
 
+        if (focused_row == .service_status) {
+            self.settingsInspectorHeader("SYSTEM", "Service status", app.service_status.summary, false);
+            for (app.service_status.visible()) |service| {
+                var buf: [64]u8 = undefined;
+                self.settingsSpecRow(service.name, self.fmt("{s}", .{service.detail(&buf)}), false, null);
+            }
+            settingsInspectorFooter(app.service_status.footer());
+            close();
+            return;
+        }
         const armed = focused_row == .reset_settings and app.settings_reset_armed;
         const kicker: []const u8 = switch (focused_row) {
             .device_codecs => "HARDWARE PROFILE",
@@ -5025,7 +5037,10 @@ pub const VelvetUi = struct {
         text(modal_title, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 30);
         close();
         if (app.source_picker.response) |resp| {
-            text(self.fmt("{d} sources  ·  {d} ms", .{ resp.candidates.len, resp.elapsed_ms }), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 30);
+            var buf: [128]u8 = undefined;
+            if (resp.notice(&buf)) |notice| {
+                text(self.fmt("{s}", .{notice}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 30);
+            } else text(self.fmt("{d} sources  ·  {d} ms", .{ resp.candidates.len, resp.elapsed_ms }), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_PEWTER, a), 30);
         }
         close();
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } }, .backgroundColor = theme.fade(theme.COLOR_DIVIDER, a) });

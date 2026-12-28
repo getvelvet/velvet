@@ -917,6 +917,39 @@ fn typed_unavailable_answers_are_stored_as_short_lived_misses() {
 }
 
 #[test]
+fn failed_fetch_is_never_a_cache_miss_and_does_not_hide_a_sibling_hit() {
+    use velvet_plugins::{CacheAnswer, FetchFailure, MeterSnapshot};
+    let hash = "a".repeat(40);
+    for cause in [
+        FetchFailure::Timeout,
+        FetchFailure::Transport,
+        FetchFailure::Http(403),
+        FetchFailure::Malformed,
+    ] {
+        let check = DebridCacheCheck {
+            hashes: vec![hash.clone()],
+            outcomes: vec![
+                ("realdebrid".into(), Ok(vec![CacheAnswer::Unavailable])),
+                ("torbox".into(), Ok(vec![CacheAnswer::Ready])),
+            ],
+            meters: vec![(
+                "realdebrid".into(),
+                MeterSnapshot {
+                    requests: 1,
+                    failure: Some(cause),
+                    ..Default::default()
+                },
+            )],
+            ..Default::default()
+        };
+        let (found, rows) = oracle::absorb(&check, Utc::now());
+        assert_eq!(found[&hash], "torbox");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider_id, "torbox");
+    }
+}
+
+#[test]
 fn a_late_cache_limit_keeps_hits_but_only_clean_providers_can_report_losses() {
     use velvet_plugins::{CacheAnswer, MeterSnapshot};
     // Match the plugin_host fixtures: the guest stops at a 429, or the

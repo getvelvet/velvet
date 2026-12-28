@@ -1889,6 +1889,7 @@ async fn start_for_viewer(
     let mut skipped_language_conflict = false;
     let mut last_error: Option<crate::http::ApiError> = None;
     let mut queue = SourceQueue::default();
+    let mut skipped = std::collections::HashSet::new();
 
     let selection = if explicit_stream_id.is_some() {
         crate::http::WatchChoice::Manual
@@ -1901,7 +1902,13 @@ async fn start_for_viewer(
             CandidateChoice::Ticketed(id) => velvet_plugins::PluginHost::playback_stream_addon(id),
             CandidateChoice::Resolved { .. } => None,
         };
-        if explicit_stream_id.is_none() && !queue.admit(addon) {
+        let debrid = match choice {
+            CandidateChoice::Resolved { candidate, .. } => candidate.debrid_provider.as_deref(),
+            _ => None,
+        };
+        if explicit_stream_id.is_none()
+            && (debrid.is_some_and(|d| skipped.contains(d)) || !queue.admit(addon))
+        {
             continue;
         }
         // A start on an addon's stream is answered by one deadline, as a
@@ -1963,6 +1970,12 @@ async fn start_for_viewer(
                 // addon's other sources, or allow it one more.
                 if explicit_stream_id.is_some() || queue.failed(addon, err.fallback) {
                     return err.error.into_response();
+                }
+                if let Some(fields) = err.error.2.as_ref()
+                    && fields["skip_provider"] == true
+                    && let Some(id) = fields["provider"].as_str().or(debrid)
+                {
+                    skipped.insert(id.to_owned());
                 }
                 last_error = Some(err.error);
                 continue;
@@ -3539,6 +3552,8 @@ mod tests {
         };
         let candidate = |id| test_candidate(id, "Movie.2025.1080p.WEB-DL", "AVC", "SDR", 0, 20);
         let mut resolved = velvet_proto::StreamResolveResponse {
+            resolve_status: None,
+            degraded_providers: Vec::new(),
             audio_mode: None,
             preferred_audio_lang: None,
             preferred_subtitle_lang: None,

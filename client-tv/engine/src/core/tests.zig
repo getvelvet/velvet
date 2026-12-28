@@ -1621,6 +1621,8 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.device_codecs, app.focusedSettingsRow());
     app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.service_status, app.focusedSettingsRow());
+    app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.about_velvet, app.focusedSettingsRow());
 
     app.onDpad(.down); // clear_cache

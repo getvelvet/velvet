@@ -523,6 +523,8 @@ pub fn parseStreamResolveResponse(a: Allocator, bytes: []const u8) !types.Stream
     const Key = enum {
         close,
         can_forget_print,
+        degraded_providers,
+        resolve_status,
         candidates,
         elapsed_ms,
         media_id,
@@ -543,6 +545,15 @@ pub fn parseStreamResolveResponse(a: Allocator, bytes: []const u8) !types.Stream
         }
         switch (key) {
             .close => out.close = (try r.boolean()) orelse false,
+            .resolve_status => out.offline = std.mem.eql(u8, try serviceTag(&r), "brain_offline"),
+            .degraded_providers => if (try r.begin('[')) {
+                var arr = Array{};
+                while (try r.nextElement(&arr)) {
+                    if (out.issue == null and try r.begin('{')) {
+                        out.issue = try service(&r);
+                    } else if (out.issue != null) try r.skip();
+                }
+            },
             .can_forget_print => out.can_forget_print = (try r.boolean()) orelse false,
             .candidates => out.candidates = try objectList(&r, types.StreamCandidate, candidate, 36),
             .elapsed_ms => out.elapsed_ms = (try r.uint(u64, std.math.maxInt(u64))) orelse 0,
@@ -747,4 +758,106 @@ test "borrowed slices never escape the payload and packed item clones own their 
     defer cloned.deinit(a);
     cloned.title[0] = 'c';
     try std.testing.expectEqualStrings("Café\n😀", item.title);
+}
+
+fn serviceTag(r: *Cursor) Error![]const u8 {
+    const s = try r.text();
+    return if (s.raw.len == s.len and s.len < 40) s.raw else "";
+}
+fn service(r: *Cursor) Error!types.Service {
+    const eq = std.mem.eql;
+    var row = types.Service{};
+    var obj = Object{};
+    defer obj.deinit(r.a);
+    while (try r.field(enum { provider, kind, reason, runtime_health, subscription }, &obj)) |key| switch (key) {
+        .provider => {
+            const name = try serviceTag(r);
+            const names = [_][2][]const u8{ .{ "premiumize", "Premiumize" }, .{ "realdebrid", "Real-Debrid" }, .{ "torbox", "TorBox" }, .{ "alldebrid", "AllDebrid" }, .{ "tmdb", "TMDb" }, .{ "trakt", "Trakt" }, .{ "mdblist", "MDBList" }, .{ "anilist", "AniList" }, .{ "scraper", "A source service" }, .{ "nyaa", "Nyaa" }, .{ "seadex", "SeaDex" } };
+            for (names) |pair| {
+                if (eq(u8, name, pair[0])) row.name = pair[1];
+            }
+            if (std.mem.startsWith(u8, name, "addon_")) row.name = "Custom addon";
+            if (std.mem.startsWith(u8, name, "server_")) row.name = "Media server";
+        },
+        .kind => row.debrid = eq(u8, try serviceTag(r), "debrid"),
+        .reason => {
+            const reason = try serviceTag(r);
+            row.reason = if (eq(u8, reason, "slow") or eq(u8, reason, "timeout")) "is slow. Some sources couldn’t be checked." else if (eq(u8, reason, "expired")) "subscription has expired." else if (eq(u8, reason, "quota_exceeded")) "has reached its download limit." else if (eq(u8, reason, "auth_failed")) "needs to be reconnected." else if (eq(u8, reason, "rate_limited")) "is limiting requests. Try again shortly." else if (eq(u8, reason, "unreachable")) "can’t be reached." else row.reason;
+        },
+        .runtime_health, .subscription => if (try r.begin('{')) {
+            var sub = Object{};
+            defer sub.deinit(r.a);
+            while (try r.field(enum { state, days_remaining, quota_used_pct, stale }, &sub)) |k| switch (k) {
+                .state => {
+                    const tag = try serviceTag(r);
+                    if (key == .runtime_health) {
+                        const states = [_][2][]const u8{ .{ "healthy", "Healthy" }, .{ "slow", "Slow" }, .{ "degraded", "Degraded" }, .{ "auth_failed", "Reconnect account" }, .{ "expired", "Expired" }, .{ "unreachable", "Unreachable" }, .{ "rate_limited", "Rate limited" }, .{ "quota_exceeded", "Limit reached" } };
+                        for (states, 0..) |pair, i| {
+                            if (eq(u8, tag, pair[0])) {
+                                row.state = pair[1];
+                                row.warning = i > 0;
+                                row.expired = eq(u8, tag, "expired");
+                            }
+                        }
+                    }
+                },
+                .days_remaining => row.days = try r.uint(u32, 99999),
+                .quota_used_pct => if (try r.real()) |pct| {
+                    if (pct >= 0 and pct <= 100) row.quota = @intFromFloat(pct);
+                },
+                .stale => row.stale = try r.boolean() orelse false,
+            };
+        },
+    };
+    return row;
+}
+
+pub fn parseServiceStatus(a: Allocator, bytes: []const u8) !types.ServiceStatus {
+    var out = types.ServiceStatus{};
+    if (bytes.len == 0 or bytes.len > 65536) return out;
+    var r = try start(a, bytes, error.InvalidServiceStatus);
+    var obj = Object{};
+    defer obj.deinit(a);
+    while (try r.field(enum { summary, providers }, &obj)) |key| switch (key) {
+        .summary => {
+            const tag = try serviceTag(&r);
+            const values = [_][2][]const u8{ .{ "healthy", "All healthy" }, .{ "unknown", "Checking…" }, .{ "attention", "Expiring soon" }, .{ "degraded", "Needs attention" }, .{ "offline", "Brain offline" } };
+            for (values) |pair| {
+                if (std.mem.eql(u8, tag, pair[0])) out.summary = pair[1];
+            }
+        },
+        .providers => if (try r.begin('[')) {
+            var arr = Array{};
+            while (try r.nextElement(&arr)) {
+                if (out.count == out.rows.len) {
+                    try r.skip();
+                    continue;
+                }
+                if (!try r.begin('{')) continue;
+                const row = try service(&r);
+                out.rows[out.count] = row;
+                out.count += 1;
+                if (row.debrid and (row.warning or (!row.stale and (row.days orelse 8) <= 7))) out.pip = true;
+                if (row.expired) out.critical = true;
+            }
+        },
+    };
+    try r.finish();
+    return out;
+}
+
+test "service feed owns labels, ignores stale deadlines and clears across viewers" {
+    const a = std.testing.allocator;
+    const warning = try parseServiceStatus(a,
+        \\{"summary":"attention","providers":[{"kind":"debrid","provider":"torbox","runtime_health":{"state":"healthy"},"subscription":{"days_remaining":7,"quota_used_pct":66.5}}]}
+    );
+    try std.testing.expect(warning.pip);
+    try std.testing.expectEqualStrings("TorBox", warning.rows[0].name);
+    try std.testing.expectEqual(@as(?u8, 66), warning.rows[0].quota);
+    const stale = try parseServiceStatus(a,
+        \\{"summary":"unknown","providers":[{"kind":"debrid","provider":"private","subscription":{"stale":true,"days_remaining":1}}]}
+    );
+    try std.testing.expect(!stale.pip);
+    try std.testing.expectEqualStrings("Provider", stale.rows[0].name);
+    try std.testing.expectEqual(@as(usize, 0), (try parseServiceStatus(a, "{}")).count);
 }

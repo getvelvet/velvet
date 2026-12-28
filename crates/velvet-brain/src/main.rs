@@ -129,6 +129,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     state.spawn_maintenance();
     state.db.recheck_ready_after_restart().await?;
     state.spawn_radar();
+    let health_handle = state.spawn_account_health();
     let update_checker_handle = state.spawn_update_checker();
     let introdb_sync_handle = state.spawn_introdb_sync();
 
@@ -187,6 +188,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
         let served = http::serve_until(listener, state, http::shutdown_signal()).await;
         tailscale_watcher_handle.abort();
         trakt_refresher_handle.abort();
+        health_handle.abort();
         if let Some(handle) = update_checker_handle {
             handle.abort();
         }
@@ -202,6 +204,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     let served = http::serve_until(listener, state, http::shutdown_signal()).await;
     tailscale_watcher_handle.abort();
     trakt_refresher_handle.abort();
+    health_handle.abort();
     if let Some(handle) = update_checker_handle {
         handle.abort();
     }

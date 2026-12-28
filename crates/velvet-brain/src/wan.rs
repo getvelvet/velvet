@@ -156,9 +156,9 @@ impl WanMonitor {
     /// WAN connectivity and immediately clears an offline verdict.
     pub fn note_ok(&self) {
         let now = tokio::time::Instant::now();
+        let mut timing = self.timing.lock().unwrap_or_else(|e| e.into_inner());
         self.ok_seq.fetch_add(1, Ordering::AcqRel);
         {
-            let mut timing = self.timing.lock().unwrap_or_else(|e| e.into_inner());
             timing.last_ok = Some(now);
             timing.last_probe = Some((now, true));
         }
@@ -202,6 +202,7 @@ impl WanMonitor {
             return false;
         }
         let _guard = self.probe_lock.lock().await;
+        let before_seq = self.ok_seq.load(Ordering::Acquire);
         let now = tokio::time::Instant::now();
         if !force {
             let timing = self.timing.lock().unwrap_or_else(|e| e.into_inner());
@@ -217,16 +218,15 @@ impl WanMonitor {
                 return !online;
             }
         }
-        let before_seq = self.ok_seq.load(Ordering::Acquire);
         let (a, b) = tokio::join!(
             self.probe.reach(PROBE_TARGETS[0]),
             self.probe.reach(PROBE_TARGETS[1]),
         );
+        let mut timing = self.timing.lock().unwrap_or_else(|e| e.into_inner());
         let after_seq = self.ok_seq.load(Ordering::Acquire);
         let online = a || b || after_seq != before_seq;
         let finished_at = tokio::time::Instant::now();
         {
-            let mut timing = self.timing.lock().unwrap_or_else(|e| e.into_inner());
             timing.last_probe = Some((finished_at, online));
             if online {
                 timing.last_ok = Some(finished_at);
@@ -251,6 +251,7 @@ impl WanMonitor {
                 _ => {}
             }
         }
+        drop(timing);
         if next == WanState::Offline {
             self.ensure_recovery_loop();
         }

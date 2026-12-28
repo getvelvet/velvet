@@ -132,10 +132,33 @@ class MainActivity :
 
     /** Last `GET /api/v1/system/update` body handed to the engine (`""` = no About notice). */
     private var brainUpdateJson = ""
+    private var serviceStatusJson = ""
+    private var serviceCheckedAt: Long? = null
+    private var serviceGeneration = 0
+
+    private fun clearServices() {
+        serviceGeneration++
+        serviceCheckedAt = null
+        serviceStatusJson = ""
+        engine?.setServiceStatusJson("")
+    }
+
+    private fun fetchServices() {
+        val now = SystemClock.elapsedRealtime()
+        if (serviceCheckedAt?.let { now - it < 60_000 } == true) return
+        serviceCheckedAt = now
+        val generation = ++serviceGeneration
+        brain.fetchServiceStatus { raw ->
+            if (generation != serviceGeneration || isDestroyed) return@fetchServiceStatus
+            serviceStatusJson = BrainUpdateCheck.engineJson(raw)
+            engine?.setServiceStatusJson(serviceStatusJson)
+        }
+    }
 
     /** Deferred, silent Brain release check (see [BrainUpdateCheck]); never on the cold-start path. */
     private val brainUpdateCheck = Runnable {
         if (isDestroyed) return@Runnable
+        fetchServices()
         brain.fetchUpdateStatus { body ->
             if (isDestroyed) return@fetchUpdateStatus
             brainUpdateJson = BrainUpdateCheck.engineJson(body)
@@ -1175,6 +1198,7 @@ class MainActivity :
         target?.setNavSound(loadNavSound().wire)
         target?.setSettingsJson(buildSettingsJson())
         target?.setBrainUpdateJson(brainUpdateJson)
+        target?.setServiceStatusJson(serviceStatusJson)
     }
 
     /** One check per verified (re)connect, coalesced, and well after the first home is on screen. */
@@ -1643,6 +1667,7 @@ class MainActivity :
             artwork.reset(brainUrl)
             // A different Brain: never carry the previous Brain's release notice across.
             main.removeCallbacks(brainUpdateCheck)
+            clearServices()
             brainUpdateJson = ""
             engine?.setBrainUpdateJson(brainUpdateJson)
         }
@@ -1828,6 +1853,7 @@ class MainActivity :
     }
 
     override fun onViewerLeaving() {
+        clearServices()
         select.reset()
         stopEverything()
         clearPlaybackQueueOverlay()
@@ -2598,6 +2624,7 @@ class MainActivity :
                 connect()
             }
             EngineCommand.EditBrainUrl -> openBrainUrlDialog()
+            EngineCommand.FetchServiceStatus -> fetchServices()
             EngineCommand.RefreshHome -> {
                 responses.clear()
                 recentFocusPrefetchAtMs.clear()
@@ -2874,6 +2901,7 @@ class MainActivity :
     }
 
     override fun onPlaybackPolicyChanged() {
+        clearServices()
         playbackQueue?.forgetPreResolved()
         // An unrelated rename also broadcasts profiles_changed. A named source or explicit
         // picker choice already retired automatic fallbacks and pins when it started. Keep
@@ -4496,7 +4524,7 @@ class MainActivity :
                 retryPreparedResolve = null
                 if (attach != null) {
                     attach(resolveId, ctx, resolved)
-                } else {
+                } else if (!resolved.json.has("resolve_status") && !resolved.json.has("degraded_providers")) {
                     preparedPlay = PreparedPlay(key, resolveId, ctx, resolved, SystemClock.elapsedRealtime())
                     resolved.json.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)?.let { top ->
                         playback.prefetchCapsuleAsync(top.str("info_hash"), top.intOrNull("file_idx"), brain.viewer)
@@ -4727,7 +4755,7 @@ class MainActivity :
                 showNotice("Choose a source")
             } else {
                 sources = null
-                showNotice("No streams found for ${context.title}")
+                showNotice(ServiceNotices.resolve(response) ?: "No streams found for ${context.title}")
             }
         }
     }
@@ -4852,6 +4880,8 @@ class MainActivity :
                     sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
                     engine?.setStreamsJson(JSONObject(resolved.engineJson).apply {
                         remove("auto_play")
+                        remove("degraded_providers")
+                        remove("resolve_status")
                         put("unsolicited", true)
                     }.toString())
                 }
@@ -5151,13 +5181,15 @@ class MainActivity :
                     )
                     return@playStream
                 }
-                applyAutoFallbackPolicy(generation, brainError?.code, candidate)
+                applyAutoFallbackPolicy(generation, brainError, candidate)
                 if (!tryNextAutoFallback(generation)) {
                     finishPendingPlay()
                     closeResumePromptOverlay()
                     releaseHeldFallbackPlayback()
                     showNotice(
-                        AutoFallbackPolicy.failureNotice(
+                        brainError?.provider?.let { ServiceNotices.names[it] }?.let { name ->
+                            name + " · " + brainError.serverMessage.orEmpty()
+                        } ?: AutoFallbackPolicy.failureNotice(
                             brainError?.code,
                             brainError?.serverMessage,
                             brainError?.hint,
@@ -5176,9 +5208,10 @@ class MainActivity :
     }
 
     /** Narrows the automatic play's queue by what the brain said about the failed [candidate]. */
-    private fun applyAutoFallbackPolicy(generation: Int, code: String?, candidate: JSONObject) {
+    private fun applyAutoFallbackPolicy(generation: Int, failure: BrainHttpFailure?, candidate: JSONObject) {
+        val code = failure?.code
         if (generation != playGeneration || generation != autoPlayFallbackGen) return
-        val kept = AutoFallbackPolicy.prune(code, candidate, autoPlayFallbacks.toList(), autoPlayRetriedProviders)
+        val kept = AutoFallbackPolicy.prune(code, candidate, autoPlayFallbacks.toList(), autoPlayRetriedProviders, failure?.skipProvider == true, failure?.provider)
         if (kept.size == autoPlayFallbacks.size) return
         Log.i(TAG, "Fallback queue narrowed after ${code ?: "error"}: ${autoPlayFallbacks.size} -> ${kept.size}")
         autoPlayFallbacks.clear()

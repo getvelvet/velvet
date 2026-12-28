@@ -555,15 +555,39 @@ impl ReqwestTransport {
             if let Some(body) = req.body {
                 builder = builder.body(body);
             }
-            builder.send().await.map_err(|e| {
-                if refused_by_policy(&e) {
-                    ADDON_POLICY_REFUSAL.to_string()
-                } else {
-                    e.without_url().to_string()
-                }
-            })
+            builder
+                .send()
+                .await
+                .map_err(|e| {
+                    if refused_by_policy(&e) {
+                        fetch_failure(crate::FetchFailure::Policy);
+                        ADDON_POLICY_REFUSAL.to_string()
+                    } else {
+                        fetch_failure(if e.is_timeout() {
+                            crate::FetchFailure::Timeout
+                        } else {
+                            crate::FetchFailure::Transport
+                        });
+                        e.without_url().to_string()
+                    }
+                })
+                .inspect(|r| {
+                    if r.remote_addr()
+                        .is_some_and(|a| velvet_proto::net::is_public_ip(a.ip()))
+                    {
+                        let _ = RESPONSE_OBSERVER.try_with(|m| {
+                            if let Some((observer, _)) = m.observer.get() {
+                                observer.public_response()
+                            }
+                        });
+                    }
+                })
         })
     }
+}
+
+pub(crate) fn fetch_failure(failure: crate::FetchFailure) {
+    let _ = RESPONSE_OBSERVER.try_with(|meter| meter.fail(failure));
 }
 
 /// Read a response body, failing as soon as it grows past `max_bytes`.
@@ -630,11 +654,12 @@ async fn read_body(resp: &mut reqwest::Response, max_bytes: usize) -> Result<Vec
     // Cap initial pre-allocation from untrusted Content-Length headers; the
     // streaming loop still enforces `max_bytes` as chunks arrive.
     let mut body = Vec::with_capacity(body_prealloc_hint(resp.content_length(), max_bytes));
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| e.without_url().to_string())?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            fetch_failure(crate::FetchFailure::Timeout);
+        }
+        e.without_url().to_string()
+    })? {
         if body.len() + chunk.len() > max_bytes {
             return Err(format!("response exceeds {max_bytes} bytes"));
         }

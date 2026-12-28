@@ -11,6 +11,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OutageRecoveryTest {
+    @Test
+    fun providerBackoffIsScopedAndUnknownNamesStayPrivate() {
+        fun read(code: String, id: String) = BrainHttpFailure.read(
+            502, "/api/v1/streams/play",
+            JSONObject().put("code", code).put("provider", id)
+                .put("skip_provider", true).toString().toResponseBody(),
+            "25",
+        )
+        val failed = read("PROVIDER_TIMEOUT", "torbox")
+        assertEquals("torbox", failed.provider)
+        assertTrue(failed.skipProvider)
+        assertEquals(25, failed.retryAfterSecs)
+        assertFalse(read("SOURCE_UNCACHED", "torbox").skipProvider)
+        assertNull(read("PROVIDER_TIMEOUT", "private").provider)
+        val response = JSONObject("""{"degraded_providers":[{"provider":"premiumize","reason":"expired"}]}""")
+        assertEquals("Premiumize subscription has expired.", ServiceNotices.resolve(response))
+        assertNull(ServiceNotices.resolve(JSONObject()))
+    }
+
     private val jsonType = "application/json; charset=utf-8".toMediaType()
 
     @Test

@@ -1351,6 +1351,7 @@ pub const AppState = struct {
     sub_translate_foreign: bool = true,
     runtime: types.RuntimeInfo = .{},
     /// Brain release status (Settings › System › About). Survives settings pushes.
+    service_status: types.ServiceStatus = .{},
     brain_update: types.BrainUpdate = .{},
     last_caption_safe_state: u8 = 0,
     last_caption_safe_bottom: i32 = 980,
@@ -1596,6 +1597,10 @@ pub const AppState = struct {
     pub fn setBrainUpdateJson(self: *AppState, json_bytes: []const u8) !void {
         self.brain_update = .{};
         self.brain_update = try json_parse.parseBrainUpdate(self.allocator, json_bytes);
+    }
+
+    pub fn setServiceStatusJson(self: *AppState, bytes: []const u8) void {
+        self.service_status = @import("json_payloads.zig").parseServiceStatus(self.allocator, bytes) catch .{};
     }
 
     pub fn setPlaybackTracksJson(self: *AppState, json_bytes: []const u8) !void {
@@ -2921,6 +2926,7 @@ pub const AppState = struct {
     /// choices before the shell loads the new viewer. Device settings stay intact.
     fn resetViewer(self: *AppState) void {
         self.viewer_epoch +%= 1;
+        self.service_status = .{};
         self.household.deinit(self.allocator);
         self.goHome();
         // The shell has already ended the previous viewer's session. Discard
@@ -5971,6 +5977,7 @@ pub const AppState = struct {
         self.browse_feed_stale = false;
         self.section = next;
         self.library_sort_focused = false;
+        if (next == .settings) self.pushCommand("{\"cmd\":\"fetch_service_status\"}");
         if (self.tab == .newly_ready and self.readyRail() == null) self.tab = .continue_watching;
         self.focused_item_idx = 0;
         self.genre_idx = 0;
@@ -6379,6 +6386,8 @@ pub const AppState = struct {
                 buf[n] = .wrestling_section;
                 n += 1;
                 buf[n] = .device_codecs;
+                n += 1;
+                buf[n] = .service_status;
                 n += 1;
                 buf[n] = .about_velvet;
                 n += 1;
@@ -6853,6 +6862,7 @@ pub const AppState = struct {
                     self.resetAllSettings();
                 }
             },
+            .service_status => self.service_status.advance(),
             .device_codecs, .about_velvet => {},
         }
     }

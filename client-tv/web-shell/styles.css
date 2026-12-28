@@ -3571,3 +3571,13 @@ body.playing .app {
   background-repeat: no-repeat, repeat;
   background-blend-mode: normal, soft-light;
 }
+
+.settings-row.attention .settings-val::before,
+.settings-row.expired .settings-val::before {
+  content: "●";
+  font-size: 0.55em;
+  vertical-align: middle;
+  margin-right: 0.75em;
+  color: #d4a15f;
+}
+.settings-row.expired .settings-val::before { color: #c15f53; }

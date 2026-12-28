@@ -107,10 +107,38 @@ fn op_index(op: h2::OpTag) -> usize {
     }
 }
 
+/// Host evidence survives guests that turn errors into an empty success.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FetchFailure {
+    Timeout,
+    Transport,
+    Malformed,
+    Http(u16),
+    Busy,
+    Policy,
+}
+
+pub trait HealthObserver: Send + Sync + std::fmt::Debug {
+    fn public_response(&self);
+    fn completed(
+        &self,
+        id: &str,
+        generation: u64,
+        meter: MeterSnapshot,
+        elapsed: Duration,
+        public: bool,
+    );
+}
+
 /// Upstream request counters for one guest call. Atomic and shared, so the
 /// counts survive a trap or a cancelled call.
 #[derive(Debug, Default)]
 pub struct CallMeter {
+    pub(crate) cache_check: std::sync::atomic::AtomicBool,
+    pub(crate) observer: std::sync::OnceLock<(Arc<dyn HealthObserver>, u64)>,
+    failure: std::sync::Mutex<Option<FetchFailure>>,
+    status: AtomicU32,
+    started: std::sync::OnceLock<tokio::time::Instant>,
     requests: AtomicU32,
     refused: AtomicU32,
     not_modified: AtomicU32,
@@ -128,8 +156,46 @@ pub struct CallMeter {
     torbox_created: std::sync::Mutex<Vec<u64>>,
 }
 
+#[test]
+fn cache_check_observes_invalid_body_even_when_guest_answers_unknown() {
+    let meter = CallMeter::default();
+    meter.cache_check.store(true, Ordering::Relaxed);
+    meter.dispatched_untagged();
+    meter.body(200, br#"{"result":[]}"#, false);
+    assert_eq!(meter.snapshot().failure, None);
+    meter.body(200, b"<html>", false);
+    assert_eq!(meter.snapshot().failure, Some(FetchFailure::Malformed));
+    meter.observe(429, &[("retry-after".into(), "72".into())]);
+    assert_eq!(meter.snapshot().retry_after, Some(Duration::from_secs(72)));
+    assert_eq!(meter.snapshot().requests, 1);
+}
+
 impl CallMeter {
+    pub(crate) fn begin(&self) {
+        self.started.get_or_init(tokio::time::Instant::now);
+    }
+    pub(crate) fn fail(&self, reason: FetchFailure) {
+        self.failure.lock().unwrap().get_or_insert(reason);
+    }
+    pub(crate) fn finish(&self, id: &str, public: bool) {
+        if let Some((observer, generation)) = self.observer.get() {
+            let elapsed = self.started.get().map(|t| t.elapsed()).unwrap_or_default();
+            observer.completed(id, *generation, self.snapshot(), elapsed, public);
+        }
+    }
+    pub(crate) fn body(&self, status: u16, body: &[u8], json: bool) {
+        if (json || self.cache_check.load(Ordering::Relaxed))
+            && (200..=299).contains(&status)
+            && (!matches!(
+                body.iter().find(|b| !b.is_ascii_whitespace()),
+                Some(b'{' | b'[')
+            ) || serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err())
+        {
+            self.fail(FetchFailure::Malformed);
+        }
+    }
     fn dispatched(&self, op: usize) {
+        self.begin();
         self.requests.fetch_add(1, Ordering::Relaxed);
         self.by_op[op].fetch_add(1, Ordering::Relaxed);
     }
@@ -137,6 +203,10 @@ impl CallMeter {
     /// An answer's rate-limit signals: a 429, or a 503 with `Retry-After`
     /// (whose delta-seconds wait is kept, the longest one winning).
     pub(crate) fn observe(&self, status: u16, headers: &[(String, String)]) {
+        self.status.store(status as u32, Ordering::Relaxed);
+        if status >= 400 {
+            self.fail(FetchFailure::Http(status));
+        }
         if !matches!(status, 429 | 503) {
             return;
         }
@@ -174,7 +244,11 @@ impl CallMeter {
 
     /// A v1 request reached the transport (v1 has no op tags).
     pub(crate) fn dispatched_untagged(&self) {
-        self.dispatched(OP_NAMES.len() - 1);
+        self.dispatched(if self.cache_check.load(Ordering::Relaxed) {
+            op_index(h2::OpTag::CacheCheck)
+        } else {
+            OP_NAMES.len() - 1
+        });
     }
 
     pub(crate) fn dispatched_search(&self) {
@@ -203,6 +277,8 @@ impl CallMeter {
 
     pub fn snapshot(&self) -> MeterSnapshot {
         MeterSnapshot {
+            failure: *self.failure.lock().unwrap(),
+            status: self.status.load(Ordering::Relaxed) as u16,
             requests: self.requests.load(Ordering::Relaxed),
             refused: self.refused.load(Ordering::Relaxed),
             not_modified: self.not_modified.load(Ordering::Relaxed),
@@ -220,6 +296,8 @@ impl CallMeter {
 /// `304 Not Modified` answers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MeterSnapshot {
+    pub failure: Option<FetchFailure>,
+    pub status: u16,
     pub requests: u32,
     pub refused: u32,
     pub not_modified: u32,
@@ -239,6 +317,8 @@ pub struct MeterSnapshot {
 impl MeterSnapshot {
     /// Add another call's counts (a resolve that tried several providers).
     pub fn absorb(&mut self, other: &MeterSnapshot) {
+        self.failure = self.failure.or(other.failure);
+        self.status = self.status.max(other.status);
         self.requests += other.requests;
         self.refused += other.refused;
         self.not_modified += other.not_modified;
@@ -475,11 +555,17 @@ async fn send_bounded(
     .await
     {
         Ok(Ok(response)) => Ok(response),
-        Ok(Err(err)) => Err(policy::redact_str(&err, &ctx.redactions)),
-        Err(_) => Err(format!(
-            "request timed out after {} ms",
-            timeout.as_millis()
-        )),
+        Ok(Err(err)) => {
+            crate::transport::fetch_failure(FetchFailure::Transport);
+            Err(policy::redact_str(&err, &ctx.redactions))
+        }
+        Err(_) => {
+            crate::transport::fetch_failure(FetchFailure::Timeout);
+            Err(format!(
+                "request timed out after {} ms",
+                timeout.as_millis()
+            ))
+        }
     }
 }
 
@@ -721,6 +807,11 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         })
         .collect();
     meter.observe(resp.status, &headers);
+    meter.body(
+        resp.status,
+        &resp.body,
+        op == op_index(h2::OpTag::CacheCheck),
+    );
     let created_by = (200..300).contains(&resp.status) && method == "POST";
     let creating = slot.and_then(|slot| {
         policy::CREATED_RECORDS

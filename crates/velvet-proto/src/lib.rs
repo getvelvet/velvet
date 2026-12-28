@@ -799,6 +799,10 @@ pub struct StreamResolveRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamResolveResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_status: Option<ResolveStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_providers: Vec<ProviderIssue>,
     /// The effective mode after resolving any saved franchise preference.
     /// A player must use this response's choice even after the room changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1201,6 +1205,10 @@ pub struct ProviderAccountInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderSlotStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_health: Option<RuntimeHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<Subscription>,
     pub slot: String,
     pub configured: bool,
     pub label: String,
@@ -2097,4 +2105,78 @@ mod tests {
             include_str!("../../../testdata/contract/remote_events.json"),
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveStatus {
+    Degraded,
+    BrainOffline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    #[default]
+    Unknown,
+    Healthy,
+    Slow,
+    Degraded,
+    RateLimited,
+    AuthFailed,
+    Expired,
+    QuotaExceeded,
+    Unreachable,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RuntimeHealth {
+    pub state: HealthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Subscription {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days_remaining: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_renews: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_used_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_reset_at: Option<DateTime<Utc>>,
+    pub checked_at: DateTime<Utc>,
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderIssue {
+    pub provider: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub provider: String,
+    pub kind: String,
+    pub runtime_health: RuntimeHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<Subscription>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SystemStatus {
+    pub summary: String,
+    pub internet: String,
+    pub providers: Vec<ServiceStatus>,
 }
