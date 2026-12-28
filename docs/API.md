@@ -52,10 +52,16 @@ curl -X POST "$BRAIN/api/v1/plans/<plan_id>/commit"
 - **Times.** Timestamps are RFC 3339 in UTC unless a field says Unix seconds. Durations carry their unit in
   the name (`_secs`, `_ms`, `_mins`).
 - **Browsers.** CORS allows origins on loopback, private LAN and Tailscale addresses, plus the Brain's own
-  names. The packaged LG webOS app's exact origin, `file://tv.getvelvet-webos`, is the only `file://` origin
-  allowed. CORS only lets a page read the reply; it doesn't authorize the request. The webOS app can read the public
-  `GET /api/v1/setup/status`, but **First-run**, **Setup** and **Admin** endpoints refuse its origin with
-  `403 untrusted origin`, whatever credential it sends. Cross-origin pages can send `Authorization`, `Content-Type`,
+  names. Two packaged TV apps are the only `file://` origins allowed, here and on `/ws/remote`:
+  - LG webOS, by its exact origin `file://tv.getvelvet-webos`.
+  - Samsung Tizen, which sends the bare origin `file://`. It counts only with exactly one `User-Agent` header, and
+    that has to be a Samsung TV's: `Mozilla/5.0 (…)` with `SMART-TV` and `Tizen <version>` inside the parentheses.
+    CORS replies therefore send `Vary: User-Agent` along with `Origin`. This can't tell two apps on one TV apart;
+    `require_auth = true` and its per-TV bearer can.
+
+  CORS only lets a page read the reply; it doesn't authorize the request. Both apps can read the public
+  `GET /api/v1/setup/status`, but **First-run**, **Setup** and **Admin** endpoints refuse their origins with
+  `403 untrusted origin`, whatever credential they send. Cross-origin pages can send `Authorization`, `Content-Type`,
   `X-Velvet-Device`, `X-Velvet-Profile`, `X-Velvet-Parental-Token` and `X-Velvet-Setup-Token`. Some routes
   [never send CORS headers](#routes-without-cors).
 - **Body size.** The limit is 2 MiB unless an endpoint lists its own. A larger body gets `413`, usually in plain
