@@ -5230,6 +5230,7 @@ class MainActivity :
         val session = playback.session
         main.post {
             if (isDestroyed || session !== playback.session) return@post
+            recoveryReauthSessionKey = null
             flushDeferredChapterProbe()
             val nowMs = SystemClock.elapsedRealtime()
             val clickMs = playClickAtMs
@@ -6750,6 +6751,11 @@ class MainActivity :
                         supplierHeaders = headers
                     }
                     if (playback.replaceHeldMedia(newSession, startSecs, playWhenReady = true)) {
+                        val oldReauthKey = hold.session.brainPlaybackId?.takeIf { it.isNotBlank() } ?: hold.session.url
+                        val newReauthKey = newSession.brainPlaybackId?.takeIf { it.isNotBlank() } ?: newSession.url
+                        recoveryReauthSessionKey = OutageRecovery.carryReauthKey(
+                            recoveryReauthSessionKey, oldReauthKey, newReauthKey,
+                        )
                         if (autoFallbackSession === hold.session) autoFallbackSession = newSession
                         val oldLease = hold.session.lease
                         if (oldLease != null && newLease != null && oldLease.id != newLease.id) {

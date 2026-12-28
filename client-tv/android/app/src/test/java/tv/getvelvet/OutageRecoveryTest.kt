@@ -126,9 +126,19 @@ class OutageRecoveryTest {
         assertFalse(OutageRecovery.needsFreshPlay(hasCandidate = false, httpStatus = 503, isBrainOrigin = true, brainUrlChanged = false))
         assertFalse(OutageRecovery.needsFreshPlay(hasCandidate = false, httpStatus = 404, isBrainOrigin = false, brainUrlChanged = false))
 
-        // Brain-restart 404 re-mint allowed once per session, capped so repeated 404 falls back.
-        assertTrue(OutageRecovery.shouldReauthorizeBrainUrl(404, isBrainOrigin = true, hasCandidate = true, alreadyRetried = false))
-        assertFalse(OutageRecovery.shouldReauthorizeBrainUrl(404, isBrainOrigin = true, hasCandidate = true, alreadyRetried = true))
+        // Brain-restart 404 re-mint allowed once per session; carrying the spent marker across the
+        // newly minted playback ID prevents a pre-first-frame 404 loop, while rendering a frame clears it.
+        var reauthKey: String? = null
+        val firstKey = "pb-1"
+        assertTrue(OutageRecovery.shouldReauthorizeBrainUrl(404, isBrainOrigin = true, hasCandidate = true, alreadyRetried = reauthKey == firstKey))
+        reauthKey = firstKey
+        val remintedKey = "pb-2"
+        reauthKey = OutageRecovery.carryReauthKey(reauthKey, firstKey, remintedKey)
+        assertEquals(remintedKey, reauthKey)
+        assertFalse(OutageRecovery.shouldReauthorizeBrainUrl(404, isBrainOrigin = true, hasCandidate = true, alreadyRetried = reauthKey == remintedKey))
+        // Once a frame renders, a future Brain restart gets a fresh 1-shot re-mint.
+        reauthKey = null
+        assertTrue(OutageRecovery.shouldReauthorizeBrainUrl(404, isBrainOrigin = true, hasCandidate = true, alreadyRetried = reauthKey == remintedKey))
         assertFalse(OutageRecovery.shouldReauthorizeBrainUrl(404, isBrainOrigin = false, hasCandidate = true, alreadyRetried = false))
         assertFalse(OutageRecovery.shouldReauthorizeBrainUrl(500, isBrainOrigin = true, hasCandidate = true, alreadyRetried = false))
     }

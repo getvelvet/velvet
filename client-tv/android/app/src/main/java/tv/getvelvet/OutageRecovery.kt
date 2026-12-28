@@ -68,6 +68,14 @@ object OutageRecovery {
     ): Boolean = isBrainOrigin && hasCandidate && !alreadyRetried && httpStatus in setOf(401, 403, 404, 410)
 
     /**
+     * Carries a spent re-mint marker from [oldSessionKey] onto [newSessionKey] when Brain mints
+     * a fresh playback ID during recovery, preventing an unbounded 4xx re-mint loop if the new
+     * URL also fails before rendering a frame. Cleared once a frame actually renders.
+     */
+    fun carryReauthKey(currentKey: String?, oldSessionKey: String, newSessionKey: String): String? =
+        if (currentKey == oldSessionKey) newSessionKey else currentKey
+
+    /**
      * Whenever we have a candidate, always fence automatic recovery through `/streams/play` with
      * `expected_playback_id` so we honor cross-device handoff (409 SUPERSEDED) and survive Brain
      * restarts at the same IP. Only fall back to in-place `prepare()` for candidate-less streams.
