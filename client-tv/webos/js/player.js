@@ -186,17 +186,15 @@
     });
 
     v.addEventListener("stalled", function () {
-      if (!self.active) return;
-      if (!self.buffering) {
-        self.buffering = true;
-        self.onStateChange({ buffering: true });
-      }
+      // webOS Starfish fires `stalled` even while buffered video continues advancing;
+      // never flip `buffering` or trigger an outage notice from `stalled` alone.
     });
 
     v.addEventListener("timeupdate", function () {
       if (!self.active) return;
       var t = isFinite(v.currentTime) ? v.currentTime : 0;
       var dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+      if (t > 0 && !v.seeking) self.lastGoodPos = t;
       self._samplePlaybackTime(t);
       if (!v.paused && !v.seeking && !self.buffering) self._maybeReportOkOutcome(dur);
       self._syncCoreClock();
@@ -243,12 +241,36 @@
     v.addEventListener("error", function () {
       if (!self.active || self.yielded) return;
       var errCode = (v.error && v.error.code) || 0;
-      var pos = isFinite(v.currentTime) ? v.currentTime : 0;
-      var outcome = errCode === 2 ? "network_error" : "decoder_error";
-      self._sendOutcome(outcome);
-      if (typeof self.onPlaybackError === "function" && self.onPlaybackError({ code: errCode, outcome: outcome, pos: pos })) {
+      var rawPos = isFinite(v.currentTime) ? v.currentTime : 0;
+      var pos = rawPos > 0 ? rawPos : (self.lastGoodPos || 0);
+      var bufferedAhead = 0;
+      try {
+        if (v.buffered && v.buffered.length) {
+          for (var bi = 0; bi < v.buffered.length; bi++) {
+            var bStart = v.buffered.start(bi);
+            var bEnd = v.buffered.end(bi);
+            if (pos >= bStart - 0.5 && pos <= bEnd) {
+              bufferedAhead = Math.max(0, bEnd - pos);
+              break;
+            }
+          }
+        }
+      } catch (_) {}
+      // Let the shell classify TV/Brain/WAN/Source before reporting outcomes or
+      // consuming fallback candidates. Never mislabel code 4 (ambiguous load/network)
+      // as a fatal decoder_error before connectivity diagnosis.
+      var legacyOutcome = errCode === 3 ? "decoder_error" : (errCode === 2 ? "network_error" : null);
+      if (typeof self.onPlaybackError === "function" && self.onPlaybackError({
+        code: errCode,
+        outcome: legacyOutcome,
+        pos: pos,
+        bufferedAhead: bufferedAhead,
+        streamRoute: self.streamRoute || "unknown",
+        playbackId: self.playbackId || ""
+      })) {
         return;
       }
+      if (legacyOutcome) self._sendOutcome(legacyOutcome);
       self.onStateChange({ error: "Playback could not start on this TV" });
       self.stop(false);
     });
@@ -349,6 +371,8 @@
     this.active = true;
     this.buffering = true;
     this.playbackId = String(opts.playbackId || "");
+    this.streamRoute = String(opts.streamRoute || "unknown");
+    this.lastGoodPos = opts.startSecs > 0 ? opts.startSecs : 0;
     this.leaseId = opts.leaseId || null;
     this.streamId = String(opts.streamId || "");
     this.mediaId = String(opts.mediaId || "");
@@ -767,9 +791,14 @@
     };
   };
 
+  StarfishPlayer.prototype.reportOutcome = function (result, errorCode) {
+    this._sendOutcome(result, errorCode);
+  };
+
   StarfishPlayer.prototype._reportProgress = function (stopped, force, keepalive) {
     if (!this.mediaId || !this.video || this.yielded) return;
-    var pos = isFinite(this.video.currentTime) ? this.video.currentTime : 0;
+    var rawPos = isFinite(this.video.currentTime) ? this.video.currentTime : 0;
+    var pos = rawPos > 0 ? rawPos : (this.lastGoodPos || 0);
     var dur = isFinite(this.video.duration) && this.video.duration > 0 ? this.video.duration : null;
     this._samplePlaybackTime(pos);
     // Never clobber an existing bookmark with 0s on error or immediate exit

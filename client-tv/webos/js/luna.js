@@ -97,8 +97,12 @@
           var res = JSON.parse(msg);
           var wired = res && res.wired && res.wired.state === "connected" ? (res.wired.ipAddress || "") : "";
           var wifi = res && res.wifi && res.wifi.state === "connected" ? (res.wifi.ipAddress || "") : "";
-          var online = !!(res && res.isInternetConnectionAvailable !== false && (wired || wifi));
-          onChange({ online: online, ipAddress: wired || wifi || "" });
+          var lanUp = !!(wired || wifi);
+          var internetUp = res && typeof res.isInternetConnectionAvailable === "boolean"
+            ? res.isInternetConnectionAvailable
+            : null;
+          var online = !!(lanUp && internetUp !== false);
+          onChange({ online: online, lanUp: lanUp, internetUp: internetUp, ipAddress: wired || wifi || "" });
         } catch (_) {}
       };
       bridge.call("luna://com.webos.service.connectionmanager/getStatus", JSON.stringify({ subscribe: true }));

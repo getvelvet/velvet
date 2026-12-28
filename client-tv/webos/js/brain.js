@@ -1156,6 +1156,7 @@
 
   // Unauthenticated /health probe: verifies brain_id BEFORE any bearer is ever sent.
   BrainClient.prototype.probeHealth = function (candidateUrl, timeoutMs) {
+    var self = this;
     var norm = normalizeBaseUrl(candidateUrl || this.baseUrl);
     if (!norm) return Promise.reject(new Error("Invalid Brain address"));
     return this._fetchWithTimeout(norm + "/health", { method: "GET" }, timeoutMs || 3500, "Health HTTP", function (r) {
@@ -1163,6 +1164,9 @@
     }).then(function (info) {
       if (!info || info.status !== "ok" || !info.brain_id) {
         throw new Error("Not a Velvet Brain");
+      }
+      if (typeof info.wan === "string") {
+        self.wanOnline = info.wan === "offline" ? false : (info.wan === "online" ? true : null);
       }
       return { url: norm, info: info };
     });
@@ -1342,7 +1346,11 @@
 
   BrainClient.prototype.requestRaw = function (path, opts) {
     var self = this;
-    if (!this.baseUrl) return Promise.reject(new Error("Brain not connected"));
+    if (!this.baseUrl) {
+      var noBrain = new Error("Brain not connected");
+      noBrain.networkError = true;
+      return Promise.reject(noBrain);
+    }
     var o = opts || {};
     var resolved;
     var baseOrigin;
@@ -1430,6 +1438,11 @@
         }
         return raw;
       });
+    }, function (netErr) {
+      if (netErr && typeof netErr === "object" && !netErr.status) {
+        netErr.networkError = true;
+      }
+      throw netErr;
     });
     return timeoutMs ? withTimeout(pending, timeoutMs, ctrl) : pending;
   };
@@ -1918,9 +1931,19 @@
           kind: body.kind, title: body.title, duration_secs: body.duration_secs,
           last_played: isFinite(Date.parse(ack.receipt_at)) ? ack.receipt_at : undefined,
           position_secs: body.position_secs, percent: body.percent, watched: body.watched }, "local", previous);
+      } else if (ack === null && viewer === self.viewer && viewer.id !== "guest" && body.playback_id) {
+        // Queue the latest failed fenced bookmark so it flushes once Brain reconnects.
+        self._queuedFinalProgress = { viewer: viewer, body: body };
       }
       return ack;
     });
+  };
+
+  BrainClient.prototype.flushQueuedProgress = function () {
+    var queued = this._queuedFinalProgress;
+    if (!queued || queued.viewer !== this.viewer) return;
+    this._queuedFinalProgress = null;
+    this.postProgress(queued.body, false, queued.viewer);
   };
 
   BrainClient.prototype.getDirectTracks = function (playbackId, opts) {
@@ -2041,7 +2064,14 @@
       var wsUrl = ticket ? (wsBase + "?ticket=" + encodeURIComponent(ticket)) : wsBase;
       var ws = new WebSocket(wsUrl);
       self.ws = ws;
+      var connectTimer = setTimeout(function () {
+        if (gen !== self._wsGen || self.ws !== ws) return;
+        if (ws.readyState === 0) {
+          try { ws.close(); } catch (_) {}
+        }
+      }, 6000);
       ws.onopen = function () {
+        clearTimeout(connectTimer);
         if (gen !== self._wsGen) { ws.close(); return; }
         self.wsConnected = true;
         self._wsOpenRevision = ++self._progressRevision;
@@ -2049,16 +2079,21 @@
         if (self.deviceProfile) {
           self.sendWsEvent({ type: "register_device", profile: self.deviceProfile });
         }
+        self.flushQueuedProgress();
         self._emitStatus();
       };
       ws.onmessage = function (ev) {
         if (gen !== self._wsGen) return;
         try {
           var msg = JSON.parse(ev.data);
+          if (msg && msg.type === "brain_connectivity" && typeof msg.wan_online === "boolean") {
+            self.wanOnline = msg.wan_online;
+          }
           if (typeof self.onEvent === "function") self.onEvent(msg);
         } catch (_) {}
       };
       ws.onclose = function () {
+        clearTimeout(connectTimer);
         if (gen !== self._wsGen) return;
         self.wsConnected = false;
         self._emitStatus();
