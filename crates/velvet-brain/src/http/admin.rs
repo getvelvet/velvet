@@ -706,14 +706,9 @@ async fn diagnostics(
             let status = if !configured {
                 ProviderStatus::Missing
             } else if allow_probe {
-                let probe = state.poll_account(spec.name, spec.role == "debrid", true);
-                match tokio::time::timeout(std::time::Duration::from_secs(7), probe).await {
-                    Ok(Some(r)) => r.status,
-                    _ => state
-                        .health
-                        .last_probe(spec.name)
-                        .unwrap_or(ProviderStatus::Unreachable),
-                }
+                state
+                    .manual_probe_status(spec.name, spec.role == "debrid")
+                    .await
             } else {
                 ProviderStatus::Unchecked
             };

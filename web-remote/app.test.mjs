@@ -3198,6 +3198,37 @@ test("Diagnostics bind the viewer and discard pending responses on a room switch
   assert.equal(requests.at(-1).headers["X-Velvet-Profile"], EVERYONE.id);
 });
 
+test("A same-viewer policy revision clears Diagnostics and rejects the old probe", async () => {
+  const requests = [];
+  const { connect, remote, node, roster } = profileFixture({
+    "GET /api/v1/diagnostics": () => new Promise(resolve => {
+      requests.push(() => resolve([200, { slots: [], devices: [] }]));
+    }),
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.api.openSetupSheet("diagnostics");
+  await settle();
+  requests[0]();
+  await settle();
+  assert.equal(node("diag-copy").disabled, false);
+  node("diag-probe").dispatch("click");
+  await settle();
+  assert.equal(requests.length, 2);
+  roster.profiles = roster.profiles.map(p => p.id === ALEX.id ? { ...p, policy_rev: 1 } : p);
+  remote.socket.receive({ type: "profiles_changed" });
+  await settle();
+  assert.equal(requests.length, 3);
+  assert.equal(node("diag-content").children.length, 0);
+  assert.equal(node("diag-copy").disabled, true);
+  requests[1]();
+  await settle();
+  assert.equal(node("diag-copy").disabled, true);
+  assert.equal(node("diag-content").children.length, 0);
+  requests[2]();
+  await settle();
+  assert.equal(node("diag-copy").disabled, false);
+});
+
 test("Profiles bind the startup Throw once to the first room and discard late results on the next switch", async () => {
   const requests = [];
   let finish;

@@ -20123,6 +20123,8 @@
   // state and reload visible lists while keeping profile editor, pending writes,
   // Watch Here, and playbackPrefs intact.
   function invalidatePolicyViews() {
+    clearDiagnostics();
+    if (setupSheet.open && activeSetupTab === "diagnostics") loadDiagnostics();
     resetPersonalCatalogViews(true);
     if (app.dataset.mode === "browse") loadBrowse();
     else if (profiles.id !== "guest") loadContinue({ refreshRadar: true });

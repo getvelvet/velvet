@@ -1960,32 +1960,44 @@ pub(crate) async fn exact_playback(
         Priority::Interactive
     };
     let acquire_permit = |cost: f64| async move {
-        if let Some(wait) = budget.cooldown(provider) {
-            return Err(crate::http::provider_error(
-                state,
-                provider,
-                &velvet_plugins::DebridFailure::RateLimited {
-                    retry_after: Some(Duration::from_secs(wait.as_millis().div_ceil(1000) as u64)),
-                },
-                Default::default(),
-            ));
-        }
-        budget
+        let check_cooldown = || {
+            if let Some(wait) = budget.cooldown(provider) {
+                return Err(crate::http::provider_error(
+                    state,
+                    provider,
+                    &velvet_plugins::DebridFailure::RateLimited {
+                        retry_after: Some(Duration::from_secs(
+                            wait.as_millis().div_ceil(1000) as u64
+                        )),
+                    },
+                    Default::default(),
+                ));
+            }
+            Ok(())
+        };
+        check_cooldown()?;
+        let permit = budget
             .acquire(
                 &[provider],
                 priority,
                 cost,
                 Instant::now() + Duration::from_millis(500),
             )
-            .await
-            .map_err(|_| {
-                coded_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "PIN_PROVIDER_BUSY",
-                    "provider resolution budget unavailable",
-                    None,
-                )
-            })
+            .await;
+        if let Err(err) = check_cooldown() {
+            if let Ok(p) = permit {
+                p.settle(0.);
+            }
+            return Err(err);
+        }
+        permit.map_err(|_| {
+            coded_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PIN_PROVIDER_BUSY",
+                "provider resolution budget unavailable",
+                None,
+            )
+        })
     };
     let mut permit =
         acquire_permit(f64::from(plugins.resolve_allowance(provider)) + f64::from(inspect)).await?;
@@ -3775,6 +3787,40 @@ mod tests {
             "file":{"file_idx":0,"file_path":"Pack/E01.mkv","byte_length":500,"confidence":1.0,"state":"verified"},
             "unit":{"unit_kind":"episode","unit":1}
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn exact_playback_reports_cooldown_installed_during_permit_wait() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        tokio::time::pause();
+        let hit = fixture_hit();
+        let budget = &state.preflight.budget;
+        let provider = hit.pin.spec.provider_id.as_str();
+        let held = budget
+            .acquire(
+                &[provider],
+                Priority::Interactive,
+                budget.config().burst,
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+        let mut play = std::pin::pin!(exact_playback(&state, &hit, ExactMode::Resume));
+        assert!(futures::poll!(&mut play).is_pending());
+        budget.penalize(provider, Duration::from_secs(30));
+        held.settle(0.);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let Err(err) = play.await else {
+            panic!("expected cooldown")
+        };
+        let response = err.into_response();
+        assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "PROVIDER_RATE_LIMITED");
+        assert_eq!(json["retry_after"], 30);
     }
 
     struct MockResolver {

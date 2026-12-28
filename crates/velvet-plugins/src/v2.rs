@@ -187,6 +187,12 @@ fn disabled_rd_endpoint_is_not_an_auth_failure_and_redirects_cannot_supply_cache
     );
     assert!(rd.snapshot().unavailable);
     assert_eq!(rd.snapshot().failure, None);
+    for answer in [Ok(vec![]), Err(DebridFailure::AuthFailed)] {
+        assert_eq!(
+            super::normalize_cache_answer(answer, rd.snapshot(), 2),
+            Ok(vec![CacheAnswer::Unknown; 2])
+        );
+    }
 
     for status in [302, 401, 402, 403, 500] {
         let check = CallMeter::default();
@@ -230,6 +236,17 @@ fn a_guest_rejection_replaces_an_http_success_before_publication() {
         meter.guest_failure(&err);
         meter.finish("torbox", true);
     }
+    for err in [
+        DebridFailure::Upstream("torrent refused".into()),
+        DebridFailure::Host("unavailable file".into()),
+    ] {
+        let meter = CallMeter::default();
+        meter.observer.set((samples.clone(), 1, 1)).unwrap();
+        meter.dispatched_untagged();
+        meter.observe(404, &[]);
+        meter.guest_failure(&err);
+        meter.finish("torbox", true);
+    }
     let seen = samples.0.lock().unwrap();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].failure, Some(FetchFailure::Http(401)));
@@ -256,10 +273,14 @@ impl CallMeter {
                     sample.rate_limited = true;
                     sample.retry_after = sample.retry_after.or(*retry_after);
                 }
+                // Generic refusals can describe a single torrent. Without
+                // transport evidence they say nothing about provider health.
                 Some(DebridFailure::Upstream(_) | DebridFailure::Host(_))
-                    if sample.failure.is_none() =>
+                    if sample.failure.is_none()
+                        && !sample.rate_limited
+                        && !sample.monthly_limit =>
                 {
-                    sample.failure = Some(FetchFailure::Malformed);
+                    return;
                 }
                 _ => {}
             }

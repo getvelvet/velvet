@@ -16,7 +16,9 @@ use velvet_plugins::{
     DebridFailure as D, FetchFailure as F, KNOWN_SLOTS, MeterSnapshot, SecretConfig,
     secret_for_slot,
 };
-use velvet_proto::{HealthState as H, RuntimeHealth, ServiceStatus, Subscription, SystemStatus};
+use velvet_proto::{
+    HealthState as H, ProviderStatus, RuntimeHealth, ServiceStatus, Subscription, SystemStatus,
+};
 
 const WINDOW: Duration = Duration::from_secs(300);
 const TTL: Duration = Duration::from_secs(8 * 3600);
@@ -64,7 +66,9 @@ struct Entry {
     reactive: Option<Instant>,
     pending: bool,
     inflight: bool,
-    last_probe: Option<velvet_proto::ProviderStatus>,
+    // A cancelled claim must not hand an older success to its waiters.
+    claim_status: Option<ProviderStatus>,
+    last_probe: Option<ProviderStatus>,
 }
 impl Entry {
     fn record(&mut self, now: Instant, h: H, wait: Option<Duration>) {
@@ -240,9 +244,6 @@ impl ProviderHealthTracker {
             .map(|e| e.snapshot(Instant::now()))
             .unwrap_or_default()
     }
-    pub fn last_probe(&self, id: &str) -> Option<velvet_proto::ProviderStatus> {
-        self.entries.lock().unwrap().get(id)?.last_probe
-    }
     pub fn record(&self, id: &str, h: H, wait: Option<Duration>) {
         self.record_current(id, None, h, wait);
     }
@@ -304,8 +305,12 @@ impl velvet_plugins::HealthObserver for Observer {
         // Credential publishers hold the write side through health.changed(),
         // including OAuth rotation which preserves the provider generation.
         let _credentials = b.secrets.read().unwrap();
-        if generation != b.plugins.provider_generation()
-            || m.unavailable
+        // Component reloads take the host context write lock independently.
+        // Keep its read side through both WAN and health publication.
+        let Some(_generation) = b.plugins.guard_provider_generation(generation) else {
+            return;
+        };
+        if m.unavailable
             || m.requests == 0
             || (m.refused > 0 && m.failure.is_none() && !m.rate_limited && !m.monthly_limit)
             || !public
@@ -448,17 +453,30 @@ impl BrainState {
         .abort_handle()
     }
 
+    pub(crate) async fn manual_probe_status(
+        self: &Arc<Self>,
+        id: &str,
+        debrid: bool,
+    ) -> ProviderStatus {
+        tokio::time::timeout(Duration::from_secs(7), self.poll_account(id, debrid, true))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(ProviderStatus::Unreachable)
+    }
+
     // Manual diagnostics and the quiet poller share claims, budgets and publication.
-    pub(crate) async fn poll_account(
+    async fn poll_account(
         self: &Arc<Self>,
         id: &str,
         debrid: bool,
         manual: bool,
-    ) -> Option<providers::Probe> {
+    ) -> Option<ProviderStatus> {
         let mut joined = false;
         let (revision, key, token, fp) = loop {
             // Register before checking the claim to avoid missing its release.
             let done = self.health.published.notified();
+            tokio::pin!(done);
             {
                 let now = Instant::now();
                 let secrets = self.secrets.read().unwrap();
@@ -470,13 +488,17 @@ impl BrainState {
                     if debrid && let Some(wait) = self.preflight.budget.cooldown(id) {
                         e.cooldown = e.cooldown.max(Some(now + wait));
                     }
-                    if (joined && e.last_probe.is_some())
-                        || e.cooldown.is_some_and(|t| t > now)
-                        || (!manual && !reactive && e.next.is_some_and(|t| t > now))
-                    {
+                    if joined {
+                        return e.claim_status;
+                    }
+                    if e.cooldown.is_some_and(|t| t > now) {
+                        return e.last_probe;
+                    }
+                    if !manual && !reactive && e.next.is_some_and(|t| t > now) {
                         return None;
                     }
                     e.inflight = true;
+                    e.claim_status = None;
                     e.pending = false;
                     if reactive {
                         e.reactive = Some(now + DEBOUNCE);
@@ -495,9 +517,10 @@ impl BrainState {
                             .flatten(),
                     );
                 }
-            }
-            if !manual {
-                return None;
+                if !manual {
+                    return None;
+                }
+                done.as_mut().enable();
             }
             joined = true;
             done.await;
@@ -565,14 +588,14 @@ impl BrainState {
             }
             p.settle(1.);
         }
-        result
+        result.map(|r| r.status)
     }
 
     async fn probe_rotated_trakt(
         self: &Arc<Self>,
         token: &str,
         manual: bool,
-    ) -> Option<providers::Probe> {
+    ) -> Option<ProviderStatus> {
         let id = "trakt";
         let (key, revision) = {
             let secrets = self.secrets.read().unwrap();
@@ -586,6 +609,7 @@ impl BrainState {
                 return None;
             }
             e.inflight = true;
+            e.claim_status = None;
             (key, e.revision)
         };
         let _claim = Claim(&self.health, id, revision);
@@ -604,6 +628,7 @@ impl BrainState {
                 .await;
         }
         self.publish_probe(id, revision, Some(&fp), r)
+            .map(|r| r.status)
     }
 
     fn publish_probe(
@@ -625,6 +650,7 @@ impl BrainState {
         }
         let now = Instant::now();
         let mut delay = None;
+        e.claim_status = Some(r.status);
         if !matches!(r.outcome, Outcome::RateLimited(_)) || e.last_probe.is_none() {
             e.last_probe = Some(r.status);
         }
@@ -684,38 +710,69 @@ mod tests {
 
     #[tokio::test]
     async fn manual_probe_joins_the_active_claim_then_reuses_status_during_cooldown() {
-        use velvet_proto::ProviderStatus;
         let (_dir, state) = crate::season::radar::tests::brain().await;
         let id = "premiumize";
         state.secrets.write().unwrap().premiumize_api_key = Some("test".into());
-        state
-            .health
-            .entries
-            .lock()
-            .unwrap()
-            .entry(id.into())
-            .or_default()
-            .inflight = true;
+        state.health.entries.lock().unwrap().insert(
+            id.into(),
+            Entry {
+                inflight: true,
+                ..Default::default()
+            },
+        );
         let claim = Claim(&state.health, id, 0);
-        let mut manual = std::pin::pin!(state.poll_account(id, true, true));
+        let mut manual = std::pin::pin!(state.manual_probe_status(id, true));
         assert!(futures::poll!(&mut manual).is_pending());
         state
-            .health
-            .entries
-            .lock()
-            .unwrap()
-            .get_mut(id)
-            .unwrap()
-            .last_probe = Some(ProviderStatus::Invalid);
+            .publish_probe(
+                id,
+                0,
+                None,
+                providers::Probe {
+                    status: ProviderStatus::Invalid,
+                    outcome: Outcome::Auth,
+                    account: None,
+                    subscription: None,
+                },
+            )
+            .unwrap();
         drop(claim);
-        assert!(manual.await.is_none());
-        assert_eq!(state.health.last_probe(id), Some(ProviderStatus::Invalid));
+        assert_eq!(manual.await, ProviderStatus::Invalid);
         state.preflight.budget.penalize(id, Duration::from_secs(30));
-        assert!(state.poll_account(id, true, true).await.is_none());
+        assert_eq!(
+            state.manual_probe_status(id, true).await,
+            ProviderStatus::Invalid
+        );
         let (snapshot, _) = state.health.snapshot(id);
         assert_eq!(snapshot.state, H::RateLimited);
         assert!(snapshot.retry_after_secs.is_some());
-        assert_eq!(state.health.last_probe(id), Some(ProviderStatus::Invalid));
+    }
+
+    #[tokio::test]
+    async fn live_probe_timeout_never_reports_cached_success() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let id = "premiumize";
+        state.secrets.write().unwrap().premiumize_api_key = Some("test".into());
+        state.health.entries.lock().unwrap().insert(
+            id.into(),
+            Entry {
+                inflight: true,
+                last_probe: Some(ProviderStatus::Ok),
+                ..Default::default()
+            },
+        );
+        let claim = Claim(&state.health, id, 0);
+        tokio::time::pause();
+        let mut manual = std::pin::pin!(state.manual_probe_status(id, true));
+        assert!(futures::poll!(&mut manual).is_pending());
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert_eq!(manual.await, ProviderStatus::Unreachable);
+        drop(claim);
+        state.preflight.budget.penalize(id, Duration::from_secs(30));
+        assert_eq!(
+            state.manual_probe_status(id, true).await,
+            ProviderStatus::Ok
+        );
     }
 
     #[test]

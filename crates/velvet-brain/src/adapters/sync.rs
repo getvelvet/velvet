@@ -508,6 +508,9 @@ pub(crate) async fn sync_adapter_timed(
         };
         let lock = state.adapters.publish_lock(adapter_id);
         let _guard = lock.lock().await;
+        // publish_secrets replaces runtimes and clears their health under
+        // the write side. Never hold this read guard across an await.
+        let _secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
         if publication.live() {
             state
                 .health

@@ -2542,6 +2542,39 @@ fn no_file(errors: &Attempts) -> bool {
     })
 }
 
+/// Keep account details behind the same viewer and Guardian gates for
+/// both TV playback and Watch Here, preserving source fallback fields.
+pub(crate) async fn playback_error_for_viewer(
+    state: &BrainState,
+    headers: &HeaderMap,
+    err: ApiError,
+) -> ApiError {
+    if !matches!(
+        err.1.code.as_str(),
+        "PROVIDER_EXPIRED" | "PROVIDER_QUOTA" | "TORBOX_MONTHLY_LIMIT"
+    ) {
+        return err;
+    }
+    let profile = match state.content_profile().await {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if !profile.is_restricted() && crate::parental::external_sources_allowed(&profile) {
+        match crate::profiles::guardian_length(state).await {
+            Err(e) => return e,
+            Ok(None) => return err,
+            Ok(Some(_)) if crate::profiles::granted(state, headers, "household") => return err,
+            _ => {}
+        }
+    }
+    let mut generic = api_error(
+        StatusCode::BAD_GATEWAY,
+        "The provider could not open this source.",
+    );
+    generic.2 = err.2;
+    generic
+}
+
 pub(crate) fn provider_error(
     state: &BrainState,
     id: &str,
@@ -3279,28 +3312,7 @@ async fn play_stream(
             .await
             {
                 Ok(outcome) => outcome,
-                Err(err)
-                    if matches!(
-                        err.1.code.as_str(),
-                        "PROVIDER_EXPIRED" | "PROVIDER_QUOTA" | "TORBOX_MONTHLY_LIMIT"
-                    ) =>
-                {
-                    let p = state.content_profile().await?;
-                    if p.is_restricted()
-                        || !crate::parental::external_sources_allowed(&p)
-                        || (crate::profiles::guardian_length(&state).await?.is_some()
-                            && !crate::profiles::granted(&state, &headers, "household"))
-                    {
-                        let mut generic = api_error(
-                            StatusCode::BAD_GATEWAY,
-                            "The provider could not open this source.",
-                        );
-                        generic.2 = err.2;
-                        return Err(generic);
-                    }
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
+                Err(err) => return Err(playback_error_for_viewer(&state, &headers, err).await),
             };
             let addon_lease = outcome.addon_lease;
             let mut body = outcome.body;

@@ -101,6 +101,9 @@ use v2::{CallContext, CallMode};
 pub const SCRAPE_TIMEOUT: Duration = Duration::from_secs(3);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Ignore scheduling jitter in the shared five-second phase. A quarter
+/// second lost to earlier batches or local queueing is material.
+const CACHE_CHECK_LOCAL_DELAY: Duration = Duration::from_millis(250);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Budget for a v2 `inspect` or one `account-hashes` page.
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -1450,6 +1453,8 @@ fn v1_resolve_failure(message: String) -> DebridFailure {
     let lower = message.to_ascii_lowercase();
     if lower.contains("no file matches") {
         DebridFailure::NoMatchingFile
+    } else if lower.contains("not cached") {
+        DebridFailure::NotCached
     } else if lower.contains("429")
         || lower.contains("rate limit")
         || lower.contains("too many requests")
@@ -1459,6 +1464,29 @@ fn v1_resolve_failure(message: String) -> DebridFailure {
         }
     } else {
         DebridFailure::Upstream(cap_str(message))
+    }
+}
+
+fn normalize_cache_answer(
+    answer: Result<Vec<CacheAnswer>, DebridFailure>,
+    observed: MeterSnapshot,
+    count: usize,
+) -> Result<Vec<CacheAnswer>, DebridFailure> {
+    match answer {
+        _ if observed.unavailable => Ok(vec![CacheAnswer::Unknown; count]),
+        Ok(_)
+            if !observed.rate_limited
+                && observed.status != 0
+                && !(200..300).contains(&observed.status) =>
+        {
+            Err(DebridFailure::Host("unexpected cache response".into()))
+        }
+        Ok(answers) if answers.len() != count => Err(DebridFailure::Host(format!(
+            "returned {} answers for {} hashes",
+            answers.len(),
+            count
+        ))),
+        other => other,
     }
 }
 
@@ -1477,12 +1505,23 @@ fn plugin_store_limits() -> StoreLimits {
 struct CallDeadline {
     at: tokio::time::Instant,
     limit: Duration,
+    shortened_slice: bool,
+}
+impl CallDeadline {
+    fn cache_check(phase_end: tokio::time::Instant) -> Self {
+        let mut deadline = Self::from(CACHE_CHECK_TIMEOUT);
+        deadline.shortened_slice =
+            deadline.at.saturating_duration_since(phase_end) >= CACHE_CHECK_LOCAL_DELAY;
+        deadline.at = deadline.at.min(phase_end);
+        deadline
+    }
 }
 impl From<Duration> for CallDeadline {
     fn from(limit: Duration) -> Self {
         Self {
             at: tokio::time::Instant::now() + limit,
             limit,
+            shortened_slice: false,
         }
     }
 }
@@ -1494,9 +1533,14 @@ async fn with_timeout<T>(
     meter: Arc<v2::CallMeter>,
     fut: impl Future<Output = wasmtime::Result<Result<T, String>>>,
 ) -> Result<T, String> {
-    let CallDeadline { at, limit } = deadline.into();
-    let mut truncated = false;
+    let CallDeadline {
+        at,
+        limit,
+        shortened_slice,
+    } = deadline.into();
+    let mut truncated = shortened_slice;
     let guarded = async {
+        let queued = tokio::time::Instant::now();
         let _permit = inner
             .call_permits
             .acquire()
@@ -1506,8 +1550,10 @@ async fn with_timeout<T>(
         if now >= at {
             return std::future::pending().await;
         }
-        truncated =
-            meter.cache_check.load(std::sync::atomic::Ordering::Relaxed) && now + limit > at;
+        // Ignore ordinary scheduling jitter. Only material local contention
+        // should excuse an otherwise full cache-check timeout.
+        truncated |= meter.cache_check.load(Ordering::Relaxed)
+            && now.duration_since(queued) >= CACHE_CHECK_LOCAL_DELAY;
         let _active = inner.ticker.enter();
         fut.await
     };
@@ -1700,6 +1746,14 @@ impl PluginHost {
     /// observations are only valid for the generation they were made under.
     pub fn provider_generation(&self) -> u64 {
         self.inner.context().generation
+    }
+
+    /// Keep a passive observation's generation current through publication.
+    /// The guard excludes route reloads and credential changes. Drop it before
+    /// awaiting or calling back into the host.
+    pub fn guard_provider_generation(&self, generation: u64) -> Option<impl Drop + '_> {
+        let ctx = self.inner.ctx.read().unwrap();
+        (ctx.generation == generation).then_some(ctx)
     }
 
     pub fn secrets_snapshot(&self) -> SecretConfig {
@@ -3754,12 +3808,8 @@ impl PluginHost {
         providers: Option<&[String]>,
         info_hashes: &[String],
     ) -> DebridCacheCheck {
-        self.check_debrid_cache_until(
-            providers,
-            info_hashes,
-            tokio::time::Instant::now() + CACHE_CHECK_TIMEOUT,
-        )
-        .await
+        self.check_debrid_cache_deadline(providers, info_hashes, CACHE_CHECK_TIMEOUT.into())
+            .await
     }
 
     pub async fn check_debrid_cache_until(
@@ -3767,6 +3817,20 @@ impl PluginHost {
         providers: Option<&[String]>,
         info_hashes: &[String],
         deadline: tokio::time::Instant,
+    ) -> DebridCacheCheck {
+        self.check_debrid_cache_deadline(
+            providers,
+            info_hashes,
+            CallDeadline::cache_check(deadline),
+        )
+        .await
+    }
+
+    async fn check_debrid_cache_deadline(
+        &self,
+        providers: Option<&[String]>,
+        info_hashes: &[String],
+        deadline: CallDeadline,
     ) -> DebridCacheCheck {
         let mut check = DebridCacheCheck::default();
         for h in info_hashes {
@@ -3793,10 +3857,7 @@ impl PluginHost {
         let outcomes = self
             .fan_out(
                 &debrids,
-                CallDeadline {
-                    at: deadline.min(tokio::time::Instant::now() + CACHE_CHECK_TIMEOUT),
-                    limit: CACHE_CHECK_TIMEOUT,
-                },
+                deadline,
                 (CallMode::ReadOnly, Some(allowance)),
                 move |plugin, mut store| {
                     let hashes = hashes.clone();
@@ -3849,26 +3910,7 @@ impl PluginHost {
                         };
                         let meter = &store.data().call.meter;
                         let observed = meter.snapshot();
-                        let answer = match answer {
-                            Ok(_) if observed.unavailable => {
-                                Ok(vec![CacheAnswer::Unknown; hashes.len()])
-                            }
-                            Ok(_)
-                                if !observed.rate_limited
-                                    && observed.status != 0
-                                    && !(200..300).contains(&observed.status) =>
-                            {
-                                Err(DebridFailure::Host("unexpected cache response".into()))
-                            }
-                            Ok(answers) if answers.len() != hashes.len() => {
-                                Err(DebridFailure::Host(format!(
-                                    "returned {} answers for {} hashes",
-                                    answers.len(),
-                                    hashes.len()
-                                )))
-                            }
-                            other => other,
-                        };
+                        let answer = normalize_cache_answer(answer, observed, hashes.len());
                         if let Err(err) = &answer {
                             meter.guest_failure(err);
                         }
@@ -6624,6 +6666,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_publication_excludes_route_generation_writes() {
+        let scratch = Scratch::new("health-generation");
+        let host = PluginHost::load_with_options(
+            &scratch.0,
+            SecretConfig::default(),
+            Arc::new(CountingTransport(Default::default())),
+            None,
+        )
+        .await
+        .unwrap();
+        let generation = host.provider_generation();
+        let guard = host.guard_provider_generation(generation).unwrap();
+        assert!(matches!(
+            host.inner.ctx.try_write(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        host.update_secrets(SecretConfig::default());
+        assert!(host.guard_provider_generation(generation).is_none());
+    }
+
+    #[tokio::test]
     async fn timeout_releases_call_permit_and_epoch_guard() {
         let scratch = Scratch::new("call-timeout");
         let live = PluginHost::load_with_options(
@@ -6651,10 +6715,8 @@ mod tests {
         meter
             .cache_check
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let deadline = CallDeadline {
-            at: tokio::time::Instant::now() + Duration::from_millis(20),
-            limit: CACHE_CHECK_TIMEOUT,
-        };
+        let deadline =
+            CallDeadline::cache_check(tokio::time::Instant::now() + Duration::from_millis(20));
         let result = with_timeout::<()>(&live.inner, "test", deadline, meter.clone(), async {
             meter.dispatched_untagged();
             std::future::pending().await
@@ -6671,8 +6733,59 @@ mod tests {
         assert_eq!(expired.snapshot().failure, Some(FetchFailure::Busy));
     }
 
+    #[tokio::test]
+    async fn full_cache_timeout_is_upstream_unless_queued_locally() {
+        let scratch = Scratch::new("cache-timeout");
+        let live = PluginHost::load_with_options(
+            &scratch.0,
+            SecretConfig::default(),
+            Arc::new(CountingTransport(Default::default())),
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::pause();
+        for (wait, expected) in [(0, FetchFailure::Timeout), (250, FetchFailure::Busy)] {
+            let inner = &live.inner;
+            let permits = inner
+                .call_permits
+                .acquire_many(MAX_CONCURRENT_GUEST_CALLS as u32)
+                .await
+                .unwrap();
+            let meter = Arc::new(v2::CallMeter::default());
+            meter.cache_check.store(true, Ordering::Relaxed);
+            // The brain starts its five-second phase before acquiring its
+            // own budget. Neither that overhead nor task spawn is a short slice.
+            let phase_end = tokio::time::Instant::now() + CACHE_CHECK_TIMEOUT;
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let deadline = CallDeadline::cache_check(phase_end);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let mut call = std::pin::pin!(with_timeout::<()>(
+                inner,
+                "test",
+                deadline,
+                meter.clone(),
+                async {
+                    meter.dispatched_untagged();
+                    std::future::pending().await
+                }
+            ));
+            if wait > 0 {
+                assert!(futures::poll!(&mut call).is_pending());
+                tokio::time::advance(Duration::from_millis(wait)).await;
+            }
+            drop(permits);
+            assert!(call.await.is_err());
+            assert_eq!(meter.snapshot().requests, 1);
+            assert_eq!(meter.snapshot().failure, Some(expected));
+        }
+    }
+
     #[test]
     fn v1_coordinate_misses_are_retryable() {
+        for message in ["torrent is not cached", "plugin: NOT CACHED"] {
+            assert_eq!(v1_resolve_failure(message.into()), DebridFailure::NotCached);
+        }
         assert_eq!(
             v1_resolve_failure("plugin: no file matches episode".into()),
             DebridFailure::NoMatchingFile
