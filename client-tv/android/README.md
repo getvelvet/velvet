@@ -51,7 +51,9 @@ Explicit settings in Velvet or provisioning always win. In `auto`, the Insignia 
 2. Optical S/PDIF with confirmed AC-3 or DTS passthrough selects `optical_spdif`.
 3. Everything else uses `stereo_pcm`. That includes HDMI ARC and mixed paths such as HDMI plus optical. HDMI and eARC also stay on stereo when the best available format is lossy, even if the receiver supports both DD+ Atmos and AC-3.
 
-On API 33+, Velvet checks the active movie route and its direct playback profiles. On older versions it checks connected outputs. Bluetooth, USB, wired headphones and other competing outputs keep Velvet on stereo. With a plain HDMI output, Velvet ignores the built-in speaker entry because source boxes such as Shield TV on Android 11 report a permanent `DummySpeaker`. A TV panel with built-in speakers and only ARC, eARC or optical stays on stereo.
+On API 33+, Velvet checks the active movie route and its direct playback profiles. An unknown active output keeps Velvet on stereo.
+
+On older versions, Velvet ignores unclassified entries in the connected output list, such as telephony devices. If both HDMI and eARC appear, Velvet stays on stereo because it can't tell which path is active. Bluetooth, USB, wired headphones and other competing outputs keep Velvet on stereo. With a plain HDMI output, Velvet ignores the built-in speaker entry because source boxes such as Shield TV on Android 11 report a permanent `DummySpeaker`. A TV panel with built-in speakers and only ARC, eARC or optical stays on stereo.
 
 Before API 33, the optical output must advertise the same AC-3 or DTS format that Android confirms for playback. API 29–32 uses `AudioTrack.isDirectPlaybackSupported`. On API 25–28, Media3 `AudioCapabilities` relies on the HDMI plug broadcast and external surround settings. A standalone optical box without an HDMI broadcast or external surround signal stays on `stereo_pcm`. If you know the receiver supports it, select Optical SPDIF in Velvet.
 

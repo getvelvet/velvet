@@ -171,19 +171,21 @@ object DeviceProfiles {
         }
         val routed = capabilities.routedSinks
         val connected = capabilities.connectedSinks
-        // HDMI source boxes such as Shield on Android 11 expose a permanent DummySpeaker.
-        // Keep speakers on TV panels and never discard an actively routed speaker.
-        val sinks = routed ?: if (connected.any { it.kind == AudioSinkKind.HDMI }) {
-            connected.filterNot { it.kind == AudioSinkKind.BUILTIN_SPEAKER }
-        } else {
-            connected
+        // Connected devices can include passive HAL endpoints and, on HDMI source
+        // boxes such as Shield, a permanent DummySpeaker. Keep active routes intact.
+        val hasHdmi = connected.any { it.kind == AudioSinkKind.HDMI }
+        val sinks = routed ?: connected.filterNot {
+            it.kind == AudioSinkKind.OTHER || (hasHdmi && it.kind == AudioSinkKind.BUILTIN_SPEAKER)
         }
         if (sinks.isEmpty()) return AudioOutput.STEREO_PCM
 
         val direct = capabilities.directEncodings
-        if (sinks.all { it.kind == AudioSinkKind.HDMI || it.kind == AudioSinkKind.HDMI_EARC } &&
-            direct.any { it in LOSSLESS_PASSTHROUGH_ENCODINGS }
-        ) {
+        val losslessRoute = if (routed == null) {
+            sinks.all { it.kind == AudioSinkKind.HDMI } || sinks.all { it.kind == AudioSinkKind.HDMI_EARC }
+        } else {
+            sinks.all { it.kind == AudioSinkKind.HDMI || it.kind == AudioSinkKind.HDMI_EARC }
+        }
+        if (losslessRoute && direct.any { it in LOSSLESS_PASSTHROUGH_ENCODINGS }) {
             return AudioOutput.HDMI_EARC
         }
         // AC-3 on HDMI is common even on stereo TVs. Before API 33 direct support can

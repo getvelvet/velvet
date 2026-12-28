@@ -526,6 +526,33 @@ class DeviceProfilesTest {
     }
 
     @Test
+    fun autoAudioDistinguishesConnectedOutputsFromActiveRoutes() {
+        val hdmi = AudioSinkCapabilities(AudioSinkKind.HDMI)
+        val other = AudioSinkCapabilities(AudioSinkKind.OTHER)
+        val mixed = listOf(hdmi, AudioSinkCapabilities(AudioSinkKind.HDMI_EARC))
+        val connected = AudioRouteCapabilities(
+            connectedSinks = listOf(hdmi, other),
+            directEncodings = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD),
+        )
+        assertEquals(AudioOutput.HDMI_EARC, DeviceProfiles.detectAutoAudioOutput(connected))
+        assertEquals(
+            AudioOutput.STEREO_PCM,
+            DeviceProfiles.detectAutoAudioOutput(connected.copy(routedSinks = listOf(other))),
+        )
+        assertEquals(
+            AudioOutput.STEREO_PCM,
+            DeviceProfiles.detectAutoAudioOutput(connected.copy(routedSinks = listOf(hdmi, other))),
+        )
+
+        val hdmiAndEarc = connected.copy(connectedSinks = mixed)
+        assertEquals(AudioOutput.STEREO_PCM, DeviceProfiles.detectAutoAudioOutput(hdmiAndEarc))
+        assertEquals(
+            AudioOutput.HDMI_EARC,
+            DeviceProfiles.detectAutoAudioOutput(hdmiAndEarc.copy(routedSinks = mixed)),
+        )
+    }
+
+    @Test
     fun autoAudioClassifierRejectsCompetingSinksAndUntrustedSurround() {
         val trueHd = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD)
         val hdmiWithTrueHd = AudioSinkCapabilities(AudioSinkKind.HDMI, trueHd)
@@ -606,7 +633,6 @@ class DeviceProfilesTest {
             AudioSinkKind.BLUETOOTH,
             AudioSinkKind.USB_OR_WIRED,
             AudioSinkKind.OPTICAL_SPDIF,
-            AudioSinkKind.OTHER,
             AudioSinkKind.HDMI_ARC,
         )) {
             assertEquals(
