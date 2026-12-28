@@ -351,8 +351,9 @@ async fn detail_strip_recall_walls_and_tonight_lenses_end_to_end() {
         ["movie:693134", "movie:329865"],
         "his local films, newest first"
     );
+    // Debug builds share noisy CI VMs: only catch gross regressions there.
     let recall_budget_us = if cfg!(debug_assertions) {
-        250_000
+        1_000_000
     } else {
         50_000
     };

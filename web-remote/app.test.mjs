@@ -2130,6 +2130,14 @@ const w3aJsonReply = (body, { status = 200, delayMs = 0 } = {}) => new Promise((
   }), delayMs);
 });
 const w3aSettle = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Waits for an observable state instead of a guessed delay; the ceiling only bounds a real failure. */
+const w3aUntil = async (what, ready, ceilingMs = 10_000) => {
+  const deadline = performance.now() + ceilingMs;
+  while (!ready()) {
+    if (performance.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+};
 
 const VILLENEUVE = { role: "directed_by", kind: "person", id: "tmdb:person:137427", name: "Denis Villeneuve", titles: 6 };
 
@@ -2257,7 +2265,7 @@ test("Connection Sheet paints local works first, then settles into the brain's c
   const remote = loadRemoteHelpers({ fetchImpl });
   const [conn, zimmer] = plain(remote.api.connectionChips([VILLENEUVE, { role: "scored_by", kind: "person", id: "tmdb:person:947", name: "Hans Zimmer", titles: 9 }]));
   remote.api.openConnection(conn, { strip: [conn, zimmer], origin: { title: "Dune: Part Two", mediaId: "movie:693134", kind: "movie", ids: null } });
-  await w3aSettle();
+  await w3aUntil("the canonical wall", () => remote.elementById("connection-summary").textContent === "3 films · 1 watched");
   assert.equal(calls[0], "/api/v1/connections/person/tmdb%3Aperson%3A137427?role=directed_by&local=1");
   assert.equal(calls[1], "/api/v1/connections/person/tmdb%3Aperson%3A137427?role=directed_by");
   const view = plain(remote.api.wallView);
@@ -2271,13 +2279,13 @@ test("Connection Sheet paints local works first, then settles into the brain's c
   assert.equal(remote.elementById("connection-role").textContent, "From Dune: Part Two");
 });
 
-const villeneuveWall = ({ fullDelayMs = 0 } = {}) => (url) => {
+const villeneuveWall = ({ fullGate = null } = {}) => (url) => {
   const u = String(url);
   if (u.startsWith("/api/v1/connections/") && u.includes("local=1")) {
     return w3aJsonReply({ ...VILLENEUVE, items: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], summary: "1 film" });
   }
   if (u.startsWith("/api/v1/connections/")) {
-    return w3aJsonReply({
+    const reply = () => w3aJsonReply({
       ...VILLENEUVE,
       items: [
         { id: "movie:693134", kind: "movie", title: "Dune: Part Two" },
@@ -2285,25 +2293,29 @@ const villeneuveWall = ({ fullDelayMs = 0 } = {}) => (url) => {
         { id: "movie:335984", kind: "movie", title: "Blade Runner 2049" },
       ],
       summary: "3 films",
-    }, { delayMs: fullDelayMs });
+    });
+    return fullGate ? fullGate.then(reply) : reply();
   }
   if (u.endsWith("/connections")) return w3aJsonReply([VILLENEUVE]);
   return w3aJsonReply({ id: "movie:335984", kind: "movie", title: "Blade Runner 2049" });
 };
 
 test("the canonical reorder reuses painted tiles and keeps scroll and keyboard focus", async () => {
-  const remote = loadRemoteHelpers({ dom: true, fetchImpl: villeneuveWall({ fullDelayMs: 60 }) });
+  // The full answer stays held until the local paint has been inspected.
+  const { promise: fullGate, resolve: releaseFull } = Promise.withResolvers();
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: villeneuveWall({ fullGate }) });
   const [conn] = plain(remote.api.connectionChips([VILLENEUVE]));
   remote.api.openConnection(conn);
-  await w3aSettle(30);
   const grid = remote.elementById("connection-grid");
+  await w3aUntil("the local paint", () => grid.children.length > 0);
   assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:329865"]);
   const arrival = grid.children[0];
   const arrivalButton = arrival.children[0];
   arrivalButton.focus();
   const body = remote.elementById("connection-sheet").querySelector(".sheet-body");
   body.scrollTop = 240;
-  await w3aSettle(100);
+  releaseFull();
+  await w3aUntil("the canonical reorder", () => grid.children.length > 1);
   assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:693134", "movie:329865", "movie:335984"]);
   assert.equal(grid.children[1], arrival, "the painted Arrival tile is moved, not rebuilt");
   assert.equal(body.scrollTop, 240);
@@ -2371,7 +2383,8 @@ test("a work connection can be 'more like' a title: similar_to and kind work loa
     dom: true,
     fetchImpl: (url) => {
       calls.push(String(url));
-      return w3aJsonReply({ items: [{ id: "movie:438631", kind: "movie", title: "Dune" }], summary: "1 film" });
+      const summary = String(url).includes("local=1") ? null : "1 film";
+      return w3aJsonReply({ items: [{ id: "movie:438631", kind: "movie", title: "Dune" }], summary });
     },
   });
   const similar = { role: "similar_to", kind: "work", id: "movie:693134", name: "Dune: Part Two", titles: 8 };
@@ -2380,7 +2393,7 @@ test("a work connection can be 'more like' a title: similar_to and kind work loa
   assert.equal(more.kind, "work");
   assert.equal(more.caption, "MORE LIKE");
   remote.api.openConnection(more, { strip: [villeneuve, more], origin: DUNE_ORIGIN });
-  await w3aSettle();
+  await w3aUntil("the full wall", () => remote.elementById("connection-summary").textContent === "1 film");
   assert.equal(calls[0], "/api/v1/connections/work/movie%3A693134?role=similar_to&local=1");
   assert.equal(remote.elementById("connection-heading").textContent, "More like Dune: Part Two");
   assert.equal(remote.elementById("connection-grid").getAttribute("aria-label"), "Titles similar to Dune: Part Two");
@@ -2396,16 +2409,17 @@ test("a Connection Sheet poster opens Title Detail, and its crew chip hops back 
   const remote = loadRemoteHelpers({ dom: true, fetchImpl: (url) => { calls.push(String(url)); return wallFetch(url); } });
   const [conn] = plain(remote.api.connectionChips([VILLENEUVE]));
   remote.api.openConnection(conn);
-  await w3aSettle(40);
   const wallSheet = remote.elementById("connection-sheet");
   const titleSheet = remote.elementById("title-sheet");
   const grid = remote.elementById("connection-grid");
+  await w3aUntil("the canonical wall", () => grid.children.length === 3);
   const blade = grid.children.find((li) => li.dataset.id === "movie:335984");
   blade.children[0].dispatch("click");
   // Detail, not playback: the living room keeps playing.
   assert.equal(titleSheet.open, true);
   assert.equal(wallSheet.open, true);
-  await w3aSettle(40);
+  await w3aUntil("the title's crew chips", () => remote.elementById("title-connections").children.length > 0);
+  await settle();
   assert.ok(calls.includes("/api/v1/media/movie%3A335984"), calls.join("\n"));
   assert.ok(!(remote.socket?.sent ?? []).some((m) => /play/.test(m?.type ?? m?.cmd ?? "")));
   // Title → Connection: the wall beneath comes forward with the new node.

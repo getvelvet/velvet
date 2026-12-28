@@ -412,7 +412,7 @@ jobs:
     name: Rust macOS (${{ inputs.tier || 'tier1' }})
     needs: [plan]
     if: needs.plan.outputs.run_macos == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
