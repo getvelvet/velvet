@@ -144,6 +144,84 @@ test("Home during a trial's prepare: nothing plays behind the other app, and it 
   clean(t);
 });
 
+// AVPlay keeps an operation that never answers for 40 s. Neither limit of 25 s may count the wait
+// of a source that cannot open before that.
+const back = t => {
+  assert.deepEqual(t.plays.map(p => p.stream_id), [A.id, B.id, A.id]);
+  assert.deepEqual([source(t), t.avplay.state, t.state.rollback.state], [A.id + ".mkv", "PLAYING", "idle"]);
+  assert.equal(t.player.active, true);
+  clean(t);
+};
+
+test("a hung prepare, Home and back: the way back outlasts AVPlay's new 40 s", async () => {
+  const t = shell();
+  t.bindInput();
+  await t.playA();
+  t.avplay.media.prepare = "hang";
+  await t.pick(B);
+  await t.run(15_000);
+  await t.hide(true);
+  await t.run(10_000);
+  await t.hide(false);
+  t.avplay.media.prepare = "ok";
+  t.key(415);
+  await t.run(12_000);
+  assert.equal(t.plays.length, 3, "B's own time ran on after Home");
+  assert.deepEqual([t.video.held, t.state.rollback.state], [true, "reverting"]);
+  await t.run(26_500);
+  assert.deepEqual([t.video.held, t.state.rollback.state], [true, "reverting"], "still waiting, and not given up");
+  await t.run(10_000);
+  back(t);
+});
+
+test("a source picked while the last one's seek hangs is not blamed for the wait", async () => {
+  const t = shell();
+  await t.playA();
+  t.avplay.media.seek = "hang";
+  t.player.seekTo(600);
+  await t.run(10_000);
+  t.avplay.media.seek = "ok";
+  await t.pick(B);
+  await t.run(28_000);
+  assert.deepEqual([t.video.held, t.state.rollback.state], [true, "starting"]);
+  await t.run(15_000);
+  assert.deepEqual(t.plays.map(p => p.stream_id), [A.id, B.id]);
+  assert.deepEqual(t.outcomes, []);
+  assert.deepEqual([source(t), t.avplay.state, t.state.rollback.state], [B.id + ".mkv", "PLAYING", "idle"]);
+  clean(t);
+
+  // Once it can open, its own 25 s count as ever.
+  const u = shell();
+  await u.playA();
+  u.avplay.media.seek = "hang";
+  u.player.seekTo(600);
+  await u.run(10_000);
+  Object.assign(u.avplay.media, { seek: "ok", prepare: "hang" });
+  await u.pick(B);
+  await u.run(31_000);
+  assert.equal(source(u), B.id + ".mkv");
+  u.avplay.media.prepare = "ok";
+  await u.run(70_000);
+  assert.deepEqual(u.outcomes, ["pb-2:network_error"]);
+  back(u);
+});
+
+test("a slow prepare and then a hung seek: the previous source still gets its turn", async () => {
+  const t = shell();
+  await t.playA();
+  t.player.seekTo(600);
+  await t.run(2000);
+  Object.assign(t.avplay.media, { opMs: 12_000, seek: "hang" });
+  await t.pick(B);
+  await t.run(20_000);
+  assert.equal(t.avplay.pending.kind, "seekTo");
+  Object.assign(t.avplay.media, { opMs: 400, seek: "ok" });
+  await t.run(31_000);
+  assert.deepEqual([t.video.held, t.state.rollback.state], [true, "reverting"], "past 25 s of waiting");
+  await t.run(10_000);
+  back(t);
+});
+
 // ---------------- #102: outages ----------------
 
 test("an outage holds the title without AVPlay, through Home too, and resumes it on a new link", async () => {

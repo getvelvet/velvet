@@ -10,8 +10,8 @@
 
   var TICK_MS = 250;
   // An operation this old will never answer, so its source is given up and closed. That is longer
-  // than the 25 s the shell gives a manual switch, which decides about its own trial first, and
-  // leaves the source it goes back to enough of its own 25 s.
+  // than the 25 s the shell gives a manual switch, which decides about its own trial first. For
+  // the source that waits behind it, `held` stops that clock.
   var ANSWER_MS = 40000;
   // How soon to close after AVPlay reported an error but left an operation pending, and how often
   // to ask again when it refuses to close.
@@ -109,6 +109,8 @@
     // The viewer's wish. True play may lag behind it, and a source stuck in prepare must still
     // count as one that should be advancing.
     paused: { get: function () { return !this._wantPlay; } },
+    // Not on a media element: an earlier source still has AVPlay, so this one cannot even open.
+    held: { get: function () { return !!this._op && this._stale; } },
     currentTime: {
       // While seeking, where it is going: the next relative seek adds to that.
       get: function () {
@@ -142,9 +144,12 @@
     this._buffering = false;
     this._tracksRead = false;
     this._trackTries = 0;
+    this._sawAudioOnly = false;
     this._audioApplied = -1;
-    // What AVPlay plays when nobody picks, also after a restore.
+    // What AVPlay chose by itself: the best guess after a restore, until it says.
     this._audioDefault = -1;
+    // Restored, and AVPlay has yet to say which track it came back with.
+    this._audioUnsure = false;
   };
 
   AvplayVideo.prototype._resetMedia = function () {
@@ -399,7 +404,10 @@
       if (this._playing) this._startTicking();
       // It may come back with its own defaults. _pump() sets the picture and the language again.
       this._fitApplied = "";
+      // What was heard before is what to go back to, whoever chose it.
+      if (this._audioPick < 0) this._audioPick = this._audioApplied;
       this._audioApplied = this._audioDefault;
+      this._audioUnsure = true;
       try { this._av.setSilentSubtitle(true); } catch (_) {}
       // The end of a wait from before may never be reported.
       if (this._buffering) {
@@ -520,16 +528,20 @@
         this._stale = true;
         this._pump();
       }),
-      onerror: live(function (type) {
+      // Not only while live: a source nobody wants any more may still hold AVPlay.
+      onerror: function (type) {
         // The seek's own callback decides about that one.
-        if (/SEEK_FAILED/.test(String(type))) return;
-        // Suspended, or being restored, it is the link that lapsed. AVPlay may say so here before
-        // the restore's own callback does.
-        if (this._suspended) this._fail(2, true);
-        else this._fail(errorCode(type, this._proved));
-        // The callback of whatever is pending normally follows. It must not hold up the next source.
-        if (this._op) this._watch(RELEASE_MS);
-      })
+        if (life !== self._life || /SEEK_FAILED/.test(String(type))) return;
+        if (gen === self._gen && !self._failed && !self.ended) {
+          // Suspended, or being restored, it is the link that lapsed. AVPlay may say so here before
+          // the restore's own callback does.
+          if (self._suspended) self._fail(2, true);
+          else self._fail(errorCode(type, self._proved));
+        }
+        // The callback of whatever is pending normally follows. It must not hold up the next
+        // source, and saying it again must not buy it more time.
+        if (self._op && self._op.waitMs > RELEASE_MS) self._watch(RELEASE_MS);
+      }
     };
   };
 
@@ -581,7 +593,6 @@
   // AVPlay lists tracks only once it plays. Fails a source that has sound but no picture.
   AvplayVideo.prototype._readTracks = function () {
     var found = [];
-    var current = -1;
     try { found = this._av.getTotalTrackInfo() || []; } catch (_) {}
     var size = null;
     var audio = [];
@@ -595,26 +606,32 @@
       }
     }
     if (!size) {
+      // The last list may be empty again. What an earlier one showed still counts.
+      if (audio.length) this._sawAudioOnly = true;
       if (++this._trackTries < TRACK_TRIES) return;
-      if (audio.length) return this._fail(3);
+      if (this._sawAudioOnly) return this._fail(3);
       // Nothing but a clock to go by: call it the plain 16:9 picture it most likely is.
       size = { width: 1920, height: 1080 };
     }
-    try {
-      (this._av.getCurrentStreamInfo() || []).forEach(function (stream) {
-        if (stream.type === "AUDIO") current = Number(stream.index);
-      });
-    } catch (_) {}
     this._tracksRead = true;
     this._size = size;
     this.audioTracks.length = 0;
-    if (audio.length) this._audioDefault = 0;
-    for (var j = 0; j < audio.length; j++) {
-      this.audioTracks.push(this._audioTrack(j, audio[j]));
-      if (audio[j].native === current) this._audioDefault = j;
-    }
-    this._audioApplied = this._audioDefault;
+    for (var j = 0; j < audio.length; j++) this.audioTracks.push(this._audioTrack(j, audio[j]));
+    if (audio.length) this._audioApplied = this._audioDefault = Math.max(0, this._activeAudio());
     this._applyAudio();
+  };
+
+  // The position of the track AVPlay says it plays, or -1 while it does not say.
+  AvplayVideo.prototype._activeAudio = function () {
+    var tracks = this.audioTracks;
+    var active = -1;
+    try {
+      (this._av.getCurrentStreamInfo() || []).forEach(function (stream) {
+        if (!stream || stream.type !== "AUDIO") return;
+        for (var i = 0; i < tracks.length; i++) if (tracks[i].native === Number(stream.index)) active = i;
+      });
+    } catch (_) {}
+    return active;
   };
 
   AvplayVideo.prototype._audioTrack = function (position, info) {
@@ -642,9 +659,17 @@
     var tracks = this.audioTracks;
     var pick = this._audioPick;
     if (!this._playing || !this._tracksRead || !tracks.length) return;
+    if (this._audioUnsure) {
+      // Until it says, this asks again on every tick.
+      var active = this._activeAudio();
+      if (active >= 0) {
+        this._audioApplied = active;
+        this._audioUnsure = false;
+      }
+    }
     if (pick >= 0 && pick !== this._audioApplied && !(tracks[pick] && this._selectTrack(pick))) {
-      // Whatever plays, plays on; the track menu shows it again.
-      this._audioPick = -1;
+      // Whatever plays, plays on, also after Home; the track menu shows it again.
+      this._audioPick = this._audioApplied;
       this._later(function () { this.audioTracks._fire("addtrack"); });
     }
     if (tracks[this._audioApplied].decodable) return;
@@ -661,6 +686,7 @@
     try {
       this._av.setSelectTrack("AUDIO", track.native);
       this._audioApplied = position;
+      this._audioUnsure = false;
       track.refused = false;
     } catch (_) {
       track.refused = true;

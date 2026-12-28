@@ -49,10 +49,10 @@ The same files give the same unsigned `.wgt`, byte for byte, on any machine.
 
 AVPlay allows no other call while a prepare, seek or restore is pending, and it says "playing" before there is a picture. `avplay-video.js` keeps those rules in one place:
 
-- Callers only change what is wanted. `_pump()` alone talks to AVPlay, one operation at a time, and waits for a pending one even to close it. One that has not answered after 40 seconds is given up. The next source opens only once AVPlay has really closed the last one.
+- Callers only change what is wanted. `_pump()` alone talks to AVPlay, one operation at a time, and waits for a pending one even to close it. One that has not answered after 40 seconds is given up. The next source opens only once AVPlay has really closed the last one. While it waits, `held` is true and the shell's 25-second limit for a switch, or for going back, stands still.
 - `playing` fires once the clock really moves. The automatic return to the previous source depends on that.
 - Before that, it checks the sound. Samsung TVs play neither DTS nor TrueHD and would go on in silence, so it switches to a track that can be heard, or reports a decode error so the next source gets its turn. A source with sound but no picture ends the same way. A film without sound, or without track details, is left alone.
-- Home suspends playback. It comes back paused. If the link has lapsed meanwhile, Play fetches a new one.
+- Home suspends playback. It comes back paused, with the sound track that was playing before. If the link has lapsed meanwhile, Play fetches a new one.
 
 ## Known limits
 

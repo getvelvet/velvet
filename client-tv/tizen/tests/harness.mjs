@@ -77,7 +77,9 @@ export class StrictAvplay {
       durationMs: 7_200_000, tracks: [VIDEO, audio(1, "eng"), audio(2, "jpn")], current: 1,
       prepare: "ok", seek: "ok", restore: "ok", opMs: 400, restoresTo: null, cropped: false, stalled: false,
       // Raw indexes setSelectTrack refuses, and how many track lists come without the picture.
-      refuses: [], videoAfter: 0, ...media,
+      // `trackLists` scripts the first lists one by one; `restoredCurrent` is the track a restore
+      // comes back with, and `mute` how many times AVPlay does not say which one plays.
+      refuses: [], videoAfter: 0, trackLists: [], restoredCurrent: null, mute: 0, ...media,
     };
     this.state = "NONE";
     this.suspendedFrom = null;
@@ -149,8 +151,8 @@ export class StrictAvplay {
   getCurrentTime() { this._call("getCurrentTime", ANY); return Math.round(this.pos); }
   getDuration() { this._call("getDuration", ANY); return this.media.durationMs; }
   getState() { this._call("getState", ANY); return this.suspendedFrom ? "NONE" : this.state; }
-  getTotalTrackInfo() { this._call("getTotalTrackInfo", LIVE); return this.media.videoAfter-- > 0 ? this.tracks.filter(t => t.type !== "VIDEO") : this.tracks; }
-  getCurrentStreamInfo() { this._call("getCurrentStreamInfo", ["READY", ...LIVE]); return this.tracks.filter(t => t.type === "VIDEO" || t.index === this.selected); }
+  getTotalTrackInfo() { this._call("getTotalTrackInfo", LIVE); if (this.media.trackLists.length) return this.media.trackLists.shift(); return this.media.videoAfter-- > 0 ? this.tracks.filter(t => t.type !== "VIDEO") : this.tracks; }
+  getCurrentStreamInfo() { this._call("getCurrentStreamInfo", ["READY", ...LIVE]); if (this.media.mute > 0) { this.media.mute -= 1; return []; } return this.tracks.filter(t => t.type === "VIDEO" || t.index === this.selected); }
   setSelectTrack(type, index) {
     this._call("setSelectTrack", ["PLAYING"], type, index);
     if (this.media.refuses.includes(index)) throw new Error("PLAYER_ERROR_INVALID_OPERATION");
@@ -166,7 +168,7 @@ export class StrictAvplay {
       // Samsung does not say what else survives. Assume nothing does.
       this.displayMethod = null;
       this.silentSubtitle = false;
-      this.selected = this.media.current;
+      this.selected = this.media.restoredCurrent ?? this.media.current;
     });
   }
   /** Time passes for whatever plays. */

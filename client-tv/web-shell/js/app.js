@@ -2520,9 +2520,11 @@
     if (!video) return;
     // A failed or held picture is still on screen, but it is not playback.
     var attached = player.active && !player.detached && !video.error && !state.recoveryHold;
+    // On Tizen a source can wait for AVPlay to let go of the one before it (`held`). That is no
+    // fault of its own, so neither a trial nor a way back runs out meanwhile.
     var effect = state.rollback.tick(Date.now(), (isFinite(video.currentTime) ? video.currentTime : 0) * 1000,
       attached && video.videoWidth > 0 && video.readyState >= 2,
-      attached && !player.yielded && !video.paused && !document.hidden);
+      attached && !player.yielded && !video.paused && !video.held && !document.hidden);
     if (effect === "restored") showToast(SourceRollback.NOTICES[state.rollback.reason]);
     else if (effect === "failed") revertFailed(false);
     else if (effect === "check_outage") {
