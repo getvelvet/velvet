@@ -182,7 +182,7 @@
     lanUp: null,
     recoveryHold: null,
     lastLaunchOpts: null,
-    code4RetriedForGen: Object.create(null),
+    code4RetriedKey: "",
     lastHomeRaw: "",
     radarHomeStale: false,
     wrestlingEnabled: false,
@@ -685,7 +685,9 @@
     var currentLaunch = state.lastLaunchOpts;
     if (!currentLaunch) return false;
     var existing = state.recoveryHold;
-    var sinceMs = existing ? existing.sinceMs : Date.now();
+    var sinceMs = (info && typeof info.sinceMs === "number")
+      ? info.sinceMs
+      : (existing ? existing.sinceMs : Date.now());
     if (existing && existing.timer) clearTimeout(existing.timer);
     var pos = (info && info.pos > 0) ? info.pos : (existing ? existing.pos : (currentLaunch.startSecs || 0));
     var playbackId = (info && info.playbackId) || (existing && existing.playbackId) || (state.player && state.player.playbackId) || "";
@@ -699,22 +701,42 @@
       sinceMs: sinceMs,
       delayMs: existing ? Math.min(5000, Math.max(2000, existing.delayMs || 2000)) : 2000,
       probeInFlight: false,
+      paused: !!(existing && existing.paused),
+      expired: false,
       timer: 0
     };
     state.recoveryHold = hold;
+    if (Date.now() - hold.sinceMs >= 600000) {
+      expireRecoveryHold(hold);
+      return true;
+    }
+    if (hold.paused) {
+      showToast("Paused — press Play to resume when reconnected.", true);
+      return true;
+    }
     showToast(holdCopyForLayer(layer), true);
     scheduleRecoveryCheck(hold);
     return true;
   }
 
-  function scheduleRecoveryCheck(hold) {
+  function expireRecoveryHold(hold) {
     if (!hold || state.recoveryHold !== hold) return;
+    if (hold.timer) {
+      clearTimeout(hold.timer);
+      hold.timer = 0;
+    }
+    hold.expired = true;
+    hold.paused = false;
+    showToast("Press Play to pick up at " + formatHoldTime(hold.pos), true);
+  }
+
+  function scheduleRecoveryCheck(hold) {
+    if (!hold || state.recoveryHold !== hold || hold.paused || hold.expired) return;
     if (hold.timer) clearTimeout(hold.timer);
     var elapsed = Date.now() - hold.sinceMs;
     if (elapsed >= 600000) {
-      // 10-minute auto-resume cap so a movie never starts in an empty room later.
-      clearRecoveryHold();
-      showToast("Press Play to pick up at " + formatHoldTime(hold.pos), true);
+      // 10-minute auto-resume cap: keep the hold so explicit Play can still resume it.
+      expireRecoveryHold(hold);
       return;
     }
     hold.timer = setTimeout(function () {
@@ -725,14 +747,14 @@
   }
 
   function runRecoveryCheck(hold) {
-    if (!hold || state.recoveryHold !== hold || hold.probeInFlight) return;
-    if (hold.gen !== state.playGen || !state.brain || hold.viewer !== state.brain.viewer) {
+    if (!hold || state.recoveryHold !== hold || hold.probeInFlight || hold.paused || hold.expired) return;
+    if (hold.gen !== state.playGen || !state.brain || hold.viewer !== state.brain.viewer ||
+        (state.player && state.player.yielded)) {
       clearRecoveryHold();
       return;
     }
     if (Date.now() - hold.sinceMs >= 600000) {
-      clearRecoveryHold();
-      showToast("Press Play to pick up at " + formatHoldTime(hold.pos), true);
+      expireRecoveryHold(hold);
       return;
     }
     if (state.lanUp === false) {
@@ -742,9 +764,18 @@
       return;
     }
     hold.probeInFlight = true;
-    state.brain.probeHealth(state.brain.baseUrl, 2500).then(function (res) {
+    state.brain.probeHealth(state.brain.baseUrl, 2500, true).then(function (res) {
       hold.probeInFlight = false;
-      if (state.recoveryHold !== hold) return;
+      if (state.recoveryHold !== hold || hold.paused || hold.expired) return;
+      if (hold.gen !== state.playGen || !state.brain || hold.viewer !== state.brain.viewer ||
+          (state.player && state.player.yielded)) {
+        clearRecoveryHold();
+        return;
+      }
+      if (Date.now() - hold.sinceMs >= 600000) {
+        expireRecoveryHold(hold);
+        return;
+      }
       var wanDown = !!(res && res.info && res.info.wan === "offline");
       var route = state.player ? state.player.streamRoute : "unknown";
       if (wanDown && route !== "local" && route !== "unknown") {
@@ -753,21 +784,26 @@
         scheduleRecoveryCheck(hold);
         return;
       }
-      // Connectivity restored: resume the exact same candidate at the held timestamp
-      // with expected_playback_id so we yield if another screen took over.
+      // Connectivity restored: keep hold intact until launch succeeds so failed retries
+      // never reset sinceMs, and pass expected_playback_id to honor handoff fencing.
       var resumeOpts = {};
       var keys = Object.keys(hold.launchOpts);
       for (var i = 0; i < keys.length; i++) resumeOpts[keys[i]] = hold.launchOpts[keys[i]];
-      resumeOpts.gen = state.playGen;
+      resumeOpts.gen = hold.gen;
       resumeOpts.startSecs = hold.pos;
       resumeOpts.isFallback = true;
       resumeOpts.isRecovery = true;
+      resumeOpts.sinceMs = hold.sinceMs;
+      resumeOpts.recoveryHold = hold;
       resumeOpts.expectedPlaybackId = hold.playbackId || undefined;
-      clearRecoveryHold();
       launchStreamCandidate(resumeOpts);
     }, function () {
       hold.probeInFlight = false;
-      if (state.recoveryHold !== hold) return;
+      if (state.recoveryHold !== hold || hold.paused || hold.expired) return;
+      if (hold.gen !== state.playGen || !state.brain || hold.viewer !== state.brain.viewer) {
+        clearRecoveryHold();
+        return;
+      }
       hold.layer = state.lanUp === false ? "A" : "B";
       showToast(holdCopyForLayer(hold.layer), true);
       scheduleRecoveryCheck(hold);
@@ -777,6 +813,10 @@
   function diagnoseAndHandlePlaybackError(info) {
     var code = info && info.code ? info.code : 0;
     if (code === 1) return true; // aborted
+    // Strictly never interrupt buffered playback if video still has playable buffer and no fatal error.
+    if (info && info.bufferedAhead > 1.5 && state.player && state.player.video && !state.player.video.error) {
+      return true;
+    }
     if (code === 3) {
       // Confirmed decode error: report and fall back immediately.
       if (state.player) state.player.reportOutcome("decoder_error");
@@ -793,8 +833,9 @@
     var errGen = state.playGen;
     var errViewer = state.brain.viewer;
     showToast("Reconnecting\u2026", true);
-    state.brain.probeHealth(state.brain.baseUrl, 2500).then(function (res) {
-      if (errGen !== state.playGen || !state.brain || errViewer !== state.brain.viewer) return;
+    state.brain.probeHealth(state.brain.baseUrl, 2500, true).then(function (res) {
+      if (errGen !== state.playGen || !state.brain || errViewer !== state.brain.viewer ||
+          (state.player && state.player.yielded)) return;
       var wanDown = !!(res && res.info && res.info.wan === "offline");
       var route = (info && info.streamRoute) || (state.player && state.player.streamRoute) || "unknown";
       if (wanDown && route !== "local" && route !== "unknown") {
@@ -802,9 +843,12 @@
         return;
       }
       // Brain and WAN are healthy: genuine source failure (State D).
-      // For code 4, retry the same source once before ever recording decoder_error.
-      if (code === 4 && state.lastLaunchOpts && !state.code4RetriedForGen[errGen]) {
-        state.code4RetriedForGen[errGen] = true;
+      // For code 4, retry the same candidate once before ever recording decoder_error.
+      var candKey = errGen + ":" + (state.lastLaunchOpts
+        ? ((state.lastLaunchOpts.candidate && state.lastLaunchOpts.candidate.id) || state.lastLaunchOpts.streamId || "")
+        : "");
+      if (code === 4 && state.lastLaunchOpts && state.code4RetriedKey !== candKey) {
+        state.code4RetriedKey = candKey;
         var retryOpts = {};
         var ks = Object.keys(state.lastLaunchOpts);
         for (var i = 0; i < ks.length; i++) retryOpts[ks[i]] = state.lastLaunchOpts[ks[i]];
@@ -846,7 +890,33 @@
     return { startSecs: startFromBeginning ? 0 : resumable, hadBookmark: resumable > 0 };
   }
 
+  function pauseRecoveryHold() {
+    var hold = state.recoveryHold;
+    if (!hold) return false;
+    if (hold.timer) {
+      clearTimeout(hold.timer);
+      hold.timer = 0;
+    }
+    hold.paused = true;
+    showToast("Paused — press Play to resume when reconnected.", true);
+    return true;
+  }
+
   function playOrReclaim(toggle) {
+    var hold = state.recoveryHold;
+    if (hold) {
+      if (toggle && !hold.paused && !hold.expired) {
+        pauseRecoveryHold();
+        return;
+      }
+      hold.sinceMs = Date.now();
+      hold.expired = false;
+      hold.paused = false;
+      hold.delayMs = 2000;
+      showToast(holdCopyForLayer(hold.layer), true);
+      runRecoveryCheck(hold);
+      return;
+    }
     var player = state.player;
     if (!player.active || !player.yielded) return toggle ? player.togglePause() : player.play();
     if (player.viewer !== state.brain.viewer) return;
@@ -2049,6 +2119,8 @@
   }
 
   function startMediaPlayback(cmd) {
+    clearRecoveryHold();
+    state.code4RetriedKey = "";
     var gen = ++state.playGen;
     state.automaticGen = cmd.stream_id ? null : gen;
     var token = beginStreamResolve(state, cmd);
@@ -2137,6 +2209,8 @@
       return;
     }
     var gen = ++state.playGen;
+    clearRecoveryHold();
+    state.code4RetriedKey = "";
     state.activeResolveGen += 1;
     state.activeRequestId = null;
     var src = picked.src;
@@ -2195,6 +2269,13 @@
     var viewer = brain.viewer;
     var gen = opts.gen || state.playGen;
     function stillWanted() {
+      if (opts.isRecovery) {
+        var activeHold = opts.recoveryHold;
+        if (activeHold && (state.recoveryHold !== activeHold || activeHold.paused || activeHold.expired)) {
+          return false;
+        }
+        return gen === state.playGen && viewer === brain.viewer && !(state.player && state.player.yielded);
+      }
       return currentStart(gen, opts.manualChoice) && viewer === brain.viewer &&
         !(opts.isFallback && state.player.yielded);
     }
@@ -2270,6 +2351,7 @@
           isFallback: !!opts.isFallback
         }).then(function () {
           if (gen !== state.playGen || viewer !== brain.viewer) return;
+          if (opts.isRecovery) clearRecoveryHold();
           state.automaticGen = null;
           loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, playbackId, opts.partId);
           pushWsDeviceState();
@@ -2299,7 +2381,11 @@
         }
         if (opts.isRecovery && err && (!err.status || err.code === "BRAIN_NO_INTERNET")) {
           var recLayer = state.lanUp === false ? "A" : (err.code === "BRAIN_NO_INTERNET" ? "C" : "B");
-          enterRecoveryHold(recLayer, { pos: opts.startSecs || 0, playbackId: opts.expectedPlaybackId || "" });
+          enterRecoveryHold(recLayer, {
+            pos: opts.startSecs || 0,
+            playbackId: opts.expectedPlaybackId || "",
+            sinceMs: opts.sinceMs
+          });
           return;
         }
         if (cand && cand.season_pin) {
@@ -5754,7 +5840,7 @@
     } else if (kind === "playback_control") {
       var act = ev.action || "";
       if (act === "play") playOrReclaim(false);
-      else if (act === "pause") state.player.pause();
+      else if (act === "pause") { if (!pauseRecoveryHold()) state.player.pause(); }
       else if (act === "toggle") playOrReclaim(true);
       else if (act === "stop") executeCommand({ cmd: "stop" });
       else if (act === "seek") {
@@ -5813,6 +5899,7 @@
         player.setYielded(false);
         player.playheadEpoch = ev.epoch || player.playheadEpoch;
       } else if (shouldYieldPlayhead(ev, myId, player)) {
+        clearRecoveryHold();
         player.playheadEpoch = ev.epoch || player.playheadEpoch;
         player.setYielded(true);
         if (typeof ev.position_secs === "number" && isFinite(ev.position_secs) && ev.position_secs >= 0) {

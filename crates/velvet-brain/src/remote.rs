@@ -624,7 +624,7 @@ impl RemoteHub {
         profile: DeviceProfile,
         mode: DeviceReplaceMode,
     ) -> bool {
-        let displaced_ctl = {
+        let displaced_entry = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !valid_device_profile(&profile)
                 || !inner.can_claim_device_with_mode(connection_id, &profile.device_id, mode)
@@ -636,8 +636,7 @@ impl RemoteHub {
                 .get(&profile.device_id)
                 .and_then(|d| d.connection_id)
                 .filter(|&old| old != connection_id)
-                .and_then(|old| inner.connections.remove(&old))
-                .map(|old_entry| old_entry.ctl);
+                .and_then(|old| inner.connections.remove(&old));
             let connection = inner.connections.get_mut(&connection_id).unwrap();
             connection
                 .device_id
@@ -654,8 +653,11 @@ impl RemoteHub {
             entry.connection_id = Some(connection_id);
             displaced
         };
-        if let Some(old_ctl) = displaced_ctl {
-            old_ctl.request_end(WsEnd::Replaced);
+        if let Some(old_entry) = displaced_entry {
+            // Signal Replaced BEFORE dropping old_entry.tx so the writer never races
+            // with channel closure (WriterGone) and always emits close code 4001.
+            old_entry.ctl.request_end(WsEnd::Replaced);
+            drop(old_entry);
         }
         self.broadcast_device_list();
         true

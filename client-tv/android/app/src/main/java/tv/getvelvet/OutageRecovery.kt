@@ -55,8 +55,29 @@ object OutageRecovery {
         }
     }
 
-    fun needsFreshPlay(httpStatus: Int?, isBrainOrigin: Boolean, brainUrlChanged: Boolean): Boolean =
-        brainUrlChanged || (isBrainOrigin && httpStatus in setOf(401, 403, 404, 410))
+    /**
+     * True when a Brain-origin 401/403/404/410 should try one fenced `/streams/play` re-mint
+     * (e.g. Brain restarted and rotated in-memory LAN/local/adapter ticket keys) before falling
+     * back as a source failure. Capped at one attempt per session via [alreadyRetried].
+     */
+    fun shouldReauthorizeBrainUrl(
+        httpStatus: Int?,
+        isBrainOrigin: Boolean,
+        hasCandidate: Boolean,
+        alreadyRetried: Boolean,
+    ): Boolean = isBrainOrigin && hasCandidate && !alreadyRetried && httpStatus in setOf(401, 403, 404, 410)
+
+    /**
+     * Whenever we have a candidate, always fence automatic recovery through `/streams/play` with
+     * `expected_playback_id` so we honor cross-device handoff (409 SUPERSEDED) and survive Brain
+     * restarts at the same IP. Only fall back to in-place `prepare()` for candidate-less streams.
+     */
+    fun needsFreshPlay(
+        hasCandidate: Boolean,
+        httpStatus: Int?,
+        isBrainOrigin: Boolean,
+        brainUrlChanged: Boolean,
+    ): Boolean = hasCandidate || brainUrlChanged || (isBrainOrigin && httpStatus in setOf(401, 403, 404, 410))
 
     fun formatClock(positionSecs: Double): String {
         val total = positionSecs.toLong().coerceAtLeast(0L)

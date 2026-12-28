@@ -258,12 +258,13 @@ class MainActivity :
     private var autoPlayProtectedSkipOffsetSecs = 0.0
     private var autoPlayFallbackGen = -1
     private var activeCandidate: JSONObject? = null
+    private var recoveryReauthSessionKey: String? = null
 
     private data class RecoveryHoldState(
         val generation: Int,
         val session: VelvetPlaybackController.Session,
         val candidate: JSONObject?,
-        val startedAtMs: Long,
+        var startedAtMs: Long,
         var cause: OutageCause,
         val errorCode: Int,
         val errorCodeName: String,
@@ -2168,7 +2169,7 @@ class MainActivity :
                         clearRecoveryHold(hideNoticeIfShowing = true)
                         stopEverything()
                     }
-                    DpadAction.PLAY_PAUSE -> toggleOrReclaim()
+                    DpadAction.PLAY_PAUSE, DpadAction.SELECT -> toggleOrReclaim()
                     else -> Unit
                 }
                 return
@@ -2273,6 +2274,7 @@ class MainActivity :
     private fun stopEverything() {
         clearRecoveryHold(hideNoticeIfShowing = true)
         activeCandidate = null
+        recoveryReauthSessionKey = null
         playbackSessionId = ""
         fallbackSeek.reset()
         cancelForStop()
@@ -3202,6 +3204,7 @@ class MainActivity :
         val (season, episode) = ProgressReports.wireUnit(context)
         val ids = listOf(context.mediaId, context.effectiveWireMediaId)
         if (!Playheads.shouldYield(moved, profile.deviceId, ids, season, episode, session.brainPlaybackId)) return
+        clearRecoveryHold()
         yieldPlayback(session, context, moved.positionSecs, moved.ownerName, snapshot.durationSecs)
         if (!snapshot.paused) playback.pause()
         showNotice("Playing on ${moved.ownerName} now")
@@ -3312,7 +3315,10 @@ class MainActivity :
     private fun playOrReclaim() {
         val hold = activeRecoveryHold
         if (hold != null) {
+            hold.startedAtMs = SystemClock.elapsedRealtime()
             hold.autoResumeExpired = false
+            main.removeCallbacks(recoveryCapRunnable)
+            main.postDelayed(recoveryCapRunnable, OutageRecovery.MAX_AUTO_RESUME_MS)
             playback.setRecoveryPlayWhenReady(true)
             showNotice(OutageRecovery.holdNotice(hold.cause), persist = true)
             attemptRecoveryResume()
@@ -5042,7 +5048,7 @@ class MainActivity :
                 lease?.release(brain::releasePlaybackLease)
                 val error = result.exceptionOrNull()
                 val brainError = error as? BrainHttpFailure
-                if (brainError == null && !brain.isVerified) {
+                if (brainError == null && error is java.io.IOException) {
                     finishPendingPlay()
                     closeResumePromptOverlay()
                     releaseHeldFallbackPlayback()
@@ -5111,6 +5117,7 @@ class MainActivity :
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
     ): Boolean {
         clearRecoveryHold()
+        recoveryReauthSessionKey = null
         session.viewer = brain.viewer
         val wasPlaying = playback.mode == VelvetPlaybackController.Mode.MEDIA
         if (!resumed || !startOrAdopt(session, startAtSecs)) {
@@ -6352,6 +6359,7 @@ class MainActivity :
         if (!owns(session)) return
         clearRecoveryHold()
         activeCandidate = null
+        recoveryReauthSessionKey = null
         discardStage()
         session.lease?.release(brain::releasePlaybackLease)
         // The engine drops its geometry when playback stops; keep the sticky copy in step.
@@ -6582,7 +6590,7 @@ class MainActivity :
             scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
             return true
         }
-        brain.probeHealth(brainUrl) { reply ->
+        brain.probeHealth(brainUrl, checkWan = true) { reply ->
             if (gen != recoveryHoldGen || activeRecoveryHold !== hold) return@probeHealth
             val cause = OutageRecovery.classify(
                 tvLanConnected = tvLanConnected || info.httpStatus != null,
@@ -6591,6 +6599,20 @@ class MainActivity :
                 streamRoute = info.session.streamRoute,
             )
             if (cause == OutageCause.SOURCE_FAILED) {
+                val reauthKey = info.session.brainPlaybackId?.takeIf { it.isNotBlank() } ?: info.session.url
+                if (OutageRecovery.shouldReauthorizeBrainUrl(
+                        httpStatus = info.httpStatus,
+                        isBrainOrigin = info.isBrainOrigin,
+                        hasCandidate = hold.candidate != null && info.session.context != null,
+                        alreadyRetried = recoveryReauthSessionKey == reauthKey,
+                    )
+                ) {
+                    recoveryReauthSessionKey = reauthKey
+                    hold.cause = OutageCause.BRAIN_UNREACHABLE
+                    showNotice("Reconnecting to Velvet Brain…", persist = true)
+                    attemptRecoveryResume()
+                    return@probeHealth
+                }
                 clearRecoveryHold()
                 playback.releaseRecoveryHoldForFallback(
                     info.session, info.errorCodeName, info.errorCode, info.describedError,
@@ -6644,8 +6666,10 @@ class MainActivity :
             return
         }
         val gen = hold.generation
-        brain.probeHealth(brainUrl) { reply ->
-            if (gen != recoveryHoldGen || activeRecoveryHold !== hold || hold.resuming || hold.autoResumeExpired) {
+        brain.probeHealth(brainUrl, checkWan = true) { reply ->
+            if (gen != recoveryHoldGen || activeRecoveryHold !== hold || hold.resuming ||
+                hold.autoResumeExpired || !resumed || !playback.recoveryPlayWhenReady()
+            ) {
                 return@probeHealth
             }
             if (reply == null) {
@@ -6669,9 +6693,15 @@ class MainActivity :
                 return@probeHealth
             }
             val brainUrlChanged = brainUrl != hold.initialBrainUrl
-            val needsFresh = OutageRecovery.needsFreshPlay(hold.httpStatus, hold.isBrainOrigin, brainUrlChanged)
             val cand = hold.candidate
             val ctx = hold.session.context
+            val hasCandidate = cand != null && ctx != null
+            val needsFresh = OutageRecovery.needsFreshPlay(
+                hasCandidate = hasCandidate,
+                httpStatus = hold.httpStatus,
+                isBrainOrigin = hold.isBrainOrigin,
+                brainUrlChanged = brainUrlChanged,
+            )
             if (!needsFresh || cand == null || ctx == null) {
                 clearRecoveryHold(hideNoticeIfShowing = true)
                 playback.resumeHeldMedia()
@@ -6688,15 +6718,21 @@ class MainActivity :
                     expectedPlaybackId = hold.session.brainPlaybackId,
                 ),
             ) { result ->
+                val playResponse = result.getOrNull()
+                val newLease = PlaybackLease.fromResponse(playResponse)
                 if (gen != recoveryHoldGen || activeRecoveryHold !== hold) {
-                    PlaybackLease.fromResponse(result.getOrNull())?.release(brain::releasePlaybackLease)
+                    newLease?.release(brain::releasePlaybackLease)
                     return@playStream
                 }
                 hold.resuming = false
-                val playResponse = result.getOrNull()
+                if (!resumed || hold.autoResumeExpired || !playback.recoveryPlayWhenReady() || !owns(hold.session)) {
+                    newLease?.release(brain::releasePlaybackLease)
+                    return@playStream
+                }
                 val newUrl = playResponse?.let(StreamPayloads::playableUrl)
-                val newLease = PlaybackLease.fromResponse(playResponse)
                 if (newUrl != null) {
+                    val headers = CreditsPin.headers(playResponse, newUrl)
+                        ?: hold.session.supplierHeaders?.takeIf { newUrl == hold.session.url }
                     val newSession = hold.session.copy(
                         url = newUrl,
                         releaseFilename = StreamPayloads.releaseFilename(cand, playResponse) ?: hold.session.releaseFilename,
@@ -6706,10 +6742,23 @@ class MainActivity :
                     ).apply {
                         viewer = brain.viewer
                         protectedSkipOffsetSecs = hold.session.protectedSkipOffsetSecs
+                        supplierHeaders = headers
                     }
-                    clearRecoveryHold(hideNoticeIfShowing = true)
-                    playbackSessionId = newSession.brainPlaybackId?.takeIf { it.isNotBlank() } ?: playbackSessionId
-                    playback.replaceHeldMedia(newSession, startSecs, playWhenReady = true)
+                    if (playback.replaceHeldMedia(newSession, startSecs, playWhenReady = true)) {
+                        if (autoFallbackSession === hold.session) autoFallbackSession = newSession
+                        val oldLease = hold.session.lease
+                        if (oldLease != null && newLease != null && oldLease.id != newLease.id) {
+                            oldLease.release(brain::releasePlaybackLease)
+                        }
+                        clearRecoveryHold(hideNoticeIfShowing = true)
+                        playbackSessionId = newSession.brainPlaybackId?.takeIf { it.isNotBlank() } ?: playbackSessionId
+                    } else {
+                        newLease?.release(brain::releasePlaybackLease)
+                        clearRecoveryHold()
+                        playback.releaseRecoveryHoldForFallback(
+                            hold.session, hold.errorCodeName, hold.errorCode, hold.describedError,
+                        )
+                    }
                     return@playStream
                 }
                 newLease?.release(brain::releasePlaybackLease)

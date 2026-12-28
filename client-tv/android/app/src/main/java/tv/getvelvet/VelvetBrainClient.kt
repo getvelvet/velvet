@@ -301,7 +301,12 @@ class VelvetBrainClient(
     private var bearer: String? = null
     private var enrollment: BrainIdentity.Proof? = null
     private var recoveryHoldActive = false
-    private data class QueuedProgress(val viewer: ViewerScope, val body: JSONObject)
+    private data class QueuedProgress(
+        val viewer: ViewerScope,
+        val playbackId: String,
+        val eventSeq: Long,
+        val body: JSONObject,
+    )
     private var queuedFinalProgress: QueuedProgress? = null
 
     /** True once the current Brain passed identity verification and device registration. */
@@ -1599,19 +1604,36 @@ class VelvetBrainClient(
         val isGuest = currentViewer?.guest == true
         if (isGuest && (progress.opt("viewer_id") != "guest" ||
                 (progress.str("playback_id") == null && progress.str("lease_id") == null))) return onFinally()
-        val canQueue = currentViewer != null && !isGuest && !progress.str("playback_id").isNullOrBlank()
+        val playbackId = progress.str("playback_id").orEmpty()
+        val eventSeq = progress.optLong("event_seq", 0L)
+        val canQueue = currentViewer != null && !isGuest && playbackId.isNotBlank()
         post(api, "/api/v1/progress", progress, parse = ProgressAck::parse) { result ->
             try {
                 result.onSuccess { ack ->
-                    if (canQueue && queuedFinalProgress?.viewer?.profileId == currentViewer?.profileId &&
-                        queuedFinalProgress?.viewer?.fingerprint == currentViewer?.fingerprint
+                    val queued = queuedFinalProgress
+                    if (canQueue && queued != null &&
+                        queued.viewer.fingerprint == currentViewer?.fingerprint &&
+                        queued.viewer.profileId == currentViewer?.profileId &&
+                        queued.playbackId == playbackId &&
+                        queued.eventSeq <= eventSeq
                     ) {
                         queuedFinalProgress = null
                     }
                     done(ack)
                 }.onFailure { err ->
                     if (canQueue && err !is BrainHttpFailure) {
-                        queuedFinalProgress = QueuedProgress(currentViewer!!, JSONObject(progress.toString()))
+                        val existing = queuedFinalProgress
+                        val isNewer = existing == null ||
+                            existing.playbackId != playbackId ||
+                            eventSeq >= existing.eventSeq
+                        if (isNewer) {
+                            queuedFinalProgress = QueuedProgress(
+                                viewer = currentViewer!!,
+                                playbackId = playbackId,
+                                eventSeq = eventSeq,
+                                body = JSONObject(progress.toString()),
+                            )
+                        }
                     }
                     Log.w(TAG, "Progress upsert failed: ${err.message}")
                 }
@@ -1882,8 +1904,9 @@ class VelvetBrainClient(
      * It deliberately sits outside [epoch] and never touches this client's status: [base] is
      * a candidate, not the brain in use.
      */
-    fun probeHealth(base: String, done: (HealthReply?) -> Unit) {
-        val url = BrainUrls.resolve(base, "/health")?.takeIf { BrainUrls.isHttp(it) }
+    fun probeHealth(base: String, checkWan: Boolean = false, done: (HealthReply?) -> Unit) {
+        val path = if (checkWan) "/health?check_wan=1" else "/health"
+        val url = BrainUrls.resolve(base, path)?.takeIf { BrainUrls.isHttp(it) }
         if (url == null) {
             main.post { done(null) }
             return

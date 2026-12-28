@@ -120,10 +120,17 @@ class OutageRecoveryTest {
         assertEquals("1:02:14", OutageRecovery.formatClock(3734.0))
         assertEquals("Press Play to pick up at 1:02:14", OutageRecovery.holdNotice(OutageCause.BRAIN_UNREACHABLE, 3734.0))
 
-        assertTrue(OutageRecovery.needsFreshPlay(404, isBrainOrigin = true, brainUrlChanged = false))
-        assertTrue(OutageRecovery.needsFreshPlay(null, isBrainOrigin = false, brainUrlChanged = true))
-        assertFalse(OutageRecovery.needsFreshPlay(503, isBrainOrigin = true, brainUrlChanged = false))
-        assertFalse(OutageRecovery.needsFreshPlay(404, isBrainOrigin = false, brainUrlChanged = false))
+        assertTrue(OutageRecovery.needsFreshPlay(hasCandidate = true, httpStatus = null, isBrainOrigin = true, brainUrlChanged = false))
+        assertTrue(OutageRecovery.needsFreshPlay(hasCandidate = false, httpStatus = 404, isBrainOrigin = true, brainUrlChanged = false))
+        assertTrue(OutageRecovery.needsFreshPlay(hasCandidate = false, httpStatus = null, isBrainOrigin = false, brainUrlChanged = true))
+        assertFalse(OutageRecovery.needsFreshPlay(hasCandidate = false, httpStatus = 503, isBrainOrigin = true, brainUrlChanged = false))
+        assertFalse(OutageRecovery.needsFreshPlay(hasCandidate = false, httpStatus = 404, isBrainOrigin = false, brainUrlChanged = false))
+
+        // Brain-restart 404 re-mint allowed once per session, capped so repeated 404 falls back.
+        assertTrue(OutageRecovery.shouldReauthorizeBrainUrl(404, isBrainOrigin = true, hasCandidate = true, alreadyRetried = false))
+        assertFalse(OutageRecovery.shouldReauthorizeBrainUrl(404, isBrainOrigin = true, hasCandidate = true, alreadyRetried = true))
+        assertFalse(OutageRecovery.shouldReauthorizeBrainUrl(404, isBrainOrigin = false, hasCandidate = true, alreadyRetried = false))
+        assertFalse(OutageRecovery.shouldReauthorizeBrainUrl(500, isBrainOrigin = true, hasCandidate = true, alreadyRetried = false))
     }
 
     @Test

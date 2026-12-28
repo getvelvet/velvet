@@ -2418,13 +2418,13 @@ class VelvetPlaybackController(
     }
 
     private fun close(ended: Boolean) {
-        connectionHold = null
         stage(null)
         if (mode == Mode.MEDIA) {
             closeCurrentMedia(ended)
             telemetry.endItem()
             mediaReady = false
         }
+        connectionHold = null
         // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
         mode = Mode.IDLE
         videoAspect = 0f

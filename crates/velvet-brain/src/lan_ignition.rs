@@ -912,6 +912,7 @@ pub(crate) async fn serve_lan_stream(
     if state.lan_ignition.readahead.uses_parallel_ranges()
         && let Some(total) = session.lane.confirmed_total()
         && session.lane.fallback_reason().is_none()
+        && (session.allow_private || !state.wan.is_offline())
     {
         let req_end = bounded_end.map_or(total - 1, |e| e.min(total - 1));
         if let Ok(ra_stream) = state.lan_ignition.readahead.start_stream_for_seq(

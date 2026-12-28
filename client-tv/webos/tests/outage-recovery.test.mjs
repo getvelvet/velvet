@@ -90,7 +90,7 @@ test("player.js ignores stalled while advancing and defers code 4 error classifi
     video,
     brain: {
       viewer: { id: "household" },
-      postOutcome: (body) => outcomes.push(body),
+      postPlaybackOutcome: (body) => outcomes.push(body),
       postProgress: () => Promise.resolve(null),
       getDirectTracks: () => Promise.resolve(null),
       releaseStream: () => {},
@@ -133,4 +133,143 @@ test("player.js ignores stalled while advancing and defers code 4 error classifi
   assert.equal(playbackErrors[0].pos, 343.5, "must preserve lastGoodPos when video.currentTime resets to 0");
   assert.equal(playbackErrors[0].streamRoute, "brain_online");
   assert.equal(player.active, true, "player stays held when shell returns true");
+});
+
+test("app.js outage recovery resumes after automaticGen clears, honors 10m cap Play, and drops stale health races", async () => {
+  const ABI = (await import("../js/abi_layout.js")).default;
+  const flush = () => new Promise((r) => setImmediate(r));
+  let fakeNow = 1_000_000;
+  function makeShell() {
+    const FakeDate = function (...a) { return a.length ? new Date(...a) : new Date(fakeNow); };
+    FakeDate.now = () => fakeNow;
+    const timers = [];
+    const context = vm.createContext({
+      VELVET_ABI: ABI,
+      URL,
+      Date: FakeDate,
+      setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+      clearTimeout: (id) => { const t = timers.find((x) => x.id === id); if (t) t.cleared = true; },
+      localStorage: { getItem: () => null },
+      requestAnimationFrame: () => 1,
+      document: { getElementById: () => null },
+    });
+    loadScript(context, "js/brain.js");
+    loadScript(context, "js/player.js");
+    context.module = { exports: {} };
+    const src = fs.readFileSync(path.join(WEBOS_DIR, "js/app.js"), "utf8").replace(
+      "module.exports = {",
+      `applyFrameBlock = applySnapshots = function () {};
+       module.exports = { state, handleWsEvent, diagnoseAndHandlePlaybackError, runRecoveryCheck, playOrReclaim, pauseRecoveryHold,`,
+    );
+    vm.runInContext(src, context);
+    const api = context.module.exports;
+    const brain = new context.VelvetBrain.BrainClient();
+    brain.baseUrl = "http://192.168.1.50:7420";
+    brain.connected = true;
+    brain.setViewer("");
+    const playReqs = [];
+    const started = [];
+    brain.getHomeRaw = async () => "{}";
+    brain.resolveStreamsRaw = async () => JSON.stringify({
+      auto_play: { id: "top", score: 10, cached: true },
+      candidates: [{ id: "top", score: 10, cached: true }, { id: "bak", score: 8, cached: true }],
+    });
+    brain.playStream = async (req) => {
+      playReqs.push(req);
+      return { direct_url: "http://192.168.1.50:7420/stream.mkv", playback_id: "pb-" + playReqs.length, stream_route: "brain_online" };
+    };
+    api.state.brain = brain;
+    api.state.core = { feed: () => {}, readSnapshot: () => api.state.snapshots };
+    api.state.player = {
+      active: true,
+      yielded: false,
+      streamRoute: "brain_online",
+      playbackId: "pb-1",
+      video: { error: { code: 2 } },
+      start: async (o) => { started.push(o); api.state.player.playbackId = o.playbackId; },
+      stop: () => {},
+      pause: () => {},
+      play: () => {},
+      togglePause: () => {},
+      reportOutcome: () => {},
+    };
+    return { api, brain, playReqs, started, timers };
+  }
+
+  // 1. Full launch (clears automaticGen) -> outage -> Brain returns -> fenced recovery succeeds.
+  {
+    const { api, brain, playReqs, started, timers } = makeShell();
+    let healthOk = false;
+    brain.probeHealth = async () => {
+      if (!healthOk) throw new Error("offline");
+      return { url: brain.baseUrl, info: { status: "ok", brain_id: "b1", wan: "online" } };
+    };
+    api.handleWsEvent({ type: "play_media", media_id: "movie:7" });
+    await flush();
+    assert.equal(playReqs.length, 1);
+    assert.equal(api.state.automaticGen, null, "automaticGen cleared after initial start");
+
+    api.diagnoseAndHandlePlaybackError({ code: 2, pos: 343, playbackId: "pb-1", streamRoute: "brain_online" });
+    await flush();
+    assert.ok(api.state.recoveryHold, "entered recovery hold");
+    assert.equal(api.state.recoveryHold.layer, "B");
+
+    healthOk = true;
+    const t = timers.find((x) => !x.cleared);
+    assert.ok(t);
+    t.fn();
+    await flush();
+    assert.equal(playReqs.length, 2, "recovery play sent even after automaticGen cleared");
+    assert.equal(playReqs[1].expected_playback_id, "pb-1");
+    assert.equal(playReqs[1].start_secs, 343);
+    assert.equal(started.length, 2, "player restarted on recovered stream");
+    assert.equal(api.state.recoveryHold, null, "hold cleared once playback resumed");
+  }
+
+  // 2. 10-minute cap expires hold without discarding it; pressing Play resumes via fenced /streams/play.
+  {
+    const { api, brain, playReqs, timers } = makeShell();
+    let healthOk = false;
+    brain.probeHealth = async () => {
+      if (!healthOk) throw new Error("offline");
+      return { url: brain.baseUrl, info: { status: "ok", brain_id: "b1", wan: "online" } };
+    };
+    api.handleWsEvent({ type: "play_media", media_id: "movie:7" });
+    await flush();
+    api.diagnoseAndHandlePlaybackError({ code: 2, pos: 612, playbackId: "pb-1", streamRoute: "brain_online" });
+    await flush();
+
+    // Advance past 10 minutes: timer expires the hold instead of auto-resuming.
+    fakeNow += 601_000;
+    const t = timers.find((x) => !x.cleared);
+    t.fn();
+    await flush();
+    assert.ok(api.state.recoveryHold && api.state.recoveryHold.expired === true);
+    assert.equal(playReqs.length, 1, "no automatic resume after 10-minute cap");
+
+    // Viewer presses Play: resets cap and immediately runs fenced recovery.
+    healthOk = true;
+    api.playOrReclaim(false);
+    await flush();
+    assert.equal(playReqs.length, 2, "explicit Play resumed expired hold");
+    assert.equal(playReqs[1].expected_playback_id, "pb-1");
+    assert.equal(playReqs[1].start_secs, 612);
+  }
+
+  // 3. Starting another title while /health is in flight invalidates the old hold.
+  {
+    const { api, brain, playReqs } = makeShell();
+    let resolveHealth;
+    brain.probeHealth = () => new Promise((r) => { resolveHealth = r; });
+    api.handleWsEvent({ type: "play_media", media_id: "movie:7" });
+    await flush();
+    api.diagnoseAndHandlePlaybackError({ code: 2, pos: 120, playbackId: "pb-1", streamRoute: "brain_online" });
+    // User starts movie:99 before /health answers.
+    api.handleWsEvent({ type: "play_media", media_id: "movie:99" });
+    await flush();
+    const countAfterNewTitle = playReqs.length;
+    resolveHealth({ url: brain.baseUrl, info: { status: "ok", brain_id: "b1", wan: "online" } });
+    await flush();
+    assert.equal(playReqs.length, countAfterNewTitle, "stale /health resolution must not restart movie:7");
+  }
 });

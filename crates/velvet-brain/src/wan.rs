@@ -21,7 +21,9 @@ use tokio::net::{TcpStream, lookup_host};
 
 use crate::remote::RemoteHub;
 
-const PROBE_TARGETS: [&str; 2] = ["one.one.one.one:443", "dns.google:443"];
+// One non-DoH neutral host + one public resolver so router/Pi-hole DoH blocks
+// cannot false-trigger a WAN outage when general internet access is working.
+const PROBE_TARGETS: [&str; 2] = ["connectivitycheck.gstatic.com:443", "one.one.one.one:443"];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const RECENT_OK_WINDOW: Duration = Duration::from_secs(3);
 const CACHE_TTL: Duration = Duration::from_secs(4);
@@ -67,23 +69,30 @@ pub struct TcpWanProbe;
 impl WanProbe for TcpWanProbe {
     fn reach(&self, target: &'static str) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         Box::pin(async move {
-            let Ok(Ok(addrs)) = tokio::time::timeout(PROBE_TIMEOUT, lookup_host(target)).await
-            else {
-                return false;
-            };
-            let addrs: Vec<_> = addrs.take(4).collect();
-            if addrs.is_empty() {
-                return false;
-            }
-            for addr in addrs {
-                if matches!(
-                    tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await,
-                    Ok(Ok(_))
-                ) {
-                    return true;
+            // Enforce one overall PROBE_TIMEOUT budget across DNS + concurrent TCP connects
+            // so cached DNS records or blackholed IPv6 addresses cannot stretch a probe to 8-10s.
+            tokio::time::timeout(PROBE_TIMEOUT, async {
+                let Ok(addrs) = lookup_host(target).await else {
+                    return false;
+                };
+                let addrs: Vec<_> = addrs.take(4).collect();
+                if addrs.is_empty() {
+                    return false;
                 }
-            }
-            false
+                let mut set = tokio::task::JoinSet::new();
+                for addr in addrs {
+                    set.spawn(async move { TcpStream::connect(addr).await.is_ok() });
+                }
+                while let Some(res) = set.join_next().await {
+                    if matches!(res, Ok(true)) {
+                        set.abort_all();
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false)
         })
     }
 }

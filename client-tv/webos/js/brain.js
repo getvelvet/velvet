@@ -1155,18 +1155,15 @@
   };
 
   // Unauthenticated /health probe: verifies brain_id BEFORE any bearer is ever sent.
-  BrainClient.prototype.probeHealth = function (candidateUrl, timeoutMs) {
-    var self = this;
+  BrainClient.prototype.probeHealth = function (candidateUrl, timeoutMs, checkWan) {
     var norm = normalizeBaseUrl(candidateUrl || this.baseUrl);
     if (!norm) return Promise.reject(new Error("Invalid Brain address"));
-    return this._fetchWithTimeout(norm + "/health", { method: "GET" }, timeoutMs || 3500, "Health HTTP", function (r) {
+    var healthUrl = norm + (checkWan ? "/health?check_wan=1" : "/health");
+    return this._fetchWithTimeout(healthUrl, { method: "GET" }, timeoutMs || 3500, "Health HTTP", function (r) {
       return r.json();
     }).then(function (info) {
       if (!info || info.status !== "ok" || !info.brain_id) {
         throw new Error("Not a Velvet Brain");
-      }
-      if (typeof info.wan === "string") {
-        self.wanOnline = info.wan === "offline" ? false : (info.wan === "online" ? true : null);
       }
       return { url: norm, info: info };
     });
@@ -2086,9 +2083,6 @@
         if (gen !== self._wsGen) return;
         try {
           var msg = JSON.parse(ev.data);
-          if (msg && msg.type === "brain_connectivity" && typeof msg.wan_online === "boolean") {
-            self.wanOnline = msg.wan_online;
-          }
           if (typeof self.onEvent === "function") self.onEvent(msg);
         } catch (_) {}
       };

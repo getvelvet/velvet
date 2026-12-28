@@ -669,7 +669,23 @@ pub(crate) fn peer_ip(connect: Option<&Extension<ConnectInfo<SocketAddr>>>) -> O
     connect.map(|Extension(ConnectInfo(addr))| addr.ip())
 }
 
-async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct HealthQuery {
+    #[serde(default)]
+    check_wan: Option<u8>,
+}
+
+async fn health(
+    State(state): State<Arc<BrainState>>,
+    Query(query): Query<HealthQuery>,
+) -> impl IntoResponse {
+    if query.check_wan == Some(1) {
+        if state.wan.is_offline() {
+            let _ = state.wan.recheck_offline().await;
+        } else {
+            let _ = state.wan.confirm_offline().await;
+        }
+    }
     let plugins = state.plugins.loaded_plugins();
     Json(json!({
         "status": "ok",
@@ -684,6 +700,63 @@ async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
         "ranker": velvet_ranker::kernel_engine_name(),
         "wan": state.wan.state().as_str(),
     }))
+}
+
+fn is_lan_direct_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if h == "localhost"
+        || h == "::1"
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".home.arpa")
+        || h.ends_with(".internal")
+        || h.ends_with(".localhost")
+    {
+        return true;
+    }
+    if h.ends_with(".ts.net") || h.starts_with("fd7a:115c:a1e0:") {
+        return false;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    !h.contains('.') && !h.is_empty()
+}
+
+fn is_upstream_transport_api_error(err: &ApiError) -> bool {
+    let status = err.0;
+    if !matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        return false;
+    }
+    !matches!(
+        err.1.code.as_str(),
+        "MISSING_DEBRID_KEY"
+            | "ADDON_PLAYBACK_BUSY"
+            | "ADDON_ACCOUNT"
+            | "ADDON_BASE_URL_MISMATCH"
+            | "ADDON_STREAM_UNSUPPORTED"
+            | "ADDON_SOURCE_GONE"
+            | "BRAIN_NO_INTERNET"
+    )
 }
 
 fn brain_no_internet_error() -> ApiError {
@@ -2958,6 +3031,12 @@ async fn play_stream(
                         .is_some()
                     {
                         velvet_proto::StreamRoute::BrainOnline
+                    } else if body
+                        .get("direct_url")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(is_lan_direct_url)
+                    {
+                        velvet_proto::StreamRoute::Local
                     } else {
                         velvet_proto::StreamRoute::DirectOnline
                     }
@@ -3207,9 +3286,34 @@ async fn play_stream_inner(
             addon_lease: None,
         });
     }
+    // Recognize LAN direct_url plays before online WAN gating so local HTTP/LAN servers
+    // keep working during an ISP outage and receive `stream_route: "local"`.
+    let has_info_hash = request
+        .info_hash
+        .as_deref()
+        .or_else(|| candidate.as_ref().and_then(|c| c.info_hash.as_deref()))
+        .is_some_and(|h| !h.trim().is_empty());
+    let candidate_direct_url = request
+        .direct_url
+        .as_ref()
+        .or_else(|| candidate.as_ref().and_then(|c| c.direct_url.as_ref()));
+    if !has_info_hash
+        && let Some(direct_url) = candidate_direct_url
+        && is_lan_direct_url(direct_url)
+    {
+        return Ok(PlayOutcome {
+            body: json!({
+                "direct_url": direct_url,
+                "filename": candidate.as_ref().and_then(|c| c.filename.clone()),
+                "size_bytes": candidate.as_ref().map(|c| c.size_bytes),
+                "headers": [],
+            }),
+            source: None,
+            addon_lease: None,
+        });
+    }
     // Online-only sources (addons, debrid, public URLs) require WAN connectivity.
-    // Local libraries and LAN adapters already returned above, so they keep playing
-    // untouched during an ISP outage.
+    // Local libraries, LAN adapters, and LAN direct URLs already returned above.
     if state.wan.is_offline() && state.wan.recheck_offline().await {
         return Err(brain_no_internet_error());
     }
@@ -3228,12 +3332,20 @@ async fn play_stream_inner(
             .as_ref()
             .is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
     {
-        let playback = match state
-            .plugins
-            .resolve_playback(stream_id)
-            .await
-            .map_err(|err| playback_error(err.for_remote()))?
-        {
+        let playback = match state.plugins.resolve_playback(stream_id).await {
+            Ok(pb) => {
+                state.wan.note_ok();
+                pb
+            }
+            Err(err) => {
+                let mapped = playback_error(err.for_remote());
+                if is_upstream_transport_api_error(&mapped) && state.wan.confirm_offline().await {
+                    return Err(brain_no_internet_error());
+                }
+                return Err(mapped);
+            }
+        };
+        let playback = match playback {
             velvet_plugins::AddonPlayback::Direct(playback) => playback,
             // A stream the addon serves itself: the brain relays it.
             velvet_plugins::AddonPlayback::Relay(relay, hold) => {
@@ -3376,7 +3488,18 @@ async fn play_stream_inner(
         .and_then(|intent| intent.hit())
         .cloned()
     {
-        let (resolved, cleanup) = season_play::exact(&state, &hit, origin).await?;
+        let (resolved, cleanup) = match season_play::exact(&state, &hit, origin).await {
+            Ok(v) => {
+                state.wan.note_ok();
+                v
+            }
+            Err(err) => {
+                if is_upstream_transport_api_error(&err) && state.wan.confirm_offline().await {
+                    return Err(brain_no_internet_error());
+                }
+                return Err(err);
+            }
+        };
         let played = finish_debrid_play(
             state,
             headers,
@@ -3400,7 +3523,7 @@ async fn play_stream_inner(
     }
     let mut selection = season_play::selection(&request, device_id.as_deref());
     selection.episode = req_episode;
-    let (resolved, _) = Box::pin(resolve_debrid_choice(
+    let (resolved, _) = match Box::pin(resolve_debrid_choice(
         &state,
         selection,
         request.season_intent.as_ref(),
@@ -3409,7 +3532,19 @@ async fn play_stream_inner(
         None,
         request.cut.as_deref().is_none_or(|cut| cut == "default"),
     ))
-    .await?;
+    .await
+    {
+        Ok(v) => {
+            state.wan.note_ok();
+            v
+        }
+        Err(err) => {
+            if is_upstream_transport_api_error(&err) && state.wan.confirm_offline().await {
+                return Err(brain_no_internet_error());
+            }
+            return Err(err);
+        }
+    };
     finish_debrid_play(
         state,
         headers,
@@ -4570,7 +4705,7 @@ async fn playback_outcome(
             ));
         }
     };
-    if kind != velvet_db::PlaybackOutcomeKind::Ok && state.wan.is_offline() {
+    if kind == velvet_db::PlaybackOutcomeKind::NetworkError && state.wan.is_offline() {
         return Ok(Json(json!({
             "ok": true,
             "recorded": false,
@@ -10267,11 +10402,11 @@ mod tests {
         let base = format!("http://{addr}");
         let client = reqwest::Client::new();
 
-        // Trigger WAN offline confirmation.
-        assert!(state.wan.confirm_offline().await);
-
+        // Cold-start detection from WanState::Unknown via diagnostic /health?check_wan=1
+        // without manually priming state.wan.confirm_offline().
+        assert_eq!(state.wan.state(), crate::wan::WanState::Unknown);
         let health: serde_json::Value = client
-            .get(format!("{base}/health"))
+            .get(format!("{base}/health?check_wan=1"))
             .send()
             .await
             .unwrap()
@@ -10281,6 +10416,21 @@ mod tests {
         assert_eq!(health["status"], "ok");
         assert_eq!(health["wan"], "offline");
 
+        // LAN direct URLs stay playable during a WAN outage and carry stream_route: "local".
+        let lan_resp = client
+            .post(format!("{base}/api/v1/streams/play"))
+            .json(&json!({
+                "media_id": "movie:13398",
+                "direct_url": "http://192.168.1.50:8096/video.mkv",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lan_resp.status(), StatusCode::OK);
+        let lan_body: serde_json::Value = lan_resp.json().await.unwrap();
+        assert_eq!(lan_body["stream_route"], "local");
+
+        // Online direct URLs are gated with 503 BRAIN_NO_INTERNET.
         let play_resp = client
             .post(format!("{base}/api/v1/streams/play"))
             .json(&json!({

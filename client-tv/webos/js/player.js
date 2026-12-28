@@ -791,8 +791,8 @@
     };
   };
 
-  StarfishPlayer.prototype.reportOutcome = function (result, errorCode) {
-    this._sendOutcome(result, errorCode);
+  StarfishPlayer.prototype.reportOutcome = function (result) {
+    this._sendOutcome(result);
   };
 
   StarfishPlayer.prototype._reportProgress = function (stopped, force, keepalive) {
