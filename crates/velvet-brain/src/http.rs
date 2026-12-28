@@ -2713,7 +2713,7 @@ impl DebridPlay<'_> {
                 match state.preflight.debrid_routes.reserve(provider, origin) {
                     Ok(reservation) => Some(reservation),
                     Err(err) => {
-                        errors.push((provider.clone(), PlayFailure::Local(err)));
+                        errors.push((provider.clone(), PlayFailure::RouteConflict(err)));
                         continue;
                     }
                 }
@@ -2824,10 +2824,11 @@ async fn resolve_debrid_choice(
             PlayFailure::Provider(_, m) if m.monthly_limit => 0,
             PlayFailure::Provider(D::NotCached | D::NoMatchingFile, _) => 3,
             PlayFailure::Provider(..) => 1,
-            PlayFailure::Local(_) => 2,
+            PlayFailure::RouteConflict(_) | PlayFailure::Local(_) => 2,
         });
         match selected {
             Some((id, PlayFailure::Provider(e, m))) => provider_error(state, id, e, **m),
+            Some((_, PlayFailure::RouteConflict(msg))) => api_error(StatusCode::BAD_GATEWAY, msg),
             Some((_, PlayFailure::Local(PROVIDER_CHANGED))) => coded_error(
                 StatusCode::CONFLICT,
                 "PROVIDER_CHANGED",

@@ -796,6 +796,7 @@ pub type ResolveKey = (
 
 #[derive(Clone, Debug)]
 pub(crate) enum PlayFailure {
+    RouteConflict(&'static str),
     Local(&'static str),
     Provider(DebridFailure, Box<velvet_plugins::MeterSnapshot>),
 }

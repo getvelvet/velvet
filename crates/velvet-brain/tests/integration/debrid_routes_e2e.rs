@@ -403,6 +403,14 @@ async fn fixture_auto_play_fails_over_and_respects_route_classes() {
     .await;
 }
 
+async fn assert_route_conflict(response: reqwest::Response, message: &str) {
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["code"], "UPSTREAM_ERROR");
+    assert_eq!(body["error"], message);
+}
+
 async fn auto_play_fails_over_from_rd_503_and_remote_play_respects_an_active_lan_stream_with(
     multi_ip: (&str, &str),
 ) {
@@ -484,14 +492,7 @@ async fn auto_play_fails_over_from_rd_503_and_remote_play_respects_an_active_lan
         .send()
         .await
         .unwrap();
-    assert_eq!(blocked.status(), 502);
-    assert!(
-        blocked
-            .text()
-            .await
-            .unwrap()
-            .contains("a stream is playing at home")
-    );
+    assert_route_conflict(blocked, "a stream is playing at home").await;
     assert!(providers.take_requests().is_empty());
     let now = chrono::Utc::now();
     state
@@ -510,7 +511,7 @@ async fn auto_play_fails_over_from_rd_503_and_remote_play_respects_an_active_lan
         .send()
         .await
         .unwrap();
-    assert_eq!(miss.status(), 502);
+    assert_route_conflict(miss, "a stream is playing at home").await;
     assert!(
         providers.take_requests().is_empty(),
         "fresh misses also bypass memoized links"
@@ -538,7 +539,11 @@ async fn auto_play_fails_over_from_rd_503_and_remote_play_respects_an_active_lan
         .await
         .unwrap();
     providers.take_requests();
-    assert_eq!(play(&explicit).send().await.unwrap().status(), 502);
+    assert_route_conflict(
+        play(&explicit).send().await.unwrap(),
+        "a stream is playing away from home",
+    )
+    .await;
     assert!(providers.take_requests().is_empty());
 
     let release = client
