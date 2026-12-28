@@ -1,9 +1,31 @@
-/* Luna Service Bridge & webOS Hardware Profile Probe (strict ES5 / Chromium 68 safe). */
+/* LG webOS adapter: the `VelvetPlatform` contract over the Luna service bridge (strict ES5 /
+   Chromium 68 safe). client-tv/tizen/js/platform.js implements the same members for Samsung. */
 (function (global) {
   "use strict";
 
   var STORAGE_DEVICE_ID = "velvet.webos.device_id";
   var STORAGE_AUDIO_OVERRIDE = "velvet.webos.audio_override";
+
+  var info = {
+    label: "LG webOS",
+    coreFlag: 2,
+    // Registered with the Brain when the hardware probe fails outright.
+    fallbackProfile: {
+      device_id: "lg-webos-tv",
+      name: "LG webOS TV",
+      model: "webOS",
+      max_width: 3840,
+      max_height: 2160,
+      supports_hevc: true,
+      supports_av1: true,
+      supports_dolby_vision: false,
+      supports_hdr10: true,
+      audio_output: "stereo_pcm",
+      max_bitrate_mbps: 65,
+      device_class: "tv",
+      containers: ["mkv", "mp4", "hls_fmp4", "webm"]
+    }
+  };
 
   function lunaCall(uri, params, timeoutMs) {
     return new Promise(function (resolve) {
@@ -218,7 +240,8 @@
     });
   }
 
-  function platformBack() {
+  // Leaves the app for the launcher.
+  function exit() {
     if (global.webOSSystem && typeof global.webOSSystem.platformBack === "function") {
       global.webOSSystem.platformBack();
     } else if (global.PalmSystem && typeof global.PalmSystem.platformBack === "function") {
@@ -236,7 +259,26 @@
     } catch (_) {}
   }
 
+  // The shell's key codes are webOS's own.
+  function mapKey(ev) {
+    return ev.keyCode;
+  }
+
+  // Starfish plays inside the page's own <video>.
+  function createVideo(element) {
+    return element;
+  }
+
+  function showVideo(video, visible) {
+    video.hidden = !visible;
+  }
+
+  // Starfish releases and restores its own decoder around Home.
+  function onHide() {}
+  function onShow() {}
+
   var exported = {
+    info: info,
     lunaCall: lunaCall,
     probeHardware: probeHardware,
     getLocalIp: getLocalIp,
@@ -244,13 +286,15 @@
     getAudioOverride: getAudioOverride,
     setAudioOverride: setAudioOverride,
     mapSoundOutput: mapSoundOutput,
-    platformBack: platformBack,
-    keepScreenOn: keepScreenOn
+    exit: exit,
+    keepScreenOn: keepScreenOn,
+    mapKey: mapKey,
+    createVideo: createVideo,
+    showVideo: showVideo,
+    onHide: onHide,
+    onShow: onShow
   };
 
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = exported;
-  } else {
-    global.VelvetLuna = exported;
-  }
+  global.VelvetPlatform = exported;
+  if (typeof module !== "undefined" && module.exports) module.exports = exported;
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body data-input="dpad">
-  <!-- Full-screen Starfish hardware video layer -->
+  <!-- Full-screen hardware video layer (Tizen puts its AVPlay plane beside it) -->
   <video id="starfish-video" class="starfish-video" playsinline hidden></video>
 
   <!-- 1920x1080 fixed living-room stage -->
@@ -21,7 +21,7 @@
       <div id="ambient-floor" class="ambient-floor"></div>
     </div>
 
-    <!-- Main UI root (hidden via display:none while video plays so Starfish punches through) -->
+    <!-- Main UI root (hidden via display:none while video plays so the video plane shows through) -->
     <div id="app" class="app">
       <!-- Top Bar (88px margin, y=40): Notched Swatch + velvet | ≡ Section + live 12-hour clock -->
       <header id="top-bar" class="top-bar">
@@ -345,7 +345,7 @@
       </div>
     </div>
 
-    <!-- Playback Overlay Layer (transparent over Starfish video plane) -->
+    <!-- Playback Overlay Layer (transparent over the video plane) -->
     <div id="playback-layer" class="playback-layer" hidden>
       <div id="credit-dark-scrim" class="credit-dark-scrim" hidden></div>
 
@@ -441,7 +441,7 @@
     <!-- First-run Setup / Reconnect Sheet -->
     <div id="setup-overlay" class="modal-scrim" hidden>
       <div class="modal-panel setup-panel">
-        <div class="modal-eyebrow">VELVET FOR LG WEBOS</div>
+        <div id="setup-eyebrow" class="modal-eyebrow">VELVET</div>
         <h2 class="modal-title">Connect to your Velvet Brain</h2>
         <p id="setup-message" class="modal-subtitle">Searching your home network for Velvet Brain…</p>
         <div class="setup-fields">
@@ -463,10 +463,10 @@
     <div id="toast" class="toast" hidden></div>
   </div>
 
-  <!-- Classic scripts only (packaged file:// apps on webOS block ES modules) -->
+  <!-- Classic scripts only (packaged file:// apps on these TVs block ES modules) -->
   <script src="js/abi_layout.js"></script>
   <script src="js/core-host.js"></script>
-  <script src="js/luna.js"></script>
+  <script src="js/platform.js"></script>
   <script src="js/brain.js"></script>
   <script src="js/captions.js"></script>
   <script src="js/nav-sounds.js"></script>

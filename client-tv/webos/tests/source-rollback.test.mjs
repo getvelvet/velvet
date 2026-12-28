@@ -101,6 +101,7 @@ function shell({ viewer = "" } = {}) {
       addEventListener(name, fn) { docListeners[name] = fn; },
     },
   });
+  vm.runInContext(read("../js/platform.js"), context);
   for (const file of ["brain", "player", "source-rollback"]) vm.runInContext(read(`../../web-shell/js/${file}.js`), context);
   context.module = { exports: {} };
   vm.runInContext(read("../../web-shell/js/app.js").replace("module.exports = {", `

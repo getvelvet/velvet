@@ -18,6 +18,7 @@ function shell(globals = {}) {
     VELVET_ABI: ABI, URL, localStorage: { getItem: () => null },
     requestAnimationFrame: () => 1, document: { getElementById: () => null }, ...globals,
   });
+  vm.runInContext(read("../js/platform.js").toString(), context);
   vm.runInContext(read("../../web-shell/js/brain.js").toString(), context);
   vm.runInContext(read("../../web-shell/js/player.js").toString(), context);
   vm.runInContext(read("../../web-shell/js/source-rollback.js").toString(), context);

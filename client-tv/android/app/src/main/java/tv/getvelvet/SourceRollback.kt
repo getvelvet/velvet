@@ -5,7 +5,7 @@ import org.json.JSONObject
 /**
  * Remembers the source a manual switch replaced until the new one proves itself, and decides
  * when to go back to it. Pure state: the host samples the player into [tick], reports failures,
- * and acts on the returned [Effect]. `client-tv/webos/js/source-rollback.js` is the same machine;
+ * and acts on the returned [Effect]. `client-tv/web-shell/js/source-rollback.js` is the same machine;
  * both replay `testdata/contract/source_rollback.json`.
  *
  * One revert at most: the restored source is never armed.

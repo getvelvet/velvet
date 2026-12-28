@@ -687,9 +687,9 @@ test("ES5 lint catches the syntax Chromium 68 era shells must avoid", () => {
   }
 });
 
-for (const file of ["app.js", "brain.js", "core-host.js", "abi_layout.js", "luna.js", "captions.js", "nav-sounds.js", "player.js"]) {
+for (const file of ["app.js", "brain.js", "core-host.js", "abi_layout.js", "platform.js", "captions.js", "nav-sounds.js", "player.js"]) {
   test(`js/${file} is ES5 / Chromium 68 safe (no let/const/arrows/?./??/spread/async)`, () => {
-    const dir = file === "luna.js" ? path.resolve(__dirname, "..") : shellDir;
+    const dir = file === "platform.js" ? path.resolve(__dirname, "..") : shellDir;
     const source = fs.readFileSync(path.join(dir, "js", file), "utf8");
     assert.deepEqual(es5Violations(source), []);
   });

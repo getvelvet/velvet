@@ -68,7 +68,6 @@ function shell(active = "household", language, WebSocket) {
     setTimeout(fn, ms) { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
     setInterval(fn) { intervals.push(fn); return intervals.length; }, clearInterval() {},
-    VelvetLuna: { setAudioOverride(value) { storage.set("audio_override", value); } },
     localStorage: {
       getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key),
@@ -92,6 +91,8 @@ function shell(active = "household", language, WebSocket) {
       }
     },
   });
+  vm.runInContext(read("../js/platform.js"), context);
+  context.VelvetPlatform.setAudioOverride = value => storage.set("audio_override", value);
   for (const file of ["brain", "player", "source-rollback"]) vm.runInContext(read("../../web-shell/js/" + file + ".js"), context);
   context.module = { exports: {} };
   vm.runInContext(read("../../web-shell/js/app.js").replace("module.exports = {", `

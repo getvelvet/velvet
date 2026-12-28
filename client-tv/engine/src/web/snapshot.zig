@@ -1341,7 +1341,7 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             eyebrow = "DISPLAY REFRESH";
             title = "Match frame rate";
             desc = "Uses a matching refresh rate during playback when your TV supports it.";
-            footer = "Handled natively by LG Real Cinema on webOS.";
+            footer = "Handled by the TV itself.";
         },
         .instant_trailer => {
             eyebrow = "TRAILERS";
@@ -1496,12 +1496,18 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             eyebrow = "THIS TV";
             title = "Device & codecs";
             desc = "Hardware profile reported to your Velvet Brain for direct-play stream ranking.";
-            footer = "Probed live from LG webOS Luna services and Starfish codec support.";
+            footer = switch (s.web_platform) {
+                .tizen => "Probed live from Samsung TV services and AVPlay codec support.",
+                else => "Probed live from LG webOS Luna services and Starfish codec support.",
+            };
         },
         .about_velvet => {
             eyebrow = "THIS TV";
             title = "About Velvet";
-            desc = "Zero-transcode living-room cinema for LG webOS, driven by the shared Velvet Zig core.";
+            desc = switch (s.web_platform) {
+                .tizen => "Zero-transcode living-room cinema for Samsung TVs, driven by the shared Velvet Zig core.",
+                else => "Zero-transcode living-room cinema for LG webOS, driven by the shared Velvet Zig core.",
+            };
             footer = if (s.brain_update.notice() != null)
                 "A newer Velvet Brain release is available. Run `velvet-brain update` on the Brain host."
             else
@@ -1517,7 +1523,7 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             eyebrow = "MAINTENANCE";
             title = "Reset settings";
             desc = if (s.settings_reset_armed)
-                "Press OK a second time to restore default TV settings on this LG TV."
+                "Press OK a second time to restore default settings on this TV."
             else
                 "Restores audio, playback, subtitle, and appearance settings on this TV to defaults.";
             footer = if (s.settings_reset_armed)

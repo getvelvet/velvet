@@ -189,7 +189,7 @@ Every face is SIL OFL-licensed and bundled locally (zero remote font requests at
 
 | Role | Family | Files | Strict Rule |
 | :--- | :--- | :--- | :--- |
-| **Brand Display & Editorial Titles** | **Fraunces** (`SOFT 100`, `opsz 72`, `400–700`, SemiBold `600` lead) | `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2`, `client-tv/webos/fonts/fraunces-soft-semibold.woff2` | Lowercase `velvet` wordmark, debossed hero supergraphics, site headlines, TV banner, and 10-ft / phone film & section titles. |
+| **Brand Display & Editorial Titles** | **Fraunces** (`SOFT 100`, `opsz 72`, `400–700`, SemiBold `600` lead) | `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2`, `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2` | Lowercase `velvet` wordmark, debossed hero supergraphics, site headlines, TV banner, and 10-ft / phone film & section titles. |
 | **App UI & Body Copy** | **Plus Jakarta Sans** (`400–700`) | `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | Every button, label, metadata line, synopsis, and body paragraph across web, `/remote`, and TV. |
 | **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | Codec lines, timestamps (`Ends at 9:42 PM`), pair codes, bitrate specs, and copyable install commands. |
 | **CJK Anime Fallback** | **Noto Sans JP** (`400–700`) | System / bundled CJK fallback | Native AniList & SeaDex anime titles (`葬送のフリーレン`). |
@@ -639,7 +639,7 @@ remote, so every word has to be readable at 10 feet and actionable with five but
 | Caption tokens and behavior | `CaptionConfig.kt`, `VelvetSubtitleView.kt`, `CaptionNormalizer.kt` |
 | TV fallback | `VelvetFallbackView.kt` |
 | Web Remote | `web-remote/index.html`, `styles.css`, `app.js`, `manifest.webmanifest` |
-| webOS TV & marketing site | `client-tv/webos/styles.css`, `site/public/assets/site.css` |
+| webOS TV & marketing site | `client-tv/web-shell/styles.css`, `site/public/assets/site.css` |
 | Brain fallback page and branding test | `crates/velvet-brain/src/http.rs` |
 | Cross-surface focus/lamp contract gate | `scripts/check-contracts.py` (`check_focus_lamp_parity`) |
 | Adaptive palette | `crates/velvet-artwork/src/lib.rs`, `crates/velvet-proto/src/lib.rs` |

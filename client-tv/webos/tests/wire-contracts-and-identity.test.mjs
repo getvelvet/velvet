@@ -36,6 +36,7 @@ const {
 } = require(path.join(shellDir, "js/brain.js"));
 const { StarfishPlayer } = require(path.join(shellDir, "js/player.js"));
 require(path.join(shellDir, "js/source-rollback.js"));
+require(path.join(shellDir, "../webos/js/platform.js"));
 const {
   buildDeviceStatePayload,
   shouldYieldPlayhead,

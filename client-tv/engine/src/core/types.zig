@@ -2055,6 +2055,13 @@ pub const LightsOut = struct {
     }
 };
 
+/// Which web TV shell hosts the core. `none` is every native client.
+pub const WebPlatform = enum {
+    none,
+    webos,
+    tizen,
+};
+
 pub const SeekStep = enum(u16) {
     s10 = 10,
     s15 = 15,

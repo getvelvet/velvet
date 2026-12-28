@@ -1,6 +1,6 @@
-// Velvet v3 (Nap × Oxblood) Interface Nav Sounds for LG webOS (48 kHz stereo WAV masters).
+// Velvet v3 (Nap × Oxblood) Interface Nav Sounds for web TVs (48 kHz stereo WAV masters).
 // Strict ES5 / Chromium 68 safe. Uses monotonic performance.now() and suspends AudioContext
-// cleanly when backgrounded so LG TV audio focus is never held.
+// cleanly when backgrounded so TV audio focus is never held.
 (function (root) {
   "use strict";
 

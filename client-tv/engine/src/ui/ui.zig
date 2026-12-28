@@ -304,7 +304,7 @@ pub const VelvetUi = struct {
     }
 
     /// Velvet v3 horizontal lockup (Notched Swatch 32x32 / 28px visible + Fraunces Soft SemiBold lowercase "velvet" at 36px).
-    /// Unified with the active felt dye (matching `client-tv/webos/styles.css`).
+    /// Unified with the active felt dye (matching `client-tv/web-shell/styles.css`).
     /// This is the sole call site of `FONT_BRAND` across the TV engine.
     fn brandLockup(self: *VelvetUi, dye_cols: core.DyeColors, a: f32) void {
         open(.{ .layout = .{

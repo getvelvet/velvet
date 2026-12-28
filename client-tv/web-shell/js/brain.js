@@ -1,4 +1,4 @@
-// Velvet Brain REST + WebSocket client for LG webOS (strict ES5 / Chromium 68 safe).
+// Velvet Brain REST + WebSocket client for web TVs (strict ES5 / Chromium 68 safe).
 // - Probes /health WITHOUT credentials before attaching any stored bearer token.
 // - Scopes stored TV bearer tokens and cached Home snapshots per verified brain_id.
 // - Single monotonic WS generation with exponential backoff & canonical "type" tagging.
@@ -1516,7 +1516,7 @@
         code: String(pairCode || "").replace(/\s+/g, "").trim(),
         role: "tv",
         device_id: prof.device_id,
-        device_name: prof.name || "LG webOS TV"
+        device_name: prof.name || root.VelvetPlatform.info.fallbackProfile.name
       })
     }).then(function (res) {
       if (!res || !res.token) throw new Error("Enrollment returned no token");

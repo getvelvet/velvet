@@ -1248,7 +1248,7 @@ pub const AppState = struct {
     credit_dark: motion.Fade = .{},
 
     // Settings values (hydrated from Android SharedPreferences via `nativeSetSettingsJson`)
-    platform_webos: bool = false,
+    web_platform: types.WebPlatform = .none,
     audio_output: types.AudioOutputSetting = .auto,
     volume_leveling_enabled: bool = false,
     match_frame_rate: bool = false,
@@ -5910,7 +5910,7 @@ pub const AppState = struct {
             .audio => {
                 buf[n] = .audio_output;
                 n += 1;
-                if (!self.platform_webos) {
+                if (self.web_platform == .none) {
                     buf[n] = .volume_leveling;
                     n += 1;
                 }
@@ -5928,7 +5928,7 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .chapters;
                 n += 1;
-                if (!self.platform_webos) {
+                if (self.web_platform == .none) {
                     buf[n] = .match_frame_rate;
                     n += 1;
                 }

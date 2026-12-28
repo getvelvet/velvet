@@ -146,12 +146,20 @@ const WS_CLOSE_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 pub fn create_router(state: Arc<BrainState>) -> Router {
     let cors_state = state.clone();
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
-            let extra_origins = tv_api_origins(&cors_state);
-            origin
-                .to_str()
-                .is_ok_and(|o| is_trusted_origin(o, &extra_origins))
-        }))
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, request| {
+                origin
+                    .to_str()
+                    .is_ok_and(|o| tv_api_origin_allowed(&cors_state, o, &request.headers))
+            },
+        ))
+        // A packaged Tizen app is recognised by its User-Agent too, so caches must key on it.
+        .vary([
+            header::ORIGIN,
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+            header::USER_AGENT,
+        ])
         .expose_headers([header::RETRY_AFTER])
         .allow_methods([
             Method::GET,
@@ -404,19 +412,48 @@ fn is_trusted_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// WebSocket origin check: native TV/CLI clients send no `Origin`; browsers
-/// must come from a trusted origin.
-fn ws_origin_allowed(headers: &HeaderMap, extra: &[String]) -> bool {
-    match headers.get(header::ORIGIN) {
-        None => true,
-        Some(value) => value.to_str().is_ok_and(|o| is_trusted_origin(o, extra)),
-    }
-}
-
 /// Exact packaged TV app origins permitted on TV API CORS and `/ws/remote`.
 /// Never a wildcard `file://` match, and intentionally excluded from
 /// [`configured_origins`] so admin/setup origin checks never trust packaged TV origins.
 pub const PACKAGED_TV_ORIGINS: &[&str] = &["file://tv.getvelvet-webos"];
+
+/// What every packaged Tizen app sends. It names no app, and a downloaded page in a desktop
+/// browser can send it too, so it counts only together with [`is_samsung_tv`].
+const PACKAGED_TIZEN_ORIGIN: &str = "file://";
+
+/// The one origin rule for the TV API: its CORS layer and `/ws/remote`. Admin and setup routes
+/// use [`admin::scoped_origin_allowed`] and never trust a packaged TV app.
+///
+/// Page scripts cannot choose the `User-Agent` of a preflight or a WebSocket upgrade, which keeps
+/// desktop `file://` pages out. Two apps on one Samsung TV still look alike here: only
+/// `require_auth = true`, with its per-TV bearer, tells them apart.
+pub(crate) fn tv_api_origin_allowed(state: &BrainState, origin: &str, headers: &HeaderMap) -> bool {
+    is_trusted_origin(origin, &tv_api_origins(state))
+        || (origin.trim() == PACKAGED_TIZEN_ORIGIN && is_samsung_tv(headers))
+}
+
+/// Samsung TVs open their `User-Agent` comment with `SMART-TV` and name `Tizen <version>` in it,
+/// as in `Mozilla/5.0 (SMART-TV; LINUX; Tizen 5.5) AppleWebKit/537.36 ...`.
+fn is_samsung_tv(headers: &HeaderMap) -> bool {
+    let mut agents = headers.get_all(header::USER_AGENT).iter();
+    let (Some(agent), None) = (agents.next(), agents.next()) else {
+        return false;
+    };
+    let Some((comment, _)) = agent
+        .to_str()
+        .ok()
+        .and_then(|agent| agent.strip_prefix("Mozilla/5.0 ("))
+        .and_then(|rest| rest.split_once(')'))
+    else {
+        return false;
+    };
+    let tokens = || comment.split(';').map(str::trim);
+    tokens().any(|t| t == "SMART-TV")
+        && tokens().any(|t| {
+            t.strip_prefix("Tizen ")
+                .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        })
+}
 
 fn configured_origins(state: &BrainState) -> Vec<String> {
     let tailscale_name = state.tailscale_name_url();
@@ -5229,7 +5266,11 @@ async fn remote_ws(
         tracing::warn!("rejected WebSocket upgrade with invalid or duplicate Origin header");
         return api_error(StatusCode::FORBIDDEN, "untrusted WebSocket origin").into_response();
     };
-    if !ws_origin_allowed(&headers, &tv_api_origins(&state)) {
+    // Native TV and CLI clients send no `Origin`.
+    if !request_origin
+        .as_deref()
+        .is_none_or(|origin| tv_api_origin_allowed(&state, origin, &headers))
+    {
         tracing::warn!(
             origin = %request_origin.as_deref().unwrap_or("<missing>"),
             "rejected WebSocket upgrade with untrusted Origin header"
@@ -8879,6 +8920,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    const TIZEN_55_AGENT: &str = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 5.5) AppleWebKit/537.36 (KHTML, like Gecko) 69.0.3497.106.1/5.5 TV Safari/537.36";
+    const TIZEN_80_AGENT: &str = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 8.0) AppleWebKit/537.36 (KHTML, like Gecko) 108.0.5359.1/8.0 TV Safari/537.36";
+    const DESKTOP_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
     #[test]
     fn origin_allowlist_accepts_lan_tailscale_loopback_only() {
         let extra = vec!["https://brain.tail1234.ts.net".to_string()];
@@ -8929,18 +8974,154 @@ mod tests {
         ] {
             assert!(!is_trusted_origin(bad, &mdns), "{bad} must be rejected");
         }
-        let mut headers = HeaderMap::new();
+    }
+
+    #[test]
+    fn samsung_tv_origin_rule_reads_the_user_agent_strictly() {
+        let tv = |agents: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for agent in agents {
+                headers.append(header::USER_AGENT, HeaderValue::from_static(agent));
+            }
+            is_samsung_tv(&headers)
+        };
+        for agent in [TIZEN_55_AGENT, TIZEN_80_AGENT] {
+            assert!(tv(&[agent]), "{agent} is a Samsung TV");
+        }
+        for agent in [
+            DESKTOP_AGENT,
+            "",
+            "SMART-TV Tizen 5.5",
+            "Mozilla/5.0 (smart-tv; LINUX; tizen 5.5) AppleWebKit/537.36",
+            "Mozilla/5.0 (Linux; Tizen 2.3; SAMSUNG SM-Z130H) AppleWebKit/537.3",
+            "Mozilla/5.0 (SMART-TV; LINUX; NotTizen 5.5) AppleWebKit/537.36",
+            "Mozilla/5.0 (SMART-TV; LINUX; Tizenish) AppleWebKit/537.36",
+            "Mozilla/5.0 (X11; Linux x86_64) SMART-TV; Tizen 5.5",
+        ] {
+            assert!(!tv(&[agent]), "{agent:?} is not a Samsung TV");
+        }
+        assert!(!tv(&[]), "no User-Agent");
         assert!(
-            ws_origin_allowed(&headers, &[]),
-            "native clients send no Origin"
+            !tv(&[TIZEN_55_AGENT, DESKTOP_AGENT]),
+            "ambiguous User-Agent"
         );
-        headers.insert(header::ORIGIN, HeaderValue::from_static("https://evil.com"));
-        assert!(!ws_origin_allowed(&headers, &[]));
-        headers.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("http://192.168.1.50:7420"),
+    }
+
+    #[tokio::test]
+    async fn tizen_packaged_origin_needs_a_samsung_tv_and_never_reaches_admin() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        let get = |path: &str, origin: &'static str, agent: &'static str| {
+            client
+                .get(format!("{base}{path}"))
+                .header("Origin", origin)
+                .header("User-Agent", agent)
+        };
+        let allow_origin = |response: &reqwest::Response| {
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .map(|value| value.to_str().unwrap().to_owned())
+        };
+
+        // 1. CORS, on a plain read and on a preflight.
+        let ok = get("/health", "file://", TIZEN_55_AGENT)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allow_origin(&ok).as_deref(), Some("file://"));
+        let vary = ok
+            .headers()
+            .get_all("vary")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            vary.contains("origin") && vary.contains("user-agent"),
+            "{vary}"
         );
-        assert!(ws_origin_allowed(&headers, &[]));
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/api/v1/home"))
+            .header("Origin", "file://")
+            .header("User-Agent", TIZEN_80_AGENT)
+            .header("Access-Control-Request-Method", "GET")
+            .header("Access-Control-Request-Headers", "authorization")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allow_origin(&preflight).as_deref(), Some("file://"));
+        for (origin, agent) in [
+            ("file://", DESKTOP_AGENT),
+            ("null", TIZEN_55_AGENT),
+            ("null", DESKTOP_AGENT),
+            ("file://other.app", TIZEN_55_AGENT),
+            ("file:///", TIZEN_55_AGENT),
+            ("https://evil.example", TIZEN_55_AGENT),
+        ] {
+            let denied = get("/health", origin, agent).send().await.unwrap();
+            assert_eq!(allow_origin(&denied), None, "{origin} from {agent}");
+        }
+
+        // 2. Admin and setup routes never trust it, TV bearer or not.
+        let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let tv_token = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &tv_code,
+                "Samsung Q80",
+                EnrolledRole::Tv("samsung-q80".into()),
+            )
+            .await
+            .unwrap();
+        let pairing: serde_json::Value = get("/api/v1/pairing", "file://", TIZEN_55_AGENT)
+            .bearer_auth(&tv_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pairing["pair_code"].as_str(), Some(""));
+        let diagnostics = get("/api/v1/diagnostics", "file://", TIZEN_55_AGENT)
+            .bearer_auth(&tv_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(diagnostics.status(), StatusCode::FORBIDDEN);
+
+        // 3. The WebSocket follows the same rule, and a refusal never spends the ticket.
+        let ticket: serde_json::Value = client
+            .post(format!("{base}/api/v1/ws/ticket"))
+            .bearer_auth(&tv_token)
+            .header("Origin", "file://")
+            .header("User-Agent", TIZEN_55_AGENT)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let path = format!("/ws/remote?ticket={}", ticket["ticket"].as_str().unwrap());
+        for (origin, agent, expected) in [
+            ("file://", DESKTOP_AGENT, StatusCode::FORBIDDEN),
+            ("null", TIZEN_55_AGENT, StatusCode::FORBIDDEN),
+            ("file://", TIZEN_55_AGENT, StatusCode::SWITCHING_PROTOCOLS),
+            ("file://", TIZEN_55_AGENT, StatusCode::UNAUTHORIZED),
+        ] {
+            let response = get(&path, origin, agent)
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{origin} from {agent}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

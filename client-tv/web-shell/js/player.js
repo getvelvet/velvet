@@ -1,4 +1,5 @@
-// Velvet Starfish <video> Player Adapter for LG webOS (Path A2, strict ES5).
+// Velvet player for web TVs (Path A2, strict ES5). `video` is Starfish's own <video> on webOS and
+// client-tv/tizen/js/avplay-video.js, which wears the same surface, on Tizen.
 // Direct-plays 4K 10-bit HEVC/AV1/VP9 HDR10 + AC-3/E-AC-3 MKV with zero transcode,
 // drives Brain's direct-play embedded MKV + external subtitle endpoints, reports
 // video geometry + VideoFitMemory, PlaybackOutcomePolicy, fenced progress with
@@ -163,6 +164,7 @@
       if (self.yielded) return self.pause();
       self._metadataReady = true;
       self._applyPreferredAudio();
+      self._reportVideoGeometry();
       if (!self._firstFrameMs && self._startMs) {
         self._firstFrameMs = Math.max(1, Date.now() - self._startMs);
       }
@@ -334,7 +336,8 @@
     if (!this.core || !this.video) return;
     var w = this.video.videoWidth || 0;
     var h = this.video.videoHeight || 0;
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0 || this._geometry === w + "x" + h) return;
+    this._geometry = w + "x" + h;
     var savedFit = getFitMemory(fitKey(this)) || "fit";
     this.setVideoFit(savedFit, false);
     var aspect = Math.round((w / h) * 1000) / 1000;
@@ -383,6 +386,7 @@
     this.viewer = opts.viewer || (this.brain && this.brain.viewer);
     this.languages = opts.languages || {};
     this._metadataReady = false;
+    this._geometry = "";
     this._audioChosen = false;
     this._audioIndex = undefined;
     this.active = true;
@@ -724,12 +728,12 @@
     if (trackId == null || !Number.isSafeInteger(idx) || idx < 0 || !list || idx >= list.length) return;
     // A manual choice wins even if metadata or a caption response arrives
     // later. Enable first so a read-only implementation cannot mute playback.
-    this._audioChosen = true;
     var before = [];
     try {
       for (var i = 0; i < list.length; i++) before.push(list[i].enabled);
       if (!before[idx]) list[idx].enabled = true;
       if (!list[idx].enabled) return;
+      this._audioChosen = true;
       for (var j = 0; j < list.length; j++) {
         if (j !== idx && list[j].enabled) list[j].enabled = false;
       }

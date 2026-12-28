@@ -1,4 +1,4 @@
-// Velvet for LG webOS — Path A2 Shell (Wasm32 Core + Retained 60fps Composited DOM).
+// Velvet for web TVs — Path A2 Shell (Wasm32 Core + Retained 60fps Composited DOM).
 // Strict ES5 / Chromium 68 safe; zero innerHTML on Brain/metadata strings.
 // `state.zig` (compiled to velvet_core{_simd}.wasm) is the single source of truth for
 // focus, navigation, springs, WallClock Ends-at, 3-column Settings, Source Picker,
@@ -13,9 +13,13 @@
   var StarfishPlayer = root.VelvetStarfishPlayer;
   var SourceRollback = root.VelvetSourceRollback;
   var NavSounds = root.VelvetNavSounds;
+  // What differs between LG and Samsung: js/platform.js in client-tv/webos and client-tv/tizen.
+  var Platform = root.VelvetPlatform;
 
   var FLAG_REDUCED_MOTION = 1;
-  var FLAG_WEBOS_PLATFORM = 2;
+  // Samsung's on-screen keyboard, whatever its key map says about the rest.
+  var KEY_IME_DONE = 65376;
+  var KEY_IME_CANCEL = 65385;
   var APP_VERSION = "0.2.0";
 
   var elCache = {};
@@ -155,6 +159,7 @@
     rafId: 0,
     lastFrameMs: 0,
     lowRateTimer: 0,
+    trailerGen: 0,
     snapshots: {},
     okHoldTimer: 0,
     okHoldFired: false,
@@ -328,9 +333,9 @@
       brain_source: state.brainSourceManual ? "explicit" : "discovered",
       brain_reachable: !!state.brain.connected,
       brain_socket_open: !!state.brain.wsConnected,
-      device_name: prof.name || "LG webOS TV",
-      device_model: meta.model || prof.model || "LG webOS TV",
-      device_id: prof.device_id || "lg-webos-tv",
+      device_name: prof.name || Platform.info.fallbackProfile.name,
+      device_model: meta.model || prof.model || Platform.info.fallbackProfile.name,
+      device_id: prof.device_id || Platform.info.fallbackProfile.device_id,
       max_resolution: (prof.max_width || 1920) >= 3840 ? "4K UHD" : "1080p",
       codecs: codecs.join(" · ") || "H.264 · AAC",
       max_bitrate_mbps: prof.max_bitrate_mbps || 65,
@@ -365,8 +370,8 @@
     }
     var payload = {
       type: "device_state",
-      device_id: profile.device_id || "lg-webos-tv",
-      device_name: profile.name || "LG webOS TV",
+      device_id: profile.device_id || Platform.info.fallbackProfile.device_id,
+      device_name: profile.name || Platform.info.fallbackProfile.name,
       screen: screen,
       now_playing: nowPlaying
     };
@@ -1240,6 +1245,7 @@
 
   // ---------------- Detail Trailer Preview ----------------
   function stopDetailTrailer() {
+    state.trailerGen += 1;
     var vid = $("detail-trailer-video");
     if (!vid) return;
     try {
@@ -1259,7 +1265,10 @@
     if (!m) return;
     var muted = cmd.muted !== false;
     var brain = state.brain;
+    var gen = ++state.trailerGen;
     brain.getTrailer(m[1], m[2]).then(brain.forViewer(function (info) {
+      // Samsung cannot run this <video> next to AVPlay, and nothing starts behind another app.
+      if (gen !== state.trailerGen || (state.player && state.player.active) || document.hidden) return;
       if (!info || !info.stream_url || !root.VelvetBrain.isSafeHttpUrl(info.stream_url)) return;
       if (state.core.u32("screen_mode") !== ABI.ScreenMode.detail) return;
       vid.muted = muted;
@@ -2004,9 +2013,7 @@
     applyPosterSize(patch.poster_size);
     saveLocalTvPrefs(patch);
     if (state.brain.viewer.id === "guest") return;
-    if (root.VelvetLuna && root.VelvetLuna.setAudioOverride) {
-      root.VelvetLuna.setAudioOverride(patch.audio_output);
-    }
+    Platform.setAudioOverride(patch.audio_output);
     if (state.deviceProfile) {
       var resolved = patch.audio_output !== "auto"
         ? patch.audio_output
@@ -2072,9 +2079,7 @@
     resetLocalTvPrefs();
     resetCaptionPreferences();
     if (state.brain.viewer.id === "guest") return;
-    if (root.VelvetLuna && root.VelvetLuna.setAudioOverride) {
-      root.VelvetLuna.setAudioOverride("auto");
-    }
+    Platform.setAudioOverride("auto");
     if (state.brain && state.brain.connected) {
       state.brain.getHouseholdPrefs().then(state.brain.forViewer(function (hp) {
         if (hp && Object.prototype.hasOwnProperty.call(hp, "lights_out_mins")) {
@@ -2440,7 +2445,11 @@
       state.playbackQueueCtx = null;
       if (!opts.isRecovery) clearRecoveryHold();
       state.brain.unitStarted(req.media_id, req.season, req.episode, playbackId);
+      stopDetailTrailer();
     }
+    // Home was pressed while this resolved, or a backup takes over from a paused source: it is
+    // there on return, but nothing plays.
+    var quiet = accepted && (document.hidden || (!!opts.isFallback && state.player.active && state.player.playWhenReady === false));
     var started = state.player.start({
       url: url,
       viewer: viewer,
@@ -2465,8 +2474,7 @@
     } else if (accepted) {
       state.rollback.resume(Date.now());
     }
-    // Home was pressed while the pick resolved: it is there on return, but nothing plays.
-    if (accepted && opts.isSwitch && document.hidden) state.player.pause();
+    if (quiet) state.player.pause();
     return started;
   }
 
@@ -5350,11 +5358,29 @@
     return c.u32("focus_zone") === ABI.FocusZone.top_tabs;
   }
 
+  // Enter in a Settings field.
+  function submitField(id) {
+    if (id === "brain-url-input") connectBrain($("brain-url-input").value);
+    else if (id === "tv-pair-input") pairTv($("tv-pair-input").value);
+  }
+
+  // Closes the on-screen keyboard. Done also submits. Neither may leave setup or the app, and
+  // Samsung needs the key's default action, so nothing here prevents it.
+  function handleImeKey(done) {
+    var field = document.activeElement;
+    if (!field || field.tagName !== "INPUT") return;
+    field.blur();
+    if (!$("setup-overlay").hidden) {
+      $("setup-connect-btn").focus();
+      if (done) $("setup-connect-btn").click();
+    } else if (done) submitField(field.id);
+  }
+
   function handleSetupKey(ev) {
-    var kc = ev.keyCode;
+    var kc = Platform.mapKey(ev);
     if (kc === 461 || kc === 27) {
       ev.preventDefault();
-      if (root.VelvetLuna && root.VelvetLuna.platformBack) root.VelvetLuna.platformBack();
+      Platform.exit();
       return;
     }
     var focusables = [$("setup-url")];
@@ -5381,8 +5407,13 @@
     var PK = ABI.PointerKind;
 
     document.addEventListener("keydown", function (ev) {
-      var kc = ev.keyCode;
+      var kc = Platform.mapKey(ev);
       var rep = !!ev.repeat;
+
+      if (kc === KEY_IME_DONE || kc === KEY_IME_CANCEL) {
+        handleImeKey(kc === KEY_IME_DONE);
+        return;
+      }
 
       if (!$("setup-overlay").hidden) {
         handleSetupKey(ev);
@@ -5397,8 +5428,7 @@
           ev.preventDefault();
           var actId = document.activeElement.id;
           document.activeElement.blur();
-          if (actId === "brain-url-input") connectBrain($("brain-url-input").value);
-          else if (actId === "tv-pair-input") pairTv($("tv-pair-input").value);
+          submitField(actId);
         }
         return;
       }
@@ -5416,8 +5446,8 @@
           state.playGen += 1;
           hideToast();
         }
-        if (isAtRootBack() && root.VelvetLuna && root.VelvetLuna.platformBack) {
-          root.VelvetLuna.platformBack();
+        if (isAtRootBack()) {
+          Platform.exit();
           return;
         }
         state.core.dpad(DA.back, false);
@@ -5457,7 +5487,7 @@
         return;
       }
 
-      // LG webOS Media Keys: Play=415, Pause=19, Play/Pause=179, Stop=413, FF=417, RW=412, Next=425/33, Prev=424/34, Info=457, T=84
+      // Media keys (webOS codes; see Platform.mapKey): Play=415, Pause=19, Play/Pause=179, Stop=413, FF=417, RW=412, Next=425/33, Prev=424/34, Info=457, T=84
       if (kc === 415) {
         ev.preventDefault();
         if (rep) return;
@@ -5709,9 +5739,12 @@
           state.player._reportProgress(false, false, true);
         }
         stopDetailTrailer();
-        if (root.VelvetLuna && root.VelvetLuna.keepScreenOn) root.VelvetLuna.keepScreenOn(false);
+        Platform.keepScreenOn(false);
         if (NavSounds && NavSounds.suspend) NavSounds.suspend();
+        // Last: the pause and its progress report above still need the player.
+        if (state.player) Platform.onHide(state.player.video);
       } else {
+        if (state.player) Platform.onShow(state.player.video);
         if (NavSounds && NavSounds.resume) NavSounds.resume();
         settleDeferredRevert();
         runRecoveryCheck(state.recoveryHold);
@@ -5742,7 +5775,7 @@
     });
 
     window.addEventListener("beforeunload", function () {
-      if (root.VelvetLuna && root.VelvetLuna.keepScreenOn) root.VelvetLuna.keepScreenOn(false);
+      Platform.keepScreenOn(false);
       if (state.player && state.player.active) state.player.stop(false, false, true);
     });
   }
@@ -6165,7 +6198,7 @@
     if (msgEl) msgEl.textContent = "Scanning your home network for Velvet Brain…";
     var ipPromise = (state.hwMeta && state.hwMeta.ipAddress)
       ? Promise.resolve(state.hwMeta.ipAddress)
-      : (root.VelvetLuna && root.VelvetLuna.getLocalIp ? root.VelvetLuna.getLocalIp().catch(function () { return ""; }) : Promise.resolve(""));
+      : Platform.getLocalIp().catch(function () { return ""; });
 
     return ipPromise.then(function (seedIp) {
       return state.brain.discoverLan(seedIp || "");
@@ -6392,33 +6425,20 @@
 
     var tvPrefs = loadLocalTvPrefs();
     applyPosterSize(tvPrefs.poster_size || "regular");
-    var bootFlags = (tvPrefs.reduced_motion ? FLAG_REDUCED_MOTION : 0) | FLAG_WEBOS_PLATFORM;
+    var bootFlags = (tvPrefs.reduced_motion ? FLAG_REDUCED_MOTION : 0) | Platform.info.coreFlag;
 
-    var hwPromise = root.VelvetLuna && root.VelvetLuna.probeHardware
-      ? root.VelvetLuna.probeHardware().catch(function () { return null; })
-      : Promise.resolve(null);
+    setText("setup-eyebrow", "VELVET FOR " + Platform.info.label.toUpperCase());
+
+    var hwPromise = Platform.probeHardware().catch(function () { return null; });
 
     Promise.all([core.loadBrowser("wasm/", bootFlags), hwPromise]).then(function (results) {
       var hw = results[1];
-      state.deviceProfile = hw ? hw.profile : {
-        device_id: "lg-webos-tv",
-        name: "LG webOS TV",
-        model: "webOS",
-        max_width: 3840,
-        max_height: 2160,
-        supports_hevc: true,
-        supports_av1: true,
-        supports_dolby_vision: false,
-        supports_hdr10: true,
-        audio_output: "stereo_pcm",
-        max_bitrate_mbps: 65,
-        device_class: "tv",
-        containers: ["mkv", "mp4", "hls_fmp4", "webm"]
-      };
+      state.deviceProfile = hw ? hw.profile : Platform.info.fallbackProfile;
       state.hwMeta = hw ? hw.meta : null;
 
+      var video = Platform.createVideo($("starfish-video"));
       state.player = new StarfishPlayer({
-        video: $("starfish-video"),
+        video: video,
         brain: brain,
         core: core,
         captions: captions,
@@ -6430,15 +6450,12 @@
           }
           if (st.active !== undefined) {
             document.body.classList.toggle("playing", !!st.active);
-            $("starfish-video").hidden = !st.active;
+            Platform.showVideo(video, !!st.active);
           }
           if (st.buffering !== undefined) {
             updatePlaybackQueueFlag({ buffering: !!st.buffering });
           }
-          if (root.VelvetLuna && root.VelvetLuna.keepScreenOn) {
-            var keep = !!(state.player && state.player.active && state.player.video && !state.player.video.paused);
-            root.VelvetLuna.keepScreenOn(keep);
-          }
+          Platform.keepScreenOn(!!(state.player && state.player.active && !video.paused));
           pushWsDeviceState();
           requestFrame();
         },
@@ -6458,19 +6475,17 @@
       bindInput();
       startWsStateHeartbeat();
 
-      if (root.VelvetLuna && root.VelvetLuna.subscribeNetwork) {
-        root.VelvetLuna.subscribeNetwork(function (net) {
-          if (net && net.ipAddress && state.hwMeta) state.hwMeta.ipAddress = net.ipAddress;
-          var lan = net && typeof net.lanUp === "boolean" ? net.lanUp : !!(net && net.online);
-          state.lanUp = lan;
-          if (lan && brain.baseUrl && !brain.connected && !state.recoveryHold) {
-            connectBrain(brain.baseUrl);
-          }
-          if (lan && state.recoveryHold && state.recoveryHold.layer === "A") {
-            runRecoveryCheck(state.recoveryHold);
-          }
-        });
-      }
+      Platform.subscribeNetwork(function (net) {
+        if (net && net.ipAddress && state.hwMeta) state.hwMeta.ipAddress = net.ipAddress;
+        var lan = net && typeof net.lanUp === "boolean" ? net.lanUp : !!(net && net.online);
+        state.lanUp = lan;
+        if (lan && brain.baseUrl && !brain.connected && !state.recoveryHold) {
+          connectBrain(brain.baseUrl);
+        }
+        if (lan && state.recoveryHold && state.recoveryHold.layer === "A") {
+          runRecoveryCheck(state.recoveryHold);
+        }
+      });
 
       // Hydrate persisted TV preferences + hardware telemetry before first paint
       if (Object.keys(tvPrefs).length > 0) {

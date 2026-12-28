@@ -1,4 +1,4 @@
-/* Velvet for LG webOS — Velvet v3 (Nap x Oxblood + Quiet Champagne Lamplight, 1:1 Android TV Parity)
+/* Velvet web TV shell — Velvet v3 (Nap x Oxblood + Quiet Champagne Lamplight, 1:1 Android TV Parity)
  * Mineral Obsidian #0A0908 · Quiet Champagne #E9DABB lamplight focus/scrub · Velvet Oxblood #5C1420 (+ 5-Dye Swatch Book)
  * PowerVR BXE-4-32 budget: compositor-only transform/opacity, ZERO backdrop-filter,
  * ZERO filter animations, ZERO box-shadow animations, >= 20px ten-foot type floor.
@@ -166,13 +166,22 @@ html, body {
   width: 1920px;
   height: 1080px;
   overflow: hidden;
-  background: var(--obsidian);
   color: var(--ink);
   font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
   font-size: 22px;
   line-height: 1.35;
   -webkit-font-smoothing: antialiased;
   user-select: none;
+}
+
+/* Only <body> paints the ground, so `body.playing` can clear the whole page: Samsung draws AVPlay
+   on a plane behind it. */
+html {
+  background: transparent;
+}
+
+body {
+  background: var(--obsidian);
 }
 
 /* Modality latch: D-pad disables pointer events on the stage so parked cursors never steal focus */

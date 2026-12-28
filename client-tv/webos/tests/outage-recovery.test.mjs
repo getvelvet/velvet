@@ -8,11 +8,11 @@ const WEBOS_DIR = path.resolve(import.meta.dirname, "..");
 const SHELL_DIR = path.resolve(import.meta.dirname, "../../web-shell");
 
 function loadScript(ctx, rel) {
-  const full = path.join(rel === "js/luna.js" ? WEBOS_DIR : SHELL_DIR, rel);
+  const full = path.join(rel === "js/platform.js" ? WEBOS_DIR : SHELL_DIR, rel);
   vm.runInContext(fs.readFileSync(full, "utf8"), ctx, { filename: full });
 }
 
-test("luna.js splits lanUp from internetUp so ISP outages do not mark LAN offline", () => {
+test("platform.js splits lanUp from internetUp so ISP outages do not mark LAN offline", () => {
   let cb = null;
   const ctx = vm.createContext({
     console,
@@ -24,10 +24,10 @@ test("luna.js splits lanUp from internetUp so ISP outages do not mark LAN offlin
     },
   });
   ctx.window = ctx;
-  loadScript(ctx, "js/luna.js");
+  loadScript(ctx, "js/platform.js");
 
   const events = [];
-  ctx.VelvetLuna.subscribeNetwork((ev) => events.push(ev));
+  ctx.VelvetPlatform.subscribeNetwork((ev) => events.push(ev));
   assert.equal(typeof cb, "function");
 
   // LAN Wi-Fi connected, ISP internet down:
@@ -154,6 +154,7 @@ test("app.js outage recovery resumes after automaticGen clears, honors 10m cap P
       requestAnimationFrame: () => 1,
       document: { getElementById: () => null },
     });
+    loadScript(context, "js/platform.js");
     loadScript(context, "js/brain.js");
     loadScript(context, "js/player.js");
     loadScript(context, "js/source-rollback.js");
