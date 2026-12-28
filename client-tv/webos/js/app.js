@@ -737,6 +737,7 @@
       pos: pos,
       sinceMs: sinceMs,
       delayMs: existing ? Math.min(5000, Math.max(2000, existing.delayMs || 2000)) : 2000,
+      checkGen: 0,
       probeInFlight: false,
       resuming: false,
       paused: existing ? existing.paused : !(state.player && state.player.playWhenReady),
@@ -785,6 +786,15 @@
     hold.delayMs = Math.min(5000, Math.floor(hold.delayMs * 1.5));
   }
 
+  // A pick made over a hold outranks the check already on its way: whatever that one still
+  // answers is void. The hold waits the pick out, then asks afresh if it is still here.
+  function restartRecoveryCheck(hold) {
+    hold.checkGen += 1;
+    hold.probeInFlight = false;
+    hold.resuming = false;
+    scheduleRecoveryCheck(hold);
+  }
+
   function runRecoveryCheck(hold) {
     if (!hold || state.recoveryHold !== hold || hold.probeInFlight || hold.resuming || hold.paused || hold.expired) return;
     // Nothing starts behind another app. Coming back runs this again.
@@ -808,8 +818,10 @@
       scheduleRecoveryCheck(hold);
       return;
     }
+    var checkGen = hold.checkGen;
     hold.probeInFlight = true;
     state.brain.probeHealth(state.brain.baseUrl, 2500, true).then(function (res) {
+      if (checkGen !== hold.checkGen) return;
       hold.probeInFlight = false;
       if (state.recoveryHold !== hold || hold.resuming || hold.paused || hold.expired || document.hidden) return;
       if (holdIsStale(hold)) {
@@ -848,6 +860,7 @@
       resumeOpts.expectedPlaybackId = hold.playbackId || undefined;
       launchStreamCandidate(resumeOpts);
     }, function () {
+      if (checkGen !== hold.checkGen) return;
       hold.probeInFlight = false;
       if (state.recoveryHold !== hold || hold.resuming || hold.paused || hold.expired) return;
       if (holdIsStale(hold)) {
@@ -1011,7 +1024,12 @@
       resumeStalled();
       return;
     }
-    if (!player.active || !player.yielded) return toggle ? player.togglePause() : player.play();
+    if (!player.active || !player.yielded) {
+      // Nothing starts behind another app. A toggle can still pause what plays, and a source
+      // with no picture yet only notes what was asked.
+      if (document.hidden && player.active && !player.stalled && !player.detached && player.video.paused) return;
+      return toggle ? player.togglePause() : player.play();
+    }
     if (player.viewer !== state.brain.viewer) return;
     // An explicit Play after Catch needs a new lease. Keep the old session
     // yielded while resolving so Back cannot overwrite the phone's position.
@@ -2348,6 +2366,7 @@
     state.fallbackMeta = null;
 
     if (player && player.active) state.pendingSwitch = gen;
+    if (state.recoveryHold) restartRecoveryCheck(state.recoveryHold);
     showToast("Starting stream…", true);
     launchStreamCandidate({
       gen: gen,
@@ -2446,6 +2465,8 @@
     } else if (accepted) {
       state.rollback.resume(Date.now());
     }
+    // Home was pressed while the pick resolved: it is there on return, but nothing plays.
+    if (accepted && opts.isSwitch && document.hidden) state.player.pause();
     return started;
   }
 
@@ -2648,9 +2669,14 @@
     var viewer = brain.viewer;
     var gen = opts.gen || state.playGen;
     var session = playerSession();
+    var checkGen = opts.recoveryHold ? opts.recoveryHold.checkGen : 0;
+    // A pick made since restarted the hold's check, so this one no longer speaks for it.
+    function overtaken() {
+      return !!opts.recoveryHold && checkGen !== opts.recoveryHold.checkGen;
+    }
     function stillWanted() {
       if (opts.isRecovery) {
-        if (session !== playerSession()) return false;
+        if (session !== playerSession() || overtaken()) return false;
         var activeHold = opts.recoveryHold;
         if (activeHold) {
           if (state.recoveryHold !== activeHold || activeHold.paused || activeHold.expired) {
@@ -2672,7 +2698,7 @@
     // A hold whose recovery came at the wrong moment tries again.
     function unwanted() {
       if (stillWanted()) return false;
-      scheduleRecoveryCheck(opts.recoveryHold);
+      if (!overtaken()) scheduleRecoveryCheck(opts.recoveryHold);
       return true;
     }
     // A retry answered after Pause or Home starts nothing. Its source waits in a hold for Play.
@@ -2687,7 +2713,7 @@
       req.expected_playback_id = opts.expectedPlaybackId;
       req.switch_seq = ++state.switchSeq;
     }
-    var replaced = opts.isRecovery ? opts.expectedPlaybackId : opts.isFallback ? "" : playingUnitId(req);
+    var replaced = opts.isRecovery ? opts.expectedPlaybackId : playingUnitId(req);
     if (replaced && opts.isSwitch) {
       // Exact, so a slow reply can never retire a newer play. The Brain may still hold an
       // earlier switch from this same play that was dropped or lost: this later one replaces it.
@@ -2697,7 +2723,7 @@
     }
     function settled() {
       if (state.pendingSwitch === gen) state.pendingSwitch = 0;
-      if (opts.recoveryHold) opts.recoveryHold.resuming = false;
+      if (opts.recoveryHold && !overtaken()) opts.recoveryHold.resuming = false;
     }
     return brain.playStream(req)
       .then(function (reply) {

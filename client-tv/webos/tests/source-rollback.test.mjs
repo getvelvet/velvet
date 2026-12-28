@@ -413,6 +413,136 @@ test("a recovery answered while a pick resolves loses to it, and is tried again 
   }
 });
 
+test("a recovery sent before a pick cannot end the hold once that pick fails or is cancelled", async () => {
+  const superseded = () => Object.assign(new Error("moved"), { status: 409, code: "SUPERSEDED" });
+  for (const how of ["fails", "cancelled"]) {
+    for (const late of ["before the next check", "during the next check"]) {
+      const name = `${how}, ${late}`;
+      const t = shell();
+      t.bindInput();
+      await t.playA();
+      let up = false;
+      t.onHealth(async () => { if (!up) throw new Error("offline"); return { info: { wan: "online" } }; });
+      t.fail(2);
+      await flush();
+      const hold = t.state.recoveryHold;
+      up = true;
+      const old = Promise.withResolvers(), pick = Promise.withResolvers(), fresh = Promise.withResolvers();
+      t.onPlay((_req, n) => [, , old.promise, pick.promise, fresh.promise][n]);
+      await t.run(4000);
+      assert.equal(t.plays.length, 2, name);
+      await t.pick(B);
+      // Held back so that the late answer can land first.
+      const probe = Promise.withResolvers();
+      t.onHealth(() => probe.promise);
+      if (how === "fails") pick.reject(Object.assign(new Error("gone"), { status: 502, code: "ADDON_SOURCE_GONE" }));
+      else t.docListeners.keydown({ keyCode: 461, preventDefault() {} });
+      await flush();
+      await t.run(6000);
+      if (late === "during the next check") {
+        probe.resolve({ info: { wan: "online" } });
+        await flush();
+        assert.equal(t.plays.length, 4, name);
+      }
+      old.reject(superseded());
+      await flush();
+      assert.equal(t.state.recoveryHold, hold, name);
+      assert.equal(t.player.yielded, false, name);
+      assert.notEqual(t.toast(), "Playback moved to another device", name);
+      probe.resolve({ info: { wan: "online" } });
+      await t.run(12_000);
+      assert.deepEqual(t.plays.map(r => r.stream_id), [A.id, A.id, B.id, A.id], name + ": one fresh recovery");
+      assert.equal(t.plays[3].expected_playback_id, "pb-1", name);
+      fresh.resolve({});
+      await flush();
+      assert.equal(t.player.playbackId, "pb-4", name);
+      assert.equal(t.state.recoveryHold, null, name);
+    }
+  }
+});
+
+test("a health check sent before a pick says nothing once that pick fails", async () => {
+  for (const healthy of [true, false]) {
+    const t = shell();
+    await t.playA();
+    t.onHealth(async () => { throw new Error("offline"); });
+    t.fail(2);
+    await flush();
+    const hold = t.state.recoveryHold, old = Promise.withResolvers();
+    t.onHealth(() => old.promise);
+    await t.run(3000);
+    assert.equal(hold.probeInFlight, true);
+    t.onPlay(req => { if (req.stream_id === B.id) throw Object.assign(new Error("gone"), { status: 502, code: "ADDON_SOURCE_GONE" }); });
+    await t.pick(B);
+    if (healthy) old.resolve({ info: { wan: "online" } });
+    else old.reject(new Error("offline"));
+    await flush();
+    assert.equal(t.state.recoveryHold, hold);
+    assert.equal(t.plays.length, 2, "the old check starts nothing");
+    t.onHealth(async () => ({ info: { wan: "online" } }));
+    await t.run(6000);
+    assert.deepEqual(t.plays.map(r => r.stream_id), [A.id, B.id, A.id]);
+    assert.equal(t.player.playbackId, "pb-3");
+  }
+});
+
+test("a pick answered behind another app waits there, silent, for Play in front", async () => {
+  for (const over of ["playing", "held"]) {
+    const t = shell();
+    t.bindInput();
+    await t.playA();
+    if (over === "held") {
+      t.onHealth(async () => { throw new Error("offline"); });
+      t.fail(2);
+      await flush();
+      assert.equal(t.state.recoveryHold.layer, "B");
+    }
+    const reply = Promise.withResolvers();
+    t.onPlay(() => reply.promise);
+    await t.pick(B);
+    t.hide(true);
+    reply.resolve({});
+    await flush();
+    assert.equal(t.player.playbackId, "pb-2", over);
+    assert.equal(t.state.recoveryHold, null, over);
+    assert.equal(t.video.paused, true, over);
+    assert.equal(t.player.playWhenReady, false, over);
+    for (const ev of [{ type: "playback_control", action: "play" }, { type: "playback_control", action: "toggle" }, { type: "play_pause" }]) {
+      t.handleWsEvent(ev);
+      await flush();
+      assert.equal(t.video.paused, true, `${over}, ${ev.action ?? ev.type} while hidden`);
+    }
+    await t.run(60_000);
+    assert.equal(t.player.playbackId, "pb-2", over + ": no time runs out there");
+    t.hide(false);
+    await flush();
+    assert.equal(t.video.paused, true, over);
+    t.handleWsEvent({ type: "playback_control", action: "play" });
+    assert.equal(t.video.paused, false, over);
+  }
+});
+
+test("a remote's Play does not resume a paused source behind another app, but can still pause one", async () => {
+  const t = shell();
+  t.bindInput();
+  await t.playA();
+  t.hide(true);
+  for (const action of ["play", "toggle"]) {
+    t.handleWsEvent({ type: "playback_control", action });
+    await flush();
+    assert.equal(t.video.paused, true, action);
+    assert.equal(t.player.playWhenReady, false, action);
+  }
+  t.hide(false);
+  assert.equal(t.video.paused, true);
+  t.handleWsEvent({ type: "playback_control", action: "play" });
+  assert.equal(t.video.paused, false);
+  t.hide(true);
+  t.video.paused = false; // a TV that plays on regardless
+  t.handleWsEvent({ type: "playback_control", action: "toggle" });
+  assert.equal(t.video.paused, true);
+});
+
 test("Play behind another app opens a held source only once the app is back", async () => {
   // Held by an outage, already asking for its stream again, or stalled with no hold at all.
   for (const how of ["held", "resuming", "stalled"]) {
@@ -886,6 +1016,38 @@ test("a retry of the old source already on its way loses to the pick made meanwh
   await flush();
   assert.equal(t.player.playbackId, "pb-3");
   assert.deepEqual(t.releases.filter(r => r === "lease-2" || r.lease === "lease-2"), ["lease-2"]);
+});
+
+test("an automatic backup dropped for a pick gives the playhead back, so the pick is not refused", async () => {
+  const t = shell();
+  await t.playA();
+  // The Brain's side: a play takes the title when asked, a strict one only from its holder.
+  let holder = "pb-1";
+  const backup = Promise.withResolvers();
+  t.onPlay((req, n) => {
+    if (req.strict_expected_playback_id && req.expected_playback_id !== holder) {
+      throw Object.assign(new Error("moved"), { status: 409, code: "SUPERSEDED" });
+    }
+    holder = "pb-" + n;
+    return n === 2 ? backup.promise : {};
+  });
+  const release = t.brain.releaseStream;
+  t.brain.releaseStream = async (lease, keepalive, viewer, abandoned) => {
+    if (abandoned && abandoned === holder) holder = "pb-1";
+    return release(lease, keepalive, viewer, abandoned);
+  };
+  t.fail(3);
+  await flush();
+  assert.deepEqual([t.plays[1].stream_id, ...fence(t.plays[1])], [B.id, undefined, undefined, undefined]);
+  t.executeCommand({ cmd: "fetch_streams", media_id: MOVIE, over_video: true });
+  await flush();
+  backup.resolve({});
+  await flush();
+  assert.deepEqual(t.releases, [{ lease: "lease-2", abandoned: "pb-2" }]);
+  await t.pick(C);
+  assert.deepEqual([t.plays[2].stream_id, ...fence(t.plays[2])], [C.id, "pb-1", true, 1]);
+  assert.equal(t.player.playbackId, "pb-3");
+  assert.equal(t.player.yielded, false);
 });
 
 test("a phone's play of the same title is not fenced, but dropping it gives the playhead back too", async () => {
