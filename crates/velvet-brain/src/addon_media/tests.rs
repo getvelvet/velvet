@@ -775,6 +775,10 @@ fn every_byte_of_a_grant_is_signed_and_only_by_the_brain_that_minted_it() {
         forged
     };
     let later = hex::encode((grant.expires_at + 3600).to_be_bytes());
+    // The key is random, so the tag is too: no fixed byte is sure to differ.
+    let tag_at = GRANT_PAYLOAD_LEN * 2;
+    let tag_byte = u8::from_str_radix(&token[tag_at..tag_at + 2], 16).unwrap();
+    let other_tag = format!("{:02x}", tag_byte ^ 0xff);
     for (what, forged) in [
         ("the version", with(0, "02")),
         ("the version, to none", with(0, "00")),
@@ -783,7 +787,7 @@ fn every_byte_of_a_grant_is_signed_and_only_by_the_brain_that_minted_it() {
         ("the incarnation", with(4, "0000000000000008")),
         ("the expiry", with(20, &later)),
         ("the nonce", with(36, "5d")),
-        ("the tag", with(GRANT_PAYLOAD_LEN * 2, "00")),
+        ("the tag", with(tag_at, &other_tag)),
     ] {
         assert_eq!(
             tickets.verify(&relay, Some(&query(&forged))),

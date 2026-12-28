@@ -412,7 +412,9 @@ jobs:
     name: Rust macOS (${{ inputs.tier || 'tier1' }})
     needs: [plan]
     if: needs.plan.outputs.run_macos == 'true'
-    runs-on: macos-26
+    # Tier 1 uses the Intel pool: arm64 macOS runners are often out of capacity.
+    # Tier 2 keeps arm64, and with it the NEON artwork paths.
+    runs-on: ${{ (inputs.tier || 'tier1') == 'tier2' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
@@ -428,11 +430,11 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ci-macos-arm64-debug
+          key: ci-macos-${{ runner.arch }}-debug
           cache-on-failure: true
-      - name: Clippy (aarch64-apple-darwin)
+      - name: Clippy (macOS ${{ runner.arch }})
         run: cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-artwork --lib --bins --tests -- -D warnings
-      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, CLI, MCP, arm64 NEON artwork)
+      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, CLI, MCP, artwork)
         run: |
           set -euo pipefail
           cargo test --locked -p velvet-brain --lib -- --test-threads=4
