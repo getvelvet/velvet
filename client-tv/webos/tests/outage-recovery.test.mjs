@@ -5,9 +5,10 @@ import path from "node:path";
 import vm from "node:vm";
 
 const WEBOS_DIR = path.resolve(import.meta.dirname, "..");
+const SHELL_DIR = path.resolve(import.meta.dirname, "../../web-shell");
 
 function loadScript(ctx, rel) {
-  const full = path.join(WEBOS_DIR, rel);
+  const full = path.join(rel === "js/luna.js" ? WEBOS_DIR : SHELL_DIR, rel);
   vm.runInContext(fs.readFileSync(full, "utf8"), ctx, { filename: full });
 }
 
@@ -136,7 +137,7 @@ test("player.js ignores stalled while advancing and defers code 4 error classifi
 });
 
 test("app.js outage recovery resumes after automaticGen clears, honors 10m cap Play, and drops stale health races", async () => {
-  const ABI = (await import("../js/abi_layout.js")).default;
+  const ABI = (await import("../../web-shell/js/abi_layout.js")).default;
   const flush = () => new Promise((r) => setImmediate(r));
   let fakeNow = 1_000_000;
   function makeShell() {
@@ -157,7 +158,7 @@ test("app.js outage recovery resumes after automaticGen clears, honors 10m cap P
     loadScript(context, "js/player.js");
     loadScript(context, "js/source-rollback.js");
     context.module = { exports: {} };
-    const src = fs.readFileSync(path.join(WEBOS_DIR, "js/app.js"), "utf8").replace(
+    const src = fs.readFileSync(path.join(SHELL_DIR, "js/app.js"), "utf8").replace(
       "module.exports = {",
       `applyFrameBlock = applySnapshots = function () {};
        module.exports = { state, handleWsEvent, diagnoseAndHandlePlaybackError, runRecoveryCheck, playOrReclaim, pauseRecoveryHold,`,

@@ -203,7 +203,7 @@ jobs:
                 if [[ "$f" =~ ^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|wit/|plugins/|web-remote/|testdata/|assets/|\.github/(workflows/ci\.yml|actions/)) ]]; then
                   run_rust=true
                 fi
-                if [[ "$f" =~ ^(client-tv/engine/|client-tv/webos/|testdata/contract/|\.github/(workflows/ci\.yml|actions/)) ]]; then
+                if [[ "$f" =~ ^(client-tv/(engine|web-shell|webos)/|testdata/contract/|\.github/(workflows/ci\.yml|actions/)) ]]; then
                   run_zig=true
                 fi
                 if [[ "$f" =~ ^(client-tv/android/|testdata/|\.github/(workflows/ci\.yml|actions/)) ]]; then
@@ -251,7 +251,7 @@ jobs:
           python3 scripts/test_tv_qa_matrix.py
           python3 -m unittest discover -s packaging/tests -p 'test_*.py'
           node --check web-remote/app.js
-          for js in client-tv/webos/js/*.js site/public/assets/site.js; do
+          for js in client-tv/{web-shell,webos}/js/*.js site/public/assets/site.js; do
             [[ -f "$js" ]] && node --check "$js"
           done
           if [[ -f web-remote/app.test.mjs ]]; then
@@ -485,12 +485,9 @@ jobs:
         run: |
           set -euo pipefail
           (cd client-tv/engine && zig build test wasm --summary all)
-          mkdir -p client-tv/webos/wasm
-          cp client-tv/engine/zig-out/web/velvet_core.wasm client-tv/webos/wasm/velvet_core.wasm
-          cp client-tv/engine/zig-out/web/velvet_core_simd.wasm client-tv/webos/wasm/velvet_core_simd.wasm
-          cp client-tv/engine/zig-out/web/abi_layout.js client-tv/webos/js/abi_layout.js
-          git diff --exit-code client-tv/webos/js/abi_layout.js || {
-            echo "::error::client-tv/webos/js/abi_layout.js is out of sync with Zig ABI layout; regenerate via zig build wasm"
+          python3 scripts/stage-web-tv.py --sync-core
+          git diff --exit-code client-tv/web-shell/js/abi_layout.js || {
+            echo "::error::client-tv/web-shell/js/abi_layout.js is out of sync with Zig ABI layout; regenerate via zig build wasm"
             exit 1
           }
           node --test client-tv/webos/tests/*.test.mjs

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
-import ABI from "../js/abi_layout.js";
+import ABI from "../../web-shell/js/abi_layout.js";
 
 const read = file => fs.readFileSync(new URL(file, import.meta.url), "utf8");
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -52,7 +52,7 @@ function element() {
 // No Wasm or network. Use the actual adapters, a deterministic Brain, and only
 // elements present in the shipped shell. The ABI integration check lives in core-and-captions.
 function shell(active = "household", language, WebSocket) {
-  const elements = new Map([...read("../index.html").matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], element()]));
+  const elements = new Map([...read("../../web-shell/index.html").matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], element()]));
   const el = id => elements.get(id);
   const document = {
     ...element(), body: element(), documentElement: element(), createElement: element, getElementById: el,
@@ -92,9 +92,9 @@ function shell(active = "household", language, WebSocket) {
       }
     },
   });
-  for (const file of ["brain", "player", "source-rollback"]) vm.runInContext(read("../js/" + file + ".js"), context);
+  for (const file of ["brain", "player", "source-rollback"]) vm.runInContext(read("../../web-shell/js/" + file + ".js"), context);
   context.module = { exports: {} };
-  vm.runInContext(read("../js/app.js").replace("module.exports = {", `
+  vm.runInContext(read("../../web-shell/js/app.js").replace("module.exports = {", `
     module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock, applySnapshots, tryNextFallback,
       renderChrome, renderOverlays, renderPlayback, renderDetail, renderSeries, renderBrowse, renderHero, renderWall, applyPosterSize,
   `), context);
@@ -3495,7 +3495,7 @@ test("renderSeries and playback tray reuse episode row and image nodes across fo
   assert.equal(el("tray-episodes").children.length, 0);
 
   // Stylesheet z-index order: .episode-tray sits above .post-episode-slate (46) and below .house-lights (48).
-  const css = read("../styles.css");
+  const css = read("../../web-shell/styles.css");
   const zOf = sel => Number(css.match(new RegExp(`\\${sel}\\s*\\{[^}]*z-index:\\s*(\\d+)`))?.[1]);
   assert.ok(zOf(".episode-tray") > zOf(".post-episode-slate"), "episode-tray must stack above post-episode-slate");
   assert.ok(zOf(".episode-tray") < zOf(".house-lights"), "episode-tray must stack below house-lights");

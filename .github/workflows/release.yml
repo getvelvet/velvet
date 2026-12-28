@@ -395,7 +395,7 @@ jobs:
           python3 scripts/test_tv_qa_matrix.py
           python3 -m unittest discover -s packaging/tests -p 'test_*.py'
           node --check web-remote/app.js
-          for js in client-tv/webos/js/*.js site/public/assets/site.js; do
+          for js in client-tv/{web-shell,webos}/js/*.js site/public/assets/site.js; do
             [[ -f "$js" ]] && node --check "$js"
           done
           node --test web-remote/app.test.mjs
@@ -1585,10 +1585,7 @@ jobs:
           WEBOS_VERSION: ${{ needs.meta.outputs.webos_version }}
         run: |
           set -euo pipefail
-          mkdir -p client-tv/webos/wasm
-          cp client-tv/engine/zig-out/web/velvet_core.wasm client-tv/webos/wasm/velvet_core.wasm
-          cp client-tv/engine/zig-out/web/velvet_core_simd.wasm client-tv/webos/wasm/velvet_core_simd.wasm
-          cp client-tv/engine/zig-out/web/abi_layout.js client-tv/webos/js/abi_layout.js
+          python3 scripts/stage-web-tv.py --sync-core
           node --test client-tv/webos/tests/*.test.mjs
           bash scripts/sideload-webos.sh --pack-only --version "$WEBOS_VERSION"
           mkdir -p dist/release

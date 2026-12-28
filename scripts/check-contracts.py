@@ -1075,7 +1075,7 @@ def check_focus_lamp_parity() -> None:
     """Lock focus rings and linear progress filaments across every surface to Quiet Champagne (#E9DABB)."""
     theme_zig = (ROOT / "client-tv/engine/src/ui/theme.zig").read_text(encoding="utf-8")
     shaders_zig = (ROOT / "client-tv/engine/src/render/shaders.zig").read_text(encoding="utf-8").split('\ntest "', 1)[0]
-    webos_css = (ROOT / "client-tv/webos/styles.css").read_text(encoding="utf-8").lower()
+    shell_css = (ROOT / "client-tv/web-shell/styles.css").read_text(encoding="utf-8").lower()
     remote_css = (ROOT / "web-remote/styles.css").read_text(encoding="utf-8").lower()
     site_css = (ROOT / "site/public/assets/site.css").read_text(encoding="utf-8").lower()
     android_colors = (ROOT / "client-tv/android/app/src/main/res/values/colors.xml").read_text(encoding="utf-8").lower()
@@ -1089,7 +1089,7 @@ def check_focus_lamp_parity() -> None:
         ("shaders.zig LAMP constant", "const vec3 LAMP = vec3(233.0, 218.0, 187.0) / 255.0;" in shaders_zig),
         ("shaders.zig LAMP focus ring", "CANVAS * ka + LAMP * ra" in shaders_zig and "INK * ra" not in shaders_zig),
         ("shaders.zig LAMP progress pill", "mix(track, LAMP, filled)" in shaders_zig),
-        ("webos/styles.css --lamp", "--lamp: #e9dabb;" in webos_css and "--focus-ring: var(--lamp);" in webos_css),
+        ("web-shell/styles.css --lamp", "--lamp: #e9dabb;" in shell_css and "--focus-ring: var(--lamp);" in shell_css),
         ("web-remote/styles.css --lamp", "--lamp: #e9dabb;" in remote_css and "--focus-ring: var(--lamp);" in remote_css),
         ("site.css --lamp & --focus", "--lamp: #e9dabb;" in site_css and "--focus: #e9dabb;" in site_css),
         ("site.css hero poster ring", "0 0 0 4px var(--lamp)" in site_css),

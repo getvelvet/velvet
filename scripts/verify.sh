@@ -93,7 +93,7 @@ run_site() {
   if [[ -f "$ROOT/web-remote/app.test.mjs" ]]; then
     node --test "$ROOT/web-remote/app.test.mjs"
   fi
-  for js in "$ROOT"/client-tv/webos/js/*.js "$ROOT"/site/public/assets/site.js; do
+  for js in "$ROOT"/client-tv/{web-shell,webos}/js/*.js "$ROOT"/site/public/assets/site.js; do
     [[ -f "$js" ]] && node --check "$js"
   done
   if [[ -d "$ROOT/site" ]]; then
@@ -130,10 +130,7 @@ run_site() {
 run_zig_tests() {
   echo "==> [zig] Core + text/UI unit tests and LG webOS Wasm32 core"
   (cd "$ROOT/client-tv/engine" && zig build test wasm --summary all)
-  mkdir -p "$ROOT/client-tv/webos/wasm"
-  cp "$ROOT/client-tv/engine/zig-out/web/velvet_core.wasm" "$ROOT/client-tv/webos/wasm/velvet_core.wasm"
-  cp "$ROOT/client-tv/engine/zig-out/web/velvet_core_simd.wasm" "$ROOT/client-tv/webos/wasm/velvet_core_simd.wasm"
-  cp "$ROOT/client-tv/engine/zig-out/web/abi_layout.js" "$ROOT/client-tv/webos/js/abi_layout.js"
+  python3 "$ROOT/scripts/stage-web-tv.py" --sync-core
   if command -v node >/dev/null 2>&1; then
     node --test "$ROOT"/client-tv/webos/tests/*.test.mjs
   else

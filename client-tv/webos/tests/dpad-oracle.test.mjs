@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 
-import ABI from "../js/abi_layout.js";
-import coreHost from "../js/core-host.js";
+import ABI from "../../web-shell/js/abi_layout.js";
+import coreHost from "../../web-shell/js/core-host.js";
 
 const recordings = JSON.parse(readFileSync(new URL("../../engine/src/dpad_journeys.json", import.meta.url)));
 const wasmUrl = [
-  new URL("../wasm/velvet_core.wasm", import.meta.url),
+  new URL("../../web-shell/wasm/velvet_core.wasm", import.meta.url),
   new URL("../../engine/zig-out/web/velvet_core.wasm", import.meta.url),
 ].find((u) => existsSync(u));
 if (!wasmUrl) {

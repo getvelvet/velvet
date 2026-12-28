@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Package and sideload Velvet for LG webOS (`client-tv/webos/`) onto an LG TV over SSH.
+# Package and sideload Velvet for LG webOS (`client-tv/web-shell/` + `client-tv/webos/`) onto an LG TV over SSH.
 # Works with zero external SDKs (no ares-cli required) on both Developer Mode (port 9922)
 # and rooted (port 22) TVs. Rebuilds `zig build wasm` automatically when `--build` is passed, or
 # installs a prebuilt package (such as velvet-webos.ipk from GitHub Releases) with `--ipk PATH`.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_DIR="$ROOT_DIR/client-tv/webos"
 OUT_DIR="$ROOT_DIR/client-tv/webos/dist"
 
 TV_IP="${VELVET_WEBOS_IP:-}"
@@ -70,10 +69,7 @@ fi
 
 if [[ "$BUILD_WASM" -eq 1 ]]; then
   (cd "$ROOT_DIR/client-tv/engine" && zig build wasm)
-  mkdir -p "$APP_DIR/wasm"
-  cp "$ROOT_DIR/client-tv/engine/zig-out/web/velvet_core.wasm" "$APP_DIR/wasm/"
-  cp "$ROOT_DIR/client-tv/engine/zig-out/web/velvet_core_simd.wasm" "$APP_DIR/wasm/"
-  cp "$ROOT_DIR/client-tv/engine/zig-out/web/abi_layout.js" "$APP_DIR/js/abi_layout.js"
+  python3 "$ROOT_DIR/scripts/stage-web-tv.py" --sync-core
   # Gate the exact copied artifacts (MVP + SIMD cores, ABI v2 layout) before anything ships.
   if ! command -v node >/dev/null 2>&1; then
     echo "Error: node is required to verify the freshly built Wasm cores" >&2
@@ -249,36 +245,27 @@ PYEOF
   IPK_PATH="$STAGED_IPK"
   echo "Using prebuilt: $IPK_ARG ($(du -h "$IPK_PATH" | cut -f1)) [id=$APP_ID version=$APP_VERSION sha256=${IPK_SHA256:0:12}]"
 else
-if [[ ! -f "$APP_DIR/wasm/velvet_core.wasm" ]]; then
-  echo "Error: $APP_DIR/wasm/velvet_core.wasm missing; rerun with --build, or pass a release package with --ipk" >&2
-  exit 1
-fi
-
 mkdir -p "$OUT_DIR"
 
-# Pack .ipk cleanly from an explicit allowlist, rejecting symlinks and unsafe IDs.
-PACK_META="$(python3 - "$APP_DIR" "$OUT_DIR" "$DEBUG_PKG" "$VERSION_OVERRIDE" <<'PYEOF'
-import io, json, os, re, sys, tarfile, time
+# Assemble the app tree (shared shell + LG files, version stamp, licenses), then wrap it in an .ipk.
+STAGE_DIR="$(mktemp -d)"
+STAGE_ARGS=(--platform webos --out "$STAGE_DIR/app")
+[[ -z "$VERSION_OVERRIDE" ]] || STAGE_ARGS+=(--version "$VERSION_OVERRIDE")
+[[ "$DEBUG_PKG" -eq 0 ]] || STAGE_ARGS+=(--debug)
+python3 "$ROOT_DIR/scripts/stage-web-tv.py" "${STAGE_ARGS[@]}"
+PACK_META="$(python3 - "$STAGE_DIR/app" "$OUT_DIR" <<'PYEOF'
+import io, json, re, sys, tarfile, time
 from pathlib import Path
 
 app_dir = Path(sys.argv[1]).resolve()
 out_dir = Path(sys.argv[2]).resolve()
-debug_pkg = sys.argv[3] == "1"
-version_override = sys.argv[4].strip()
 
 appinfo = json.loads((app_dir / "appinfo.json").read_text(encoding="utf-8"))
 app_id = str(appinfo["id"])
-version = version_override if version_override else str(appinfo["version"])
-appinfo["version"] = version
+version = str(appinfo["version"])
 
 if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,64}", app_id):
     raise SystemExit(f"Refusing invalid app_id: {app_id!r}")
-if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-    raise SystemExit(f"Refusing invalid webOS version (must be MAJOR.MINOR.PATCH): {version!r}")
-
-appinfo["inspectable"] = bool(debug_pkg)
-
-ALLOWED_TOP = {"appinfo.json", "index.html", "styles.css", "assets", "audio", "fonts", "js", "wasm"}
 
 def ar_entry(name: str, data: bytes) -> bytes:
     hdr = f"{name:<16}{int(time.time()):<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}\x60\n".encode("ascii")
@@ -296,49 +283,11 @@ def make_tgz(files: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 prefix = f"./usr/palm/applications/{app_id}"
-data_files = {}
-for p in sorted(app_dir.rglob("*")):
-    if p.is_symlink():
-        raise SystemExit(f"Refusing symlink in webOS package: {p}")
-    if p.is_dir():
-        continue
-    rel = p.relative_to(app_dir)
-    if rel.parts[0] not in ALLOWED_TOP:
-        continue
-    if p.name == ".DS_Store":
-        continue
-    if rel.as_posix() == "appinfo.json":
-        data_files[f"{prefix}/appinfo.json"] = (json.dumps(appinfo, indent=2) + "\n").encode("utf-8")
-    elif rel.as_posix() == "js/app.js":
-        app_js = p.read_text(encoding="utf-8")
-        stamped_js, count = re.subn(
-            r'(?m)^([ \t]*var APP_VERSION = )"[^"]+";$',
-            rf'\g<1>"{version}";',
-            app_js,
-        )
-        if count != 1:
-            raise SystemExit(
-                f"Refusing to pack: expected exactly one APP_VERSION declaration in js/app.js, found {count}"
-            )
-        data_files[f"{prefix}/js/app.js"] = stamped_js.encode("utf-8")
-    else:
-        data_files[f"{prefix}/{rel.as_posix()}"] = p.read_bytes()
-
-if f"{prefix}/js/app.js" not in data_files:
-    raise SystemExit("Refusing to pack: missing js/app.js in webOS app directory")
-
-# Ship project licenses (AGPL-3.0-only + MIT protocol/WIT) and third-party notices
-# (including Kiln MIT notice compiled into Wasm) inside standalone IPKs.
-repo_root = app_dir.parent.parent
-for dest_name, rel_src in (
-    ("LICENSE", Path("LICENSE")),
-    ("LICENSE-MIT", Path("docs") / "legal" / "LICENSE-MIT"),
-    ("THIRD_PARTY_NOTICES.md", Path("docs") / "legal" / "THIRD_PARTY_NOTICES.md"),
-):
-    src_path = repo_root / rel_src
-    if not src_path.is_file():
-        raise SystemExit(f"Missing required license/notice file: {src_path}")
-    data_files[f"{prefix}/{dest_name}"] = src_path.read_bytes()
+data_files = {
+    f"{prefix}/{p.relative_to(app_dir).as_posix()}": p.read_bytes()
+    for p in sorted(app_dir.rglob("*"))
+    if p.is_file()
+}
 
 data_tgz = make_tgz(data_files)
 control = (

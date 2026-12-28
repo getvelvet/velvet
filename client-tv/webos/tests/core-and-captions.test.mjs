@@ -7,12 +7,12 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webosDir = path.resolve(__dirname, "..");
-const repoRoot = path.resolve(webosDir, "../..");
+const shellDir = path.resolve(__dirname, "../../web-shell");
+const repoRoot = path.resolve(shellDir, "../..");
 
 function readWasm(wasmName) {
   for (const candidate of [
-    path.join(webosDir, "wasm", wasmName),
+    path.join(shellDir, "wasm", wasmName),
     path.join(repoRoot, "client-tv/engine/zig-out/web", wasmName),
   ]) {
     if (fs.existsSync(candidate)) return fs.readFileSync(candidate);
@@ -20,9 +20,9 @@ function readWasm(wasmName) {
   throw new Error(`Missing ${wasmName}. Build it first with: (cd client-tv/engine && zig build wasm)`);
 }
 
-const ABI = require(path.join(webosDir, "js/abi_layout.js"));
-const { CoreHost } = require(path.join(webosDir, "js/core-host.js"));
-const { CaptionsEngine, parseWebVtt, mergeCoveredRanges, activeCuesAt } = require(path.join(webosDir, "js/captions.js"));
+const ABI = require(path.join(shellDir, "js/abi_layout.js"));
+const { CoreHost } = require(path.join(shellDir, "js/core-host.js"));
+const { CaptionsEngine, parseWebVtt, mergeCoveredRanges, activeCuesAt } = require(path.join(shellDir, "js/captions.js"));
 const {
   normalizeBaseUrl,
   isSafeHttpUrl,
@@ -30,7 +30,7 @@ const {
   mergeDiscoveryPayloads,
   composeSearchHomeSnapshot,
   adaptWorkDetailToSeries,
-} = require(path.join(webosDir, "js/brain.js"));
+} = require(path.join(shellDir, "js/brain.js"));
 
 for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
   test(`Wasm32 core (${wasmName}) instantiates, replays contract home/series/streams, and enforces pointer rules`, async () => {
@@ -689,13 +689,14 @@ test("ES5 lint catches the syntax Chromium 68 era shells must avoid", () => {
 
 for (const file of ["app.js", "brain.js", "core-host.js", "abi_layout.js", "luna.js", "captions.js", "nav-sounds.js", "player.js"]) {
   test(`js/${file} is ES5 / Chromium 68 safe (no let/const/arrows/?./??/spread/async)`, () => {
-    const source = fs.readFileSync(path.join(webosDir, "js", file), "utf8");
+    const dir = file === "luna.js" ? path.resolve(__dirname, "..") : shellDir;
+    const source = fs.readFileSync(path.join(dir, "js", file), "utf8");
     assert.deepEqual(es5Violations(source), []);
   });
 }
 
 test("styles.css avoids flexbox `gap` (unsupported before Chromium 84)", () => {
-  const css = fs.readFileSync(path.join(webosDir, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const css = fs.readFileSync(path.join(shellDir, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   const rule = /([^{}]+)\{([^{}]*)\}/g;
   let m;
   while ((m = rule.exec(css)) !== null) {
@@ -706,7 +707,7 @@ test("styles.css avoids flexbox `gap` (unsupported before Chromium 84)", () => {
 });
 
 test("styles.css never leaves unfocused .action-btn:first-child highlighted and core defaults adaptive_color Off", async () => {
-  const css = fs.readFileSync(path.join(webosDir, "styles.css"), "utf8");
+  const css = fs.readFileSync(path.join(shellDir, "styles.css"), "utf8");
   assert.ok(!/\.action-btn:first-child\b/.test(css), "unfocused first action button must not keep a dyed highlight");
   assert.ok(/\.brand-lockup-svg\s+\.swatch-against\s*\{[^}]*var\(--dye-with\)/.test(css));
   assert.ok(/\.brand-lockup-svg\s+\.swatch-sheen\s*\{[^}]*var\(--dye-sheen\)/.test(css));

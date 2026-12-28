@@ -36,6 +36,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -43,10 +44,9 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-WEBOS_LOCAL_DIR = REPO_ROOT / "client-tv" / "webos"
+STAGE_WEB_TV = REPO_ROOT / "scripts" / "stage-web-tv.py"
 WEBOS_APP_ID = "tv.getvelvet"
 WEBOS_REMOTE_APP_DIR = f"/media/developer/apps/usr/palm/applications/{WEBOS_APP_ID}"
-WEBOS_ALLOWED_TOP = {"appinfo.json", "index.html", "styles.css", "assets", "audio", "fonts", "js", "wasm"}
 
 VET2_MAGIC = b"VET2"
 VET2_HEADER_BYTES = 16
@@ -599,18 +599,21 @@ def ssh_webos(host: str, port: int, user: str, key: str | None, remote_cmd: str,
     return run_cmd(cmd, timeout=timeout, stdin_text=stdin_text)
 
 
-def local_webos_hashes() -> dict[str, str]:
-    hashes: dict[str, str] = {}
-    if not WEBOS_LOCAL_DIR.is_dir():
-        return hashes
-    for p in sorted(WEBOS_LOCAL_DIR.rglob("*")):
-        if p.is_dir() or p.is_symlink() or p.name == ".DS_Store":
-            continue
-        rel = p.relative_to(WEBOS_LOCAL_DIR)
-        if rel.parts[0] not in WEBOS_ALLOWED_TOP:
-            continue
-        hashes[rel.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
-    return hashes
+def local_webos_hashes(version: str | None) -> tuple[dict[str, str], str | None]:
+    """Hashes of the bundle this checkout would install, stamped with the TV's own version."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cmd = [sys.executable, str(STAGE_WEB_TV), "--platform", "webos", "--out", tmp]
+        if version and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+            cmd += ["--version", version]
+        rc, _, err = run_cmd(cmd, timeout=60)
+        if rc != 0:
+            return {}, err.strip() or "staging the local webOS bundle failed"
+        root = Path(tmp)
+        return {
+            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        }, None
 
 
 WEBOS_CDP_INSPECT_SCRIPT = r'''
@@ -936,7 +939,7 @@ def probe_webos(
             rel = parts[1].lstrip("./")
             remote_hashes[rel] = parts[0]
 
-    local_hashes = local_webos_hashes()
+    local_hashes, stage_error = local_webos_hashes(report["installed_version"])
     mismatches = []
     missing_remote = []
     for rel, lhash in local_hashes.items():
@@ -953,8 +956,10 @@ def probe_webos(
         "remote_files_found": len(remote_hashes),
         "missing_files": missing_remote,
         "mismatched_files": mismatches,
-        "exact_match": len(missing_remote) == 0 and len(mismatches) == 0 and len(remote_hashes) > 0,
+        "exact_match": stage_error is None and len(missing_remote) == 0 and len(mismatches) == 0 and len(remote_hashes) > 0,
     }
+    if stage_error:
+        report["bundle_integrity"]["stage_error"] = stage_error
 
     app_mtime = int(sections.get("MTIME", "0").strip() or "0")
     rc_cdp, out_cdp, err_cdp = ssh_webos(

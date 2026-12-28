@@ -7,11 +7,11 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const webosDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const { BrainClient } = require(path.join(webosDir, "js/brain.js"));
-require(path.join(webosDir, "js/source-rollback.js"));
+const shellDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web-shell");
+const { BrainClient } = require(path.join(shellDir, "js/brain.js"));
+require(path.join(shellDir, "js/source-rollback.js"));
 const { pruneFallbackQueue, formatPlayError, settleFailedPlay, pickAutoPlayCandidates } = require(
-  path.join(webosDir, "js/app.js"),
+  path.join(shellDir, "js/app.js"),
 );
 
 const cand = (id, provider) => (provider === undefined ? { id } : { id, provider });

@@ -8,12 +8,12 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webosDir = path.resolve(__dirname, "..");
-const repoRoot = path.resolve(webosDir, "../..");
+const shellDir = path.resolve(__dirname, "../../web-shell");
+const repoRoot = path.resolve(shellDir, "../..");
 
 function readWasm(wasmName) {
   for (const candidate of [
-    path.join(webosDir, "wasm", wasmName),
+    path.join(shellDir, "wasm", wasmName),
     path.join(repoRoot, "client-tv/engine/zig-out/web", wasmName),
   ]) {
     if (fs.existsSync(candidate)) return fs.readFileSync(candidate);
@@ -21,9 +21,9 @@ function readWasm(wasmName) {
   throw new Error(`Missing ${wasmName}. Build it first with: (cd client-tv/engine && zig build wasm)`);
 }
 
-const ABI = require(path.join(webosDir, "js/abi_layout.js"));
-const { CoreHost } = require(path.join(webosDir, "js/core-host.js"));
-const { CaptionsEngine } = require(path.join(webosDir, "js/captions.js"));
+const ABI = require(path.join(shellDir, "js/abi_layout.js"));
+const { CoreHost } = require(path.join(shellDir, "js/core-host.js"));
+const { CaptionsEngine } = require(path.join(shellDir, "js/captions.js"));
 const {
   BrainClient,
   composeSearchHomeSnapshot,
@@ -33,9 +33,9 @@ const {
   bytesToHex,
   adaptWorkUnitsToSeason,
   parseRetryAfter,
-} = require(path.join(webosDir, "js/brain.js"));
-const { StarfishPlayer } = require(path.join(webosDir, "js/player.js"));
-require(path.join(webosDir, "js/source-rollback.js"));
+} = require(path.join(shellDir, "js/brain.js"));
+const { StarfishPlayer } = require(path.join(shellDir, "js/player.js"));
+require(path.join(shellDir, "js/source-rollback.js"));
 const {
   buildDeviceStatePayload,
   shouldYieldPlayhead,
@@ -45,7 +45,7 @@ const {
   commitStreamResolve,
   failStreamResolve,
   selectResolvedStream,
-} = require(path.join(webosDir, "js/app.js"));
+} = require(path.join(shellDir, "js/app.js"));
 
 function makeMemoryStorage() {
   const store = new Map();
@@ -503,7 +503,7 @@ test("D4-06: video_geometry, caption_safe_rect, load_playback_season, subtitle_t
   );
 
   // 5. brain_source sends "explicit" (never "manual") and Zig recognizes it as manual ("Set by hand")
-  const appSource = fs.readFileSync(path.join(webosDir, "js/app.js"), "utf8");
+  const appSource = fs.readFileSync(path.join(shellDir, "js/app.js"), "utf8");
   assert.ok(appSource.includes('brain_source: state.brainSourceManual ? "explicit" : "discovered"'));
   assert.equal(appSource.includes('brain_source: state.brainSourceManual ? "manual"'), false);
   assert.equal(host.feed(ABI.FeedKind.settings, JSON.stringify({ brain_source: "explicit" }), 0), 0);
@@ -692,7 +692,7 @@ test("Review fixes: nested sync_timing, no 404 sync probe without sync_id, searc
   }
 
   // 2. app.js uses translate_foreign (not sub_translate_foreign) and Zig accepts it
-  const appSource = fs.readFileSync(path.join(webosDir, "js/app.js"), "utf8");
+  const appSource = fs.readFileSync(path.join(shellDir, "js/app.js"), "utf8");
   assert.ok(appSource.includes("patch.translate_foreign = cmd.translate_foreign"));
   // The profile GET / POST and socket path are exercised in profiles-radar.test.mjs.
   assert.equal(appSource.includes("patch.sub_translate_foreign"), false);

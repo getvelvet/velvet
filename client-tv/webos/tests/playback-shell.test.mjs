@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import ABI from "../js/abi_layout.js";
-import coreHost from "../js/core-host.js";
+import ABI from "../../web-shell/js/abi_layout.js";
+import coreHost from "../../web-shell/js/core-host.js";
 
 const read = file => fs.readFileSync(new URL(file, import.meta.url));
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -18,11 +18,11 @@ function shell(globals = {}) {
     VELVET_ABI: ABI, URL, localStorage: { getItem: () => null },
     requestAnimationFrame: () => 1, document: { getElementById: () => null }, ...globals,
   });
-  vm.runInContext(read("../js/brain.js").toString(), context);
-  vm.runInContext(read("../js/player.js").toString(), context);
-  vm.runInContext(read("../js/source-rollback.js").toString(), context);
+  vm.runInContext(read("../../web-shell/js/brain.js").toString(), context);
+  vm.runInContext(read("../../web-shell/js/player.js").toString(), context);
+  vm.runInContext(read("../../web-shell/js/source-rollback.js").toString(), context);
   context.module = { exports: {} };
-  vm.runInContext(read("../js/app.js").toString().replace("module.exports = {", `
+  vm.runInContext(read("../../web-shell/js/app.js").toString().replace("module.exports = {", `
     applyFrameBlock = applySnapshots = function () {};
     module.exports = { state, handleWsEvent, executeCommand, computeResumeSecs,
       loadPlaybackQueueForEpisode, renderSeries, bindInput, stepFrame,
@@ -286,7 +286,7 @@ test("native tray playback uses the selected part on the wire and its display se
 
 async function loadCore() {
   const host = new coreHost.CoreHost(ABI, { nowUnix: () => 1795984920, utcOffsetSecs: () => 0 });
-  const wasm = ["../wasm/", "../../engine/zig-out/web/"].map(dir =>
+  const wasm = ["../../web-shell/wasm/", "../../engine/zig-out/web/"].map(dir =>
     new URL(dir + "velvet_core.wasm", import.meta.url)).find(file => fs.existsSync(file));
   await host.loadFromBytes(fs.readFileSync(wasm), 0);
   return host;

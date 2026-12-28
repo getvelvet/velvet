@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Velvet for LG webOS: headless Chromium D-pad scroll-burst harness.
 //
-// Serves the packaged shell (`client-tv/webos/`) next to a mocked Velvet Brain (HTTP + WS)
+// Serves the packaged shell (`client-tv/web-shell/` + `client-tv/webos/`) next to a mocked Velvet Brain (HTTP + WS)
 // and a generated JPEG/SVG artwork pool on unique URLs, then drives a 72-key lawnmower sweep
 // across a 120-poster Trending wall under CDP CPU throttling and reports frame pacing, long
 // tasks, and forced synchronous layouts.
@@ -40,7 +40,8 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webosDir = path.resolve(__dirname, "..");
+// Same overlay as scripts/stage-web-tv.py: the shared shell plus the LG files.
+const appRoots = [path.resolve(__dirname, "../../web-shell"), path.resolve(__dirname, "..")];
 
 const ITEM_COUNT = 120;
 const COLS = 6;
@@ -399,11 +400,12 @@ function startServer(pool, shared) {
     if (p.indexOf("/api/") === 0) return json(res, 404, { error: "not_found" });
 
     const rel = p === "/" ? "index.html" : p.replace(/^\/+/, "");
-    const file = path.resolve(webosDir, rel);
-    if (file !== webosDir && file.indexOf(webosDir + path.sep) !== 0) {
+    const candidates = appRoots.map((root) => path.resolve(root, rel));
+    if (candidates.some((file, i) => file.indexOf(appRoots[i] + path.sep) !== 0)) {
       res.writeHead(403);
       return res.end();
     }
+    const file = candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0];
     fs.readFile(file, (err, raw) => {
       let data = raw;
       if (err) {

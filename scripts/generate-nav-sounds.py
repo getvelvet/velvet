@@ -3,7 +3,7 @@
 
 Writes 10 soft, tactile 48 kHz 16-bit stereo PCM WAV masters to BOTH:
     client-tv/android/app/src/main/res/raw/nav_<name>.wav
-    client-tv/webos/audio/nav_<name>.wav
+    client-tv/web-shell/audio/nav_<name>.wav
 
 Design rules (Velvet v3 — 2AM OLED living-room acoustics):
   - No kick-drum pitch drops or sub-millisecond impulse spikes.
@@ -355,7 +355,7 @@ def main() -> None:
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     out_dirs = [
         os.path.join(repo_root, "client-tv", "android", "app", "src", "main", "res", "raw"),
-        os.path.join(repo_root, "client-tv", "webos", "audio"),
+        os.path.join(repo_root, "client-tv", "web-shell", "audio"),
     ]
     for d in out_dirs:
         os.makedirs(d, exist_ok=True)

@@ -6,10 +6,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { createRequire } from "node:module";
-import ABI from "../js/abi_layout.js";
+import ABI from "../../web-shell/js/abi_layout.js";
 
 const require = createRequire(import.meta.url);
-const SourceRollback = require("../js/source-rollback.js");
+const SourceRollback = require("../../web-shell/js/source-rollback.js");
 const read = file => fs.readFileSync(new URL(file, import.meta.url), "utf8");
 const contract = JSON.parse(read("../../../testdata/contract/source_rollback.json"));
 
@@ -101,9 +101,9 @@ function shell({ viewer = "" } = {}) {
       addEventListener(name, fn) { docListeners[name] = fn; },
     },
   });
-  for (const file of ["brain", "player", "source-rollback"]) vm.runInContext(read(`../js/${file}.js`), context);
+  for (const file of ["brain", "player", "source-rollback"]) vm.runInContext(read(`../../web-shell/js/${file}.js`), context);
   context.module = { exports: {} };
-  vm.runInContext(read("../js/app.js").replace("module.exports = {", `
+  vm.runInContext(read("../../web-shell/js/app.js").replace("module.exports = {", `
     applyFrameBlock = applySnapshots = setInputMode = function () {};
     module.exports = { state, handleWsEvent, executeCommand, diagnoseAndHandlePlaybackError, bindInput, cancelRollback, pushWsDeviceState,
   `), context);
