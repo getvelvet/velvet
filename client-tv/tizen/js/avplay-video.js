@@ -572,7 +572,7 @@
     this._clock = ms;
     // After Home it may take a moment to know whether there is sound. Until then nothing "plays".
     var track = this.audioTracks[this._audioApplied];
-    var unheard = !!track && !track.decodable;
+    var unheard = !!track && (!track.decodable || (this._audioUnsure && this._audioTries < TRACK_TRIES));
     if (!this._proved) {
       // Prepared, or even playing, does not yet mean a picture: only a clock that runs does. A
       // jump is AVPlay reaching the start position.

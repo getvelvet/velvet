@@ -473,6 +473,44 @@ test("after Home, a refused reselection proves no silence until AVPlay says what
   clean(v);
 });
 
+test("after Home, a default that could be decoded is no proof of sound until AVPlay says what plays, or never does", () => {
+  const tracks = [VIDEO, audio(1, "eng"), audio(2, "eng", "DTS")];
+  const back = (before, media) => {
+    const t = facade({ tracks });
+    t.start();
+    t.clock.run(before);
+    t.hide(true);
+    Object.assign(t.avplay.media, { restoredCurrent: 2, mute: 4, refuses: [1], ...media });
+    t.events.length = 0;
+    t.hide(false);
+    return t;
+  };
+  // Home before the first "playing": it fails before that, so the shell can still roll back.
+  const t = back(700);
+  assert.equal(t.video.audioTracks.length, 2);
+  t.clock.run(5000);
+  assert.deepEqual([t.video.error?.code, t.events.includes("playing"), t.avplay.state], [3, false, "NONE"]);
+  clean(t);
+
+  // Buffering after a return is not over either while that is open.
+  const u = back(3000);
+  u.clock.run(450);
+  u.avplay.listener.onbufferingstart();
+  u.clock.run(5000);
+  assert.deepEqual([u.video.error?.code, u.events.includes("playing"), u.avplay.state], [3, false, "NONE"]);
+  clean(u);
+
+  // Back on the default: "playing" waits for the answer, but not for one that never comes.
+  for (const [mute, early] of [[4, 900], [Infinity, 1900]]) {
+    const v = back(700, { restoredCurrent: 1, mute });
+    v.clock.run(400 + early);
+    assert.ok(!v.events.includes("playing"), `mute ${mute}: too early`);
+    v.clock.run(1000);
+    assert.deepEqual([v.video.error, v.events.filter(e => e === "playing").length], [null, 1], `mute ${mute}`);
+    clean(v);
+  }
+});
+
 test("a pick refused after Home goes back to the track from before, not to AVPlay's default", () => {
   const tracks = [VIDEO, audio(1, "eng"), audio(2, "jpn"), audio(3, "spa")];
   // Whichever track it came back with, and however late it says so.
