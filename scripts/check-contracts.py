@@ -14,6 +14,8 @@ Checks:
      engine's `BUILTIN_CATEGORIES` defaults (ids, labels, groups, sections, order), including
      the Movies Studios / Series Networks shelves.
   7. Unraid and TrueNAS SCALE templates vs Docker Compose and the runtime image.
+  8. HTTP API reference parity: every (method, path) mounted by velvet-brain's `create_router`
+     and the routers it merges vs docs/openapi.yaml and docs/API.md, plus OpenAPI `$ref` targets.
 """
 
 from __future__ import annotations
@@ -1116,6 +1118,280 @@ def check_claude_denies() -> None:
     print("  [ok] Claude denies cover repository hygiene globs")
 
 
+# ---------------------------------------------------------------------------
+# HTTP API reference parity (docs/openapi.yaml + docs/API.md vs the axum router)
+# ---------------------------------------------------------------------------
+
+BRAIN_SRC = ROOT / "crates/velvet-brain/src"
+HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
+# Comments and literals, so bracket matching never trips over their contents.
+RUST_OPAQUE = re.compile(
+    r"//[^\n]*|/\*.*?\*/"
+    r"|\bb?r(?P<hashes>#*)\".*?\"(?P=hashes)"
+    r"|\bb?\"(?:\\.|[^\"\\])*\"|\"(?:\\.|[^\"\\])*\""
+    r"|'(?:\\u\{[^}]*\}|\\x[0-9A-Fa-f]{2}|\\.|[^'\\])'",
+    re.S,
+)
+
+
+@functools.lru_cache(maxsize=None)
+def _rust_source(path: pathlib.Path) -> tuple[str, str]:
+    """(source, same-length copy with comments and literal contents blanked)."""
+    text = path.read_text(encoding="utf-8")
+
+    def blank(m: re.Match[str]) -> str:
+        s = m.group(0)
+        if s.startswith(("//", "/*")):
+            return re.sub(r"[^\n]", " ", s)
+        return '"' + re.sub(r"[^\n]", " ", s[1:-1]) + '"'
+
+    return text, RUST_OPAQUE.sub(blank, text)
+
+
+def _closing(masked: str, open_at: int) -> int:
+    """Index of the bracket that closes the one at `open_at`."""
+    depth = 0
+    for i in range(open_at, len(masked)):
+        if masked[i] in "([{":
+            depth += 1
+        elif masked[i] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i
+    raise AssertionError("unbalanced brackets in Rust source")
+
+
+def _call_args(masked: str, open_at: int) -> list[tuple[int, int]]:
+    """Spans of the top-level arguments of the call whose `(` is at `open_at`."""
+    end = _closing(masked, open_at)
+    spans, start, i = [], open_at + 1, open_at + 1
+    while i < end:
+        if masked[i] in "([{":
+            i = _closing(masked, i)
+        elif masked[i] == ",":
+            spans.append((start, i))
+            start = i + 1
+        i += 1
+    if masked[start:end].strip():
+        spans.append((start, end))
+    return spans
+
+
+def _rust_child_module(path: pathlib.Path, name: str) -> pathlib.Path | None:
+    base = path.parent if path.name in ("lib.rs", "mod.rs") else path.with_suffix("")
+    return next((p for p in (base / f"{name}.rs", base / name / "mod.rs") if p.is_file()), None)
+
+
+def _rust_parent_module(path: pathlib.Path) -> pathlib.Path:
+    folder = path.parent.parent if path.name == "mod.rs" else path.parent
+    if folder == BRAIN_SRC:
+        return BRAIN_SRC / "lib.rs"
+    return next(p for p in (folder.with_suffix(".rs"), folder / "mod.rs") if p.is_file())
+
+
+def _find_rust_fn(path: pathlib.Path, dotted: str) -> tuple[pathlib.Path, int, int]:
+    """Resolve `a::b::name` seen in `path` to (file, body start, body end), following re-exports."""
+    *modules, name = dotted.split("::")
+    where = path
+    for segment in modules:
+        if segment == "crate":
+            where = BRAIN_SRC / "lib.rs"
+        elif segment == "super":
+            where = _rust_parent_module(where)
+        elif segment != "self":
+            child = _rust_child_module(where, segment)
+            if child is None:
+                raise AssertionError(f"{path.relative_to(ROOT)}: cannot resolve module {segment!r} in {dotted}()")
+            where = child
+    _, masked = _rust_source(where)
+    found = list(re.finditer(rf"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?fn\s+{name}\b", masked, re.M))
+    if len(found) == 1:
+        params = masked.index("(", found[0].end())
+        body = masked.index("{", _closing(masked, params))
+        return where, body + 1, _closing(masked, body)
+    if not found:
+        for use in re.finditer(r"\buse\s+([\w:]+?)::(?:\{([^}]*)\}|(\w+))\s*;", masked):
+            names = re.split(r"[\s,]+", use.group(2) or use.group(3))
+            if name in names:
+                return _find_rust_fn(where, f"{use.group(1)}::{name}")
+    raise AssertionError(f"{where.relative_to(ROOT)}: expected one definition of fn {name}, found {len(found)}")
+
+
+def _route_methods(path: pathlib.Path, start: int, end: int) -> set[str]:
+    """HTTP methods of an axum `MethodRouter` expression such as `get(a).post(b).layer(c)`."""
+    _, masked = _rust_source(path)
+    expr = masked[start:end]
+    methods: set[str] = set()
+    at = 0
+    while expr[at:].strip():
+        call = re.compile(r"\s*(\.?)\s*([\w:]+)\s*\(").match(expr, at)
+        if call is None:
+            raise AssertionError(f"{path.relative_to(ROOT)}: unsupported route handler expression {expr.strip()!r}")
+        chained, target = call.groups()
+        name = target.rsplit("::", 1)[-1]
+        if name in HTTP_METHODS:
+            methods.add(name.upper())
+        elif not chained:
+            methods |= _route_methods(*_find_rust_fn(path, target))
+        elif name not in ("layer", "route_layer"):
+            raise AssertionError(f"{path.relative_to(ROOT)}: unsupported route builder .{name}() in {expr.strip()!r}")
+        at = _closing(expr, call.end() - 1) + 1
+    if not methods:
+        raise AssertionError(f"{path.relative_to(ROOT)}: no HTTP method in {expr.strip()!r}")
+    return methods
+
+
+def mounted_routes(path: pathlib.Path, fn: str, prefix: str = "") -> set[tuple[str, str]]:
+    """Every (METHOD, path) a router-building function mounts, following `.merge()` and `.nest()`.
+
+    Anything this parser does not understand raises, so a new axum idiom can never hide a route.
+    """
+    where, start, end = _find_rust_fn(path, fn)
+    text, masked = _rust_source(where)
+    label = where.relative_to(ROOT)
+    routes: set[tuple[str, str]] = set()
+
+    def literal(span: tuple[int, int]) -> str:
+        raw = text[span[0]:span[1]].strip()
+        if not re.fullmatch(r'"[^"\\]*"', raw):
+            raise AssertionError(f"{label}: route path must be a plain string literal, found {raw!r}")
+        return raw[1:-1]
+
+    for call in re.finditer(r"\.\s*(\w+)\s*\(", masked[start:end]):
+        name, open_at = call.group(1), start + call.end() - 1
+        if name == "route":
+            path_arg, handler = _call_args(masked, open_at)
+            route = re.sub(r"\{\*(\w+)\}", r"{\1}", prefix + literal(path_arg))
+            routes |= {(method, route) for method in _route_methods(where, *handler)}
+        elif name in ("merge", "nest"):
+            args = _call_args(masked, open_at)
+            nested = prefix + (literal(args[0]).rstrip("/") if name == "nest" else "")
+            router = masked[args[-1][0]:args[-1][1]].strip()
+            if target := re.match(r"([\w:]+)\s*\(", router):
+                routes |= mounted_routes(where, target.group(1), nested)
+            # A router held in a local: its own `.route()` calls are already in this body.
+            elif name == "nest" or not re.search(rf"\blet\s+(?:mut\s+)?{re.escape(router)}\s*=", masked[start:end]):
+                raise AssertionError(f"{label}: unsupported .{name}({router}) while reading routes")
+        elif name in ("route_service", "nest_service", "fallback_service"):
+            raise AssertionError(f"{label}: .{name}() is not covered by the API contract check")
+    return routes
+
+
+def _load_openapi(path: pathlib.Path) -> dict:
+    import yaml  # type: ignore[import-not-found]
+
+    class Loader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+        """PyYAML keeps the last of two equal keys; here a repeated path must not vanish silently."""
+
+        def construct_mapping(self, node, deep=False):
+            seen = set()
+            for key, _ in node.value:
+                if key.value in seen:
+                    raise AssertionError(f"{path.name}:{key.start_mark.line + 1}: duplicate key {key.value!r}")
+                seen.add(key.value)
+            return super().construct_mapping(node, deep=deep)
+
+    return yaml.load(path.read_text(encoding="utf-8"), Loader=Loader)  # noqa: S506 (SafeLoader subclass)
+
+
+def _openapi_target(spec: dict, ref: str) -> object:
+    """The node a local `#/...` reference points at; raises when it does not exist."""
+    node: object = spec
+    if not ref.startswith("#/"):
+        raise AssertionError(f"docs/openapi.yaml: only local references are supported, found {ref!r}")
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            raise AssertionError(f"docs/openapi.yaml: unresolved $ref {ref!r}")
+        node = node[part]
+    return node
+
+
+def _check_openapi_refs(spec: dict) -> int:
+    count = 0
+    stack: list[object] = [spec]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            refs = [node["$ref"]] if isinstance(node.get("$ref"), str) else []
+            if isinstance(node.get("discriminator"), dict):
+                refs += node["discriminator"].get("mapping", {}).values()
+            for ref in refs:
+                _openapi_target(spec, ref)
+            count += len(refs)
+            stack.extend(node.values())
+    return count
+
+
+def _openapi_routes(spec: dict) -> set[tuple[str, str]]:
+    routes: set[tuple[str, str]] = set()
+    operation_ids: set[str] = set()
+    for path, item in spec["paths"].items():
+        for method in HTTP_METHODS:
+            if method not in item:
+                continue
+            routes.add((method.upper(), path))
+            operation = item[method]
+            if operation["operationId"] in operation_ids:
+                raise AssertionError(f"docs/openapi.yaml: duplicate operationId {operation['operationId']!r}")
+            operation_ids.add(operation["operationId"])
+            params = [
+                _openapi_target(spec, p["$ref"]) if "$ref" in p else p
+                for p in item.get("parameters", []) + operation.get("parameters", [])
+            ]
+            declared = {p["name"] for p in params if p["in"] == "path"}
+            wanted = set(re.findall(r"\{(\w+)\}", path))
+            if declared != wanted:
+                raise AssertionError(
+                    f"docs/openapi.yaml: {method.upper()} {path} declares path parameters "
+                    f"{sorted(declared)}, expected {sorted(wanted)}"
+                )
+    return routes
+
+
+def _api_doc_routes(markdown: str) -> set[tuple[str, str]]:
+    """Endpoints documented by a heading such as ``### `GET /health` ``."""
+    methods = "|".join(HTTP_METHODS).upper()
+    return {
+        route
+        for heading in re.findall(r"^#{2,6} .*$", markdown, re.M)
+        for route in re.findall(rf"`({methods}) (/[^`\s]*)`", heading)
+    }
+
+
+def check_http_api_reference(
+    openapi: pathlib.Path = ROOT / "docs/openapi.yaml", api_doc: pathlib.Path = ROOT / "docs/API.md"
+) -> None:
+    mounted = mounted_routes(BRAIN_SRC / "http.rs", "create_router")
+    spec = _load_openapi(openapi)
+    if spec.get("openapi") != "3.1.0":
+        raise AssertionError(f"docs/openapi.yaml: expected openapi 3.1.0, found {spec.get('openapi')!r}")
+    refs = _check_openapi_refs(spec)
+    problems = []
+    for doc, documented in (
+        ("docs/openapi.yaml", _openapi_routes(spec)),
+        ("docs/API.md", _api_doc_routes(api_doc.read_text(encoding="utf-8"))),
+    ):
+        for title, drift in (
+            ("missing (mounted by velvet-brain, not documented)", mounted - documented),
+            ("extra (documented, not mounted by velvet-brain)", documented - mounted),
+        ):
+            if drift:
+                lines = "".join(f"\n    {m} {p}" for m, p in sorted(drift, key=lambda r: (r[1], r[0])))
+                problems.append(f"\n  {doc} {title}:{lines}")
+    if problems:
+        raise AssertionError(
+            "HTTP API reference drift. Update docs/openapi.yaml and docs/API.md together with the router."
+            + "".join(problems)
+        )
+    print(
+        f"  [ok] HTTP API reference: {len(mounted)} routes on {len({p for _, p in mounted})} paths match "
+        f"docs/openapi.yaml ({refs} refs resolve) and docs/API.md"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify (JNI exports, NDK imports, pre-29 TLS gate, arm64 16 KiB LOAD alignment)")
@@ -1142,6 +1418,7 @@ def main() -> int:
     check_web_font_budgets()
     check_goose_freshness()
     check_discovery_catalog_parity()
+    check_http_api_reference()
     subprocess.run([sys.executable, str(ROOT / "scripts/update-third-party-notices.py"), "--check"], check=True)
     return 0
 

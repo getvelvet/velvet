@@ -71,6 +71,8 @@ These are the design targets Velvet is engineered around (reference presets targ
 
 Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](../crates/velvet-proto/src/lib.rs). Routes are registered in [`crates/velvet-brain/src/http.rs`](../crates/velvet-brain/src/http.rs).
 
+The table below covers the core routes. The [HTTP & WebSocket API reference](API.md) documents every route, credential, error code and `/ws/remote` frame, and [`openapi.yaml`](openapi.yaml) is its machine-readable OpenAPI 3.1 form.
+
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
 | `/health` | `GET` | Health, brain uptime, loaded Wasm plugins, custom addon count, and Goose kernel status (auth-exempt) |

@@ -23,6 +23,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 
 - **[Product Vision, Scope & Direction](VISION.md)** — What Velvet is, what it explicitly is not, and where the project is heading next.
 - **[Architecture & Interface Contract](ARCHITECTURE.md)** — Split-brain layout, `:7420` HTTP and WebSocket API, headless-first module boundaries, security model, and v3 visual direction.
+- **[HTTP & WebSocket API Reference](API.md)** — Every `velvet-brain` route, auth tier, viewer header, error code, and `/ws/remote` frame, with a machine-readable [OpenAPI 3.1 document](openapi.yaml) for client generators.
 - **[Provider Plugins](PLUGINS.md)** — Wasmtime 51 Component Model host, MoonBit WIT plugins (core + companion provider pack), capability-gated `auth-slot` injection, and authoring guide (pairs with [`plugins/README.md`](../plugins/README.md), [`wit/velvet-provider-v2.wit`](../wit/velvet-provider-v2.wit), and [`wit/velvet-provider.wit`](../wit/velvet-provider.wit)).
 - **[WIT v2, Addon `idPrefixes`, and Declarative Lenses](WIT-V2-AND-LENSES.md)** — `velvet:provider@0.2.0` contracts, read-only call modes, prepaid allowances, Stremio addon `idPrefixes` and subtitles, bounded index-pinned discovery lenses, and atomic evidence import.
 - **[AIOStreams Playback Integration](AIOSTREAMS.md)** — Engineering specification for relaying Usenet/proxy streams through AIOStreams without NZB parsing or credential leaks.

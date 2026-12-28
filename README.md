@@ -222,6 +222,7 @@ What's next, with no dates attached (see [Product Vision, Scope & Direction](doc
 | [Agent Setup, CLI & MCP](docs/AGENT-SETUP.md) | `velvet-brain` subcommands, LAN `--allow-private-network` rules, `/remote#setup`, and MCP tools |
 | [Phone Remote & Watch Here](docs/REMOTE-AND-PAIRING.md) | Pairing, `/remote` PWA, The Throw, plus [Watch Here handoff](docs/HANDOFF.md) and [Profiles & Radar](docs/PROFILES-AND-RADAR.md) |
 | [Architecture & Plugins](docs/ARCHITECTURE.md) | `:7420` HTTP/WS contract, [Provider Plugins](docs/PLUGINS.md), [TV Client](docs/TV-CLIENT.md), and [Brand Language](docs/BRAND-LANGUAGE.md) |
+| [HTTP & WebSocket API](docs/API.md) | Build your own client: every route and `/ws/remote` frame, plus an [OpenAPI 3.1 document](docs/openapi.yaml) |
 | [Contributing Guide](.github/CONTRIBUTING.md) | Building from source, per-stack toolchains, `velvet-sim`, verification tiers, and PR rules |
 | [Full Documentation Index](docs/README.md) | Complete directory of all user guides, engineering specs, operations guides, and legal policies |
 
