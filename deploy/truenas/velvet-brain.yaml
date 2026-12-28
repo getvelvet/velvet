@@ -6,10 +6,10 @@ services:
     container_name: velvet-brain
     restart: unless-stopped
     network_mode: host
-    user: "${VELVET_UID:-568}:${VELVET_GID:-568}" # apps:apps
+    user: "568:568" # apps:apps
     # Inherit the image healthcheck on http://127.0.0.1:7420/health.
     environment:
-      RUST_LOG: ${RUST_LOG:-velvet_brain=info,tower_http=info}
+      RUST_LOG: velvet_brain=info,tower_http=info
     volumes:
       - type: bind
         source: /mnt/tank/apps/velvet-brain/config
@@ -22,4 +22,8 @@ services:
         bind:
           create_host_path: false
       # Optional local library. Uncomment and set the source to an existing dataset.
-      # - /mnt/tank/media:/media:ro
+      # - type: bind
+      #   source: /mnt/tank/media
+      #   target: /media
+      #   read_only: true
+      #   bind: { create_host_path: false }

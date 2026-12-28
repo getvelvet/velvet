@@ -25,6 +25,7 @@ import json
 import pathlib
 import plistlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -585,13 +586,25 @@ def check_nas_templates() -> None:
         'VOLUME ["/config", "/data"]', "EXPOSE 7420/tcp",
     ):
         require(line in runtime.splitlines(), f"Dockerfile {line}")
-    require("VELVET_HEALTH_URL=http://127.0.0.1:7420/health" in runtime
-            and re.search(r'(?m)^HEALTHCHECK .*CMD curl .*"\$VELVET_HEALTH_URL"', runtime) is not None,
+    runtime_env = dict(
+        assignment.split("=", 1)
+        for line in runtime.splitlines() if line.startswith("ENV ")
+        for assignment in shlex.split(line)[1:]
+    )
+    for key, value in {
+        "VELVET_BIND_ADDR": "0.0.0.0:7420",
+        "VELVET_DATA_DIR": "/data",
+        "VELVET_HEALTH_URL": "http://127.0.0.1:7420/health",
+    }.items():
+        require(runtime_env.get(key) == value, f"Dockerfile {key}")
+    require(re.search(r'(?m)^HEALTHCHECK .*CMD curl .*"\$VELVET_HEALTH_URL"', runtime) is not None,
             "Dockerfile inherited healthcheck")
     require(compose["image"] == "${VELVET_IMAGE:-" + image + "}", "Compose default image")
     require(compose["user"] == "${VELVET_UID:-1000}:${VELVET_GID:-1000}", "Compose user")
     require(compose["volumes"] == ["./config:/config", "./data:/data"], "Compose writable mounts")
     require(compose["network_mode"] == "host" and compose["restart"] == "unless-stopped", "Compose network/restart")
+    log_filter = "velvet_brain=info,tower_http=info"
+    require(compose["environment"] == {"RUST_LOG": "${RUST_LOG:-" + log_filter + "}"}, "Compose environment")
     require("healthcheck" not in compose, "Compose must inherit the image healthcheck")
 
     root = ET.fromstring(xml)
@@ -601,9 +614,13 @@ def check_nas_templates() -> None:
     for tag, value in {
         "Name": compose["container_name"], "Repository": image, "Network": compose["network_mode"],
         "Privileged": "false", "ExtraParams": "--user=99:100", "WebUI": "http://[IP]:7420/remote#setup",
+        "TemplateURL": "https://raw.githubusercontent.com/getvelvet/velvet/master/deploy/unraid/velvet-brain.xml",
+        "Registry": "https://github.com/getvelvet/velvet/pkgs/container/velvet-brain",
         "Icon": f"https://raw.githubusercontent.com/getvelvet/velvet/master/{icon}",
     }.items():
         require([node.text for node in root.findall(tag)] == [value], f"Unraid {tag}")
+    for node in root.findall("PostArgs"):
+        require(not "".join(node.itertext()).strip(), "Unraid PostArgs must be empty")
     require(len(root.findall("Config")) == 3, "Unraid expected only three path mappings")
     for target, source, mode in (
         ("/config", "/mnt/user/appdata/velvet-brain", "rw"),
@@ -615,11 +632,12 @@ def check_nas_templates() -> None:
                 and path.get("Required") == ("true" if source else "false")
                 and path.get("Default") == source and (path.text or "") == source, f"Unraid {target}")
 
-    # Only the image, IDs and host paths differ from the source Compose service.
+    # Install via YAML uses literal defaults instead of Compose substitutions.
     # Reject extra services, build contexts, credentials and healthcheck overrides.
-    expected = {key: compose[key] for key in ("container_name", "network_mode", "restart", "environment")}
+    expected = {key: compose[key] for key in ("container_name", "network_mode", "restart")}
     expected["image"] = image
-    expected["user"] = "${VELVET_UID:-568}:${VELVET_GID:-568}"
+    expected["user"] = "568:568"
+    expected["environment"] = {"RUST_LOG": log_filter}
     expected["volumes"] = [
         {"type": "bind", "source": f"/mnt/tank/apps/velvet-brain/{name}", "target": f"/{name}",
          "bind": {"create_host_path": False}}
@@ -630,8 +648,12 @@ def check_nas_templates() -> None:
     for key, value in expected.items():
         require(service.get(key) == value, f"TrueNAS {key}")
     require(app == {"services": {"velvet": expected}}, "unexpected TrueNAS fields")
-    enabled = re.sub(r"(?m)^( *)# (- .*:/media:.*)$", r"\1\2", scale)
-    expected["volumes"].append("/mnt/tank/media:/media:ro")
+    # Enable the commented bind and its indented fields, leaving prose alone.
+    enabled = re.sub(r"(?m)^( +)# (?=- type: bind$|  )", r"\1", scale)
+    expected["volumes"].append({
+        "type": "bind", "source": "/mnt/tank/media", "target": "/media",
+        "read_only": True, "bind": {"create_host_path": False},
+    })
     require(_load_yaml(enabled) == {"services": {"velvet": expected}}, "TrueNAS optional read-only /media")
     print("  [ok] Unraid and TrueNAS templates match Dockerfile and Compose, including optional read-only media")
 

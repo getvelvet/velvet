@@ -25,16 +25,22 @@ For a local library, insert `--mount type=bind,src=/srv/media,dst=/media,readonl
 
 1. Save the [Unraid XML template](../deploy/unraid/velvet-brain.xml) as `/boot/config/plugins/dockerMan/templates-user/my-velvet-brain.xml` on the NAS. Use the **Raw** file from GitHub.
 2. Open **Docker → Add Container** and choose **velvet-brain** from the user templates.
-3. Check the two appdata paths. Give `nobody:users` (`99:100`) write access to both. In **Advanced View**, keep `--user=99:100` in **Extra Parameters**.
-4. Leave **Media** blank or select a library share and keep it read-only. Click **Apply**. Enable **Autostart** on the Docker tab if you want Velvet to start after a reboot.
+3. Before clicking **Apply**, run these commands in the Unraid terminal to create both appdata directories and give `nobody:users` (`99:100`) ownership. If you changed the paths in the template, use those paths here too.
+
+   ```bash
+   mkdir -p /mnt/user/appdata/velvet-brain /mnt/user/appdata/velvet-brain-data
+   chown 99:100 /mnt/user/appdata/velvet-brain /mnt/user/appdata/velvet-brain-data
+   ```
+
+4. In **Advanced View**, keep `--user=99:100` in **Extra Parameters**. Leave **Media** blank or select a library share and keep it read-only. Click **Apply**. Enable **Autostart** on the Docker tab if you want Velvet to start after a reboot.
 
 ## TrueNAS SCALE 24.10 (Electric Eel) or later
 
-1. Create separate config and data datasets, for example `/mnt/tank/apps/velvet-brain/config` and `/mnt/tank/apps/velvet-brain/data`. Give `apps` (`568:568`) write access to both and traversal rights on the parent directories.
+1. Create separate `/config` and `/data` datasets using the **Apps** preset for both. Example paths are `/mnt/tank/apps/velvet-brain/config` and `/mnt/tank/apps/velvet-brain/data`. The **SMB** preset sets `aclmode=RESTRICTED`, which can block `chmod 0600` on `admin.token` at startup. Give `apps` (`568:568`) write access to both and traversal rights on the parent directories.
 2. Open **Apps → Discover Apps → ⋮ → Install via YAML**. Name the app `velvet-brain` and paste the [TrueNAS Compose YAML](../deploy/truenas/velvet-brain.yaml) into **Custom Config**.
-3. Replace both `source` paths with your dataset paths. For local files, uncomment the last volume, change `/mnt/tank/media` to your media dataset and keep `:ro`. Give `apps` read and traversal access to that dataset. Click **Save**.
+3. Replace both `source` paths with your dataset paths. For local files, uncomment the entire `/media` volume block and replace `/mnt/tank/media` with an existing dataset that `apps` can read and traverse. Keep `read_only: true` to protect your files and `create_host_path: false` so a typo fails instead of creating a directory. Click **Save**.
 
-If you use different IDs, change Docker's `--user` on Unraid or the Compose `user` field on TrueNAS. Compose substitutes `VELVET_UID` and `VELVET_GID` before starting the container. Passing them as environment variables inside the container won't change its user.
+If you use different IDs, change Docker's `--user` on Unraid or the Compose `user` field on TrueNAS. TrueNAS **Install via YAML** has no `.env` panel. Setting `VELVET_UID` and `VELVET_GID` under `environment:` won't change the container user.
 
 ## Finish setup
 

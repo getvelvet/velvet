@@ -8,7 +8,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/getvelvet/velvet/issues</Support>
   <Project>https://getvelvet.tv</Project>
-  <Overview>Velvet Brain serves your media catalogs, watch history and phone remote to Velvet TVs on your LAN. Keep host networking for TV discovery. Run docker exec velvet-brain velvet-brain setup-url in the Unraid terminal to get your private setup link.</Overview>
+  <Overview>Velvet Brain serves your media catalogs, watch history and phone remote to Velvet TVs on your LAN. Keep host networking for TV discovery. Before clicking Apply, make sure 99:100 (nobody:users) owns both appdata directories and can write to them. Run docker exec velvet-brain velvet-brain setup-url in the Unraid terminal to get your private setup link.</Overview>
   <Category>MediaServer:Video</Category>
   <WebUI>http://[IP]:7420/remote#setup</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/getvelvet/velvet/master/deploy/unraid/velvet-brain.xml</TemplateURL>

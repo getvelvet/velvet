@@ -105,7 +105,7 @@ Config lives in `./config`; the database, artwork cache, and plugins live in `./
 
 ### Connect your TVs, phones & sources
 
-For Docker, replace `velvet-brain` with `docker exec velvet-brain velvet-brain` or, from the Compose directory, `docker compose exec velvet velvet`.
+For Docker, replace `velvet-brain` with `docker exec -it velvet-brain velvet-brain` or, from the Compose directory, `docker compose exec velvet velvet`.
 
 ```bash
 velvet-brain doctor --probe          # health, provider status, next steps (never prints secrets)
