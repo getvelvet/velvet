@@ -4,6 +4,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 
 ## Using Velvet
 
+- **[Hardware Compatibility & Playback Support](COMPATIBILITY.md)** — Supported brain hosts, Android TV/Fire TV/LG webOS/Samsung Tizen status, video/HDR/Dolby Vision and audio passthrough details, and the read-only `velvet-profile` skill for untested setups.
 - **[What Velvet means for your setup](FOR-YOUR-SETUP.md)** — Guides for people coming from [Stremio](for-users/STREMIO.md), [debrid](for-users/DEBRID.md), [AIOStreams & Usenet](for-users/AIOSTREAMS.md), [Jellyfin](for-users/JELLYFIN.md), [Plex](for-users/PLEX.md), [Kodi](for-users/KODI.md), or [local folders & WebDAV](for-users/LOCAL-LIBRARIES.md).
 - **[Phone Pairing & Web Remote](REMOTE-AND-PAIRING.md)** — Pure-Zig QR modal and 6-digit pair code in TV Settings, the self-hosted `/remote` PWA, The Throw, and optional `require_auth` pairing.
 - **[Watch Here & TV ↔ Phone Handoff](HANDOFF.md)** — Fenced playhead lease, room selection and Guest night, `Plan → Commit` (HTTP and MCP), and watch sessions (direct, sub-GOP fMP4 remux, Infuse/VLC/IINA handoff) behind **Watch Here** and **Send to the TV**.
@@ -15,7 +16,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 
 - **[Agent Setup, CLI & MCP Reference](AGENT-SETUP.md)** — `velvet-brain` setup subcommands (`setup`, `init`, `doctor`, `auth`, `setup-url`, `config`, `library`, `adapter`, `plugin`, `addon`, `service`, `tv`, `import`, `update`, `uninstall`, `mcp`), `velvet-brain mcp` (stdio and opt-in Streamable HTTP), and the setup/diagnostics HTTP contract.
 - **[Deploying `velvet-brain` on Linux](DEPLOY-LINUX.md)** — `velvet-brain setup`, build/sync script, `velvet.toml` & `secrets.toml`, systemd user service with lingering, and TV sideloading.
-- **[Docker and NAS setup](DEPLOY-NAS.md)** — Run the published image on Linux or use the Unraid XML and TrueNAS SCALE YAML templates.
+- **[Docker and NAS setup](DEPLOY-NAS.md)** — Run the published image on Linux, Docker Compose, Unraid XML and TrueNAS SCALE YAML templates, plus mDNS/Docker Desktop networking guidance.
 - **[Physical TV Hardware Verification](HARDWARE-VERIFICATION.md)** — Repeatable `tv-qa-matrix.py` verification workflow, living-room safety guards, sanitized reporting, and living-room eyes/ears sign-off across Fire TV, Chromecast, and LG webOS.
 - **[Release Signing & Distribution](RELEASE-SIGNING.md)** — Linux `glibc 2.28` / static `musl` qualification, Apple Developer ID + notarization, Windows Authenticode (Azure Artifact Signing or PFX), and Homebrew/Scoop/WinGet manifest automation.
 

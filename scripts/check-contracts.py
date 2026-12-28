@@ -354,7 +354,7 @@ def check_toolchain_pins() -> None:
     ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     rust_toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
     cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    readme_md = (ROOT / "README.md").read_text(encoding="utf-8")
+    architecture_md = (ROOT / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
     build_zig = (ROOT / "client-tv/engine/build.zig").read_text(encoding="utf-8")
     build_zig_zon = (ROOT / "client-tv/engine/build.zig.zon").read_text(encoding="utf-8")
     gradle = (ROOT / "client-tv/android/app/build.gradle.kts").read_text(encoding="utf-8")
@@ -377,20 +377,20 @@ def check_toolchain_pins() -> None:
     msrv = extract_one(cargo_toml, r'rust-version\s*=\s*"([^"]+)"', "Cargo.toml rust-version")
     if tuple(int(x) for x in msrv.split(".")) > tuple(int(x) for x in rust_ver.split(".")):
         raise AssertionError(f"Cargo.toml rust-version ({msrv}) exceeds pinned RUST_VERSION ({rust_ver})")
-    # Verify README badges/versions stay in sync with Cargo.toml and AndroidManifest.xml.
-    eq("README Wasmtime major", {
+    # Verify architecture doc versions stay in sync with Cargo.toml and AndroidManifest.xml.
+    eq("Architecture Wasmtime major", {
         "Cargo.toml": extract_one(cargo_toml, r'wasmtime\s*=\s*\{\s*version\s*=\s*"(\d+)"', "Cargo.toml wasmtime"),
-        "README.md badge": extract_one(readme_md, r"Wasmtime\s+(\d+)", "README.md Wasmtime badge"),
+        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"Wasmtime\s+(\d+)", "docs/ARCHITECTURE.md Wasmtime version"),
     })
-    eq("README Turso version", {
+    eq("Architecture Turso version", {
         "Cargo.toml": extract_one(cargo_toml, r'turso\s*=\s*\{\s*version\s*=\s*"([^"]+)"', "Cargo.toml turso"),
-        "README.md": extract_one(readme_md, r"`turso`\s+([0-9]+\.[0-9]+)", "README.md turso version"),
+        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"`turso`\s+([0-9]+\.[0-9]+)", "docs/ARCHITECTURE.md turso version"),
     })
     gles_hex = int(extract_one(manifest_xml, r'glEsVersion="(0x[0-9a-fA-F]+)"', "AndroidManifest glEsVersion"), 16)
     gles_ver = f"{(gles_hex >> 16) & 0xFFFF}.{gles_hex & 0xFFFF}"
-    eq("README GLES floor", {
+    eq("Architecture GLES floor", {
         "AndroidManifest.xml": gles_ver,
-        "README.md badge": extract_one(readme_md, r"GLES\s+([0-9]+\.[0-9]+)", "README.md GLES badge"),
+        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"(?:OpenGL ES|GLES)\s+([0-9]+\.[0-9]+)", "docs/ARCHITECTURE.md GLES floor"),
     })
     # Verify release.yml passes RUST_VERSION into both Linux rustup-init and macOS/Windows rust-toolchain.
     for required_rust_ref in ('--default-toolchain "$RUST_VERSION"', "toolchain: ${{ env.RUST_VERSION }}"):

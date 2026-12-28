@@ -55,6 +55,24 @@ contains `velvet-brain.exe`, `velvet-brainw.exe`, and the same plugins and notic
 Container image: `ghcr.io/getvelvet/velvet-brain:<version>` / `:latest`, `linux/amd64` + `linux/arm64`.
 Build arguments, volumes, and environment are documented at the top of the [`Dockerfile`](../Dockerfile).
 
+### Manual setup & optional provider plugins
+
+If you prefer manual steps over the interactive `velvet-brain setup` wizard:
+
+```bash
+cfg=~/.config/velvet/velvet.toml                                          # default on Windows: %APPDATA%\Velvet\velvet.toml
+velvet-brain init --config "$cfg"                                         # scaffolds velvet.toml + private secrets.toml
+velvet-brain config set brain.plugins_dir "$HOME/.local/share/velvet/plugins" --config "$cfg"
+velvet-brain config set brain.data_dir "$HOME/.local/share/velvet/data" --config "$cfg"
+velvet-brain service install --config "$cfg"                              # systemd on Linux, launchd on macOS, Task Scheduler on Windows
+```
+
+To add the optional MIT-licensed Wasm scraper and debrid plugins from [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) after setup:
+
+```bash
+velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz
+```
+
 ---
 
 ## CLI reference

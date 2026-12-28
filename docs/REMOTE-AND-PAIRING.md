@@ -32,6 +32,14 @@ Point your phone browser at `http://<brain-lan-or-tailscale>:7420/remote` (or sc
 | :---: | :---: |
 | <img src="images/web-remote-compact.webp" width="300" alt="Velvet Web Remote compact view"> | <img src="images/web-remote-pairing.webp" width="300" alt="Velvet Web Remote phone pairing sheet"> |
 
+### Film-Adaptive Swatch Book (5 curated dyes)
+
+Whatever is playing subtly dyes the pressed-wool **Velvet Pad** and active controls from five OKLCH-balanced velvets, settling back to **Velvet Oxblood** when idle (see [Brand Language §3.2](BRAND-LANGUAGE.md#32-film-adaptive-swatch-book-5-curated-dyes)):
+
+| Velvet Oxblood *(idle / lead)* | Warm Ochre | Deep Teal | Bottle Green | Terracotta Rust |
+| :---: | :---: | :---: | :---: | :---: |
+| <img src="images/remote-oxblood.webp" width="150" alt="Velvet Phone Remote in Velvet Oxblood showing In the Mood for Love above the pressed-wool Velvet Pad"> | <img src="images/remote-ochre.webp" width="150" alt="Velvet Phone Remote in Warm Ochre showing Dune: Part Two above the pressed-wool Velvet Pad"> | <img src="images/remote-teal.webp" width="150" alt="Velvet Phone Remote in Deep Teal showing Arrival above the pressed-wool Velvet Pad"> | <img src="images/remote-bottle.webp" width="150" alt="Velvet Phone Remote in Bottle Green showing The Matrix above the pressed-wool Velvet Pad"> | <img src="images/remote-rust.webp" width="150" alt="Velvet Phone Remote in Terracotta Rust showing Fantastic Mr. Fox above the pressed-wool Velvet Pad"> |
+
 ### Design & Capabilities
 
 - **No bundler, no CDN dependencies:** Plain `index.html`, `styles.css`, and `app.js` with self-hosted `Fraunces`, `Plus Jakarta Sans`, `JetBrains Mono`, and `Noto Sans` fallback WOFF2 fonts (`web-remote/fonts/`) and **Notched Swatch** SVG/PNG icons (`web-remote/icons/` + `manifest.webmanifest`).

@@ -21,6 +21,27 @@ docker run -d --name velvet-brain --restart unless-stopped \
 
 For a local library, insert `--mount type=bind,src=/srv/media,dst=/media,readonly` before the image name. Replace `/srv/media` with your existing media directory.
 
+## Docker Compose
+
+For Docker Compose with a local checkout, run:
+
+```bash
+git clone --depth 1 https://github.com/getvelvet/velvet.git && cd velvet
+mkdir -p config data                                                 # create these yourself so you own them
+VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d         # pulls multi-arch ghcr.io image
+docker compose exec velvet velvet doctor                             # what's configured, what's missing, what's next
+docker compose exec velvet velvet setup-url                          # open the link to add provider keys
+```
+
+Config lives in `./config`; the database, artwork cache, and plugins live in `./data`.
+
+## Networking and discovery
+
+TVs discover the brain over mDNS, which requires LAN multicast (guest Wi-Fi, AP isolation, and VLAN splits block it).
+
+- **Linux Docker (including NAS):** `docker-compose.yml` uses `network_mode: host`, so mDNS discovery works out of the box (keep host networking enabled in Synology Container Manager).
+- **Docker Desktop (macOS / Windows) or bridge networking:** Multicast won't leave the VM, so prefer the native prebuilt binary from the [README](../README.md#install). If you run Docker Desktop anyway, switch to the commented `ports:` mapping in `docker-compose.yml`, set `VELVET_LAN_URL`, and point each TV at the brain once over ADB (`velvet-brain tv sideload <tv-ip> --apk ./velvet-tv.apk --brain-url http://<brain-lan-ip>:7420`).
+
 ## Unraid
 
 1. Save the [Unraid XML template](../deploy/unraid/velvet-brain.xml) as `/boot/config/plugins/dockerMan/templates-user/my-velvet-brain.xml` on the NAS. Use the **Raw** file from GitHub.

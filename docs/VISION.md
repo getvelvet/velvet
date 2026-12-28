@@ -8,9 +8,9 @@ One always-on headless brain (`velvet-brain`) handles catalogs, artwork, metadat
 
 - **A split-brain home-cinema engine.** Heavy work runs on a machine you already own (Linux, macOS, Windows, Raspberry Pi, or NAS); TVs stay lean, fast, and responsive even on low-RAM Android TV, Fire TV, and smart TV hardware.
 - **Hardware-honest playback.** Streams are ranked against each TV's real video decoders, HDR/Dolby Vision profile support, and audio path (optical S/PDIF, HDMI eARC, or stereo PCM), verified from container headers where possible rather than guessed from release names alone.
-- **Debrid, local folders, and existing libraries.** Works with user-installed [scraper/debrid plugins](https://github.com/getvelvet/provider-pack), user-configured Stremio addons, mounted local video folders, and existing Jellyfin, Plex, or WebDAV libraries.
-- **First-class anime alongside movies and TV.** Native AniList catalog/franchise structure, cour-aware episode mapping, sub/dub/Signs & Songs track selection, and chapter/stinger-aware timelines.
-- **Living-room craft with phone handoff.** Zero-GMS Android TV/Fire TV and webOS clients paired with a self-hosted `/remote` PWA for search, setup, diagnostics, and **Watch Here** (`-c:v copy` remuxing when a browser needs a compatible container or stereo downmix).
+- **Debrid, local folders, and existing libraries.** Works with user-installed [scraper/debrid plugins](https://github.com/getvelvet/provider-pack), user-configured Stremio addons, mounted local video folders (`[[local_libraries]]` in `velvet.toml`), and existing Jellyfin, Plex, or WebDAV libraries. Torrent results resolve through Real-Debrid, Premiumize, or TorBox (cached torrents only; configurable per-provider IP policy under `[debrid.<provider-id>]`).
+- **First-class anime alongside movies, TV, and opt-in wrestling.** Native AniList catalog/franchise structure, cour-aware episode mapping, sub/dub/Signs & Songs track selection, chapter/stinger-aware timelines, and an optional wrestling shelf in Settings.
+- **Living-room craft with phone handoff.** Zero-GMS Android TV/Fire TV, LG webOS (preview), and Samsung Tizen (beta) clients paired with a self-hosted `/remote` PWA for search, setup, diagnostics, and **Watch Here** (`-c:v copy` remuxing when a browser needs a compatible container or stereo downmix). See [Hardware Compatibility & Playback Support](COMPATIBILITY.md) for tested devices and codec details.
 - **Open protocol and plugin boundaries.** Core applications are `AGPL-3.0-only`, while [`crates/velvet-proto`](../crates/velvet-proto/) and [`wit/`](../wit/) are `MIT`-licensed so independent clients and WebAssembly plugins can be built freely under any license.
 
 ## What Velvet Is Not
@@ -21,6 +21,10 @@ One always-on headless brain (`velvet-brain`) handles catalogs, artwork, metadat
 - **Not a bundled scraper/piracy app.** Core ships only metadata/catalog plugins (`tmdb`, `trakt`, `anilist`). Users bring their own providers, addons, or local libraries.
 - **Not a Google Play Services / Firebase TV app.** Android clients stay strictly zero-GMS so Fire TV and de-Googled Android TV remain first-class targets.
 - **Not a kitchen-sink skinnable media center.** UI layout, typography, and motion follow one cohesive dark-room design language ([`BRAND-LANGUAGE.md`](BRAND-LANGUAGE.md)) rather than arbitrary third-party skins.
+
+## Third-Party Requests
+
+When you enable metadata or playback providers, Velvet contacts those services directly from your brain host: TMDb, AniList, and Trakt for metadata, the scrapers or Stremio addons you configure, your debrid service, and OpenSubtitles for online subtitles. Those requests carry only title IDs, episode numbers, and release filenames — never your keys or other providers' credentials.
 
 ## Future Direction
 

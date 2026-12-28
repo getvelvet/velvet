@@ -12,6 +12,6 @@ Start with what you already use. These guides explain what you can keep, what Ve
 
 You may fit more than one guide. A Jellyfin library and a streaming account can sit together in the same Velvet setup.
 
-Velvet runs on a home computer that stays on, with apps for supported Android TV, Google TV, and Fire TV devices, an LG webOS preview, and playback in a phone or laptop browser. Video compatibility still depends on the screen: Velvet doesn't convert video into a different format to make an unsupported file play.
+Velvet runs on a home computer that stays on, with apps for supported Android TV, Google TV, and Fire TV devices, an LG webOS preview, a self-signed Samsung Tizen source beta, and playback in a phone or laptop browser. Video compatibility still depends on the screen: Velvet doesn't convert video into a different format to make an unsupported file play.
 
-[Install Velvet](https://getvelvet.tv/#install) · [Device requirements](../README.md#tv-hardware) · [Setup reference](AGENT-SETUP.md)
+[Install Velvet](https://getvelvet.tv/#install) · [Device requirements](COMPATIBILITY.md#tv-hardware) · [Setup reference](AGENT-SETUP.md)

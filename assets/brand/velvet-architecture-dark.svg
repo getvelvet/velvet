@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 326" width="880" height="326" role="img" aria-labelledby="title desc">
+  <title id="title">How Velvet works</title>
+  <desc id="desc">Your sources (local files, Jellyfin, Plex, WebDAV, Stremio addons, or optional plugins) connect to Velvet Brain on a computer you own, which keeps catalogs warm and matches files to each TV. Velvet Brain serves both your phone or laptop browser and your TV. Original video plays straight from the source to your TV when possible, or through the brain when needed.</desc>
+  <defs>
+    <linearGradient id="oxblood-nap" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6B1927"/>
+      <stop offset="55%" stop-color="#5C1420"/>
+      <stop offset="100%" stop-color="#430D17"/>
+    </linearGradient>
+    <style>
+      .t-head { font-family: ui-serif, Georgia, 'Times New Roman', serif; font-size: 19px; font-weight: 700; letter-spacing: -0.015em; }
+      .t-body { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 400; }
+      .t-cap  { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 500; }
+    </style>
+  </defs>
+
+  <!-- Control & catalog connectors -->
+  <g fill="none" stroke="#5A534C" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 248 124 H 304"/>
+    <path d="M 568 102 H 596 V 71 H 624"/>
+    <path d="M 568 146 H 596 V 177 H 624"/>
+  </g>
+
+  <!-- Direct video path (Quiet Champagne lamplight highlight) -->
+  <path d="M 136 220 V 256 Q 136 268 148 268 H 728 Q 740 268 740 256 V 231" fill="none" stroke="#E9DABB" stroke-width="2.25" stroke-linecap="round"/>
+  <polygon points="740,221 733.5,233 746.5,233" fill="#E9DABB"/>
+
+  <!-- Left card: What you watch -->
+  <rect x="24" y="28" width="224" height="192" rx="14" fill="#131110" stroke="#2D2824" stroke-width="1.25"/>
+  <text x="46" y="65" class="t-head" fill="#F2EFEA">What you watch</text>
+  <g class="t-body" fill="#B8B1A7">
+    <text x="46" y="97">Local files &amp; folders</text>
+    <text x="46" y="123">Jellyfin, Plex &amp; WebDAV</text>
+    <text x="46" y="149">Stremio addons</text>
+    <text x="46" y="175">Optional provider plugins</text>
+  </g>
+
+  <!-- Center card: Velvet Brain -->
+  <rect x="304" y="28" width="264" height="192" rx="14" fill="url(#oxblood-nap)" stroke="#7A1E2E" stroke-width="1.25"/>
+  <line x1="318" y1="29" x2="554" y2="29" stroke="#E9DABB" stroke-opacity="0.28" stroke-width="1"/>
+  <g transform="translate(326, 48.5) scale(0.19)">
+    <path d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H59.375 L50 81.25 L40.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#F5EFEA"/>
+  </g>
+  <text x="352" y="65" class="t-head" fill="#F5EFEA">Velvet Brain</text>
+  <g class="t-body" fill="#EAD5D9">
+    <text x="326" y="97">Runs on a computer you own</text>
+    <text x="326" y="123">Keeps the wall &amp; art warm</text>
+    <text x="326" y="149">Matches files to each TV</text>
+    <text x="326" y="175">Tracks household progress</text>
+  </g>
+
+  <!-- Right top card: Phone or laptop -->
+  <rect x="624" y="28" width="232" height="86" rx="14" fill="#131110" stroke="#2D2824" stroke-width="1.25"/>
+  <text x="646" y="62" class="t-head" fill="#F2EFEA">Phone or laptop</text>
+  <text x="646" y="88" class="t-body" fill="#B8B1A7">Zero-install remote &amp; player</text>
+
+  <!-- Right bottom card: Your TV -->
+  <rect x="624" y="134" width="232" height="86" rx="14" fill="#131110" stroke="#2D2824" stroke-width="1.25"/>
+  <text x="646" y="168" class="t-head" fill="#F2EFEA">Your TV</text>
+  <text x="646" y="194" class="t-body" fill="#B8B1A7">One wall, native playback</text>
+
+  <!-- Video path caption -->
+  <text x="440" y="302" text-anchor="middle" class="t-cap" fill="#DCD6CC">Original video — straight from the source when it can be, through the brain when it can't.</text>
+</svg>

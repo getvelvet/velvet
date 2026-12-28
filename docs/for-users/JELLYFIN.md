@@ -24,4 +24,4 @@ This connection provides library playback and optional watch-state sharing. It d
 
 Velvet plays the original video without converting it for an incompatible screen. If you depend on Jellyfin converting a file for a particular device, try that file in Velvet before changing your everyday setup.
 
-[Install Velvet](https://getvelvet.tv/#install) · [Supported screens](../../README.md#tv-hardware) · [Other setups](../FOR-YOUR-SETUP.md)
+[Install Velvet](https://getvelvet.tv/#install) · [Supported screens](../COMPATIBILITY.md#tv-hardware) · [Other setups](../FOR-YOUR-SETUP.md)

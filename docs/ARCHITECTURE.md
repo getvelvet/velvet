@@ -58,10 +58,11 @@ These are the design targets Velvet is engineered around (reference presets targ
 | `crates/velvet-ranker` | **Goose** release parser + optical/HDR/codec ranker compiled to zero-allocation C and linked via `cc` |
 | `crates/velvet-plugins` | **Wasmtime 51** Component Model host with capability-gated HTTP, `auth-slot` injection, SSRF guards, and epoch preemption, plus the host-side client for user-configured Stremio addons |
 | `crates/velvet-brain` | Axum HTTP/WebSocket control plane, background catalog warming, trailer resolver, remote hub, static `/remote` server, and setup CLI |
-| `crates/velvet-mcp` | Local stdio MCP server exposing typed diagnostics, device auth, catalog search, stream resolve, and playback tools (`velvet-brain mcp`) |
+| `crates/velvet-mcp` | Local stdio and opt-in Streamable HTTP MCP server exposing typed diagnostics, device auth, catalog search, stream resolve, and playback tools (`velvet-brain mcp`) |
 | `plugins/` | Three bundled MoonBit WebAssembly Components (`tmdb`, `trakt`, `anilist`) plus test fixtures; optional scraper and debrid plugins live in the separate MIT-licensed [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) repository |
-| `client-tv/engine` | Modular Zig + Clay + OpenGL ES 3.0+ TV UI engine, build-time font atlas baker, shader binary cache, and headless Linux EGL simulator |
-| `client-tv/android` | Zero-GMS Kotlin + Media3 (`ExoPlayer`) Android TV / Fire TV host and native Projection Glass subtitle view |
+| `client-tv/engine` | Modular Zig + Clay + OpenGL ES 3.0+ TV UI engine, build-time font atlas baker, shader binary cache, headless Linux EGL simulator, and `wasm32` target |
+| `client-tv/android` | Zero-GMS Kotlin + Media3 (`ExoPlayer`) Android TV / Fire TV host (`armeabi-v7a` + `arm64-v8a`) and native Projection Glass subtitle view |
+| `client-tv/web-shell` | Shared `wasm32` + retained-DOM smart TV shell overlaid by `client-tv/webos` (LG webOS 6+ preview) and `client-tv/tizen` (Samsung Tizen 5.5+ beta) |
 | `web-remote/` | Self-hosted zero-install mobile companion PWA (no build step, no external dependencies) |
 | `assets/brand/` | Master Nap × Oxblood (v3) SVG marks, wordmarks, title card, and identity rules (`BRAND.md`) |
 | `skills/` | Agent setup playbook (`skills/velvet-setup/SKILL.md`) for guided Brain + TV installation |
