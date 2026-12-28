@@ -526,6 +526,8 @@ impl wit_types::Host for PluginState {}
 enum PluginKind {
     #[cfg(test)]
     TestScraper,
+    #[cfg(test)]
+    TestCatalog,
     Catalog(catalog::CatalogPluginPre<PluginState>),
     Scraper(scraper::ScraperPluginPre<PluginState>),
     Debrid(debrid::DebridPluginPre<PluginState>),
@@ -545,6 +547,8 @@ impl PluginKind {
         match self {
             #[cfg(test)]
             PluginKind::TestScraper => &["scraper"],
+            #[cfg(test)]
+            PluginKind::TestCatalog => policy::CATALOG_ROLES,
             PluginKind::Catalog(_) | PluginKind::EvidenceV2(..) => policy::CATALOG_ROLES,
             PluginKind::Scraper(_) | PluginKind::ScraperV2(..) => &["scraper"],
             PluginKind::Debrid(_) | PluginKind::DebridV2(..) => policy::DEBRID_ROLES,
@@ -554,7 +558,7 @@ impl PluginKind {
     fn abi(&self) -> Abi {
         match self {
             #[cfg(test)]
-            PluginKind::TestScraper => Abi::V1,
+            PluginKind::TestScraper | PluginKind::TestCatalog => Abi::V1,
             PluginKind::Catalog(_) | PluginKind::Scraper(_) | PluginKind::Debrid(_) => Abi::V1,
             PluginKind::EvidenceV2(..) | PluginKind::ScraperV2(..) | PluginKind::DebridV2(..) => {
                 Abi::V2
@@ -601,8 +605,10 @@ impl LoadedPlugin {
 #[derive(Default)]
 struct PluginRoutes {
     /// Stamped under the context write lock so every route selection reads
-    /// the component and its provider generation in one snapshot.
-    generation: u64,
+    /// the component and both generations in one snapshot.
+    provider_generation: u64,
+    /// Also covers catalogs and evidence providers, which do not affect playback.
+    health_generation: u64,
     plugins: Arc<[Arc<LoadedPlugin>]>,
     scrapers: Arc<[Arc<LoadedPlugin>]>,
     /// Configured catalog plugins, TMDb first.
@@ -618,22 +624,25 @@ struct PluginRoutes {
 impl PluginRoutes {
     /// Load order decides which provider wins. The filename participates in
     /// Radar's permit, and a replacement can keep its ID and version.
+    fn same_components(a: &[Arc<LoadedPlugin>], b: &[Arc<LoadedPlugin>]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.sha256 == b.sha256
+                    && a.info.id == b.info.id
+                    && a.info.path.file_name() == b.info.path.file_name()
+                    && a.allowed_hosts == b.allowed_hosts
+                    && match (&a.kind, &b.kind) {
+                        (PluginKind::DebridV2(_, x), PluginKind::DebridV2(_, y)) => x == y,
+                        (PluginKind::ScraperV2(_, x), PluginKind::ScraperV2(_, y)) => x == y,
+                        (PluginKind::EvidenceV2(_, x), PluginKind::EvidenceV2(_, y)) => x == y,
+                        _ => true,
+                    }
+            })
+    }
+
     fn same_sources(&self, other: &Self) -> bool {
-        fn same(a: &[Arc<LoadedPlugin>], b: &[Arc<LoadedPlugin>]) -> bool {
-            a.len() == b.len()
-                && a.iter().zip(b).all(|(a, b)| {
-                    a.sha256 == b.sha256
-                        && a.info.id == b.info.id
-                        && a.info.path.file_name() == b.info.path.file_name()
-                        && a.allowed_hosts == b.allowed_hosts
-                        && match (&a.kind, &b.kind) {
-                            (PluginKind::DebridV2(_, x), PluginKind::DebridV2(_, y)) => x == y,
-                            (PluginKind::ScraperV2(_, x), PluginKind::ScraperV2(_, y)) => x == y,
-                            _ => true,
-                        }
-                })
-        }
-        same(&self.scrapers, &other.scrapers) && same(&self.debrids, &other.debrids)
+        Self::same_components(&self.scrapers, &other.scrapers)
+            && Self::same_components(&self.debrids, &other.debrids)
     }
 }
 
@@ -975,7 +984,7 @@ impl Inner {
     fn store(
         &self,
         plugin_id: &str,
-        generation: u64,
+        health_generation: u64,
         roles: Arc<Vec<String>>,
         allowed_hosts: Arc<Vec<String>>,
         call: CallContext,
@@ -1001,7 +1010,7 @@ impl Inner {
                 .call
                 .meter
                 .observer
-                .set((observer, generation, revision));
+                .set((observer, health_generation, revision));
         }
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -1023,20 +1032,20 @@ impl Inner {
         ))
     }
 
-    fn plugin_store(&self, plugin: &LoadedPlugin, generation: u64) -> Store<PluginState> {
-        self.plugin_store_with(plugin, generation, CallMode::Standard, None)
+    fn plugin_store(&self, plugin: &LoadedPlugin, health_generation: u64) -> Store<PluginState> {
+        self.plugin_store_with(plugin, health_generation, CallMode::Standard, None)
     }
 
     fn plugin_store_with(
         &self,
         plugin: &LoadedPlugin,
-        generation: u64,
+        health_generation: u64,
         mode: CallMode,
         allowance: Option<u32>,
     ) -> Store<PluginState> {
         self.store(
             &plugin.info.id,
-            generation,
+            health_generation,
             plugin.roles.clone(),
             plugin.allowed_hosts.clone(),
             plugin.call(mode, allowance),
@@ -1078,7 +1087,8 @@ impl Inner {
         let plugin_ids: HashSet<String> = plugins.iter().map(|p| p.info.id.clone()).collect();
         let addons = addons::resolve_addons(&secrets.addons, &plugin_ids);
         PluginRoutes {
-            generation: 0,
+            provider_generation: 0,
+            health_generation: 0,
             plugins,
             scrapers: scrapers.into(),
             catalogs: catalogs.into(),
@@ -1089,7 +1099,13 @@ impl Inner {
     }
 
     fn publish_routes(&self, mut routes: PluginRoutes, ctx: &HostContext) {
-        routes.generation = ctx.generation;
+        let previous = self.routes();
+        routes.provider_generation = ctx.generation;
+        // All callers hold the context write lock. Even a same-ID replacement
+        // outside the playback routes must fence calls selected before the swap.
+        let changed = previous.provider_generation != ctx.generation
+            || !PluginRoutes::same_components(&previous.plugins, &routes.plugins);
+        routes.health_generation = previous.health_generation + u64::from(changed);
         // Every addon that stays as it was keeps its incarnation; one that
         // is new, re-added, re-pointed or re-scoped gets a number never
         // used before. Held until the routes are live.
@@ -1810,9 +1826,9 @@ impl PluginHost {
     /// Keep a passive observation's generation current through publication.
     /// The guard excludes route reloads and credential changes. Drop it before
     /// awaiting or calling back into the host.
-    pub fn guard_provider_generation(&self, generation: u64) -> Option<impl Drop + '_> {
+    pub fn guard_health_generation(&self, generation: u64) -> Option<impl Drop + '_> {
         let ctx = self.inner.ctx.read().unwrap();
-        (ctx.generation == generation).then_some(ctx)
+        (self.inner.routes().health_generation == generation).then_some(ctx)
     }
 
     pub fn secrets_snapshot(&self) -> SecretConfig {
@@ -2295,7 +2311,7 @@ impl PluginHost {
         let mut any_ok = false;
         for plugin in targets {
             match self
-                .call_feed(plugin, routes.generation, feed_name, page)
+                .call_feed(plugin, routes.health_generation, feed_name, page)
                 .await
             {
                 Ok(items) if !items.is_empty() => return Ok(items),
@@ -2313,14 +2329,14 @@ impl PluginHost {
     async fn call_feed(
         &self,
         plugin: &LoadedPlugin,
-        generation: u64,
+        health_generation: u64,
         feed: &str,
         page: u32,
     ) -> Result<Vec<MediaItem>, String> {
         let PluginKind::Catalog(pre) = &plugin.kind else {
             return Err("not a catalog plugin".into());
         };
-        let mut store = self.inner.plugin_store(plugin, generation);
+        let mut store = self.inner.plugin_store(plugin, health_generation);
         let items = with_timeout(
             &self.inner,
             &plugin.info.id,
@@ -2348,7 +2364,7 @@ impl PluginHost {
     async fn fan_out<T, F, Fut>(
         &self,
         plugins: &[Arc<LoadedPlugin>],
-        generation: u64,
+        health_generation: u64,
         deadline: impl Into<CallDeadline>,
         (mode, allowance): (CallMode, Option<u32>),
         call: F,
@@ -2365,7 +2381,7 @@ impl PluginHost {
             let call = call.clone();
             set.spawn(async move {
                 let started = std::time::Instant::now();
-                let store = inner.plugin_store_with(&plugin, generation, mode, allowance);
+                let store = inner.plugin_store_with(&plugin, health_generation, mode, allowance);
                 let meter = store.data().call.meter.clone();
                 let id = plugin.info.id.clone();
                 let result =
@@ -2413,7 +2429,7 @@ impl PluginHost {
         let outcomes = self
             .fan_out(
                 catalogs,
-                routes.generation,
+                routes.health_generation,
                 CATALOG_TIMEOUT,
                 (CallMode::Standard, None),
                 move |plugin, mut store| {
@@ -2555,7 +2571,7 @@ impl PluginHost {
         let fetched = self
             .fan_out(
                 &builtin,
-                routes.generation,
+                routes.health_generation,
                 SCRAPE_TIMEOUT,
                 (CallMode::Standard, None),
                 move |plugin, mut store| {
@@ -2650,9 +2666,10 @@ impl PluginHost {
     async fn scrape_addons(&self, target: &ScrapeTarget) -> (Vec<ScrapeOutcome>, Arc<HostContext>) {
         // One consistent snapshot: the addon URLs requested and the
         // credentials they belong to (the order `update_secrets` writes).
-        let (addons, addon_ctx) = {
+        let (addons, health_generation, addon_ctx) = {
             let ctx = self.inner.ctx.read().unwrap();
-            (self.inner.routes().addons.clone(), ctx.clone())
+            let routes = self.inner.routes();
+            (routes.addons.clone(), routes.health_generation, ctx.clone())
         };
         if addons.is_empty() {
             return (Vec::new(), addon_ctx);
@@ -2686,7 +2703,7 @@ impl PluginHost {
                 if public && let Some(observer) = inner.observer.get() {
                     let _ = meter.observer.set((
                         observer.clone(),
-                        mint_ctx.generation,
+                        health_generation,
                         observer.revision(&addon.id),
                     ));
                 }
@@ -3926,7 +3943,7 @@ impl PluginHost {
         let outcomes = self
             .fan_out(
                 &debrids,
-                routes.generation,
+                routes.health_generation,
                 deadline,
                 (CallMode::ReadOnly, Some(allowance)),
                 move |plugin, mut store| {
@@ -4088,7 +4105,7 @@ impl PluginHost {
         for plugin in &candidates {
             match &plugin.kind {
                 PluginKind::Debrid(pre) => {
-                    let mut store = self.inner.plugin_store(plugin, routes.generation);
+                    let mut store = self.inner.plugin_store(plugin, routes.health_generation);
                     *generation = store.data().ctx.generation;
                     let res = with_exec_timeout(
                         &self.inner,
@@ -4138,7 +4155,7 @@ impl PluginHost {
                     let mut outcome = self
                         .resolve_v2(
                             plugin,
-                            routes.generation,
+                            routes.health_generation,
                             &hash,
                             &selector,
                             CallMode::Mutating,
@@ -4175,7 +4192,7 @@ impl PluginHost {
         selector: &FileSelector,
     ) -> DebridResolveOutcome {
         let routes = self.inner.routes();
-        let generation = routes.generation;
+        let generation = routes.provider_generation;
         let failed = |failure| DebridResolveOutcome {
             result: Err(failure),
             meter: MeterSnapshot::default(),
@@ -4200,7 +4217,13 @@ impl PluginHost {
         let (file_idx, season, episode) = match (&plugin.kind, selector) {
             (PluginKind::DebridV2(..), _) => {
                 return self
-                    .resolve_v2(&plugin, generation, &hash, selector, CallMode::Mutating)
+                    .resolve_v2(
+                        &plugin,
+                        routes.health_generation,
+                        &hash,
+                        selector,
+                        CallMode::Mutating,
+                    )
                     .await;
             }
             (_, FileSelector::Exact { .. }) => return failed(DebridFailure::Unsupported),
@@ -4251,7 +4274,7 @@ impl PluginHost {
             return self
                 .resolve_v2(
                     plugin,
-                    routes.generation,
+                    routes.health_generation,
                     &hash,
                     selector,
                     CallMode::ExistingPlayback,
@@ -4269,7 +4292,7 @@ impl PluginHost {
     async fn resolve_v2(
         &self,
         plugin: &LoadedPlugin,
-        route_generation: u64,
+        health_generation: u64,
         hash: &str,
         selector: &FileSelector,
         mode: CallMode,
@@ -4280,7 +4303,7 @@ impl PluginHost {
         let id = plugin.info.id.as_str();
         let mut store = self.inner.plugin_store_with(
             plugin,
-            route_generation,
+            health_generation,
             mode,
             Some(v2_resolve_allowance(id)),
         );
@@ -4619,7 +4642,7 @@ impl PluginHost {
         }
         let mut store = self.inner.plugin_store_with(
             &plugin,
-            routes.generation,
+            routes.health_generation,
             CallMode::ReadOnly,
             Some(INSPECT_ALLOWANCE),
         );
@@ -4689,7 +4712,7 @@ impl PluginHost {
         }
         let mut store = self.inner.plugin_store_with(
             &plugin,
-            routes.generation,
+            routes.health_generation,
             CallMode::ReadOnly,
             Some(ACCOUNT_PAGE_ALLOWANCE),
         );
@@ -4800,9 +4823,12 @@ impl PluginHost {
         if !evidence::has_capability(caps, op) {
             return (Err(EvidenceFailure::Unsupported), none);
         }
-        let mut store =
-            self.inner
-                .plugin_store_with(&plugin, routes.generation, CallMode::Standard, None);
+        let mut store = self.inner.plugin_store_with(
+            &plugin,
+            routes.health_generation,
+            CallMode::Standard,
+            None,
+        );
         let generation = store.data().ctx.generation;
         let needles = store.data().ctx.redactions.clone();
         let meter = store.data().call.meter.clone();
@@ -5068,7 +5094,7 @@ impl Inner {
         };
         let mut store = self.store(
             "<loading>",
-            self.context().generation,
+            self.routes().health_generation,
             Arc::new(Vec::new()),
             Arc::new(Vec::new()),
             init,
@@ -6664,7 +6690,7 @@ mod tests {
         let host = PluginHost::load_from_dir(&dir, secrets).await.unwrap();
         let _store = host.inner.store(
             "v1-test",
-            host.provider_generation(),
+            host.inner.routes().health_generation,
             Arc::new(vec![]),
             Arc::new(vec![]),
             CallContext::v1(),
@@ -6761,41 +6787,28 @@ mod tests {
         assert_eq!(live.inner.shared.remembered_count(), 0);
     }
 
-    #[tokio::test]
-    async fn reload_between_selection_and_store_cannot_relabel_health_samples() {
-        #[derive(Debug, Default)]
-        struct Samples(Mutex<Vec<u64>>);
-        impl HealthObserver for Samples {
-            fn revision(&self, _: &str) -> u64 {
-                0
-            }
-            fn public_response(&self) {}
-            fn completed(
-                &self,
-                _: &str,
-                generation: u64,
-                _: u64,
-                _: MeterSnapshot,
-                _: Duration,
-                _: bool,
-            ) {
-                self.0.lock().unwrap().push(generation);
-            }
+    #[derive(Debug, Default)]
+    struct HealthSamples(Mutex<Vec<u64>>);
+    impl HealthObserver for HealthSamples {
+        fn revision(&self, _: &str) -> u64 {
+            0
         }
-        let scratch = Scratch::new("health-reload");
-        let host = PluginHost::load_with_options(
-            &scratch.0,
-            SecretConfig::default(),
-            Arc::new(CountingTransport(Default::default())),
-            None,
-        )
-        .await
-        .unwrap();
-        let samples = Arc::new(Samples::default());
-        host.observe_health(samples.clone());
-        // Select a synthetic scraper, then remove it via a real empty reload
-        // before the fan-out task has a chance to create its store.
-        let scraper = Arc::new(LoadedPlugin {
+        fn public_response(&self) {}
+        fn completed(
+            &self,
+            _: &str,
+            generation: u64,
+            _: u64,
+            _: MeterSnapshot,
+            _: Duration,
+            _: bool,
+        ) {
+            self.0.lock().unwrap().push(generation);
+        }
+    }
+
+    fn health_fixture(kind: PluginKind, tag: u8) -> Arc<LoadedPlugin> {
+        Arc::new(LoadedPlugin {
             info: LoadedPluginInfo {
                 id: "fixture".into(),
                 name: String::new(),
@@ -6807,16 +6820,91 @@ mod tests {
             },
             roles: Arc::default(),
             allowed_hosts: Arc::default(),
-            kind: PluginKind::TestScraper,
-            digest: [0; 8],
-            sha256: [0; 32],
+            kind,
+            digest: [tag; 8],
+            sha256: [tag; 32],
             trusted_curation: false,
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn catalog_reload_fences_health_without_invalidating_playback() {
+        let scratch = Scratch::new("catalog-health-reload");
+        let host = PluginHost::load_from_dir(&scratch.0, SecretConfig::default())
+            .await
+            .unwrap();
+        let samples = Arc::new(HealthSamples::default());
+        host.observe_health(samples.clone());
+        let publish_catalog = |tag| {
+            let catalog = health_fixture(PluginKind::TestCatalog, tag);
+            let ctx = host.inner.ctx.write().unwrap();
+            host.inner.publish_routes(
+                PluginRoutes {
+                    plugins: vec![catalog.clone()].into(),
+                    catalogs: vec![catalog].into(),
+                    ..Default::default()
+                },
+                &ctx,
+            );
+        };
+        publish_catalog(1);
+        let selected = host.inner.routes();
+        let playback = host.provider_generation();
+        publish_catalog(1);
+        assert!(
+            host.guard_health_generation(selected.health_generation)
+                .is_some()
+        );
+        publish_catalog(2);
+        let current = host.inner.routes();
+        assert_eq!(host.provider_generation(), playback);
+        assert_eq!(current.health_generation, selected.health_generation + 1);
+
+        // Both stores start after replacement, but only the second selection is live.
+        for routes in [&selected, &current] {
+            let store = host
+                .inner
+                .plugin_store(&routes.catalogs[0], routes.health_generation);
+            let meter = &store.data().call.meter;
+            meter.dispatched_untagged();
+            meter.finish("fixture", true);
+        }
+        let seen = samples.0.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [selected.health_generation, current.health_generation]
+        );
+        assert!(host.guard_health_generation(seen[0]).is_none());
+        assert!(host.guard_health_generation(seen[1]).is_some());
+
+        // Remove the catalog through the full directory reload path as well.
+        host.reload_components(&scratch.0).await.unwrap();
+        assert_eq!(host.provider_generation(), playback);
+        assert!(host.guard_health_generation(seen[1]).is_none());
+    }
+
+    #[tokio::test]
+    async fn reload_between_selection_and_store_cannot_relabel_health_samples() {
+        let scratch = Scratch::new("health-reload");
+        let host = PluginHost::load_with_options(
+            &scratch.0,
+            SecretConfig::default(),
+            Arc::new(CountingTransport(Default::default())),
+            None,
+        )
+        .await
+        .unwrap();
+        let samples = Arc::new(HealthSamples::default());
+        host.observe_health(samples.clone());
+        // Select a synthetic scraper, then remove it via a real empty reload
+        // before the fan-out task has a chance to create its store.
+        let scraper = health_fixture(PluginKind::TestScraper, 0);
         host.update_secrets(SecretConfig::default());
         {
             let ctx = host.inner.ctx.write().unwrap();
             host.inner.publish_routes(
                 PluginRoutes {
+                    plugins: vec![scraper.clone()].into(),
                     scrapers: vec![scraper].into(),
                     ..Default::default()
                 },
@@ -6829,7 +6917,7 @@ mod tests {
         assert_eq!(host.provider_generation(), generation + 1);
         host.fan_out(
             &selected.scrapers,
-            selected.generation,
+            selected.health_generation,
             SCRAPE_TIMEOUT,
             (CallMode::Standard, None),
             |_, store| async move {
@@ -6839,8 +6927,8 @@ mod tests {
         )
         .await;
         let seen = samples.0.lock().unwrap();
-        assert_eq!(*seen, [generation]);
-        assert!(host.guard_provider_generation(seen[0]).is_none());
+        assert_eq!(*seen, [selected.health_generation]);
+        assert!(host.guard_health_generation(seen[0]).is_none());
     }
 
     #[tokio::test]
@@ -6854,15 +6942,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let generation = host.provider_generation();
-        let guard = host.guard_provider_generation(generation).unwrap();
+        let generation = host.inner.routes().health_generation;
+        let guard = host.guard_health_generation(generation).unwrap();
         assert!(matches!(
             host.inner.ctx.try_write(),
             Err(std::sync::TryLockError::WouldBlock)
         ));
         drop(guard);
         host.update_secrets(SecretConfig::default());
-        assert!(host.guard_provider_generation(generation).is_none());
+        assert!(host.guard_health_generation(generation).is_none());
     }
 
     #[tokio::test]

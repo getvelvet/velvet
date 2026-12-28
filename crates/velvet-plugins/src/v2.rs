@@ -121,10 +121,12 @@ pub enum FetchFailure {
 pub trait HealthObserver: Send + Sync + std::fmt::Debug {
     fn revision(&self, id: &str) -> u64;
     fn public_response(&self);
+    /// Check the selection's health generation with `PluginHost::guard_health_generation`
+    /// before publishing a sample. It includes catalog and evidence reloads.
     fn completed(
         &self,
         id: &str,
-        generation: u64,
+        health_generation: u64,
         revision: u64,
         meter: MeterSnapshot,
         elapsed: Duration,

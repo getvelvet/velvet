@@ -295,7 +295,7 @@ impl velvet_plugins::HealthObserver for Observer {
     fn completed(
         &self,
         id: &str,
-        generation: u64,
+        health_generation: u64,
         revision: u64,
         m: MeterSnapshot,
         elapsed: Duration,
@@ -307,7 +307,7 @@ impl velvet_plugins::HealthObserver for Observer {
         let _credentials = b.secrets.read().unwrap();
         // Component reloads take the host context write lock independently.
         // Keep its read side through both WAN and health publication.
-        let Some(_generation) = b.plugins.guard_provider_generation(generation) else {
+        let Some(_generation) = b.plugins.guard_health_generation(health_generation) else {
             return;
         };
         if m.unavailable
