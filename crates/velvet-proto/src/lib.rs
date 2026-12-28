@@ -1414,6 +1414,111 @@ pub struct SetupAddonValidateResponse {
     pub warning: Option<String>,
 }
 
+/// Request a display-safe preview of addons from an AIOManager instance via
+/// its Hydra pull endpoint. `api_key` is a secret and is deliberately omitted
+/// from `Debug` and never stored.
+#[derive(Default, Deserialize, Serialize)]
+pub struct SetupAioManagerPreviewRequest {
+    pub url: String,
+    pub api_key: String,
+}
+
+/// Why an addon returned by AIOManager is not selected or cannot be imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AioManagerImportSkipReason {
+    Disabled,
+    UnsupportedResources,
+    InvalidUrl,
+    PrivateNetworkRequired,
+    DuplicateInSource,
+    AlreadyConfigured,
+}
+
+/// Display-safe summary of one addon discovered from AIOManager. Never carries
+/// the raw `transportUrl` or remote logo URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AioManagerPreviewItem {
+    pub key: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    pub has_streams: bool,
+    pub has_subtitles: bool,
+    pub enabled: bool,
+    pub importable: bool,
+    pub default_selected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<AioManagerImportSkipReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_addon_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similar_existing_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlaps_plugin: Option<String>,
+}
+
+/// Display-safe preview of an AIOManager collection held ephemerally in Brain
+/// memory until imported or expired.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAioManagerPreviewResponse {
+    pub import_id: String,
+    pub expires_in_secs: u64,
+    pub source_origin: String,
+    pub total_remote: usize,
+    pub truncated: bool,
+    pub configured_addons: usize,
+    pub max_addons: usize,
+    pub remaining_slots: usize,
+    pub items: Vec<AioManagerPreviewItem>,
+}
+
+/// Commit selected items from an ephemeral AIOManager preview session.
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+pub struct SetupAioManagerImportRequest {
+    pub import_id: String,
+    pub keys: Vec<u32>,
+    #[serde(default = "default_true")]
+    pub validate: bool,
+    #[serde(default = "default_persist")]
+    pub persist: bool,
+}
+
+/// Outcome for one selected item in an AIOManager import batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AioManagerImportOutcome {
+    Imported,
+    AlreadyAdded,
+    ValidationFailed,
+    CapacityExceeded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AioManagerImportItemResult {
+    pub key: u32,
+    pub name: String,
+    pub outcome: AioManagerImportOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addon: Option<AddonInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAioManagerImportResponse {
+    pub imported_count: usize,
+    pub skipped_count: usize,
+    pub failed_count: usize,
+    pub persisted: bool,
+    pub results: Vec<AioManagerImportItemResult>,
+    pub addons: Vec<AddonInfo>,
+}
+
 /// Supported external media-server adapter protocol kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

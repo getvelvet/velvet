@@ -1,4 +1,5 @@
 pub mod adapters;
+pub(crate) mod addon_import;
 mod addon_media;
 mod addon_source;
 pub mod anime;
@@ -237,6 +238,8 @@ pub struct BrainState {
     /// Recent custom-addon validation probes (they make outbound requests to
     /// caller-supplied hosts), for [`ADDON_PROBES_PER_MINUTE`].
     addon_probes: Mutex<VecDeque<Instant>>,
+    /// Ephemeral RAM-only AIOManager import preview sessions.
+    pub(crate) aiomanager_previews: Arc<addon_import::AioManagerPreviewStore>,
     /// Byte-truth preflight, the debrid budget, shared play resolves and
     /// playback attempts (Foundation 2, `docs/BYTE-TRUTH.md`).
     pub preflight: Arc<preflight::PreflightService>,
@@ -838,6 +841,7 @@ impl BrainState {
             lens_payloads: Default::default(),
             wall_payloads: Default::default(),
             addon_probes: Mutex::new(VecDeque::new()),
+            aiomanager_previews: Arc::new(addon_import::AioManagerPreviewStore::default()),
             preflight: Arc::new(preflight::PreflightService::new()?),
             seasons: Default::default(),
             play_stages: Default::default(),
@@ -1550,6 +1554,18 @@ impl BrainState {
             )
     }
 
+    /// True when Velvet already has at least one playback-capable source
+    /// (local library, media-server adapter, configured debrid provider, or a
+    /// verified `playback_links` custom addon).
+    pub(crate) fn has_playback_source(&self) -> bool {
+        if self.has_local_libraries() || self.adapters.has_enabled_adapters() {
+            return true;
+        }
+        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+        Self::secrets_have_debrid_for_plugins(&secrets, &self.plugins)
+            || self.plugins.has_playback_addon(&secrets.addons)
+    }
+
     pub fn reload_secrets_from_disk(&self) -> Result<()> {
         let _update = self
             .secret_updates
@@ -1705,20 +1721,203 @@ impl BrainState {
         self.take_addon_probes(1) == 1
     }
 
-    /// Take up to `wanted` slots from the addon probe budget; returns how
-    /// many were granted.
-    pub(crate) fn take_addon_probes(&self, wanted: usize) -> usize {
-        let now = Instant::now();
-        let mut probes = self.addon_probes.lock().unwrap_or_else(|e| e.into_inner());
+    fn prune_addon_probes(probes: &mut VecDeque<Instant>, now: Instant) {
         while probes
             .front()
             .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
         {
             probes.pop_front();
         }
+    }
+
+    /// Take up to `wanted` slots from the addon probe budget; returns how
+    /// many were granted.
+    pub(crate) fn take_addon_probes(&self, wanted: usize) -> usize {
+        let now = Instant::now();
+        let mut probes = self.addon_probes.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_addon_probes(&mut probes, now);
         let granted = wanted.min(ADDON_PROBES_PER_MINUTE.saturating_sub(probes.len()));
         probes.extend(std::iter::repeat_n(now, granted));
         granted
+    }
+
+    /// Reserve `needed` slots from the addon probe budget all-or-nothing, so a
+    /// rejected batch request never drains slots before failing with 429.
+    pub(crate) fn try_reserve_addon_probes(&self, needed: usize) -> bool {
+        if needed == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let mut probes = self.addon_probes.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_addon_probes(&mut probes, now);
+        if ADDON_PROBES_PER_MINUTE.saturating_sub(probes.len()) < needed {
+            return false;
+        }
+        probes.extend(std::iter::repeat_n(now, needed));
+        true
+    }
+
+    /// Upgrade an existing non-host-managed addon's `playback_links` flag from
+    /// `false` to `true` after a live sample confirms playable links for the
+    /// unchanged normalized URL and scope. Never downgrades `true -> false`.
+    pub(crate) fn mark_addon_playback_links(
+        &self,
+        id: &str,
+        expected_url: &str,
+        expected_scope: velvet_plugins::NetworkScope,
+    ) -> Result<bool> {
+        let Ok(expected_norm) = velvet_plugins::normalize_addon_url(expected_url, expected_scope)
+        else {
+            return Ok(false);
+        };
+        let _update = self
+            .secret_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut effective = self
+            .secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let matches_unchanged = |addon: &velvet_plugins::AddonSecret| {
+            !addon.managed_on_host()
+                && !addon.playback_links
+                && addon.scope() == expected_scope
+                && velvet_plugins::normalize_addon_url(&addon.url, addon.scope())
+                    .is_ok_and(|u| u == expected_norm)
+        };
+        let Some(eff_entry) = effective.addons.get_mut(id) else {
+            return Ok(false);
+        };
+        if !matches_unchanged(eff_entry) {
+            return Ok(false);
+        }
+        eff_entry.playback_links = true;
+
+        // Persist when the matching entry also exists in secrets.toml.
+        let _file_lock = config::lock_for_update(&self.config.secrets_path)?;
+        let mut persisted = config::read_secrets_file(&self.config.secrets_path)?;
+        if let Some(disk_entry) = persisted.addons.get_mut(id)
+            && matches_unchanged(disk_entry)
+        {
+            disk_entry.playback_links = true;
+            config::write_secrets_atomic(&self.config.secrets_path, &persisted)?;
+        }
+        self.publish_secrets(effective);
+        Ok(true)
+    }
+
+    /// Atomically import a batch of validated custom addons (create-only).
+    ///
+    /// Allocates one fixed set of IDs against the union of effective secrets,
+    /// persisted secrets, reserved IDs, loaded plugins, and earlier items in
+    /// the batch, deduplicates by normalized URL under the write lock, enforces
+    /// `MAX_ADDONS` against both memory and disk, writes `secrets.toml` once,
+    /// and publishes once. Never modifies or removes existing or host-managed
+    /// addons.
+    pub(crate) fn import_addons_batch(
+        &self,
+        specs: Vec<addon_import::BatchAddonSpec>,
+        persist: bool,
+    ) -> Result<Vec<addon_import::BatchAddonOutcome>> {
+        let _update = self
+            .secret_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut effective = self
+            .secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _file_lock = if persist {
+            Some(config::lock_for_update(&self.config.secrets_path)?)
+        } else {
+            None
+        };
+        let persisted = if persist {
+            Some(config::read_secrets_file(&self.config.secrets_path)?)
+        } else {
+            None
+        };
+
+        let loaded_plugin_ids: HashSet<String> = self
+            .plugins
+            .loaded_plugins()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let (mut existing_urls, _) = addon_import::index_existing_addons(&effective.addons);
+        if let Some(ref disk) = persisted {
+            let (disk_urls, _) = addon_import::index_existing_addons(&disk.addons);
+            for (url, id) in disk_urls {
+                existing_urls.entry(url).or_insert(id);
+            }
+        }
+        let mut taken_ids: HashSet<String> = effective.addons.keys().cloned().collect();
+        if let Some(ref disk) = persisted {
+            taken_ids.extend(disk.addons.keys().cloned());
+        }
+
+        let mut outcomes = Vec::with_capacity(specs.len());
+        let mut to_commit: Vec<(String, velvet_plugins::AddonSecret)> = Vec::new();
+        let mut eff_count = effective.addons.len();
+        let mut disk_count = persisted.as_ref().map_or(0, |d| d.addons.len());
+
+        for spec in specs {
+            let canonical = spec.url.expose_secret().to_owned();
+            if let Some(existing_id) = existing_urls.get(&canonical) {
+                outcomes.push(addon_import::BatchAddonOutcome::AlreadyAdded {
+                    key: spec.key,
+                    existing_id: existing_id.clone(),
+                });
+                continue;
+            }
+            if eff_count >= velvet_plugins::MAX_ADDONS
+                || (persist && disk_count >= velvet_plugins::MAX_ADDONS)
+            {
+                outcomes.push(addon_import::BatchAddonOutcome::CapacityExceeded { key: spec.key });
+                continue;
+            }
+            let base = velvet_plugins::addon_id_from_name(&spec.name)
+                .unwrap_or_else(|| "imported".to_owned());
+            let id = addon_import::unique_addon_id_with(&base, |cand| {
+                velvet_plugins::is_reserved_addon_id(cand)
+                    || loaded_plugin_ids.contains(cand)
+                    || taken_ids.contains(cand)
+            });
+            taken_ids.insert(id.clone());
+            existing_urls.insert(canonical.clone(), id.clone());
+            eff_count += 1;
+            if persist {
+                disk_count += 1;
+            }
+            let secret = velvet_plugins::AddonSecret {
+                url: canonical,
+                name: Some(spec.name),
+                allow_private_network: spec.allow_private_network,
+                allow_p2p_engine: false,
+                playback_links: spec.playback_links,
+                timeout_ms: spec.timeout_ms,
+                ..Default::default()
+            };
+            to_commit.push((id.clone(), secret));
+            outcomes.push(addon_import::BatchAddonOutcome::Imported { key: spec.key, id });
+        }
+
+        if !to_commit.is_empty() {
+            if let Some(mut disk) = persisted {
+                for (id, secret) in &to_commit {
+                    config::set_addon(&mut disk, id, secret.clone());
+                }
+                config::write_secrets_atomic(&self.config.secrets_path, &disk)?;
+            }
+            for (id, secret) in to_commit {
+                config::set_addon(&mut effective, &id, secret);
+            }
+            self.publish_secrets(effective);
+        }
+
+        Ok(outcomes)
     }
 
     /// Create or update one media-server adapter entry in memory and optionally on disk.

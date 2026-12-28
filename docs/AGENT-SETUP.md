@@ -100,7 +100,7 @@ config. Set `VELVET_BRAIN_URL` to that brain’s URL. Ambient admin, setup and b
 | `VELVET_RELEASE_BASE` | `update` | Optional flat public HTTPS mirror base URL for release assets (`<base>/<asset>` and `<base>/SHA256SUMS.txt`; requires `--version TAG`) |
 
 Addons defined through `VELVET_ADDON_*` are read-only over HTTP and never written to `secrets.toml`.
-Prefer `secrets.toml` (via [`addon add`](#addon-list--addon-add--addon-remove) or `setup-url`) for
+Prefer `secrets.toml` (via [`addon add`](#addon-list--addon-add--addon-import--addon-remove) or `setup-url`) for
 addon URLs anyway: environment values are visible to anyone who can read the systemd unit file or run
 `docker inspect`.
 
@@ -246,7 +246,7 @@ JSON lists the affected files, verified `sha256`, `verification` mode, and `relo
 includes live metadata under `loaded` when diagnostics are reachable.
 
 Run the command as the Brain user. In Docker, run `docker compose exec velvet velvet plugin install SOURCE`
-with an HTTPS URL or a path inside the container. The default plugin directory is `/data/plugins`, persisted via the `./data` mount. On container startup core plugins auto-refresh from `/usr/share/velvet/plugins`; companion installs survive container replacement. For stream discovery you can also [configure a custom Stremio addon](#addon-list--addon-add--addon-remove).
+with an HTTPS URL or a path inside the container. The default plugin directory is `/data/plugins`, persisted via the `./data` mount. On container startup core plugins auto-refresh from `/usr/share/velvet/plugins`; companion installs survive container replacement. For stream discovery you can also [configure a custom Stremio addon](#addon-list--addon-add--addon-import--addon-remove).
 
 ### `config get` / `config set`
 
@@ -273,7 +273,7 @@ whole effective config. Useful keys:
 | `scrapers.builtin` | `true` (bundled Torrentio/Comet/Torz). `false` scrapes only custom Stremio addons. Restart the brain to apply. |
 
 Use absolute paths. The brain doesn't expand `~`. Credentials are not config keys: use `auth` or
-`setup-url`. Neither are addon URLs: use [`addon add`](#addon-list--addon-add--addon-remove) or
+`setup-url`. Neither are addon URLs: use [`addon add`](#addon-list--addon-add--addon-import--addon-remove) or
 `setup-url`.
 
 ### `auth`
@@ -327,11 +327,12 @@ automatically on the brain host) or `VELVET_ADMIN_TOKEN` / an enrolled Remote `V
 against a remote brain. Unlike reading `/api/v1/pairing`, `pair-url` never prints the persistent
 6-digit manual code.
 
-### `addon list` / `addon add` / `addon remove`
+### `addon list` / `addon add` / `addon import` / `addon remove`
 
 ```text
 velvet-brain addon list [--probe] [--config PATH] [--json]
 velvet-brain addon add <ID> [--name NAME] [--allow-private-network] [--allow-p2p-engine] [--timeout-ms N] [--no-validate] [--config PATH] [--json]
+velvet-brain addon import aiomanager [--url URL] [--allow-private-network] [--dry-run] [--include-disabled] [--timeout-ms N] [--no-validate] [--config PATH] [--json]
 velvet-brain addon remove <ID> [--config PATH] [--json]
 ```
 
@@ -355,6 +356,7 @@ user. For Docker, that's `docker compose exec velvet velvet addon …`.
 - `--allow-p2p-engine` opts into the addon's own torrent engine. Only the host can grant this,
   and it makes the addon read-only over HTTP. For Usenet, leave it off and keep the torrent
   engine disabled on the AIOStreams server. See the [setup guide](for-users/AIOSTREAMS.md).
+- `import aiomanager` pulls a one-time snapshot from an AIOManager Hydra endpoint (`GET /hydra/addons`), skips catalog/meta-only and duplicate entries, validates manifests concurrently (unless `--no-validate`), and saves compatible stream/subtitle addons atomically in one `secrets.toml` write without storing the AIOManager API key. The API key is read only from stdin (hidden prompt on a TTY, never argv). `--dry-run` prints the display-safe preview without modifying `secrets.toml`. With `--allow-private-network`, public addons still save without the LAN flag so they stay editable from the phone remote; only addons that target plain `http` or private hosts are marked host-managed.
 - `remove` deletes the addon's entry from `secrets.toml`.
 
 After writing the file, the CLI asks the running local brain to reload (`POST /api/v1/admin/reload`).
@@ -742,6 +744,8 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 | `/api/v1/setup/addons` | `GET` | → `SetupAddonsResponse { builtin_scrapers, max_addons, addons: AddonInfo[] }` |
 | `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
 | `/api/v1/setup/addons/validate` | `POST` | `SetupAddonValidateRequest { id }` or `{ url }` → `SetupAddonValidateResponse { id?, valid, status, problem?, manifest_name?, sample_streams?, sample_torrents?, warning? }` |
+| `/api/v1/setup/addons/aiomanager/preview` | `POST` | `SetupAioManagerPreviewRequest { url, api_key }` → `SetupAioManagerPreviewResponse { import_id, expires_in_secs, source_origin, total_remote, truncated, configured_addons, max_addons, remaining_slots, items }` |
+| `/api/v1/setup/addons/aiomanager/import` | `POST` | `SetupAioManagerImportRequest { import_id, keys, validate?, persist? }` → `SetupAioManagerImportResponse { imported_count, skipped_count, failed_count, persisted, results, addons }` |
 | `/api/v1/setup/local-libraries` | `GET` | → `{ libraries: SetupLocalLibraryView[], config_writable, os }` (setup-token scope, `no-store`) |
 | `/api/v1/setup/local-libraries/test` | `POST` | `{ path, id?, removable?, sentinel? }` → `LocalLibraryDiagnostic` (rate-limited, zero config writes) |
 | `/api/v1/setup/local-libraries` | `POST` | `{ id?, name, path, kind, enabled?, removable?, sentinel? }` → `201 { library, needs_setup, setup_completed }` |
@@ -761,7 +765,7 @@ user where to get the key.
 
 ### Custom addon endpoints
 
-The three `/api/v1/setup/addons*` routes back the addon section of `/remote#setup`. They use the
+The `/api/v1/setup/addons*` routes back the addon section of `/remote#setup`. They use the
 setup-token scope from the table above, with no first-run exception. The addon `url` is a secret, just
 like a slot value: agents never send one. Listing addons, validating one by `id`, and removing one the
 user asked to remove don't involve the URL.
@@ -809,7 +813,21 @@ candidate. A manifest must advertise `stream` or `subtitles`. Only a stream addo
 search. `sample_streams` is the result count. `sample_torrents` and `sample_links` count torrent
 hashes and usable video links. Optional counts explain other results, including `sample_nzb_only`,
 `sample_login`, `sample_base_url_mismatch`, `sample_no_size` and `sample_unreachable`. Surface
-`warning` even for a mixed sample. `manifest_name` can prefill the label.
+`warning` even for a mixed sample. `manifest_name` can prefill the label. When validating a
+configured non-host-managed addon by `id` finds `sample_links > 0`, the Brain upgrades its
+`playback_links` readiness flag to `true`.
+
+`POST /api/v1/setup/addons/aiomanager/preview` and `POST /api/v1/setup/addons/aiomanager/import`
+implement stateless one-click import from AIOManager's Hydra pull endpoint (`GET /hydra/addons`):
+
+- Preview enforces `NetworkScope::Public`, never follows redirects with `X-API-Key`, drops the API
+  key immediately after fetching, and returns display-safe items plus a 10-minute RAM-only
+  `import_id` (never returning `transportUrl` or upstream logos).
+- Import accepts `{ import_id, keys, validate?, persist? }`, validates selected manifests
+  concurrently without bulk stream scraping (sampling at most one stream addon when Velvet has no
+  playback source yet), and writes all passing addons in one atomic `secrets.toml` update.
+- Upstream key rejection returns `422 AIOMANAGER_KEY_REJECTED` (never Brain `401`); an expired
+  preview returns `410 ADDON_IMPORT_EXPIRED`.
 
 An addon link arrives as a candidate with an opaque `<addon>:play:<ticket>` id and no `info_hash`
 or `direct_url`. `POST /api/v1/streams/play` resolves that ticket only when the user wants playback.
