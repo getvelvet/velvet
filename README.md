@@ -35,7 +35,7 @@ Velvet is a free, open-source home cinema you run on a computer you already own.
 
 | Surface | Supported |
 | :--- | :--- |
-| **TVs** | Android TV 7.1+ · Google TV · Fire TV (Fire OS 6+) · LG webOS 6+ *(Preview)* · Samsung Tizen 5.5+ *(Source beta, self-signed)* |
+| **TVs** | Android TV 7.1+ · Google TV · Fire TV (Fire OS 6+) · LG webOS 6+ *(Preview)* · Samsung Tizen 5.5+ *(Beta, self-signed)* |
 | **Phones & Laptops** | Zero-install browser remote and bedside player at `/remote` (Safari / Chrome) |
 | **Home Brain** | Linux (`x86_64` / `arm64`) · macOS (Apple silicon / Intel) · Windows 10/11 · Docker / Unraid / TrueNAS |
 
@@ -69,11 +69,11 @@ curl -fsSL https://getvelvet.tv/install.sh | bash
 irm https://getvelvet.tv/install.ps1 | iex
 ```
 
-Then run `velvet-brain setup` to write your config, install the background service, and print your setup link.
+Then run the `setup` command printed by the installer (or `velvet-brain setup` once `~/.local/bin` is on your `PATH`) to write your config, install the background service, and print your setup link.
 
 ### TVs, phones & NAS
 
-- **TVs:** On Fire TV, enter Downloader code `354 5682` (or download [`velvet-tv.apk`](https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk)). On Android TV / Google TV, install `velvet-tv.apk` or sideload with `velvet-brain tv sideload`. See the [LG webOS](client-tv/webos/README.md) and [Samsung Tizen](client-tv/tizen/README.md) guides for smart TVs.
+- **TVs:** On Fire TV, enter Downloader code `354 5682` (or download [`velvet-tv.apk`](https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk)). On Android TV / Google TV, install `velvet-tv.apk` or sideload with `velvet-brain tv sideload <tv-ip> --apk ./velvet-tv.apk`. See the [LG webOS](client-tv/webos/README.md) and [Samsung Tizen](client-tv/tizen/README.md) guides for smart TVs.
 - **Phone remote:** Open `http://<brain-lan-ip>:7420/remote` or scan the QR code in TV Settings. Away from home, use Tailscale ([getvelvet.tv/away](https://getvelvet.tv/away)) and never port-forward `7420`.
 - **Docker, Unraid & TrueNAS:** See [Docker and NAS setup](docs/DEPLOY-NAS.md) (including Docker Compose and Synology / Docker Desktop networking). For manual setup, optional provider plugins, LAN libraries, or Kodi history import, see [Agent Setup & CLI](docs/AGENT-SETUP.md) and [Watch History Import](docs/HISTORY-IMPORT.md).
 

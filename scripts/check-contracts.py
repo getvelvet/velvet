@@ -380,17 +380,17 @@ def check_toolchain_pins() -> None:
     # Verify architecture doc versions stay in sync with Cargo.toml and AndroidManifest.xml.
     eq("Architecture Wasmtime major", {
         "Cargo.toml": extract_one(cargo_toml, r'wasmtime\s*=\s*\{\s*version\s*=\s*"(\d+)"', "Cargo.toml wasmtime"),
-        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"Wasmtime\s+(\d+)", "docs/ARCHITECTURE.md Wasmtime version"),
+        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"Wasmtime\s+v?([0-9]+(?:\.[0-9]+)*)", "docs/ARCHITECTURE.md Wasmtime version"),
     })
     eq("Architecture Turso version", {
         "Cargo.toml": extract_one(cargo_toml, r'turso\s*=\s*\{\s*version\s*=\s*"([^"]+)"', "Cargo.toml turso"),
-        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"`turso`\s+([0-9]+\.[0-9]+)", "docs/ARCHITECTURE.md turso version"),
+        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"`turso`\s+v?([0-9]+(?:\.[0-9]+)*)", "docs/ARCHITECTURE.md turso version"),
     })
     gles_hex = int(extract_one(manifest_xml, r'glEsVersion="(0x[0-9a-fA-F]+)"', "AndroidManifest glEsVersion"), 16)
     gles_ver = f"{(gles_hex >> 16) & 0xFFFF}.{gles_hex & 0xFFFF}"
     eq("Architecture GLES floor", {
         "AndroidManifest.xml": gles_ver,
-        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"(?:OpenGL ES|GLES)\s+([0-9]+\.[0-9]+)", "docs/ARCHITECTURE.md GLES floor"),
+        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"(?:OpenGL ES|GLES)\s+v?([0-9]+(?:\.[0-9]+)*)", "docs/ARCHITECTURE.md GLES floor"),
     })
     # Verify release.yml passes RUST_VERSION into both Linux rustup-init and macOS/Windows rust-toolchain.
     for required_rust_ref in ('--default-toolchain "$RUST_VERSION"', "toolchain: ${{ env.RUST_VERSION }}"):
