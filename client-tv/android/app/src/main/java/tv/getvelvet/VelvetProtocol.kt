@@ -827,12 +827,19 @@ sealed interface RemoteCommand {
     /** `wrestling_prefs` (broadcast): the household turned its Wrestling section on or off. */
     data class WrestlingPrefs(val enabled: Boolean, val rev: Long) : RemoteCommand
 
+    /** `brain_connectivity` (broadcast): Brain's external internet reachability transitioned. */
+    data class BrainConnectivity(val wanOnline: Boolean) : RemoteCommand
+
     companion object {
         /** Returns null for other devices' commands and for events a TV only ever sends. */
         fun parse(json: String, deviceId: String): RemoteCommand? {
             val o = parseObject(json) ?: return null
             val type = o.str("type")
             if (type == "profiles_changed") return ProfilesChanged
+            if (type == "brain_connectivity") {
+                val wanOnline = o.opt("wan_online") as? Boolean ?: return null
+                return BrainConnectivity(wanOnline)
+            }
             if (type == "device_list") {
                 val device = o.optJSONArray("devices")?.objects()?.firstOrNull { it.str("device_id") == deviceId }
                     ?: return null
@@ -1581,6 +1588,7 @@ object StreamPayloads {
         skipHeadBytes: Long? = null,
         resumeByteOffset: Long? = null,
         manualChoice: Boolean = false,
+        expectedPlaybackId: String? = null,
     ): JSONObject {
         val wireMediaId = context.effectiveWireMediaId
         val wireKind = context.effectiveWireKind
@@ -1604,6 +1612,9 @@ object StreamPayloads {
             body.put("start_secs", startSecs)
         }
         if (manualChoice) body.put("manual_choice", true)
+        if (!expectedPlaybackId.isNullOrBlank()) {
+            body.put("expected_playback_id", expectedPlaybackId)
+        }
         // Register a generic direct link without forwarding optional scraper metadata. A hash
         // in either the request or the nested candidate would request a new debrid resolution.
         // The Brain must still validate local file identities, adapters and addon tickets.
@@ -1632,6 +1643,20 @@ object StreamPayloads {
         listOf("lan_stream_url", "url", "direct_url", "stream_url")
             .firstNotNullOfOrNull { response.str(it) }
             ?.takeIf { BrainUrls.isHttp(it) }
+
+    /** Route classification returned by Brain (`local`, `brain_online`, `direct_online`, or `unknown`). */
+    fun streamRoute(response: JSONObject?): String = when (val route = response?.str("stream_route")) {
+        "local", "brain_online", "direct_online" -> route
+        else -> "unknown"
+    }
+
+    /** True for local library files and LAN media-server adapter candidates that do not require internet. */
+    fun isLocalOrAdapterCandidate(candidate: JSONObject): Boolean {
+        val id = candidate.str("id").orEmpty()
+        val hash = candidate.str("info_hash").orEmpty()
+        return id.startsWith("local:") || id.startsWith("adapter:") ||
+            hash.startsWith("loc:") || hash.startsWith("adp:")
+    }
 
     /** An automatic addon pick can spend an indexer download. Require a real boolean for every pick. */
     fun isAutoPlayEligible(candidate: JSONObject): Boolean =
@@ -2719,6 +2744,9 @@ object AutoFallbackPolicy {
         /** Keep at most one more candidate from the failed provider; other providers continue. */
         ONE_MORE_FROM_PROVIDER,
 
+        /** Drop online candidates; keep only local library / LAN adapter backups. */
+        LOCAL_ONLY,
+
         /** Drop the whole queue. */
         STOP,
 
@@ -2734,7 +2762,8 @@ object AutoFallbackPolicy {
         "ADDON_NOT_READY", "ADDON_SOURCE_GONE", "ADDON_STREAM_UNSUPPORTED", "ADDON_P2P_REFUSED",
         "ADDON_PLAYBACK_FAILED",
         -> Effect.ONE_MORE_FROM_PROVIDER
-        "ADDON_PLAYBACK_BUSY", "PIN_CONFLICT", "CONTENT_BLOCKED" -> Effect.STOP
+        "BRAIN_NO_INTERNET" -> Effect.LOCAL_ONLY
+        "ADDON_PLAYBACK_BUSY", "PIN_CONFLICT", "CONTENT_BLOCKED", "SUPERSEDED" -> Effect.STOP
         else -> Effect.UNCHANGED
     }
 
@@ -2748,12 +2777,14 @@ object AutoFallbackPolicy {
         failedProvider: String?,
         queue: List<T>,
         retriedProviders: MutableSet<String>,
+        isLocal: (T) -> Boolean = { false },
         providerOf: (T) -> String?,
     ): List<T> {
         val provider = failedProvider?.trim()?.takeIf { it.isNotEmpty() }
         fun sameProvider(item: T) = provider != null && providerOf(item)?.trim() == provider
         return when (effectOf(code)) {
             Effect.UNCHANGED -> queue
+            Effect.LOCAL_ONLY -> queue.filter(isLocal)
             Effect.STOP -> emptyList()
             Effect.SKIP_PROVIDER -> queue.filterNot(::sameProvider)
             Effect.ONE_MORE_FROM_PROVIDER -> {
@@ -2779,10 +2810,18 @@ object AutoFallbackPolicy {
         failed: JSONObject,
         queue: List<JSONObject>,
         retriedProviders: MutableSet<String>,
-    ): List<JSONObject> = prune(code, failed.str("provider"), queue, retriedProviders) { it.str("provider") }
+    ): List<JSONObject> = prune(
+        code = code,
+        failedProvider = failed.str("provider"),
+        queue = queue,
+        retriedProviders = retriedProviders,
+        isLocal = StreamPayloads::isLocalOrAdapterCandidate,
+    ) { it.str("provider") }
 
     /** The notice shown when a play fails and nothing is left to try. */
     fun failureNotice(code: String?, serverMessage: String?, hint: String?, fallbackMessage: String?): String = when {
+        code == "BRAIN_NO_INTERNET" -> "Velvet Brain has no internet. Check your router."
+        code == "SUPERSEDED" -> serverMessage ?: "Playback moved to another device."
         code == "CONTENT_BLOCKED" -> serverMessage ?: "Not available on this profile."
         code == "TORBOX_MONTHLY_LIMIT" && serverMessage != null -> listOfNotNull(serverMessage, hint).joinToString(" ")
         serverMessage != null -> listOfNotNull("Could not open that source: $serverMessage", hint).joinToString(" ")
@@ -2935,7 +2974,7 @@ object VelvetStateLines {
 }
 
 /** A healthy answer to `GET /health`. [brainId] is the brain's persistent `brain_id`, if it sent one. */
-data class HealthReply(val brainId: String? = null)
+data class HealthReply(val brainId: String? = null, val wan: String? = null)
 
 /**
  * What counts as a brain answering `GET /health`: a 2xx JSON object that says exactly
@@ -2952,7 +2991,11 @@ object HealthReplies {
             is String -> DiscoveredBrains.cleanId(raw) ?: return null
             else -> return null
         }
-        return HealthReply(brainId)
+        val wan = when (val raw = o.opt("wan")) {
+            "online", "offline", "unknown" -> raw as String
+            else -> null
+        }
+        return HealthReply(brainId, wan)
     }
 
     fun isHealthy(success: Boolean, body: String?): Boolean = parse(success, body) != null

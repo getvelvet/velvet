@@ -293,7 +293,12 @@ internal class GuardedRedirects(
         }
         var redirects = 0
         while (true) {
-            val response = chain.proceed(request)
+            val activeChain = if (brain != null && HttpOrigin.of(request.url) == brain) {
+                chain.withConnectTimeout(BRAIN_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } else {
+                chain
+            }
+            val response = activeChain.proceed(request)
             val next = followUp(response) ?: return response
             response.close()
             if (++redirects > maxRedirects) throw ProtocolException("More than $maxRedirects redirects")
@@ -333,6 +338,7 @@ internal class GuardedRedirects(
     }
 
     private companion object {
+        const val BRAIN_CONNECT_TIMEOUT_MS = 4_000
         val REDIRECT_CODES = setOf(300, 301, 302, 303, 307, 308)
     }
 }

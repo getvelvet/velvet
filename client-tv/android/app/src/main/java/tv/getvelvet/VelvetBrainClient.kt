@@ -164,6 +164,9 @@ class VelvetBrainClient(
         /** A verified (re)connect or change of viewer, with the selected scope installed. */
         fun onBrainVerified() {}
 
+        /** Same Brain reconnected at a new LAN address while keeping the active viewer intact. */
+        fun onViewerBaseUrlUpdated() {}
+
         /** Close the old player while its final report still belongs to its original viewer. */
         fun onViewerLeaving() {}
 
@@ -297,6 +300,34 @@ class VelvetBrainClient(
     private var verified = false
     private var bearer: String? = null
     private var enrollment: BrainIdentity.Proof? = null
+    private var recoveryHoldActive = false
+    private data class QueuedProgress(val viewer: ViewerScope, val body: JSONObject)
+    private var queuedFinalProgress: QueuedProgress? = null
+
+    /** True once the current Brain passed identity verification and device registration. */
+    val isVerified: Boolean get() = verified
+
+    /** Caps reconnect backoff while playback is held for outage recovery and kicks an immediate retry. */
+    fun setRecoveryHoldActive(active: Boolean) {
+        if (recoveryHoldActive == active) return
+        recoveryHoldActive = active
+        if (active && running && (!verified || !socketOpen)) {
+            main.removeCallbacks(retrySocket)
+            socketRetry.reset()
+            prepareSession()
+        }
+    }
+
+    /** Triggers an immediate reconnect check (e.g. when the TV's Wi-Fi/Ethernet link returns). */
+    fun reconnectNow() {
+        if (!running || (verified && socketOpen)) return
+        main.removeCallbacks(retrySocket)
+        socketRetry.reset()
+        prepareSession()
+    }
+
+    private fun nextSocketRetryMs(): Long =
+        socketRetry.next().let { if (recoveryHoldActive) minOf(it, RECOVERY_RETRY_CAP_MS) else it }
 
     /** Read on the disk thread under [trustLock] when a different key would replace the pin. */
     @Volatile private var allowRepin = false
@@ -360,6 +391,35 @@ class VelvetBrainClient(
         if (brainDns.guard !== manualGuard) {
             brainDns.guard = manualGuard
             // Idle connections were opened under the previous policy; none may be reused.
+            http.connectionPool.evictAll()
+        }
+        running = true
+        homeRetry = Backoff()
+        socketRetry = Backoff()
+        liveHomeShown = false
+        publishStatus()
+        prepareSession()
+    }
+
+    /**
+     * Rebinds to the same Brain at a new LAN address while keeping [viewer] intact until
+     * identity verification confirms it. Only call when `brainId` matched during a playback hold.
+     */
+    fun rebindSameBrain(newUrl: String) {
+        if (baseUrl == newUrl) {
+            reconnectNow()
+            return
+        }
+        val preservedViewer = viewer
+        stop()
+        viewer = preservedViewer
+        baseUrl = newUrl
+        synchronized(trustLock) {
+            allowRepin = false
+            manualPin = null
+        }
+        if (brainDns.guard != null) {
+            brainDns.guard = null
             http.connectionPool.evictAll()
         }
         running = true
@@ -581,7 +641,7 @@ class VelvetBrainClient(
         reachable = false
         lastError = error.message ?: "Brain verification failed"
         publishStatus()
-        main.postDelayed(retrySocket, socketRetry.next())
+        main.postDelayed(retrySocket, nextSocketRetryMs())
     }
 
     // ---- Viewer selection ----------------------------------------------------------------
@@ -714,6 +774,7 @@ class VelvetBrainClient(
                 (old.profileId == null) != (profiles == null)
             )
         val changed = reset || old == null || old.profileId != profiles?.activeId
+        val baseUrlChanged = !changed && old.baseUrl != baseUrl
         if (changed) {
             val expected = epoch
             if (old != null) listener.onViewerLeaving()
@@ -725,9 +786,13 @@ class VelvetBrainClient(
             main.removeCallbacks(retryHome)
             homeRetry.reset()
             liveHomeShown = false
+        } else if (baseUrlChanged) {
+            viewer = ViewerScope(baseUrl, fingerprint, profile.deviceId, profiles?.activeId)
+            listener.onViewerBaseUrlUpdated()
         }
         verified = true
         resetProfiles = false
+        flushQueuedProgress()
         val previousPolicy = policy
         val nextPolicy = profiles?.policy
         val contentPolicyChanged = !changed &&
@@ -1530,16 +1595,44 @@ class VelvetBrainClient(
 
     /** [done] gets the brain's verdict: a fenced report may be answered `applied: false`. */
     fun postProgress(progress: JSONObject, onFinally: () -> Unit = {}, done: (ProgressAck) -> Unit = {}) {
-        if (viewer?.guest == true && (progress.opt("viewer_id") != "guest" ||
+        val currentViewer = viewer
+        val isGuest = currentViewer?.guest == true
+        if (isGuest && (progress.opt("viewer_id") != "guest" ||
                 (progress.str("playback_id") == null && progress.str("lease_id") == null))) return onFinally()
+        val canQueue = currentViewer != null && !isGuest && !progress.str("playback_id").isNullOrBlank()
         post(api, "/api/v1/progress", progress, parse = ProgressAck::parse) { result ->
             try {
-                result.onSuccess { done(it) }
-                    .onFailure { Log.w(TAG, "Progress upsert failed: ${it.message}") }
+                result.onSuccess { ack ->
+                    if (canQueue && queuedFinalProgress?.viewer?.profileId == currentViewer?.profileId &&
+                        queuedFinalProgress?.viewer?.fingerprint == currentViewer?.fingerprint
+                    ) {
+                        queuedFinalProgress = null
+                    }
+                    done(ack)
+                }.onFailure { err ->
+                    if (canQueue && err !is BrainHttpFailure) {
+                        queuedFinalProgress = QueuedProgress(currentViewer!!, JSONObject(progress.toString()))
+                    }
+                    Log.w(TAG, "Progress upsert failed: ${err.message}")
+                }
             } finally {
                 onFinally()
             }
         }
+    }
+
+    private fun flushQueuedProgress() {
+        val queued = queuedFinalProgress ?: return
+        queuedFinalProgress = null
+        val current = viewer ?: return
+        if (current.guest ||
+            queued.viewer.fingerprint != current.fingerprint ||
+            queued.viewer.profileId != current.profileId ||
+            queued.viewer.deviceId != current.deviceId
+        ) {
+            return
+        }
+        postProgress(queued.body)
     }
 
     fun removeHistory(mediaId: String, onResult: (Result<JSONObject>) -> Unit) {
@@ -1985,7 +2078,7 @@ class VelvetBrainClient(
         cancelViewerRequests()
         lastError = reason
         publishStatus()
-        if (running) main.postDelayed(retrySocket, socketRetry.next())
+        if (running) main.postDelayed(retrySocket, nextSocketRetryMs())
     }
 
     private fun publishStatus() {
@@ -1996,6 +2089,7 @@ class VelvetBrainClient(
         const val PREFETCH_HEADER = "X-Velvet-Prefetch"
         private const val TAG = "VelvetBrain"
         private const val PROFILE_RETRY_MS = 3_000L
+        private const val RECOVERY_RETRY_CAP_MS = 2_000L
         private val GUEST_WRITES = setOf(
             "/api/v1/saved", "/api/v1/watched", "/api/v1/history/remove", "/api/v1/history/restore",
             "/api/v1/playback/prefs",

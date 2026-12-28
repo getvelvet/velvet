@@ -13,6 +13,10 @@ import android.hardware.display.DisplayManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -253,6 +257,30 @@ class MainActivity :
     private var autoPlayProtectedBookmarkSecs = 0.0
     private var autoPlayProtectedSkipOffsetSecs = 0.0
     private var autoPlayFallbackGen = -1
+    private var activeCandidate: JSONObject? = null
+
+    private data class RecoveryHoldState(
+        val generation: Int,
+        val session: VelvetPlaybackController.Session,
+        val candidate: JSONObject?,
+        val startedAtMs: Long,
+        var cause: OutageCause,
+        val errorCode: Int,
+        val errorCodeName: String,
+        val describedError: String,
+        val httpStatus: Int?,
+        val isBrainOrigin: Boolean,
+        val initialBrainUrl: String,
+        var autoResumeExpired: Boolean = false,
+        var resuming: Boolean = false,
+    )
+
+    private var tvLanConnected = true
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var recoveryHoldGen = 0
+    private var activeRecoveryHold: RecoveryHoldState? = null
+    private val recoveryRetryRunnable = Runnable { runRecoveryTick() }
+    private val recoveryCapRunnable = Runnable { onRecoveryAutoResumeExpired() }
     /** Feed key of the latest in-flight `load_feed` request (used to drop stale History pages on removal). */
     private var inFlightFeedKey: String? = null
     private var inFlightFeedCall: okhttp3.Call? = null
@@ -639,6 +667,7 @@ class MainActivity :
             updateAudioHotplugRegistration()
         }
         started = true
+        startNetworkMonitoring()
         rescanDelayMs = RESCAN_MIN_MS
         connect()
         main.post(ticker)
@@ -665,6 +694,8 @@ class MainActivity :
 
     override fun onStop() {
         started = false
+        stopNetworkMonitoring()
+        clearRecoveryHold()
         restoreDisplayMode()
         enrollmentDialog?.dismiss()
         brainUrlDialog?.dismiss()
@@ -687,6 +718,8 @@ class MainActivity :
     }
 
     override fun onDestroy() {
+        stopNetworkMonitoring()
+        clearRecoveryHold()
         restoreDisplayMode()
         stopAudioHotplugMonitoring()
         stopBrainDiscovery()
@@ -1922,8 +1955,27 @@ class MainActivity :
 
     private fun adoptBrain(found: DiscoveredBrain) {
         // Switching brains stops playback. A feature streaming straight from its CDN can
-        // outlive the brain going away, so it finishes first.
+        // outlive the brain going away, so it finishes first. The one safe exception is
+        // the exact same Brain (matching brainId) returning on a new LAN IP while held.
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            val held = activeRecoveryHold
+            if (held != null && brainId != null && found.id == brainId) {
+                stopBrainDiscovery()
+                preferences().edit()
+                    .putString(PREF_BRAIN_URL, found.url)
+                    .putString(PREF_BRAIN_SOURCE, BrainSource.DISCOVERED.wire)
+                    .putString(PREF_BRAIN_NAME, found.name)
+                    .putString(PREF_BRAIN_ID, found.id)
+                    .remove(PREF_BRAIN_MANUAL)
+                    .remove(PREF_BRAIN_MANUAL_PIN)
+                    .apply()
+                brainSource = BrainSource.DISCOVERED
+                brainName = found.name
+                brainUrl = found.url
+                VelvetStateLog.emit("brain_rebound_for_recovery", "name" to found.name, "url" to found.url)
+                brain.rebindSameBrain(found.url)
+                return
+            }
             deferredBrain = found
             return
         }
@@ -2110,6 +2162,17 @@ class MainActivity :
         }
 
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            if (playback.isHoldingForRecovery) {
+                when (action) {
+                    DpadAction.BACK -> {
+                        clearRecoveryHold(hideNoticeIfShowing = true)
+                        stopEverything()
+                    }
+                    DpadAction.PLAY_PAUSE -> toggleOrReclaim()
+                    else -> Unit
+                }
+                return
+            }
             if (playback.isHoldingMediaForFallback) {
                 if (action == DpadAction.BACK) {
                     stopEverything()
@@ -2208,6 +2271,8 @@ class MainActivity :
     }
 
     private fun stopEverything() {
+        clearRecoveryHold(hideNoticeIfShowing = true)
+        activeCandidate = null
         playbackSessionId = ""
         fallbackSeek.reset()
         cancelForStop()
@@ -2751,6 +2816,15 @@ class MainActivity :
         syncWrestlingSettings()
         loadDiscovery()
         scheduleBrainUpdateCheck()
+        if (activeRecoveryHold != null) {
+            attemptRecoveryResume()
+        }
+    }
+
+    override fun onViewerBaseUrlUpdated() {
+        val scope = brain.viewer ?: return
+        playback.session?.viewer = scope
+        activeRecoveryHold?.session?.viewer = scope
     }
 
     override fun onProfiles(json: String, viewerChanged: Boolean) {
@@ -3076,6 +3150,13 @@ class MainActivity :
             is RemoteCommand.HouseholdPrefs -> adoptHouseholdLightsOut(command.lightsOutMins, command.rev, fromEvent = true)
             is RemoteCommand.PlaybackPrefs -> adoptViewerPreferences(command.prefs)
             is RemoteCommand.WrestlingPrefs -> adoptWrestlingEnabled(command.enabled, command.rev)
+            is RemoteCommand.BrainConnectivity -> {
+                // Strict product rule: NEVER show browse banners or interrupt buffered/local playback.
+                // Only wake a movie already held on State C (buffer exhausted) when WAN returns.
+                if (command.wanOnline && activeRecoveryHold?.cause == OutageCause.BRAIN_NO_INTERNET) {
+                    attemptRecoveryResume()
+                }
+            }
             is RemoteCommand.Control -> {
                 touchOsd()
                 when (command.action) {
@@ -3229,10 +3310,28 @@ class MainActivity :
 
     /** Play, unless this TV yielded what it shows: then start it again where the other screen is. */
     private fun playOrReclaim() {
+        val hold = activeRecoveryHold
+        if (hold != null) {
+            hold.autoResumeExpired = false
+            playback.setRecoveryPlayWhenReady(true)
+            showNotice(OutageRecovery.holdNotice(hold.cause), persist = true)
+            attemptRecoveryResume()
+            return
+        }
         if (!reclaimYielded()) playback.play()
     }
 
     private fun toggleOrReclaim() {
+        val hold = activeRecoveryHold
+        if (hold != null) {
+            if (hold.autoResumeExpired || !playback.recoveryPlayWhenReady()) {
+                playOrReclaim()
+            } else {
+                playback.setRecoveryPlayWhenReady(false)
+                showNotice("Paused — press Play to resume when reconnected.", persist = true)
+            }
+            return
+        }
         if (!(playback.snapshot().paused && reclaimYielded())) playback.toggle()
     }
 
@@ -4177,7 +4276,13 @@ class MainActivity :
     // ---- Resolve and play -----------------------------------------------------------------
 
     private fun contentBlockedNotice(error: Throwable): String? =
-        (error as? BrainHttpFailure)?.takeIf { it.isContentBlocked }?.contentBlockedMessage()
+        (error as? BrainHttpFailure)?.let {
+            when {
+                it.isContentBlocked -> it.contentBlockedMessage()
+                it.isBrainNoInternet -> "Velvet Brain has no internet. Check your router."
+                else -> null
+            }
+        }
 
     private fun withMedia(
         mediaId: String,
@@ -4829,11 +4934,14 @@ class MainActivity :
                 print = PlaybackInfoPayloads.cleanPrint(candidate.str("print")),
                 printVerified = PlaybackInfoPayloads.printVerified(candidate.longOrNull("why")),
                 lease = lease,
+                streamRoute = StreamPayloads.streamRoute(playResponse),
             ).apply {
                 this.protectedSkipOffsetSecs = protectedSkipOffsetSecs
                 supplierHeaders = headers
             }
-            if (!startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip) && !tryNextAutoFallback(generation)) {
+            if (startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip)) {
+                activeCandidate = candidate
+            } else if (!tryNextAutoFallback(generation)) {
                 finishPendingPlay()
                 closeResumePromptOverlay()
                 releaseHeldFallbackPlayback()
@@ -4934,6 +5042,15 @@ class MainActivity :
                 lease?.release(brain::releasePlaybackLease)
                 val error = result.exceptionOrNull()
                 val brainError = error as? BrainHttpFailure
+                if (brainError == null && !brain.isVerified) {
+                    finishPendingPlay()
+                    closeResumePromptOverlay()
+                    releaseHeldFallbackPlayback()
+                    showNotice(
+                        if (!tvLanConnected) "This TV is off your network." else "Can’t reach your Velvet Brain.",
+                    )
+                    return@playStream
+                }
                 applyAutoFallbackPolicy(generation, brainError?.code, candidate)
                 if (!tryNextAutoFallback(generation)) {
                     finishPendingPlay()
@@ -4993,6 +5110,7 @@ class MainActivity :
         startAtSecs: Double,
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
     ): Boolean {
+        clearRecoveryHold()
         session.viewer = brain.viewer
         val wasPlaying = playback.mode == VelvetPlaybackController.Mode.MEDIA
         if (!resumed || !startOrAdopt(session, startAtSecs)) {
@@ -6232,6 +6350,8 @@ class MainActivity :
         firstFrameRendered: Boolean,
     ) {
         if (!owns(session)) return
+        clearRecoveryHold()
+        activeCandidate = null
         discardStage()
         session.lease?.release(brain::releasePlaybackLease)
         // The engine drops its geometry when playback stops; keep the sticky copy in step.
@@ -6358,6 +6478,269 @@ class MainActivity :
         if (watchedSecs != null && watchedSecs.isFinite() && watchedSecs >= 0.0) body.put("watched_secs", watchedSecs)
         if (durationSecs != null && durationSecs.isFinite() && durationSecs > 0.0) body.put("duration_secs", durationSecs)
         brain.postPlaybackOutcome(body)
+    }
+
+    // ---- Outage recovery (States A / B / C / D) -------------------------------------------
+
+    private fun startNetworkMonitoring() {
+        tvLanConnected = readTvLanConnected()
+        if (networkCallback != null) return
+        val cm = runCatching { getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                main.post { onTvLanChanged(true) }
+            }
+
+            override fun onLost(network: Network) {
+                main.post { onTvLanChanged(readTvLanConnected()) }
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(request, cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun stopNetworkMonitoring() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        }
+    }
+
+    private fun readTvLanConnected(): Boolean = runCatching {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return true
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }.getOrDefault(true)
+
+    private fun onTvLanChanged(connected: Boolean) {
+        val wasConnected = tvLanConnected
+        tvLanConnected = connected
+        if (!wasConnected && connected) {
+            brain.reconnectNow()
+            if (activeRecoveryHold?.cause == OutageCause.TV_OFFLINE) {
+                attemptRecoveryResume()
+            }
+        }
+    }
+
+    private fun clearRecoveryHold(hideNoticeIfShowing: Boolean = false) {
+        val hadHold = activeRecoveryHold != null
+        recoveryHoldGen++
+        activeRecoveryHold = null
+        main.removeCallbacks(recoveryRetryRunnable)
+        main.removeCallbacks(recoveryCapRunnable)
+        brain.setRecoveryHoldActive(false)
+        if (hideNoticeIfShowing && hadHold) hideNotice.run()
+    }
+
+    override fun onMediaNetworkError(info: VelvetPlaybackController.PlaybackFailureInfo): Boolean {
+        if (!owns(info.session) || playPending) return false
+        // An immediate HTTP error (e.g. 404/403) before any video frame ever rendered is a
+        // dead/missing source unless Brain explicitly tagged it `brain_no_internet` (State C).
+        if (!info.videoVisible && info.httpStatus != null && info.velvetFault != "brain_no_internet") {
+            return false
+        }
+        if (!playback.holdMediaForRecovery()) return false
+        val gen = ++recoveryHoldGen
+        val lanUp = tvLanConnected || info.httpStatus != null
+        val tentative = when {
+            !lanUp -> OutageCause.TV_OFFLINE
+            info.velvetFault == "brain_no_internet" && info.session.streamRoute != "local" -> OutageCause.BRAIN_NO_INTERNET
+            else -> OutageCause.BRAIN_UNREACHABLE
+        }
+        val hold = RecoveryHoldState(
+            generation = gen,
+            session = info.session,
+            candidate = activeCandidate,
+            startedAtMs = SystemClock.elapsedRealtime(),
+            cause = tentative,
+            errorCode = info.errorCode,
+            errorCodeName = info.errorCodeName,
+            describedError = info.describedError,
+            httpStatus = info.httpStatus,
+            isBrainOrigin = info.isBrainOrigin,
+            initialBrainUrl = brainUrl,
+        )
+        activeRecoveryHold = hold
+        brain.setRecoveryHoldActive(true)
+        main.removeCallbacks(recoveryCapRunnable)
+        main.postDelayed(recoveryCapRunnable, OutageRecovery.MAX_AUTO_RESUME_MS)
+
+        if (!lanUp) {
+            showNotice(OutageRecovery.holdNotice(OutageCause.TV_OFFLINE), persist = true)
+            scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+            return true
+        }
+        brain.probeHealth(brainUrl) { reply ->
+            if (gen != recoveryHoldGen || activeRecoveryHold !== hold) return@probeHealth
+            val cause = OutageRecovery.classify(
+                tvLanConnected = tvLanConnected || info.httpStatus != null,
+                healthReply = reply,
+                velvetFault = info.velvetFault,
+                streamRoute = info.session.streamRoute,
+            )
+            if (cause == OutageCause.SOURCE_FAILED) {
+                clearRecoveryHold()
+                playback.releaseRecoveryHoldForFallback(
+                    info.session, info.errorCodeName, info.errorCode, info.describedError,
+                )
+                return@probeHealth
+            }
+            hold.cause = cause
+            showNotice(OutageRecovery.holdNotice(cause), persist = true)
+            if (cause == OutageCause.BRAIN_UNREACHABLE) {
+                if (!brain.isVerified) brain.reconnectNow()
+                if (brainSource.mayDiscover) startBrainDiscovery()
+                scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+            } else {
+                scheduleRecoveryRetry(RECOVERY_RETRY_WAN_MS)
+            }
+        }
+        return true
+    }
+
+    private fun scheduleRecoveryRetry(delayMs: Long) {
+        main.removeCallbacks(recoveryRetryRunnable)
+        if (activeRecoveryHold != null) main.postDelayed(recoveryRetryRunnable, delayMs)
+    }
+
+    private fun onRecoveryAutoResumeExpired() {
+        val hold = activeRecoveryHold ?: return
+        hold.autoResumeExpired = true
+        main.removeCallbacks(recoveryRetryRunnable)
+        playback.setRecoveryPlayWhenReady(false)
+        val posSecs = playback.snapshot().positionSecs
+        showNotice(OutageRecovery.holdNotice(hold.cause, expiredAtSecs = posSecs), persist = true)
+    }
+
+    private fun runRecoveryTick() {
+        val hold = activeRecoveryHold ?: return
+        if (hold.autoResumeExpired || hold.resuming) return
+        if (SystemClock.elapsedRealtime() - hold.startedAtMs >= OutageRecovery.MAX_AUTO_RESUME_MS) {
+            onRecoveryAutoResumeExpired()
+            return
+        }
+        attemptRecoveryResume()
+    }
+
+    private fun attemptRecoveryResume() {
+        val hold = activeRecoveryHold ?: return
+        if (hold.resuming || hold.autoResumeExpired || !resumed || !playback.recoveryPlayWhenReady()) return
+        if (!tvLanConnected) {
+            hold.cause = OutageCause.TV_OFFLINE
+            showNotice(OutageRecovery.holdNotice(OutageCause.TV_OFFLINE), persist = true)
+            scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+            return
+        }
+        val gen = hold.generation
+        brain.probeHealth(brainUrl) { reply ->
+            if (gen != recoveryHoldGen || activeRecoveryHold !== hold || hold.resuming || hold.autoResumeExpired) {
+                return@probeHealth
+            }
+            if (reply == null) {
+                hold.cause = OutageCause.BRAIN_UNREACHABLE
+                showNotice(OutageRecovery.holdNotice(OutageCause.BRAIN_UNREACHABLE), persist = true)
+                brain.reconnectNow()
+                if (brainSource.mayDiscover) startBrainDiscovery()
+                scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+                return@probeHealth
+            }
+            val onlineRoute = hold.session.streamRoute == "brain_online" || hold.session.streamRoute == "direct_online"
+            if (reply.wan == "offline" && onlineRoute) {
+                hold.cause = OutageCause.BRAIN_NO_INTERNET
+                showNotice(OutageRecovery.holdNotice(OutageCause.BRAIN_NO_INTERNET), persist = true)
+                scheduleRecoveryRetry(RECOVERY_RETRY_WAN_MS)
+                return@probeHealth
+            }
+            if (!brain.isVerified) {
+                brain.reconnectNow()
+                scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+                return@probeHealth
+            }
+            val brainUrlChanged = brainUrl != hold.initialBrainUrl
+            val needsFresh = OutageRecovery.needsFreshPlay(hold.httpStatus, hold.isBrainOrigin, brainUrlChanged)
+            val cand = hold.candidate
+            val ctx = hold.session.context
+            if (!needsFresh || cand == null || ctx == null) {
+                clearRecoveryHold(hideNoticeIfShowing = true)
+                playback.resumeHeldMedia()
+                return@probeHealth
+            }
+            hold.resuming = true
+            val startSecs = playback.snapshot().positionSecs
+            brain.playStream(
+                StreamPayloads.playRequest(
+                    candidate = cand,
+                    context = ctx,
+                    deviceId = profile.deviceId,
+                    startSecs = startSecs,
+                    expectedPlaybackId = hold.session.brainPlaybackId,
+                ),
+            ) { result ->
+                if (gen != recoveryHoldGen || activeRecoveryHold !== hold) {
+                    PlaybackLease.fromResponse(result.getOrNull())?.release(brain::releasePlaybackLease)
+                    return@playStream
+                }
+                hold.resuming = false
+                val playResponse = result.getOrNull()
+                val newUrl = playResponse?.let(StreamPayloads::playableUrl)
+                val newLease = PlaybackLease.fromResponse(playResponse)
+                if (newUrl != null) {
+                    val newSession = hold.session.copy(
+                        url = newUrl,
+                        releaseFilename = StreamPayloads.releaseFilename(cand, playResponse) ?: hold.session.releaseFilename,
+                        brainPlaybackId = playResponse.str("playback_id") ?: hold.session.brainPlaybackId,
+                        lease = newLease ?: hold.session.lease,
+                        streamRoute = StreamPayloads.streamRoute(playResponse),
+                    ).apply {
+                        viewer = brain.viewer
+                        protectedSkipOffsetSecs = hold.session.protectedSkipOffsetSecs
+                    }
+                    clearRecoveryHold(hideNoticeIfShowing = true)
+                    playbackSessionId = newSession.brainPlaybackId?.takeIf { it.isNotBlank() } ?: playbackSessionId
+                    playback.replaceHeldMedia(newSession, startSecs, playWhenReady = true)
+                    return@playStream
+                }
+                newLease?.release(brain::releasePlaybackLease)
+                val err = result.exceptionOrNull()
+                val brainErr = err as? BrainHttpFailure
+                when {
+                    brainErr?.isSuperseded == true -> {
+                        clearRecoveryHold()
+                        yieldPlayback(hold.session, ctx, null, brainErr.ownerName, playback.snapshot().durationSecs)
+                        playback.stop()
+                        showNotice("Playing on ${brainErr.ownerName ?: "another screen"} now")
+                    }
+                    brainErr?.isBrainNoInternet == true -> {
+                        hold.cause = OutageCause.BRAIN_NO_INTERNET
+                        showNotice(OutageRecovery.holdNotice(OutageCause.BRAIN_NO_INTERNET), persist = true)
+                        scheduleRecoveryRetry(RECOVERY_RETRY_WAN_MS)
+                    }
+                    brainErr == null -> {
+                        hold.cause = OutageCause.BRAIN_UNREACHABLE
+                        showNotice(OutageRecovery.holdNotice(OutageCause.BRAIN_UNREACHABLE), persist = true)
+                        scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+                    }
+                    else -> {
+                        clearRecoveryHold()
+                        playback.releaseRecoveryHoldForFallback(
+                            hold.session, hold.errorCodeName, hold.errorCode, hold.describedError,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {
@@ -6912,6 +7295,8 @@ class MainActivity :
         private const val FOCUS_PREFETCH_COOLDOWN_MS = 30_000L
         private const val FOCUS_PREFETCH_COOLDOWN_MAX_ENTRIES = 64
         private const val BOOKMARK_PROTECT_SECS = 120.0
+        private const val RECOVERY_RETRY_LAN_MS = 2_000L
+        private const val RECOVERY_RETRY_WAN_MS = 5_000L
         private const val BLOCKED_SOURCE = "That source points to a blocked address"
     }
 }

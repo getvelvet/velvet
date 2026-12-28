@@ -53,11 +53,13 @@ import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.IOException
 import java.util.Locale
 
@@ -108,6 +110,8 @@ class VelvetPlaybackController(
         /** `why & 1`: the Print was read from the file, not inferred from the release name. */
         val printVerified: Boolean = false,
         val lease: PlaybackLease? = null,
+        /** Route classification from Brain (`local`, `brain_online`, `direct_online`, or `unknown`). */
+        val streamRoute: String = "unknown",
     ) {
         /**
          * Cumulative seconds jumped forward via Skip Intro / Skip Recap in this session.
@@ -141,6 +145,20 @@ class VelvetPlaybackController(
         val seekable: Boolean = true,
     )
 
+    /** URL-free facts about a Media3 2xxx network failure for outage recovery classification. */
+    data class PlaybackFailureInfo(
+        val session: Session,
+        val errorCode: Int,
+        val errorCodeName: String,
+        val describedError: String,
+        val httpStatus: Int?,
+        val velvetFault: String?,
+        val isBrainOrigin: Boolean,
+        val positionSecs: Double,
+        val durationSecs: Double,
+        val videoVisible: Boolean,
+    )
+
     interface Listener {
         fun onPlaybackChanged()
 
@@ -155,6 +173,12 @@ class VelvetPlaybackController(
             ended: Boolean,
             firstFrameRendered: Boolean = true,
         )
+
+        /**
+         * Called before telemetry, lease release, fallback, or close when a feature hits a
+         * Media3 2xxx I/O error. Return true when the host enters [holdMediaForRecovery].
+         */
+        fun onMediaNetworkError(info: PlaybackFailureInfo): Boolean = false
 
         fun onPlaybackError(mode: Mode, message: String)
 
@@ -201,6 +225,18 @@ class VelvetPlaybackController(
     /** True while [Mode.MEDIA] is held across an automatic fallback lookup after a player error. */
     var isHoldingMediaForFallback: Boolean = false
         private set
+
+    private data class ConnectionHold(
+        val positionMs: Long,
+        val durationMs: Long,
+        val playWhenReady: Boolean,
+    )
+
+    private var connectionHold: ConnectionHold? = null
+
+    /** True while a feature is paused in place on its last frame waiting for network/Brain recovery. */
+    val isHoldingForRecovery: Boolean
+        get() = connectionHold != null
 
     private var player: ExoPlayer? = null
     private var trailerTitle = ""
@@ -502,6 +538,32 @@ class VelvetPlaybackController(
             if (retryWithoutVolumeLeveling(error)) return
             val failedMode = mode
             val failedSession = session
+            if (failedMode == Mode.MEDIA && failedSession != null && !isHoldingMediaForFallback &&
+                error.errorCode in 2000..2999
+            ) {
+                val httpErr = findHttpStatusException(error)
+                val velvetFault = httpErr?.headerFields?.entries
+                    ?.firstOrNull { it.key.equals("X-Velvet-Fault", ignoreCase = true) }
+                    ?.value?.firstOrNull()
+                val reqOrigin = httpErr?.dataSpec?.uri?.toString()?.toHttpUrlOrNull()?.let(HttpOrigin::of)
+                    ?: failedSession.url.toHttpUrlOrNull()?.let(HttpOrigin::of)
+                val currentBrain = HttpOrigin.parse(brainUrl())
+                val isBrainOrigin = reqOrigin != null && currentBrain != null && reqOrigin == currentBrain
+                val snap = snapshot()
+                val info = PlaybackFailureInfo(
+                    session = failedSession,
+                    errorCode = error.errorCode,
+                    errorCodeName = error.errorCodeName,
+                    describedError = described,
+                    httpStatus = httpErr?.responseCode,
+                    velvetFault = velvetFault,
+                    isBrainOrigin = isBrainOrigin,
+                    positionSecs = snap.positionSecs,
+                    durationSecs = snap.durationSecs,
+                    videoVisible = snap.videoVisible,
+                )
+                if (listener.onMediaNetworkError(info)) return
+            }
             // A trailer failing says nothing about the feature, so only features are kept.
             if (failedMode == Mode.MEDIA) {
                 telemetry.onError(described)
@@ -662,6 +724,7 @@ class VelvetPlaybackController(
     /** False, with nothing changed, when [PlaybackUrlGuard] refuses the URL. */
     fun playMedia(next: Session, startPositionSecs: Double): Boolean {
         val url = allowedUrl(next.url) ?: return false
+        connectionHold = null
         stage(null)
         closeCurrentMedia()
         session = next
@@ -687,12 +750,116 @@ class VelvetPlaybackController(
         return true
     }
 
+    /**
+     * Holds the active feature in place on its last decoded frame during a network/Brain outage
+     * without closing the session, hiding the surface, or losing tracks/position.
+     */
+    fun holdMediaForRecovery(): Boolean {
+        if (mode != Mode.MEDIA || session == null || isHoldingMediaForFallback) return false
+        val p = player
+        val existing = connectionHold
+        val posMs = existing?.positionMs ?: (p?.currentPosition ?: 0L).coerceAtLeast(0L)
+        val durMs = existing?.durationMs ?: p?.duration?.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        val wantPlay = existing?.playWhenReady ?: (p?.playWhenReady ?: true)
+        connectionHold = ConnectionHold(posMs, durMs, wantPlay)
+        session?.watch?.interrupt()
+        listener.onPlaybackChanged()
+        return true
+    }
+
+    /** Updates whether a held feature should auto-play or stay paused once connectivity returns. */
+    fun setRecoveryPlayWhenReady(playWhenReady: Boolean) {
+        val hold = connectionHold ?: return
+        if (hold.playWhenReady == playWhenReady) return
+        connectionHold = hold.copy(playWhenReady = playWhenReady)
+        listener.onPlaybackChanged()
+    }
+
+    fun recoveryPlayWhenReady(): Boolean = connectionHold?.playWhenReady == true
+
+    /** Re-prepares the held ExoPlayer item at its frozen position when the same URL is still valid. */
+    fun resumeHeldMedia(): Boolean {
+        val hold = connectionHold ?: return false
+        val p = player ?: return false
+        if (mode != Mode.MEDIA || session == null) {
+            connectionHold = null
+            return false
+        }
+        connectionHold = null
+        if (hold.positionMs > 0L) {
+            p.setSeekParameters(SeekParameters.PREVIOUS_SYNC)
+            p.seekTo(hold.positionMs)
+        }
+        p.playWhenReady = hold.playWhenReady
+        p.prepare()
+        listener.onPlaybackChanged()
+        return true
+    }
+
+    /** Replaces the held item with a freshly resolved URL for the same candidate without flashing IDLE. */
+    fun replaceHeldMedia(next: Session, startPositionSecs: Double, playWhenReady: Boolean): Boolean {
+        val url = allowedUrl(next.url) ?: return false
+        connectionHold = null
+        val keepAudio = manualAudioOverride
+        val keepAudioSig = manualAudioSignature
+        val keepSubId = activeExternalSubtitleId
+        val keepSubOverride = manualSubtitleOverride
+        stage(null)
+        session = next
+        mode = Mode.MEDIA
+        isHoldingMediaForFallback = false
+        mediaReady = false
+        telemetry.startItem()
+        val inferredMime = MkvIgnitionController.inferContainerMimeType(url, next.releaseFilename)
+        val requestedStartMs = (startPositionSecs * 1000).toLong().coerceAtLeast(0L)
+        val effectiveStartMs = mkvIgnition.armSession(
+            url = url,
+            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx, next.viewer),
+            isMkv = inferredMime == MimeTypes.VIDEO_MATROSKA,
+            startPositionMs = requestedStartMs,
+            enableFastStart = true,
+        )
+        prepare(url, mimeType = inferredMime, effectiveStartMs, muted = false)
+        if (keepAudio && keepAudioSig != null) {
+            manualAudioOverride = true
+            manualAudioSignature = keepAudioSig
+            reapplyManualAudioAfterMerge = true
+        }
+        if (keepSubOverride && keepSubId != null) {
+            manualSubtitleOverride = true
+            pendingSelectSubtitleId = keepSubId
+        }
+        player?.playWhenReady = playWhenReady
+        listener.onPlaybackChanged()
+        return true
+    }
+
+    /** Hands a held failure back to the normal source-fallback / error path (State D). */
+    fun releaseRecoveryHoldForFallback(
+        failedSession: Session?,
+        errorCodeName: String,
+        errorCode: Int,
+        describedError: String = errorCodeName,
+    ) {
+        connectionHold = null
+        if (mode != Mode.MEDIA) return
+        telemetry.onError(describedError)
+        logMediaState("playback_error", "error_code" to errorCodeName)
+        if (listener.canFallbackFromMediaError()) {
+            holdMediaForFallback()
+            listener.onPlaybackError(Mode.MEDIA, errorCodeName, failedSession, errorCode)
+            return
+        }
+        close(ended = false)
+        listener.onPlaybackError(Mode.MEDIA, errorCodeName, failedSession, errorCode)
+    }
+
     /** Why [adoptNext] cannot take a successor into the live player right now, or null when it can. */
     internal fun adoptionBlocker(): SeamlessBinge.Blocker? {
         val p = player
         return SeamlessBinge.playerBlocker(
             modeIsMedia = mode == Mode.MEDIA,
-            holdingForFallback = isHoldingMediaForFallback,
+            holdingForFallback = isHoldingMediaForFallback || isHoldingForRecovery,
             hasSession = session != null,
             playerState = p?.playbackState,
             hasPlayerError = p?.playerError != null,
@@ -859,21 +1026,36 @@ class VelvetPlaybackController(
     }
 
     fun play() {
-        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) player?.play()
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+        if (isHoldingForRecovery) {
+            setRecoveryPlayWhenReady(true)
+            return
+        }
+        player?.play()
     }
 
     fun pause() {
-        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) player?.pause()
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+        if (isHoldingForRecovery) {
+            setRecoveryPlayWhenReady(false)
+            return
+        }
+        player?.pause()
     }
 
     fun toggle() {
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+        if (isHoldingForRecovery) {
+            setRecoveryPlayWhenReady(!recoveryPlayWhenReady())
+            return
+        }
         val p = player ?: return
-        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) p.playWhenReady = !p.playWhenReady
+        p.playWhenReady = !p.playWhenReady
     }
 
     fun seekTo(positionSecs: Double, exact: Boolean = true, closestSync: Boolean = false) {
         val p = player ?: return
-        if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback || isHoldingForRecovery) return
         val params = when {
             closestSync -> SeekParameters.CLOSEST_SYNC
             exact -> SeekParameters.EXACT
@@ -1063,13 +1245,27 @@ class VelvetPlaybackController(
         val p = player
         return current.watch.sample(
             nowMs, p?.currentPosition ?: 0L,
-            playing = p?.isPlaying == true && mode == Mode.MEDIA && videoVisible && !isHoldingMediaForFallback,
+            playing = p?.isPlaying == true && mode == Mode.MEDIA && videoVisible && !isHoldingMediaForFallback && !isHoldingForRecovery,
             expected = expectedMediaId != null && isExpectedItem(),
         )
     }
 
     fun snapshot(): Snapshot {
         val p = player
+        val hold = connectionHold
+        if (mode == Mode.MEDIA && hold != null) {
+            return Snapshot(
+                mode = mode,
+                paused = !hold.playWhenReady,
+                positionSecs = hold.positionMs / 1000.0,
+                durationSecs = hold.durationMs / 1000.0,
+                title = session?.title ?: fallbackTitle,
+                badge = session?.badge ?: fallbackBadge,
+                session = session,
+                videoVisible = videoVisible,
+                seekable = true,
+            )
+        }
         val active = mode != Mode.IDLE && !isHoldingMediaForFallback && p != null
         val duration = if (active && p!!.duration != C.TIME_UNSET) p.duration / 1000.0 else 0.0
         return Snapshot(
@@ -2088,10 +2284,33 @@ class VelvetPlaybackController(
                 fallbackExtractors.createExtractors()
             }
         }
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val httpErr = findHttpStatusException(loadErrorInfo.exception)
+                if (httpErr != null) {
+                    val fault = httpErr.headerFields.entries
+                        .firstOrNull { it.key.equals("X-Velvet-Fault", ignoreCase = true) }
+                        ?.value?.firstOrNull()
+                    if (httpErr.responseCode == 503 && fault == "brain_no_internet") {
+                        return 5_000L
+                    }
+                    val reqOrigin = httpErr.dataSpec.uri.toString().toHttpUrlOrNull()?.let(HttpOrigin::of)
+                    val currentBrain = HttpOrigin.parse(brainUrl())
+                    if (reqOrigin != null && currentBrain != null && reqOrigin == currentBrain &&
+                        httpErr.responseCode in setOf(401, 403, 404, 410)
+                    ) {
+                        return C.TIME_UNSET
+                    }
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
         val defaultMediaSourceFactory = DefaultMediaSourceFactory(mkvDataSourceFactory, velvetExtractors)
             .setSubtitleParserFactory(subtitleParserFactory)
+            .setLoadErrorHandlingPolicy(loadErrorPolicy)
         val progressiveMkvFactory = ProgressiveMediaSource.Factory(mkvDataSourceFactory, velvetExtractors)
             .setContinueLoadingCheckIntervalBytes(MKV_CONTINUE_LOADING_CHECK_BYTES)
+            .setLoadErrorHandlingPolicy(loadErrorPolicy)
         val mediaSourceFactory = object : MediaSource.Factory {
             override fun setDrmSessionManagerProvider(drmSessionManagerProvider: DrmSessionManagerProvider): MediaSource.Factory {
                 defaultMediaSourceFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
@@ -2176,6 +2395,7 @@ class VelvetPlaybackController(
      * playback/loading rather than flashing back to browse while the next fallback URL resolves.
      */
     private fun holdMediaForFallback() {
+        connectionHold = null
         stage(null)
         val failedSession = session
         fallbackTitle = failedSession?.title ?: fallbackTitle
@@ -2198,6 +2418,7 @@ class VelvetPlaybackController(
     }
 
     private fun close(ended: Boolean) {
+        connectionHold = null
         stage(null)
         if (mode == Mode.MEDIA) {
             closeCurrentMedia(ended)
@@ -2240,6 +2461,16 @@ class VelvetPlaybackController(
             "last_error" to t.lastError,
             *extra,
         )
+    }
+
+    private fun findHttpStatusException(error: Throwable?): HttpDataSource.InvalidResponseCodeException? {
+        var cur = error
+        var depth = 0
+        while (cur != null && depth++ < 8) {
+            if (cur is HttpDataSource.InvalidResponseCodeException) return cur
+            cur = cur.cause
+        }
+        return null
     }
 
     private fun resolveMaxBufferBytes(): Int {

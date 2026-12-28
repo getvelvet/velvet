@@ -19,9 +19,16 @@ internal class BrainHttpFailure private constructor(
     val retryAfterSecs: Int? = null,
     val pinLength: Int? = null,
     val pinError: String? = null,
+    val ownerName: String? = null,
 ) : IOException(serverMessage ?: fallback) {
     val isContentBlocked: Boolean
         get() = status == 403 && code == "CONTENT_BLOCKED"
+
+    val isBrainNoInternet: Boolean
+        get() = status == 503 && code == "BRAIN_NO_INTERNET"
+
+    val isSuperseded: Boolean
+        get() = status == 409 && code == "SUPERSEDED"
 
     fun contentBlockedMessage(): String = serverMessage ?: "Not available on this profile."
 
@@ -35,8 +42,10 @@ internal class BrainHttpFailure private constructor(
             body: ResponseBody?,
             retryAfterHeader: String? = null,
         ): BrainHttpFailure {
-            val playback = path == "/api/v1/streams/play" || path.startsWith("/api/v1/pins/")
-            val structuredStatus = status == 403 || status == 423 || status == 429
+            val playback = path == "/api/v1/streams/play" ||
+                path == "/api/v1/streams/resolve" ||
+                path.startsWith("/api/v1/pins/")
+            val structuredStatus = status == 403 || status == 423 || status == 429 || status == 503
             val error = if ((playback || status == 409 || structuredStatus) && body != null) {
                 runCatching { JSONObject(BoundedBody.text(body, MAX_ERROR_BYTES)) }.getOrNull()
             } else {
@@ -45,7 +54,7 @@ internal class BrainHttpFailure private constructor(
             val conflict = (error?.opt("error") as? String)?.takeIf {
                 status == 409 && (it == "profile_changed" || it == "playback_active")
             }
-            val detail = error.takeIf { (playback || structuredStatus) && conflict == null }
+            val detail = error.takeIf { (playback || status == 409 || structuredStatus) && conflict == null }
             val code = (detail?.opt("code") as? String)?.takeIf {
                 it.length in 1..64 && it.all { ch -> ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' }
             }
@@ -75,6 +84,7 @@ internal class BrainHttpFailure private constructor(
                 retryAfterSecs = retryAfterSecs,
                 pinLength = pinLength,
                 pinError = pinError,
+                ownerName = cleanText(detail?.opt("owner_name")),
             )
         }
 
