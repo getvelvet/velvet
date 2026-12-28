@@ -3205,6 +3205,7 @@ class MainActivity :
         val ids = listOf(context.mediaId, context.effectiveWireMediaId)
         if (!Playheads.shouldYield(moved, profile.deviceId, ids, season, episode, session.brainPlaybackId)) return
         clearRecoveryHold()
+        playback.abandonRecoveryHold()
         yieldPlayback(session, context, moved.positionSecs, moved.ownerName, snapshot.durationSecs)
         if (!snapshot.paused) playback.pause()
         showNotice("Playing on ${moved.ownerName} now")
@@ -6554,9 +6555,19 @@ class MainActivity :
 
     override fun onMediaNetworkError(info: VelvetPlaybackController.PlaybackFailureInfo): Boolean {
         if (!owns(info.session) || playPending) return false
+        val reauthKey = info.session.brainPlaybackId?.takeIf { it.isNotBlank() } ?: info.session.url
+        val canReauthBrainUrl = OutageRecovery.shouldReauthorizeBrainUrl(
+            httpStatus = info.httpStatus,
+            isBrainOrigin = info.isBrainOrigin,
+            hasCandidate = activeCandidate != null && info.session.context != null,
+            alreadyRetried = recoveryReauthSessionKey == reauthKey,
+        )
         // An immediate HTTP error (e.g. 404/403) before any video frame ever rendered is a
-        // dead/missing source unless Brain explicitly tagged it `brain_no_internet` (State C).
-        if (!info.videoVisible && info.httpStatus != null && info.velvetFault != "brain_no_internet") {
+        // dead/missing source unless Brain explicitly tagged it `brain_no_internet` (State C)
+        // or Brain restarted between ticket minting and first frame (1-shot re-mint).
+        if (!info.videoVisible && info.httpStatus != null &&
+            info.velvetFault != "brain_no_internet" && !canReauthBrainUrl
+        ) {
             return false
         }
         if (!playback.holdMediaForRecovery()) return false
@@ -6599,14 +6610,8 @@ class MainActivity :
                 streamRoute = info.session.streamRoute,
             )
             if (cause == OutageCause.SOURCE_FAILED) {
-                val reauthKey = info.session.brainPlaybackId?.takeIf { it.isNotBlank() } ?: info.session.url
-                if (OutageRecovery.shouldReauthorizeBrainUrl(
-                        httpStatus = info.httpStatus,
-                        isBrainOrigin = info.isBrainOrigin,
-                        hasCandidate = hold.candidate != null && info.session.context != null,
-                        alreadyRetried = recoveryReauthSessionKey == reauthKey,
-                    )
-                ) {
+                if (!resumed || !playback.recoveryPlayWhenReady()) return@probeHealth
+                if (canReauthBrainUrl) {
                     recoveryReauthSessionKey = reauthKey
                     hold.cause = OutageCause.BRAIN_UNREACHABLE
                     showNotice("Reconnecting to Velvet Brain…", persist = true)

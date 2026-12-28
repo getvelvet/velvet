@@ -680,11 +680,8 @@ async fn health(
     Query(query): Query<HealthQuery>,
 ) -> impl IntoResponse {
     if query.check_wan == Some(1) {
-        if state.wan.is_offline() {
-            let _ = state.wan.recheck_offline().await;
-        } else {
-            let _ = state.wan.confirm_offline().await;
-        }
+        // Coalesced + 4s-cached probe: never forces serialized 2s+2s waits across concurrent TVs.
+        let _ = state.wan.confirm_offline().await;
     }
     let plugins = state.plugins.loaded_plugins();
     Json(json!({
@@ -3333,10 +3330,7 @@ async fn play_stream_inner(
             .is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
     {
         let playback = match state.plugins.resolve_playback(stream_id).await {
-            Ok(pb) => {
-                state.wan.note_ok();
-                pb
-            }
+            Ok(pb) => pb,
             Err(err) => {
                 let mapped = playback_error(err.for_remote());
                 if is_upstream_transport_api_error(&mapped) && state.wan.confirm_offline().await {
@@ -3489,10 +3483,7 @@ async fn play_stream_inner(
         .cloned()
     {
         let (resolved, cleanup) = match season_play::exact(&state, &hit, origin).await {
-            Ok(v) => {
-                state.wan.note_ok();
-                v
-            }
+            Ok(v) => v,
             Err(err) => {
                 if is_upstream_transport_api_error(&err) && state.wan.confirm_offline().await {
                     return Err(brain_no_internet_error());
@@ -3534,10 +3525,7 @@ async fn play_stream_inner(
     ))
     .await
     {
-        Ok(v) => {
-            state.wan.note_ok();
-            v
-        }
+        Ok(v) => v,
         Err(err) => {
             if is_upstream_transport_api_error(&err) && state.wan.confirm_offline().await {
                 return Err(brain_no_internet_error());

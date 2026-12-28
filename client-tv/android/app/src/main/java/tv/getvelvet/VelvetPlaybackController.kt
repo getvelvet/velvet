@@ -777,6 +777,13 @@ class VelvetPlaybackController(
 
     fun recoveryPlayWhenReady(): Boolean = connectionHold?.playWhenReady == true
 
+    /** Drops recovery-hold state without closing playback (e.g. when yielding on handoff). */
+    fun abandonRecoveryHold() {
+        if (connectionHold == null) return
+        connectionHold = null
+        listener.onPlaybackChanged()
+    }
+
     /** Re-prepares the held ExoPlayer item at its frozen position when the same URL is still valid. */
     fun resumeHeldMedia(): Boolean {
         val hold = connectionHold ?: return false

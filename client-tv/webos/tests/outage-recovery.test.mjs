@@ -272,4 +272,93 @@ test("app.js outage recovery resumes after automaticGen clears, honors 10m cap P
     await flush();
     assert.equal(playReqs.length, countAfterNewTitle, "stale /health resolution must not restart movie:7");
   }
+
+  // 4. After recovery, a subsequent code-4 retry succeeds (lastLaunchOpts never carries stale recoveryHold).
+  {
+    const { api, brain, playReqs, started, timers } = makeShell();
+    let healthOk = false;
+    brain.probeHealth = async () => {
+      if (!healthOk) throw new Error("offline");
+      return { url: brain.baseUrl, info: { status: "ok", brain_id: "b1", wan: "online" } };
+    };
+    api.handleWsEvent({ type: "play_media", media_id: "movie:7" });
+    await flush();
+    api.diagnoseAndHandlePlaybackError({ code: 2, pos: 200, playbackId: "pb-1", streamRoute: "brain_online" });
+    await flush();
+    healthOk = true;
+    timers.find((x) => !x.cleared).fn();
+    await flush();
+    assert.equal(started.length, 2);
+    assert.equal(api.state.recoveryHold, null);
+
+    // Code 4 with healthy Brain: one-shot retry must NOT be dropped by a stale recoveryHold.
+    api.diagnoseAndHandlePlaybackError({ code: 4, pos: 210, playbackId: "pb-2", streamRoute: "brain_online" });
+    await flush();
+    assert.equal(playReqs.length, 3, "code-4 retry sent after prior recovery");
+    assert.equal(started.length, 3, "player restarted on code-4 retry");
+  }
+
+  // 5. Non-transport recovery failure (502) clears hold so backup plays cleanly and Pause controls backup.
+  {
+    const { api, brain, started, timers } = makeShell();
+    let healthOk = false;
+    let failSecondPlay = true;
+    let pauseCalls = 0;
+    api.state.player.togglePause = () => { pauseCalls++; };
+    brain.probeHealth = async () => {
+      if (!healthOk) throw new Error("offline");
+      return { url: brain.baseUrl, info: { status: "ok", brain_id: "b1", wan: "online" } };
+    };
+    const origPlay = brain.playStream;
+    brain.playStream = async (req) => {
+      if (req.expected_playback_id && failSecondPlay) {
+        failSecondPlay = false;
+        const err = new Error("HTTP 502");
+        err.status = 502;
+        err.code = "ADDON_SOURCE_GONE";
+        throw err;
+      }
+      return origPlay(req);
+    };
+    api.handleWsEvent({ type: "play_media", media_id: "movie:7" });
+    await flush();
+    api.diagnoseAndHandlePlaybackError({ code: 2, pos: 300, playbackId: "pb-1", streamRoute: "brain_online" });
+    await flush();
+    healthOk = true;
+    timers.find((x) => !x.cleared).fn();
+    await flush();
+    assert.equal(api.state.recoveryHold, null, "hold cleared when recovery falls back to backup");
+    assert.equal(started.length, 2, "backup candidate started");
+    api.playOrReclaim(true);
+    assert.equal(pauseCalls, 1, "Play/Pause controls live backup instead of dead hold");
+  }
+
+  // 6. Wake event while recovery /streams/play is in flight does not fire a duplicate launch.
+  {
+    const { api, brain, playReqs, timers } = makeShell();
+    let healthOk = false;
+    let resolvePendingPlay;
+    brain.probeHealth = async () => {
+      if (!healthOk) throw new Error("offline");
+      return { url: brain.baseUrl, info: { status: "ok", brain_id: "b1", wan: "online" } };
+    };
+    api.handleWsEvent({ type: "play_media", media_id: "movie:7" });
+    await flush();
+    api.diagnoseAndHandlePlaybackError({ code: 2, pos: 400, playbackId: "pb-1", streamRoute: "brain_online" });
+    await flush();
+    brain.playStream = (req) => {
+      playReqs.push(req);
+      return new Promise((r) => { resolvePendingPlay = r; });
+    };
+    healthOk = true;
+    timers.find((x) => !x.cleared).fn();
+    await flush();
+    assert.equal(playReqs.length, 2);
+    // Concurrent wake event during in-flight /streams/play must be ignored.
+    api.runRecoveryCheck(api.state.recoveryHold);
+    await flush();
+    assert.equal(playReqs.length, 2, "single-flight resuming flag prevented duplicate playStream");
+    resolvePendingPlay({ direct_url: "http://192.168.1.50:7420/stream.mkv", playback_id: "pb-2", stream_route: "brain_online" });
+    await flush();
+  }
 });

@@ -701,6 +701,7 @@
       sinceMs: sinceMs,
       delayMs: existing ? Math.min(5000, Math.max(2000, existing.delayMs || 2000)) : 2000,
       probeInFlight: false,
+      resuming: false,
       paused: !!(existing && existing.paused),
       expired: false,
       timer: 0
@@ -747,7 +748,7 @@
   }
 
   function runRecoveryCheck(hold) {
-    if (!hold || state.recoveryHold !== hold || hold.probeInFlight || hold.paused || hold.expired) return;
+    if (!hold || state.recoveryHold !== hold || hold.probeInFlight || hold.resuming || hold.paused || hold.expired) return;
     if (hold.gen !== state.playGen || !state.brain || hold.viewer !== state.brain.viewer ||
         (state.player && state.player.yielded)) {
       clearRecoveryHold();
@@ -766,7 +767,7 @@
     hold.probeInFlight = true;
     state.brain.probeHealth(state.brain.baseUrl, 2500, true).then(function (res) {
       hold.probeInFlight = false;
-      if (state.recoveryHold !== hold || hold.paused || hold.expired) return;
+      if (state.recoveryHold !== hold || hold.resuming || hold.paused || hold.expired) return;
       if (hold.gen !== state.playGen || !state.brain || hold.viewer !== state.brain.viewer ||
           (state.player && state.player.yielded)) {
         clearRecoveryHold();
@@ -784,8 +785,9 @@
         scheduleRecoveryCheck(hold);
         return;
       }
-      // Connectivity restored: keep hold intact until launch succeeds so failed retries
-      // never reset sinceMs, and pass expected_playback_id to honor handoff fencing.
+      // Connectivity restored: keep hold intact and single-flight (`hold.resuming`) until
+      // launch settles so wake events cannot double-mint playback IDs and failed retries keep sinceMs.
+      hold.resuming = true;
       var resumeOpts = {};
       var keys = Object.keys(hold.launchOpts);
       for (var i = 0; i < keys.length; i++) resumeOpts[keys[i]] = hold.launchOpts[keys[i]];
@@ -799,7 +801,7 @@
       launchStreamCandidate(resumeOpts);
     }, function () {
       hold.probeInFlight = false;
-      if (state.recoveryHold !== hold || hold.paused || hold.expired) return;
+      if (state.recoveryHold !== hold || hold.resuming || hold.paused || hold.expired) return;
       if (hold.gen !== state.playGen || !state.brain || hold.viewer !== state.brain.viewer) {
         clearRecoveryHold();
         return;
@@ -867,7 +869,8 @@
         showToast(settleFailedPlay(state.player, null));
       }
     }, function () {
-      if (errGen !== state.playGen || !state.brain || errViewer !== state.brain.viewer) return;
+      if (errGen !== state.playGen || !state.brain || errViewer !== state.brain.viewer ||
+          (state.player && state.player.yielded)) return;
       enterRecoveryHold(state.lanUp === false ? "A" : "B", info);
     });
     return true;
@@ -2271,8 +2274,14 @@
     function stillWanted() {
       if (opts.isRecovery) {
         var activeHold = opts.recoveryHold;
-        if (activeHold && (state.recoveryHold !== activeHold || activeHold.paused || activeHold.expired)) {
-          return false;
+        if (activeHold) {
+          if (state.recoveryHold !== activeHold || activeHold.paused || activeHold.expired) {
+            return false;
+          }
+          if (Date.now() - activeHold.sinceMs >= 600000) {
+            expireRecoveryHold(activeHold);
+            return false;
+          }
         }
         return gen === state.playGen && viewer === brain.viewer && !(state.player && state.player.yielded);
       }
@@ -2307,9 +2316,20 @@
     }
     if (opts.startSecs != null) req.start_secs = opts.startSecs;
     if (opts.expectedPlaybackId) req.expected_playback_id = opts.expectedPlaybackId;
-    state.lastLaunchOpts = opts;
+    // Store reusable base launch options without transient recovery fields so later
+    // retries never inherit a stale recoveryHold or chain of old holds.
+    var savedOpts = {};
+    var oKeys = Object.keys(opts);
+    for (var oi = 0; oi < oKeys.length; oi++) {
+      var ok = oKeys[oi];
+      if (ok !== "recoveryHold" && ok !== "sinceMs" && ok !== "isRecovery" && ok !== "expectedPlaybackId") {
+        savedOpts[ok] = opts[ok];
+      }
+    }
+    state.lastLaunchOpts = savedOpts;
     return brain.playStream(req)
       .then(function (reply) {
+        if (opts.recoveryHold) opts.recoveryHold.resuming = false;
         // Stale or cancelled play: release minted lease immediately and abort
         if (!stillWanted()) {
           if (reply && reply.lease_id) brain.releaseStream(reply.lease_id, false, viewer);
@@ -2319,11 +2339,13 @@
         var url = (reply && (reply.lan_stream_url || reply.url || reply.direct_url || reply.stream_url)) ||
           opts.directUrl || (cand && cand.direct_url);
         if (cand && cand.season_pin && (!url || !confirmsPrint(cand, req, reply))) {
+          if (opts.recoveryHold && state.recoveryHold === opts.recoveryHold) clearRecoveryHold();
           if (reply && reply.lease_id) brain.releaseStream(reply.lease_id);
           failPinnedEpisode();
           return;
         }
         if (!url) {
+          if (opts.recoveryHold && state.recoveryHold === opts.recoveryHold) clearRecoveryHold();
           if (reply && reply.lease_id) brain.releaseStream(reply.lease_id);
           failStreamCandidate(cand, null, opts.startSecs || 0);
           return;
@@ -2351,7 +2373,7 @@
           isFallback: !!opts.isFallback
         }).then(function () {
           if (gen !== state.playGen || viewer !== brain.viewer) return;
-          if (opts.isRecovery) clearRecoveryHold();
+          clearRecoveryHold();
           state.automaticGen = null;
           loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, playbackId, opts.partId);
           pushWsDeviceState();
@@ -2362,6 +2384,7 @@
         });
       })
       .catch(function (err) {
+        if (opts.recoveryHold) opts.recoveryHold.resuming = false;
         if (!stillWanted()) return;
         if (err && err.code === "SUPERSEDED") {
           clearRecoveryHold();
@@ -2373,6 +2396,7 @@
         // A settings change can invalidate even a learning-only offer.
         // Never spend a grab on a different source from that stale list.
         if (err && err.code === "PIN_CONFLICT") {
+          clearRecoveryHold();
           state.fallbackQueue = [];
           state.resolvedSources = null;
           settleFailedPlay(state.player, null);
@@ -2388,6 +2412,7 @@
           });
           return;
         }
+        if (opts.recoveryHold && state.recoveryHold === opts.recoveryHold) clearRecoveryHold();
         if (cand && cand.season_pin) {
           failPinnedEpisode();
           return;
@@ -5060,7 +5085,9 @@
       if (kc === 19) {
         ev.preventDefault();
         if (rep) return;
-        if (state.player && state.player.active) state.player.pause();
+        if (state.player && state.player.active) {
+          if (!pauseRecoveryHold()) state.player.pause();
+        }
         else state.core.dpad(DA.play_pause, false);
         requestFrame();
         return;
@@ -5294,7 +5321,7 @@
         if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
         if (state.lowRateTimer) { clearTimeout(state.lowRateTimer); state.lowRateTimer = 0; }
         if (state.player && state.player.active) {
-          state.player.pause();
+          if (!pauseRecoveryHold()) state.player.pause();
           state.player._reportProgress(false, false, true);
         }
         stopDetailTrailer();

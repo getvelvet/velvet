@@ -1623,9 +1623,9 @@ class VelvetBrainClient(
                 }.onFailure { err ->
                     if (canQueue && err !is BrainHttpFailure) {
                         val existing = queuedFinalProgress
-                        val isNewer = existing == null ||
-                            existing.playbackId != playbackId ||
-                            eventSeq >= existing.eventSeq
+                        // eventSeq is process-wide monotonic, so an older failed heartbeat from
+                        // a previous playback can never overwrite a newer stop report.
+                        val isNewer = existing == null || eventSeq >= existing.eventSeq
                         if (isNewer) {
                             queuedFinalProgress = QueuedProgress(
                                 viewer = currentViewer!!,
