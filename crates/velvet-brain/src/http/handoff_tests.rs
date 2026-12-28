@@ -449,6 +449,7 @@ async fn lan_play(state: &Arc<BrainState>, device: &str, media: &str) -> String 
             claimed_device: Some(device),
             attempt_id: None,
             source: None,
+            expected_playback_id: None,
         },
     )
     .await

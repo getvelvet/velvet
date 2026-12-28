@@ -750,12 +750,24 @@ async fn run_controller(
                                         break;
                                     }
                                     UpstreamFault::ServiceUnavailable { .. }
+                                    | UpstreamFault::Dns
                                     | UpstreamFault::Timeout
                                     | UpstreamFault::Connect
                                     | UpstreamFault::BodyIo
                                     | UpstreamFault::UnexpectedStatus(_)
                                     | UpstreamFault::Refused
                                     | UpstreamFault::TruncatedBody => {
+                                        if !lane.spec.allow_private()
+                                            && matches!(
+                                                fault,
+                                                UpstreamFault::Dns
+                                                    | UpstreamFault::Connect
+                                                    | UpstreamFault::Timeout
+                                            )
+                                            && let Some(wan) = service.wan()
+                                        {
+                                            wan.suspect();
+                                        }
                                         let retry_after = match fault {
                                             UpstreamFault::ServiceUnavailable { retry_after_secs } => {
                                                 cancel_speculative(&mut active_meta, cur_frontier_idx, &mut hedge_in_flight);
@@ -774,8 +786,12 @@ async fn run_controller(
                                         if let Some(exhausted) = slot.retry_transient(attempt, now, retry_after, is_frontier_slot) {
                                             metrics.retries.fetch_add(1, Ordering::Relaxed);
                                             if exhausted && is_frontier_slot {
-                                                lane.trip_fallback(FallbackReason::RetryBudgetExhausted);
-                                                metrics.single_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                                let wan_offline = !lane.spec.allow_private()
+                                                    && service.wan().is_some_and(|w| w.is_offline());
+                                                if !wan_offline {
+                                                    lane.trip_fallback(FallbackReason::RetryBudgetExhausted);
+                                                    metrics.single_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                                }
                                                 generation.fail_generation(fault);
                                                 break;
                                             }
@@ -962,8 +978,29 @@ fn spawn_worker(
         };
 
         let mut resp = match fetch_res {
-            Ok(r) => r,
+            Ok(r) => {
+                if !lane.spec.allow_private()
+                    && let Some(wan) = service.wan()
+                {
+                    wan.note_ok();
+                }
+                r
+            }
             Err(fault) => {
+                if !lane.spec.allow_private()
+                    && matches!(
+                        fault,
+                        UpstreamFault::RateLimited { .. }
+                            | UpstreamFault::ServiceUnavailable { .. }
+                            | UpstreamFault::UpstreamGone(_)
+                            | UpstreamFault::RangeNotSatisfiable
+                            | UpstreamFault::NonPartialResponse
+                            | UpstreamFault::UnexpectedStatus(_)
+                    )
+                    && let Some(wan) = service.wan()
+                {
+                    wan.note_ok();
+                }
                 return WorkerOutcome::Fault {
                     slot,
                     attempt,

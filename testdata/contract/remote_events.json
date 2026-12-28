@@ -157,5 +157,9 @@
         }
       }
     ]
+  },
+  {
+    "type": "brain_connectivity",
+    "wan_online": false
   }
 ]

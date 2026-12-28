@@ -1007,6 +1007,7 @@ async fn a_relayed_stream_plays_and_seeks_from_a_brain_url() {
     let object = played.body.as_object().unwrap();
     let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
     keys.sort();
+    assert_eq!(played.body["stream_route"], "brain_online");
     assert_eq!(
         keys,
         [
@@ -1015,7 +1016,8 @@ async fn a_relayed_stream_plays_and_seeks_from_a_brain_url() {
             "headers",
             "lease_id",
             "playback_id",
-            "size_bytes"
+            "size_bytes",
+            "stream_route"
         ],
         "no LAN stream URL, no hash, nothing else"
     );

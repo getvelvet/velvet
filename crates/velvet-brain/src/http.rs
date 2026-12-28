@@ -682,6 +682,30 @@ async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
         // Public route: a count only, never addon names, hosts, or URLs.
         "custom_addon_count": state.plugins.active_addon_count(),
         "ranker": velvet_ranker::kernel_engine_name(),
+        "wan": state.wan.state().as_str(),
+    }))
+}
+
+fn brain_no_internet_error() -> ApiError {
+    coded_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "BRAIN_NO_INTERNET",
+        "Velvet Brain has no internet.",
+        Some("Check your router."),
+    )
+    .with_fields(json!({ "retry_after": 5 }))
+}
+
+fn playhead_superseded_error(owner_name: Option<String>) -> ApiError {
+    coded_error(
+        StatusCode::CONFLICT,
+        "SUPERSEDED",
+        "Playback moved to another device.",
+        None,
+    )
+    .with_fields(json!({
+        "reason": "superseded",
+        "owner_name": owner_name,
     }))
 }
 
@@ -1932,7 +1956,16 @@ async fn resolve_stream(
                 )
                 .await
             {
-                Ok(resp) => Ok(Json(resp).into_response()),
+                Ok(resp) => {
+                    if !prefetch
+                        && resp.candidates.is_empty()
+                        && state.wan.is_offline()
+                        && state.wan.recheck_offline().await
+                    {
+                        return Err(brain_no_internet_error());
+                    }
+                    Ok(Json(resp).into_response())
+                }
                 Err(err) if err.is::<crate::preflight::oracle::SpeculativeDebridDenied>() => {
                     Ok(StatusCode::NO_CONTENT.into_response())
                 }
@@ -2257,6 +2290,11 @@ struct StreamPlayRequest {
     /// Optional known Cluster byte offset for a mid-movie resume (from the client's cached SeekIndex).
     #[serde(default)]
     resume_byte_offset: Option<u64>,
+    /// Optional previous `playback_id` sent by an auto-recovering TV after a
+    /// network outage so Brain refuses with 409 `SUPERSEDED` instead of stealing
+    /// the playhead if another screen took over in the meantime.
+    #[serde(default)]
+    expected_playback_id: Option<String>,
 }
 
 /// Media kind implied by a media id (`movie:`, `anime:`, `al:`, `work:`, `series:`/`tv:`).
@@ -2858,6 +2896,31 @@ async fn play_stream(
                     .and_then(|u| u16::try_from(u).ok())
             });
             let claimed = request.device_id.clone();
+            let expected_playback_id = request.expected_playback_id.clone();
+            if let Some(expected) = expected_playback_id.as_deref() {
+                match crate::playhead::check_recovery_playhead(
+                    &state,
+                    &principal,
+                    media_id.as_deref(),
+                    season,
+                    episode,
+                    claimed.as_deref(),
+                    Some(expected),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(crate::playhead::AfterPlayError::Superseded { owner_name }) => {
+                        return Err(playhead_superseded_error(owner_name));
+                    }
+                    Err(crate::playhead::AfterPlayError::Db(_)) => {
+                        return Err(api_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "unable to verify playback ownership",
+                        ));
+                    }
+                }
+            }
             let outcome =
                 play_stream_inner(state.clone(), access, connect, headers, &principal, request)
                     .await?;
@@ -2880,7 +2943,27 @@ async fn play_stream(
                     crate::watch::SourceOrigin::Http { .. }
                     | crate::watch::SourceOrigin::Addon { .. } => None,
                 });
-            let playback_id = crate::playhead::after_play(
+            let stream_route = match outcome.source.as_ref().map(|s| &s.origin) {
+                Some(crate::watch::SourceOrigin::Local(_))
+                | Some(crate::watch::SourceOrigin::Adapter { .. }) => {
+                    velvet_proto::StreamRoute::Local
+                }
+                Some(crate::watch::SourceOrigin::Addon { .. }) => {
+                    velvet_proto::StreamRoute::BrainOnline
+                }
+                Some(crate::watch::SourceOrigin::Http { .. }) | None => {
+                    if body
+                        .get("lan_stream_url")
+                        .and_then(|v| v.as_str())
+                        .is_some()
+                    {
+                        velvet_proto::StreamRoute::BrainOnline
+                    } else {
+                        velvet_proto::StreamRoute::DirectOnline
+                    }
+                }
+            };
+            let playback_id = match crate::playhead::after_play(
                 &state,
                 &principal,
                 crate::playhead::PlayStarted {
@@ -2890,21 +2973,30 @@ async fn play_stream(
                     claimed_device: claimed.as_deref(),
                     attempt_id,
                     source: outcome.source,
+                    expected_playback_id: expected_playback_id.as_deref(),
                 },
             )
             .await
-            .map_err(|_| {
-                api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unable to register playback",
-                )
-            })?;
+            {
+                Ok(id) => id,
+                Err(crate::playhead::AfterPlayError::Superseded { owner_name }) => {
+                    return Err(playhead_superseded_error(owner_name));
+                }
+                Err(crate::playhead::AfterPlayError::Db(err)) => {
+                    tracing::warn!("playhead registration failed: {err:#}");
+                    return Err(api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unable to register playback",
+                    ));
+                }
+            };
             // A report about this playback can end the relayed play behind it, as
             // it can release a debrid lease.
             if let Some(lease) = addon_lease {
                 lease.commit(&playback_id);
             }
             body["playback_id"] = json!(playback_id);
+            body["stream_route"] = json!(stream_route);
             // Bind only the Brain-minted LAN capability, using the same identity as
             // the playhead lease (including plays without a preflight attempt).
             if let Some(url) = body.get("lan_stream_url").and_then(|v| v.as_str())
@@ -2958,6 +3050,9 @@ async fn play_stream_inner(
         .await?;
     request.season_intent = season_play::begin(&state, &request, device_id.as_deref()).await?;
     if let Some(confirm) = &request.confirm_pre_resolved {
+        if state.wan.is_offline() && state.wan.recheck_offline().await {
+            return Err(brain_no_internet_error());
+        }
         use crate::pins::{StageCaller, conflict, normalize_hash};
         let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
         let caller = StageCaller::new(&state, principal, lan, peer, device_id.as_deref())
@@ -3111,6 +3206,12 @@ async fn play_stream_inner(
             source: Some(adapter_resolved_source(&state, adapter_src)),
             addon_lease: None,
         });
+    }
+    // Online-only sources (addons, debrid, public URLs) require WAN connectivity.
+    // Local libraries and LAN adapters already returned above, so they keep playing
+    // untouched during an ISP outage.
+    if state.wan.is_offline() && state.wan.recheck_offline().await {
+        return Err(brain_no_internet_error());
     }
     // Ticketed addon streams carry only an id. The plugin host resolves
     // the link to a public file or a relay held for this play.
@@ -4469,6 +4570,13 @@ async fn playback_outcome(
             ));
         }
     };
+    if kind != velvet_db::PlaybackOutcomeKind::Ok && state.wan.is_offline() {
+        return Ok(Json(json!({
+            "ok": true,
+            "recorded": false,
+            "reason": "wan_offline",
+        })));
+    }
     if kind == velvet_db::PlaybackOutcomeKind::DecoderError
         && let Some(key) = adapter.as_ref()
     {
@@ -10062,6 +10170,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(ghost_dir);
     }
 
+    #[tokio::test]
+    async fn recovery_play_returns_409_superseded_when_another_device_took_over() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = false).await;
+        let client = reqwest::Client::new();
+
+        let (tv_conn, _tv_rx) = state.hub.connect().unwrap();
+        assert!(
+            state
+                .hub
+                .register_device(tv_conn, DeviceProfile::fire_tv_aftdct31("tv-a"))
+        );
+
+        let phone_principal = crate::playhead::Principal {
+            id: "phone:iphone".into(),
+            tv: None,
+            peer: Some("127.0.0.1".parse().unwrap()),
+            name: "iPhone".into(),
+        };
+        let _phone_pid = crate::playhead::after_play(
+            &state,
+            &phone_principal,
+            crate::playhead::PlayStarted {
+                media_id: Some("movie:13398"),
+                season: None,
+                episode: None,
+                claimed_device: None,
+                attempt_id: None,
+                source: None,
+                expected_playback_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // TV tries to auto-recover its older playback_id after an outage:
+        // Brain must refuse with 409 SUPERSEDED before resolving anything.
+        let resp = client
+            .post(format!("{base}/api/v1/streams/play"))
+            .json(&json!({
+                "media_id": "movie:13398",
+                "device_id": "tv-a",
+                "expected_playback_id": "old-tv-playback-id",
+                "direct_url": "http://127.0.0.1:1/unused.mkv",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "SUPERSEDED");
+        assert_eq!(body["reason"], "superseded");
+        assert_eq!(body["owner_name"], "iPhone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wan_offline_gates_online_play_and_exposes_health_state() {
+        struct AlwaysOfflineProbe;
+        impl crate::wan::WanProbe for AlwaysOfflineProbe {
+            fn reach(
+                &self,
+                _target: &'static str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+                Box::pin(async { false })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-brain-wan-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::BrainConfig {
+            data_dir: dir.clone(),
+            require_auth: false,
+            ..Default::default()
+        };
+        let state = Arc::new(
+            BrainState::new(cfg, velvet_plugins::SecretConfig::default())
+                .await
+                .unwrap()
+                .with_wan_probe(Arc::new(AlwaysOfflineProbe)),
+        );
+        state.initialize().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = create_router(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Trigger WAN offline confirmation.
+        assert!(state.wan.confirm_offline().await);
+
+        let health: serde_json::Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["wan"], "offline");
+
+        let play_resp = client
+            .post(format!("{base}/api/v1/streams/play"))
+            .json(&json!({
+                "media_id": "movie:13398",
+                "direct_url": "https://example.invalid/video.mkv",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(play_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            play_resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let body: serde_json::Value = play_resp.json().await.unwrap();
+        assert_eq!(body["code"], "BRAIN_NO_INTERNET");
+        assert_eq!(body["retry_after"], 5);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn remote_static_rejects_symlinks_outside_root() {
@@ -11869,6 +12113,7 @@ mod tests {
                             .register_attempt_for(&hash, 0, "AFTDCT31", None),
                     ),
                     source: None,
+                    expected_playback_id: None,
                 },
             )
         };

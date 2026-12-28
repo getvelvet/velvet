@@ -55,6 +55,7 @@ pub mod tools;
 pub mod trailer;
 mod trakt_ratings;
 pub mod update_check;
+pub mod wan;
 pub mod watch;
 mod watched;
 pub mod wrestling;
@@ -248,6 +249,8 @@ pub struct BrainState {
     pub watch: Arc<watch::WatchService>,
     /// LAN stream-start accelerator: striped WAN head/Cues prefetch and LAN HTTP relay.
     pub lan_ignition: Arc<lan_ignition::LanIgnitionService>,
+    /// Event-driven WAN reachability monitor (zero idle polling).
+    pub wan: Arc<wan::WanMonitor>,
     /// Limits concurrent lazy ETC2 transcode jobs on the blocking pool
     /// ([`etc2_permits`]).
     pub(crate) etc2_semaphore: Arc<tokio::sync::Semaphore>,
@@ -700,10 +703,13 @@ impl BrainState {
             initial_port,
         );
         let remote_root = std::fs::canonicalize(&config.web_remote_dir).ok();
+        let hub = RemoteHub::default();
+        let wan = wan::WanMonitor::new(hub.clone());
         let watch = Arc::new(watch::WatchService::new(&config.data_dir)?);
-        let lan_ignition = Arc::new(lan_ignition::LanIgnitionService::with_config(
-            config.readahead.clone(),
-        )?);
+        let lan_ignition = Arc::new(
+            lan_ignition::LanIgnitionService::with_config(config.readahead.clone())?
+                .with_wan(Arc::clone(&wan)),
+        );
         // One local KV read: nothing wrestling is seeded or fetched at startup.
         let wrestling_enabled = wrestling::load_from_db(&db)
             .await
@@ -787,7 +793,8 @@ impl BrainState {
             addon_media,
             addon_sources,
             plugins,
-            hub: RemoteHub::default(),
+            hub,
+            wan,
             http,
             artwork_http,
             subtitles,
@@ -974,6 +981,26 @@ impl BrainState {
             preflight::Prober::for_local_testing(),
         ));
         self.watch.set_allow_private(true);
+        let wan = wan::WanMonitor::with_probe(self.hub.clone(), Arc::new(wan::AlwaysOnlineProbe));
+        self.wan = Arc::clone(&wan);
+        if let Ok(ign) =
+            lan_ignition::LanIgnitionService::with_config(self.config.readahead.clone())
+        {
+            self.lan_ignition = Arc::new(ign.with_wan(wan));
+        }
+        self
+    }
+
+    /// Replace the WAN reachability probe (used by deterministic outage tests).
+    #[doc(hidden)]
+    pub fn with_wan_probe(mut self, probe: Arc<dyn wan::WanProbe>) -> Self {
+        let wan = wan::WanMonitor::with_probe(self.hub.clone(), probe);
+        self.wan = Arc::clone(&wan);
+        if let Ok(ign) =
+            lan_ignition::LanIgnitionService::with_config(self.config.readahead.clone())
+        {
+            self.lan_ignition = Arc::new(ign.with_wan(wan));
+        }
         self
     }
 
@@ -1920,14 +1947,20 @@ impl BrainState {
             if let Ok(prefs) = wrestling::load(self).await {
                 self.hub.send_wrestling_prefs(connection, &prefs);
             }
-            let registered = self
-                .hub
-                .register_device_with_mode(connection, effective.clone(), mode);
+            let registered =
+                self.hub
+                    .register_device_with_mode(connection, effective.clone(), mode);
             if !registered {
                 // A slow connection can be evicted while the DB write is in flight.
                 // Count its saved profile against the device limit regardless.
                 self.hub.register_disconnected_device(effective.clone());
             } else {
+                // If Brain is currently confirmed WAN-offline, inform this newly
+                // registered TV and ensure the backed-off recovery loop is active.
+                if self.wan.is_offline() {
+                    self.hub.send_wan_connectivity(connection, false);
+                    self.wan.ensure_recovery_loop();
+                }
                 // Prune stale offline duplicates left behind by app reinstalls with a new random ID.
                 for stale_id in self.hub.stale_offline_duplicates(&effective) {
                     if let Err(error) = self.remove_offline_device_locked(&stale_id).await {

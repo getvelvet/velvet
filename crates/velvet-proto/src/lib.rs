@@ -1015,6 +1015,24 @@ pub enum RemoteEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         viewer_id: Option<String>,
     },
+    /// Server-originated internet reachability transition. TVs use this only as
+    /// evidence when an online stream is already stalled or recovering — never
+    /// to interrupt buffered or local playback or show browse banners.
+    BrainConnectivity {
+        wan_online: bool,
+    },
+}
+
+/// Dependency class of a playable stream URL so TV clients know whether a Brain
+/// internet outage can affect playback without guessing from URL shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamRoute {
+    Local,
+    BrainOnline,
+    DirectOnline,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

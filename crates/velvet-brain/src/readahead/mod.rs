@@ -204,7 +204,10 @@ impl ValidatedUpstream {
         validate_upstream(raw, allow_private)
             .await
             .map(Self)
-            .map_err(|_| UpstreamFault::Refused)
+            .map_err(|err| match err {
+                crate::watch::proxy::UpstreamRefused::Unresolved => UpstreamFault::Dns,
+                _ => UpstreamFault::Refused,
+            })
     }
 
     pub(crate) fn url(&self) -> &reqwest::Url {
@@ -352,6 +355,7 @@ impl fmt::Debug for UpstreamSpec {
 #[serde(rename_all = "snake_case")]
 pub enum UpstreamFault {
     Refused,
+    Dns,
     Timeout,
     Connect,
     RateLimited { retry_after_secs: Option<u64> },
@@ -1409,11 +1413,21 @@ pub struct ReadAheadService {
     provider_limiters: Mutex<HashMap<String, Arc<ProviderLimiter>>>,
     metrics: Arc<ReadAheadMetrics>,
     shutdown_tx: watch::Sender<bool>,
+    wan: Option<Arc<crate::wan::WanMonitor>>,
 }
 
 impl ReadAheadService {
     pub fn new(config: ReadAheadConfig, upstream: Arc<Upstream>) -> Self {
         Self::with_transport(config, Arc::new(ReqwestRangeTransport::new(upstream)))
+    }
+
+    pub fn with_wan(mut self, wan: Arc<crate::wan::WanMonitor>) -> Self {
+        self.wan = Some(wan);
+        self
+    }
+
+    pub fn wan(&self) -> Option<&Arc<crate::wan::WanMonitor>> {
+        self.wan.as_ref()
     }
 
     pub fn with_transport(config: ReadAheadConfig, transport: Arc<dyn RangeTransport>) -> Self {
@@ -1436,6 +1450,7 @@ impl ReadAheadService {
             provider_limiters: Mutex::new(HashMap::new()),
             metrics: Arc::new(ReadAheadMetrics::default()),
             shutdown_tx,
+            wan: None,
         }
     }
 

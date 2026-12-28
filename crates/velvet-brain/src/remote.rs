@@ -307,7 +307,10 @@ impl RemoteHub {
         self.connect_inner(true)
     }
 
-    fn connect_inner(&self, has_socket: bool) -> Option<(Uuid, mpsc::Receiver<String>, Arc<ConnCtl>)> {
+    fn connect_inner(
+        &self,
+        has_socket: bool,
+    ) -> Option<(Uuid, mpsc::Receiver<String>, Arc<ConnCtl>)> {
         let (tx, rx) = mpsc::channel(CONNECTION_QUEUE);
         let id = Uuid::new_v4();
         let ctl = Arc::new(ConnCtl::new(has_socket));
@@ -336,6 +339,31 @@ impl RemoteHub {
             .unwrap_or_else(|e| e.into_inner())
             .connections
             .len()
+    }
+
+    /// Number of currently connected registered TV sockets.
+    pub(crate) fn registered_tv_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connections
+            .values()
+            .filter(|c| c.device_id.is_some())
+            .count()
+    }
+
+    /// Notify registered TVs of a Brain WAN connectivity transition.
+    pub(crate) fn broadcast_wan_connectivity(&self, wan_online: bool) {
+        if let Ok(message) = serde_json::to_string(&RemoteEvent::BrainConnectivity { wan_online }) {
+            self.broadcast_where(message, |c| c.device_id.is_some());
+        }
+    }
+
+    /// Send the current WAN state to one newly registered TV socket.
+    pub(crate) fn send_wan_connectivity(&self, connection_id: Uuid, wan_online: bool) {
+        if let Ok(message) = serde_json::to_string(&RemoteEvent::BrainConnectivity { wan_online }) {
+            self.send_to_connection(connection_id, message);
+        }
     }
 
     pub fn sever_rx(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -496,6 +524,7 @@ impl RemoteHub {
             }
             RemoteEvent::HistoryRemoved { .. } => {}
             RemoteEvent::SavedChanged { .. } => {}
+            RemoteEvent::BrainConnectivity { .. } => {}
             targeted => {
                 if let Some(target) = target_device_id(&targeted) {
                     self.send_to_device(target, &targeted);
@@ -550,7 +579,7 @@ impl RemoteHub {
         let mut inbound_rx = ctl.subscribe_inbound();
         let mut end_rx = ctl.subscribe_end();
         ctl.trigger_probe();
-        match tokio::time::timeout(timeout, async {
+        tokio::time::timeout(timeout, async {
             tokio::select! {
                 changed = inbound_rx.changed() => {
                     // Any inbound frame (Pong/Text/etc.) proves the incumbent is live;
@@ -564,10 +593,7 @@ impl RemoteHub {
             }
         })
         .await
-        {
-            Ok(silent_or_dead) => silent_or_dead,
-            Err(_) => true,
-        }
+        .unwrap_or(true)
     }
 
     pub(crate) fn can_add_device(&self, device_id: &str) -> bool {
@@ -2134,11 +2160,7 @@ mod tests {
         while old_rx.try_recv().is_ok() {}
         while new_rx.try_recv().is_ok() {}
 
-        assert!(hub.register_device_with_mode(
-            new_conn,
-            profile,
-            DeviceReplaceMode::ReplaceAny,
-        ));
+        assert!(hub.register_device_with_mode(new_conn, profile, DeviceReplaceMode::ReplaceAny,));
         assert_eq!(old_ctl.end_reason(), Some(WsEnd::Replaced));
         assert_eq!(new_ctl.end_reason(), None);
 

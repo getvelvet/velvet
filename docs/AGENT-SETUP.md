@@ -827,6 +827,7 @@ healthy manifest into a failed probe.
 | --- | --- | --- |
 | 409 | `ADDON_NOT_READY` | Wait for preparation or pick a different source. |
 | 409 | `ADDON_P2P_REFUSED` | Choose a Usenet or debrid result. Leave the host's torrent policy alone. |
+| 409 | `SUPERSEDED` | Another screen took over playback during recovery; yield instead of retrying. |
 | 410 | `PLAYBACK_EXPIRED` | Resolve the title again. |
 | 429 | `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED` | Wait a few minutes. Avoid retry loops. |
 | 502 | `ADDON_ACCOUNT` | Have the user check their account in the addon. |
@@ -834,6 +835,7 @@ healthy manifest into a failed probe.
 | 502 | `ADDON_STREAM_UNSUPPORTED` | Choose a seekable video. Check for a proxy stripping byte ranges. |
 | 502 | `ADDON_SOURCE_GONE`, `ADDON_PLAYBACK_FAILED` | Choose a different source. |
 | 503 | `ADDON_PLAYBACK_BUSY` | Let another stream finish starting. |
+| 503 | `BRAIN_NO_INTERNET` | Brain lost external internet; keep local/LAN copies playable and wait for WAN recovery. |
 
 Addon error codes (same `ApiErrorBody` as [Errors](#errors); `error` is fixed text and never echoes the
 URL):

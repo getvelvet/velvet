@@ -353,6 +353,7 @@ pub struct LanIgnitionService {
     readahead: Arc<ReadAheadService>,
     shutdown_tx: watch::Sender<bool>,
     sessions: Mutex<HashMap<String, Arc<IgnitionSession>>>,
+    wan: Option<Arc<crate::wan::WanMonitor>>,
 }
 
 impl LanIgnitionService {
@@ -394,7 +395,16 @@ impl LanIgnitionService {
             readahead,
             shutdown_tx,
             sessions: Mutex::new(HashMap::new()),
+            wan: None,
         })
+    }
+
+    pub fn with_wan(mut self, wan: Arc<crate::wan::WanMonitor>) -> Self {
+        let cfg = self.readahead.config().clone();
+        self.readahead =
+            Arc::new(ReadAheadService::new(cfg, self.upstream.clone()).with_wan(Arc::clone(&wan)));
+        self.wan = Some(wan);
+        self
     }
 
     pub fn with_enabled(enabled: bool) -> Result<Self> {
@@ -419,6 +429,7 @@ impl LanIgnitionService {
             readahead,
             shutdown_tx,
             sessions: Mutex::new(HashMap::new()),
+            wan: None,
         })
     }
 
@@ -948,9 +959,17 @@ async fn handle_head(svc: &LanIgnitionService, session: &Arc<IgnitionSession>) -
     let total = match session.known_total() {
         Some(t) => t,
         None => {
-            let Ok(url) = validate_upstream(&session.upstream_url, session.allow_private).await
-            else {
-                return private_status(StatusCode::BAD_GATEWAY);
+            let url = match validate_upstream(&session.upstream_url, session.allow_private).await {
+                Ok(url) => url,
+                Err(crate::watch::proxy::UpstreamRefused::Unresolved) if !session.allow_private => {
+                    if let Some(wan) = &svc.wan
+                        && wan.confirm_offline().await
+                    {
+                        return RelayError::BrainNoInternet.into_response();
+                    }
+                    return private_status(StatusCode::BAD_GATEWAY);
+                }
+                Err(_) => return private_status(StatusCode::BAD_GATEWAY),
             };
             let client = svc.upstream.client(session.allow_private);
             if let Some(wait) = session.lane.provider_limiter.retry_after_remaining_now() {
@@ -958,10 +977,23 @@ async fn handle_head(svc: &LanIgnitionService, session: &Arc<IgnitionSession>) -
             }
             match fetch_total_size(client, &url, session).await {
                 Some(t) => {
+                    if !session.allow_private
+                        && let Some(wan) = &svc.wan
+                    {
+                        wan.note_ok();
+                    }
                     session.record_total(t);
                     t
                 }
-                None => return private_status(StatusCode::BAD_GATEWAY),
+                None => {
+                    if !session.allow_private
+                        && let Some(wan) = &svc.wan
+                        && wan.confirm_offline().await
+                    {
+                        return RelayError::BrainNoInternet.into_response();
+                    }
+                    return private_status(StatusCode::BAD_GATEWAY);
+                }
             }
         }
     };
@@ -1354,6 +1386,7 @@ enum RelayError {
     Status(StatusCode),
     Unsatisfiable(Option<u64>),
     Throttled(Duration),
+    BrainNoInternet,
 }
 
 impl IntoResponse for RelayError {
@@ -1362,6 +1395,17 @@ impl IntoResponse for RelayError {
             Self::Status(code) => private_status(code),
             Self::Unsatisfiable(total) => unsatisfiable(total),
             Self::Throttled(wait) => retry_later(wait),
+            Self::BrainNoInternet => {
+                let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
+                let h = resp.headers_mut();
+                h.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+                h.insert(
+                    header::HeaderName::from_static("x-velvet-fault"),
+                    HeaderValue::from_static("brain_no_internet"),
+                );
+                private_headers(h);
+                resp
+            }
         }
     }
 }
@@ -1378,8 +1422,17 @@ async fn open_relay(
     let mut shutdown = svc.shutdown_tx.subscribe();
     let lane = &session.lane;
     let request = async {
-        let Ok(url) = validate_upstream(&session.upstream_url, session.allow_private).await else {
-            return Err(RelayError::Status(StatusCode::BAD_GATEWAY));
+        let url = match validate_upstream(&session.upstream_url, session.allow_private).await {
+            Ok(url) => url,
+            Err(crate::watch::proxy::UpstreamRefused::Unresolved) if !session.allow_private => {
+                if let Some(wan) = &svc.wan
+                    && wan.confirm_offline().await
+                {
+                    return Err(RelayError::BrainNoInternet);
+                }
+                return Err(RelayError::Status(StatusCode::BAD_GATEWAY));
+            }
+            Err(_) => return Err(RelayError::Status(StatusCode::BAD_GATEWAY)),
         };
         let mut req = svc.upstream.client(session.allow_private).get(url);
         for (k, v) in &session.upstream_headers {
@@ -1399,9 +1452,32 @@ async fn open_relay(
             tokio::time::sleep(wait).await;
         }
         match tokio::time::timeout(HEADER_WAIT, req.send()).await {
-            Ok(Ok(r)) => Ok(r),
-            Ok(Err(_)) => Err(RelayError::Status(StatusCode::BAD_GATEWAY)),
-            Err(_) => Err(RelayError::Status(StatusCode::GATEWAY_TIMEOUT)),
+            Ok(Ok(r)) => {
+                if !session.allow_private
+                    && let Some(wan) = &svc.wan
+                {
+                    wan.note_ok();
+                }
+                Ok(r)
+            }
+            Ok(Err(_)) => {
+                if !session.allow_private
+                    && let Some(wan) = &svc.wan
+                    && wan.confirm_offline().await
+                {
+                    return Err(RelayError::BrainNoInternet);
+                }
+                Err(RelayError::Status(StatusCode::BAD_GATEWAY))
+            }
+            Err(_) => {
+                if !session.allow_private
+                    && let Some(wan) = &svc.wan
+                    && wan.confirm_offline().await
+                {
+                    return Err(RelayError::BrainNoInternet);
+                }
+                Err(RelayError::Status(StatusCode::GATEWAY_TIMEOUT))
+            }
         }
     };
     let resp = tokio::select! {
