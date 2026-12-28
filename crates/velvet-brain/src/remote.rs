@@ -1,14 +1,110 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Notify, mpsc, watch};
 use uuid::Uuid;
 use velvet_proto::{
     ConnectedDeviceSummary, DeviceProfile, DeviceTelemetry, PlaybackBuffer, RemoteEvent,
 };
+
+/// Why a live `/ws/remote` socket ended. First reason wins so writer and reader
+/// halves agree on the close frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WsEnd {
+    WriterGone,
+    PeerClosed,
+    Silent,
+    Slow,
+    Replaced,
+    NotOwner,
+    Unavailable,
+}
+
+impl WsEnd {
+    pub(crate) fn close_frame_parts(self) -> Option<(u16, &'static str)> {
+        match self {
+            Self::Unavailable => Some((1013, "device_unavailable")),
+            Self::Slow => Some((1013, "slow_client")),
+            Self::NotOwner => Some((1008, "not_device_owner")),
+            Self::Replaced => Some((4001, "replaced_by_reconnect")),
+            Self::WriterGone | Self::PeerClosed | Self::Silent => None,
+        }
+    }
+}
+
+/// Per-connection coordination shared between [`RemoteHub`] and `remote_socket`.
+pub(crate) struct ConnCtl {
+    end: watch::Sender<Option<WsEnd>>,
+    inbound: watch::Sender<u64>,
+    probe: Notify,
+    has_socket: bool,
+}
+
+impl ConnCtl {
+    pub(crate) fn new(has_socket: bool) -> Self {
+        Self {
+            end: watch::channel(None).0,
+            inbound: watch::channel(0).0,
+            probe: Notify::new(),
+            has_socket,
+        }
+    }
+
+    pub(crate) fn request_end(&self, reason: WsEnd) {
+        self.end.send_if_modified(|cur| {
+            if cur.is_none() {
+                *cur = Some(reason);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(crate) fn end_reason(&self) -> Option<WsEnd> {
+        *self.end.borrow()
+    }
+
+    pub(crate) fn subscribe_end(&self) -> watch::Receiver<Option<WsEnd>> {
+        self.end.subscribe()
+    }
+
+    pub(crate) fn note_inbound(&self) {
+        self.inbound.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_inbound(&self) -> watch::Receiver<u64> {
+        self.inbound.subscribe()
+    }
+
+    pub(crate) fn trigger_probe(&self) {
+        self.probe.notify_one();
+    }
+
+    pub(crate) async fn notified_probe(&self) {
+        self.probe.notified().await;
+    }
+
+    pub(crate) fn has_socket(&self) -> bool {
+        self.has_socket
+    }
+}
+
+/// Ownership replacement policy when claiming a `device_id` on `/ws/remote`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeviceReplaceMode {
+    /// Never displace a live owner (default).
+    Exclusive,
+    /// Authenticated device-bound TV token proved ownership of this exact ID:
+    /// atomically replace any existing connection.
+    ReplaceAny,
+    /// Open-LAN recovery after proving a specific incumbent connection is silent:
+    /// atomically replace only if the current owner is still that exact UUID.
+    ReplaceOwner(Uuid),
+}
 
 /// Per-connection outbound queue depth; a client that falls this far behind
 /// is evicted instead of growing memory without bound.
@@ -76,6 +172,7 @@ struct HubInner {
 struct ConnectionEntry {
     tx: mpsc::Sender<String>,
     device_id: Option<String>,
+    ctl: Arc<ConnCtl>,
 }
 
 #[derive(Clone)]
@@ -202,8 +299,18 @@ pub(crate) fn audience_expired(
 impl RemoteHub {
     /// Register a new client, or `None` when [`MAX_CONNECTIONS`] are open.
     pub fn connect(&self) -> Option<(Uuid, mpsc::Receiver<String>)> {
+        self.connect_inner(false).map(|(id, rx, _)| (id, rx))
+    }
+
+    /// Register a real `/ws/remote` socket with per-connection lifecycle and probe control.
+    pub(crate) fn connect_socket(&self) -> Option<(Uuid, mpsc::Receiver<String>, Arc<ConnCtl>)> {
+        self.connect_inner(true)
+    }
+
+    fn connect_inner(&self, has_socket: bool) -> Option<(Uuid, mpsc::Receiver<String>, Arc<ConnCtl>)> {
         let (tx, rx) = mpsc::channel(CONNECTION_QUEUE);
         let id = Uuid::new_v4();
+        let ctl = Arc::new(ConnCtl::new(has_socket));
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.connections.len() >= MAX_CONNECTIONS {
@@ -214,12 +321,13 @@ impl RemoteHub {
                 ConnectionEntry {
                     tx,
                     device_id: None,
+                    ctl: Arc::clone(&ctl),
                 },
             );
         }
         let snapshot = self.device_list_message();
         self.send_to_connection(id, snapshot);
-        Some((id, rx))
+        Some((id, rx, ctl))
     }
 
     pub fn connection_count(&self) -> usize {
@@ -398,10 +506,68 @@ impl RemoteHub {
     }
 
     pub fn can_claim_device(&self, connection_id: Uuid, device_id: &str) -> bool {
+        self.can_claim_device_with_mode(connection_id, device_id, DeviceReplaceMode::Exclusive)
+    }
+
+    pub(crate) fn can_claim_device_with_mode(
+        &self,
+        connection_id: Uuid,
+        device_id: &str,
+        mode: DeviceReplaceMode,
+    ) -> bool {
         self.inner
             .lock()
-            .unwrap()
-            .can_claim_device(connection_id, device_id)
+            .unwrap_or_else(|e| e.into_inner())
+            .can_claim_device_with_mode(connection_id, device_id, mode)
+    }
+
+    /// Snapshot the current owning connection of `device_id`, if any.
+    pub(crate) fn device_owner(&self, device_id: &str) -> Option<(Uuid, Arc<ConnCtl>)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let owner_id = inner.devices.get(device_id)?.connection_id?;
+        let ctl = Arc::clone(&inner.connections.get(&owner_id)?.ctl);
+        Some((owner_id, ctl))
+    }
+
+    /// Challenge an incumbent Open-LAN socket with a Ping and wait up to `timeout`
+    /// for any inbound frame (including Pong). Returns `true` only if `expected_owner`
+    /// is a real socket that stayed silent or ended before the deadline.
+    pub(crate) async fn probe_owner_silent(
+        &self,
+        device_id: &str,
+        expected_owner: Uuid,
+        timeout: Duration,
+    ) -> bool {
+        let Some((owner_id, ctl)) = self.device_owner(device_id) else {
+            return false;
+        };
+        if owner_id != expected_owner || !ctl.has_socket() {
+            return false;
+        }
+        if ctl.end_reason().is_some() {
+            return true;
+        }
+        let mut inbound_rx = ctl.subscribe_inbound();
+        let mut end_rx = ctl.subscribe_end();
+        ctl.trigger_probe();
+        match tokio::time::timeout(timeout, async {
+            tokio::select! {
+                changed = inbound_rx.changed() => {
+                    // Any inbound frame (Pong/Text/etc.) proves the incumbent is live;
+                    // a closed watch channel means the socket already dropped.
+                    changed.is_err()
+                }
+                ended = end_rx.wait_for(|e| e.is_some()) => {
+                    let _ = ended;
+                    true
+                }
+            }
+        })
+        .await
+        {
+            Ok(silent_or_dead) => silent_or_dead,
+            Err(_) => true,
+        }
     }
 
     pub(crate) fn can_add_device(&self, device_id: &str) -> bool {
@@ -421,13 +587,35 @@ impl RemoteHub {
     }
 
     pub fn register_device(&self, connection_id: Uuid, profile: DeviceProfile) -> bool {
-        {
+        self.register_device_with_mode(connection_id, profile, DeviceReplaceMode::Exclusive)
+    }
+
+    /// Claim `profile.device_id` for `connection_id`, optionally atomically replacing a
+    /// stale incumbent under one lock without an offline flicker or audience reset.
+    pub(crate) fn register_device_with_mode(
+        &self,
+        connection_id: Uuid,
+        profile: DeviceProfile,
+        mode: DeviceReplaceMode,
+    ) -> bool {
+        let displaced_ctl = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !valid_device_profile(&profile)
-                || !claim_device(&mut inner, connection_id, &profile.device_id)
+                || !inner.can_claim_device_with_mode(connection_id, &profile.device_id, mode)
             {
                 return false;
             }
+            let displaced = inner
+                .devices
+                .get(&profile.device_id)
+                .and_then(|d| d.connection_id)
+                .filter(|&old| old != connection_id)
+                .and_then(|old| inner.connections.remove(&old))
+                .map(|old_entry| old_entry.ctl);
+            let connection = inner.connections.get_mut(&connection_id).unwrap();
+            connection
+                .device_id
+                .get_or_insert_with(|| profile.device_id.clone());
             let entry = upsert_profile(&mut inner, profile);
             if entry.connection_id != Some(connection_id) {
                 entry.reported_at = None;
@@ -438,6 +626,10 @@ impl RemoteHub {
             entry.summary.online = true;
             entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
             entry.connection_id = Some(connection_id);
+            displaced
+        };
+        if let Some(old_ctl) = displaced_ctl {
+            old_ctl.request_end(WsEnd::Replaced);
         }
         self.broadcast_device_list();
         true
@@ -906,10 +1098,20 @@ impl RemoteHub {
         }
     }
 
-    /// Drop a client whose queue is full. Dropping its sender ends the
-    /// socket's writer task, which closes the WebSocket.
+    /// Drop a client whose queue is full. Signals its socket control so both
+    /// writer and reader halves close promptly rather than lingering open.
     fn evict(&self, connection_id: Uuid) {
         tracing::warn!(%connection_id, "evicting slow remote client (outbound queue full)");
+        let ctl = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connections
+            .get(&connection_id)
+            .map(|c| Arc::clone(&c.ctl));
+        if let Some(ctl) = ctl {
+            ctl.request_end(WsEnd::Slow);
+        }
         self.disconnect(connection_id);
     }
 
@@ -1128,7 +1330,12 @@ impl HubInner {
         self.devices.len() < MAX_DEVICES || self.devices.contains_key(device_id)
     }
 
-    fn can_claim_device(&self, connection_id: Uuid, device_id: &str) -> bool {
+    fn can_claim_device_with_mode(
+        &self,
+        connection_id: Uuid,
+        device_id: &str,
+        mode: DeviceReplaceMode,
+    ) -> bool {
         valid_device_field(device_id)
             && self.can_add_device(device_id)
             && self
@@ -1144,19 +1351,14 @@ impl HubInner {
                 .devices
                 .get(device_id)
                 .and_then(|device| device.connection_id)
-                .is_none_or(|owner| owner == connection_id)
+                .is_none_or(|owner| match mode {
+                    DeviceReplaceMode::Exclusive => owner == connection_id,
+                    DeviceReplaceMode::ReplaceAny => true,
+                    DeviceReplaceMode::ReplaceOwner(expected) => {
+                        owner == connection_id || owner == expected
+                    }
+                })
     }
-}
-
-fn claim_device(inner: &mut HubInner, connection_id: Uuid, device_id: &str) -> bool {
-    if !inner.can_claim_device(connection_id, device_id) {
-        return false;
-    }
-    let connection = inner.connections.get_mut(&connection_id).unwrap();
-    connection
-        .device_id
-        .get_or_insert_with(|| device_id.to_owned());
-    true
 }
 
 fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEntry {
@@ -1908,5 +2110,104 @@ mod tests {
         );
         assert!(tv_rx.try_recv().is_err());
         assert!(phone_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn atomic_replacement_keeps_online_preserves_audience_and_ignores_late_old_disconnect() {
+        let hub = RemoteHub::default();
+        let (old_conn, mut old_rx, old_ctl) = hub.connect_socket().unwrap();
+        let (new_conn, mut new_rx, new_ctl) = hub.connect_socket().unwrap();
+        let (observer, mut obs_rx) = hub.connect().unwrap();
+        let _ = observer;
+
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-r");
+        assert!(hub.register_device(old_conn, profile.clone()));
+        assert!(hub.set_audience(
+            "tv-r",
+            velvet_proto::Audience {
+                kind: velvet_proto::AudienceKind::Guest,
+                name: None,
+                profile_id: None,
+            },
+        ));
+        while obs_rx.try_recv().is_ok() {}
+        while old_rx.try_recv().is_ok() {}
+        while new_rx.try_recv().is_ok() {}
+
+        assert!(hub.register_device_with_mode(
+            new_conn,
+            profile,
+            DeviceReplaceMode::ReplaceAny,
+        ));
+        assert_eq!(old_ctl.end_reason(), Some(WsEnd::Replaced));
+        assert_eq!(new_ctl.end_reason(), None);
+
+        // Observer sees a single update with the TV still online and Guest audience preserved.
+        let update = obs_rx.try_recv().unwrap();
+        assert!(update.contains("\"online\":true"));
+        assert!(obs_rx.try_recv().is_err());
+        let dev = hub.device("tv-r").unwrap();
+        assert!(dev.online);
+        assert_eq!(
+            dev.audience.as_ref().map(|a| a.kind),
+            Some(velvet_proto::AudienceKind::Guest)
+        );
+
+        // Late disconnect from the old socket is a complete no-op.
+        hub.disconnect(old_conn);
+        assert!(obs_rx.try_recv().is_err());
+        let dev_after = hub.device("tv-r").unwrap();
+        assert!(dev_after.online);
+        assert_eq!(
+            dev_after.audience.as_ref().map(|a| a.kind),
+            Some(velvet_proto::AudienceKind::Guest)
+        );
+    }
+
+    #[tokio::test]
+    async fn evict_signals_slow_socket_control() {
+        let hub = RemoteHub::default();
+        let (slow_conn, _slow_rx, slow_ctl) = hub.connect_socket().unwrap();
+        assert!(hub.register_device(slow_conn, DeviceProfile::fire_tv_aftdct31("tv-slow")));
+        // Fill outbound queue beyond CONNECTION_QUEUE so broadcast triggers eviction.
+        for _ in 0..=CONNECTION_QUEUE {
+            hub.broadcast_history_removed("movie:1");
+        }
+        assert_eq!(slow_ctl.end_reason(), Some(WsEnd::Slow));
+        assert!(!hub.device("tv-slow").unwrap().online);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_owner_silent_distinguishes_live_silent_and_in_process() {
+        let hub = RemoteHub::default();
+        // 1. In-process owner (connect(), no real socket) stays protected.
+        let (in_proc, _rx1) = hub.connect().unwrap();
+        assert!(hub.register_device(in_proc, DeviceProfile::fire_tv_aftdct31("tv-inproc")));
+        assert!(
+            !hub.probe_owner_silent("tv-inproc", in_proc, Duration::from_secs(2))
+                .await
+        );
+
+        // 2. Socket owner that replies with inbound frame (Pong) stays protected.
+        let (live_id, _rx2, live_ctl) = hub.connect_socket().unwrap();
+        assert!(hub.register_device(live_id, DeviceProfile::fire_tv_aftdct31("tv-live")));
+        let reply_ctl = Arc::clone(&live_ctl);
+        let replier = tokio::spawn(async move {
+            reply_ctl.notified_probe().await;
+            reply_ctl.note_inbound();
+        });
+        assert!(
+            !hub.probe_owner_silent("tv-live", live_id, Duration::from_secs(2))
+                .await
+        );
+        replier.await.unwrap();
+
+        // 3. Silent half-open socket owner times out and is reported silent.
+        let (ghost_id, _rx3, _ghost_ctl) = hub.connect_socket().unwrap();
+        assert!(hub.register_device(ghost_id, DeviceProfile::fire_tv_aftdct31("tv-ghost")));
+        assert!(
+            hub.probe_owner_silent("tv-ghost", ghost_id, Duration::from_millis(2500))
+                .await
+        );
     }
 }

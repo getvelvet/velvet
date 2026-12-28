@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use axum::body::{Body, Bytes};
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use axum::extract::{
     ConnectInfo, Path as AxumPath, Query, RawQuery, Request, State, WebSocketUpgrade as WsUpgrade,
 };
@@ -132,7 +132,15 @@ fn compression() -> CompressionLayer<impl Predicate> {
 
 /// Server-side WebSocket keepalive: NAT/Wi-Fi idle timeouts never silently
 /// drop an idle remote or TV connection.
-const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
+const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+/// Drop a silent half-open WebSocket when no inbound frame (including Pong)
+/// arrives within this window while reading.
+const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+/// Maximum wait for an incumbent Open-LAN TV socket to answer a liveness Ping
+/// before a reconnecting socket may replace it.
+const WS_OWNER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+/// Cap close-frame flush so dead half-open peers cannot stall teardown.
+const WS_CLOSE_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub fn create_router(state: Arc<BrainState>) -> Router {
     let cors_state = state.clone();
@@ -5016,88 +5024,223 @@ async fn remote_socket(
     access: ClientAccess,
     lan_peer: Option<IpAddr>,
 ) {
-    let Some((connection_id, mut outgoing)) = state.hub.connect() else {
+    let Some((connection_id, mut outgoing, ctl)) = state.hub.connect_socket() else {
         return;
     };
-    // A (re)connecting Phone Remote syncs household Lights out right away;
-    // device-bound TVs receive it when they register their device.
-    if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) {
-        match crate::household::load(&state).await {
-            Ok(prefs) => state.hub.send_household_prefs(connection_id, &prefs),
-            Err(err) => {
-                tracing::debug!(error = %err, "household prefs unavailable for a new remote client")
+    let mut ws_sever = state.hub.sever_rx();
+    let run = async {
+        // A (re)connecting Phone Remote syncs household Lights out right away;
+        // device-bound TVs receive it when they register their device.
+        if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) {
+            match crate::household::load(&state).await {
+                Ok(prefs) => state.hub.send_household_prefs(connection_id, &prefs),
+                Err(err) => {
+                    tracing::debug!(error = %err, "household prefs unavailable for a new remote client")
+                }
+            }
+            if let Ok(prefs) = crate::wrestling::load(&state).await {
+                state.hub.send_wrestling_prefs(connection_id, &prefs);
+            }
+            if let Ok(prefs) = crate::reception::load_prefs(&state).await {
+                state.hub.send_reception_prefs(connection_id, &prefs);
             }
         }
-        if let Ok(prefs) = crate::wrestling::load(&state).await {
-            state.hub.send_wrestling_prefs(connection_id, &prefs);
-        }
-        if let Ok(prefs) = crate::reception::load_prefs(&state).await {
-            state.hub.send_reception_prefs(connection_id, &prefs);
-        }
-    }
-    let (mut sender, mut receiver) = socket.split();
-    let writer = tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval_at(
-            tokio::time::Instant::now() + WS_PING_INTERVAL,
-            WS_PING_INTERVAL,
-        );
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                next = outgoing.recv() => match next {
-                    Some(text) => {
-                        if sender.send(Message::Text(text.into())).await.is_err() {
+        let (mut sender, mut receiver) = socket.split();
+
+        let writer_ctl = Arc::clone(&ctl);
+        let writer = async move {
+            let mut end_rx = writer_ctl.subscribe_end();
+            let mut keepalive = tokio::time::interval_at(
+                tokio::time::Instant::now() + WS_PING_INTERVAL,
+                WS_PING_INTERVAL,
+            );
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let outbound = tokio::select! {
+                    biased;
+                    _ = end_rx.wait_for(|e| e.is_some()) => break,
+                    _ = writer_ctl.notified_probe() => {
+                        Message::Ping(Bytes::from_static(b"velvet-probe"))
+                    }
+                    next = outgoing.recv() => match next {
+                        Some(text) => Message::Text(text.into()),
+                        None => {
+                            writer_ctl.request_end(crate::remote::WsEnd::WriterGone);
                             break;
                         }
-                    }
-                    None => break,
-                },
-                _ = keepalive.tick() => {
-                    if sender.send(Message::Ping(Bytes::new())).await.is_err() {
+                    },
+                    _ = keepalive.tick() => Message::Ping(Bytes::new()),
+                };
+                tokio::select! {
+                    biased;
+                    _ = end_rx.wait_for(|e| e.is_some()) => break,
+                    res = sender.send(outbound) => if res.is_err() {
+                        writer_ctl.request_end(crate::remote::WsEnd::WriterGone);
                         break;
                     }
                 }
             }
-        }
-    });
+            if let Some((code, reason)) = writer_ctl
+                .end_reason()
+                .and_then(crate::remote::WsEnd::close_frame_parts)
+            {
+                let frame = CloseFrame {
+                    code,
+                    reason: Utf8Bytes::from_static(reason),
+                };
+                let _ = tokio::time::timeout(
+                    WS_CLOSE_FLUSH_TIMEOUT,
+                    sender.send(Message::Close(Some(frame))),
+                )
+                .await;
+            }
+        };
 
-    let mut ws_sever = state.hub.sever_rx();
-    tokio::select! {
-        _ = ws_sever.wait_for(|&cut| cut) => {}
-        _ = async {
-            while let Some(message) = receiver.next().await {
-                match message {
-                    Ok(Message::Text(text)) => {
+        let reader_ctl = Arc::clone(&ctl);
+        let reader_state = Arc::clone(&state);
+        let reader_access = access.clone();
+        let reader = async move {
+            let mut end_rx = reader_ctl.subscribe_end();
+            let mut last_inbound = tokio::time::Instant::now();
+            loop {
+                let deadline = last_inbound + WS_IDLE_TIMEOUT;
+                let frame = tokio::select! {
+                    biased;
+                    _ = end_rx.wait_for(|e| e.is_some()) => break,
+                    res = tokio::time::timeout_at(deadline, receiver.next()) => match res {
+                        Ok(Some(Ok(msg))) => msg,
+                        Ok(Some(Err(_))) | Ok(None) => {
+                            reader_ctl.request_end(crate::remote::WsEnd::PeerClosed);
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::debug!(%connection_id, "closing silent remote WebSocket");
+                            reader_ctl.request_end(crate::remote::WsEnd::Silent);
+                            break;
+                        }
+                    },
+                };
+                last_inbound = tokio::time::Instant::now();
+                reader_ctl.note_inbound();
+                match frame {
+                    Message::Text(text) => {
                         match serde_json::from_str::<RemoteEvent>(&text) {
                             Ok(RemoteEvent::RegisterDevice { profile }) => {
-                                if state
-                                    .register_device(profile, Some(connection_id), &access)
+                                let outcome = match reader_state
+                                    .register_device(
+                                        profile.clone(),
+                                        Some(connection_id),
+                                        &reader_access,
+                                    )
                                     .await
-                                    .is_err()
                                 {
-                                    tracing::warn!("could not register WebSocket device");
+                                    Ok(DeviceRegistration::Unavailable)
+                                        if matches!(reader_access, ClientAccess::OpenLan) =>
+                                    {
+                                        // Open-LAN collision: challenge the incumbent outside
+                                        // pairing/update locks so a live TV keeps ownership
+                                        // while a half-open ghost is replaced cleanly.
+                                        if let Some((owner_id, _)) =
+                                            reader_state.hub.device_owner(&profile.device_id)
+                                            && owner_id != connection_id
+                                            && reader_state
+                                                .hub
+                                                .probe_owner_silent(
+                                                    &profile.device_id,
+                                                    owner_id,
+                                                    WS_OWNER_PROBE_TIMEOUT,
+                                                )
+                                                .await
+                                        {
+                                            reader_state
+                                                .register_device_with_mode(
+                                                    profile,
+                                                    Some(connection_id),
+                                                    &reader_access,
+                                                    crate::remote::DeviceReplaceMode::ReplaceOwner(
+                                                        owner_id,
+                                                    ),
+                                                )
+                                                .await
+                                        } else {
+                                            Ok(DeviceRegistration::Unavailable)
+                                        }
+                                    }
+                                    other => other,
+                                };
+                                match outcome {
+                                    Ok(DeviceRegistration::Registered(_)) => {}
+                                    Ok(DeviceRegistration::Unavailable) => {
+                                        tracing::warn!(
+                                            %connection_id,
+                                            "rejecting WebSocket device registration (unavailable)"
+                                        );
+                                        reader_ctl.request_end(crate::remote::WsEnd::Unavailable);
+                                        break;
+                                    }
+                                    Ok(DeviceRegistration::NotOwner) => {
+                                        // Phone remotes remain usable for routing commands;
+                                        // only TV or Open-LAN impersonation closes with 1008.
+                                        if !matches!(
+                                            reader_access,
+                                            ClientAccess::Enrolled(EnrolledRole::Remote)
+                                        ) {
+                                            tracing::warn!(
+                                                %connection_id,
+                                                "rejecting unauthorized WebSocket device registration"
+                                            );
+                                            reader_ctl.request_end(crate::remote::WsEnd::NotOwner);
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "could not register WebSocket device");
+                                        reader_ctl.request_end(crate::remote::WsEnd::Unavailable);
+                                        break;
+                                    }
                                 }
                             }
                             // The hub accepts state only from the connection that registered the ID.
-                            Ok(event @ (RemoteEvent::DeviceState { .. } | RemoteEvent::DeviceList { .. } | RemoteEvent::PlaybackFailed { .. })) => {
-                                state.handle_remote_event(connection_id, event, lan_peer).await;
+                            Ok(
+                                event @ (RemoteEvent::DeviceState { .. }
+                                | RemoteEvent::DeviceList { .. }
+                                | RemoteEvent::PlaybackFailed { .. }),
+                            ) => {
+                                reader_state
+                                    .handle_remote_event(connection_id, event, lan_peer)
+                                    .await;
                             }
                             // Device-bound TV bearers may not drive other devices.
-                            Ok(event) if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) => {
-                                state.handle_remote_event(connection_id, event, lan_peer).await;
+                            Ok(event)
+                                if !matches!(
+                                    reader_access,
+                                    ClientAccess::Enrolled(EnrolledRole::Tv(_))
+                                ) =>
+                            {
+                                reader_state
+                                    .handle_remote_event(connection_id, event, lan_peer)
+                                    .await;
                             }
                             _ => {}
                         }
                     }
-                    Ok(Message::Close(_)) => break,
-                    Ok(_) => {}
-                    Err(_) => break,
+                    Message::Close(_) => {
+                        reader_ctl.request_end(crate::remote::WsEnd::PeerClosed);
+                        break;
+                    }
+                    _ => {}
                 }
             }
-        } => {}
+        };
+
+        tokio::join!(writer, reader);
+    };
+
+    tokio::select! {
+        _ = ws_sever.wait_for(|&cut| cut) => {}
+        _ = run => {}
     }
     state.hub.disconnect(connection_id);
-    writer.abort();
 }
 
 async fn remote_index(State(state): State<Arc<BrainState>>, headers: HeaderMap) -> Response {
@@ -9740,6 +9883,183 @@ mod tests {
         assert!(routed.into_text().unwrap().contains("\"type\":\"dpad\""));
         assert_ne!(state.hub.devices()[0].name, "impostor");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn enrolled_tv_reconnect_atomically_replaces_stale_socket_without_offline_flicker() {
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let enrolled: serde_json::Value = client
+            .post(format!("{base}/api/v1/pairing/exchange"))
+            .json(&json!({"code": tv_code, "role": "tv", "device_id": "tv-takeover"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tv_token = enrolled["token"].as_str().unwrap();
+
+        let ws_url = base.replacen("http", "ws", 1) + "/ws/remote";
+        let connect_tv = || {
+            let mut req = ws_url.as_str().into_client_request().unwrap();
+            req.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {tv_token}").parse().unwrap(),
+            );
+            connect_async(req)
+        };
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-takeover");
+        let reg_msg = WsMessage::Text(
+            serde_json::to_string(&RemoteEvent::RegisterDevice {
+                profile: profile.clone(),
+            })
+            .unwrap()
+            .into(),
+        );
+
+        let (mut tv_old, _) = connect_tv().await.unwrap();
+        tv_old.send(reg_msg.clone()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Text(m))) = tv_old.next().await {
+                if m.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("first TV socket never came online");
+        })
+        .await
+        .unwrap();
+
+        // Reconnect while the old socket is still open (simulating half-open blackout).
+        let (mut tv_new, _) = connect_tv().await.unwrap();
+        tv_new.send(reg_msg).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Text(m))) = tv_new.next().await {
+                if m.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("replacement TV socket never came online");
+        })
+        .await
+        .unwrap();
+
+        // Old socket must be closed with 4001 (replaced) while the device stays online.
+        let old_close = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(item) = tv_old.next().await {
+                if let Ok(WsMessage::Close(frame)) = item {
+                    return frame.map(|f| u16::from(f.code));
+                }
+            }
+            None
+        })
+        .await
+        .unwrap();
+        assert_eq!(old_close, Some(4001));
+        assert!(state.hub.device("tv-takeover").unwrap().online);
+
+        // Dropping the old socket must not flip the new socket offline.
+        drop(tv_old);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(state.hub.device("tv-takeover").unwrap().online);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn open_lan_live_owner_protected_and_silent_ghost_replaced() {
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let (base, state, dir) = test_server_with(|c| c.require_auth = false).await;
+        let ws_url = base.replacen("http", "ws", 1) + "/ws/remote";
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-open");
+        let reg_msg = WsMessage::Text(
+            serde_json::to_string(&RemoteEvent::RegisterDevice {
+                profile: profile.clone(),
+            })
+            .unwrap()
+            .into(),
+        );
+
+        // 1. Live owner that actively reads (and auto-pongs) keeps ownership; challenger gets 1013.
+        let (mut live_owner, _) = connect_async(&ws_url).await.unwrap();
+        live_owner.send(reg_msg.clone()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Text(m))) = live_owner.next().await {
+                if m.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("live owner did not register");
+        })
+        .await
+        .unwrap();
+
+        let owner_pump = tokio::spawn(async move {
+            while let Some(Ok(msg)) = live_owner.next().await {
+                if let WsMessage::Ping(payload) = msg {
+                    let _ = live_owner.send(WsMessage::Pong(payload)).await;
+                }
+            }
+        });
+
+        let (mut challenger, _) = connect_async(&ws_url).await.unwrap();
+        challenger.send(reg_msg.clone()).await.unwrap();
+        let close_code = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(item) = challenger.next().await {
+                if let Ok(WsMessage::Close(frame)) = item {
+                    return frame.map(|f| u16::from(f.code));
+                }
+            }
+            None
+        })
+        .await
+        .unwrap();
+        assert_eq!(close_code, Some(1013));
+        assert!(state.hub.device("tv-open").unwrap().online);
+        owner_pump.abort();
+
+        // 2. Silent half-open ghost (never reads / never pongs) is evicted after the probe window.
+        let (ghost_base, ghost_state, ghost_dir) =
+            test_server_with(|c| c.require_auth = false).await;
+        let ghost_ws_url = ghost_base.replacen("http", "ws", 1) + "/ws/remote";
+        let (mut ghost, _) = connect_async(&ghost_ws_url).await.unwrap();
+        ghost.send(reg_msg.clone()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Text(m))) = ghost.next().await {
+                if m.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("ghost owner did not register");
+        })
+        .await
+        .unwrap();
+
+        // Leave `ghost` unpolled so it never replies to the server's liveness Ping.
+        let (mut reconnector, _) = connect_async(&ghost_ws_url).await.unwrap();
+        reconnector.send(reg_msg).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            while let Some(Ok(WsMessage::Text(m))) = reconnector.next().await {
+                if m.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("reconnector did not take over silent ghost");
+        })
+        .await
+        .unwrap();
+        assert!(ghost_state.hub.device("tv-open").unwrap().online);
+        drop(ghost);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(ghost_dir);
     }
 
     #[cfg(unix)]

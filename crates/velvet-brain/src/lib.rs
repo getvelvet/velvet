@@ -1828,9 +1828,26 @@ impl BrainState {
         connection: Option<uuid::Uuid>,
         access: &ClientAccess,
     ) -> Result<DeviceRegistration> {
+        let mode = match (connection, access) {
+            (Some(_), ClientAccess::Enrolled(EnrolledRole::Tv(_))) => {
+                remote::DeviceReplaceMode::ReplaceAny
+            }
+            _ => remote::DeviceReplaceMode::Exclusive,
+        };
+        self.register_device_with_mode(profile, connection, access, mode)
+            .await
+    }
+
+    pub(crate) async fn register_device_with_mode(
+        &self,
+        profile: DeviceProfile,
+        connection: Option<uuid::Uuid>,
+        access: &ClientAccess,
+        mode: remote::DeviceReplaceMode,
+    ) -> Result<DeviceRegistration> {
         Ok(
             match self
-                .register_device_inner(profile, connection, access)
+                .register_device_inner(profile, connection, access, mode)
                 .await?
             {
                 Ok(Some(profile)) => DeviceRegistration::Registered(profile),
@@ -1845,6 +1862,7 @@ impl BrainState {
         profile: DeviceProfile,
         connection: Option<uuid::Uuid>,
         access: &ClientAccess,
+        mode: remote::DeviceReplaceMode,
     ) -> Result<Result<Option<DeviceProfile>, NotDeviceOwner>> {
         if !remote::valid_device_profile(&profile) {
             return Ok(Ok(None));
@@ -1864,7 +1882,7 @@ impl BrainState {
         let _update = self.device_updates.lock().await;
         let id = &profile.device_id;
         if let Some(connection) = connection {
-            if !self.hub.can_claim_device(connection, id) {
+            if !self.hub.can_claim_device_with_mode(connection, id, mode) {
                 return Ok(Ok(None));
             }
         } else if !self.hub.can_add_device(id) {
@@ -1902,7 +1920,9 @@ impl BrainState {
             if let Ok(prefs) = wrestling::load(self).await {
                 self.hub.send_wrestling_prefs(connection, &prefs);
             }
-            let registered = self.hub.register_device(connection, effective.clone());
+            let registered = self
+                .hub
+                .register_device_with_mode(connection, effective.clone(), mode);
             if !registered {
                 // A slow connection can be evicted while the DB write is in flight.
                 // Count its saved profile against the device limit regardless.
