@@ -29,6 +29,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.AudioDeviceInfoBuilder
 import org.robolectric.shadows.AudioProfileBuilder
 import org.robolectric.shadows.ShadowAudioTrack
@@ -201,6 +202,120 @@ class DeviceProfileActivityTest {
                 controller.destroy()
             }
         }
+    }
+
+    /**
+     * Publishes a display on API 34+: a 1080p mode that is active and a 4K alternative, each with
+     * its raw HDR types. [hdrAvailable] false makes `getHdrCapabilities()` return null.
+     */
+    private fun publishDisplay(
+        activeTypes: IntArray,
+        uhdTypes: IntArray,
+        userDisabled: IntArray = intArrayOf(),
+        hdrAvailable: Boolean = true,
+    ) {
+        val display = RuntimeEnvironment.getApplication()
+            .getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        val activeId = display.mode.modeId
+        val newMode = Display.Mode::class.java.getConstructor(
+            Integer.TYPE, Integer.TYPE, Integer.TYPE, java.lang.Float.TYPE,
+            FloatArray::class.java, IntArray::class.java,
+        )
+        val modes = arrayOf(
+            newMode.newInstance(activeId, 1920, 1080, 60f, floatArrayOf(), activeTypes),
+            newMode.newInstance(activeId + 1, 3840, 2160, 60f, floatArrayOf(), uhdTypes),
+        )
+        // Robolectric's public setters cannot express user-disabled types or a null capability.
+        val global = ReflectionHelpers.callStaticMethod<Any>(
+            Class.forName("android.hardware.display.DisplayManagerGlobal"), "getInstance",
+        )
+        val int = Integer.TYPE
+        val info = ReflectionHelpers.callInstanceMethod<Any>(
+            global, "getDisplayInfo", ReflectionHelpers.ClassParameter.from(int, display.displayId),
+        )
+        ReflectionHelpers.setField(info, "supportedModes", modes)
+        if (Build.VERSION.SDK_INT >= 35) ReflectionHelpers.setField(info, "appsSupportedModes", modes)
+        ReflectionHelpers.setField(info, "userDisabledHdrTypes", userDisabled)
+        val capabilities = if (hdrAvailable) {
+            Display.HdrCapabilities::class.java
+                .getConstructor(IntArray::class.java, java.lang.Float.TYPE, java.lang.Float.TYPE, java.lang.Float.TYPE)
+                .newInstance(activeTypes, 1000f, 500f, 0f)
+        } else {
+            null
+        }
+        ReflectionHelpers.setField(info, "hdrCapabilities", capabilities)
+        ReflectionHelpers.callInstanceMethod<Any?>(
+            Shadow.extract<Any>(global), "changeDisplay",
+            ReflectionHelpers.ClassParameter.from(int, display.displayId),
+            ReflectionHelpers.ClassParameter(info.javaClass, info),
+        )
+        shadowOf(Looper.getMainLooper()).idle()
+        // The probe reads these through Display, so prove the fixture reached it.
+        assertEquals(activeId, display.mode.modeId)
+        assertEquals(uhdTypes.toSet(), display.supportedModes.last().supportedHdrTypes.toSet())
+        @Suppress("DEPRECATION")
+        assertEquals(
+            if (hdrAvailable) activeTypes.toSet() - userDisabled.toSet() else null,
+            display.hdrCapabilities?.supportedHdrTypes?.toSet(),
+        )
+    }
+
+    private fun assertHdrProfile(hdr10: Boolean, dolbyVision: Boolean) {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        try {
+            val profile = controller.get().currentProfile
+            assertEquals("${profile.model} HDR10", hdr10, profile.supportsHdr10)
+            assertEquals("${profile.model} Dolby Vision", dolbyVision, profile.supportsDolbyVision)
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    private fun useGenericBoxWithDolbyVisionDecoder() {
+        ShadowBuild.setModel("Generic4K")
+        ShadowBuild.setDevice("generic")
+        RuntimeEnvironment.getApplication().getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE).edit()
+            .putString("codec_cache_fingerprint", Build.FINGERPRINT)
+            .putInt("codec_cache_mask", DeviceProfiles.encodeCodecSupport(CodecSupport(true, false, true, false)))
+            .commit()
+    }
+
+    private val hdr10Type = Display.HdrCapabilities.HDR_TYPE_HDR10
+    private val dvType = Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION
+
+    @Test
+    @Config(sdk = [34, 35])
+    fun hdrOfA4kModeCountsWhileTheUiRunsIn1080pSdr() {
+        useGenericBoxWithDolbyVisionDecoder()
+        publishDisplay(activeTypes = intArrayOf(), uhdTypes = intArrayOf(hdr10Type, dvType))
+        assertHdrProfile(hdr10 = true, dolbyVision = true)
+    }
+
+    @Test
+    @Config(sdk = [34, 35])
+    fun userDisabledDolbyVisionIsNotRestoredByAnotherMode() {
+        useGenericBoxWithDolbyVisionDecoder()
+        publishDisplay(
+            activeTypes = intArrayOf(hdr10Type, dvType),
+            uhdTypes = intArrayOf(hdr10Type, dvType),
+            userDisabled = intArrayOf(dvType),
+        )
+        assertHdrProfile(hdr10 = true, dolbyVision = false)
+    }
+
+    @Test
+    @Config(sdk = [34, 35])
+    fun missingHdrCapabilitiesAreUnknownRatherThanFilledFromRawModes() {
+        // Raw modes offer HDR10 only, so reading them would turn Dolby Vision off on sabrina.
+        ShadowBuild.setModel("Chromecast")
+        ShadowBuild.setDevice("sabrina")
+        publishDisplay(activeTypes = intArrayOf(), uhdTypes = intArrayOf(hdr10Type), hdrAvailable = false)
+        assertHdrProfile(hdr10 = true, dolbyVision = true)
+
+        // Forced SDR looks the same, so a generic box must not get HDR back from raw modes.
+        useGenericBoxWithDolbyVisionDecoder()
+        publishDisplay(activeTypes = intArrayOf(), uhdTypes = intArrayOf(hdr10Type, dvType), hdrAvailable = false)
+        assertHdrProfile(hdr10 = false, dolbyVision = false)
     }
 
     @Test

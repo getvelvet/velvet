@@ -905,7 +905,7 @@ class VelvetPlaybackController(
         listener.onPlaybackError(Mode.MEDIA, errorCodeName, failedSession, errorCode)
     }
 
-    /** Current effective Dolby Vision playback policy (tests and diagnostics). */
+    /** Whether the next item may open a Dolby Vision decoder (tests and diagnostics). */
     internal val currentAllowDolbyVision: Boolean get() = allowDolbyVision
 
     /**

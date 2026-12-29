@@ -391,10 +391,8 @@ class VelvetBrainClient(
         if (baseUrl.isNotEmpty() && baseUrl != brainUrl) {
             viewer = null
             resetProfiles = true
-            if (lastEffectiveDolbyVision != null) {
-                lastEffectiveDolbyVision = null
-                listener.onEffectiveDolbyVision(null)
-            }
+            lastEffectiveDolbyVision = null
+            listener.onEffectiveDolbyVision(null)
         }
         baseUrl = brainUrl
         synchronized(trustLock) {
@@ -1058,8 +1056,10 @@ class VelvetBrainClient(
         listener.onEffectiveDolbyVision(supported)
     }
 
-    /** Updates the active TV profile (e.g. Audio output change) and re-registers with Brain immediately. */
+    /** Updates the active TV profile (audio route or display change) and re-registers with Brain immediately. */
     fun updateProfile(next: VelvetDeviceProfile) {
+        // The same effective policy means something else against a new base, so report it again.
+        if (next.supportsDolbyVision != profile.supportsDolbyVision) lastEffectiveDolbyVision = null
         profile = next
         if (!running) return
         registerDevice()

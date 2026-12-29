@@ -3,11 +3,14 @@
 package tv.getvelvet
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.media.MediaCodecInfo.CodecCapabilities
 import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.Display
 import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
@@ -54,12 +57,15 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.MediaCodecInfoBuilder
 import org.robolectric.shadows.ShadowBuild
 import org.robolectric.shadows.ShadowMediaCodecList
+import org.robolectric.util.ReflectionHelpers
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -717,6 +723,260 @@ class DolbyVisionFallbackTest {
         }
     }
 
+    // ---- Live display changes and the player's decoder gate -------------------------------
+
+    private val hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10
+    private val dv = Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION
+
+    private fun attachDisplay(vararg hdrTypes: Int) {
+        val display = context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        shadowOf(display).setDisplayHdrCapabilities(display.displayId, 1000f, 500f, 0f, *hdrTypes)
+    }
+
+    private fun useDevice(model: String, device: String) {
+        ShadowBuild.setModel(model)
+        ShadowBuild.setDevice(device)
+        val decoders = CodecSupport(hevc = true, av1 = false, dolbyVision = true, hdr10 = false)
+        context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE).edit()
+            .putString("codec_cache_fingerprint", Build.FINGERPRINT)
+            .putInt("codec_cache_mask", DeviceProfiles.encodeCodecSupport(decoders))
+            .commit()
+    }
+
+    private fun settleHotplug() =
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MainActivity.AUDIO_ROUTE_DEBOUNCE_MS + 300))
+
+    /** Runs [test] on a started activity pointed at [brainUrl], unreachable by default. */
+    private fun withStartedActivity(
+        brainUrl: String = "http://127.0.0.1:1",
+        test: (ActivityController<MainActivity>) -> Unit,
+    ) {
+        val savedBrainUrl = MainActivity.defaultBrainUrl
+        MainActivity.defaultBrainUrl = { brainUrl }
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        try {
+            test(controller)
+        } finally {
+            controller.pause().stop().destroy()
+            MainActivity.defaultBrainUrl = savedBrainUrl
+        }
+    }
+
+    private fun awaitMain(what: String, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 15_000
+        while (!condition()) {
+            check(System.currentTimeMillis() < deadline) { "Timed out waiting for $what" }
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(20)
+        }
+    }
+
+    private fun assertDv(activity: MainActivity, registered: Boolean, player: Boolean) {
+        assertEquals("registered", registered, activity.currentProfile.supportsDolbyVision)
+        assertEquals("player", player, activity.currentPlayerDolbyVision)
+    }
+
+    @Test
+    @Config(sdk = [25, 34])
+    fun displayChangesReRegisterTheProfileLiveAndOnTheNextStart() {
+        useDevice("Chromecast", "sabrina")
+        attachDisplay()
+        val brain = FakeBrain(registerDvReply = null)
+        try {
+            withStartedActivity(brain.server.url("/").toString().trimEnd('/')) { controller ->
+                val activity = controller.get()
+                val audioOutput = activity.currentProfile.audioOutput
+                fun assertRegistered(hdr10: Boolean, dv: Boolean) {
+                    awaitMain("registration hdr10=$hdr10 dv=$dv") {
+                        brain.registerPayloads.lastOrNull()?.let {
+                            it.getBoolean("supports_hdr10") == hdr10 && it.getBoolean("supports_dolby_vision") == dv
+                        } == true
+                    }
+                    assertEquals(hdr10, activity.currentProfile.supportsHdr10)
+                    assertEquals(dv, activity.currentProfile.supportsDolbyVision)
+                    assertEquals(audioOutput, activity.currentProfile.audioOutput)
+                }
+                awaitMain("socket registration") { brain.socketRegistrations.get() == 1 }
+                assertRegistered(hdr10 = false, dv = false)
+
+                // The TV wakes after Velvet started. Nothing about audio changes.
+                attachDisplay(hdr10, dv)
+                settleHotplug()
+                assertRegistered(hdr10 = true, dv = true)
+                awaitMain("socket re-registration") { brain.socketRegistrations.get() == 2 }
+
+                // A change that leaves the profile alone registers nothing.
+                val registrations = brain.registerPayloads.size
+                attachDisplay(dv, hdr10)
+                settleHotplug()
+                assertEquals(registrations, brain.registerPayloads.size)
+
+                // Moved to an SDR TV while stopped: the first registration after it is right.
+                controller.pause().stop()
+                attachDisplay()
+                settleHotplug()
+                assertTrue("a stopped activity must not react", activity.currentProfile.supportsDolbyVision)
+                controller.start().resume()
+                assertFalse(activity.currentProfile.supportsDolbyVision)
+                awaitMain("reconnect") { brain.registerPayloads.size > registrations }
+                assertFalse(brain.registerPayloads[registrations].getBoolean("supports_dolby_vision"))
+            }
+        } finally {
+            brain.close()
+        }
+    }
+
+    @Test
+    @Config(sdk = [25, 34])
+    fun displayChangeWaitsForPlaybackToEnd() {
+        useDevice("Chromecast", "sabrina")
+        attachDisplay()
+        withStartedActivity { controller ->
+            val activity = controller.get()
+            activity.onEngineCommand(
+                """{"cmd":"play_stream","url":"http://127.0.0.1:1/video.mkv","title":"Test","badge":"4K"}""",
+            )
+            assertEquals(VelvetPlaybackController.Mode.MEDIA, activity.playbackMode)
+            attachDisplay(hdr10, dv)
+            settleHotplug()
+            assertEquals(VelvetPlaybackController.Mode.MEDIA, activity.playbackMode)
+            assertFalse("deferred while playing", activity.currentProfile.supportsDolbyVision)
+
+            activity.onEngineCommand("""{"cmd":"stop"}""")
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse("the display gets time to settle", activity.currentProfile.supportsDolbyVision)
+            settleHotplug()
+            assertTrue(activity.currentProfile.supportsHdr10)
+            assertTrue(activity.currentProfile.supportsDolbyVision)
+        }
+    }
+
+    @Test
+    fun displayListenerLivesOnlyWhileStarted() {
+        fun velvetListeners(): Int {
+            val global = ReflectionHelpers.callStaticMethod<Any>(
+                Class.forName("android.hardware.display.DisplayManagerGlobal"), "getInstance",
+            )
+            return ReflectionHelpers.getField<List<Any>>(global, "mDisplayListeners").count {
+                ReflectionHelpers.getField<Any>(it, "mListener").javaClass.name.startsWith("tv.getvelvet.")
+            }
+        }
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        assertEquals(0, velvetListeners())
+        controller.start().resume()
+        assertEquals(1, velvetListeners())
+        controller.pause().stop()
+        assertEquals(0, velvetListeners())
+        controller.start().resume()
+        assertEquals(1, velvetListeners())
+        controller.pause().stop().destroy()
+        assertEquals(0, velvetListeners())
+    }
+
+    @Test
+    fun aftmmStaysDolbyVisionOffOnADolbyVisionDisplayUnlessBrainOverrides() {
+        useDevice("AFTMM", "mantis")
+        attachDisplay(hdr10, dv)
+        withStartedActivity { controller ->
+            val activity = controller.get()
+            assertTrue(activity.currentProfile.supportsHdr10)
+            assertDv(activity, registered = false, player = false)
+            activity.onEffectiveDolbyVision(false) // Brain echoing the base
+            assertDv(activity, registered = false, player = false)
+            activity.onEffectiveDolbyVision(true)
+            assertDv(activity, registered = false, player = true)
+            activity.onEffectiveDolbyVision(false)
+            assertDv(activity, registered = false, player = false)
+        }
+    }
+
+    @Test
+    fun hdr10DisplayHidesDolbyVisionFromBrainButKeepsTheDecoderForManualProfile5() {
+        for ((model, device) in listOf("Chromecast" to "sabrina", "Generic4K" to "generic")) {
+            useDevice(model, device)
+            attachDisplay(hdr10)
+            withStartedActivity { controller ->
+                val activity = controller.get()
+                assertTrue(activity.currentProfile.supportsHdr10)
+                assertDv(activity, registered = false, player = true)
+                activity.onEffectiveDolbyVision(false) // Brain echoing the base is no override
+                assertDv(activity, registered = false, player = true)
+                assertFalse(activity.currentEffectiveDolbyVision)
+
+                attachDisplay(hdr10, dv)
+                settleHotplug()
+                assertDv(activity, registered = true, player = true)
+                activity.onEffectiveDolbyVision(false)
+                assertDv(activity, registered = true, player = false)
+            }
+        }
+    }
+
+    @Test
+    fun profileRebuiltWithoutABrainReconcilesDolbyVisionAtOnce() {
+        useDevice("Generic4K", "generic")
+        attachDisplay(hdr10, dv)
+        withStartedActivity { controller ->
+            val activity = controller.get()
+            fun rebuildFromSettings() =
+                activity.onEngineCommand("""{"cmd":"set_playback_settings","audio_output":"stereo_pcm"}""")
+            assertDv(activity, registered = true, player = true)
+
+            // No override: ranking follows the display, the player keeps its decoder.
+            attachDisplay(hdr10)
+            rebuildFromSettings()
+            assertFalse(activity.currentEffectiveDolbyVision)
+            assertDv(activity, registered = false, player = true)
+            attachDisplay(hdr10, dv)
+            rebuildFromSettings()
+            assertTrue(activity.currentEffectiveDolbyVision)
+            assertDv(activity, registered = true, player = true)
+
+            // An explicit override survives rebuilds, and the echo it turns into on an HDR10 display.
+            activity.onEffectiveDolbyVision(false)
+            attachDisplay(hdr10)
+            rebuildFromSettings()
+            assertDv(activity, registered = false, player = false)
+            activity.onEffectiveDolbyVision(false)
+            attachDisplay(hdr10, dv)
+            rebuildFromSettings()
+            assertFalse(activity.currentEffectiveDolbyVision)
+            assertDv(activity, registered = true, player = false)
+
+            // Lifting it on the Brain restores the decoder.
+            activity.onEffectiveDolbyVision(true)
+            assertTrue(activity.currentEffectiveDolbyVision)
+            assertDv(activity, registered = true, player = true)
+        }
+    }
+
+    @Test
+    fun brainOverrideHiddenByAnHdr10DisplayAppliesOnceTheDisplayTakesDolbyVision() {
+        useDevice("Generic4K", "generic")
+        attachDisplay(hdr10)
+        val brain = FakeBrain(registerDvReply = false)
+        try {
+            withStartedActivity(brain.server.url("/").toString().trimEnd('/')) { controller ->
+                val activity = controller.get()
+                val deviceId = activity.currentProfile.deviceId
+                awaitMain("socket registration") { brain.socketRegistrations.get() == 1 }
+                assertDv(activity, registered = false, player = true)
+
+                // The Brain says "off" as before, but now that contradicts what this TV registered.
+                attachDisplay(hdr10, dv)
+                settleHotplug()
+                awaitMain("re-registration") { brain.socketRegistrations.get() == 2 }
+                val socket = brain.sockets.single()
+                socket.send(deviceRegistered(deviceId, roomRev = 2))
+                socket.send(deviceList(deviceId, dv = false, roomRev = 2))
+                awaitMain("override") { !activity.currentPlayerDolbyVision }
+                assertDv(activity, registered = true, player = false)
+            }
+        } finally {
+            brain.close()
+        }
+    }
+
     // ---- Helpers --------------------------------------------------------------------------
 
     /** The standard and fast-start Matroska extractors, each given a fixed DV policy. */
@@ -760,7 +1020,10 @@ class DolbyVisionFallbackTest {
         JSONObject().put("type", "device_registered").put("device_id", deviceId).put("room_rev", roomRev).toString()
 
     /** The endpoints a TV needs to reach `/ws/remote`; tests script the socket's frames. */
-    private class FakeBrain(@Volatile var registerDvReply: Boolean) {
+    private class FakeBrain(
+        /** The effective Dolby Vision policy `/register` answers with; null echoes the TV's own. */
+        @Volatile var registerDvReply: Boolean?,
+    ) {
         private val identity = TestBrainIdentity()
         val sockets = CopyOnWriteArrayList<WebSocket>()
         val registerPayloads = CopyOnWriteArrayList<JSONObject>()
@@ -777,9 +1040,9 @@ class DolbyVisionFallbackTest {
                         "/api/v1/devices/register" -> {
                             val raw = request.body.readUtf8()
                             registerPayloads += JSONObject(raw)
-                            MockResponse().setBody(
-                                JSONObject(raw).put("supports_dolby_vision", registerDvReply).toString(),
-                            )
+                            val reply = JSONObject(raw)
+                            registerDvReply?.let { reply.put("supports_dolby_vision", it) }
+                            MockResponse().setBody(reply.toString())
                         }
                         "/api/v1/home" -> MockResponse().setBody("""{"brain_name":"B","rails":[]}""")
                         "/api/v1/pairing" ->

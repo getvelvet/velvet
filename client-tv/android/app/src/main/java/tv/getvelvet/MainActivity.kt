@@ -68,7 +68,12 @@ class MainActivity :
     private val main = Handler(Looper.getMainLooper())
 
     private lateinit var profile: VelvetDeviceProfile
-    private var effectiveDolbyVision: Boolean = true
+
+    /** This device's own decoder, whatever the display; see [DeviceProfiles.hasDolbyVisionDecoder]. */
+    private var hasDolbyVisionDecoder = true
+
+    /** The Brain's explicit Dolby Vision override, or null while it follows [profile]. */
+    private var dolbyVisionOverride: Boolean? = null
     private lateinit var brain: VelvetBrainClient
     private var enrollmentDialog: AlertDialog? = null
     private var brainUrlDialog: AlertDialog? = null
@@ -99,7 +104,17 @@ class MainActivity :
 
     internal val currentProfile: VelvetDeviceProfile get() = profile
 
-    internal val currentEffectiveDolbyVision: Boolean get() = effectiveDolbyVision
+    /** The Dolby Vision support Brain ranks with: display-aware, unless overridden. */
+    internal val currentEffectiveDolbyVision: Boolean
+        get() = dolbyVisionOverride ?: profile.supportsDolbyVision
+
+    /**
+     * Whether the player may open a Dolby Vision decoder. It never depends on the display, so a
+     * profile rebuilt offline or on a legacy Brain cannot leave it stale.
+     */
+    private val allowDolbyVisionDecoder: Boolean get() = dolbyVisionOverride ?: hasDolbyVisionDecoder
+
+    internal val currentPlayerDolbyVision: Boolean get() = playback.currentAllowDolbyVision
 
     private var lastBrainStatus: VelvetBrainClient.Status? = null
     private var seekStepSecs: Double = SeekStep.DEFAULT.secs.toDouble()
@@ -201,8 +216,11 @@ class MainActivity :
     private var appliedAudioOverride: String? = null
     private var probeAudioOnNextStart = false
     private var audioHotplugHandle: AudioRouteProbe.HotplugHandle? = null
-    private var pendingAudioRouteRefresh = false
-    private val debouncedAudioRouteRefresh = Runnable { handleDebouncedAudioRouteRefresh() }
+    private var displayListener: DisplayManager.DisplayListener? = null
+
+    /** An HDMI audio or display change waits for playback to end before the profile is rebuilt. */
+    private var pendingProfileRefresh = false
+    private val debouncedProfileRefresh = Runnable { handleDebouncedProfileRefresh() }
 
     /**
      * Hears [ProvisioningReceiver] commit while the activity is started. It's a field because
@@ -661,7 +679,9 @@ class MainActivity :
         appliedAudioOverride = AudioOutput.fromWire(savedAudioOverride())?.wire
         cachedAudioRoute = probeAudioRouteIfAuto()
         profile = buildProfile()
-        effectiveDolbyVision = profile.supportsDolbyVision
+        hasDolbyVisionDecoder = DeviceProfiles.hasDolbyVisionDecoder(
+            Build.MODEL.orEmpty(), Build.DEVICE.orEmpty(),
+        ) { probeDecoderSupport().dolbyVision }
         emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
         val choice = readBrainChoice()
         brainUrl = choice.url
@@ -686,7 +706,7 @@ class MainActivity :
             this, { brainUrl }, profile.audioOutput, videoSurface, videoFrame, subtitles, this,
             manualBrain = ::isManualBrain,
             manualResolver = { brainHostResolver(it) },
-            supportsDolbyVision = effectiveDolbyVision,
+            supportsDolbyVision = allowDolbyVisionDecoder,
         ).also {
             it.updateTrackPreferences(
                 audioOutput = profile.audioOutput,
@@ -724,12 +744,12 @@ class MainActivity :
         // twice: connect() below picks up the new brain.
         catchUpWithProvisioning()
         if (!recreating) {
-            if (probeAudioOnNextStart) {
-                probeAudioOnNextStart = false
-                // Re-probe live before connect() so HDMI/eARC changes made while stopped are reflected
-                // on the very first Brain registration, without recreating the activity.
-                refreshAudioRouteLive()
-            }
+            // Listen first, so no display change slips in between the probe and the listener.
+            startDisplayMonitoring()
+            // Re-probe live before connect() so HDMI/eARC and HDR changes made while stopped are
+            // reflected on the very first Brain registration, without recreating the activity.
+            refreshProfileLive(probeAudio = probeAudioOnNextStart)
+            probeAudioOnNextStart = false
             updateAudioHotplugRegistration()
         }
         started = true
@@ -771,7 +791,7 @@ class MainActivity :
         brainUrlDialog?.dismiss()
         preferences().unregisterOnSharedPreferenceChangeListener(provisionListener)
         probeAudioOnNextStart = true
-        stopAudioHotplugMonitoring()
+        stopProfileMonitoring()
         stopBrainDiscovery() // never scan, or hold the multicast lock, from the background
         // The renderer may have opened the Cue before its overlay state reached the main thread.
         closeResumePromptOverlay(evenIfUntracked = true)
@@ -793,7 +813,7 @@ class MainActivity :
         cancelRollback()
         clearRecoveryHold()
         restoreDisplayMode()
-        stopAudioHotplugMonitoring()
+        stopProfileMonitoring()
         stopBrainDiscovery()
         brainDiscovery?.shutdown()
         brainDiscovery = null
@@ -1145,7 +1165,7 @@ class MainActivity :
         val codecs = buildList {
             if (profile.supportsHevc) add("HEVC")
             if (profile.supportsAv1) add("AV1")
-            if (effectiveDolbyVision) add("DV")
+            if (currentEffectiveDolbyVision) add("DV")
             if (profile.supportsHdr10) add("HDR10")
         }.joinToString(" · ").ifEmpty { "H.264" }
         val maxRes = when {
@@ -1368,63 +1388,92 @@ class MainActivity :
         }
         if (audioHotplugHandle == null) {
             audioHotplugHandle = AudioRouteProbe.registerHotplugListener(this, main) {
-                scheduleAudioRouteRefresh()
+                scheduleProfileRefresh()
             }
         }
     }
 
     private fun stopAudioHotplugMonitoring() {
-        main.removeCallbacks(debouncedAudioRouteRefresh)
-        pendingAudioRouteRefresh = false
         audioHotplugHandle?.unregister()
         audioHotplugHandle = null
     }
 
-    private fun isAudioRefreshDeferred(): Boolean =
-        playback.mode != VelvetPlaybackController.Mode.IDLE || playPending || pendingPreparedAttach != null
-
-    private fun scheduleAudioRouteRefresh() {
-        if (recreating || isDestroyed) return
-        if (!DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())) return
-        if (isAudioRefreshDeferred()) {
-            // Remember dirty state even if playback stops before the debounce timer fires.
-            pendingAudioRouteRefresh = true
+    /** Hears a TV or AVR waking, sleeping or being swapped, which can change every HDR flag. */
+    private fun startDisplayMonitoring() {
+        if (displayListener != null) return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY) scheduleProfileRefresh()
+            }
         }
-        main.removeCallbacks(debouncedAudioRouteRefresh)
-        main.postDelayed(debouncedAudioRouteRefresh, AUDIO_ROUTE_DEBOUNCE_MS)
+        getSystemService(DisplayManager::class.java)?.registerDisplayListener(listener, main) ?: return
+        displayListener = listener
     }
 
-    private fun handleDebouncedAudioRouteRefresh() {
+    /** Stops every hotplug listener and drops a refresh still waiting; [onStart] probes afresh. */
+    private fun stopProfileMonitoring() {
+        main.removeCallbacks(debouncedProfileRefresh)
+        pendingProfileRefresh = false
+        stopAudioHotplugMonitoring()
+        displayListener?.let { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(it) }
+        displayListener = null
+    }
+
+    private fun isProfileRefreshDeferred(): Boolean =
+        playback.mode != VelvetPlaybackController.Mode.IDLE || playPending || pendingPreparedAttach != null
+
+    private fun scheduleProfileRefresh() {
         if (!started || recreating || isDestroyed) return
-        if (!DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())) return
-        if (isAudioRefreshDeferred()) {
+        if (isProfileRefreshDeferred()) {
+            // Remember dirty state even if playback stops before the debounce timer fires.
+            pendingProfileRefresh = true
+        }
+        main.removeCallbacks(debouncedProfileRefresh)
+        main.postDelayed(debouncedProfileRefresh, AUDIO_ROUTE_DEBOUNCE_MS)
+    }
+
+    private fun handleDebouncedProfileRefresh() {
+        if (!started || recreating || isDestroyed) return
+        if (isProfileRefreshDeferred()) {
             // Defer hotplug flips during active playback or an adopted Play request so HDMI mode
             // switches (e.g. matchFrameRate) never wipe manual audio tracks, trigger a mid-stream
             // ExoPlayer rebind, or strand an in-flight play resolution.
-            pendingAudioRouteRefresh = true
+            pendingProfileRefresh = true
             return
         }
-        pendingAudioRouteRefresh = false
-        refreshAudioRouteLive()
+        pendingProfileRefresh = false
+        refreshProfileLive(probeAudio = true)
     }
 
-    private fun refreshAudioRouteLive() {
+    /** Rebuilds the profile from the live display and, with [probeAudio], the live audio route. */
+    private fun refreshProfileLive(probeAudio: Boolean) {
         if (recreating || isDestroyed) return
-        if (!DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())) return
-        val previousProfile = profile
-        cachedAudioRoute = probeAudioRouteIfAuto()
-        val nextAudio = DeviceProfiles.detectAutoAudioOutput(cachedAudioRoute)
-        if (nextAudio == previousProfile.audioOutput) return
-        profile = previousProfile.copy(audioOutput = nextAudio)
-        brain.updateProfile(profile)
-        updateFallback {
-            it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
-        }
+        if (probeAudio) cachedAudioRoute = probeAudioRouteIfAuto()
+        if (applyProfile(buildProfile())) syncSettingsToEngine()
+    }
+
+    /**
+     * Adopts [next] and re-registers with Brain when anything in it changed; returns whether it
+     * did. The caller syncs Settings to the engine.
+     */
+    private fun applyProfile(next: VelvetDeviceProfile): Boolean {
+        val previous = profile
+        if (next == previous) return false
+        profile = next
+        brain.updateProfile(next)
+        // Anything resolved ahead of time was ranked for the old profile.
         if (pendingPreparedAttach == null) clearPreparedPlay()
         playbackQueue?.forgetPreResolved()
-        playback.updateTrackPreferences(audioOutput = profile.audioOutput)
-        emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
-        syncSettingsToEngine()
+        if (next.audioOutput != previous.audioOutput) {
+            updateFallback {
+                it.copy(deviceLine = "${next.name} · ${next.model} · ${next.audioOutput.label} · ${next.deviceId}")
+            }
+            playback.updateTrackPreferences(audioOutput = next.audioOutput)
+            emitAudioRouteResolved(next.audioOutput, cachedAudioRoute)
+        }
+        return true
     }
 
     private fun profileDisplay(): Display? =
@@ -1499,26 +1548,28 @@ class MainActivity :
         window.attributes = attrs
     }
 
+    /** HDR formats the attached display takes in any mode, or null when Android cannot say. */
     private fun probeDisplayHdr(): DisplayHdrSupport? {
         val display = profileDisplay() ?: return null
-        val types = HashSet<Int>()
-        var readOk = false
+        // Null also covers forced SDR on Android 16, so raw mode types must not fill in for it.
         @Suppress("DEPRECATION")
-        try {
-            display.hdrCapabilities?.supportedHdrTypes?.forEach(types::add)
-            readOk = true
+        val enabled = try {
+            display.hdrCapabilities?.supportedHdrTypes?.toSet()
         } catch (_: IllegalStateException) {
             // Android can consult the active mode when reading HDR capabilities.
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            null
+        } ?: return null
+        val types = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // hdrCapabilities covers only the active mode here, and a 4K HDR TV can run its UI in
+            // 1080p SDR. Modes list raw types, so leave out what the user turned off: whatever the
+            // active mode supports but hdrCapabilities dropped.
             runCatching {
-                display.supportedModes.forEach { mode ->
-                    mode.supportedHdrTypes.forEach(types::add)
-                }
-                readOk = true
-            }
+                val userDisabled = display.mode.supportedHdrTypes.toSet() - enabled
+                enabled + display.supportedModes.flatMap { it.supportedHdrTypes.asList() } - userDisabled
+            }.getOrDefault(enabled)
+        } else {
+            enabled
         }
-        if (!readOk) return null
         return DisplayHdrSupport(
             hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10 in types,
             dolbyVision = Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION in types,
@@ -1959,11 +2010,7 @@ class MainActivity :
         updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
         brainReachable = false
         brainFailed = false
-        if (effectiveDolbyVision != profile.supportsDolbyVision) {
-            effectiveDolbyVision = profile.supportsDolbyVision
-            playback.setSupportsDolbyVision(effectiveDolbyVision)
-            syncSettingsToEngine()
-        }
+        onEffectiveDolbyVision(null) // an override belongs to the Brain that set it
         notice?.let { showNotice(it) }
         if (started) connect()
     }
@@ -2704,7 +2751,6 @@ class MainActivity :
     }
 
     private fun applyPlaybackSettings(updated: PlaybackSettings) {
-        val previousProfile = profile
         val previousAudioSetting = loadPlaybackSettings().audioOutput
         savePlaybackSettings(updated)
         matchFrameRate = updated.matchFrameRate
@@ -2718,16 +2764,7 @@ class MainActivity :
         } else if (previousAudioSetting != AudioOutputSetting.AUTO || cachedAudioRoute == null) {
             cachedAudioRoute = probeAudioRouteIfAuto()
         }
-        profile = buildProfile()
-        if (profile != previousProfile) brain.updateProfile(profile)
-        if (profile.audioOutput != previousProfile.audioOutput) {
-            updateFallback {
-                it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
-            }
-            if (pendingPreparedAttach == null) clearPreparedPlay()
-            playbackQueue?.forgetPreResolved()
-            emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
-        }
+        applyProfile(buildProfile())
         if (started) updateAudioHotplugRegistration()
         playback.updateTrackPreferences(
             audioOutput = profile.audioOutput,
@@ -3214,10 +3251,12 @@ class MainActivity :
     }
 
     override fun onEffectiveDolbyVision(supported: Boolean?) {
-        val next = supported ?: profile.supportsDolbyVision
-        if (next == effectiveDolbyVision) return
-        effectiveDolbyVision = next
-        playback.setSupportsDolbyVision(next)
+        val next = supported?.let {
+            DeviceProfiles.dolbyVisionOverride(dolbyVisionOverride, profile.supportsDolbyVision, it)
+        }
+        if (next == dolbyVisionOverride) return
+        dolbyVisionOverride = next
+        playback.setSupportsDolbyVision(allowDolbyVisionDecoder)
         if (pendingPreparedAttach == null) clearPreparedPlay()
         playbackQueue?.forgetPreResolved()
         syncSettingsToEngine()
@@ -7669,14 +7708,14 @@ class MainActivity :
         if (snapshot.mode == VelvetPlaybackController.Mode.IDLE &&
             !playPending &&
             pendingPreparedAttach == null &&
-            pendingAudioRouteRefresh &&
+            pendingProfileRefresh &&
             started &&
             !recreating
         ) {
-            pendingAudioRouteRefresh = false
+            pendingProfileRefresh = false
             // Debounce rather than probing immediately on the same tick as restoreDisplayMode()
             // so a 24p -> 60p HDMI resync settles first.
-            scheduleAudioRouteRefresh()
+            scheduleProfileRefresh()
         }
 
         if (media && !snapshot.paused) {
