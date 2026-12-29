@@ -20167,9 +20167,12 @@
     mediaCache.clear();
     continueAbort?.abort();
     continueGen++;
+    // "ready-rail" left the page when Newly Ready moved into Saved (#78);
+    // skip any rail the page no longer has instead of throwing mid-reset.
     for (const type of ["continue", "ready"]) {
-      $(`${type}-rail`).hidden = true;
-      $(`${type}-track`).replaceChildren();
+      const rail = $(`${type}-rail`);
+      if (rail) rail.hidden = true;
+      $(`${type}-track`)?.replaceChildren();
     }
     radar.items = [];
     radar.home = [];

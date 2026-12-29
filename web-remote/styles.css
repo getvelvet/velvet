@@ -3635,7 +3635,6 @@ button {
   .setup-banner { padding: 6px 6px 6px 14px; }
   .setup-banner-detail { display: none; }
   .modebar { padding-top: 4px; padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 4px); }
-  .modebar::before { top: 4px; height: 44px; }
   .modebar [role="tab"] { min-height: 44px; }
   .app { gap: 8px; }
   .now-art { width: 38px; height: 57px; }
@@ -5182,12 +5181,6 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .modebar[data-here-tab="true"] {
     grid-template-columns: 116px 136px 116px;
     gap: 4px;
-  }
-  .modebar::before {
-    top: 4px;
-    left: 0;
-    height: 40px;
-    border-radius: 999px;
   }
   .modebar [role="tab"] {
     min-height: 40px;

@@ -10818,6 +10818,43 @@ test("Preferences parity: Hide watched filters Browse walls but keeps History/Sa
   assert.equal(api.hideWatched, false);
 });
 
+test("Mode bar keeps a thin 2px selection indicator at every viewport size", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [...css.matchAll(/\.modebar::before\s*\{([^}]*)\}/g)].map(([, body]) => body);
+  assert.ok(rules.length > 0, "Mode bar selection indicator must exist");
+  assert.match(rules[0], /(?:^|;)\s*top:\s*0\s*;/);
+  assert.match(rules[0], /(?:^|;)\s*height:\s*2px\s*;/);
+  for (const body of rules.slice(1)) {
+    assert.doesNotMatch(body, /(?:^|;)\s*(?:top|bottom|inset[\w-]*|(?:min-)?(?:height|block-size)):/,
+      "Responsive styles must not move or stretch the selection indicator over the active tab");
+  }
+});
+
+test("Switching viewer resets personal rails and reloads Browse when the page has no ready rail", async () => {
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const pageIds = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map(([, id]) => id));
+  assert.equal(pageIds.has("continue-rail"), true);
+  assert.equal(pageIds.has("ready-rail"), false);
+  let browseHits = 0;
+  const { connect, remote, node, setRoom } = profileFixture({
+    "GET /api/v1/discovery": () => {
+      browseHits++;
+      return [200, { categories: [] }];
+    },
+  });
+  await connect(ALEX_AUDIENCE);
+  node("mode-browse").dispatch("click");
+  await settle();
+  const before = browseHits;
+  node("continue-rail").hidden = false;
+  // The fixture invents any element asked for; answer like the real page instead.
+  remote.sandbox.document.getElementById = (id) => (pageIds.has(id) ? node(id) : null);
+  setRoom(null);
+  await settle();
+  assert.equal(node("continue-rail").hidden, true);
+  assert.equal(browseHits, before + 1, "the new viewer's Browse must load after the reset");
+});
+
 test("Interface Lineage sweep: one-felt discipline, edge-to-edge pad, precision seek ruler, tuning band, and expanding swatch book", () => {
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
   const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
