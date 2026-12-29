@@ -1055,7 +1055,7 @@ if ($env:VELVET_UNINSTALL_BIN_DIR) {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let mut cmd = std::process::Command::new(ps);
+    let mut cmd = crate::process::std_command(ps);
     cmd.args([
         "-NoProfile",
         "-NonInteractive",

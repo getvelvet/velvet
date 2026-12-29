@@ -18,6 +18,8 @@ Checks:
   8. HTTP API reference parity: every (method, path) mounted by velvet-brain's `create_router`
      and the routers it merges vs docs/openapi.yaml and docs/API.md, plus OpenAPI `$ref` targets.
   9. Self-hosted runner isolation: only release.yml may use one, and only in a protected environment.
+ 10. Windowless subprocesses: production Rust spawns through velvet-brain's `process.rs` helpers, so
+     velvet-brainw.exe never flashes a console window on Windows.
 """
 
 from __future__ import annotations
@@ -1822,6 +1824,105 @@ def check_http_api_reference(
     )
 
 
+# ---------------------------------------------------------------------------
+# Windowless subprocesses (velvet-brain/src/process.rs is the only raw spawner)
+# ---------------------------------------------------------------------------
+
+# Raw spawns that deliberately act on the caller's own terminal: (file, program expression).
+INTERACTIVE_SPAWNS = {
+    # Unix-only: `stty` toggles echo on the inherited TTY while a CLI secret is typed.
+    ("crates/velvet-brain/src/cli/stdin_secret.rs", '"stty"'),
+}
+RUST_TEST_CFG = re.compile(r"#\[cfg\((?:test|all\(\s*test\b[^\]]*\))\)\]")
+RAW_SPAWN = re.compile(r"\bprocess\s*::\s*Command\s*::\s*new\s*(?=\()")
+# Imports and aliases would let a raw `Command::new` hide from RAW_SPAWN.
+COMMAND_IMPORT = re.compile(
+    r"\buse\b[^;]*?\bprocess\s*(?:::\s*(?:Command\b|\*|\{[^;]*?(?:\bCommand\b|\*|\bself\s+as\b))|as\b)[^;]*;"
+    r"|\btype\s+\w+\s*=[^;]*\bprocess\s*::\s*Command\s*;"
+)
+
+
+def _rust_item_end(masked: str, at: int) -> int:
+    """End of the item or statement at `at`, including any further attributes on it."""
+    while attr := re.compile(r"\s*#(?=\[)").match(masked, at):
+        at = _closing(masked, attr.end()) + 1
+    while at < len(masked):
+        if masked[at] in "([":
+            at = _closing(masked, at)
+        elif masked[at] == "{":
+            return _closing(masked, at) + 1
+        elif masked[at] in ";,)]}":
+            return at
+        at += 1
+    return at
+
+
+def _production_rust(src: pathlib.Path) -> dict[pathlib.Path, str]:
+    """Masked source of every file under `src`, without `#[cfg(test)]` items and test module files."""
+    sources: dict[pathlib.Path, str] = {}
+    test_files: set[pathlib.Path] = set()
+    for path in sorted(src.rglob("*.rs")):
+        masked = _rust_source(path)[1]
+        while cfg := RUST_TEST_CFG.search(masked):
+            end = _rust_item_end(masked, cfg.end())
+            item = masked[cfg.start():end]
+            if module := re.search(r"\bmod\s+(\w+)\s*$", item):
+                if child := _rust_child_module(path, module[1]):
+                    test_files.add(child)
+            masked = masked[:cfg.start()] + re.sub(r"[^\n]", " ", item) + masked[end:]
+        sources[path] = masked
+    test_dirs = {p.parent if p.name == "mod.rs" else p.with_suffix("") for p in test_files}
+    return {
+        path: masked for path, masked in sources.items()
+        if path not in test_files and test_dirs.isdisjoint(path.parents)
+    }
+
+
+def check_windowless_subprocesses() -> None:
+    helpers = BRAIN_SRC / "process.rs"
+    problems, interactive, scanned = [], set(), 0
+    for src in sorted(ROOT.glob("crates/*/src")):
+        for path, masked in _production_rust(src).items():
+            scanned += 1
+            text = _rust_source(path)[0]
+            name = path.relative_to(ROOT).as_posix()
+
+            def report(at: int, what: str) -> None:
+                problems.append(f"\n    {name}:{masked.count(chr(10), 0, at) + 1}: {what}")
+
+            if path == helpers:
+                for fn in ("tokio_command", "std_command"):
+                    _, start, end = _find_rust_fn(path, fn)
+                    if not re.search(
+                        r"#\[cfg\(windows\)\]\s*\{[^}]*\bcommand\.creation_flags\(CREATE_NO_WINDOW\);\s*\}\s*command\s*$",
+                        masked[start:end],
+                    ):
+                        report(start, f"{fn}() must apply CREATE_NO_WINDOW on Windows")
+                continue
+            for spawn in RAW_SPAWN.finditer(masked):
+                args = _call_args(masked, spawn.end())
+                key = (name, text[args[0][0]:args[0][1]].strip() if args else "")
+                if key in INTERACTIVE_SPAWNS:
+                    interactive.add(key)
+                else:
+                    report(spawn.start(), f"raw Command::new({key[1]})")
+            for use in COMMAND_IMPORT.finditer(masked):
+                report(use.start(), "imports or aliases process::Command; write the full path so spawns stay visible")
+            # `creation_flags` replaces the helper's flags instead of adding to them.
+            for flags in re.finditer(r"\bcreation_flags\s*(?=\()", masked):
+                if "CREATE_NO_WINDOW" not in masked[flags.end():_closing(masked, flags.end())]:
+                    report(flags.start(), "creation_flags() drops CREATE_NO_WINDOW")
+    if problems:
+        raise AssertionError(
+            "Subprocesses that can flash a console window from velvet-brainw.exe. Use crate::process::tokio_command or "
+            "crate::process::std_command (INTERACTIVE_SPAWNS is only for commands that need the caller's terminal):"
+            + "".join(problems)
+        )
+    if stale := INTERACTIVE_SPAWNS - interactive:
+        raise AssertionError(f"Remove stale INTERACTIVE_SPAWNS entries: {sorted(stale)}")
+    print(f"  [ok] Windowless subprocesses: {scanned} production Rust files spawn through velvet-brain process.rs")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify (JNI exports, NDK imports, pre-29 TLS gate, arm64 16 KiB LOAD alignment)")
@@ -1852,6 +1953,7 @@ def main() -> int:
     check_packaged_files_exist()
     check_discovery_catalog_parity()
     check_http_api_reference()
+    check_windowless_subprocesses()
     subprocess.run([sys.executable, str(ROOT / "scripts/update-third-party-notices.py"), "--check"], check=True)
     return 0
 

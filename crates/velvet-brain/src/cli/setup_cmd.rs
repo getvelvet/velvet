@@ -603,7 +603,7 @@ fn open_url_in_browser(raw_url: &str) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("/usr/bin/open")
+        crate::process::std_command("/usr/bin/open")
             .arg(parsed.as_str())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -614,7 +614,7 @@ fn open_url_in_browser(raw_url: &str) -> Result<()> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open")
+        crate::process::std_command("xdg-open")
             .arg(parsed.as_str())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

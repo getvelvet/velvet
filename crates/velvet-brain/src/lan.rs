@@ -224,7 +224,7 @@ pub(crate) async fn probe_tailscale_cli() -> TailscaleCliStatus {
     };
     let output = tokio::time::timeout(
         Duration::from_secs(2),
-        tokio::process::Command::new(&cli)
+        crate::process::tokio_command(&cli)
             .args(["status", "--json"])
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)

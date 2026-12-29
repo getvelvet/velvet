@@ -758,7 +758,7 @@ async fn inspect_local_libraries(
 async fn inspect_macos_power() -> Option<PowerCheck> {
     let output = tokio::time::timeout(
         Duration::from_secs(2),
-        tokio::process::Command::new("/usr/bin/pmset")
+        crate::process::tokio_command("/usr/bin/pmset")
             .arg("-g")
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
