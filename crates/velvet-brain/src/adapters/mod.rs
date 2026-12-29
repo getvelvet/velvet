@@ -13,7 +13,7 @@ pub mod xml;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -446,6 +446,8 @@ pub struct AdaptersService {
     /// make forward progress even across backoff TTL expirations.
     webdav_probe_cursor: Mutex<HashMap<String, usize>>,
     scrobble_tx: RwLock<Option<mpsc::Sender<ScrobbleEvent>>>,
+    /// For the scrobble worker, which must not keep the database open itself.
+    scrobble_db: OnceLock<VelvetDb>,
 }
 
 /// Stable server/account scope fingerprint binding persisted inventory rows and
@@ -522,6 +524,7 @@ impl AdaptersService {
             webdav_probe_backoff: Mutex::new(HashMap::new()),
             webdav_probe_cursor: Mutex::new(HashMap::new()),
             scrobble_tx: RwLock::new(None),
+            scrobble_db: OnceLock::new(),
         });
         service.replace_configs(initial);
         Ok(service)
@@ -529,7 +532,8 @@ impl AdaptersService {
 
     /// Start the background scrobble worker once `VelvetDb` is available.
     pub(crate) fn start_scrobble_worker(self: &Arc<Self>, db: VelvetDb) {
-        let tx = sync::spawn_scrobble_worker(db, Arc::downgrade(self));
+        let _ = self.scrobble_db.set(db);
+        let tx = sync::spawn_scrobble_worker(Arc::downgrade(self));
         *self.scrobble_tx.write().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 

@@ -8061,6 +8061,31 @@ mod tests {
         );
     }
 
+    /// Nothing in the background may keep the database open once the state is
+    /// gone. Windows refuses to delete a file SQLite has open; elsewhere the
+    /// lock file, released after the files are closed, tells.
+    #[tokio::test]
+    async fn dropping_the_state_closes_the_database() {
+        let dir = std::env::temp_dir().join(format!("velvet-teardown-{}", uuid::Uuid::new_v4()));
+        let config = BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            ..Default::default()
+        };
+        let brain = Arc::new(
+            BrainState::new(config, SecretConfig::default())
+                .await
+                .unwrap(),
+        );
+        // Let every background task reach its idle state.
+        tokio::task::yield_now().await;
+        drop(brain);
+        let lock = std::fs::File::open(dir.join("velvet.db.lock")).unwrap();
+        assert!(lock.try_lock().is_ok(), "the database is still open");
+        drop(lock);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn resolve_diagnostics_keep_newest_32_attempts() {
         let dir =

@@ -1305,6 +1305,20 @@ mod tests {
         (url, task)
     }
 
+    /// Remove the data directory once detached and aborted tasks have let go of
+    /// the state too. Until then the database in it is open.
+    async fn close(brain: Arc<BrainState>, dir: &Path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&brain) > 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("a background task still holds the state");
+        drop(brain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     async fn allow_poll(auth: &DeviceAuth, session_id: &str) {
         let id = uuid::Uuid::parse_str(session_id).unwrap();
         let session = auth
@@ -1421,8 +1435,7 @@ mod tests {
             SESSION_CAPACITY
         );
         server.abort();
-        drop(brain);
-        std::fs::remove_dir_all(dir).unwrap();
+        close(brain, &dir).await;
     }
 
     #[tokio::test]
@@ -1707,8 +1720,7 @@ mod tests {
         assert!(cleared_slot.account.is_none());
 
         server.abort();
-        drop(brain);
-        std::fs::remove_dir_all(dir).unwrap();
+        close(brain, &dir).await;
     }
 
     #[tokio::test]
@@ -1777,15 +1789,15 @@ mod tests {
             result.is_none(),
             "in-flight refresh must return None after concurrent sign-out"
         );
-        let secrets = brain.secrets.read().unwrap();
-        assert!(secret_for_slot("trakt_access_token", &secrets).is_none());
-        assert!(secret_for_slot("trakt_refresh_token", &secrets).is_none());
-        assert_eq!(secret_for_slot("trakt", &secrets), Some("trakt-app-id"));
+        {
+            let secrets = brain.secrets.read().unwrap();
+            assert!(secret_for_slot("trakt_access_token", &secrets).is_none());
+            assert!(secret_for_slot("trakt_refresh_token", &secrets).is_none());
+            assert_eq!(secret_for_slot("trakt", &secrets), Some("trakt-app-id"));
+        }
 
         server.abort();
-        drop(secrets);
-        drop(brain);
-        std::fs::remove_dir_all(dir).unwrap();
+        close(brain, &dir).await;
     }
 
     #[tokio::test]
@@ -1825,8 +1837,7 @@ mod tests {
         .await
         .expect("setup_status must not deadlock against concurrent secret writes");
 
-        drop(brain);
-        std::fs::remove_dir_all(dir).unwrap();
+        close(brain, &dir).await;
     }
 
     #[tokio::test]
@@ -1974,8 +1985,7 @@ mod tests {
         }
 
         server.abort();
-        drop(brain);
-        std::fs::remove_dir_all(dir).unwrap();
+        close(brain, &dir).await;
     }
 
     #[tokio::test]
@@ -2072,8 +2082,7 @@ mod tests {
 
         settings_release.notify_one();
         server.abort();
-        drop(brain);
-        std::fs::remove_dir_all(dir).unwrap();
+        close(brain, &dir).await;
     }
 
     #[tokio::test]
@@ -2145,8 +2154,7 @@ mod tests {
         assert_eq!(refreshes.load(Ordering::Relaxed), 1);
 
         server.abort();
-        drop(brain);
-        std::fs::remove_dir_all(dir).unwrap();
+        close(brain, &dir).await;
     }
 
     #[tokio::test]
@@ -2209,8 +2217,7 @@ mod tests {
 
         handle.abort();
         server.abort();
-        drop(brain);
-        std::fs::remove_dir_all(dir).unwrap();
+        close(brain, &dir).await;
     }
 
     #[tokio::test]
@@ -2323,7 +2330,6 @@ mod tests {
         }
 
         server.abort();
-        drop(brain);
-        std::fs::remove_dir_all(dir).unwrap();
+        close(brain, &dir).await;
     }
 }

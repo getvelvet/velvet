@@ -7202,7 +7202,8 @@ mod tests {
             velvet_proto::SegmentSource::Chapter
         );
 
-        std::fs::remove_dir_all(dir).unwrap();
+        // The server still runs, and has the database open.
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     const ADDON_SECRET: &str = "eyJkZWJyaWRBcGlLZXkiOiJTRUNSRVQtUkQta2V5LTk5In0";

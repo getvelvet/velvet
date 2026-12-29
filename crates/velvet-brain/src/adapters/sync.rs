@@ -132,8 +132,9 @@ struct AdapterCircuit {
 
 /// Spawn the background outbound scrobble worker. Holds a `Weak<AdaptersService>` so
 /// dropping `BrainState` terminates the task cleanly without leaking resources.
+/// The database comes from the service too: the task only ends the next time it
+/// is polled, and a handle of its own would keep the files open until then.
 pub(crate) fn spawn_scrobble_worker(
-    db: VelvetDb,
     adapters: Weak<AdaptersService>,
 ) -> mpsc::Sender<ScrobbleEvent> {
     let (tx, mut rx) = mpsc::channel::<ScrobbleEvent>(SCROBBLE_QUEUE_CAP);
@@ -144,11 +145,14 @@ pub(crate) fn spawn_scrobble_worker(
             let Some(adapters) = adapters.upgrade() else {
                 break;
             };
+            let Some(db) = adapters.scrobble_db.get() else {
+                break;
+            };
             match event {
                 ScrobbleEvent::BatchWatched { items, watched } => {
                     for (media_id, kind, season, episode) in items {
                         handle_scrobble_event(
-                            &db,
+                            db,
                             &adapters,
                             &mut last_heartbeat,
                             &mut circuits,
@@ -165,7 +169,7 @@ pub(crate) fn spawn_scrobble_worker(
                 }
                 single => {
                     handle_scrobble_event(
-                        &db,
+                        db,
                         &adapters,
                         &mut last_heartbeat,
                         &mut circuits,
