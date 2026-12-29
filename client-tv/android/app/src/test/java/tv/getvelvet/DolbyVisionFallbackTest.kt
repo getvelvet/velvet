@@ -63,6 +63,8 @@ import org.robolectric.shadows.MediaCodecInfoBuilder
 import org.robolectric.shadows.ShadowBuild
 import org.robolectric.shadows.ShadowMediaCodecList
 import org.robolectric.util.ReflectionHelpers
+import tv.getvelvet.DolbyVisionPolicy.Effective
+import tv.getvelvet.DolbyVisionPolicy.Override
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.time.Duration
@@ -491,8 +493,20 @@ class DolbyVisionFallbackTest {
                 ),
             )
             .toString()
-        assertEquals(false, RemoteCommand.parseEffectiveDolbyVision(deviceList, "tv-1"))
-        assertNull(RemoteCommand.parseEffectiveDolbyVision(deviceList, "tv-2"))
+        fun policy(json: String, deviceId: String) = RemoteCommand.parseOwnDeviceRow(json, deviceId)?.dolbyVision
+        assertEquals(Effective(false), policy(deviceList, "tv-1"))
+        assertNull(policy(deviceList, "tv-2"))
+
+        // A Brain that names the override is taken at its word, and null means there is none.
+        for ((wire, value) in listOf(JSONObject.NULL to null, false to false, true to true)) {
+            for (dv in listOf(true, false)) {
+                assertEquals(Override(value), policy(deviceList("tv-1", dv, roomRev = 1, override = wire), "tv-1"))
+                val reply = JSONObject().put("device_id", "tv-1").put("supports_dolby_vision", dv)
+                    .put("dolby_vision_override", wire)
+                assertEquals(Override(value), DeviceProfiles.parseDolbyVisionPolicy(reply, reply, "tv-1"))
+                assertNull(DeviceProfiles.parseDolbyVisionPolicy(reply, reply, "tv-2"))
+            }
+        }
     }
 
     @Test
@@ -500,7 +514,7 @@ class DolbyVisionFallbackTest {
         val brain = FakeBrain(registerDvReply = false)
         val server = brain.server
 
-        val observedDv = CopyOnWriteArrayList<Boolean?>()
+        val observedDv = CopyOnWriteArrayList<DolbyVisionPolicy>()
         val wsOpen = AtomicInteger(0)
         // Generic non-AFTMM device starting with base supportsDolbyVision = true.
         val baseProfile = DeviceProfiles.resolve(
@@ -519,8 +533,8 @@ class DolbyVisionFallbackTest {
                 override fun onHome(json: String, home: JSONObject, cached: Boolean) = Unit
                 override fun onStatus(status: VelvetBrainClient.Status) = Unit
                 override fun onPairing(info: JSONObject) = Unit
-                override fun onEffectiveDolbyVision(supported: Boolean?) {
-                    observedDv += supported
+                override fun onDolbyVisionPolicy(policy: DolbyVisionPolicy) {
+                    observedDv += policy
                 }
                 override fun onRemoteCommand(command: RemoteCommand) = Unit
                 override fun onRemoteConnected() {
@@ -544,8 +558,8 @@ class DolbyVisionFallbackTest {
         try {
             // HTTP /devices/register returns supports_dolby_vision=false -> narrows to false.
             client.start(server.url("/").toString().trimEnd('/'))
-            await { wsOpen.get() == 1 && observedDv.contains(false) }
-            assertEquals(listOf<Boolean?>(false), observedDv.toList())
+            await { wsOpen.get() == 1 && observedDv.contains(Effective(false)) }
+            assertEquals(listOf(Effective(false)), observedDv.toList())
             assertTrue("Base profile registered to Brain must stay hardware truth", brain.registerPayloads.first().getBoolean("supports_dolby_vision"))
 
             // Repeated device_list with supports_dolby_vision=false is deduplicated (no extra callback).
@@ -557,12 +571,12 @@ class DolbyVisionFallbackTest {
                 shadowOf(Looper.getMainLooper()).idle()
                 Thread.sleep(15)
             }
-            assertEquals(listOf<Boolean?>(false), observedDv.toList())
+            assertEquals(listOf(Effective(false)), observedDv.toList())
 
             // Live device_list widening back to true applies immediately (even with legacy viewer).
             socket.send(deviceList("tv-sync", dv = true, roomRev = 6, screen = "home"))
             await { observedDv.size == 2 }
-            assertEquals(listOf<Boolean?>(false, true), observedDv.toList())
+            assertEquals(listOf(Effective(false), Effective(true)), observedDv.toList())
 
             // Switching to a different Brain resets effective DV back to null (local base).
             val second = MockWebServer().apply {
@@ -572,8 +586,8 @@ class DolbyVisionFallbackTest {
             try {
                 brain.registerDvReply = true // HTTP register true must not emit spurious change when switching
                 client.start(second.url("/").toString().trimEnd('/'))
-                await { observedDv.size >= 3 && observedDv[2] == null }
-                assertEquals(null, observedDv[2])
+                await { observedDv.size >= 3 }
+                assertEquals(Override(null), observedDv[2])
             } finally {
                 runCatching { second.shutdown() }
             }
@@ -584,11 +598,22 @@ class DolbyVisionFallbackTest {
     }
 
     @Test
-    fun staleDeviceListBeforeRegistrationCannotReenableDolbyVisionOnAftmm() {
+    fun staleDeviceListBeforeRegistrationCannotReenableDolbyVisionOnAftmm() =
+        staleDeviceListCannotReenableDolbyVision(namesOverride = false)
+
+    @Test
+    fun staleDeviceListNamingAnOverrideCannotReenableDolbyVisionOnAftmm() =
+        staleDeviceListCannotReenableDolbyVision(namesOverride = true)
+
+    private fun staleDeviceListCannotReenableDolbyVision(namesOverride: Boolean) {
+        val on = if (namesOverride) Override(true) else Effective(true)
+        val notOn = if (namesOverride) Override(null) else Effective(false)
+        val overrideOn: Any? = if (namesOverride) true else null
+        val noOverride: Any? = if (namesOverride) JSONObject.NULL else null
         // Brain still holds the pre-upgrade profile (DV on) of a lingering old socket that never
         // reported a state.
-        val brain = FakeBrain(registerDvReply = true)
-        brain.onSocketOpen = { it.send(deviceList("tv-aftmm", dv = true, roomRev = 7)) }
+        val brain = FakeBrain(registerDvReply = true, registerOverrideReply = overrideOn)
+        brain.onSocketOpen = { it.send(deviceList("tv-aftmm", dv = true, roomRev = 7, override = overrideOn)) }
         val profile = DeviceProfiles.resolve(
             model = "AFTMM",
             device = "mantis",
@@ -606,8 +631,8 @@ class DolbyVisionFallbackTest {
                 override fun onHome(json: String, home: JSONObject, cached: Boolean) = Unit
                 override fun onStatus(status: VelvetBrainClient.Status) = Unit
                 override fun onPairing(info: JSONObject) = Unit
-                override fun onEffectiveDolbyVision(supported: Boolean?) {
-                    events += supported
+                override fun onDolbyVisionPolicy(policy: DolbyVisionPolicy) {
+                    events += policy
                 }
                 override fun onRemoteCommand(command: RemoteCommand) {
                     if (command is RemoteCommand.WrestlingPrefs) events += command
@@ -647,20 +672,20 @@ class DolbyVisionFallbackTest {
             // Broadcasts Brain queued before it processed the registration: another TV's update,
             // then an audience change, which moves the old socket's still stateless row to a new
             // revision. Neither is this socket's registration.
-            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 7))
-            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 8))
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 7, override = overrideOn))
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 8, override = overrideOn))
             fence()
 
             // The registration, then a list built before it but delivered after.
             socket.send(deviceRegistered("tv-aftmm", roomRev = 9))
-            socket.send(deviceList("tv-aftmm", dv = false, roomRev = 9))
-            expected += false
-            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 8))
+            socket.send(deviceList("tv-aftmm", dv = false, roomRev = 9, override = noOverride))
+            expected += notOn
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 8, override = overrideOn))
             fence()
 
             // An explicit Brain override for this TV keeps the registration's revision.
-            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 9))
-            expected += true
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 9, override = overrideOn))
+            expected += on
             fence()
         } finally {
             client.shutdown()
@@ -670,25 +695,33 @@ class DolbyVisionFallbackTest {
 
     @Test
     fun registrationWatchTrustsRowsOnlyFromTheAcknowledgedRevision() {
-        fun row(dv: Boolean?, roomRev: Long) = OwnDeviceRow(dv, roomRev)
+        fun row(dv: Boolean, roomRev: Long) = OwnDeviceRow(Effective(dv), roomRev)
 
         RegistrationWatch().run {
             // Before the acknowledgement no revision turns Dolby Vision on, but any may turn it off.
             for (rev in 5L..7L) assertNull(dolbyVisionFrom(row(true, rev)))
-            assertEquals(false, dolbyVisionFrom(row(false, 5)))
+            assertEquals(Effective(false), dolbyVisionFrom(row(false, 5)))
+
+            // A named override works the same, and lifting one may turn Dolby Vision back on.
+            for (value in listOf(true, null)) assertNull(dolbyVisionFrom(OwnDeviceRow(Override(value), 5)))
+            assertEquals(Override(false), dolbyVisionFrom(OwnDeviceRow(Override(false), 5)))
 
             acknowledge(8)
+            for (value in listOf(true, false, null)) {
+                assertNull(dolbyVisionFrom(OwnDeviceRow(Override(value), 7)))
+                assertEquals(Override(value), dolbyVisionFrom(OwnDeviceRow(Override(value), 8)))
+            }
             for (dv in listOf(true, false)) {
                 assertNull("An older list is stale either way", dolbyVisionFrom(row(dv, 7)))
-                assertEquals(dv, dolbyVisionFrom(row(dv, 8)))
-                assertEquals(dv, dolbyVisionFrom(row(dv, 9)))
+                assertEquals(Effective(dv), dolbyVisionFrom(row(dv, 8)))
+                assertEquals(Effective(dv), dolbyVisionFrom(row(dv, 9)))
             }
             assertNull("Not listed", dolbyVisionFrom(OwnDeviceRow()))
 
             // Registering again on the same socket moves the floor.
             acknowledge(10)
             assertNull(dolbyVisionFrom(row(true, 9)))
-            assertEquals(true, dolbyVisionFrom(row(true, 10)))
+            assertEquals(Effective(true), dolbyVisionFrom(row(true, 10)))
         }
 
         val ack = deviceRegistered("tv", roomRev = 4)
@@ -710,12 +743,12 @@ class DolbyVisionFallbackTest {
             assertFalse(activity.currentEffectiveDolbyVision)
 
             // Live Brain override turns DV on (escape hatch), base profile stays false.
-            activity.onEffectiveDolbyVision(true)
+            activity.onDolbyVisionPolicy(Effective(true))
             assertTrue(activity.currentEffectiveDolbyVision)
             assertFalse(activity.currentProfile.supportsDolbyVision)
 
             // Resetting back to null restores local base (false on AFTMM).
-            activity.onEffectiveDolbyVision(null)
+            activity.onDolbyVisionPolicy(Override(null))
             assertFalse(activity.currentEffectiveDolbyVision)
             assertFalse(activity.currentProfile.supportsDolbyVision)
         } finally {
@@ -881,11 +914,11 @@ class DolbyVisionFallbackTest {
             val activity = controller.get()
             assertTrue(activity.currentProfile.supportsHdr10)
             assertDv(activity, registered = false, player = false)
-            activity.onEffectiveDolbyVision(false) // Brain echoing the base
+            activity.onDolbyVisionPolicy(Effective(false)) // Brain echoing the base
             assertDv(activity, registered = false, player = false)
-            activity.onEffectiveDolbyVision(true)
+            activity.onDolbyVisionPolicy(Effective(true))
             assertDv(activity, registered = false, player = true)
-            activity.onEffectiveDolbyVision(false)
+            activity.onDolbyVisionPolicy(Effective(false))
             assertDv(activity, registered = false, player = false)
         }
     }
@@ -899,14 +932,14 @@ class DolbyVisionFallbackTest {
                 val activity = controller.get()
                 assertTrue(activity.currentProfile.supportsHdr10)
                 assertDv(activity, registered = false, player = true)
-                activity.onEffectiveDolbyVision(false) // Brain echoing the base is no override
+                activity.onDolbyVisionPolicy(Effective(false)) // Brain echoing the base is no override
                 assertDv(activity, registered = false, player = true)
                 assertFalse(activity.currentEffectiveDolbyVision)
 
                 attachDisplay(hdr10, dv)
                 settleHotplug()
                 assertDv(activity, registered = true, player = true)
-                activity.onEffectiveDolbyVision(false)
+                activity.onDolbyVisionPolicy(Effective(false))
                 assertDv(activity, registered = true, player = false)
             }
         }
@@ -933,18 +966,18 @@ class DolbyVisionFallbackTest {
             assertDv(activity, registered = true, player = true)
 
             // An explicit override survives rebuilds, and the echo it turns into on an HDR10 display.
-            activity.onEffectiveDolbyVision(false)
+            activity.onDolbyVisionPolicy(Effective(false))
             attachDisplay(hdr10)
             rebuildFromSettings()
             assertDv(activity, registered = false, player = false)
-            activity.onEffectiveDolbyVision(false)
+            activity.onDolbyVisionPolicy(Effective(false))
             attachDisplay(hdr10, dv)
             rebuildFromSettings()
             assertFalse(activity.currentEffectiveDolbyVision)
             assertDv(activity, registered = true, player = false)
 
             // Lifting it on the Brain restores the decoder.
-            activity.onEffectiveDolbyVision(true)
+            activity.onDolbyVisionPolicy(Effective(true))
             assertTrue(activity.currentEffectiveDolbyVision)
             assertDv(activity, registered = true, player = true)
         }
@@ -977,6 +1010,63 @@ class DolbyVisionFallbackTest {
         }
     }
 
+    @Test
+    fun brainOverrideMatchingAnHdr10BaseStillClosesTheDecoder() {
+        useDevice("Generic4K", "generic")
+        attachDisplay(hdr10)
+        // Cold launch: the override was saved on the Brain before this TV started.
+        val brain = FakeBrain(registerDvReply = null, registerOverrideReply = false)
+        try {
+            withStartedActivity(brain.server.url("/").toString().trimEnd('/')) { controller ->
+                val activity = controller.get()
+                val deviceId = activity.currentProfile.deviceId
+                awaitMain("override from /register") { !activity.currentPlayerDolbyVision }
+                assertDv(activity, registered = false, player = false)
+                awaitMain("socket registration") { brain.socketRegistrations.get() == 1 }
+                val socket = brain.sockets.single()
+                fun list(override: Any?) =
+                    socket.send(deviceList(deviceId, dv = false, roomRev = 2, override = override))
+
+                socket.send(deviceRegistered(deviceId, roomRev = 2))
+                list(JSONObject.NULL)
+                awaitMain("override cleared") { activity.currentPlayerDolbyVision }
+                assertDv(activity, registered = false, player = true)
+
+                list(false)
+                awaitMain("override set live") { !activity.currentPlayerDolbyVision }
+                assertDv(activity, registered = false, player = false)
+            }
+        } finally {
+            brain.close()
+        }
+    }
+
+    @Test
+    fun resetSettingsRefreshesTheDecoderGateAndKeepsTheBrainOverride() {
+        useDevice("Generic4K", "generic") // caches a Dolby Vision decoder this box does not have
+        attachDisplay(hdr10)
+        withStartedActivity { controller ->
+            val activity = controller.get()
+            fun reset() = activity.onEngineCommand("""{"cmd":"reset_settings"}""")
+            assertDv(activity, registered = false, player = true)
+            reset()
+            assertDv(activity, registered = false, player = false)
+
+            activity.onDolbyVisionPolicy(Override(true))
+            reset()
+            assertDv(activity, registered = false, player = true)
+
+            // The other way round: the decoder appears while an override holds it closed.
+            activity.onDolbyVisionPolicy(Override(false))
+            resetCodecs() // the platform keeps the list it read first
+            registerAftmmVideoDecoders()
+            reset()
+            assertDv(activity, registered = false, player = false)
+            activity.onDolbyVisionPolicy(Override(null))
+            assertDv(activity, registered = false, player = true)
+        }
+    }
+
     // ---- Helpers --------------------------------------------------------------------------
 
     /** The standard and fast-start Matroska extractors, each given a fixed DV policy. */
@@ -997,13 +1087,17 @@ class DolbyVisionFallbackTest {
         },
     )
 
-    /** A `device_list` frame as Brain serializes it: `now_playing` null, absent `screen` omitted. */
+    /**
+     * A `device_list` frame as Brain serializes it: `now_playing` null, absent `screen` omitted.
+     * [override] null leaves `dolby_vision_override` out, as older Brains do.
+     */
     private fun deviceList(
         deviceId: String,
         dv: Boolean,
         roomRev: Long,
         online: Boolean = true,
         screen: String? = null,
+        override: Any? = null,
     ): String {
         val row = JSONObject()
             .put("device_id", deviceId)
@@ -1012,6 +1106,7 @@ class DolbyVisionFallbackTest {
             .put("room_rev", roomRev)
             .put("profile", JSONObject().put("device_id", deviceId).put("supports_dolby_vision", dv))
         if (screen != null) row.put("screen", screen)
+        if (override != null) row.put("dolby_vision_override", override)
         return JSONObject().put("type", "device_list").put("devices", org.json.JSONArray().put(row)).toString()
     }
 
@@ -1023,6 +1118,8 @@ class DolbyVisionFallbackTest {
     private class FakeBrain(
         /** The effective Dolby Vision policy `/register` answers with; null echoes the TV's own. */
         @Volatile var registerDvReply: Boolean?,
+        /** `/register`'s `dolby_vision_override`; null omits it, as older Brains do. */
+        private val registerOverrideReply: Any? = null,
     ) {
         private val identity = TestBrainIdentity()
         val sockets = CopyOnWriteArrayList<WebSocket>()
@@ -1042,6 +1139,7 @@ class DolbyVisionFallbackTest {
                             registerPayloads += JSONObject(raw)
                             val reply = JSONObject(raw)
                             registerDvReply?.let { reply.put("supports_dolby_vision", it) }
+                            registerOverrideReply?.let { reply.put("dolby_vision_override", it) }
                             MockResponse().setBody(reply.toString())
                         }
                         "/api/v1/home" -> MockResponse().setBody("""{"brain_name":"B","rails":[]}""")

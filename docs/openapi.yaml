@@ -2208,7 +2208,7 @@ paths:
       responses:
         "200":
           description: Effective profile.
-          content: {application/json: {schema: {$ref: "#/components/schemas/DeviceProfile"}}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/EffectiveDeviceProfile"}}}
         "400":
           $ref: "#/components/responses/BadRequest"
           description: "`device_id`, `name` and `model` must be 1 to 128 bytes."
@@ -4646,6 +4646,7 @@ components:
             as a closed list.
         telemetry: {$ref: "#/components/schemas/DeviceTelemetry"}
         profile: {$ref: "#/components/schemas/DeviceProfile"}
+        dolby_vision_override: {$ref: "#/components/schemas/DolbyVisionOverride"}
         room_rev:
           type: integer
           format: uint64
@@ -4879,11 +4880,23 @@ components:
         total_estimate: {type: integer, format: uint64, minimum: 0, description: Match count when known.}
         partial: {type: boolean, description: "The page ended early. `next_cursor` continues exactly."}
         applied_lens: {$ref: "#/components/schemas/AppliedLens"}
+    DolbyVisionOverride:
+      type: [boolean, "null"]
+      description: >-
+        The explicit `supports_dolby_vision` override, or `null` when there is none. `profile` alone can't show an
+        override that matches what the TV registered. Always sent; older Brains omit it.
     DolbyVisionProfile: {type: string, enum: [profile5, profile7, profile8, fel, mel, hybrid, likely_profile7]}
     DpadAction:
       type: string
       enum: [up, down, left, right, select, long_select, back, home, play_pause, trailer, media_next, media_prev]
     EdgeNodeKind: {type: string, enum: [work, person, studio, collection]}
+    EffectiveDeviceProfile:
+      description: A TV's profile with its overrides applied.
+      allOf:
+        - {$ref: "#/components/schemas/DeviceProfile"}
+        - type: object
+          required: [dolby_vision_override]
+          properties: {dolby_vision_override: {$ref: "#/components/schemas/DolbyVisionOverride"}}
     EntityHop:
       type: object
       required: [role, kind, id, name, titles, label]

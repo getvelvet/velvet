@@ -1946,11 +1946,18 @@ Register a TV's hardware and manage known TVs.
 ### `POST /api/v1/devices/register`
 
 **Register or refresh a TV's hardware profile.** Returns the effective profile, with any overrides applied.
+`dolby_vision_override` is the explicit `supports_dolby_vision` override, or `null` when there is none. The
+effective value alone can't show an override that matches what the TV sent. Older Brains omit the field.
 For a TV that is already online, only its own WebSocket can change the stored profile.
 
 - **Auth:** Household. Phone bearers are refused.
 - **Body:** [`DeviceProfile`](#shared-types).
-- **Returns:** `200` `DeviceProfile`.
+- **Returns:** `200` `EffectiveDeviceProfile`.
+
+  ```ts
+  DeviceProfile & { dolby_vision_override: boolean | null }
+  ```
+
 - **Errors:**
   - `400` `device_id`, `name` and `model` must be 1 to 128 bytes.
   - `403` The bearer belongs to another TV or to a phone, or this TV ID is enrolled.
@@ -3552,8 +3559,8 @@ type CommitResponse = {
 }
 type ConnectedDeviceSummary = {
   device_id: string, name: string, model: string, online: boolean, now_playing?: NowPlayingState | null,
-  screen?: string, telemetry?: DeviceTelemetry, profile?: DeviceProfile, room_rev?: number,
-  audience?: Audience
+  screen?: string, telemetry?: DeviceTelemetry, profile?: DeviceProfile,
+  dolby_vision_override?: boolean | null, room_rev?: number, audience?: Audience
 }
 type DeviceProfile = {
   device_id: string, name: string, model: string, max_width: number, max_height: number,

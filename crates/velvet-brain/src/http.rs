@@ -42,10 +42,10 @@ use velvet_artwork::{
 use velvet_db::EnrolledRole;
 use velvet_plugins::{ResolvedPlayback, is_definitive_miss};
 use velvet_proto::{
-    ApiErrorBody, DeviceProfile, HistoryRemoveRequest, HistoryRemoveResponse,
-    HistoryRestoreRequest, HistoryRestoreResponse, MediaItem, MediaKind, RemoteEvent,
-    StreamCandidate, StreamResolveRequest, SubtitleSearchRequest, SubtitleSearchResponse,
-    TrailerResponse, WatchProgress,
+    ApiErrorBody, DeviceProfile, EffectiveDeviceProfile, HistoryRemoveRequest,
+    HistoryRemoveResponse, HistoryRestoreRequest, HistoryRestoreResponse, MediaItem, MediaKind,
+    RemoteEvent, StreamCandidate, StreamResolveRequest, SubtitleSearchRequest,
+    SubtitleSearchResponse, TrailerResponse, WatchProgress,
 };
 
 use crate::anime::{SingleFlight, enter_single_flight};
@@ -5352,7 +5352,7 @@ async fn register_device(
     State(state): State<Arc<BrainState>>,
     Extension(access): Extension<ClientAccess>,
     Json(profile): Json<DeviceProfile>,
-) -> Result<Json<DeviceProfile>, ApiError> {
+) -> Result<Json<EffectiveDeviceProfile>, ApiError> {
     if !crate::remote::valid_device_profile(&profile) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -8963,6 +8963,78 @@ mod tests {
         assert!(device.telemetry.as_ref().unwrap().updated_at.is_some());
         state.hub.disconnect(connection);
         assert!(!state.hub.list_devices()[0].online);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On an HDR10 display a TV registers `supports_dolby_vision: false`, so an override to
+    /// `false` leaves the effective profile unchanged. The TV still has to see it.
+    #[tokio::test]
+    async fn device_profile_names_a_dolby_vision_override_that_matches_the_base() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let mut profile = DeviceProfile::fire_tv_aftdct31("tv-hdr10");
+        profile.supports_dolby_vision = false;
+        // `Some(Null)` is "no override"; `None` would be a Brain too old to say.
+        let register = || async {
+            let reply: serde_json::Value = client
+                .post(format!("{base}/api/v1/devices/register"))
+                .json(&profile)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(reply["device_id"], "tv-hdr10");
+            assert_eq!(reply["supports_dolby_vision"], false);
+            reply.get("dolby_vision_override").cloned()
+        };
+        let listed = || {
+            let rows = serde_json::to_value(state.hub.list_devices()).unwrap();
+            assert_eq!(rows[0]["profile"]["supports_dolby_vision"], false);
+            rows[0].get("dolby_vision_override").cloned()
+        };
+        assert_eq!(register().await, Some(json!(null)));
+        assert_eq!(listed(), Some(json!(null)));
+
+        let patch = |body: serde_json::Value| {
+            client
+                .post(format!("{base}/api/v1/devices/tv-hdr10/profile"))
+                .header(&ADMIN_HEADER, &state.admin_token)
+                .json(&body)
+                .send()
+        };
+        // Overriding something else says nothing about Dolby Vision.
+        assert_eq!(
+            patch(json!({ "name": "Den" })).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(listed(), Some(json!(null)));
+
+        let (socket, mut rx) = state.hub.connect().unwrap();
+        state
+            .register_device(profile.clone(), Some(socket), &ClientAccess::OpenLan)
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        let off = json!({ "supports_dolby_vision": false });
+        assert_eq!(patch(off).await.unwrap().status(), StatusCode::OK);
+        let frame: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["type"], "device_list");
+        assert_eq!(frame["devices"][0]["dolby_vision_override"], false);
+        // The TV is online here, then offline: both ways of answering `register` name it.
+        assert_eq!(register().await, Some(json!(false)));
+        state.hub.disconnect(socket);
+        assert_eq!(register().await, Some(json!(false)));
+
+        // A restarted Brain reads it back from disk.
+        assert!(state.hub.remove_offline_device("tv-hdr10"));
+        state.initialize().await.unwrap();
+        assert_eq!(listed(), Some(json!(false)));
+
+        // Forgetting the TV drops its overrides.
+        state.remove_offline_device("tv-hdr10").await.unwrap();
+        assert_eq!(register().await, Some(json!(null)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

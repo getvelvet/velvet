@@ -679,9 +679,7 @@ class MainActivity :
         appliedAudioOverride = AudioOutput.fromWire(savedAudioOverride())?.wire
         cachedAudioRoute = probeAudioRouteIfAuto()
         profile = buildProfile()
-        hasDolbyVisionDecoder = DeviceProfiles.hasDolbyVisionDecoder(
-            Build.MODEL.orEmpty(), Build.DEVICE.orEmpty(),
-        ) { probeDecoderSupport().dolbyVision }
+        hasDolbyVisionDecoder = readDolbyVisionDecoder()
         emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
         val choice = readBrainChoice()
         brainUrl = choice.url
@@ -1586,6 +1584,10 @@ class MainActivity :
         )
     }
 
+    private fun readDolbyVisionDecoder(): Boolean = DeviceProfiles.hasDolbyVisionDecoder(
+        Build.MODEL.orEmpty(), Build.DEVICE.orEmpty(),
+    ) { probeDecoderSupport().dolbyVision }
+
     private fun probeDecoderSupport(): CodecSupport {
         val prefs = preferences()
         val fp = Build.FINGERPRINT.orEmpty()
@@ -2010,7 +2012,7 @@ class MainActivity :
         updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
         brainReachable = false
         brainFailed = false
-        onEffectiveDolbyVision(null) // an override belongs to the Brain that set it
+        onDolbyVisionPolicy(DolbyVisionPolicy.Override(null)) // an override belongs to the Brain that set it
         notice?.let { showNotice(it) }
         if (started) connect()
     }
@@ -2817,6 +2819,9 @@ class MainActivity :
         playback.setForcedOverlayEnabled(defaultCaptions.translateForeign)
         // The Brain address is not a preference: a reset keeps a manual address and its source.
         applyPlaybackSettings(defaultPlayback)
+        // The codec cache is gone, so the player follows the fresh probe too.
+        hasDolbyVisionDecoder = readDolbyVisionDecoder()
+        playback.setSupportsDolbyVision(allowDolbyVisionDecoder)
         ViewerPlaybackPrefs.blurFallbackPrefKey(brain.viewer)?.let { key ->
             if (preferences().contains(key)) {
                 preferences().edit().remove(key).apply()
@@ -3250,9 +3255,12 @@ class MainActivity :
         }
     }
 
-    override fun onEffectiveDolbyVision(supported: Boolean?) {
-        val next = supported?.let {
-            DeviceProfiles.dolbyVisionOverride(dolbyVisionOverride, profile.supportsDolbyVision, it)
+    override fun onDolbyVisionPolicy(policy: DolbyVisionPolicy) {
+        val next = when (policy) {
+            is DolbyVisionPolicy.Override -> policy.value
+            is DolbyVisionPolicy.Effective -> DeviceProfiles.dolbyVisionOverride(
+                dolbyVisionOverride, profile.supportsDolbyVision, policy.supported,
+            )
         }
         if (next == dolbyVisionOverride) return
         dolbyVisionOverride = next

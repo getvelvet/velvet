@@ -731,9 +731,25 @@ enum class PlaybackAction(val wire: String) {
     }
 }
 
+/** What a Brain says about Dolby Vision on this TV. */
+sealed interface DolbyVisionPolicy {
+    /** Turns Dolby Vision off, so it is safe to apply even from a row that may be stale. */
+    val turnsOff: Boolean
+
+    /** The explicit override, or null when the Brain has none. */
+    data class Override(val value: Boolean?) : DolbyVisionPolicy {
+        override val turnsOff get() = value == false
+    }
+
+    /** Older Brains send only the effective value, which may just echo what this TV registered. */
+    data class Effective(val supported: Boolean) : DolbyVisionPolicy {
+        override val turnsOff get() = !supported
+    }
+}
+
 /** What a `device_list` frame says about this TV; the defaults mean it is not listed. */
 data class OwnDeviceRow(
-    val effectiveDolbyVision: Boolean? = null,
+    val dolbyVision: DolbyVisionPolicy? = null,
     val roomRev: Long = 0L,
 )
 
@@ -753,11 +769,11 @@ internal class RegistrationWatch {
     }
 
     /** The Dolby Vision policy to apply from [row], or null to keep the current one. */
-    fun dolbyVisionFrom(row: OwnDeviceRow): Boolean? {
-        val supported = row.effectiveDolbyVision ?: return null
-        // Not registered yet: the row may turn Dolby Vision off but not on.
-        val floor = registeredRoomRev ?: return if (supported) null else false
-        return supported.takeIf { row.roomRev >= floor }
+    fun dolbyVisionFrom(row: OwnDeviceRow): DolbyVisionPolicy? {
+        val policy = row.dolbyVision ?: return null
+        // Not registered yet: the row may turn Dolby Vision off, but not on or back to the default.
+        val floor = registeredRoomRev ?: return policy.takeIf { it.turnsOff }
+        return policy.takeIf { row.roomRev >= floor }
     }
 }
 
@@ -864,21 +880,18 @@ sealed interface RemoteCommand {
 
     companion object {
         /**
-         * Extracts the Brain's effective `supports_dolby_vision` flag for [deviceId] from a
-         * `device_list` frame, completely independent of [DeviceAudience] viewer state.
+         * This TV's row in a `device_list` frame, or null for any other frame. Completely
+         * independent of [DeviceAudience] viewer state.
          */
-        fun parseEffectiveDolbyVision(json: String, deviceId: String): Boolean? =
-            parseOwnDeviceRow(json, deviceId)?.effectiveDolbyVision
-
-        /** This TV's row in a `device_list` frame, or null for any other frame. */
         fun parseOwnDeviceRow(json: String, deviceId: String): OwnDeviceRow? {
             val o = parseObject(json) ?: return null
             if (o.str("type") != "device_list") return null
             val device = o.optJSONArray("devices")?.objects()?.firstOrNull { it.str("device_id") == deviceId }
                 ?: return OwnDeviceRow()
             return OwnDeviceRow(
-                effectiveDolbyVision = device.optJSONObject("profile")
-                    ?.let { DeviceProfiles.parseEffectiveDolbyVision(it, deviceId) },
+                dolbyVision = DeviceProfiles.parseDolbyVisionPolicy(
+                    device, device.optJSONObject("profile"), deviceId,
+                ),
                 roomRev = device.optLong("room_rev", 0L),
             )
         }

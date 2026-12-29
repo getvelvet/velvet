@@ -250,7 +250,7 @@ object DeviceProfiles {
 
     /**
      * The Brain's explicit Dolby Vision override implied by an [effective] policy, or null when it
-     * only echoes the [base] this TV registered.
+     * only echoes the [base] this TV registered. Only for a Brain too old to name the override.
      *
      * An override the [base] has since come to match (a DV-off TV moved to an HDR10 display) looks
      * just like an echo, so [current] is kept until the Brain reports otherwise.
@@ -267,6 +267,25 @@ object DeviceProfiles {
         val reportedId = json.opt("device_id") as? String
         if (reportedId != null && reportedId != expectedDeviceId) return null
         return json.opt("supports_dolby_vision") as? Boolean
+    }
+
+    /**
+     * The Dolby Vision policy in [json], a `/register` response or this TV's `device_list` row, whose
+     * effective profile is [profile]. Null when it holds none for [expectedDeviceId].
+     */
+    fun parseDolbyVisionPolicy(
+        json: JSONObject,
+        profile: JSONObject?,
+        expectedDeviceId: String,
+    ): DolbyVisionPolicy? {
+        val reportedId = json.opt("device_id") as? String
+        if (reportedId != null && reportedId != expectedDeviceId) return null
+        return when (val override = json.opt("dolby_vision_override")) {
+            is Boolean -> DolbyVisionPolicy.Override(override)
+            JSONObject.NULL -> DolbyVisionPolicy.Override(null)
+            else -> profile?.let { parseEffectiveDolbyVision(it, expectedDeviceId) }
+                ?.let(DolbyVisionPolicy::Effective)
+        }
     }
 
     /**

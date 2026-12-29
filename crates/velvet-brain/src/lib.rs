@@ -88,10 +88,11 @@ use velvet_plugins::{
     AddonSecret, KNOWN_SLOTS, MAX_ADDONS, PluginHost, SecretConfig, secret_for_slot,
 };
 use velvet_proto::{
-    AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HistoryRemoveResponse,
-    HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, PairingInfo,
-    PairingLinkResponse, RemoteEvent, ResolveTrace, StreamCandidate, StreamResolveRequest,
-    StreamResolveResponse, SubtitleSearchRequest, SubtitleSearchResponse, WatchProgress,
+    AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, EffectiveDeviceProfile,
+    HistoryRemoveResponse, HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind,
+    PairingInfo, PairingLinkResponse, RemoteEvent, ResolveTrace, StreamCandidate,
+    StreamResolveRequest, StreamResolveResponse, SubtitleSearchRequest, SubtitleSearchResponse,
+    WatchProgress,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -548,7 +549,7 @@ pub(crate) enum ClientAccess {
 
 /// Outcome of a device profile registration.
 pub(crate) enum DeviceRegistration {
-    Registered(DeviceProfile),
+    Registered(EffectiveDeviceProfile),
     /// The caller's enrollment does not own this device ID.
     NotOwner,
     /// The device is claimed by another live connection or the device table is full.
@@ -1429,7 +1430,7 @@ impl BrainState {
             }));
         });
         for profile in self.db.devices().await? {
-            let profile = match self.effective_device_profile(profile.clone()).await {
+            let profile = match self.apply_device_overrides(profile.clone()).await {
                 Ok(profile) => profile,
                 Err(err) => {
                     tracing::warn!(
@@ -1437,7 +1438,7 @@ impl BrainState {
                         error = %err,
                         "skipping corrupt device profile overrides during startup"
                     );
-                    profile
+                    profile.into()
                 }
             };
             self.hub.register_disconnected_device(profile);
@@ -2106,7 +2107,7 @@ impl BrainState {
         connection: Option<uuid::Uuid>,
         access: &ClientAccess,
         mode: remote::DeviceReplaceMode,
-    ) -> Result<Result<Option<DeviceProfile>, NotDeviceOwner>> {
+    ) -> Result<Result<Option<EffectiveDeviceProfile>, NotDeviceOwner>> {
         if !remote::valid_device_profile(&profile) {
             return Ok(Ok(None));
         }
@@ -2134,16 +2135,16 @@ impl BrainState {
             // TVs also request the effective profile over HTTP after connecting.
             // Only the owning socket may change a live device's base profile.
             return match self.db.get_device(id).await? {
-                Some(existing) => Ok(Ok(Some(self.effective_device_profile(existing).await?))),
+                Some(existing) => Ok(Ok(Some(self.apply_device_overrides(existing).await?))),
                 None => Ok(Ok(None)),
             };
         }
-        let effective = self.effective_device_profile(profile.clone()).await?;
-        let effective = if remote::valid_device_profile(&effective) {
+        let effective = self.apply_device_overrides(profile.clone()).await?;
+        let effective = if remote::valid_device_profile(&effective.profile) {
             effective
         } else {
             // Legacy overrides may predate the field limits.
-            profile.clone()
+            profile.clone().into()
         };
         let changed = self.db.get_device(id).await?.as_ref() != Some(&profile);
         self.db.register_device(&profile).await?;
@@ -2178,7 +2179,7 @@ impl BrainState {
                     self.wan.ensure_recovery_loop();
                 }
                 // Prune stale offline duplicates left behind by app reinstalls with a new random ID.
-                for stale_id in self.hub.stale_offline_duplicates(&effective) {
+                for stale_id in self.hub.stale_offline_duplicates(&effective.profile) {
                     if let Err(error) = self.remove_offline_device_locked(&stale_id).await {
                         tracing::warn!(%error, "could not prune an offline TV after reinstall");
                     }
@@ -2241,6 +2242,7 @@ impl BrainState {
         let key = device_override_key(device_id);
         let mut overrides = self.device_profile_overrides(device_id).await?;
         merge_device_patch(&mut overrides, patch);
+        let dolby_vision_override = overrides.supports_dolby_vision;
         apply_device_patch(&mut profile, overrides.clone());
         if !remote::valid_device_profile(&profile) {
             anyhow::bail!("invalid device profile fields");
@@ -2250,7 +2252,11 @@ impl BrainState {
             .await?;
         self.prefetch.clear_screen(device_id);
         let changed = self.hub.device(device_id).and_then(|d| d.profile).as_ref() != Some(&profile);
-        self.hub.register_disconnected_device(profile.clone());
+        self.hub
+            .register_disconnected_device(EffectiveDeviceProfile {
+                profile: profile.clone(),
+                dolby_vision_override,
+            });
         if changed {
             self.reassess_radar_screen(device_id).await;
         }
@@ -2293,10 +2299,21 @@ impl BrainState {
             .map(Option::unwrap_or_default)
     }
 
-    async fn effective_device_profile(&self, mut profile: DeviceProfile) -> Result<DeviceProfile> {
+    async fn effective_device_profile(&self, profile: DeviceProfile) -> Result<DeviceProfile> {
+        Ok(self.apply_device_overrides(profile).await?.profile)
+    }
+
+    async fn apply_device_overrides(
+        &self,
+        mut profile: DeviceProfile,
+    ) -> Result<EffectiveDeviceProfile> {
         let patch = self.device_profile_overrides(&profile.device_id).await?;
+        let dolby_vision_override = patch.supports_dolby_vision;
         apply_device_patch(&mut profile, patch);
-        Ok(profile)
+        Ok(EffectiveDeviceProfile {
+            profile,
+            dolby_vision_override,
+        })
     }
 
     pub fn note_bound_addr(&self, addr: SocketAddr) {

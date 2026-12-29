@@ -538,6 +538,28 @@ pub struct DeviceProfile {
     pub containers: Vec<String>,
 }
 
+/// A TV's profile with its overrides applied, as `POST /api/v1/devices/register` returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveDeviceProfile {
+    #[serde(flatten)]
+    pub profile: DeviceProfile,
+    /// The explicit `supports_dolby_vision` override, which the profile alone cannot show when it
+    /// matches what the TV reported. Always sent, `null` for no override: a missing key tells the
+    /// TV that this Brain is too old to say.
+    #[serde(default)]
+    pub dolby_vision_override: Option<bool>,
+}
+
+impl From<DeviceProfile> for EffectiveDeviceProfile {
+    /// A profile without overrides.
+    fn from(profile: DeviceProfile) -> Self {
+        Self {
+            profile,
+            dolby_vision_override: None,
+        }
+    }
+}
+
 /// What kind of screen a [`DeviceProfile`] describes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1137,6 +1159,9 @@ pub struct ConnectedDeviceSummary {
     pub telemetry: Option<DeviceTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<DeviceProfile>,
+    /// See [`EffectiveDeviceProfile::dolby_vision_override`].
+    #[serde(default)]
+    pub dolby_vision_override: Option<bool>,
     /// Room revision: bumped whenever the playing item, its `playback_id` or the
     /// screen changes. Plans pin it as a precondition (`409` when it moved).
     #[serde(default, skip_serializing_if = "is_zero_u64")]

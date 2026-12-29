@@ -181,8 +181,8 @@ class VelvetBrainClient(
 
         fun onRadar(json: String) {}
 
-        /** Effective Dolby Vision policy from Brain (`null` resets to local hardware base). */
-        fun onEffectiveDolbyVision(supported: Boolean?) {}
+        /** The Brain's Dolby Vision policy for this TV. `Override(null)` follows the hardware. */
+        fun onDolbyVisionPolicy(policy: DolbyVisionPolicy) {}
 
         fun onRemoteCommand(command: RemoteCommand)
 
@@ -289,7 +289,7 @@ class VelvetBrainClient(
     private var selectingProfile = false
     private var refreshAfterSelect = false
     private var audience: RemoteCommand.DeviceAudience? = null
-    private var lastEffectiveDolbyVision: Boolean? = null
+    private var lastDolbyVision: DolbyVisionPolicy? = null
     private var policy: ViewerPolicy? = null
     internal val pendingRoomPlay = PendingRoomPlay()
     private var radarRequest = 0L
@@ -391,8 +391,8 @@ class VelvetBrainClient(
         if (baseUrl.isNotEmpty() && baseUrl != brainUrl) {
             viewer = null
             resetProfiles = true
-            lastEffectiveDolbyVision = null
-            listener.onEffectiveDolbyVision(null)
+            lastDolbyVision = null
+            listener.onDolbyVisionPolicy(DolbyVisionPolicy.Override(null))
         }
         baseUrl = brainUrl
         synchronized(trustLock) {
@@ -532,14 +532,11 @@ class VelvetBrainClient(
         controlPost("/api/v1/devices/register", profile.toJson(), token, publish = false) { result ->
             result.onSuccess { body ->
                 // HTTP /register may return a stale online base while a previous socket lingers on
-                // Brain (lib.rs short-circuit), so only narrow true -> false here; device_list
-                // widens false -> true once this TV's socket is registered (RegistrationWatch).
-                val effectiveDv = runCatching {
-                    DeviceProfiles.parseEffectiveDolbyVision(JSONObject(body), profile.deviceId)
-                }.getOrNull()
-                if (effectiveDv == false) {
-                    applyEffectiveDolbyVision(false)
-                }
+                // Brain (lib.rs short-circuit), so only turn Dolby Vision off here; device_list turns
+                // it on or clears an override once this TV's socket is registered (RegistrationWatch).
+                runCatching {
+                    JSONObject(body).let { DeviceProfiles.parseDolbyVisionPolicy(it, it, profile.deviceId) }
+                }.getOrNull()?.takeIf { it.turnsOff }?.let(::applyDolbyVision)
                 bearer = token
                 enrollment = null
                 revokeRepin()
@@ -1050,16 +1047,16 @@ class VelvetBrainClient(
         }
     }
 
-    private fun applyEffectiveDolbyVision(supported: Boolean) {
-        if (lastEffectiveDolbyVision == supported) return
-        lastEffectiveDolbyVision = supported
-        listener.onEffectiveDolbyVision(supported)
+    private fun applyDolbyVision(policy: DolbyVisionPolicy) {
+        if (lastDolbyVision == policy) return
+        lastDolbyVision = policy
+        listener.onDolbyVisionPolicy(policy)
     }
 
     /** Updates the active TV profile (audio route or display change) and re-registers with Brain immediately. */
     fun updateProfile(next: VelvetDeviceProfile) {
         // The same effective policy means something else against a new base, so report it again.
-        if (next.supportsDolbyVision != profile.supportsDolbyVision) lastEffectiveDolbyVision = null
+        if (next.supportsDolbyVision != profile.supportsDolbyVision) lastDolbyVision = null
         profile = next
         if (!running) return
         registerDevice()
@@ -2125,7 +2122,7 @@ class VelvetBrainClient(
                     RemoteCommand.parseRegisteredRoomRev(text, profile.deviceId)?.let(registration::acknowledge)
                     RemoteCommand.parseOwnDeviceRow(text, profile.deviceId)
                         ?.let(registration::dolbyVisionFrom)
-                        ?.let { effectiveDv -> onMain(webSocket) { applyEffectiveDolbyVision(effectiveDv) } }
+                        ?.let { dolbyVision -> onMain(webSocket) { applyDolbyVision(dolbyVision) } }
                     val receivedFor = viewer
                     val command = RemoteCommand.parse(text, profile.deviceId) ?: return
                     if (command is RemoteCommand.DeviceAudience) announced = command

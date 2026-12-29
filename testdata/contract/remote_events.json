@@ -67,6 +67,7 @@
         "name": "Living Room Fire TV",
         "model": "AFTDCT31",
         "online": true,
+        "dolby_vision_override": null,
         "now_playing": null,
         "screen": "home"
       }
@@ -86,6 +87,7 @@
         "name": "Living Room Fire TV",
         "model": "AFTDCT31",
         "online": true,
+        "dolby_vision_override": null,
         "screen": "player",
         "now_playing": {
           "media_id": "series:1396",
@@ -139,6 +141,7 @@
         "name": "Living Room",
         "model": "Shield",
         "online": true,
+        "dolby_vision_override": false,
         "now_playing": {
           "media_id": "series:1399",
           "title": "Winter Is Coming",

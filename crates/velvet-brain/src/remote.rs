@@ -7,7 +7,8 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, watch};
 use uuid::Uuid;
 use velvet_proto::{
-    ConnectedDeviceSummary, DeviceProfile, DeviceTelemetry, PlaybackBuffer, RemoteEvent,
+    ConnectedDeviceSummary, DeviceProfile, DeviceTelemetry, EffectiveDeviceProfile, PlaybackBuffer,
+    RemoteEvent,
 };
 
 /// Why a live `/ws/remote` socket ended. First reason wins so writer and reader
@@ -615,7 +616,11 @@ impl RemoteHub {
             .is_some_and(|device| device.connection_id.is_some())
     }
 
-    pub fn register_device(&self, connection_id: Uuid, profile: DeviceProfile) -> bool {
+    pub fn register_device(
+        &self,
+        connection_id: Uuid,
+        profile: impl Into<EffectiveDeviceProfile>,
+    ) -> bool {
         self.register_device_with_mode(connection_id, profile, DeviceReplaceMode::Exclusive)
     }
 
@@ -628,9 +633,13 @@ impl RemoteHub {
     pub(crate) fn register_device_with_mode(
         &self,
         connection_id: Uuid,
-        profile: DeviceProfile,
+        profile: impl Into<EffectiveDeviceProfile>,
         mode: DeviceReplaceMode,
     ) -> bool {
+        let EffectiveDeviceProfile {
+            profile,
+            dolby_vision_override,
+        } = profile.into();
         let (displaced_entry, acknowledged) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !valid_device_profile(&profile)
@@ -649,7 +658,7 @@ impl RemoteHub {
                 .device_id
                 .get_or_insert_with(|| profile.device_id.clone());
             let tx = connection.tx.clone();
-            let entry = upsert_profile(&mut inner, profile);
+            let entry = upsert_profile(&mut inner, profile, dolby_vision_override);
             if entry.connection_id != Some(connection_id) {
                 entry.reported_at = None;
                 entry.summary.screen = None;
@@ -1023,13 +1032,17 @@ impl RemoteHub {
         }
     }
 
-    pub fn register_disconnected_device(&self, profile: DeviceProfile) -> bool {
+    pub fn register_disconnected_device(&self, profile: impl Into<EffectiveDeviceProfile>) -> bool {
+        let EffectiveDeviceProfile {
+            profile,
+            dolby_vision_override,
+        } = profile.into();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !valid_device_profile(&profile) || !inner.can_add_device(&profile.device_id) {
                 return false;
             }
-            upsert_profile(&mut inner, profile);
+            upsert_profile(&mut inner, profile, dolby_vision_override);
         }
         self.broadcast_device_list();
         true
@@ -1412,7 +1425,11 @@ impl HubInner {
     }
 }
 
-fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEntry {
+fn upsert_profile(
+    inner: &mut HubInner,
+    profile: DeviceProfile,
+    dolby_vision_override: Option<bool>,
+) -> &mut DeviceEntry {
     let entry = inner
         .devices
         .entry(profile.device_id.clone())
@@ -1426,6 +1443,7 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
                 screen: None,
                 telemetry: None,
                 profile: None,
+                dolby_vision_override: None,
                 room_rev: inner.removed_room_rev,
                 audience: None,
             },
@@ -1438,6 +1456,7 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
     entry.summary.name.clone_from(&profile.name);
     entry.summary.model.clone_from(&profile.model);
     entry.summary.profile = Some(profile);
+    entry.summary.dolby_vision_override = dolby_vision_override;
     entry
 }
 
@@ -1923,14 +1942,22 @@ mod tests {
         let row = &after[1]["devices"][0];
         assert_eq!(row["room_rev"], room_rev);
         assert_eq!(row["profile"]["supports_dolby_vision"], false);
+        assert_eq!(row.get("dolby_vision_override"), Some(&json!(null)));
 
-        // An explicit profile override keeps the acknowledged revision.
-        profile.supports_dolby_vision = true;
-        assert!(hub.register_disconnected_device(profile));
-        let overridden = frames(&mut rx);
-        let row = &overridden[0]["devices"][0];
-        assert_eq!(row["room_rev"], room_rev);
-        assert_eq!(row["profile"]["supports_dolby_vision"], true);
+        // An explicit profile override keeps the acknowledged revision, and is named even when it
+        // matches what the TV registered.
+        for value in [false, true] {
+            profile.supports_dolby_vision = value;
+            assert!(hub.register_disconnected_device(EffectiveDeviceProfile {
+                profile: profile.clone(),
+                dolby_vision_override: Some(value),
+            }));
+            let overridden = frames(&mut rx);
+            let row = &overridden[0]["devices"][0];
+            assert_eq!(row["room_rev"], room_rev);
+            assert_eq!(row["profile"]["supports_dolby_vision"], value);
+            assert_eq!(row["dolby_vision_override"], value);
+        }
 
         for others in [&mut old_rx, &mut phone_rx] {
             assert!(
