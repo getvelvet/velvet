@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::watch;
 
 use super::clock;
 use super::{PlaybackLane, ReadAheadMetrics, UpstreamFault};
@@ -37,13 +37,88 @@ fn bytes_to_pages(bytes: u64) -> u32 {
     u32::try_from(pages).unwrap_or(u32::MAX)
 }
 
+/// Which reservation of a [`PageBudget`] a permit's pages came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    General,
+    Frontier,
+}
+
+/// A fixed number of pages, taken and returned without a lock. Nothing waits
+/// for pages: a caller that gets none tries again after its next wake-up.
+struct PagePool {
+    cap: usize,
+    used: AtomicUsize,
+}
+
+impl PagePool {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_take(&self, pages: u32) -> bool {
+        let pages = pages as usize;
+        let mut used = self.used.load(Ordering::Relaxed);
+        while pages <= self.cap - used {
+            match self.used.compare_exchange_weak(
+                used,
+                used + pages,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => used = actual,
+            }
+        }
+        false
+    }
+
+    fn give_back(&self, pages: u32) {
+        let before = self.used.fetch_sub(pages as usize, Ordering::AcqRel);
+        debug_assert!(before >= pages as usize, "returned more pages than taken");
+    }
+}
+
+/// The general pool, and the reserve only a frontier fetch may fall back to.
+struct PageBudget {
+    general: PagePool,
+    frontier: PagePool,
+}
+
+impl PageBudget {
+    fn new(general_pages: usize, frontier_pages: usize) -> Self {
+        Self {
+            general: PagePool::new(general_pages),
+            frontier: PagePool::new(frontier_pages),
+        }
+    }
+
+    fn try_take(&self, pages: u32, is_frontier: bool) -> Option<Pool> {
+        if self.general.try_take(pages) {
+            Some(Pool::General)
+        } else if is_frontier && self.frontier.try_take(pages) {
+            Some(Pool::Frontier)
+        } else {
+            None
+        }
+    }
+
+    fn give_back(&self, pages: u32, pool: Pool) {
+        match pool {
+            Pool::General => self.general.give_back(pages),
+            Pool::Frontier => self.frontier.give_back(pages),
+        }
+    }
+}
+
 /// Process-wide RAM cap across all concurrent LAN read-ahead streams.
 pub struct MemoryBudget {
     max_bytes: u64,
-    general_sem: Arc<Semaphore>,
-    general_pages: usize,
+    pages: PageBudget,
     active_streams: AtomicUsize,
-    frontier_sem: Arc<Semaphore>,
     used_bytes: AtomicU64,
     peak_bytes: AtomicU64,
 }
@@ -64,10 +139,8 @@ impl MemoryBudget {
         let general_pages = total_pages.saturating_sub(frontier_pages).max(1);
         Self {
             max_bytes,
-            general_sem: Arc::new(Semaphore::new(general_pages)),
-            general_pages,
+            pages: PageBudget::new(general_pages, frontier_pages),
             active_streams: AtomicUsize::new(0),
-            frontier_sem: Arc::new(Semaphore::new(frontier_pages)),
             used_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
         }
@@ -111,17 +184,7 @@ impl MemoryBudget {
 
     fn allows_speculation(&self, lane_pages: usize) -> bool {
         let streams = self.active_streams.load(Ordering::Acquire).max(1);
-        lane_pages <= self.general_pages.div_ceil(streams)
-    }
-
-    fn try_acquire_pages(&self, pages: u32, is_frontier: bool) -> Option<OwnedSemaphorePermit> {
-        if let Ok(p) = self.general_sem.clone().try_acquire_many_owned(pages) {
-            return Some(p);
-        }
-        if is_frontier && let Ok(p) = self.frontier_sem.clone().try_acquire_many_owned(pages) {
-            return Some(p);
-        }
-        None
+        lane_pages <= self.pages.general.cap.div_ceil(streams)
     }
 }
 
@@ -129,9 +192,7 @@ impl MemoryBudget {
 pub struct StreamBudget {
     global: Arc<MemoryBudget>,
     max_bytes: u64,
-    speculative_sem: Arc<Semaphore>,
-    speculative_pages: usize,
-    frontier_sem: Arc<Semaphore>,
+    pages: PageBudget,
     used_bytes: AtomicU64,
     peak_bytes: AtomicU64,
 }
@@ -146,9 +207,7 @@ impl StreamBudget {
         Self {
             global,
             max_bytes,
-            speculative_sem: Arc::new(Semaphore::new(speculative_pages)),
-            speculative_pages,
-            frontier_sem: Arc::new(Semaphore::new(frontier_pages)),
+            pages: PageBudget::new(speculative_pages, frontier_pages),
             used_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
         }
@@ -183,27 +242,18 @@ impl StreamBudget {
         let pages = bytes_to_pages(bytes);
         let rounded = (pages as u64) * PAGE_BYTES;
 
-        let stream_permit =
-            if let Ok(p) = self.speculative_sem.clone().try_acquire_many_owned(pages) {
-                p
-            } else if is_frontier {
-                self.frontier_sem
-                    .clone()
-                    .try_acquire_many_owned(pages)
-                    .ok()?
-            } else {
-                return None;
-            };
+        let stream_pool = self.pages.try_take(pages, is_frontier)?;
 
         // Existing reservations remain valid when another lane joins. Fresh
         // speculative reservations wait for the lane to drain into its share.
-        let lane_pages = self.speculative_pages - self.speculative_sem.available_permits();
-        if !is_frontier && !self.global.allows_speculation(lane_pages) {
-            return None;
-        }
-
-        let Some(global_permit) = self.global.try_acquire_pages(pages, is_frontier) else {
-            drop(stream_permit);
+        let lane_pages = self.pages.general.used.load(Ordering::Acquire);
+        let global_pool = if is_frontier || self.global.allows_speculation(lane_pages) {
+            self.global.pages.try_take(pages, is_frontier)
+        } else {
+            None
+        };
+        let Some(global_pool) = global_pool else {
+            self.pages.give_back(pages, stream_pool);
             return None;
         };
 
@@ -224,10 +274,11 @@ impl StreamBudget {
 
         Some(Arc::new(MemoryPermit {
             bytes: rounded,
+            pages,
             global: self.global.clone(),
+            global_pool,
             stream: self.clone(),
-            _global_permit: global_permit,
-            _stream_permit: stream_permit,
+            stream_pool,
         }))
     }
 }
@@ -236,10 +287,11 @@ impl StreamBudget {
 /// both stream and global RAM.
 pub struct MemoryPermit {
     bytes: u64,
+    pages: u32,
     global: Arc<MemoryBudget>,
+    global_pool: Pool,
     stream: Arc<StreamBudget>,
-    _global_permit: OwnedSemaphorePermit,
-    _stream_permit: OwnedSemaphorePermit,
+    stream_pool: Pool,
 }
 
 impl MemoryPermit {
@@ -250,8 +302,12 @@ impl MemoryPermit {
 
 impl Drop for MemoryPermit {
     fn drop(&mut self) {
+        // Bytes before pages, so whoever takes these pages next never sees
+        // `used_bytes` above the cap.
         self.global.record_sub(self.bytes);
         saturating_sub_u64(&self.stream.used_bytes, self.bytes);
+        self.global.pages.give_back(self.pages, self.global_pool);
+        self.stream.pages.give_back(self.pages, self.stream_pool);
     }
 }
 
@@ -1033,5 +1089,99 @@ impl Drop for BodyLease {
         self.metrics
             .buffered_bytes_ahead
             .store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn used(pages: &PageBudget) -> (usize, usize) {
+        (
+            pages.general.used.load(Ordering::Acquire),
+            pages.frontier.used.load(Ordering::Acquire),
+        )
+    }
+
+    #[test]
+    fn a_permit_returns_its_pages_to_the_pools_they_came_from() {
+        // Global: 6 general + 2 frontier pages. Lane: 3 speculative + 1 frontier.
+        let global = Arc::new(MemoryBudget::with_frontier_reserve(
+            8 * PAGE_BYTES,
+            2 * PAGE_BYTES,
+        ));
+        let lane = Arc::new(StreamBudget::new(
+            global.clone(),
+            4 * PAGE_BYTES,
+            PAGE_BYTES,
+        ));
+        let speculative = lane.try_reserve(3 * PAGE_BYTES, false).unwrap();
+        assert!(lane.try_reserve(1, false).is_none(), "reserve is not lent");
+        let frontier = lane.try_reserve(1, true).unwrap();
+        assert_eq!((used(&lane.pages), used(&global.pages)), ((3, 1), (4, 0)));
+        assert!(lane.try_reserve(1, true).is_none(), "lane is full");
+        drop(speculative);
+        assert_eq!((used(&lane.pages), used(&global.pages)), ((0, 1), (1, 0)));
+        drop(frontier);
+        assert_eq!((used(&lane.pages), used(&global.pages)), ((0, 0), (0, 0)));
+        assert_eq!((lane.used_bytes(), global.used_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn a_reservation_the_global_budget_refuses_leaves_the_lane_unchanged() {
+        let global = Arc::new(MemoryBudget::with_frontier_reserve(
+            4 * PAGE_BYTES,
+            PAGE_BYTES,
+        ));
+        let lane = Arc::new(StreamBudget::new(
+            global.clone(),
+            64 * PAGE_BYTES,
+            8 * PAGE_BYTES,
+        ));
+        for is_frontier in [false, true] {
+            assert!(lane.try_reserve(5 * PAGE_BYTES, is_frontier).is_none());
+        }
+        // More than a lane's fair share is refused before the global pool.
+        global.active_streams.store(3, Ordering::Release);
+        assert!(lane.try_reserve(2 * PAGE_BYTES, false).is_none());
+        assert_eq!((used(&lane.pages), used(&global.pages)), ((0, 0), (0, 0)));
+        assert_eq!(global.peak_bytes(), 0);
+    }
+
+    #[test]
+    fn concurrent_lanes_never_exceed_a_cap_or_lose_a_page() {
+        const GLOBAL: u64 = 24 * PAGE_BYTES;
+        const LANE: u64 = 12 * PAGE_BYTES;
+        let global = Arc::new(MemoryBudget::with_frontier_reserve(GLOBAL, 6 * PAGE_BYTES));
+        let lanes: Vec<_> = (0..3)
+            .map(|_| Arc::new(StreamBudget::new(global.clone(), LANE, 2 * PAGE_BYTES)))
+            .collect();
+        std::thread::scope(|scope| {
+            for thread in 0..6u64 {
+                let lane = &lanes[thread as usize % lanes.len()];
+                let global = &global;
+                scope.spawn(move || {
+                    let mut held = VecDeque::new();
+                    let mut taken = 0;
+                    for step in 0..20_000u64 {
+                        let pages = 1 + (step * 7 + thread) % 4;
+                        let reserved = lane.try_reserve(pages * PAGE_BYTES, step % 3 == 0);
+                        taken += u64::from(reserved.is_some());
+                        held.extend(reserved);
+                        assert!(global.used_bytes() <= GLOBAL && lane.used_bytes() <= LANE);
+                        if held.len() > 3 || step % 2 == 0 {
+                            held.pop_front();
+                        }
+                    }
+                    assert!(taken > 0);
+                });
+            }
+        });
+        assert!(global.peak_bytes() <= GLOBAL);
+        assert_eq!((used(&global.pages), global.used_bytes()), ((0, 0), 0));
+        for lane in &lanes {
+            assert!(lane.peak_bytes() <= LANE);
+            assert_eq!((used(&lane.pages), lane.used_bytes()), ((0, 0), 0));
+        }
     }
 }

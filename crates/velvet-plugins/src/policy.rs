@@ -2,6 +2,9 @@
 //! per-plugin host allowlists, SSRF guards, credential-slot injection, and
 //! response redaction. Everything here is pure and unit-tested.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use url::{Host, Url};
 
 use crate::SecretConfig;
@@ -177,17 +180,12 @@ pub fn looks_like_jwt(value: &str) -> bool {
     value.starts_with("eyJ") && value.matches('.').count() == 2
 }
 
-/// Resolve the credential injections for `slot` on a request to `url` made by
-/// a plugin holding `roles`. Denies unknown slots, slots used against any host
-/// other than the slot's own domains, and slots outside the plugin's role.
-pub(crate) fn credential_injections(
-    slot: &str,
-    method: &str,
-    url: &Url,
-    plugin_id: &str,
-    roles: &[String],
-    secrets: &SecretConfig,
-) -> Result<Vec<Injection>, String> {
+/// Which origin a slot's credential may be sent to, and by which plugin: the
+/// slot's own domains, over https on the default port, for the plugin with
+/// the slot's id and role. Credentialed requests never follow a redirect (see
+/// [`crate::HttpTransport::send_no_redirect`]): a guest that wants the next
+/// hop has to ask for it, so each hop passes here and the route table again.
+fn slot_grant(slot: &str, url: &Url, plugin_id: &str, roles: &[String]) -> Result<(), String> {
     let spec = KNOWN_SLOTS
         .iter()
         .find(|s| s.name == slot)
@@ -195,6 +193,15 @@ pub(crate) fn credential_injections(
     if slot != plugin_id {
         return Err(format!(
             "auth slot '{slot}' is only granted to the plugin with id '{slot}'"
+        ));
+    }
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(format!(
+            "auth slot '{slot}' is only sent over https on port 443, without userinfo"
         ));
     }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
@@ -210,10 +217,24 @@ pub(crate) fn credential_injections(
     };
     if !roles.iter().any(|r| allowed_roles.contains(&r.as_str())) {
         return Err(format!(
-            "auth slot '{slot}' requires one of roles {:?}; plugin has {:?}",
-            allowed_roles, roles
+            "auth slot '{slot}' requires one of roles {allowed_roles:?}; plugin has {roles:?}"
         ));
     }
+    Ok(())
+}
+
+/// Resolve the credential injections for `slot` on a request to `url` made by
+/// a plugin holding `roles`. Denies unknown slots, slots used against any host
+/// other than the slot's own domains, and slots outside the plugin's role.
+pub(crate) fn credential_injections(
+    slot: &str,
+    method: &str,
+    url: &Url,
+    plugin_id: &str,
+    roles: &[String],
+    secrets: &SecretConfig,
+) -> Result<Vec<Injection>, String> {
+    slot_grant(slot, url, plugin_id, roles)?;
     credential_route_allowed(slot, method, url.path())?;
     injections_for(slot, secrets)
 }
@@ -434,7 +455,7 @@ fn raw_secret_strings(secrets: &SecretConfig) -> Vec<String> {
     values.sort();
     values.dedup();
     // Longest first so a secret containing another is fully replaced.
-    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    values.sort_by_key(|v| Reverse(v.len()));
     values
 }
 
@@ -450,60 +471,112 @@ pub(crate) fn redaction_needles(secrets: &SecretConfig) -> Vec<Vec<u8>> {
         needles.push(v.into_bytes());
     }
     // Longest first so a secret containing another is fully replaced.
-    needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    needles.sort_by_key(|n| Reverse(n.len()));
     needles
 }
 
 pub(crate) const REDACTED: &[u8] = b"[redacted]";
 
-/// Replace every occurrence of each needle (in order, longest first) with
-/// [`REDACTED`]. Zero-copy when no needle occurs: the input buffer is handed
-/// back untouched, so the common case (no secret echoed) costs one SIMD
-/// substring scan per needle and no allocation.
-pub(crate) fn redact_owned(mut data: Vec<u8>, needles: &[Vec<u8>]) -> Vec<u8> {
-    for needle in needles {
-        if needle.is_empty() || data.len() < needle.len() {
-            continue;
+/// How one configured secret can be spelled in a response.
+#[derive(Clone, Copy)]
+enum Spelling<'a> {
+    /// These exact bytes ([`redaction_needles`]).
+    Literal(&'a [u8]),
+    /// The secret with any of its characters percent- or JSON-escaped
+    /// ([`secret_values`]).
+    Escaped(&'a [u8]),
+}
+
+impl Spelling<'_> {
+    /// The first occurrence starting at or after `from`, as `(start, end)`.
+    fn next(self, data: &[u8], mut from: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::Literal(needle) => {
+                let start = from + memchr::memmem::find(&data[from..], needle)?;
+                Some((start, start + needle.len()))
+            }
+            Self::Escaped(secret) => loop {
+                let start = from + memchr::memchr3(secret[0], b'%', b'\\', &data[from..])?;
+                if let Some(end) = match_encoded(data, start, secret) {
+                    return Some((start, end));
+                }
+                from = start + 1;
+            },
         }
-        let finder = memchr::memmem::Finder::new(needle);
-        let Some(first) = finder.find(&data) else {
-            continue;
-        };
-        let mut out = Vec::with_capacity(data.len());
-        let mut pos = 0;
-        let mut at = first;
-        loop {
-            out.extend_from_slice(&data[pos..at]);
-            out.extend_from_slice(REDACTED);
-            pos = at + needle.len();
-            match finder.find(&data[pos..]) {
-                Some(next) => at = pos + next,
-                None => break,
+    }
+}
+
+/// `data` with every spelling of a secret replaced by [`REDACTED`], or `None`
+/// when there is none.
+///
+/// All spellings are looked up in the original bytes, and occurrences that
+/// overlap (of different secrets, or of one with itself) become a single
+/// replacement. Replacing one secret at a time would cut into the next one
+/// and leave the rest of it behind.
+fn redact(data: &[u8], needles: &[Vec<u8>], values: &[Vec<u8>]) -> Option<Vec<u8>> {
+    // Without an escape character only the literal spellings can occur.
+    let values = match memchr::memchr2(b'%', b'\\', data) {
+        Some(_) => values,
+        None => &[],
+    };
+    // The next occurrence of each spelling that occurs, first start on top:
+    // scratch space grows with the number of secrets, not of matches.
+    let mut spellings = Vec::new();
+    let mut upcoming = BinaryHeap::new();
+    let literal = needles
+        .iter()
+        .filter(|n| !n.is_empty())
+        .map(|n| Spelling::Literal(n));
+    let escaped = values
+        .iter()
+        .filter(|v| !v.is_empty())
+        .map(|v| Spelling::Escaped(v));
+    for spelling in literal.chain(escaped) {
+        if let Some((start, end)) = spelling.next(data, 0) {
+            upcoming.push(Reverse((start, end, spellings.len())));
+            spellings.push(spelling);
+        }
+    }
+    if upcoming.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut copied = 0;
+    while let Some(&Reverse((start, first_end, _))) = upcoming.peek() {
+        out.extend_from_slice(&data[copied..start]);
+        out.extend_from_slice(REDACTED);
+        copied = first_end;
+        while let Some(&Reverse((at, end, i))) = upcoming.peek()
+            && at < copied
+        {
+            upcoming.pop();
+            copied = copied.max(end);
+            if let Some((next, end)) = spellings[i].next(data, at + 1) {
+                upcoming.push(Reverse((next, end, i)));
             }
         }
-        out.extend_from_slice(&data[pos..]);
-        data = out;
     }
-    data
+    out.extend_from_slice(&data[copied..]);
+    Some(out)
+}
+
+/// Scrub `data` of the literal spellings in `needles` ([`redaction_needles`])
+/// and the escaped spellings of `values` ([`secret_values`]). Zero-copy when
+/// nothing matches: the input buffer is handed back untouched, so the common
+/// case (no secret echoed) costs one SIMD substring scan per needle and no
+/// allocation.
+pub(crate) fn redact_owned(data: Vec<u8>, needles: &[Vec<u8>], values: &[Vec<u8>]) -> Vec<u8> {
+    redact(&data, needles, values).unwrap_or(data)
 }
 
 /// [`redact_owned`] for strings: returns the input `String` itself (no copy)
 /// when nothing matched.
-pub(crate) fn redact_string(s: String, needles: &[Vec<u8>]) -> String {
-    if !needles
-        .iter()
-        .any(|n| !n.is_empty() && memchr::memmem::find(s.as_bytes(), n).is_some())
-    {
-        return s;
+pub(crate) fn redact_string(s: String, needles: &[Vec<u8>], values: &[Vec<u8>]) -> String {
+    match redact(s.as_bytes(), needles, values).map(String::from_utf8) {
+        None => s,
+        Some(Ok(redacted)) => redacted,
+        Some(Err(e)) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     }
-    match String::from_utf8(redact_owned(s.into_bytes(), needles)) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    }
-}
-
-pub(crate) fn redact_str(s: &str, needles: &[Vec<u8>]) -> String {
-    redact_string(s.to_string(), needles)
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,31 +1104,7 @@ pub(crate) fn credential_injections_v2(
     read_only: bool,
     secrets: &SecretConfig,
 ) -> Result<Vec<Injection>, String> {
-    let spec = KNOWN_SLOTS
-        .iter()
-        .find(|s| s.name == slot)
-        .ok_or_else(|| format!("unknown auth slot '{slot}'"))?;
-    if slot != plugin_id {
-        return Err(format!(
-            "auth slot '{slot}' is only granted to the plugin with id '{slot}'"
-        ));
-    }
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    if !spec.domains.iter().any(|d| *d == host) {
-        return Err(format!(
-            "auth slot '{slot}' is not permitted for host '{host}'"
-        ));
-    }
-    let allowed_roles = if spec.role == "catalog" {
-        CATALOG_ROLES
-    } else {
-        DEBRID_ROLES
-    };
-    if !roles.iter().any(|r| allowed_roles.contains(&r.as_str())) {
-        return Err(format!(
-            "auth slot '{slot}' requires one of roles {allowed_roles:?}; plugin has {roles:?}"
-        ));
-    }
+    slot_grant(slot, url, plugin_id, roles)?;
     let table = if read_only {
         READ_ONLY_ROUTES
     } else {
@@ -1308,7 +1357,7 @@ pub(crate) fn non_torbox_secret_matches(
 /// At least [`V2_MIN_SECRET_BYTES`] bytes of `A-Z a-z 0-9 - . _` (RFC 3986
 /// unreserved minus `~`, which form encoding escapes): every standard
 /// percent, form or JSON serialization of it is the raw spelling, and
-/// [`redact_encoded`] catches the non-standard escaped spellings.
+/// [`redact_owned`] catches the non-standard escaped spellings.
 fn redactable_secret(secret: &str) -> bool {
     secret.len() >= V2_MIN_SECRET_BYTES
         && secret
@@ -1316,7 +1365,7 @@ fn redactable_secret(secret: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
-/// Raw secret values (at least 4 bytes, any UTF-8) that [`redact_encoded`]
+/// Raw secret values (at least 4 bytes, any UTF-8) that [`redact_owned`]
 /// matches through escapes.
 pub(crate) fn secret_values(secrets: &SecretConfig) -> Vec<Vec<u8>> {
     raw_secret_strings(secrets)
@@ -1540,55 +1589,6 @@ impl SecretMatcher {
         self.decoded
             .as_ref()
             .is_some_and(|ac| ac.is_match(&decoded))
-    }
-}
-
-/// Replace every spelling of each secret that uses percent (`%41`) or JSON
-/// (`\u0041`) escapes for any of its characters with [`REDACTED`]. A
-/// complement to [`redact_owned`] (which handles the literal and standard
-/// form-encoded spellings): candidate starts are found with `memchr`, and a
-/// buffer without `%` or `\` is returned untouched without a scan.
-pub(crate) fn redact_encoded(mut data: Vec<u8>, secrets: &[Vec<u8>]) -> Vec<u8> {
-    // One pass per secret, copying on the first match only: scratch space
-    // is one output buffer, never a list of match positions.
-    for secret in secrets.iter().filter(|s| !s.is_empty()) {
-        if memchr::memchr2(b'%', b'\\', &data).is_none() {
-            break;
-        }
-        let mut out: Option<Vec<u8>> = None;
-        let (mut pos, mut from) = (0, 0);
-        while from < data.len() {
-            let Some(off) = memchr::memchr3(secret[0], b'%', b'\\', &data[from..]) else {
-                break;
-            };
-            let at = from + off;
-            match match_encoded(&data, at, secret) {
-                Some(end) => {
-                    let buf = out.get_or_insert_with(|| Vec::with_capacity(data.len()));
-                    buf.extend_from_slice(&data[pos..at]);
-                    buf.extend_from_slice(REDACTED);
-                    pos = end;
-                    from = end;
-                }
-                None => from = at + 1,
-            }
-        }
-        if let Some(mut buf) = out {
-            buf.extend_from_slice(&data[pos..]);
-            data = buf;
-        }
-    }
-    data
-}
-
-/// [`redact_encoded`] for strings.
-pub(crate) fn redact_encoded_string(s: String, secrets: &[Vec<u8>]) -> String {
-    if !s.bytes().any(|b| b == b'%' || b == b'\\') {
-        return s;
-    }
-    match String::from_utf8(redact_encoded(s.into_bytes(), secrets)) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     }
 }
 
@@ -1883,9 +1883,9 @@ mod v2_tests {
     #[test]
     fn encoded_echoes_of_secrets_are_redacted() {
         let secrets = vec![b"rd-SECRET-55aa77ee".to_vec()];
-        // Literal spellings are left to redact_owned; escaped ones go here.
+        // Escaped spellings only: no literal needles are given.
         let body = br#"{"a":"rd%2DSECRET%2d55aa77ee","b":"\u0072d-SECRET-55aa77ee","c":"%72%64-SECRET-55AA77EE","d":"ok %zz \u00e9"}"#.to_vec();
-        let out = String::from_utf8(redact_encoded(body, &secrets)).unwrap();
+        let out = String::from_utf8(redact_owned(body, &[], &secrets)).unwrap();
         assert!(
             !out.contains("SECRET-55aa77ee") && !out.contains("SECRET%2d55aa77ee"),
             "{out}"
@@ -1897,11 +1897,11 @@ mod v2_tests {
         // Zero-copy when no escape character is present.
         let plain = b"nothing escaped here".to_vec();
         let ptr = plain.as_ptr();
-        let same = redact_encoded(plain, &secrets);
+        let same = redact_owned(plain, &[], &secrets);
         assert_eq!(same.as_ptr(), ptr);
         // Truncated escapes at the end never panic.
         for tail in [&b"rd-SECRET-55aa77e%6"[..], br"\u00", b"%", br"\"] {
-            let _ = redact_encoded(tail.to_vec(), &secrets);
+            let _ = redact_owned(tail.to_vec(), &[], &secrets);
         }
     }
 
@@ -1919,11 +1919,94 @@ mod v2_tests {
         let values = secret_values(&secrets);
         assert_eq!(values[0], b"abcd1234XYZ999".to_vec(), "longest first");
         let out =
-            String::from_utf8(redact_encoded(b"k=%61bcd1234XYZ999;".to_vec(), &values)).unwrap();
+            String::from_utf8(redact_owned(b"k=%61bcd1234XYZ999;".to_vec(), &[], &values)).unwrap();
         assert_eq!(
             out, "k=[redacted];",
             "no tail of the longer secret survives"
         );
+    }
+
+    /// Two secrets that share bytes in an echo are removed together. Scrubbing
+    /// one after the other would leave the rest of the second one behind.
+    #[test]
+    fn partially_overlapping_secrets_leave_no_bytes_behind() {
+        let config = SecretConfig {
+            extra_slots: [
+                ("a".to_string(), "AlphaKey-1234".to_string()),
+                ("b".to_string(), "1234-BetaKey".to_string()),
+                ("c".to_string(), "abcabcabc".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let (needles, values) = (redaction_needles(&config), secret_values(&config));
+        for (echo, expected) in [
+            // Both literal, in either order of length.
+            ("x AlphaKey-1234-BetaKey y", "x [redacted] y"),
+            // The second one escaped after, or inside, the shared bytes.
+            ("x AlphaKey-1234%2DBetaKey y", "x [redacted] y"),
+            (r"x AlphaKey-12\u00334-BetaKey y", "x [redacted] y"),
+            // The first one escaped, the second literal.
+            ("x %41lphaKey-1234-BetaKey y", "x [redacted] y"),
+            // A secret overlapping itself.
+            ("x abcabcabcabc y", "x [redacted] y"),
+            ("x abcabcabc%61bc y", "x [redacted] y"),
+            // Neighbours that only touch stay two replacements.
+            ("AlphaKey-1234AlphaKey-1234", "[redacted][redacted]"),
+        ] {
+            assert_eq!(
+                redact_string(echo.into(), &needles, &values),
+                expected,
+                "{echo}"
+            );
+        }
+    }
+
+    /// Every byte any occurrence covers is gone, checked against a plain
+    /// quadratic oracle over a small alphabet (so that overlaps are common).
+    #[test]
+    fn redaction_matches_a_brute_force_oracle() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut roll = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..5_000 {
+            let secrets: Vec<Vec<u8>> = (0..1 + roll(4))
+                .map(|_| (0..2 + roll(4)).map(|_| b"ab"[roll(2)]).collect())
+                .collect();
+            let data: Vec<u8> = (0..roll(24))
+                .flat_map(|_| [&b"a"[..], b"b", b"c", b"%61", br"\u0062"][roll(5)].to_vec())
+                .collect();
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            for at in 0..data.len() {
+                let end = secrets
+                    .iter()
+                    .filter_map(|s| match_encoded(&data, at, s))
+                    .max();
+                match (end, spans.last_mut()) {
+                    (Some(end), Some(last)) if at < last.1 => last.1 = last.1.max(end),
+                    (Some(end), _) => spans.push((at, end)),
+                    (None, _) => {}
+                }
+            }
+            let (mut expected, mut pos) = (Vec::new(), 0);
+            for (start, end) in spans {
+                expected.extend_from_slice(&data[pos..start]);
+                expected.extend_from_slice(REDACTED);
+                pos = end;
+            }
+            expected.extend_from_slice(&data[pos..]);
+            assert_eq!(
+                String::from_utf8_lossy(&redact_owned(data.clone(), &secrets, &secrets)),
+                String::from_utf8_lossy(&expected),
+                "{} / {secrets:?}",
+                String::from_utf8_lossy(&data)
+            );
+        }
     }
 
     /// The verbatim check is linear in the content whatever the number of
@@ -1974,7 +2057,7 @@ mod v2_tests {
             br#"{"k":"key-\ud83d\ude00-0123456789"}"#,
         ] {
             assert!(matcher.contains(echo), "{}", String::from_utf8_lossy(echo));
-            let out = String::from_utf8(redact_encoded(echo.to_vec(), &values)).unwrap();
+            let out = String::from_utf8(redact_owned(echo.to_vec(), &[], &values)).unwrap();
             assert!(
                 out.contains("[redacted]") && !out.contains("0123456789"),
                 "{out}"
@@ -1990,7 +2073,8 @@ mod v2_tests {
         let echo = br#"{"u":"https:\/\/aio.example.com\/abc\/def-0123456789"}"#.to_vec();
         let matcher = SecretMatcher::new(&[], std::slice::from_ref(&secret));
         assert!(matcher.contains(&echo));
-        let out = String::from_utf8(redact_encoded(echo, std::slice::from_ref(&secret))).unwrap();
+        let out =
+            String::from_utf8(redact_owned(echo, &[], std::slice::from_ref(&secret))).unwrap();
         assert_eq!(out, r#"{"u":"[redacted]"}"#);
     }
 
@@ -2033,7 +2117,7 @@ mod v2_tests {
             .cycle()
             .take(echo.len() * 50_000)
             .collect();
-        let out = redact_encoded(body, &[secret]);
+        let out = redact_owned(body, &[], &[secret]);
         // Each 21-byte echo becomes "[redacted]," (11 bytes): output shrinks.
         assert_eq!(out.len(), 11 * 50_000);
         assert!(!out.windows(6).any(|w| w == b"SECRET"));
@@ -2385,7 +2469,7 @@ mod tests {
         let needles = redaction_needles(&secrets());
         let body = b"{\"results\":[1,2,3],\"note\":\"nothing secret here\"}".repeat(200);
         let ptr = body.as_ptr();
-        let out = redact_owned(body, &needles);
+        let out = redact_owned(body, &needles, &[]);
         assert_eq!(
             out.as_ptr(),
             ptr,
@@ -2393,13 +2477,16 @@ mod tests {
         );
         let header = String::from("application/json");
         let hptr = header.as_ptr();
-        let out = redact_string(header, &needles);
+        let out = redact_string(header, &needles, &[]);
         assert_eq!((out.as_str(), out.as_ptr()), ("application/json", hptr));
         // Matches are still replaced (repeated, adjacent, at both ends).
-        let out = redact_owned(b"rd-secretxrd-secretrd-secret".to_vec(), &needles);
+        let out = redact_owned(b"rd-secretxrd-secretrd-secret".to_vec(), &needles, &[]);
         assert_eq!(out, b"[redacted]x[redacted][redacted]");
-        assert_eq!(redact_str("tmdbkey0123456789", &needles), "[redacted]");
-        assert!(redact_owned(Vec::new(), &needles).is_empty());
+        assert_eq!(
+            redact_string("tmdbkey0123456789".into(), &needles, &[]),
+            "[redacted]"
+        );
+        assert!(redact_owned(Vec::new(), &needles, &[]).is_empty());
     }
 
     #[test]
@@ -2409,7 +2496,11 @@ mod tests {
             ..Default::default()
         };
         let needles = redaction_needles(&s);
-        let out = redact_str("echo abc def/123 and abc+def%2F123 end", &needles);
+        let out = redact_string(
+            "echo abc def/123 and abc+def%2F123 end".into(),
+            &needles,
+            &[],
+        );
         assert_eq!(out, "echo [redacted] and [redacted] end");
     }
 
@@ -2424,9 +2515,10 @@ mod tests {
             },
         );
         let needles = redaction_needles(&s);
-        let out = redact_str(
-            "see https://aio.example.com/stremio/u-1/SECRETBLOB/stream/x and /stremio/u-1/SECRETBLOB",
+        let out = redact_string(
+            "see https://aio.example.com/stremio/u-1/SECRETBLOB/stream/x and /stremio/u-1/SECRETBLOB".into(),
             &needles,
+            &[],
         );
         assert!(!out.contains("SECRETBLOB"), "{out}");
     }
@@ -2474,6 +2566,60 @@ mod tests {
         let catalog = vec!["catalog".to_string()];
         let rate = Url::parse("https://api.themoviedb.org/3/movie/1/rating").unwrap();
         assert!(credential_injections("tmdb", "POST", &rate, "tmdb", &catalog, &s).is_err());
+    }
+
+    /// The host follows no redirect for a credentialed request, so the next
+    /// hop is a new request that must earn the credential by itself: origin,
+    /// effective port, method and path, in both ABIs.
+    #[test]
+    fn every_hop_is_bound_to_the_slot_origin_port_method_and_path() {
+        let secrets = SecretConfig {
+            realdebrid_api_key: Some("rd-secret-token-123456".into()),
+            ..Default::default()
+        };
+        let roles = ["debrid".to_string()];
+        let granted = |method: &str, url: &str| {
+            let url = Url::parse(url).unwrap();
+            let v1 =
+                credential_injections("realdebrid", method, &url, "realdebrid", &roles, &secrets);
+            let v2 = credential_injections_v2(
+                "realdebrid",
+                method,
+                &url,
+                "realdebrid",
+                &roles,
+                false,
+                &secrets,
+            );
+            assert_eq!(v1.is_ok(), v2.is_ok(), "{method} {url}");
+            v1.is_ok()
+        };
+        for (method, url) in [
+            ("GET", "https://api.real-debrid.com/rest/1.0/user"),
+            ("GET", "https://API.real-debrid.com:443/rest/1.0/user"),
+            (
+                "POST",
+                "https://api.real-debrid.com/rest/1.0/unrestrict/link",
+            ),
+        ] {
+            assert!(granted(method, url), "{method} {url}");
+        }
+        for (method, url) in [
+            ("GET", "https://api.real-debrid.com:8443/rest/1.0/user"),
+            ("GET", "http://api.real-debrid.com/rest/1.0/user"),
+            ("GET", "http://api.real-debrid.com:443/rest/1.0/user"),
+            ("GET", "https://u:p@api.real-debrid.com/rest/1.0/user"),
+            ("GET", "https://real-debrid.com/rest/1.0/user"),
+            ("GET", "https://api.real-debrid.com.evil.com/rest/1.0/user"),
+            ("DELETE", "https://api.real-debrid.com/rest/1.0/user"),
+            ("GET", "https://api.real-debrid.com/rest/1.0/settings"),
+            (
+                "GET",
+                "https://api.real-debrid.com/rest/1.0/torrents/../settings",
+            ),
+        ] {
+            assert!(!granted(method, url), "{method} {url}");
+        }
     }
 
     #[test]
@@ -2546,13 +2692,13 @@ mod tests {
         // Common username / short unparseable URL must NOT corrupt plugin JSON.
         let catalog_json = r#"{"media_type":"movie","video":false,"user":"admin"}"#;
         assert_eq!(
-            redact_encoded_string(redact_str(catalog_json, &needles), &values),
+            redact_string(catalog_json.into(), &needles, &values),
             catalog_json
         );
 
         let sample = "tok=jf-token-88776655 pw=dav-pass/with+chars \
                       enc=dav-pass%2Fwith%2Bchars seg=SECRETSEGMENT123456 q=QUERYSECRET987654 upw=URLPASS99";
-        let scrubbed = redact_encoded_string(redact_str(sample, &needles), &values);
+        let scrubbed = redact_string(sample.into(), &needles, &values);
         for secret in [
             "jf-token-88776655",
             "dav-pass/with+chars",

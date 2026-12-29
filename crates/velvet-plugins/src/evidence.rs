@@ -207,7 +207,7 @@ impl EvidenceFailure {
             e2::ProviderError::AuthFailed => Self::AuthFailed,
             e2::ProviderError::Unsupported => Self::Unsupported,
             e2::ProviderError::Upstream(text) => {
-                let mut text = crate::policy::redact_string(text, needles);
+                let mut text = crate::policy::redact_string(text, needles, &[]);
                 text.truncate(text.floor_char_boundary(512));
                 Self::Upstream(text)
             }

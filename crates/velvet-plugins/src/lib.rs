@@ -472,7 +472,7 @@ impl wit_http::Host for PluginState {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
                 self.call.meter.fail(FetchFailure::Transport);
-                return Err(policy::redact_str(&e, needles));
+                return Err(policy::redact_string(e, needles, &self.ctx.secret_values));
             }
             Err(_) => {
                 self.call.meter.fail(FetchFailure::Timeout);
@@ -501,14 +501,8 @@ impl wit_http::Host for PluginState {
                 .headers
                 .into_iter()
                 .map(|(name, value)| wit_http::Header {
-                    name: policy::redact_encoded_string(
-                        policy::redact_string(name, needles),
-                        encoded,
-                    ),
-                    value: policy::redact_encoded_string(
-                        policy::redact_string(value, needles),
-                        encoded,
-                    ),
+                    name: policy::redact_string(name, needles, encoded),
+                    value: policy::redact_string(value, needles, encoded),
                 })
                 .collect(),
             body,
@@ -1026,8 +1020,9 @@ impl Inner {
 
     fn redact_error(&self, text: String) -> String {
         let ctx = self.context();
-        cap_str(policy::redact_encoded_string(
-            policy::redact_string(text, &ctx.redactions),
+        cap_str(policy::redact_string(
+            text,
+            &ctx.redactions,
             &ctx.secret_values,
         ))
     }
@@ -5468,10 +5463,7 @@ fn scrub_visible(text: String, secrets: &[&Arc<HostContext>]) -> String {
             return text;
         }
         seen.push(ctx);
-        policy::redact_encoded_string(
-            policy::redact_string(text, &ctx.redactions),
-            &ctx.secret_values,
-        )
+        policy::redact_string(text, &ctx.redactions, &ctx.secret_values)
     })
 }
 

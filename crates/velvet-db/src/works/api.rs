@@ -206,7 +206,7 @@ impl VelvetDb {
     /// returned index changes. Rolls back on error.
     async fn in_write_tx<T>(
         &self,
-        conn: &crate::WriteConn<'_>,
+        conn: &crate::WriteConn,
         context: &'static str,
         result: impl std::future::Future<Output = Result<(T, PendingIndex)>>,
     ) -> Result<T> {
@@ -1828,7 +1828,7 @@ impl VelvetDb {
         body: impl AsyncFnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
         let conn = self.lock_write_conn().await?;
-        let conn_ref: &crate::WriteConn<'_> = &conn;
+        let conn_ref: &crate::WriteConn = &conn;
         self.in_write_tx(conn_ref, context, async move {
             Ok((body(conn_ref).await?, PendingIndex::default()))
         })

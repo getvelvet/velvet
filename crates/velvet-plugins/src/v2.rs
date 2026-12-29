@@ -687,7 +687,11 @@ async fn send_bounded(
         Ok(Ok(response)) => Ok(response),
         Ok(Err(err)) => {
             crate::transport::fetch_failure(FetchFailure::Transport);
-            Err(policy::redact_str(&err, &ctx.redactions))
+            Err(policy::redact_string(
+                err,
+                &ctx.redactions,
+                &ctx.secret_values,
+            ))
         }
         Err(_) => {
             crate::transport::fetch_failure(FetchFailure::Timeout);
@@ -930,9 +934,8 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         .headers
         .into_iter()
         .map(|(name, value)| {
-            let name = policy::redact_encoded_string(policy::redact_string(name, needles), encoded);
-            let value =
-                policy::redact_encoded_string(policy::redact_string(value, needles), encoded);
+            let name = policy::redact_string(name, needles, encoded);
+            let value = policy::redact_string(value, needles, encoded);
             (name, value)
         })
         .collect();
@@ -1102,7 +1105,7 @@ pub(crate) fn scrub_body(
     encoded: &[Vec<u8>],
     cap: usize,
 ) -> Result<Vec<u8>, String> {
-    let body = policy::redact_encoded(policy::redact_owned(body, needles), encoded);
+    let body = policy::redact_owned(body, needles, encoded);
     if body.len() > cap {
         return Err(format!("response exceeds {cap} bytes"));
     }
@@ -1441,7 +1444,7 @@ impl DebridFailure {
             d2::DebridError::AuthFailed => Self::AuthFailed,
             d2::DebridError::Unsupported => Self::Unsupported,
             d2::DebridError::Upstream(text) => Self::Upstream(cap_bytes(
-                policy::redact_string(text, needles),
+                policy::redact_string(text, needles, &[]),
                 MAX_UPSTREAM_ERROR_BYTES,
             )),
         }
