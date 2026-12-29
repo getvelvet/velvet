@@ -16,6 +16,7 @@ Checks:
   7. Unraid and TrueNAS SCALE templates vs Docker Compose and the runtime image.
   8. HTTP API reference parity: every (method, path) mounted by velvet-brain's `create_router`
      and the routers it merges vs docs/openapi.yaml and docs/API.md, plus OpenAPI `$ref` targets.
+  9. Self-hosted runner isolation: only release.yml may use one, and only in a protected environment.
 """
 
 from __future__ import annotations
@@ -783,24 +784,117 @@ def _step_by_name(job: dict, name: str) -> dict:
     raise AssertionError(f"step {name!r} not found in job")
 
 
+# GitHub-hosted labels. Any other label, group, or expression counts as self-hosted, because a job
+# can reach a self-hosted runner through a custom label without naming `self-hosted`.
+_HOSTED_RUNNER_RE = re.compile(r"(?:ubuntu|windows|macos)-(?:latest|\d+(?:\.\d+)?)(?:-(?:arm|intel|large|xlarge))?")
+_SELF_HOSTED_RELEASE_LABELS = {"self-hosted", "macOS", "ARM64", "velvet-release-macos"}
+_SELF_HOSTED_RELEASE_JOBS = {
+    "verify-macos": "release-macos-build",
+    "brain-macos": "release-macos-build",
+    "sign-macos": "release-signing",
+}
+
+
+def _uses_hosted_runner(job: dict) -> bool:
+    """True only if every runner the job can select is a known GitHub-hosted one."""
+    runs_on = job.get("runs-on")
+    if not isinstance(runs_on, str):
+        return False
+    m = re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", runs_on)
+    if not m:
+        return bool(_HOSTED_RUNNER_RE.fullmatch(runs_on))
+    matrix = (job.get("strategy") or {}).get("matrix")
+    if not isinstance(matrix, dict):
+        return False
+    values = matrix.get(m.group(1), [])
+    include = matrix.get("include", [])
+    if not isinstance(values, list) or not isinstance(include, list):
+        return False
+    # An `include` entry without the key runs on whatever `values` holds, or on nothing valid.
+    labels = values + [entry[m.group(1)] for entry in include if m.group(1) in entry]
+    return bool(labels) and all(isinstance(v, str) and _HOSTED_RUNNER_RE.fullmatch(v) for v in labels)
+
+
+def check_self_hosted_runner_isolation() -> None:
+    """The self-hosted runner is a persistent machine: pull request code must never reach it."""
+    workflow_dir = ROOT / ".github/workflows"
+    for path in sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")]):
+        wf = _load_yaml(path.read_text(encoding="utf-8"))
+        for job_name, job in wf["jobs"].items():
+            where = f"{path.name} job {job_name!r}"
+            if "uses" in job:
+                # A local reusable workflow is checked as its own file.
+                if not str(job["uses"]).startswith("./.github/workflows/"):
+                    raise AssertionError(f"{where} must not call a reusable workflow from another repository")
+                continue
+            if _uses_hosted_runner(job):
+                continue
+            runs_on = job.get("runs-on")
+            if path.name != "release.yml":
+                raise AssertionError(f"{where} must use a GitHub-hosted runner; only release.yml may use self-hosted, got {runs_on!r}")
+            env = job.get("environment")
+            env_name = env.get("name") if isinstance(env, dict) else env
+            if env_name not in _SELF_HOSTED_RELEASE_JOBS.values():
+                raise AssertionError(
+                    f"{where} runs on {runs_on!r} and must set environment release-macos-build or release-signing, got {env_name!r}"
+                )
+
+    wf = _load_release_yaml()
+    # PyYAML reads the bare key `on` as the boolean True.
+    triggers = wf.get("on", wf.get(True))
+    if not isinstance(triggers, dict) or set(triggers) != {"push", "workflow_dispatch"} or triggers["push"] != {"tags": ["v*"]}:
+        raise AssertionError(f"release.yml may only be triggered by v* tags and workflow_dispatch, got {triggers!r}")
+    for job_name, expected_env in _SELF_HOSTED_RELEASE_JOBS.items():
+        job = wf["jobs"][job_name]
+        runs_on = job.get("runs-on")
+        if not isinstance(runs_on, list) or set(runs_on) != _SELF_HOSTED_RELEASE_LABELS:
+            raise AssertionError(f"{job_name} must run on {sorted(_SELF_HOSTED_RELEASE_LABELS)}, got {runs_on!r}")
+        if job.get("environment") != expected_env:
+            raise AssertionError(f"{job_name} must use environment {expected_env!r}, got {job.get('environment')!r}")
+        if job.get("permissions") != {"contents": "read"}:
+            raise AssertionError(f"{job_name} must only have `contents: read`, got {job.get('permissions')!r}")
+        if expected_env == "release-macos-build" and re.search(r"\bsecrets\b", json.dumps(job)):
+            raise AssertionError(f"{job_name} runs third-party build code and must not reference secrets")
+
+        # Nothing may leak into the next run, or out of the job into the owner's account.
+        steps = job["steps"]
+        checkout = [s.get("with") or {} for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")]
+        if len(checkout) != 1 or checkout[0].get("clean") is not True or checkout[0].get("persist-credentials") is not False:
+            raise AssertionError(f"{job_name} must check out once with `clean: true` and `persist-credentials: false`")
+        rust_at = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("dtolnay/rust-toolchain@")]
+        if rust_at:
+            before = "\n".join(s.get("run", "") for s in steps[: rust_at[0]])
+            for tok in ("RUSTUP_HOME=$RUNNER_TEMP/", "CARGO_HOME=$RUNNER_TEMP/"):
+                if tok not in before:
+                    raise AssertionError(f"{job_name} must set {tok!r} before rust-toolchain, which changes the rustup default")
+    print("  [ok] Self-hosted runner isolation: release.yml only, protected environments, no pull request triggers")
+
+
 def check_macos_signing_contract() -> None:
     release = _read_release_text()
     wf = _load_release_yaml()
     jobs = wf["jobs"]
 
-    # Signing must be isolated from cargo build (`brain`) inside `environment: release-signing`.
-    brain_job = jobs["brain"]
-    brain_text = json.dumps(brain_job)
-    for leaked in ("APPLE_CERT_P12", "APPLE_NOTARY_KEY", "WINDOWS_CERT", "AZURE_CLIENT_ID"):
-        if leaked in brain_text:
-            raise AssertionError(f"build job 'brain' must not reference signing secret {leaked!r}")
-    if "id-token" in (brain_job.get("permissions") or {}):
-        raise AssertionError("build job 'brain' must not request id-token permission")
+    # Signing must be isolated from cargo build inside `environment: release-signing`.
+    for build_name in ("brain", "brain-macos"):
+        brain_job = jobs[build_name]
+        brain_text = json.dumps(brain_job)
+        for leaked in ("APPLE_CERT_P12", "APPLE_NOTARY_KEY", "WINDOWS_CERT", "AZURE_CLIENT_ID"):
+            if leaked in brain_text:
+                raise AssertionError(f"build job {build_name!r} must not reference signing secret {leaked!r}")
+        if "id-token" in (brain_job.get("permissions") or {}):
+            raise AssertionError(f"build job {build_name!r} must not request id-token permission")
+    for target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
+        if f'"unsigned-{target}"' not in json.dumps(jobs["brain-macos"]):
+            raise AssertionError(f"brain-macos must upload the artifact sign-macos downloads: unsigned-{target}")
 
     mac_job = jobs["sign-macos"]
     if mac_job.get("environment") != "release-signing":
         raise AssertionError(f"sign-macos must use environment 'release-signing', got {mac_job.get('environment')!r}")
-    if mac_job.get("if") != "needs.meta.outputs.run_full == 'true' && needs.verify-macos.result == 'success'":
+    if mac_job.get("if") != (
+        "needs.meta.outputs.run_full == 'true' && needs.verify-macos.result == 'success' "
+        "&& needs.brain-macos.result == 'success'"
+    ):
         raise AssertionError(f"unexpected sign-macos condition: {mac_job.get('if')!r}")
 
     sign_step = _step_by_name(mac_job, "Sign (macOS)")
@@ -846,6 +940,33 @@ def check_macos_signing_contract() -> None:
         cmd = m.group(0)
         if "--options runtime" not in cmd:
             raise AssertionError(f"macOS codesign --force without --options runtime: {cmd!r}")
+
+    # The runner has an owner who is logged in: only ever touch the temporary keychain, and always
+    # keep the owner's keychains on the search list.
+    for forbidden in ("default-keychain", "login-keychain", "login.keychain", "softwareupdate"):
+        if forbidden in json.dumps(mac_job):
+            raise AssertionError(f"sign-macos must not touch the runner owner's setup: {forbidden!r}")
+    mac_lines = [
+        line.strip()
+        for step in steps_list
+        for line in (step.get("run") or "").splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    for line in mac_lines:
+        if re.search(r"security\s+(?:create-keychain|delete-keychain|unlock-keychain|set-keychain-settings|set-key-partition-list)\b", line) and '"$kc"' not in line:
+            raise AssertionError(f"sign-macos keychain command must name the temporary keychain: {line!r}")
+        if re.search(r"security\s+list-keychains\b.*\s-s\b", line) and '"${orig_kcs[@]}"' not in line:
+            raise AssertionError(f"sign-macos must keep the owner's keychains on the search list: {line!r}")
+    cleanup = re.search(r"cleanup\(\) \{\n(.*?)\n\}", sign_run, re.S)
+    if not cleanup or "trap cleanup EXIT" not in sign_run:
+        raise AssertionError("sign-macos 'Sign (macOS)' must clean up in an EXIT trap")
+    for tok in ('security list-keychains -d user -s "${orig_kcs[@]}"', 'security delete-keychain "$kc"'):
+        if tok not in cleanup.group(1):
+            raise AssertionError(f"sign-macos cleanup trap missing {tok!r}")
+    if not 0 <= sign_run.find("trap cleanup EXIT") < sign_run.find("security create-keychain"):
+        raise AssertionError("sign-macos must install its cleanup trap before it creates a keychain")
+    if (mac_job.get("strategy") or {}).get("max-parallel") != 1:
+        raise AssertionError("sign-macos legs share one keychain search list and must set max-parallel: 1")
 
     ent_path = ROOT / "packaging/macos/entitlements.plist"
     actual_ent = plistlib.loads(ent_path.read_bytes())
@@ -999,9 +1120,9 @@ def check_linux_abi_and_packaging_contract() -> None:
     # Release and Docker publish jobs must gate on verification and isolated signing jobs.
     # `always()` runs a job even when a dependency failed, so `needs:` alone does not gate it.
     for job_name, req_needs in (
-        ("release", ("verify", "verify-macos", "brain", "sign-macos", "sign-windows", "apk")),
-        ("docker-publish", ("verify", "verify-macos")),
-        ("sign-macos", ("verify-macos",)),
+        ("release", ("verify", "verify-macos", "brain", "brain-macos", "sign-macos", "sign-windows", "apk")),
+        ("docker-publish", ("verify", "verify-macos", "brain", "brain-macos")),
+        ("sign-macos", ("verify-macos", "brain-macos")),
     ):
         job_needs = jobs[job_name].get("needs", [])
         conditions = _required_conditions(jobs[job_name])
@@ -1604,6 +1725,7 @@ def main() -> int:
     check_plugin_distribution()
     check_nas_templates()
     check_android_signing_contract()
+    check_self_hosted_runner_isolation()
     check_macos_signing_contract()
     check_windows_signing_contract()
     check_linux_abi_and_packaging_contract()

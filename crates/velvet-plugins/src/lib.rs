@@ -6409,11 +6409,15 @@ mod tests {
         let ticker = live.inner.ticker.clone();
         let before = ticker.ticks();
         let active = ticker.enter();
-        std::thread::sleep(Duration::from_millis(80));
-        assert!(
-            ticker.ticks() >= before + 2,
-            "the live epoch thread must keep ticking"
-        );
+        // Poll: a loaded machine can take far longer than two ticks to schedule the thread.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ticker.ticks() < before + 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the live epoch thread must keep ticking"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(active);
         assert!(!ticker.state.lock().unwrap().stopped);
         // ...which stops with the last host on the engine.

@@ -11,17 +11,19 @@
 #                                 tests plus cross-Clippy for aarch64-apple-darwin.
 #   Windows (Clippy, brain, crates) -> Rust sources.
 #   Windows installer          -> the PowerShell installer, its route tests, or this file.
-#   Rust macOS (native)        -> every Rust change on `master`; PRs only when they touch
-#                                 macOS-specific code, macOS packaging, install.sh or its
-#                                 route tests, or the toolchain.
 #   All of them run when the diff base is unavailable.
 # "Rust sources" are crates/, wit/, testdata/, .cargo/, .github/actions/, Cargo.toml, Cargo.lock,
 # rust-toolchain.toml, and this file. Markdown never selects a lane.
 #
+# Native macOS tests do not run here. release.yml runs them on the protected
+# `velvet-release-macos` runner before anything is signed or published; run them locally on a Mac
+# for macOS-specific changes. That runner is a persistent machine and this workflow runs pull
+# request code, so no job here may use a self-hosted runner (scripts/check-contracts.py enforces it).
+#
 # Dispatch modes:
 #   tier=tier1, lane=default  -> Linux lanes only (contracts+site, Rust, arm64 check, zig, android).
-#   tier=tier2, lane=default  -> Full pre-merge/release sweep, adding Windows and macOS.
-#   lane=windows|macos|...    -> Run a single lane independently (e.g. `-f lane=windows`).
+#   tier=tier2, lane=default  -> Full pre-merge/release sweep, adding Windows.
+#   lane=windows|zig|...      -> Run a single lane independently (e.g. `-f lane=windows`).
 #   tier=perf                 -> Linux release-mode performance benchmark gates. Accepts only
 #                                lane=default|all|rust; `plan` fails for any other lane.
 #
@@ -62,7 +64,6 @@ on:
           - contracts
           - rust
           - windows
-          - macos
           - zig
           - android
 
@@ -104,7 +105,6 @@ jobs:
       run_macos_fast: ${{ steps.lanes.outputs.run_macos_fast }}
       run_windows: ${{ steps.lanes.outputs.run_windows }}
       run_windows_installer: ${{ steps.lanes.outputs.run_windows_installer }}
-      run_macos: ${{ steps.lanes.outputs.run_macos }}
       run_zig: ${{ steps.lanes.outputs.run_zig }}
       run_android: ${{ steps.lanes.outputs.run_android }}
     steps:
@@ -128,7 +128,6 @@ jobs:
           run_macos_fast=false
           run_windows=false
           run_windows_installer=false
-          run_macos=false
           run_zig=false
           run_android=false
 
@@ -151,7 +150,6 @@ jobs:
                 if [[ "$TIER" == "tier2" ]]; then
                   run_windows=true
                   run_windows_installer=true
-                  run_macos=true
                 fi
                 ;;
               all)
@@ -162,7 +160,6 @@ jobs:
                   run_macos_fast=true
                   run_windows=true
                   run_windows_installer=true
-                  run_macos=true
                   run_zig=true
                   run_android=true
                 fi
@@ -179,7 +176,6 @@ jobs:
                 run_windows=true
                 run_windows_installer=true
                 ;;
-              macos)     run_macos=true ;;
               zig)       run_zig=true ;;
               android)   run_android=true ;;
             esac
@@ -218,7 +214,6 @@ jobs:
               run_macos_fast=true
               run_windows=true
               run_windows_installer=true
-              run_macos=true
               run_zig=true
               run_android=true
             else
@@ -226,11 +221,6 @@ jobs:
               printf '  %s\n' $changed
               # Inputs that every Rust lane builds or tests.
               rust_re='^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|wit/|testdata/|\.github/(workflows/ci\.yml$|actions/))'
-              # Code, tests, and packaging that behave differently on macOS, the install.sh sources
-              # and route tests that rust-macos runs, plus the toolchain.
-              # http.rs and lib.rs also hold a little macOS code, but most PRs touch them: those
-              # get cross-Clippy on the PR and native tests on `master`.
-              macos_re='^(crates/velvet-artwork/|crates/velvet-brain/(Cargo\.toml$|src/(cli|local)/|src/(fs_acl|lan|library|main|mdns|tools)\.rs$|tests/(cli|lifecycle_cli_e2e)\.rs$)|crates/velvet-mcp/src/history\.rs$|crates/velvet-plugins/src/artifact_cache\.rs$|packaging/macos/|site/(src/(install-sh|index)\.ts|test/routes\.test\.ts)$|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.github/(workflows/ci\.yml$|actions/))'
               while IFS= read -r f; do
                 [[ -z "$f" ]] && continue
                 # Pure documentation files are validated by contracts-and-web only.
@@ -242,10 +232,6 @@ jobs:
                   run_rust_lint=true
                   run_macos_fast=true
                   run_windows=true
-                  [[ "$EVENT_NAME" == "push" ]] && run_macos=true
-                fi
-                if [[ "$f" =~ $macos_re ]]; then
-                  run_macos=true
                 fi
                 if [[ "$f" =~ ^(plugins/|web-remote/) ]]; then
                   run_rust=true
@@ -276,7 +262,6 @@ jobs:
             echo "run_macos_fast=$run_macos_fast"
             echo "run_windows=$run_windows"
             echo "run_windows_installer=$run_windows_installer"
-            echo "run_macos=$run_macos"
             echo "run_zig=$run_zig"
             echo "run_android=$run_android"
           } | tee -a "$GITHUB_OUTPUT"
@@ -622,39 +607,6 @@ jobs:
         shell: bash
         run: cargo test --locked -p velvet-db -p velvet-mcp -p velvet-ranker --lib --bins --tests -- --test-threads=4
 
-  rust-macos:
-    name: Rust macOS arm64
-    needs: [plan]
-    if: needs.plan.outputs.run_macos == 'true'
-    runs-on: macos-15
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_NET_RETRY: "10"
-      VELVET_SKIP_PLUGINS: "1"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: install.sh tests (BSD userland)
-        working-directory: site
-        run: node --test --test-name-pattern='install\.sh' test/routes.test.ts
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ci-macos-arm64-debug-v2
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Clippy (aarch64-apple-darwin)
-        run: cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-artwork -p velvet-plugins --lib --bins --tests -- -D warnings
-      # One command, so Cargo compiles velvet-brain once. release.yml runs the same tests.
-      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, CLI, MCP, NEON artwork, plugin cache ACLs)
-        run: >-
-          cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-artwork -p velvet-plugins
-          --lib --test cli --test lifecycle_cli_e2e --test 'mcp_*' -- --test-threads=4
-
   zig:
     name: Zig TV Engine (${{ inputs.tier || 'tier1' }})
     needs: [plan]
@@ -787,7 +739,6 @@ jobs:
       - windows-clippy
       - windows-brain
       - windows-crates
-      - rust-macos
       - zig
       - android
     # Also runs when the workflow is cancelled: GitHub counts a skipped required check as passing.
@@ -827,7 +778,6 @@ jobs:
           require windows-clippy             run_windows
           require windows-brain              run_windows
           require windows-crates             run_windows
-          require rust-macos                 run_macos
           require zig                        run_zig
           require android                    run_android
           exit "$failed"

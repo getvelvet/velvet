@@ -58,6 +58,10 @@
 # comment), and every downloaded toolchain archive is fetched to a file and SHA-256-verified
 # before extraction; nothing is piped from the network into a shell. Bump a version and its
 # digest together. The Dockerfile plugin stage notes where each digest comes from.
+#
+# macOS jobs (verify-macos, brain-macos, sign-macos) run on `velvet-release-macos`, a persistent
+# Mac and not a disposable VM. Each one names a GitHub Environment limited to `master` and `v*` tags,
+# and must leave the owner's toolchains, keychains, and config as it found them.
 
 name: Release
 
@@ -442,13 +446,14 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
 
-  # PRs run native macOS tests only for macOS-specific changes, so every release runs them
-  # before anything is signed or published. Same command as ci.yml's rust-macos.
+  # ci.yml only cross-checks macOS with Clippy, so every release runs the native tests before
+  # anything is signed or published.
   verify-macos:
     name: Verify Rust tests (macOS arm64)
     needs: meta
     if: needs.meta.outputs.run_full == 'true'
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64, velvet-release-macos]
+    environment: release-macos-build
     timeout-minutes: 30
     permissions:
       contents: read
@@ -462,6 +467,28 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.meta.outputs.ref }}
+          clean: true
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: install.sh tests (BSD userland)
+        working-directory: site
+        run: node --test --test-name-pattern='install\.sh' test/routes.test.ts
+
+      # rust-toolchain runs `rustup default`, and the runner is a persistent Mac. Throwaway homes keep
+      # the owner's toolchains untouched and start every run clean, like a hosted VM.
+      - name: Isolate Rust from the host's toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "RUSTUP_HOME=$RUNNER_TEMP/rustup"
+            echo "CARGO_HOME=$RUNNER_TEMP/cargo"
+          } >> "$GITHUB_ENV"
+          # launchd services start with a minimal PATH that lacks rustup.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -482,8 +509,8 @@ jobs:
     # Linux binaries build inside digest-pinned PyPA manylinux_2_28 (AlmaLinux 8, glibc 2.28,
     # GCC 14) containers so they run on glibc >= 2.28 (Ubuntu 20.04/22.04/24.04, Debian 10+,
     # RHEL/Alma/Rocky 8+, Raspberry Pi OS Bullseye/Bookworm, modern NAS) and inside Docker.
-    # macOS and Windows binaries are built here without any signing secrets or OIDC tokens,
-    # then handed off to isolated sign-macos / sign-windows jobs in `environment: release-signing`.
+    # Windows binaries are built here without any signing secrets or OIDC tokens, then handed off
+    # to the isolated sign-windows job in `environment: release-signing`. brain-macos builds macOS.
     container: ${{ matrix.container }}
     timeout-minutes: 75
     strategy:
@@ -498,14 +525,6 @@ jobs:
             runner: ubuntu-24.04-arm
             container: quay.io/pypa/manylinux_2_28_aarch64@sha256:cb1598d0a8474ca62933a8c28b46e187bd09a56dc3795e688e1ef0f03750b3b7
             docker_arch: arm64
-          - target: aarch64-apple-darwin
-            runner: macos-15
-            container: ""
-            docker_arch: ""
-          - target: x86_64-apple-darwin
-            runner: macos-15
-            container: ""
-            docker_arch: ""
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             container: ""
@@ -517,7 +536,6 @@ jobs:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.meta.outputs.version }}
       VELVET_BUILD_VERSION: ${{ needs.meta.outputs.version }}
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Disable Git CRLF conversion (Windows)
         if: runner.os == 'Windows'
@@ -549,7 +567,7 @@ jobs:
           "$dl/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Install Rust ${{ env.RUST_VERSION }} (macOS / Windows)
+      - name: Install Rust ${{ env.RUST_VERSION }} (Windows)
         if: matrix.container == ''
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -560,15 +578,9 @@ jobs:
         run: |
           rustc --version
           cargo --version
-          if [[ "$TARGET" == *-apple-darwin ]]; then
-            installed_targets="$(rustup target list --installed)"
-            grep -qx "$TARGET" <<< "$installed_targets" \
-              || { echo "::error::target $TARGET is not installed"; printf '%s\n' "$installed_targets"; exit 1; }
-          else
-            rustc_info="$(rustc -vV)"
-            grep -q "host: $TARGET" <<< "$rustc_info" \
-              || { echo "::error::runner host does not match $TARGET"; printf '%s\n' "$rustc_info"; exit 1; }
-          fi
+          rustc_info="$(rustc -vV)"
+          grep -q "host: $TARGET" <<< "$rustc_info" \
+            || { echo "::error::runner host does not match $TARGET"; printf '%s\n' "$rustc_info"; exit 1; }
 
       # Skip restored build caches on published releases so release binaries
       # always compile from clean source + crates.io lockfile.
@@ -692,13 +704,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Upload unsigned macOS / Windows binaries for isolated signing
-        if: runner.os != 'Linux'
+      - name: Upload unsigned Windows binaries for isolated signing
+        if: runner.os == 'Windows'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned-${{ matrix.target }}
           path: |
-            target/${{ matrix.target }}/release/velvet-brain
             target/${{ matrix.target }}/release/velvet-brain.exe
             target/${{ matrix.target }}/release/velvet-brainw.exe
           if-no-files-found: error
@@ -718,25 +729,95 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Builds both macOS binaries without any signing secrets, then hands them to sign-macos. One job,
+  # because there is one runner and the two targets share host build dependencies.
+  brain-macos:
+    name: velvet-brain (macOS arm64 + x86_64)
+    needs: meta
+    if: needs.meta.outputs.run_full == 'true'
+    runs-on: [self-hosted, macOS, ARM64, velvet-release-macos]
+    environment: release-macos-build
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      VELVET_BUILD_VERSION: ${{ needs.meta.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      # `clean` also deletes target/ and dist/ left by the previous run on this machine.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+          clean: true
+          persist-credentials: false
+
+      # rust-toolchain runs `rustup default`, and the runner is a persistent Mac. Throwaway homes keep
+      # the owner's toolchains untouched and start every run clean, like a hosted VM.
+      - name: Isolate Rust from the host's toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "RUSTUP_HOME=$RUNNER_TEMP/rustup"
+            echo "CARGO_HOME=$RUNNER_TEMP/cargo"
+          } >> "$GITHUB_ENV"
+          # launchd services start with a minimal PATH that lacks rustup.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          rustc --version
+          # Panic messages and __FILE__ embed source paths, which here contain a home directory.
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+          export CFLAGS="-ffile-prefix-map=$HOME=/build"
+          cargo build --release --locked -p velvet-brain --bin velvet-brain \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            if LC_ALL=C grep -aqF "$HOME/" "target/$target/release/velvet-brain"; then
+              echo "::error::the $target binary embeds the runner's home directory"
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release/velvet-brain
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release/velvet-brain
+          if-no-files-found: error
+          retention-days: 1
+
   # Isolated macOS signing, Hardened-Runtime smoke test, notarization, and packaging job.
   # Never compiles third-party build scripts; runs in the `release-signing` GitHub Environment.
   sign-macos:
     name: Sign & notarize (${{ matrix.target }})
-    needs: [meta, verify-macos, plugins, brain]
-    if: needs.meta.outputs.run_full == 'true' && needs.verify-macos.result == 'success'
-    runs-on: ${{ matrix.runner }}
+    needs: [meta, verify-macos, plugins, brain-macos]
+    if: needs.meta.outputs.run_full == 'true' && needs.verify-macos.result == 'success' && needs.brain-macos.result == 'success'
+    runs-on: [self-hosted, macOS, ARM64, velvet-release-macos]
     environment: release-signing
     timeout-minutes: 30
     permissions:
       contents: read
     strategy:
       fail-fast: false
+      # Both legs edit the same user's keychain search list and bind the same smoke-test port.
+      max-parallel: 1
       matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runner: macos-15
-          - target: x86_64-apple-darwin
-            runner: macos-15
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.meta.outputs.version }}
@@ -744,6 +825,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.meta.outputs.ref }}
+          clean: true
           persist-credentials: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -772,25 +854,31 @@ jobs:
           chmod 0755 "$bin"
           ent="packaging/macos/entitlements.plist"
           ident="tv.getvelvet.brain"
-          work="$RUNNER_TEMP/macsign"
+          work="$(mktemp -d "$RUNNER_TEMP/macsign.XXXXXX")"
           kc="$work/velvet-signing.keychain-db"
 
+          # The search list belongs to the Mac's owner: put it back exactly, whatever happens below.
           orig_kcs=()
           while IFS= read -r l; do
             l="${l#"${l%%[![:space:]]*}"}"
             l="${l//\"/}"
-            [[ -n "$l" ]] && orig_kcs+=("$l")
+            # Drop our own keychain if a killed run left it listed.
+            [[ -n "$l" && "$l" != */velvet-signing.keychain-db ]] && orig_kcs+=("$l")
           done < <(security list-keychains -d user)
 
+          keychain_created=false
           cleanup() {
-            if (( ${#orig_kcs[@]} > 0 )); then
-              security list-keychains -d user -s "${orig_kcs[@]}" 2>/dev/null || true
+            local rc=$?
+            if [[ "$keychain_created" == true ]]; then
+              security list-keychains -d user -s "${orig_kcs[@]}" \
+                || { echo "::error::could not restore the keychain search list: ${orig_kcs[*]}"; rc=1; }
+              security delete-keychain "$kc" \
+                || { echo "::error::could not delete the temporary signing keychain"; rc=1; }
             fi
-            security delete-keychain "$kc" 2>/dev/null || true
             rm -rf "$work"
+            exit "$rc"
           }
           trap cleanup EXIT
-          ( umask 077; mkdir -p "$work" )
 
           n=0
           for v in APPLE_CERT_P12_BASE64 APPLE_CERT_P12_PASSWORD APPLE_NOTARY_KEY_BASE64 APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
@@ -820,7 +908,10 @@ jobs:
             echo "::add-mask::$kc_pass"
             ( umask 077; tr -d '[:space:]' <<<"$APPLE_CERT_P12_BASE64" | base64 --decode > "$work/cert.p12" )
             [[ -s "$work/cert.p12" ]] || { echo "::error::decoded APPLE_CERT_P12_BASE64 is empty"; exit 1; }
+            (( ${#orig_kcs[@]} > 0 )) \
+              || { echo "::error::could not read the keychain search list; refusing to change it"; exit 1; }
             security create-keychain -p "$kc_pass" "$kc"
+            keychain_created=true
             security set-keychain-settings -lut 21600 "$kc"
             security unlock-keychain -p "$kc_pass" "$kc"
             security import "$work/cert.p12" -k "$kc" -f pkcs12 -P "$APPLE_CERT_P12_PASSWORD" \
@@ -877,6 +968,19 @@ jobs:
             echo "team_id=$team_id"
           } >> "$GITHUB_OUTPUT"
 
+      # The step above cleans up after itself unless it was killed, for example by a cancelled run.
+      # delete-keychain also takes the keychain off the search list and leaves the others alone.
+      - name: Remove any leftover signing keychain
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          security list-keychains -d user \
+            | sed -nE 's|^[[:space:]]*"(.*/velvet-signing\.keychain-db)"$|\1|p' \
+            | while IFS= read -r kc; do
+                security delete-keychain "$kc" || echo "::warning::could not delete leftover keychain $kc"
+              done
+
       - name: Smoke test (boot + /health)
         shell: bash
         run: |
@@ -884,13 +988,10 @@ jobs:
           bin="dist/unsigned/velvet-brain"
           run_cmd=("$bin")
           if [[ "$TARGET" == "x86_64-apple-darwin" && "$(uname -m)" == "arm64" ]]; then
-            if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-              softwareupdate --install-rosetta --agree-to-license || true
-            fi
             if arch -x86_64 /usr/bin/true 2>/dev/null; then
               run_cmd=(arch -x86_64 "$bin")
             else
-              echo "::notice::Rosetta unavailable on runner; verifying binary arch and signature only"
+              echo "::warning::x86_64 smoke test skipped: install Rosetta on the runner to boot this binary. Verified arch and signature only."
               [[ "$(lipo -archs "$bin")" == "x86_64" ]]
               codesign --verify --strict "$bin"
               exit 0
@@ -898,9 +999,12 @@ jobs:
           fi
           data="$(mktemp -d)"
           log="$(mktemp)"
-          trap 'rm -rf "$data" "$log"' EXIT
+          pid=""
+          # No VM teardown here: never leave the brain running after a failed check.
+          trap '[[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true; rm -rf "$data" "$log"' EXIT
           while read -r v; do unset "$v"; done < <(compgen -v | grep '^VELVET_' || true)
-          "${run_cmd[@]}" --bind 127.0.0.1:17420 --data-dir "$data" --plugins-dir dist/plugins \
+          # A private HOME keeps the brain away from the owner's ~/.config/velvet/velvet.toml.
+          env -u XDG_CONFIG_HOME HOME="$data" "${run_cmd[@]}" --bind 127.0.0.1:17420 --data-dir "$data" --plugins-dir dist/plugins \
             >"$log" 2>&1 &
           pid=$!
           ok=0
@@ -940,9 +1044,9 @@ jobs:
         run: |
           set -euo pipefail
           bin="dist/unsigned/velvet-brain"
-          work="$RUNNER_TEMP/notary"
+          work="$(mktemp -d "$RUNNER_TEMP/notary.XXXXXX")"
           trap 'rm -rf "$work"' EXIT
-          ( umask 077; mkdir -p "$work"; tr -d '[:space:]' <<<"$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$work/AuthKey.p8" )
+          ( umask 077; tr -d '[:space:]' <<<"$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$work/AuthKey.p8" )
           [[ -s "$work/AuthKey.p8" ]] || { echo "::error::decoded APPLE_NOTARY_KEY_BASE64 is empty"; exit 1; }
           zip="$work/velvet-brain-$TARGET.zip"
           ditto -c -k --keepParent "$bin" "$zip"
@@ -1008,7 +1112,9 @@ jobs:
             | while read -r f; do shasum -a 256 "$f"; done > ../SHA256SUMS.tmp)
           mv "dist/pkg/SHA256SUMS.tmp" "$stage/SHA256SUMS.txt"
           cat "$stage/SHA256SUMS.txt"
-          tar -C dist/pkg -czf "dist/release/$name.tar.gz" "$name"
+          # Keep the Mac owner's username and file metadata out of the public archive.
+          tar --uid 0 --gid 0 --uname root --gname wheel --no-xattrs --no-mac-metadata \
+            -C dist/pkg -czf "dist/release/$name.tar.gz" "$name"
           python3 -I - "dist/meta/signing-$TARGET.json" <<'PY'
           import json, os, sys
           payload = {
@@ -1991,7 +2097,7 @@ jobs:
 
   docker-publish:
     name: Container image (ghcr.io, linux/amd64 + linux/arm64)
-    needs: [meta, verify, verify-macos, plugins, brain, docker-source, docker-smoke]
+    needs: [meta, verify, verify-macos, plugins, brain, brain-macos, docker-source, docker-smoke]
     if: >-
       always()
       && needs.meta.outputs.publish_image == 'true'
@@ -1999,6 +2105,7 @@ jobs:
       && needs.verify-macos.result == 'success'
       && needs.plugins.result == 'success'
       && needs.brain.result == 'success'
+      && needs.brain-macos.result == 'success'
       && needs.docker-smoke.result == 'success'
       && (needs.docker-source.result == 'success'
           || (needs.docker-source.result == 'skipped' && needs.meta.outputs.verify_source_docker != 'true'))
@@ -2112,7 +2219,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [meta, verify, verify-macos, plugins, brain, sign-macos, sign-windows, apk, docker-source, docker-smoke, docker-publish]
+    needs: [meta, verify, verify-macos, plugins, brain, brain-macos, sign-macos, sign-windows, apk, docker-source, docker-smoke, docker-publish]
     # docker-publish may only be skipped when this run was never meant to push an image;
     # a tag whose verification or multi-arch image fails gets no GitHub Release.
     if: >-
@@ -2122,6 +2229,7 @@ jobs:
       && needs.verify-macos.result == 'success'
       && needs.plugins.result == 'success'
       && needs.brain.result == 'success'
+      && needs.brain-macos.result == 'success'
       && needs.sign-macos.result == 'success'
       && needs.sign-windows.result == 'success'
       && needs.apk.result == 'success'

@@ -4,7 +4,11 @@ How [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds, 
 
 ## Security & Isolation Architecture
 
-- **Signing isolation:** Rust compilation (`brain`) runs with `permissions: contents: read` and zero signing secrets or OIDC tokens, so third-party `build.rs` scripts and proc-macros never execute on a runner with signing credentials. Dedicated `sign-macos` and `sign-windows` jobs download the compiled binaries inside the **`release-signing`** GitHub Environment, sign, smoke-test, notarize, and package them.
+- **Signing isolation:** Rust compilation (`brain`, `brain-macos`) runs with `permissions: contents: read` and zero signing secrets or OIDC tokens, so third-party `build.rs` scripts and proc-macros never execute in a job with signing credentials. Dedicated `sign-macos` and `sign-windows` jobs download the compiled binaries inside the **`release-signing`** GitHub Environment, sign, smoke-test, notarize, and package them.
+- **Self-hosted macOS runner:** `verify-macos`, `brain-macos`, and `sign-macos` run on `velvet-release-macos`, a persistent Mac rather than a disposable VM, in the `release-macos-build` or `release-signing` environment (both limited to `master` and `v*` tags).
+  - **Shared machine:** the build and signing jobs run on the same Mac. Signing secrets reach only `sign-macos`, but there is no fresh VM between the two as there is on Windows.
+  - **Host state:** Rust uses throwaway `RUSTUP_HOME` and `CARGO_HOME` directories. Signing uses a temporary keychain, then restores the owner's keychain search list; it never changes the default or login keychain.
+  - **Rosetta:** install it once with `softwareupdate --install-rosetta`. Without it, the job warns and checks the x86_64 binary's architecture and signature without booting it.
 - **Three-state invariant** (shared across macOS, Windows, and Android dry runs):
   1. **Zero secrets configured (and no pin variable set)** → clean fallback (`ad-hoc` on macOS, `unsigned` on Windows, ephemeral key on Android **dry runs only**), clearly reported in the GitHub Release notes. **Published Android releases (`publish == true`) always fail closed** unless signing secrets and `ANDROID_RELEASE_CERT_SHA256` are both configured, preventing users from ever receiving a throwaway-signed APK that breaks future upgrades.
   2. **Partial secrets configured** → **fail loudly** (`exit 1`); never silently ship an unsigned release when signing was partially wired.
