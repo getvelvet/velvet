@@ -45,7 +45,7 @@ import org.robolectric.annotation.Config
 import java.io.File
 
 /**
- * Real Media3 1.6.1 [ExoPlayer] playback tests exercising [MediaPeriodHolder.selectTracks],
+ * Real Media3 1.9.5 [ExoPlayer] playback tests exercising [MediaPeriodHolder.selectTracks],
  * [ProgressiveMediaPeriod.selectTracks], [MergingMediaPeriod], [CompanionTrackSelector],
  * two real stock [TextRenderer]s, [DualTextCueBridge], and [ForcedOverlayMerger] against
  * real ffmpeg-muxed MKV fixtures and [MockWebServer] online sidecars.
@@ -379,7 +379,7 @@ class CompanionExoPlayerPlaybackTest {
             assertTrue("Embedded Forced companion under unmerged online Full missing: $allMerged", "Lisan al Gaib!" in allMerged)
             assertTrue("Zero errors expected on valid sidecar, got ${h.errors}", h.errors.isEmpty())
 
-            // 2. Select 404 online sidecar -> Media3 1.6.1 forgives TEXT stream errors; playback reaches ENDED!
+            // 2. Select 404 online sidecar -> Media3 1.9.5 forgives TEXT stream errors; playback reaches ENDED!
             val missingGroup = h.player.currentTracks.groups.first { g ->
                 g.type == C.TRACK_TYPE_TEXT &&
                     CompanionPolicy.extractExternalTrackId(g.getTrackFormat(0).id) == "ext:missing"

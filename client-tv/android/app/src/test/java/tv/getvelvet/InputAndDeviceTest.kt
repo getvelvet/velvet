@@ -239,7 +239,7 @@ class DeviceProfilesTest {
             ).audioOutput,
         )
 
-        // Platform ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.6.1 -> STEREO_PCM.
+        // Platform ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.9.5 -> STEREO_PCM.
         val dtsHdMaOnly = AudioRouteCapabilities(
             routedSinks = listOf(AudioSinkCapabilities(AudioSinkKind.HDMI)),
             directEncodings = setOf(AudioPassthroughEncoding.DTS_HD_MA),

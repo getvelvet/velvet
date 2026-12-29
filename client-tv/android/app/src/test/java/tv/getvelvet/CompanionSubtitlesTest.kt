@@ -52,10 +52,10 @@ class CompanionSubtitlesTest {
     private fun cue(text: String): Cue = Cue.Builder().setText(text).build()
 
     @Test
-    fun `Media3 version pin matches verified 1_6_1 DefaultTrackSelector ordering`() {
+    fun `Media3 version pin matches verified 1_9_5 DefaultTrackSelector ordering`() {
         // Media3 upgrade guard: CompanionTrackSelector relies on DefaultTrackSelector.selectTracks
         // invoking createTrackSelections after overrides/disabled-nulling and before configs[].
-        assertEquals("1.6.1", MediaLibraryInfo.VERSION)
+        assertEquals("1.9.5", MediaLibraryInfo.VERSION)
     }
 
     @Test

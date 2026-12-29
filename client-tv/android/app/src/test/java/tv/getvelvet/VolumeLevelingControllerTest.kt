@@ -272,10 +272,11 @@ class VolumeLevelingControllerTest {
         MediaCodecUtil.clearDecoderInfoCache()
         val stereo = Format.Builder().setSampleMimeType(mime).setSampleRate(48_000).setChannelCount(2).build()
 
-        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo.buildUpon().setChannelCount(64).build()))
-        assertTrue(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo))
-        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo.buildUpon().setSampleRate(384_000).build()))
-        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo.buildUpon().setCodecs("mp4a.40.42").build()))
+        val app = RuntimeEnvironment.getApplication()
+        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(app, stereo.buildUpon().setChannelCount(64).build()))
+        assertTrue(PcmPreferringAudioSink.defaultHasPcmDecoder(app, stereo))
+        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(app, stereo.buildUpon().setSampleRate(384_000).build()))
+        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(app, stereo.buildUpon().setCodecs("mp4a.40.42").build()))
     }
 
     @Test

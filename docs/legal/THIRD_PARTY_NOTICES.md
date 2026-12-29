@@ -252,16 +252,16 @@ Runtime libraries and core library desugaring configuration for `velvet-tv.apk`.
 
 | Artifact | Version | License | Copyright / Project |
 | :--- | :--- | :--- | :--- |
-| `androidx.media3:media3-exoplayer` | `1.6.1` | `Apache-2.0` | The Android Open Source Project |
-| `androidx.media3:media3-exoplayer-hls` | `1.6.1` | `Apache-2.0` | The Android Open Source Project |
-| `androidx.media3:media3-datasource-okhttp` | `1.6.1` | `Apache-2.0` | The Android Open Source Project |
-| `androidx.media3:media3-ui` | `1.6.1` | `Apache-2.0` | The Android Open Source Project |
-| `androidx.media3:media3-common` | `1.6.1` | `Apache-2.0` | The Android Open Source Project |
-| `androidx.media3:media3-container` | `1.6.1` | `Apache-2.0` | The Android Open Source Project |
-| `androidx.media3:media3-database` | `1.6.1` | `Apache-2.0` | The Android Open Source Project |
-| `androidx.media3:media3-datasource` | `1.6.1` | `Apache-2.0` | The Android Open Source Project |
-| `androidx.media3:media3-decoder` | `1.6.1` | `Apache-2.0` | The Android Open Source Project |
-| `androidx.media3:media3-extractor` | `1.6.1` | `Apache-2.0` | The Android Open Source Project |
+| `androidx.media3:media3-exoplayer` | `1.9.5` | `Apache-2.0` | The Android Open Source Project |
+| `androidx.media3:media3-exoplayer-hls` | `1.9.5` | `Apache-2.0` | The Android Open Source Project |
+| `androidx.media3:media3-datasource-okhttp` | `1.9.5` | `Apache-2.0` | The Android Open Source Project |
+| `androidx.media3:media3-ui` | `1.9.5` | `Apache-2.0` | The Android Open Source Project |
+| `androidx.media3:media3-common` | `1.9.5` | `Apache-2.0` | The Android Open Source Project |
+| `androidx.media3:media3-container` | `1.9.5` | `Apache-2.0` | The Android Open Source Project |
+| `androidx.media3:media3-database` | `1.9.5` | `Apache-2.0` | The Android Open Source Project |
+| `androidx.media3:media3-datasource` | `1.9.5` | `Apache-2.0` | The Android Open Source Project |
+| `androidx.media3:media3-decoder` | `1.9.5` | `Apache-2.0` | The Android Open Source Project |
+| `androidx.media3:media3-extractor` | `1.9.5` | `Apache-2.0` | The Android Open Source Project |
 | `androidx.annotation:annotation` | `1.6.0` | `Apache-2.0` | The Android Open Source Project |
 | `androidx.annotation:annotation-experimental` | `1.3.1` | `Apache-2.0` | The Android Open Source Project |
 | `androidx.arch.core:core-common` | `2.1.0` | `Apache-2.0` | The Android Open Source Project |

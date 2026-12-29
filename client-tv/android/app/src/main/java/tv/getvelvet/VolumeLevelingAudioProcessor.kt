@@ -2,9 +2,11 @@
 
 package tv.getvelvet
 
+import android.content.Context
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.common.audio.AudioProcessor.UnhandledAudioFormatException
 import androidx.media3.common.audio.BaseAudioProcessor
@@ -207,7 +209,7 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
         partialFrameLen = 0
     }
 
-    override fun onFlush() {
+    override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
         activeConfig = pendingConfig
         resetDspState()
     }
@@ -380,8 +382,12 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
  */
 internal class PcmPreferringAudioSink(
     delegate: AudioSink,
-    private val hasPcmDecoder: (Format) -> Boolean = ::defaultHasPcmDecoder,
+    private val hasPcmDecoder: (Format) -> Boolean,
 ) : ForwardingAudioSink(delegate) {
+    constructor(context: Context, delegate: AudioSink) : this(
+        delegate = delegate,
+        hasPcmDecoder = { format -> defaultHasPcmDecoder(context.applicationContext ?: context, format) },
+    )
 
     @Volatile
     var preferPcmForLeveling: Boolean = false
@@ -412,20 +418,20 @@ internal class PcmPreferringAudioSink(
 
         private val decoderCache = ConcurrentHashMap<DecoderKey, Boolean>()
 
-        internal fun defaultHasPcmDecoder(format: Format): Boolean {
+        internal fun defaultHasPcmDecoder(context: Context, format: Format): Boolean {
             val mime = format.sampleMimeType ?: return false
             if (mime == MimeTypes.AUDIO_RAW) return false
             val cacheKey = DecoderKey(mime, format.sampleRate, format.channelCount, format.codecs)
             return decoderCache.getOrPut(cacheKey) {
                 runCatching {
                     val decoders = MediaCodecUtil.getDecoderInfos(mime, /* secure = */ false, /* tunneling = */ false)
-                    decoders.any { it.isFormatSupported(format) } ||
+                    decoders.any { it.isFormatSupported(context, format) } ||
                         MediaCodecUtil.getAlternativeDecoderInfos(
                             MediaCodecSelector.DEFAULT,
                             format,
                             /* requiresSecureDecoder = */ false,
                             /* requiresTunnelingDecoder = */ false,
-                        ).any { it.isFormatSupported(format) }
+                        ).any { it.isFormatSupported(context, format) }
                 }.getOrDefault(false)
             }
         }

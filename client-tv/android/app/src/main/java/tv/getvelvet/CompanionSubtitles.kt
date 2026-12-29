@@ -32,7 +32,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Automatic Forced + Full subtitle companion overlay for Fire TV (Media3 1.6.1).
+ * Automatic Forced + Full subtitle companion overlay for Fire TV (Media3 1.9.5).
  *
  * Design:
  * 1. Two plain stock [TextRenderer]s, keeping Media3's concrete `TextRenderer` hooks intact.
@@ -210,7 +210,7 @@ object CompanionPolicy {
  * [DefaultTrackSelector] subclass that binds a matching embedded Forced companion track onto the
  * second stock [TextRenderer] inside [ExoTrackSelection.Factory.createTrackSelections].
  *
- * Because Media3 1.6.1 invokes `createTrackSelections` *after* `applyTrackSelectionOverrides` and
+ * Because Media3 1.9.5 invokes `createTrackSelections` *after* `applyTrackSelectionOverrides` and
  * disabled-type nulling and *before* computing `rendererConfigurations[]`, Media3 itself keeps
  * `rendererConfigurations[]`, `TrackSelectorResult`, and primary-only `Tracks` consistent.
  */
@@ -320,7 +320,7 @@ class CompanionTrackSelector private constructor(
             if (primaryIdx == -1 || companionIdx == -1) return
             if (companionIdx >= selections.size || companionIdx >= definitions.size) return
 
-            // Hard Media3 1.6.1 invariants (MediaPeriodHolder + ProgressiveMediaPeriod):
+            // Hard Media3 1.9.5 invariants (MediaPeriodHolder + ProgressiveMediaPeriod):
             if (params.getRendererDisabled(companionIdx)) return
             if (info.getTrackGroups(companionIdx).length != 0) return
             if (definitions[primaryIdx] == null || definitions[companionIdx] != null) return

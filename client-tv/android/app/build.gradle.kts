@@ -147,7 +147,7 @@ configurations.configureEach {
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 
-    val media3 = "1.6.1" // newest 1.6.x line on compileSdk 35 / AGP 8.7.3
+    val media3 = "1.9.5" // newest 1.9.x line on compileSdk 35 / AGP 8.7.3 (adds Matroska DTS-HD detection)
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
     // OkHttpDataSource: the player's HTTP goes through PlaybackHttp's DNS and redirect guards.

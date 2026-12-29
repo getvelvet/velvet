@@ -161,7 +161,7 @@ class DeviceProfileActivityTest {
         val app = RuntimeEnvironment.getApplication()
         val audioManager = app.getSystemService(AudioManager::class.java)!!
         val shadowAudio = shadowOf(audioManager)
-        val movieAttrs = VelvetPlaybackController.movieAudio.audioAttributesV21.audioAttributes
+        val movieAttrs = VelvetPlaybackController.movieAudio.platformAudioAttributes
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val trueHdProfile = AudioProfileBuilder.newBuilder()
@@ -205,7 +205,7 @@ class DeviceProfileActivityTest {
                 DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
             )
 
-            // ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.6.1 and stays STEREO_PCM.
+            // ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.9.5 and stays STEREO_PCM.
             val dtsHdMaProfile = AudioProfileBuilder.newBuilder()
                 .setFormat(AudioFormat.ENCODING_DTS_HD_MA)
                 .setEncapsulationType(AudioProfile.AUDIO_ENCAPSULATION_TYPE_NONE)
@@ -222,7 +222,7 @@ class DeviceProfileActivityTest {
                 DeviceProfiles.detectAutoAudioOutput(AudioRouteProbe.probe(app)),
             )
 
-            // App-side IEC61937-only TrueHD profile is skipped by Media3 1.6.1 and must stay STEREO_PCM.
+            // App-side IEC61937-only TrueHD profile is skipped by Media3 1.9.5 and must stay STEREO_PCM.
             val iecProfile = AudioProfileBuilder.newBuilder()
                 .setFormat(AudioFormat.ENCODING_DOLBY_TRUEHD)
                 .setEncapsulationType(AudioProfile.AUDIO_ENCAPSULATION_TYPE_IEC61937)
@@ -378,7 +378,7 @@ class DeviceProfileActivityTest {
     fun moviePassthroughAcrossAndroidVersions() {
         val app = RuntimeEnvironment.getApplication()
         val audio = shadowOf(app.getSystemService(AudioManager::class.java)!!)
-        val attrs = VelvetPlaybackController.movieAudio.audioAttributesV21.audioAttributes
+        val attrs = VelvetPlaybackController.movieAudio.platformAudioAttributes
 
         @Suppress("DEPRECATION")
         fun stickyHdmi(encoding: Int) {

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <lint>
-    <!-- Media3 is pinned to the tested compileSdk 35 / AGP 8.7.3 stack. -->
+    <!-- Media3 is pinned to the tested compileSdk 35 / AGP 8.7.3 stack (1.10+ requires compileSdk 36). -->
     <issue id="GradleDependency">
-        <ignore regexp="androidx[.]media3:media3-[a-z-]+ than 1[.]6[.]1 " />
+        <ignore regexp="androidx[.]media3:media3-[a-z-]+ than 1[.]9[.]5 " />
     </issue>
     <!-- This is the full outlined wordmark, drawn at fixed bounds on the fallback screen. -->
     <issue id="VectorRaster,VectorPath">

@@ -673,7 +673,7 @@ internal class IgnitionLoadControl(
         delegate.onReleased(playerId)
     }
 
-    override fun getAllocator(): Allocator = delegate.allocator
+    override fun getAllocator(playerId: PlayerId): Allocator = delegate.getAllocator(playerId)
 
     override fun getBackBufferDurationUs(playerId: PlayerId): Long = delegate.getBackBufferDurationUs(playerId)
 
@@ -691,10 +691,11 @@ internal class IgnitionLoadControl(
     }
 
     override fun shouldContinuePreloading(
+        playerId: PlayerId,
         timeline: Timeline,
         mediaPeriodId: MediaSource.MediaPeriodId,
         bufferedDurationUs: Long,
-    ): Boolean = delegate.shouldContinuePreloading(timeline, mediaPeriodId, bufferedDurationUs)
+    ): Boolean = delegate.shouldContinuePreloading(playerId, timeline, mediaPeriodId, bufferedDurationUs)
 
     override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
         if (!firstFrameRendered && !parameters.rebuffering && parameters.bufferedDurationUs >= initialPlaybackUs) {

@@ -4,6 +4,7 @@ package tv.getvelvet
 
 import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Timeline
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -11,6 +12,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -203,10 +205,20 @@ class MkvFastStartTest {
         val ctrl = IgnitionLoadControl(base, initialPlaybackUs = 42_000L)
         ctrl.onPrepared(PlayerId.UNSET)
 
+        val timeline = SinglePeriodTimeline(
+            /* durationUs = */ 60_000_000L,
+            /* isSeekable = */ true,
+            /* isDynamic = */ false,
+            /* useLiveConfiguration = */ false,
+            /* manifest = */ null,
+            MediaItem.fromUri("http://127.0.0.1:7420/test.mkv"),
+        )
+        val periodUid = timeline.getUidOfPeriod(0)
+
         fun params(bufferedUs: Long, rebuffering: Boolean) = LoadControl.Parameters(
             PlayerId.UNSET,
-            Timeline.EMPTY,
-            MediaSource.MediaPeriodId(Any()),
+            timeline,
+            MediaSource.MediaPeriodId(periodUid),
             0L,
             bufferedUs,
             1.0f,
@@ -239,15 +251,26 @@ class MkvFastStartTest {
         ctrl.onFirstFrameRendered()
 
         // Exhaust the allocator up to the byte cap so DefaultLoadControl.shouldContinueLoading() returns false.
+        val allocator = ctrl.getAllocator(PlayerId.UNSET)
         val allocs = ArrayList<androidx.media3.exoplayer.upstream.Allocation>()
-        while (ctrl.allocator.totalBytesAllocated < tinyByteCap) {
-            allocs += ctrl.allocator.allocate()
+        while (allocator.totalBytesAllocated < tinyByteCap) {
+            allocs += allocator.allocate()
         }
+
+        val timeline = SinglePeriodTimeline(
+            /* durationUs = */ 60_000_000L,
+            /* isSeekable = */ true,
+            /* isDynamic = */ false,
+            /* useLiveConfiguration = */ false,
+            /* manifest = */ null,
+            MediaItem.fromUri("http://127.0.0.1:7420/test.mkv"),
+        )
+        val periodUid = timeline.getUidOfPeriod(0)
 
         fun params(bufferedUs: Long) = LoadControl.Parameters(
             PlayerId.UNSET,
-            Timeline.EMPTY,
-            MediaSource.MediaPeriodId(Any()),
+            timeline,
+            MediaSource.MediaPeriodId(periodUid),
             0L,
             bufferedUs,
             1.0f,
@@ -262,7 +285,7 @@ class MkvFastStartTest {
         assertTrue("IgnitionLoadControl overrides byte cap below recovery floor (4.5s)", ctrl.shouldContinueLoading(params(4_500_000L)))
         assertFalse("IgnitionLoadControl still enforces byte cap above recovery floor (6s)", ctrl.shouldContinueLoading(params(6_000_000L)))
 
-        for (a in allocs) ctrl.allocator.release(a)
+        for (a in allocs) allocator.release(a)
     }
 
     @Test

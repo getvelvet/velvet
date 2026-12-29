@@ -2419,10 +2419,10 @@ class VelvetPlaybackController(
             ): AudioSink {
                 val baseSink = DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
-                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
                     .setAudioProcessors(arrayOf(levelingProcessor))
                     .build()
-                return PcmPreferringAudioSink(baseSink).also {
+                return PcmPreferringAudioSink(context, baseSink).also {
                     audioSinkWrapper = it
                     syncAudioPipelineState()
                 }

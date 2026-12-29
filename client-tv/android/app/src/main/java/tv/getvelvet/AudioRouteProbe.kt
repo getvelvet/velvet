@@ -52,7 +52,7 @@ object AudioRouteProbe {
     fun probe(context: Context): AudioRouteCapabilities? = runCatching {
         val audioManager = context.getSystemService(AudioManager::class.java) ?: return null
         val media3Attrs = VelvetPlaybackController.movieAudio
-        val platformAttrs = media3Attrs.audioAttributesV21.audioAttributes
+        val platformAttrs = media3Attrs.platformAudioAttributes
 
         val surroundSettingUntrusted = readSurroundSettingUntrusted(context)
         val connectedDevices = runCatching {
@@ -261,7 +261,7 @@ object AudioRouteProbe {
 
         @Suppress("DEPRECATION")
         fun getDirectEncodings(attrs: AudioAttributes): Set<AudioPassthroughEncoding> = buildSet {
-            // Mirror Media3 1.6.1's 48 kHz stereo capability query for each encoding.
+            // Mirror Media3 1.9.5's 48 kHz stereo capability query for each encoding.
             for (encoding in passthroughCandidates) {
                 val supported = runCatching {
                     val format = AudioFormat.Builder()
@@ -296,7 +296,7 @@ object AudioRouteProbe {
 
         /**
          * Returns mapped encodings from [AudioDeviceInfo.getAudioProfiles] skipping app-side
-         * IEC61937 profiles (which Media3 1.6.1 cannot use). Returns `null` when the device
+         * IEC61937 profiles (which Media3 1.9.5 cannot use). Returns `null` when the device
          * reports no [AudioProfile] entries at all so the caller can fall back to `getEncodings()`.
          */
         fun extractUsableProfileEncodings(device: AudioDeviceInfo): Set<AudioPassthroughEncoding>? {
