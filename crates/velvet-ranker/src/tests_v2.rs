@@ -4,7 +4,7 @@ use velvet_proto::{DeviceProfile, OpticalAudioBadge, ParsedRelease, StreamCandid
 
 const GB: u64 = 1_000_000_000;
 
-// Release.tags, mirrored from ranker.goose.
+// Independent expected release tag bits.
 const TAG_DUAL_AUDIO: u16 = 1;
 const TAG_MULTI_SUB: u16 = 2;
 const TAG_RAW: u16 = 4;
@@ -1032,7 +1032,7 @@ fn ranks_500_candidates_v2_under_one_millisecond() {
     samples.sort();
     let median = samples[samples.len() / 2];
     println!(
-        "goose v2 ranked 500 candidates: median {median:?} (min {:?})",
+        "v2 ranked 500 candidates: median {median:?} (min {:?})",
         samples[0]
     );
     if std::env::var_os("VELVET_PERF_GATES").is_some() {
@@ -2133,4 +2133,34 @@ fn mkv_native_tv_prefers_mkv_over_equal_tier_mp4_repack() {
         browser_pool[0].id, "0",
         "Browser profile without native MKV must not penalize MP4"
     );
+}
+
+#[test]
+fn large_pools_keep_stable_ties_and_original_source_labels() {
+    for count in [512, 513, 1025] {
+        let mut rows: Vec<_> = (0..count)
+            .map(|i| {
+                let mut row = candidate(i, "Movie.1080p.WEB-DL.AVC", GB);
+                row.seeders = (i % 7) as u32;
+                row
+            })
+            .collect();
+        let signals: Vec<_> = (0..count)
+            .map(|i| CandidateSignals {
+                source_label: Some(format!("Library {i}")),
+                prefer_tie: i % 3 == 0,
+                ..plain()
+            })
+            .collect();
+        let mut expected: Vec<_> = (0..count).collect();
+        expected.sort_by_key(|&i| std::cmp::Reverse((signals[i].prefer_tie, rows[i].seeders)));
+        rank_candidates_v2(&mut rows, &fire_tv(), &movie(), &signals);
+        for (row, i) in rows.iter().zip(expected) {
+            assert_eq!(row.id, i.to_string());
+            assert_eq!(
+                row.provenance.as_deref(),
+                Some(format!("Library {i} · WEB-DL").as_str())
+            );
+        }
+    }
 }

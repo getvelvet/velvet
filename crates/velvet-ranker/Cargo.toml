@@ -11,6 +11,3 @@ publish = false
 
 [dependencies]
 velvet-proto = { path = "../velvet-proto" }
-
-[build-dependencies]
-cc = "1.2"

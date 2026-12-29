@@ -9,8 +9,8 @@
 //! p95 and min ns/op plus a noise floor (MAD / median) and emits
 //! `METRIC name=value` lines for pi-autoresearch:
 //!
-//! * `parse_ns`      `velvet_kernel_parse` (+ Rust pixel fallback) per release
-//! * `score_v1_ns`   legacy `velvet_kernel_score` per pre-parsed release
+//! * `parse_ns`      `parse_kernel_fields` per release
+//! * `score_v1_ns`   legacy `score_candidate` per pre-parsed release
 //! * `score_v2_ns`   `score_prepared_v2` per pre-parsed release, averaged over
 //!   four devices and two rooms (no parsing)
 //! * `parse_score_v2_ns` `score_release_v2` (parse + score) per release

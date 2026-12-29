@@ -1,8 +1,9 @@
 use std::cmp::Reverse;
+#[cfg(test)]
+use velvet_proto::AudioOutputProfile;
 
 use velvet_proto::{
-    AudioOutputProfile, DeviceProfile, DolbyVisionProfile, OpticalAudioBadge, ParsedRelease,
-    StreamCandidate,
+    DeviceProfile, DolbyVisionProfile, OpticalAudioBadge, ParsedRelease, StreamCandidate,
 };
 
 const CODECS: [&str; 4] = ["UNKNOWN", "AVC", "HEVC", "AV1"];
@@ -28,18 +29,18 @@ const DV_PROFILES: [(u8, DolbyVisionProfile); 7] = [
     (12, DolbyVisionProfile::LikelyProfile7),
 ];
 
-const WEBRIP: u8 = 2;
-const WEBDL: u8 = 3;
-const REMUX: u8 = 4;
-const CAM: u8 = 5;
-const TAG_HEIGHT_HINT: u16 = 1024;
+mod codes;
+mod legacy;
+mod parser;
+use codes::*;
+
 const MOVIE_DEFAULT_DURATION_SECS: u32 = 7200;
 
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct KernelRelease {
     height: u16,
-    /// Goose v2 evidence tags (`TAG_*` in `ranker.goose`).
+    /// Release evidence tags.
     tags: u16,
     codec: u8,
     hdr: u8,
@@ -50,7 +51,6 @@ pub(crate) struct KernelRelease {
     flags: u8,
     bit_depth: u8,
     revision: u8,
-    pad: u8,
 }
 
 const _: () = {
@@ -58,104 +58,6 @@ const _: () = {
     assert!(std::mem::offset_of!(KernelRelease, dv_profile) == 9);
     assert!(std::mem::offset_of!(KernelRelease, revision) == 12);
 };
-
-unsafe extern "C" {
-    fn velvet_kernel_parse(
-        title: *const u8,
-        title_len: i64,
-        filename: *const u8,
-        filename_len: i64,
-        out: *mut KernelRelease,
-    );
-
-    fn velvet_kernel_score(
-        parsed: *const KernelRelease,
-        size_bytes: u64,
-        seeders: u32,
-        duration_secs: u32,
-        max_height: u16,
-        max_bitrate: u16,
-        output: u8,
-        flags: u8,
-        badge: *mut u8,
-    ) -> i32;
-}
-
-impl KernelRelease {
-    pub(crate) fn parse(title: &str, filename: Option<&str>) -> Self {
-        let filename = filename.unwrap_or_default();
-        let mut parsed = Self::default();
-        // SAFETY: both byte ranges are valid for the call and fit in i64, and
-        // parsed is writable. The kernel neither mutates nor retains the input.
-        unsafe {
-            velvet_kernel_parse(
-                title.as_ptr(),
-                title.len() as i64,
-                filename.as_ptr(),
-                filename.len() as i64,
-                &mut parsed,
-            );
-        }
-        if parsed.height == 0 || parsed.tags & TAG_HEIGHT_HINT != 0 {
-            let basename = filename.rsplit(['/', '\\']).next().unwrap_or_default();
-            if let Some(height) = pixel_dimension_height(basename).or_else(|| {
-                if title == filename {
-                    None
-                } else {
-                    pixel_dimension_height(title)
-                }
-            }) {
-                parsed.height = height;
-            }
-        }
-        parsed.tags &= !TAG_HEIGHT_HINT;
-        parsed
-    }
-
-    fn score(
-        &self,
-        size_bytes: u64,
-        seeders: u32,
-        cached: bool,
-        device: &DeviceProfile,
-        duration_secs: u32,
-    ) -> (i32, OpticalAudioBadge) {
-        let output = match device.audio_output {
-            AudioOutputProfile::OpticalSpdif => 0,
-            AudioOutputProfile::HdmiEarc => 1,
-            AudioOutputProfile::StereoPcm => 2,
-        };
-        let flags = u8::from(device.supports_hevc)
-            | (u8::from(device.supports_av1) << 1)
-            | (u8::from(device.supports_dolby_vision) << 2)
-            | (u8::from(device.supports_hdr10) << 3)
-            | (u8::from(cached) << 4)
-            | (u8::from(device.supports_dv_fel) << 5);
-        let mut badge = 0;
-        // SAFETY: both pointers are valid during the call. The kernel reads
-        // self, writes one byte to badge, and retains neither pointer.
-        let score = unsafe {
-            velvet_kernel_score(
-                self,
-                size_bytes,
-                seeders,
-                duration_secs,
-                device.max_height,
-                device.max_bitrate_mbps,
-                output,
-                flags,
-                &mut badge,
-            )
-        };
-        let badge = match badge {
-            1 => OpticalAudioBadge::OpticalNative,
-            2 => OpticalAudioBadge::OpticalDownmix,
-            3 => OpticalAudioBadge::OpticalHeavy,
-            _ => OpticalAudioBadge::Unknown,
-        };
-        (score, badge)
-    }
-}
 
 impl From<&ParsedRelease> for KernelRelease {
     fn from(parsed: &ParsedRelease) -> Self {
@@ -179,7 +81,6 @@ impl From<&ParsedRelease> for KernelRelease {
             tags: 0,
             bit_depth: 0,
             revision: 0,
-            pad: 0,
             source: if parsed.is_cam {
                 CAM
             } else if parsed.is_remux {
@@ -556,8 +457,7 @@ pub fn parse_release(title: &str, filename: Option<&str>) -> ParsedRelease {
     KernelRelease::parse(title, filename).into()
 }
 
-/// Every raw code the Goose parser emits for one release (`ranker.goose`
-/// constants), including the v2 evidence the protocol's `ParsedRelease` drops.
+/// Every raw code the parser emits for one release, including the v2 evidence the protocol's `ParsedRelease` drops.
 /// For the corpus evaluator, benchmarks and diagnostics; not a stable API.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -650,6 +550,7 @@ pub fn rank_candidates_for_duration(
     candidates.sort_by_key(|candidate| Reverse(candidate.score));
 }
 
+/// Historical identifier retained for the Brain diagnostics contract.
 pub fn kernel_engine_name() -> &'static str {
     "goose-c"
 }
