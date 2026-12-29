@@ -1833,7 +1833,7 @@ INTERACTIVE_SPAWNS = {
     # Unix-only: `stty` toggles echo on the inherited TTY while a CLI secret is typed.
     ("crates/velvet-brain/src/cli/stdin_secret.rs", '"stty"'),
 }
-RUST_TEST_CFG = re.compile(r"#\[cfg\((?:test|all\(\s*test\b[^\]]*\))\)\]")
+RUST_TEST_ATTR = re.compile(r"#\[\s*(?:cfg\s*(?P<cfg>(?=\())|(?:tokio\s*::\s*)?test\s*(?=[\](]))")
 RAW_SPAWN = re.compile(r"\bprocess\s*::\s*Command\s*::\s*new\s*(?=\()")
 # Imports and aliases would let a raw `Command::new` hide from RAW_SPAWN.
 COMMAND_IMPORT = re.compile(
@@ -1857,19 +1857,31 @@ def _rust_item_end(masked: str, at: int) -> int:
     return at
 
 
+def _cfg_needs_test(predicate: str) -> bool:
+    """Whether a cfg predicate holds only in test builds: `test`, or an `all(...)` with such an operand."""
+    predicate = predicate.strip()
+    if not (every := re.match(r"all\s*(?=\()", predicate)):
+        return predicate == "test"
+    return any(_cfg_needs_test(predicate[a:b]) for a, b in _call_args(predicate, every.end()))
+
+
 def _production_rust(src: pathlib.Path) -> dict[pathlib.Path, str]:
-    """Masked source of every file under `src`, without `#[cfg(test)]` items and test module files."""
+    """Masked source of every file under `src`, without test-only items and test module files."""
     sources: dict[pathlib.Path, str] = {}
     test_files: set[pathlib.Path] = set()
     for path in sorted(src.rglob("*.rs")):
         masked = _rust_source(path)[1]
-        while cfg := RUST_TEST_CFG.search(masked):
-            end = _rust_item_end(masked, cfg.end())
-            item = masked[cfg.start():end]
+        at = 0
+        while attr := RUST_TEST_ATTR.search(masked, at):
+            at = attr.end()
+            if attr["cfg"] is not None and not _cfg_needs_test(masked[at + 1:_closing(masked, at)]):
+                continue
+            end = _rust_item_end(masked, attr.start())
+            item = masked[attr.start():end]
             if module := re.search(r"\bmod\s+(\w+)\s*$", item):
                 if child := _rust_child_module(path, module[1]):
                     test_files.add(child)
-            masked = masked[:cfg.start()] + re.sub(r"[^\n]", " ", item) + masked[end:]
+            masked = masked[:attr.start()] + re.sub(r"[^\n]", " ", item) + masked[end:]
         sources[path] = masked
     test_dirs = {p.parent if p.name == "mod.rs" else p.with_suffix("") for p in test_files}
     return {
@@ -1908,10 +1920,14 @@ def check_windowless_subprocesses() -> None:
                     report(spawn.start(), f"raw Command::new({key[1]})")
             for use in COMMAND_IMPORT.finditer(masked):
                 report(use.start(), "imports or aliases process::Command; write the full path so spawns stay visible")
-            # `creation_flags` replaces the helper's flags instead of adding to them.
+            # `creation_flags` replaces the helper's flags instead of adding to them, and Windows
+            # ignores CREATE_NO_WINDOW when CREATE_NEW_CONSOLE is also set.
             for flags in re.finditer(r"\bcreation_flags\s*(?=\()", masked):
-                if "CREATE_NO_WINDOW" not in masked[flags.end():_closing(masked, flags.end())]:
+                value = masked[flags.end():_closing(masked, flags.end())]
+                if "CREATE_NO_WINDOW" not in value:
                     report(flags.start(), "creation_flags() drops CREATE_NO_WINDOW")
+                elif "CREATE_NEW_CONSOLE" in value:
+                    report(flags.start(), "CREATE_NEW_CONSOLE overrides CREATE_NO_WINDOW")
     if problems:
         raise AssertionError(
             "Subprocesses that can flash a console window from velvet-brainw.exe. Use crate::process::tokio_command or "
