@@ -4,15 +4,19 @@ package tv.getvelvet
 
 import android.content.Context
 import android.media.MediaFormat
+import android.net.Uri
 import android.os.Handler
 import androidx.media3.common.C
 import androidx.media3.common.DataReader
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.ParsableByteArray
-import androidx.media3.datasource.ByteArrayDataSource
+import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
+import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -106,22 +110,96 @@ class MkvDtsHdDetectionTest {
         MediaCodecUtil.clearDecoderInfoCache()
     }
 
-    private class ByteArrayDataReader(private val data: ByteArray, private var pos: Int = 0) : DataReader {
-        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-            if (pos >= data.size) return C.RESULT_END_OF_INPUT
-            val toRead = minOf(length, data.size - pos)
-            System.arraycopy(data, pos, buffer, offset, toRead)
-            pos += toRead
-            return toRead
+    /**
+     * File contents as literal bytes and runs of zeros. The MiB-scale fixtures here are nearly all
+     * filler video, which would otherwise exhaust the unit-test JVM's default 512 MiB heap.
+     */
+    private class SparseBytes private constructor(private val runs: List<Run>) {
+        /** [length] bytes: [literal], or zeros if null. */
+        private class Run(val length: Int, val literal: ByteArray?)
+
+        constructor(bytes: ByteArray) : this(listOf(Run(bytes.size, bytes)))
+
+        val size: Int = runs.sumOf { it.length }
+
+        operator fun plus(other: SparseBytes) = SparseBytes(runs + other.runs)
+
+        /** Copies the bytes from [position] on, returning how many of [length] there were before the end. */
+        fun copyInto(buffer: ByteArray, offset: Int, position: Int, length: Int): Int {
+            var copied = 0
+            var runStart = 0
+            for (run in runs) {
+                if (copied == length) break
+                val from = position + copied - runStart
+                if (from < run.length) {
+                    val count = minOf(length - copied, run.length - from)
+                    val to = offset + copied
+                    run.literal?.copyInto(buffer, to, from, from + count) ?: buffer.fill(0, to, to + count)
+                    copied += count
+                }
+                runStart += run.length
+            }
+            return copied
+        }
+
+        companion object {
+            fun zeros(length: Int) = SparseBytes(listOf(Run(length, literal = null)))
         }
     }
 
-    private class CountingDataSource(
-        private val source: DataSource,
+    private class SparseDataReader(private val data: SparseBytes, private var pos: Int) : DataReader {
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (length == 0) return 0
+            if (pos >= data.size) return C.RESULT_END_OF_INPUT
+            return data.copyInto(buffer, offset, pos, length).also { pos += it }
+        }
+    }
+
+    private class SparseDataSource(
+        private val data: SparseBytes,
         private val bytesRead: AtomicLong,
-    ) : DataSource by source {
-        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-            source.read(buffer, offset, length).also { if (it > 0) bytesRead.addAndGet(it.toLong()) }
+    ) : BaseDataSource(/* isNetwork = */ false) {
+        private var uri: Uri? = null
+        private var position = 0
+        private var remaining = 0
+        private var opened = false
+
+        override fun open(dataSpec: DataSpec): Long {
+            uri = dataSpec.uri
+            transferInitializing(dataSpec)
+            if (dataSpec.position > data.size) {
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            position = dataSpec.position.toInt()
+            remaining = data.size - position
+            if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                remaining = minOf(remaining.toLong(), dataSpec.length).toInt()
+            }
+            opened = true
+            transferStarted(dataSpec)
+            return if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else remaining.toLong()
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (length == 0) return 0
+            if (remaining == 0) return C.RESULT_END_OF_INPUT
+            val count = data.copyInto(buffer, offset, position, minOf(length, remaining))
+            position += count
+            remaining -= count
+            bytesRead.addAndGet(count.toLong())
+            bytesTransferred(count)
+            return count
+        }
+
+        override fun getUri(): Uri? = uri
+
+        override fun close() {
+            uri = null
+            if (opened) {
+                opened = false
+                transferEnded()
+            }
+        }
     }
 
     private class CapturingExtractorOutput : ExtractorOutput {
@@ -130,16 +208,15 @@ class MkvDtsHdDetectionTest {
         var endTracksCalls = 0
         val tracksEnded get() = endTracksCalls > 0
         var seekMap: SeekMap? = null
+        private val discarded = ByteArray(8 * 1024)
 
         override fun track(id: Int, type: Int): TrackOutput = object : TrackOutput {
             override fun format(format: Format) {
                 formats[id] = format
             }
 
-            override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
-                val buf = ByteArray(length)
-                return input.read(buf, 0, length)
-            }
+            override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int =
+                input.read(discarded, 0, minOf(length, discarded.size))
 
             override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
                 data.skipBytes(length)
@@ -169,13 +246,9 @@ class MkvDtsHdDetectionTest {
         else -> ByteBuffer.allocate(4).putInt(0x10000000 or len).array()
     }
 
-    private fun elem(id: ByteArray, body: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream()
-        out.write(id)
-        out.write(ebmlVintSize(body.size))
-        out.write(body)
-        return out.toByteArray()
-    }
+    private fun elem(id: ByteArray, body: ByteArray): ByteArray = id + ebmlVintSize(body.size) + body
+
+    private fun elem(id: ByteArray, body: SparseBytes): SparseBytes = SparseBytes(id + ebmlVintSize(body.size)) + body
 
     private fun uintBytes(v: Long): ByteArray {
         val out = ByteArrayOutputStream()
@@ -227,7 +300,9 @@ class MkvDtsHdDetectionTest {
         val isAudio get() = channels > 0
     }
 
-    private class TestBlock(val track: Int, val payload: ByteArray, val timecodeMs: Int = 0)
+    private class TestBlock(val track: Int, val payload: SparseBytes, val timecodeMs: Int = 0) {
+        constructor(track: Int, payload: ByteArray) : this(track, SparseBytes(payload))
+    }
 
     private class TestCluster(val timecodeMs: Long, vararg val blocks: TestBlock)
 
@@ -256,13 +331,15 @@ class MkvDtsHdDetectionTest {
         )
     }
 
-    private fun simpleBlock(block: TestBlock): ByteArray = elem(
+    private fun simpleBlock(block: TestBlock): SparseBytes = elem(
         byteArrayOf(0xA3.toByte()),
-        byteArrayOf(
-            (0x80 or block.track).toByte(),
-            (block.timecodeMs shr 8).toByte(),
-            block.timecodeMs.toByte(),
-            0x80.toByte(), // Keyframe
+        SparseBytes(
+            byteArrayOf(
+                (0x80 or block.track).toByte(),
+                (block.timecodeMs shr 8).toByte(),
+                block.timecodeMs.toByte(),
+                0x80.toByte(), // Keyframe
+            ),
         ) + block.payload,
     )
 
@@ -271,7 +348,7 @@ class MkvDtsHdDetectionTest {
         tracks: List<TestTrack>,
         clusters: List<TestCluster>,
         withCuesAtEnd: Boolean = false,
-    ): ByteArray {
+    ): SparseBytes {
         val docType = elem(byteArrayOf(0x42, 0x82.toByte()), "matroska".toByteArray(StandardCharsets.US_ASCII))
         val ebml = elem(byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte()), docType)
 
@@ -279,13 +356,10 @@ class MkvDtsHdDetectionTest {
         val duration = elem(byteArrayOf(0x44, 0x89.toByte()), ByteBuffer.allocate(8).putDouble(10_000.0).array())
         val header = elem(byteArrayOf(0x15, 0x49, 0xA9.toByte(), 0x66), scale + duration) +
             elem(byteArrayOf(0x16, 0x54, 0xAE.toByte(), 0x6B), tracks.map(::trackEntry).reduce(ByteArray::plus))
-        val body = ByteArrayOutputStream()
-        for (cluster in clusters) {
-            val content = ByteArrayOutputStream()
-            content.write(elem(byteArrayOf(0xE7.toByte()), uintBytes(cluster.timecodeMs)))
-            for (block in cluster.blocks) content.write(simpleBlock(block))
-            body.write(elem(byteArrayOf(0x1F, 0x43, 0xB6.toByte(), 0x75), content.toByteArray()))
-        }
+        val body = clusters.map { cluster ->
+            val timecode = SparseBytes(elem(byteArrayOf(0xE7.toByte()), uintBytes(cluster.timecodeMs)))
+            elem(byteArrayOf(0x1F, 0x43, 0xB6.toByte(), 0x75), cluster.blocks.map(::simpleBlock).fold(timecode, SparseBytes::plus))
+        }.reduce(SparseBytes::plus)
 
         val cuesId = byteArrayOf(0x1C, 0x53, 0xBB.toByte(), 0x6B)
         fun seekHead(cuesPosition: Long) = elem(
@@ -310,15 +384,15 @@ class MkvDtsHdDetectionTest {
                         ),
                 ),
             )
-            seekHead(firstCluster + body.size()) + header + body.toByteArray() + cues
+            SparseBytes(seekHead(firstCluster + body.size) + header) + body + SparseBytes(cues)
         } else {
-            header + body.toByteArray()
+            SparseBytes(header) + body
         }
-        return ebml + elem(byteArrayOf(0x18, 0x53, 0x80.toByte(), 0x67), segment)
+        return SparseBytes(ebml) + elem(byteArrayOf(0x18, 0x53, 0x80.toByte(), 0x67), segment)
     }
 
     /** Builds a valid Matroska container with a single `A_DTS` 48 kHz English audio track. */
-    private fun buildMkvWithADtsTrack(samplePayload: ByteArray, channels: Int = 6): ByteArray = buildMkv(
+    private fun buildMkvWithADtsTrack(samplePayload: ByteArray, channels: Int = 6): SparseBytes = buildMkv(
         listOf(TestTrack(1, "A_DTS", channels)),
         listOf(TestCluster(0L, TestBlock(1, samplePayload))),
     )
@@ -340,13 +414,13 @@ class MkvDtsHdDetectionTest {
 
     /** Runs [extractor] until [stop] or the end of input, returning the position it reached. */
     private fun extract(
-        mkv: ByteArray,
+        mkv: SparseBytes,
         extractor: Extractor,
         output: CapturingExtractorOutput,
         stop: () -> Boolean = { output.tracksEnded },
     ): Long {
         fun inputAt(position: Long) = DefaultExtractorInput(
-            ByteArrayDataReader(mkv, position.toInt()), position, mkv.size.toLong(),
+            SparseDataReader(mkv, position.toInt()), position, mkv.size.toLong(),
         )
         extractor.init(output)
         var input = inputAt(0L)
@@ -360,7 +434,7 @@ class MkvDtsHdDetectionTest {
         return input.position
     }
 
-    private fun extractSingleAudioTrack(mkvBytes: ByteArray, extractor: Extractor): Format {
+    private fun extractSingleAudioTrack(mkvBytes: SparseBytes, extractor: Extractor): Format {
         val output = CapturingExtractorOutput()
         extract(mkvBytes, extractor, output)
         assertTrue("Extractor must finish track analysis and call endTracks()", output.tracksEnded)
@@ -464,11 +538,11 @@ class MkvDtsHdDetectionTest {
         val clusters = listOf(
             TestCluster(
                 0L,
-                TestBlock(1, ByteArray(2 * MIB)),
+                TestBlock(1, SparseBytes.zeros(2 * MIB)),
                 TestBlock(2, buildDtsSample(includeDtsHdExtension = true)),
             ),
             // Puts the Cues further from the first cluster than the analysis window.
-            TestCluster(1_000L, *Array(9) { TestBlock(1, ByteArray(MIB)) }),
+            TestCluster(1_000L, *Array(9) { TestBlock(1, SparseBytes.zeros(MIB)) }),
         )
         for (withCues in listOf(false, true)) {
             val mkv = buildMkv(tracks, clusters, withCuesAtEnd = withCues)
@@ -507,7 +581,7 @@ class MkvDtsHdDetectionTest {
 
     @Test
     fun lateSecondaryDtsTrackEndsTracksWithinTheByteWindowThenUpgrades() {
-        val video = Array(12) { TestBlock(1, ByteArray(MIB)) }
+        val video = Array(12) { TestBlock(1, SparseBytes.zeros(MIB)) }
         val mkv = buildMkv(
             listOf(TestTrack(1, "V_VP9"), TestTrack(2, "A_DTS", channels = 6), TestTrack(3, "A_DTS", channels = 6)),
             listOf(
@@ -619,7 +693,7 @@ class MkvDtsHdDetectionTest {
         val clusters = (0L until 40L).map { second ->
             TestCluster(
                 second * 1_000L,
-                TestBlock(1, ByteArray(MIB / 2)),
+                TestBlock(1, SparseBytes.zeros(MIB / 2)),
                 TestBlock(3, buildDtsSample(includeDtsHdExtension = false)),
             )
         }
@@ -729,7 +803,7 @@ class MkvDtsHdDetectionTest {
     private class RenderedAudio(val support: Int, val consumed: Format, val sinkInput: Format, val decoder: String?)
 
     private fun renderAudio(
-        mkv: ByteArray,
+        mkv: SparseBytes,
         caps: AudioCapabilities,
         leveling: Boolean = false,
         hasPcmDecoder: (Format) -> Boolean = { false },
@@ -875,11 +949,11 @@ class MkvDtsHdDetectionTest {
     }
 
     private fun mkvSource(
-        mkv: ByteArray,
+        mkv: SparseBytes,
         extractor: () -> Extractor,
         bytesRead: AtomicLong = AtomicLong(),
     ): MediaSource = ProgressiveMediaSource.Factory(
-        DataSource.Factory { CountingDataSource(ByteArrayDataSource(mkv), bytesRead) },
+        DataSource.Factory { SparseDataSource(mkv, bytesRead) },
         ExtractorsFactory { arrayOf(extractor()) },
     ).createMediaSource(
         MediaItem.Builder()
@@ -888,7 +962,7 @@ class MkvDtsHdDetectionTest {
             .build(),
     )
 
-    private fun prepareAndGetAudioFormats(mkv: ByteArray, extractor: () -> Extractor): List<Format> {
+    private fun prepareAndGetAudioFormats(mkv: SparseBytes, extractor: () -> Extractor): List<Format> {
         val context = RuntimeEnvironment.getApplication()
         val clock = FakeClock(/* isAutoAdvancing = */ true)
         val renderersFactory = object : DefaultRenderersFactory(context) {
