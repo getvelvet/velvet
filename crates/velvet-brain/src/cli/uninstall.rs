@@ -74,6 +74,23 @@ const VELVET_DATA_LOCKS: &[&str] = &[
     "first-run-setup.url.lock",
 ];
 
+/// Whether `name` is a database snapshot that `velvet-db` made before a
+/// migration: `velvet.db.pre-<epoch>`, in the four lowercase hex digits it
+/// writes, or a sidecar of one.
+fn is_migration_snapshot(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("velvet.db.pre-") else {
+        return false;
+    };
+    let epoch = ["-wal", "-shm"]
+        .iter()
+        .find_map(|sidecar| rest.strip_suffix(sidecar))
+        .unwrap_or(rest);
+    epoch.len() == 4
+        && epoch
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Velvet-owned subdirectories inside `data_dir` that `--purge-data` is permitted to delete
 /// (only when `data_dir` also contains at least one positive Velvet marker file).
 const VELVET_DATA_SUBDIRS: &[&str] = &["artwork", "cache", "watch"];
@@ -857,6 +874,7 @@ fn purge_allowlisted_data_dir(dir: &Path) -> Result<Vec<PathBuf>> {
         if meta.is_file() {
             if VELVET_DATA_FILES.contains(&name.as_str())
                 || VELVET_DATA_LOCKS.contains(&name.as_str())
+                || is_migration_snapshot(&name)
             {
                 if fs::remove_file(&path).is_err() {
                     leftovers.push(path);
@@ -1257,6 +1275,8 @@ mod tests {
         fs::write(&cfg_file, "[brain]\n").unwrap();
         fs::write(&secrets_file, "").unwrap();
         fs::write(data_dir.join("velvet.db"), b"db").unwrap();
+        fs::write(data_dir.join("velvet.db.pre-560b"), b"snapshot").unwrap();
+        fs::write(data_dir.join("velvet.db.pre-560b-wal"), b"wal").unwrap();
         fs::write(data_dir.join("artwork/poster.jpg"), b"jpg").unwrap();
         fs::write(data_dir.join("user-notes.txt"), b"keep me").unwrap();
         fs::write(plugins_dir.join("tmdb.component.wasm"), b"\0asm").unwrap();
@@ -1325,6 +1345,8 @@ mod tests {
         assert!(!cfg_file.exists());
         assert!(!secrets_file.exists());
         assert!(!data_dir.join("velvet.db").exists());
+        assert!(!data_dir.join("velvet.db.pre-560b").exists());
+        assert!(!data_dir.join("velvet.db.pre-560b-wal").exists());
         assert!(!data_dir.join("artwork").exists());
         assert!(!plugins_dir.join("tmdb.component.wasm").exists());
         // Unknown user files preserved!
@@ -1395,5 +1417,53 @@ mod tests {
         fs::create_dir_all(&repo_dir).unwrap();
         fs::write(repo_dir.join("Cargo.toml"), "[workspace]\n").unwrap();
         assert!(check_forbidden_path(&repo_dir, None, Some(temp.path()), &[]).is_some());
+    }
+
+    /// Migration snapshots hold the whole watch history. Only the exact names
+    /// that `velvet-db` gives them count.
+    #[test]
+    fn purge_removes_migration_snapshots_and_nothing_that_looks_like_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("data");
+        fs::create_dir(&dir).unwrap();
+        let snapshots = [
+            "velvet.db.pre-560b",
+            "velvet.db.pre-560b-wal",
+            "velvet.db.pre-560b-shm",
+            "velvet.db.pre-0000",
+        ];
+        let mut kept = vec![
+            "velvet.db.pre-",
+            "velvet.db.pre-560",
+            "velvet.db.pre-560b0",
+            "velvet.db.pre-560b.bak",
+            "velvet.db.pre-560b-wal-wal",
+            "velvet.db.pre-560g",
+            "velvet.db.pre-move",
+            "other.db.pre-560b",
+            "notes.txt",
+        ];
+        for name in snapshots.iter().chain(&kept) {
+            fs::write(dir.join(name), b"data").unwrap();
+        }
+        kept.push("velvet.db.pre-5605");
+        fs::create_dir(dir.join("velvet.db.pre-5605")).unwrap();
+        #[cfg(unix)]
+        {
+            kept.push("velvet.db.pre-5606");
+            std::os::unix::fs::symlink("notes.txt", dir.join("velvet.db.pre-5606")).unwrap();
+        }
+
+        let mut leftovers = purge_allowlisted_data_dir(&dir).unwrap();
+        leftovers.sort();
+        let mut kept: Vec<_> = kept.iter().map(|name| dir.join(name)).collect();
+        kept.sort();
+        assert_eq!(leftovers, kept);
+        for name in snapshots {
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        for path in kept {
+            assert!(path.symlink_metadata().is_ok(), "{}", path.display());
+        }
     }
 }

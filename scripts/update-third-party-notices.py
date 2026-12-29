@@ -95,6 +95,9 @@ ANDROID_RUNTIME_DEPS = [
     ("org.jetbrains:annotations", "13.0", "Apache-2.0", "JetBrains s.r.o."),
 ]
 
+# Shared by `rusqlite` and `libsqlite3-sys`, which come from one repository.
+RUSQLITE_COPYRIGHT = "Copyright (c) 2014 The rusqlite developers"
+
 REQUIRED_LICENSE_MARKERS = [
     ("Apache License, Version 2.0", "Apache License\n                           Version 2.0, January 2004"),
     ("LLVM Exception", "LLVM Exceptions to the Apache 2.0 License"),
@@ -104,6 +107,7 @@ REQUIRED_LICENSE_MARKERS = [
     ("Unicode-3.0", "UNICODE LICENSE V3"),
     ("CDLA-Permissive-2.0", "Community Data License Agreement - Permissive - Version 2.0"),
     ("ring BoringSSL notice", "See LICENSE-BoringSSL for code that was sourced from BoringSSL"),
+    ("rusqlite / libsqlite3-sys MIT copyright notice", RUSQLITE_COPYRIGHT),
 ]
 
 
@@ -387,6 +391,10 @@ def generate_section() -> str:
     for name, ver, lic, repo in rows:
         lines.append(f"| `{name}` | `{ver}` | `{lic}` | {repo} |")
 
+    rusqlite_license = _read_crate_file(pkg_dirs, "rusqlite", "LICENSE")
+    if _read_crate_file(pkg_dirs, "libsqlite3-sys", "LICENSE") != rusqlite_license:
+        raise AssertionError("rusqlite and libsqlite3-sys no longer share one LICENSE; give each its own notice")
+
     # Crate-specific NOTICE and custom license attributions.
     lines.extend(
         [
@@ -410,6 +418,12 @@ def generate_section() -> str:
             "```text",
             "The author disclaims copyright to the SQLite source code. In place of a legal notice,",
             "SQLite is dedicated to the public domain (https://www.sqlite.org/copyright.html).",
+            "```",
+            "",
+            "#### `rusqlite` and `libsqlite3-sys` (`MIT`)",
+            "",
+            "```text",
+            rusqlite_license,
             "```",
         ]
     )

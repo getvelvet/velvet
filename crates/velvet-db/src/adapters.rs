@@ -5,9 +5,10 @@
 //! the previously published view untouched.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use crate::sqlite::{Connection, Row, params};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use velvet_proto::profiles::AdapterLibraryEntry;
 
@@ -814,31 +815,40 @@ impl VelvetDb {
         media_kind: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AdapterItem>> {
-        let mut out = Vec::new();
-        if limit != 0 {
-            self.visit_adapter_search(query, media_kind, |row| {
-                out.push(row);
-                out.len() < limit
-            })
-            .await?;
+        if limit == 0 {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        self.visit_adapter_search(query, media_kind, Vec::new(), move |out, row| {
+            out.push(row);
+            if out.len() < limit {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        })
+        .await
     }
 
-    /// Visit matches in display order. The caller can stop on a *card* budget
-    /// even when an entire season precedes the next title in the index.
-    pub async fn visit_adapter_search(
+    /// Fold matches in display order into `found`. The caller can break on a
+    /// *card* budget even when an entire season precedes the next title in the
+    /// index; no row after that is read or decoded.
+    ///
+    /// The title filter has no index, so the scan runs on the blocking pool.
+    /// If the caller is cancelled, it stops at the next row.
+    pub async fn visit_adapter_search<T: Send + 'static>(
         &self,
         query: &str,
         media_kind: Option<&str>,
-        mut visit: impl FnMut(AdapterItem) -> bool,
-    ) -> Result<()> {
+        mut found: T,
+        mut visit: impl FnMut(&mut T, AdapterItem) -> ControlFlow<()> + Send + 'static,
+    ) -> Result<T> {
         let norm = crate::works::normalize_title(query);
         if norm.is_empty() {
-            return Ok(());
+            return Ok(found);
         }
         let pattern = format!("%{norm}%");
-        let conn = self.lock_conn().await?;
+        let media_kind = media_kind.map(str::to_owned);
+        let conn = self.lock_conn_owned().await?;
         let sql = format!(
             "SELECT {ITEM_COLS}
              FROM adapter_items i
@@ -849,13 +859,25 @@ impl VelvetDb {
                       COALESCE(i.date_added, i.indexed_at) DESC,
                       i.item_uid ASC"
         );
-        let mut rows = conn.query(&sql, params![pattern, media_kind, norm]).await?;
-        while let Some(r) = rows.next().await? {
-            if !visit(parse_item_row(&r, 0)?) {
-                break;
-            }
-        }
-        Ok(())
+        // Closed as soon as this future is dropped.
+        let (abandoned, _caller) = tokio::sync::oneshot::channel::<()>();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(conn.try_for_each(
+                &sql,
+                params![pattern, media_kind, norm],
+                |row| {
+                    if abandoned.is_closed() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    let row = Row::from_rusqlite(row, ITEM_WIDTH)?;
+                    Ok(visit(&mut found, parse_item_row(&row, 0)?))
+                },
+            ))?;
+            Ok(found)
+        })
+        .await
+        .context("adapter search did not finish")?
     }
 
     /// Live indexed items across enabled adapters, including `indexed_at` for unified library browsing.
@@ -2415,5 +2437,109 @@ mod tests {
             db.kv_get("probe_key").await.unwrap().as_deref(),
             Some("updated")
         );
+    }
+
+    /// The checkpoint after a publish holds the bulk connection for a while.
+    /// The next publish waits for that, and must not hold up others meanwhile.
+    #[tokio::test]
+    async fn a_publish_behind_a_checkpoint_does_not_block_foreground_writes() {
+        let (db, _dir) = test_db("adapter-checkpoint-gate").await;
+        let checkpoint = db.bulk.conn.clone().lock_owned().await;
+        let updates = [update(1, "Story", None, &[], &[])];
+        let mut publish = std::pin::pin!(publish(&db, &updates, true));
+        // One poll takes it to the first lock that it has to wait for.
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(publish.as_mut().poll(cx).is_pending())
+        });
+        assert!(waits.await);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            db.kv_set("probe_key", "written"),
+        )
+        .await
+        .expect("a foreground write waited for the checkpoint")
+        .unwrap();
+
+        drop(checkpoint);
+        publish.await.unwrap();
+        assert_eq!(db.adapter_search("Story", None, 9).await.unwrap().len(), 1);
+    }
+
+    /// Enough rows to notice when a search decodes all of them. Every one but
+    /// the first in display order has a title that is not UTF-8, and fails.
+    async fn undecodable_after_the_first(db: &VelvetDb) {
+        let updates: Vec<_> = (1000..1500)
+            .map(|n| update(n, "Story", None, &[], &[]))
+            .collect();
+        publish(db, &updates, true).await.unwrap();
+        db.write_tx("test", async |conn: &Connection| {
+            let sql = "UPDATE adapter_items SET title = CAST(X'FF' AS TEXT)
+                       WHERE item_uid <> 'item1000'";
+            assert_eq!(conn.execute(sql, ()).await?, 499);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_search_reads_no_row_after_its_visitor_breaks() {
+        let (db, _dir) = test_db("adapter-search-break").await;
+        undecodable_after_the_first(&db).await;
+
+        let worker = std::thread::current().id();
+        let (visits, first) = db
+            .visit_adapter_search("story", None, (0, None), move |(visits, first), item| {
+                assert_ne!(
+                    std::thread::current().id(),
+                    worker,
+                    "scan on a Tokio worker"
+                );
+                *visits += 1;
+                *first = Some(item.item_uid);
+                ControlFlow::Break(())
+            })
+            .await
+            .unwrap();
+        assert_eq!((visits, first.as_deref()), (1, Some("item1000")));
+        assert_eq!(db.adapter_search("story", None, 1).await.unwrap().len(), 1);
+
+        // The second row does fail, for whoever asks for it.
+        assert!(db.adapter_search("story", None, 2).await.is_err());
+        // Neither way of stopping leaves a statement or a lock behind.
+        db.kv_set("probe_key", "written").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_search_stops_at_the_next_row() {
+        let (db, _dir) = test_db("adapter-search-cancel").await;
+        let updates: Vec<_> = (1..=50)
+            .map(|n| update(n, "Story", None, &[], &[]))
+            .collect();
+        publish(&db, &updates, true).await.unwrap();
+
+        let visits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered, mut inside) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let search = tokio::spawn({
+            let (db, visits) = (db.clone(), visits.clone());
+            async move {
+                db.visit_adapter_search("story", None, (), move |(), _| {
+                    visits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                    ControlFlow::Continue(())
+                })
+                .await
+            }
+        });
+        inside.recv().await.unwrap();
+        search.abort();
+        assert!(search.await.unwrap_err().is_cancelled());
+        drop(release);
+        // Waits for the connection, which the scan has until it ends.
+        assert_eq!(db.kv_get("probe_key").await.unwrap(), None);
+        assert_eq!(visits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

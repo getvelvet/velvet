@@ -8,11 +8,13 @@
 //! - Cooperative `tokio::task::consume_budget().await` yielding before
 //!   statements (skipped on `COMMIT` / `ROLLBACK`) so large bulk publishes never
 //!   starve concurrent foreground readers
-//! - Zero-materialization streaming scans (`for_each`) for full-table cache loads
+//! - Zero-materialization streaming scans: `for_each` for full-table cache loads,
+//!   `try_for_each` for a scan that can stop early
 //! - An [`OpenLease`] in every connection to a database file, released once
 //!   that connection has closed its descriptors (see [`crate::stamp`])
 
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -710,7 +712,7 @@ pub struct Row {
 }
 
 impl Row {
-    fn from_rusqlite(row: &rusqlite::Row<'_>, ncols: usize) -> Result<Self> {
+    pub(crate) fn from_rusqlite(row: &rusqlite::Row<'_>, ncols: usize) -> Result<Self> {
         let mut values = Vec::with_capacity(ncols);
         for i in 0..ncols {
             let v = match row.get_ref(i)? {
@@ -1097,6 +1099,20 @@ impl Connection {
     where
         F: FnMut(&rusqlite::Row<'_>) -> AnyResult<()>,
     {
+        self.try_for_each(sql, params, |row| f(row).map(ControlFlow::Continue))
+            .await
+    }
+
+    /// [`Self::for_each`] until `f` breaks. No later row is stepped to.
+    pub async fn try_for_each<F>(
+        &self,
+        sql: impl AsRef<str>,
+        params: impl IntoParams,
+        mut f: F,
+    ) -> AnyResult<()>
+    where
+        F: FnMut(&rusqlite::Row<'_>) -> AnyResult<ControlFlow<()>>,
+    {
         let sql = sql.as_ref();
         let cached = should_cache_sql(sql);
         let mut callback_err: Option<anyhow::Error> = None;
@@ -1111,9 +1127,13 @@ impl Connection {
                         match rows.next() {
                             Ok(Some(row)) => {
                                 delivered_any = true;
-                                if let Err(err) = f(row) {
-                                    callback_err = Some(err);
-                                    return Ok(());
+                                match f(row) {
+                                    Ok(ControlFlow::Continue(())) => {}
+                                    Ok(ControlFlow::Break(())) => return Ok(()),
+                                    Err(err) => {
+                                        callback_err = Some(err);
+                                        return Ok(());
+                                    }
                                 }
                             }
                             Ok(None) => return Ok(()),

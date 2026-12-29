@@ -152,6 +152,9 @@ pub struct BrainState {
     content_profiles: RwLock<HashMap<String, velvet_proto::profiles::Profile>>,
     pub(crate) local: local::LocalMedia,
     pub adapters: Arc<adapters::AdaptersService>,
+    /// Cancels the scrobble worker with the state. Requests that relay adapter
+    /// media can keep `adapters` itself for longer.
+    _scrobble_worker: adapters::sync::ScrobbleWorker,
     /// Grants and plays of streams relayed for an addon.
     pub(crate) addon_media: Arc<addon_media::AddonMedia>,
     /// What Watch Here, handoff, probes and subtitle windows read a
@@ -664,7 +667,7 @@ impl BrainState {
         let _ = db
             .prune_adapter_scopes_not_matching(&adapters.expected_scope_keys())
             .await;
-        adapters.start_scrobble_worker(db.clone());
+        let scrobble_worker = adapters.start_scrobble_worker(db.clone());
         let initially_ready = config.has_local_libraries()
             || adapters.has_enabled_adapters()
             || !Self::secrets_need_setup_for_plugins(&durable, &plugins);
@@ -798,6 +801,7 @@ impl BrainState {
             db,
             local,
             adapters,
+            _scrobble_worker: scrobble_worker,
             addon_media,
             addon_sources,
             plugins,

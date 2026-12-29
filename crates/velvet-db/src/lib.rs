@@ -170,9 +170,9 @@ pub struct VelvetDb {
     /// Opens the bulk connection again after a failed rollback evicted it.
     /// `None` for in-memory databases.
     lease: Option<Arc<OpenLease>>,
-    /// Writer gate acquired BEFORE `conn` or `bulk` by foreground writers and
-    /// bulk publishes. Prevents a foreground writer from holding `conn` while
-    /// waiting on `busy_timeout`, keeping foreground reads unblocked.
+    /// Writer gate acquired BEFORE `conn` by foreground writers, and AFTER
+    /// `bulk.conn` by bulk publishes. Prevents a foreground writer from holding
+    /// `conn` while waiting on `busy_timeout`, keeping foreground reads unblocked.
     write_gate: Arc<Mutex<()>>,
 }
 
@@ -495,7 +495,9 @@ impl VelvetDb {
                 format!("failed to create database directory {}", parent.display())
             })?;
         }
-        let path = &stamp::resolve(path);
+        let supplied = path;
+        let path = &stamp::resolve(supplied);
+        stamp::refuse_stray_sidecars(supplied, path)?;
         let mut open_databases = stamp::open_databases().await;
         let shared = open_databases.get(path).await?;
         let is_shared = shared.is_some();
@@ -503,17 +505,18 @@ impl VelvetDb {
         let lease = match shared {
             Some(lease) => lease,
             None => {
+                stamp::refuse_hard_links(path)?;
                 // A database from a newer Velvet is refused before SQLite, or
                 // even the lock file, can touch its directory. The check after
-                // connecting stays, for whatever this cannot read and for a
-                // database this process already has open.
-                if let Some(header) = open_databases.header(path) {
+                // connecting stays, for a database that this cannot make sense
+                // of and for one that this process already has open.
+                if let Some(header) = open_databases.header(path)? {
                     check_schema_epoch(header.user_version, Some(path))?;
                 }
                 let lease = OpenLease::acquire(path)?;
                 // Look again under the lock: until then, another process may
                 // have created or migrated the database.
-                if let Some(header) = open_databases.header(path) {
+                if let Some(header) = open_databases.header(path)? {
                     let stored_epoch = check_schema_epoch(header.user_version, Some(path))?;
                     from_turso = header.writer == stamp::TURSO_VERSION;
                     if stored_epoch < SCHEMA_EPOCH || from_turso {
@@ -598,11 +601,10 @@ impl VelvetDb {
 
     /// Acquire the writer gate before `conn`, so a foreground write waiting on
     /// an active bulk publish never holds `conn` and stalls foreground reads.
-    /// Lock ordering: always `write_gate` -> `conn` (or `write_gate` -> `bulk`).
+    /// Lock ordering: always `bulk.conn` -> `write_gate` -> `conn`.
     pub(crate) async fn lock_write_conn(&self) -> Result<WriteConn> {
         let _gate = self.write_gate.clone().lock_owned().await;
-        let conn = self.conn.clone().lock_owned().await;
-        self.recover_if_abandoned(&conn).await?;
+        let conn = self.lock_conn_owned().await?;
         Ok(WriteConn { conn, _gate })
     }
 
@@ -631,12 +633,14 @@ impl VelvetDb {
         context: &'static str,
         write: impl AsyncFnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        let gate = self.write_gate.clone().lock_owned().await;
         let Some(lease) = &self.lease else {
-            let conn = self.lock_conn().await?;
+            let conn = self.lock_write_conn().await?;
             return run_write_tx(&conn, context, write).await;
         };
+        // The connection first: the checkpoint after the last publish can still
+        // have it, and foreground writers must not wait for that at the gate.
         let mut guard = self.bulk.conn.clone().lock_owned().await;
+        let gate = self.write_gate.clone().lock_owned().await;
         // Heal or evict any leftover open transaction before starting.
         if let Some(conn) = guard.as_ref()
             && !conn.is_autocommit()
@@ -691,6 +695,14 @@ impl VelvetDb {
     /// publish never ran makes the caches reload from disk.
     pub(crate) async fn lock_conn(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
         let conn = self.conn.lock().await;
+        self.recover_if_abandoned(&conn).await?;
+        Ok(conn)
+    }
+
+    /// [`Self::lock_conn`] for a scan that moves to the blocking pool, and
+    /// keeps the connection until it is done even if its caller is cancelled.
+    pub(crate) async fn lock_conn_owned(&self) -> Result<tokio::sync::OwnedMutexGuard<Connection>> {
+        let conn = self.conn.clone().lock_owned().await;
         self.recover_if_abandoned(&conn).await?;
         Ok(conn)
     }

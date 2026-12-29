@@ -17,7 +17,7 @@
 //! open, the main one and the WAL, so that neither is ever read directly.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -25,7 +25,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::{Mutex, MutexGuard, watch};
 
-use crate::works::search::file_id;
+use crate::works::search::{file_id, file_info};
 
 const DB_HEADER: usize = 100;
 const MAGIC: &[u8] = b"SQLite format 3\0";
@@ -112,6 +112,68 @@ pub(crate) fn resolve(path: &Path) -> PathBuf {
         .then(|| std::fs::canonicalize(path).ok())
         .flatten()
         .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Refuse a sidecar that lies next to a symlink instead of the database.
+///
+/// Turso named the WAL after the path it was given, so a database that was
+/// opened through a symlink can have its latest commits, and even a newer
+/// schema epoch, in `<symlink>-wal`. SQLite only looks next to `resolved`, and
+/// would go on without them. `resolved` is what [`resolve`] made of `supplied`.
+pub(crate) fn refuse_stray_sidecars(supplied: &Path, resolved: &Path) -> Result<()> {
+    if supplied == resolved {
+        return Ok(());
+    }
+    for suffix in ["-wal", "-shm"] {
+        let stray = crate::append_os_suffix(supplied, suffix);
+        let expected = crate::append_os_suffix(resolved, suffix);
+        // This follows a symlink: one that leads nowhere has no data to lose.
+        match std::fs::metadata(&stray) {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", stray.display()));
+            }
+        }
+        let id = file_id(&stray);
+        if id.is_some() && id == file_id(&expected) {
+            continue;
+        }
+        anyhow::bail!(
+            "refusing to open database {supplied}: it is a symlink to {resolved}, but {stray} \
+             lies next to the symlink. It can hold the latest changes, and SQLite would ignore \
+             it there. With Velvet stopped, back up these files, then move the one ending in -wal \
+             to {resolved}-wal, or move the database and its -wal together. If {resolved}-wal \
+             already exists, do not overwrite it, and go back to the Velvet version that was in \
+             use before. A leftover -shm file can be deleted.",
+            supplied = supplied.display(),
+            resolved = resolved.display(),
+            stray = stray.display(),
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a database file that has more than one hard link.
+///
+/// SQLite names the WAL, and Velvet its lock, after the path. Two processes
+/// that open two links would each have their own, and corrupt the database.
+pub(crate) fn refuse_hard_links(path: &Path) -> Result<()> {
+    let links = match file_info(path) {
+        Ok(info) => info.map_or(1, |info| info.links),
+        Err(err) if err.kind() == ErrorKind::NotFound => 1,
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    };
+    anyhow::ensure!(
+        links <= 1,
+        "refusing to open database {}: the file has {links} hard links, and opening it under \
+         two names would corrupt it. Remove the other links, or replace this one with a copy of \
+         its own, then start Velvet again",
+        path.display()
+    );
+    Ok(())
 }
 
 /// The database files this process has open through SQLite.
@@ -238,19 +300,20 @@ impl OpenDatabases {
     }
 
     /// The committed header of the database at `path`, or `None` when there is
-    /// no readable SQLite 3 database there (a new one, or one that SQLite
-    /// should report on itself), or when this process has one of its files
-    /// open and SQLite has to be asked.
-    pub(crate) fn header(&self, path: &Path) -> Option<Header> {
+    /// no SQLite 3 database there (a new one, or one that SQLite should report
+    /// on itself), or when this process has one of its files open and SQLite
+    /// has to be asked. A file that is there but cannot be read is an error:
+    /// without it, the header could be that of an earlier commit.
+    pub(crate) fn header(&self, path: &Path) -> Result<Option<Header>> {
         if self.contains(path) {
-            return None;
+            return Ok(None);
         }
         read_header(path)
     }
 
     #[cfg(test)]
     pub(crate) fn user_version(&self, path: &Path) -> Option<i64> {
-        self.header(path).map(|header| header.user_version)
+        self.header(path).unwrap().map(|header| header.user_version)
     }
 }
 
@@ -283,32 +346,63 @@ impl Header {
 }
 
 /// Opens and closes both files: only for [`OpenDatabases::header`].
-fn read_header(path: &Path) -> Option<Header> {
-    let mut header = [0; DB_HEADER];
-    File::open(path).ok()?.read_exact(&mut header).ok()?;
-    if !header.starts_with(MAGIC) {
-        return None;
+fn read_header(path: &Path) -> Result<Option<Header>> {
+    let read_main = || -> io::Result<Option<Header>> {
+        let Some(mut main) = open_existing(path)? else {
+            return Ok(None);
+        };
+        let mut header = [0; DB_HEADER];
+        let complete = read_full(&mut main, &mut header)?;
+        Ok((complete && header.starts_with(MAGIC)).then(|| Header::parse(&header)))
+    };
+    let Some(main) =
+        read_main().with_context(|| format!("failed to read database {}", path.display()))?
+    else {
+        return Ok(None);
+    };
+    let wal_path = crate::append_os_suffix(path, "-wal");
+    let read_wal = || match open_existing(&wal_path)? {
+        Some(wal) => wal_header(BufReader::new(wal)),
+        None => Ok(None),
+    };
+    let wal = read_wal()
+        .with_context(|| format!("failed to read write-ahead log {}", wal_path.display()))?;
+    Ok(Some(wal.unwrap_or(main)))
+}
+
+fn open_existing(path: &Path) -> io::Result<Option<File>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
-    let wal = File::open(crate::append_os_suffix(path, "-wal")).ok();
-    Some(
-        wal.and_then(|wal| wal_header(BufReader::new(wal)))
-            .unwrap_or_else(|| Header::parse(&header)),
-    )
+}
+
+/// Fill `buf`, or return `false` when the file ends first.
+fn read_full(from: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
+    match from.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// The header in the last committed copy of page 1 in the WAL, if any.
 /// As in recovery, frames count up to the first one whose salts or cumulative
 /// checksum do not match: what follows is torn, or left from an earlier WAL.
-fn wal_header(mut wal: impl Read) -> Option<Header> {
+/// Failing to read is not the same as that, and could hide a later commit.
+fn wal_header(mut wal: impl Read) -> io::Result<Option<Header>> {
     let mut header = [0; WAL_HEADER];
-    wal.read_exact(&mut header).ok()?;
+    if !read_full(&mut wal, &mut header)? {
+        return Ok(None);
+    }
     let magic = word(&header, 0);
     let page_size = word(&header, 8);
     if magic & !1 != WAL_MAGIC
         || !(512..=65536).contains(&page_size)
         || !page_size.is_power_of_two()
     {
-        return None;
+        return Ok(None);
     }
     let mut sum = Checksum {
         big_endian: magic & 1 == 1,
@@ -316,11 +410,11 @@ fn wal_header(mut wal: impl Read) -> Option<Header> {
     };
     sum.add(&header[..24]);
     if sum.state != (word(&header, 24), word(&header, 28)) {
-        return None;
+        return Ok(None);
     }
     let mut frame = vec![0; FRAME_HEADER + page_size as usize];
     let (mut committed, mut pending) = (None, None);
-    while wal.read_exact(&mut frame).is_ok() {
+    while read_full(&mut wal, &mut frame)? {
         sum.add(&frame[..8]);
         sum.add(&frame[FRAME_HEADER..]);
         if frame[8..16] != header[16..24] || sum.state != (word(&frame, 16), word(&frame, 20)) {
@@ -334,7 +428,7 @@ fn wal_header(mut wal: impl Read) -> Option<Header> {
             committed = pending;
         }
     }
-    committed
+    Ok(committed)
 }
 
 struct Checksum {
@@ -636,5 +730,158 @@ mod tests {
         drop(straggler);
         assert!(!open_databases().await.contains(&path));
         assert!(!is_locked(&moved));
+    }
+
+    fn files(dir: &Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+            .collect()
+    }
+
+    /// Copy a database with a commit that is only in its WAL, as a crash (or
+    /// any end of a Turso process) leaves it. The key `latest` is that commit.
+    async fn copy_with_live_wal(dir: &Path, main: &Path, wal: &Path) {
+        let source = dir.join("source.db");
+        let db = VelvetDb::open(&source).await.unwrap();
+        drop(db);
+        let db = VelvetDb::open(&source).await.unwrap();
+        db.kv_set("latest", "only in the WAL").await.unwrap();
+        std::fs::copy(&source, main).unwrap();
+        std::fs::copy(crate::append_os_suffix(&source, "-wal"), wal).unwrap();
+    }
+
+    /// Turso kept the WAL next to the symlink it was given. SQLite would look
+    /// next to the database, and open it without the latest commits.
+    #[tokio::test]
+    async fn a_wal_next_to_a_symlink_is_never_ignored() {
+        let dir = TempDir::new("symlink-wal");
+        let (real, links) = (dir.0.join("real"), dir.0.join("links"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&links).unwrap();
+        let path = real.join("velvet.db");
+        let link = links.join("velvet.db");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let expected = crate::append_os_suffix(&path, "-wal");
+        for suffix in ["-wal", "-shm"] {
+            let stray = crate::append_os_suffix(&link, suffix);
+            copy_with_live_wal(&dir.0, &path, &stray).await;
+            let before = (files(&real), files(&links));
+            assert_eq!(before.0.len(), 1);
+
+            let err = VelvetDb::open(&link).await.err().unwrap().to_string();
+            assert!(err.contains("lies next to the symlink"), "{err}");
+            for name in [&stray, &expected] {
+                assert!(err.contains(name.to_str().unwrap()), "{err}");
+            }
+            // No lock, no snapshot, and not a byte changed on either side.
+            assert_eq!((files(&real), files(&links)), before);
+
+            // What the message says to do keeps the latest commit.
+            std::fs::rename(&stray, &expected).unwrap();
+            let db = VelvetDb::open(&link).await.unwrap();
+            let latest = db.kv_get("latest").await.unwrap();
+            assert_eq!(latest.as_deref(), Some("only in the WAL"));
+            drop(db);
+            std::fs::remove_dir_all(&real).unwrap();
+            std::fs::create_dir(&real).unwrap();
+        }
+
+        // Sidecars that are symlinks as well lead to the right place, whether
+        // or not there is a file at the moment.
+        let stray = crate::append_os_suffix(&link, "-wal");
+        std::os::unix::fs::symlink(&expected, &stray).unwrap();
+        copy_with_live_wal(&dir.0, &path, &expected).await;
+        for _ in 0..2 {
+            let db = VelvetDb::open(&link).await.unwrap();
+            assert!(db.kv_get("latest").await.unwrap().is_some());
+            drop(db);
+            assert!(!expected.exists());
+        }
+    }
+
+    /// Each name would get a lock and a WAL of its own, in this process or in
+    /// another one.
+    #[tokio::test]
+    async fn a_database_with_two_hard_links_is_refused() {
+        let dir = TempDir::new("hard-link");
+        let path = dir.0.join("velvet.db");
+        drop(VelvetDb::open(&path).await.unwrap());
+        std::fs::remove_file(crate::append_os_suffix(&path, ".lock")).unwrap();
+        let link = dir.0.join("link.db");
+        std::fs::hard_link(&path, &link).unwrap();
+
+        let before = files(&dir.0);
+        assert_eq!(before.len(), 2, "{:?}", before.keys());
+        for name in [&path, &link] {
+            let err = VelvetDb::open(name).await.err().unwrap().to_string();
+            assert!(err.contains("2 hard links"), "{err}");
+            assert!(err.contains(name.to_str().unwrap()), "{err}");
+            assert_eq!(files(&dir.0), before);
+        }
+        std::fs::remove_file(&link).unwrap();
+        drop(VelvetDb::open(&path).await.unwrap());
+    }
+
+    /// Without the WAL, the header is that of an earlier commit: it could hide
+    /// a newer schema, and a snapshot would lack the latest changes.
+    #[tokio::test]
+    async fn an_unreadable_wal_stops_the_open_before_it_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("unreadable-wal");
+        let data = dir.0.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let path = data.join("velvet.db");
+        let wal = crate::append_os_suffix(&path, "-wal");
+        copy_with_live_wal(&dir.0, &path, &wal).await;
+        // A database that Turso wrote would get a snapshot.
+        let mut main = std::fs::read(&path).unwrap();
+        main[WRITER_VERSION..][..4].copy_from_slice(&TURSO_VERSION.to_be_bytes());
+        std::fs::write(&path, main).unwrap();
+
+        let before = files(&data);
+        let set_mode = |mode| {
+            std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        // Permissions do not stop root. `a_wal_that_fails_to_read` still runs.
+        let is_root = File::open(&wal).is_ok();
+        let opened = if is_root {
+            None
+        } else {
+            Some(VelvetDb::open(&path).await)
+        };
+        set_mode(0o600);
+        if let Some(opened) = opened {
+            let err = format!("{:#}", opened.err().expect("opened without its WAL"));
+            assert!(err.contains("failed to read write-ahead log"), "{err}");
+            assert_eq!(files(&data), before);
+        }
+        let db = VelvetDb::open(&path).await.unwrap();
+        assert!(db.kv_get("latest").await.unwrap().is_some());
+    }
+
+    /// A WAL may end anywhere, but an error is not an end.
+    #[tokio::test]
+    async fn a_wal_that_fails_to_read() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("bad sector"))
+            }
+        }
+
+        let dir = TempDir::new("broken-wal");
+        let (main, wal) = (dir.0.join("main"), dir.0.join("wal"));
+        copy_with_live_wal(&dir.0, &main, &wal).await;
+        let wal = std::fs::read(wal).unwrap();
+        for len in [0, WAL_HEADER - 1, WAL_HEADER, wal.len() - 1, wal.len()] {
+            assert!(wal_header(&wal[..len]).is_ok(), "torn after {len}");
+            let err = wal_header(wal[..len].chain(Broken)).err();
+            let err = err.unwrap_or_else(|| panic!("ignored an error after {len}"));
+            assert_eq!(err.to_string(), "bad sector");
+        }
     }
 }

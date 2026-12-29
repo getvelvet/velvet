@@ -54,11 +54,28 @@ async fn revision(conn: &Connection) -> Result<i64> {
 type WalPosition = (u32, u64);
 
 pub(crate) fn file_id(path: impl AsRef<std::path::Path>) -> Option<(u64, u64)> {
+    Some(file_info(path.as_ref()).ok()??.id)
+}
+
+/// What names a file, whatever it is called.
+pub(crate) struct FileInfo {
+    /// Device and inode, or volume and index on Windows.
+    pub(crate) id: (u64, u64),
+    /// How many hard links it has.
+    pub(crate) links: u64,
+}
+
+/// `None` for anything that is not a regular file. Never opens the file for
+/// reading, so it cannot drop a POSIX lock (see [`crate::stamp`]).
+pub(crate) fn file_info(path: &std::path::Path) -> std::io::Result<Option<FileInfo>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).ok()?;
-        meta.is_file().then(|| (meta.dev(), meta.ino()))
+        let meta = std::fs::metadata(path)?;
+        Ok(meta.is_file().then(|| FileInfo {
+            id: (meta.dev(), meta.ino()),
+            links: meta.nlink(),
+        }))
     }
     #[cfg(windows)]
     {
@@ -75,28 +92,30 @@ pub(crate) fn file_id(path: impl AsRef<std::path::Path>) -> Option<(u64, u64)> {
             .read(false)
             .access_mode(FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(path)
-            .ok()?;
+            .open(path)?;
         let handle = file.as_raw_handle() as HANDLE;
         // SAFETY: `handle` is an open Win32 file handle owned by `file`.
         if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
-            return None;
+            return Ok(None);
         }
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: `info` is valid writable storage for `BY_HANDLE_FILE_INFORMATION`.
         if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
-            return None;
+            return Err(std::io::Error::last_os_error());
         }
         if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            return None;
+            return Ok(None);
         }
         let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        Some((u64::from(info.dwVolumeSerialNumber), ino))
+        Ok(Some(FileInfo {
+            id: (u64::from(info.dwVolumeSerialNumber), ino),
+            links: u64::from(info.nNumberOfLinks),
+        }))
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
-        None
+        Ok(None)
     }
 }
 

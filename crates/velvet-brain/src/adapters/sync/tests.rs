@@ -2028,3 +2028,67 @@ async fn webdav_probe_failures_back_off_so_later_files_are_not_starved() {
 
     server.abort();
 }
+
+/// The state goes away while a server does not answer, in the middle of a
+/// batch. Neither the request nor the rest of the batch may hold it up.
+#[tokio::test]
+async fn dropping_the_state_cancels_a_stalled_scrobble_and_closes_the_database() {
+    let (requested, mut requests) = mpsc::unbounded_channel();
+    let app = axum::Router::new().fallback(move || {
+        let requested = requested.clone();
+        async move {
+            requested.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, state) = brain().await;
+    let (_, mut scope) = configure(&state);
+    let secret = AdapterSecret {
+        url: format!("http://{addr}"),
+        token: Some("token".into()),
+        user_id: Some("viewer".into()),
+        allow_private_network: true,
+        sync_watch_state: true,
+        timeout_ms: Some(velvet_plugins::MAX_ADAPTER_TIMEOUT_MS),
+        ..state.adapters.active_runtime(ADAPTER).unwrap().0
+    };
+    scope.scope_key = super::super::compute_scope_key(&secret);
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), secret)].into());
+    let rows = [1, 2, 3].map(|unit| item(&state, &format!("episode{unit}"), unit));
+    index(&state, &scope, &rows).await.unwrap();
+
+    state
+        .adapters
+        .enqueue_scrobble(ScrobbleEvent::BatchWatched {
+            items: [1, 2, 3]
+                .map(|unit| ("series:4321".into(), MediaKind::Series, Some(1), Some(unit)))
+                .into(),
+            watched: true,
+        });
+    let deadline = Duration::from_secs(5);
+    tokio::time::timeout(deadline, requests.recv())
+        .await
+        .expect("the worker sent no request")
+        .unwrap();
+
+    // A relayed stream can keep the service, and with it the queue, alive.
+    let adapters = state.adapters.clone();
+    let queue = adapters.scrobble_tx.read().unwrap().clone().unwrap();
+    assert!(!queue.is_closed());
+    let lock = std::fs::File::open(state.config.data_dir.join("velvet.db.lock")).unwrap();
+    assert!(lock.try_lock().is_err());
+    drop(Arc::into_inner(state).expect("something else holds the state"));
+    // At once: the worker has not been polled since.
+    assert!(lock.try_lock().is_ok(), "the database is still open");
+    tokio::time::timeout(deadline, queue.closed())
+        .await
+        .expect("the worker still waits for the server");
+    assert!(requests.try_recv().is_err(), "the batch went on");
+    server.abort();
+}

@@ -3,6 +3,7 @@
 //! outbound scrobble dispatch for media-server adapters.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -10,17 +11,18 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::Utc;
 use futures::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use velvet_artwork::ArtworkVariant;
 use velvet_db::adapters::{
     AdapterItem, AdapterItemUpdate, AdapterScope, AdapterVariant, AdapterVariantUpdate,
 };
 use velvet_db::{EpisodeHint, IdentityQuery, VelvetDb};
+use velvet_plugins::AdapterSecret;
 use velvet_proto::{
     AdapterKind, AdapterSyncReceipt, AdapterSyncState, MediaKind, ProviderStatus, WatchProgress,
 };
 
-use super::proxy::{AdapterError, MAX_ART_RESPONSE_BYTES};
+use super::proxy::{AdapterError, AdapterHttp, MAX_ART_RESPONSE_BYTES};
 use super::{AdapterProbeResult, AdaptersService, RawAdapterItem, jellyfin, plex, webdav};
 use crate::BrainState;
 mod inventory;
@@ -130,66 +132,126 @@ struct AdapterCircuit {
     open_until: Option<Instant>,
 }
 
-/// Spawn the background outbound scrobble worker. Holds a `Weak<AdaptersService>` so
-/// dropping `BrainState` terminates the task cleanly without leaking resources.
-/// The database comes from the service too: the task only ends the next time it
-/// is polled, and a handle of its own would keep the files open until then.
-pub(crate) fn spawn_scrobble_worker(
+/// Owned by `BrainState`. Dropping it lets go of the worker's database and
+/// cancels the worker, even in the middle of a request or a batch.
+#[must_use = "dropping the handle stops the worker"]
+pub(crate) struct ScrobbleWorker {
+    _db: Arc<VelvetDb>,
+    /// Never sent to: the receiver resolves when this is dropped.
+    _shutdown: oneshot::Sender<Infallible>,
+}
+
+/// What the worker needs from `BrainState`, which can go away at any time.
+///
+/// The task only ends the next time it is polled, and an upstream server can
+/// take long to answer. So it upgrades these for a lookup, and holds neither
+/// across a request: that would keep the database open until then.
+struct ScrobbleContext {
     adapters: Weak<AdaptersService>,
-) -> mpsc::Sender<ScrobbleEvent> {
-    let (tx, mut rx) = mpsc::channel::<ScrobbleEvent>(SCROBBLE_QUEUE_CAP);
+    db: Weak<VelvetDb>,
+    http: AdapterHttp,
+}
+
+/// `BrainState` is gone, and the worker has to end.
+struct Stopped;
+
+/// Spawn the background outbound scrobble worker.
+pub(super) fn spawn_scrobble_worker(
+    adapters: Weak<AdaptersService>,
+    http: AdapterHttp,
+    db: VelvetDb,
+) -> (mpsc::Sender<ScrobbleEvent>, ScrobbleWorker) {
+    let (tx, rx) = mpsc::channel::<ScrobbleEvent>(SCROBBLE_QUEUE_CAP);
+    let (shutdown, stopped) = oneshot::channel();
+    let db = Arc::new(db);
+    let context = ScrobbleContext {
+        adapters,
+        db: Arc::downgrade(&db),
+        http,
+    };
     tokio::spawn(async move {
-        let mut last_heartbeat: HashMap<(String, String), Instant> = HashMap::new();
-        let mut circuits: HashMap<String, AdapterCircuit> = HashMap::new();
-        while let Some(event) = rx.recv().await {
-            let Some(adapters) = adapters.upgrade() else {
-                break;
-            };
-            let Some(db) = adapters.scrobble_db.get() else {
-                break;
-            };
-            match event {
-                ScrobbleEvent::BatchWatched { items, watched } => {
-                    for (media_id, kind, season, episode) in items {
-                        handle_scrobble_event(
-                            db,
-                            &adapters,
-                            &mut last_heartbeat,
-                            &mut circuits,
-                            ScrobbleEvent::Watched {
-                                media_id,
-                                kind,
-                                season,
-                                episode,
-                                watched,
-                            },
-                        )
-                        .await;
-                    }
-                }
-                single => {
-                    handle_scrobble_event(
-                        db,
-                        &adapters,
-                        &mut last_heartbeat,
-                        &mut circuits,
-                        single,
-                    )
-                    .await;
-                }
-            }
+        // Whatever the worker awaits, a request included, ends with the state.
+        tokio::select! {
+            biased;
+            _ = stopped => {}
+            _ = run_scrobble_worker(context, rx) => {}
         }
     });
-    tx
+    let worker = ScrobbleWorker {
+        _db: db,
+        _shutdown: shutdown,
+    };
+    (tx, worker)
+}
+
+async fn run_scrobble_worker(
+    context: ScrobbleContext,
+    mut rx: mpsc::Receiver<ScrobbleEvent>,
+) -> Result<(), Stopped> {
+    let mut last_heartbeat: HashMap<(String, String), Instant> = HashMap::new();
+    let mut circuits: HashMap<String, AdapterCircuit> = HashMap::new();
+    while let Some(event) = rx.recv().await {
+        match event {
+            ScrobbleEvent::BatchWatched { items, watched } => {
+                for (media_id, kind, season, episode) in items {
+                    let single = ScrobbleEvent::Watched {
+                        media_id,
+                        kind,
+                        season,
+                        episode,
+                        watched,
+                    };
+                    handle_scrobble_event(&context, &mut last_heartbeat, &mut circuits, single)
+                        .await?;
+                }
+            }
+            single => {
+                handle_scrobble_event(&context, &mut last_heartbeat, &mut circuits, single).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl ScrobbleContext {
+    fn db(&self) -> Result<Arc<VelvetDb>, Stopped> {
+        self.db.upgrade().ok_or(Stopped)
+    }
+
+    /// The credentials and device ID to scrobble to an adapter with, or `None`
+    /// when it does not take watch state.
+    async fn credentials(
+        &self,
+        adapter_id: &str,
+    ) -> Result<Option<(AdapterSecret, String)>, Stopped> {
+        let (secret, device_id) = {
+            let adapters = self.adapters.upgrade().ok_or(Stopped)?;
+            let Some((secret, _)) = adapters.active_runtime(adapter_id) else {
+                return Ok(None);
+            };
+            (secret, adapters.device_id_for(adapter_id))
+        };
+        if !secret.sync_watch_state || secret.kind == AdapterKind::Webdav {
+            return Ok(None);
+        }
+        // Verify persisted inventory scope matches the currently configured server/account
+        // so a repointed adapter slug never mutates watch state on the wrong server.
+        if let Ok(Some(scope)) = self.db()?.adapter_scope(adapter_id).await
+            && !scope.scope_key.is_empty()
+            && scope.scope_key != super::compute_scope_key(&secret)
+        {
+            return Ok(None);
+        }
+        Ok(Some((secret, device_id)))
+    }
 }
 
 async fn handle_scrobble_event(
-    db: &VelvetDb,
-    adapters: &AdaptersService,
+    context: &ScrobbleContext,
     last_heartbeat: &mut HashMap<(String, String), Instant>,
     circuits: &mut HashMap<String, AdapterCircuit>,
     event: ScrobbleEvent,
-) {
+) -> Result<(), Stopped> {
     let (media_id, kind, season, episode, origin_adapter) = match &event {
         ScrobbleEvent::Progress {
             media_id,
@@ -212,7 +274,7 @@ async fn handle_scrobble_event(
             episode,
             ..
         } => (media_id.as_str(), *kind, *season, *episode, None),
-        ScrobbleEvent::BatchWatched { .. } => return,
+        ScrobbleEvent::BatchWatched { .. } => return Ok(()),
     };
 
     let item_uid = origin_adapter
@@ -221,11 +283,15 @@ async fn handle_scrobble_event(
     let tmdb_id = crate::parse_tmdb_id(media_id).and_then(|id| i64::try_from(id).ok());
     let work_id = match crate::parse_work_id(media_id) {
         Some(id) => Some(id),
-        None => db.resolve_legacy_media_id(media_id).await.ok().flatten(),
+        None => {
+            let db = context.db()?;
+            db.resolve_legacy_media_id(media_id).await.ok().flatten()
+        }
     };
     let imdb_id = media_id.starts_with("tt").then_some(media_id);
 
-    let Ok(targets) = db
+    let Ok(targets) = context
+        .db()?
         .adapter_scrobble_targets(
             item_uid,
             work_id,
@@ -237,7 +303,7 @@ async fn handle_scrobble_event(
         )
         .await
     else {
-        return;
+        return Ok(());
     };
 
     let now = Instant::now();
@@ -248,27 +314,15 @@ async fn handle_scrobble_event(
             // When playback originated from one specific adapter, only scrobble to that adapter.
             continue;
         }
-        let Some((secret, _)) = adapters.active_runtime(&target.adapter_id) else {
+        let Some((secret, device_id)) = context.credentials(&target.adapter_id).await? else {
             continue;
         };
-        if !secret.sync_watch_state || secret.kind == AdapterKind::Webdav {
-            continue;
-        }
-        // Verify persisted inventory scope matches the currently configured server/account
-        // so a repointed adapter slug never mutates watch state on the wrong server.
-        let expected_scope = super::compute_scope_key(&secret);
-        if let Ok(Some(scope)) = db.adapter_scope(&target.adapter_id).await
-            && !scope.scope_key.is_empty()
-            && scope.scope_key != expected_scope
-        {
-            continue;
-        }
         let circuit = circuits.entry(target.adapter_id.clone()).or_default();
         if circuit.open_until.is_some_and(|until| until > now) {
             continue;
         }
 
-        let device_id = adapters.device_id_for(&target.adapter_id);
+        // From here on, nothing may hold the database or the service.
         let result = match &event {
             ScrobbleEvent::Progress {
                 position_secs,
@@ -293,7 +347,7 @@ async fn handle_scrobble_event(
                 match secret.kind {
                     AdapterKind::Jellyfin => {
                         let r = jellyfin::report_progress(
-                            &adapters.http,
+                            &context.http,
                             &secret,
                             &device_id,
                             &target.upstream_id,
@@ -303,7 +357,7 @@ async fn handle_scrobble_event(
                         .await;
                         if r.is_ok() && *watched {
                             jellyfin::set_watched(
-                                &adapters.http,
+                                &context.http,
                                 &secret,
                                 &device_id,
                                 &target.upstream_id,
@@ -316,7 +370,7 @@ async fn handle_scrobble_event(
                     }
                     AdapterKind::Plex => {
                         let r = plex::report_progress(
-                            &adapters.http,
+                            &context.http,
                             &secret,
                             &device_id,
                             &target.upstream_id,
@@ -327,7 +381,7 @@ async fn handle_scrobble_event(
                         .await;
                         if r.is_ok() && *watched {
                             plex::set_watched(
-                                &adapters.http,
+                                &context.http,
                                 &secret,
                                 &device_id,
                                 &target.upstream_id,
@@ -344,7 +398,7 @@ async fn handle_scrobble_event(
             ScrobbleEvent::Watched { watched, .. } => match secret.kind {
                 AdapterKind::Jellyfin => {
                     jellyfin::set_watched(
-                        &adapters.http,
+                        &context.http,
                         &secret,
                         &device_id,
                         &target.upstream_id,
@@ -354,7 +408,7 @@ async fn handle_scrobble_event(
                 }
                 AdapterKind::Plex => {
                     plex::set_watched(
-                        &adapters.http,
+                        &context.http,
                         &secret,
                         &device_id,
                         &target.upstream_id,
@@ -385,6 +439,7 @@ async fn handle_scrobble_event(
             }
         }
     }
+    Ok(())
 }
 
 struct ReceiptGuard<'a> {
