@@ -81,6 +81,7 @@ object PublicIp {
                 prefix(0x01, 0, 0, 0, 0, 0, 0, 0) || // discard-only (100::/64)
                 prefix(0x20, 0x01, 0x00, 0x02, 0, 0) || // benchmarking (2001:2::/48)
                 prefix(0x20, 0x01, 0x0d, 0xb8) || // documentation (2001:db8::/32)
+                (b[0] == 0x3f && b[1] == 0xff && b[2] < 0x10) || // documentation (3fff::/20, RFC 9637)
                 (b[0] and 0xfe) == 0xfc || // unique local (fc00::/7), including Tailscale's fd7a:115c:a1e0::/48
                 (b[0] == 0xfe && b[1] >= 0x80) || // link-local (fe80::/10) and old site-local (fec0::/10)
                 b[0] == 0xff // multicast
