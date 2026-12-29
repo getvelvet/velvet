@@ -97,12 +97,12 @@ node --test web-remote/app.test.mjs
 | arm64 NEON artwork tests + macOS cross-Clippy, on a Linux arm64 runner | Rust sources or `scripts/verify.sh` |
 | Native Windows MSVC (`windows-clippy`, `windows-brain`, `windows-crates`) | Rust sources |
 | `windows-installer` (PowerShell 7 and 5.1) | `site/src/install-ps1.ts`, `site/src/index.ts`, `site/test/routes.test.ts`, or `ci.yml` |
-| Native macOS arm64 (`rust-macos`) | On `master`: Rust sources. On `master` and PRs: macOS-specific code (`macos_re` in `plan`), `packaging/macos/`, `site/src/install-sh.ts`, or the toolchain and Cargo manifests |
+| Native macOS arm64 (`rust-macos`) | On `master`: Rust sources. On `master` and PRs: macOS-specific code (`macos_re` in `plan`), `packaging/macos/`, the `install.sh` sources and tests (`site/src/install-sh.ts`, `site/src/index.ts`, `site/test/routes.test.ts`), or the toolchain and Cargo manifests |
 | Zig + webOS + Tizen; Android Robolectric | Their client sources and shared fixtures |
 
 "Rust sources" are `crates/`, `wit/`, `testdata/`, `.cargo/`, `.github/actions/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, and `ci.yml`. A PR outside the macOS paths gets only cross-Clippy for macOS; native tests follow on `master`, and [release.yml](.github/workflows/release.yml) runs them again before signing or publishing. When you add macOS-specific code in a new file, add it to `macos_re`.
 
-CI supports manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|macos|zig|android`); `tier=tier2` runs every lane.
+CI supports manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|macos|zig|android`); `tier=tier2` runs every lane, and `tier=perf` accepts only `lane=default|all|rust`.
 
 ## Further reading
 

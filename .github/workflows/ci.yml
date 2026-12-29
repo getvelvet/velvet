@@ -12,7 +12,8 @@
 #   Windows (Clippy, brain, crates) -> Rust sources.
 #   Windows installer          -> the PowerShell installer, its route tests, or this file.
 #   Rust macOS (native)        -> every Rust change on `master`; PRs only when they touch
-#                                 macOS-specific code, macOS packaging, or the toolchain.
+#                                 macOS-specific code, macOS packaging, install.sh or its
+#                                 route tests, or the toolchain.
 #   All of them run when the diff base is unavailable.
 # "Rust sources" are crates/, wit/, testdata/, .cargo/, .github/actions/, Cargo.toml, Cargo.lock,
 # rust-toolchain.toml, and this file. Markdown never selects a lane.
@@ -21,7 +22,8 @@
 #   tier=tier1, lane=default  -> Linux lanes only (contracts+site, Rust, arm64 check, zig, android).
 #   tier=tier2, lane=default  -> Full pre-merge/release sweep, adding Windows and macOS.
 #   lane=windows|macos|...    -> Run a single lane independently (e.g. `-f lane=windows`).
-#   tier=perf                 -> Linux release-mode performance benchmark gates.
+#   tier=perf                 -> Linux release-mode performance benchmark gates. Accepts only
+#                                lane=default|all|rust; `plan` fails for any other lane.
 #
 # Rust caches: jobs with the same `shared-key` and the same CARGO_*/RUST* env share one cache, and
 # only a passing run on `master` saves it. rust-cache never overwrites an existing key, so if every job could save,
@@ -131,6 +133,11 @@ jobs:
           run_android=false
 
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            # Only the Rust lane has perf gates. Any other lane would select no perf job and pass.
+            if [[ "$TIER" == "perf" && ! "$LANE" =~ ^(default|all|rust)$ ]]; then
+              echo "::error::tier=perf does not support lane=$LANE (use default, all, or rust)"
+              exit 1
+            fi
             case "$LANE" in
               default)
                 run_rust=true
@@ -169,14 +176,12 @@ jobs:
                 fi
                 ;;
               windows)
-                if [[ "$TIER" != "perf" ]]; then
-                  run_windows=true
-                  run_windows_installer=true
-                fi
+                run_windows=true
+                run_windows_installer=true
                 ;;
-              macos)     [[ "$TIER" != "perf" ]] && run_macos=true ;;
-              zig)       [[ "$TIER" != "perf" ]] && run_zig=true ;;
-              android)   [[ "$TIER" != "perf" ]] && run_android=true ;;
+              macos)     run_macos=true ;;
+              zig)       run_zig=true ;;
+              android)   run_android=true ;;
             esac
           else
             # Always run contracts, hygiene, scripts, web-remote, and site checks.
@@ -221,10 +226,11 @@ jobs:
               printf '  %s\n' $changed
               # Inputs that every Rust lane builds or tests.
               rust_re='^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|wit/|testdata/|\.github/(workflows/ci\.yml$|actions/))'
-              # Code, tests, and packaging that behave differently on macOS, plus the toolchain.
+              # Code, tests, and packaging that behave differently on macOS, the install.sh sources
+              # and route tests that rust-macos runs, plus the toolchain.
               # http.rs and lib.rs also hold a little macOS code, but most PRs touch them: those
               # get cross-Clippy on the PR and native tests on `master`.
-              macos_re='^(crates/velvet-artwork/|crates/velvet-brain/(Cargo\.toml$|src/(cli|local)/|src/(fs_acl|lan|library|main|mdns|tools)\.rs$|tests/(cli|lifecycle_cli_e2e)\.rs$)|crates/velvet-mcp/src/history\.rs$|crates/velvet-plugins/src/artifact_cache\.rs$|packaging/macos/|site/src/install-sh|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.github/(workflows/ci\.yml$|actions/))'
+              macos_re='^(crates/velvet-artwork/|crates/velvet-brain/(Cargo\.toml$|src/(cli|local)/|src/(fs_acl|lan|library|main|mdns|tools)\.rs$|tests/(cli|lifecycle_cli_e2e)\.rs$)|crates/velvet-mcp/src/history\.rs$|crates/velvet-plugins/src/artifact_cache\.rs$|packaging/macos/|site/(src/(install-sh|index)\.ts|test/routes\.test\.ts)$|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.github/(workflows/ci\.yml$|actions/))'
               while IFS= read -r f; do
                 [[ -z "$f" ]] && continue
                 # Pure documentation files are validated by contracts-and-web only.
@@ -642,11 +648,11 @@ jobs:
           shared-key: ci-macos-arm64-debug-v2
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Clippy (aarch64-apple-darwin)
-        run: cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-artwork --lib --bins --tests -- -D warnings
+        run: cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-artwork -p velvet-plugins --lib --bins --tests -- -D warnings
       # One command, so Cargo compiles velvet-brain once. release.yml runs the same tests.
-      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, CLI, MCP, NEON artwork)
+      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, CLI, MCP, NEON artwork, plugin cache ACLs)
         run: >-
-          cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-artwork
+          cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-artwork -p velvet-plugins
           --lib --test cli --test lifecycle_cli_e2e --test 'mcp_*' -- --test-threads=4
 
   zig:

@@ -209,7 +209,7 @@ WRAP
         export CC_aarch64_apple_darwin="${CC_aarch64_apple_darwin:-$xcc/mac-arm-cc}"
       fi
       cargo clippy --locked --target aarch64-apple-darwin \
-        -p velvet-brain -p velvet-mcp -p velvet-artwork --all-targets -- -D warnings
+        -p velvet-brain -p velvet-mcp -p velvet-artwork -p velvet-plugins --all-targets -- -D warnings
     )
     ran=1
   else

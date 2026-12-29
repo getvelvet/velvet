@@ -400,6 +400,10 @@ def check_toolchain_pins() -> None:
         digest = extract_one(release_yml, rf'{sha_var}:\s*"([^"]+)"', f"release.yml {sha_var}")
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise AssertionError(f"release.yml {sha_var} must be a 64-char lowercase hex SHA-256, got {digest!r}")
+    # Only ci.yml's arm64 job downloads this archive, so there is no second copy to compare with.
+    zig_arm_sha = extract_one(ci_yml, r'ZIG_SHA256_AARCH64:\s*"([^"]*)"', "ci.yml ZIG_SHA256_AARCH64")
+    if not re.fullmatch(r"[0-9a-f]{64}", zig_arm_sha):
+        raise AssertionError(f"ci.yml ZIG_SHA256_AARCH64 must be a 64-char lowercase hex SHA-256, got {zig_arm_sha!r}")
     for key, df_key in [
         ("MOONBIT_VERSION", "MOONBIT_VERSION"),
         ("MOONBIT_SHA256", "MOONBIT_SHA256_X86_64"),
@@ -757,6 +761,21 @@ def _load_release_yaml() -> dict:
     return _load_yaml(_read_release_text())
 
 
+def _required_conditions(job: dict) -> set[str]:
+    """Conditions a job's `if:` always requires: its `&&` terms outside parentheses."""
+    expr = " ".join(str(job.get("if") or "").split())
+    depth = 0
+    outer = ""
+    for ch in expr:
+        depth -= ch == ")"
+        outer += ch if depth == 0 else " "
+        depth += ch == "("
+    # `&&` binds tighter than `||`, so an outer `||` makes every term optional.
+    if "||" in outer:
+        return set()
+    return {term.strip() for term in outer.split("&&")}
+
+
 def _step_by_name(job: dict, name: str) -> dict:
     for step in job.get("steps", []):
         if step.get("name") == name:
@@ -781,7 +800,7 @@ def check_macos_signing_contract() -> None:
     mac_job = jobs["sign-macos"]
     if mac_job.get("environment") != "release-signing":
         raise AssertionError(f"sign-macos must use environment 'release-signing', got {mac_job.get('environment')!r}")
-    if mac_job.get("if") != "needs.meta.outputs.run_full == 'true'":
+    if mac_job.get("if") != "needs.meta.outputs.run_full == 'true' && needs.verify-macos.result == 'success'":
         raise AssertionError(f"unexpected sign-macos condition: {mac_job.get('if')!r}")
 
     sign_step = _step_by_name(mac_job, "Sign (macOS)")
@@ -978,16 +997,20 @@ def check_linux_abi_and_packaging_contract() -> None:
         raise AssertionError("release.yml must never embed credentials/tokens in HTTPS URLs")
 
     # Release and Docker publish jobs must gate on verification and isolated signing jobs.
-    rel_needs = set(jobs["release"].get("needs", []))
-    for req_need in ("verify", "verify-macos", "brain", "sign-macos", "sign-windows", "apk"):
-        if req_need not in rel_needs:
-            raise AssertionError(f"release job missing required dependency {req_need!r}")
-    docker_pub_needs = set(jobs["docker-publish"].get("needs", []))
-    for req_need in ("verify", "verify-macos"):
-        if req_need not in docker_pub_needs:
-            raise AssertionError(f"docker-publish job missing required dependency {req_need!r}")
-    if "verify-macos" not in jobs["sign-macos"].get("needs", []):
-        raise AssertionError("sign-macos job missing required dependency 'verify-macos'")
+    # `always()` runs a job even when a dependency failed, so `needs:` alone does not gate it.
+    for job_name, req_needs in (
+        ("release", ("verify", "verify-macos", "brain", "sign-macos", "sign-windows", "apk")),
+        ("docker-publish", ("verify", "verify-macos")),
+        ("sign-macos", ("verify-macos",)),
+    ):
+        job_needs = jobs[job_name].get("needs", [])
+        conditions = _required_conditions(jobs[job_name])
+        for req_need in req_needs:
+            if req_need not in job_needs:
+                raise AssertionError(f"{job_name} job missing required dependency {req_need!r}")
+            predicate = f"needs.{req_need}.result == 'success'"
+            if predicate not in conditions:
+                raise AssertionError(f"{job_name} job `if:` must require {predicate!r}")
     docker_pub_blob = json.dumps(jobs["docker-publish"])
     for tok in ("alias-policy", "promote_latest", "promote_minor"):
         if tok not in docker_pub_blob:

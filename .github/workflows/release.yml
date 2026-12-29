@@ -422,9 +422,16 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # rust-cache hashes every non-empty CARGO*/RUST* variable into its key. ci.yml does not set
+        # these, so blank them here to restore the cache that its rust-linux job saves.
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: ""
+          RUSTUP_VERSION: ""
+          RUSTUP_SHA256_X86_64: ""
+          RUSTUP_SHA256_AARCH64: ""
         with:
           shared-key: ci-rust-debug-v2
-          cache-on-failure: true
+          save-if: "false" # ci.yml's rust-linux saves it
 
       - name: Workspace fmt, Clippy, and Rust tests
         env:
@@ -462,7 +469,7 @@ jobs:
 
       - name: Native macOS tests
         run: >-
-          cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-artwork
+          cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-artwork -p velvet-plugins
           --lib --test cli --test lifecycle_cli_e2e --test 'mcp_*' -- --test-threads=4
 
   brain:
@@ -716,7 +723,7 @@ jobs:
   sign-macos:
     name: Sign & notarize (${{ matrix.target }})
     needs: [meta, verify-macos, plugins, brain]
-    if: needs.meta.outputs.run_full == 'true'
+    if: needs.meta.outputs.run_full == 'true' && needs.verify-macos.result == 'success'
     runs-on: ${{ matrix.runner }}
     environment: release-signing
     timeout-minutes: 30
