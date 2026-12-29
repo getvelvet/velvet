@@ -1324,6 +1324,7 @@ class MainActivity :
             prefs.getString(PREF_AUDIO_OUTPUT, null),
             audioCapabilities = { cachedAudioRoute },
             displayModes = ::probeDisplayModes,
+            displayHdr = ::probeDisplayHdr,
         )
     }
 
@@ -1498,21 +1499,39 @@ class MainActivity :
         window.attributes = attrs
     }
 
-    private fun probeCodecs(): CodecSupport {
+    private fun probeDisplayHdr(): DisplayHdrSupport? {
+        val display = profileDisplay() ?: return null
+        val types = HashSet<Int>()
+        var readOk = false
         @Suppress("DEPRECATION")
-        val hdrTypes = try {
-            profileDisplay()?.hdrCapabilities?.supportedHdrTypes
+        try {
+            display.hdrCapabilities?.supportedHdrTypes?.forEach(types::add)
+            readOk = true
         } catch (_: IllegalStateException) {
             // Android can consult the active mode when reading HDR capabilities.
-            null
         }
-        // Cache decoder support only. Moving a Shield to a different TV can change both HDR flags.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                display.supportedModes.forEach { mode ->
+                    mode.supportedHdrTypes.forEach(types::add)
+                }
+                readOk = true
+            }
+        }
+        if (!readOk) return null
+        return DisplayHdrSupport(
+            hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10 in types,
+            dolbyVision = Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION in types,
+        )
+    }
+
+    private fun probeCodecs(): CodecSupport {
+        val hdr = probeDisplayHdr()
+        // Cache decoder support only. Moving an HDMI box or stick between TVs can change both HDR flags.
         val decoders = probeDecoderSupport()
-        val shield = DeviceProfiles.isShield(Build.MODEL.orEmpty(), Build.DEVICE.orEmpty())
         return decoders.copy(
-            hdr10 = hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true,
-            dolbyVision = decoders.dolbyVision &&
-                (!shield || hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION) == true),
+            hdr10 = hdr?.hdr10 == true,
+            dolbyVision = decoders.dolbyVision && hdr?.dolbyVision == true,
         )
     }
 

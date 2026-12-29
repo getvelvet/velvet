@@ -157,6 +157,53 @@ class DeviceProfileActivityTest {
     }
 
     @Test
+    fun genericDeviceChecksLiveDisplayForDolbyVisionEvenWithCachedDecoder() {
+        ShadowBuild.setModel("Generic4K")
+        ShadowBuild.setDevice("generic")
+        val app = RuntimeEnvironment.getApplication()
+        app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE).edit()
+            .putString("codec_cache_fingerprint", Build.FINGERPRINT)
+            .putInt("codec_cache_mask", DeviceProfiles.encodeCodecSupport(CodecSupport(true, false, true, true)))
+            .commit()
+        val display = app.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        val hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10
+        val dv = Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION
+        for (types in listOf(intArrayOf(), intArrayOf(hdr10), intArrayOf(hdr10, dv))) {
+            shadowOf(display).setDisplayHdrCapabilities(display.displayId, 1000f, 500f, 0f, *types)
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+            try {
+                val profile = controller.get().currentProfile
+                assertEquals(hdr10 in types, profile.supportsHdr10)
+                assertEquals(dv in types, profile.supportsDolbyVision)
+            } finally {
+                controller.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun chromecastSabrinaChecksLiveDisplayForHdr10AndDolbyVision() {
+        ShadowBuild.setModel("Chromecast")
+        ShadowBuild.setDevice("sabrina")
+        val app = RuntimeEnvironment.getApplication()
+        val display = app.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        val hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10
+        val dv = Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION
+        for (types in listOf(intArrayOf(), intArrayOf(hdr10), intArrayOf(hdr10, dv))) {
+            shadowOf(display).setDisplayHdrCapabilities(display.displayId, 1000f, 500f, 0f, *types)
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+            try {
+                val profile = controller.get().currentProfile
+                assertEquals("sabrina", profile.model)
+                assertEquals(hdr10 in types, profile.supportsHdr10)
+                assertEquals(dv in types, profile.supportsDolbyVision)
+            } finally {
+                controller.destroy()
+            }
+        }
+    }
+
+    @Test
     fun audioRouteProbeDistinguishesLosslessAndAc3AndRejectsIec61937AndBluetooth() {
         val app = RuntimeEnvironment.getApplication()
         val audioManager = app.getSystemService(AudioManager::class.java)!!

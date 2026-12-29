@@ -53,6 +53,9 @@ data class CodecSupport(
 /** The physical width and height of one display mode, in pixels. */
 data class DisplayResolution(val width: Int, val height: Int)
 
+/** Live HDR formats advertised by the currently attached display. */
+data class DisplayHdrSupport(val hdr10: Boolean, val dolbyVision: Boolean)
+
 /** Pure, Android-free classification of an audio output sink. */
 enum class AudioSinkKind {
     HDMI_EARC,
@@ -243,6 +246,7 @@ object DeviceProfiles {
      * @param audioCapabilities live audio route/passthrough probe, only consulted when
      *   [audioOverride] is unset/auto on non-`AFTDCT31` hardware.
      * @param displayModes active and supported physical modes, probed for HDMI dongles and unknown devices.
+     * @param displayHdr live HDR capabilities of the attached display, probed for HDMI dongles without waking MediaCodecList.
      */
     fun resolve(
         model: String,
@@ -251,6 +255,7 @@ object DeviceProfiles {
         probe: () -> CodecSupport,
         audioOverride: String? = null,
         audioCapabilities: () -> AudioRouteCapabilities? = { null },
+        displayHdr: () -> DisplayHdrSupport? = { null },
         displayModes: () -> List<DisplayResolution> = { emptyList() },
     ): VelvetDeviceProfile {
         val override = AudioOutput.fromWire(audioOverride)
@@ -289,10 +294,13 @@ object DeviceProfiles {
             model.equals("sabrina", ignoreCase = true) ||
                 device.equals("sabrina", ignoreCase = true) -> {
                 val resolution = highestResolution(displayModes(), fallback = DisplayResolution(3840, 2160))
+                val hdr = runCatching { displayHdr() }.getOrNull()
                 VelvetDeviceProfile(
                     deviceId, "Chromecast with Google TV", "sabrina", resolution.width, resolution.height,
-                    supportsHevc = true, supportsAv1 = false, supportsDolbyVision = true,
-                    supportsHdr10 = true, audioOutput = resolvedAudio,
+                    supportsHevc = true, supportsAv1 = false,
+                    supportsDolbyVision = hdr?.dolbyVision ?: true,
+                    supportsHdr10 = hdr?.hdr10 ?: true,
+                    audioOutput = resolvedAudio,
                     maxBitrateMbps = bitrateCapForHeight(resolution.height),
                 )
             }

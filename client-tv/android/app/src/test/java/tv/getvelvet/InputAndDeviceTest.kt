@@ -1,6 +1,7 @@
 package tv.getvelvet
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -121,6 +122,23 @@ class DeviceProfilesTest {
             displayModes = { listOf(DisplayResolution(3840, 2160)) },
         )
         assertEquals(AudioOutput.HDMI_EARC, overridden.audioOutput)
+
+        // Live display HDR probe overrides HDR10 and Dolby Vision without invoking MediaCodecList.
+        val hdr10Only = DeviceProfiles.resolve(
+            "Chromecast", "sabrina", "id", unexpectedProbe,
+            displayModes = { listOf(DisplayResolution(3840, 2160)) },
+            displayHdr = { DisplayHdrSupport(hdr10 = true, dolbyVision = false) },
+        )
+        assertTrue(hdr10Only.supportsHdr10)
+        assertFalse(hdr10Only.supportsDolbyVision)
+
+        val sdr = DeviceProfiles.resolve(
+            "Chromecast", "sabrina", "id", unexpectedProbe,
+            displayModes = { listOf(DisplayResolution(1920, 1080)) },
+            displayHdr = { DisplayHdrSupport(hdr10 = false, dolbyVision = false) },
+        )
+        assertFalse(sdr.supportsHdr10)
+        assertFalse(sdr.supportsDolbyVision)
     }
 
     @Test
