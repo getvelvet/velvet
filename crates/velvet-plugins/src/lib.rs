@@ -6069,6 +6069,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Polls: a loaded machine can take far longer than two ticks to schedule the epoch thread.
+    fn wait_for_ticks(ticker: &EpochTicker, target: u64, why: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ticker.ticks() < target {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{why} (ticks={}, want {target})",
+                ticker.ticks()
+            );
+            std::thread::sleep(EPOCH_TICK);
+        }
+    }
+
     #[test]
     fn epoch_ticker_parks_while_no_guest_call_is_active() {
         let (engine, _) = build_engine().unwrap();
@@ -6078,21 +6091,15 @@ mod tests {
         let guard = ticker.enter();
         let nested = ticker.enter();
         assert_eq!(ticker.active(), 2);
-        std::thread::sleep(Duration::from_millis(80));
-        assert!(
-            ticker.ticks() >= 2,
-            "active call must advance epochs (ticks={})",
-            ticker.ticks()
-        );
+        wait_for_ticks(&ticker, 2, "active call must advance epochs");
         drop(nested);
         drop(guard);
         assert_eq!(ticker.active(), 0);
-        std::thread::sleep(EPOCH_TICK * 3);
-        let parked_at = ticker.ticks();
-        std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(
-            ticker.ticks(),
-            parked_at,
+        // The tick already under way may still land, however late; a parked ticker adds no more.
+        let idle_at = ticker.ticks();
+        std::thread::sleep(EPOCH_TICK * 8);
+        assert!(
+            ticker.ticks() <= idle_at + 1,
             "ticker must park again once idle"
         );
         ticker.stop();
@@ -6409,15 +6416,11 @@ mod tests {
         let ticker = live.inner.ticker.clone();
         let before = ticker.ticks();
         let active = ticker.enter();
-        // Poll: a loaded machine can take far longer than two ticks to schedule the thread.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while ticker.ticks() < before + 2 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the live epoch thread must keep ticking"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for_ticks(
+            &ticker,
+            before + 2,
+            "the live epoch thread must keep ticking",
+        );
         drop(active);
         assert!(!ticker.state.lock().unwrap().stopped);
         // ...which stops with the last host on the engine.

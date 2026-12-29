@@ -59,9 +59,11 @@
 # before extraction; nothing is piped from the network into a shell. Bump a version and its
 # digest together. The Dockerfile plugin stage notes where each digest comes from.
 #
-# macOS jobs (verify-macos, brain-macos, sign-macos) run on `velvet-release-macos`, a persistent
-# Mac and not a disposable VM. Each one names a GitHub Environment limited to `master` and `v*` tags,
-# and must leave the owner's toolchains, keychains, and config as it found them.
+# macOS jobs (verify-macos, brain-macos, sign-macos) pick their runner from the ref. A run on a `v*`
+# tag uses `velvet-release-macos`, a persistent Mac and not a disposable VM; its pre-job hook refuses
+# every other ref. A manual dispatch from a branch uses GitHub-hosted `macos-15`. Each job names a
+# GitHub Environment limited to `master` and `v*` tags, and must leave the owner's toolchains,
+# keychains, and config as it found them.
 
 name: Release
 
@@ -452,7 +454,7 @@ jobs:
     name: Verify Rust tests (macOS arm64)
     needs: meta
     if: needs.meta.outputs.run_full == 'true'
-    runs-on: [self-hosted, macOS, ARM64, velvet-release-macos]
+    runs-on: ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '["self-hosted","macOS","ARM64","velvet-release-macos"]' || '"macos-15"') }}
     environment: release-macos-build
     timeout-minutes: 30
     permissions:
@@ -477,7 +479,7 @@ jobs:
         working-directory: site
         run: node --test --test-name-pattern='install\.sh' test/routes.test.ts
 
-      # rust-toolchain runs `rustup default`, and the runner is a persistent Mac. Throwaway homes keep
+      # rust-toolchain runs `rustup default`, and tag runs use a persistent Mac. Throwaway homes keep
       # the owner's toolchains untouched and start every run clean, like a hosted VM.
       - name: Isolate Rust from the host's toolchains
         shell: bash
@@ -730,12 +732,12 @@ jobs:
           retention-days: 7
 
   # Builds both macOS binaries without any signing secrets, then hands them to sign-macos. One job,
-  # because there is one runner and the two targets share host build dependencies.
+  # because there is one release runner and the two targets share host build dependencies.
   brain-macos:
     name: velvet-brain (macOS arm64 + x86_64)
     needs: meta
     if: needs.meta.outputs.run_full == 'true'
-    runs-on: [self-hosted, macOS, ARM64, velvet-release-macos]
+    runs-on: ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '["self-hosted","macOS","ARM64","velvet-release-macos"]' || '"macos-15"') }}
     environment: release-macos-build
     timeout-minutes: 75
     permissions:
@@ -754,7 +756,7 @@ jobs:
           clean: true
           persist-credentials: false
 
-      # rust-toolchain runs `rustup default`, and the runner is a persistent Mac. Throwaway homes keep
+      # rust-toolchain runs `rustup default`, and tag runs use a persistent Mac. Throwaway homes keep
       # the owner's toolchains untouched and start every run clean, like a hosted VM.
       - name: Isolate Rust from the host's toolchains
         shell: bash
@@ -788,6 +790,44 @@ jobs:
             fi
           done
 
+      # The release Mac has Homebrew, so a binary linked against it would still pass the smoke test.
+      # Inline, not a script in packaging/: a republish checks out the tag, which may predate it.
+      - name: Verify Mach-O ABI (system dylibs, no LC_RPATH, minos)
+        run: |
+          set -euo pipefail
+          python3 -I - "$MACOSX_DEPLOYMENT_TARGET" \
+            target/aarch64-apple-darwin/release/velvet-brain \
+            target/x86_64-apple-darwin/release/velvet-brain <<'PY'
+          import posixpath, re, subprocess, sys
+
+          def version(raw):
+              m = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", raw)
+              if not m:
+                  sys.exit(f"::error::invalid macOS version {raw!r}")
+              return int(m[1]), int(m[2])
+
+          def otool(flag, binary):
+              return subprocess.run(["otool", flag, binary], capture_output=True, text=True, check=True).stdout
+
+          ceiling = sys.argv[1]
+          for binary in sys.argv[2:]:
+              # Line 1 of `otool -L` names the file itself.
+              dylibs = [line.strip().split(" (compatibility version")[0] for line in otool("-L", binary).splitlines()[1:]]
+              foreign = [d for d in dylibs if not posixpath.normpath(d).startswith(("/usr/lib/", "/System/Library/"))]
+              if foreign or not dylibs:
+                  sys.exit(f"::error::{binary} must link system dylibs only, got {foreign or 'none'}")
+              commands = re.split(r"^Load command \d+$", otool("-l", binary), flags=re.M)[1:]
+              if any(re.search(r"^\s*cmd LC_RPATH$", c, re.M) for c in commands):
+                  sys.exit(f"::error::{binary} has an LC_RPATH load command")
+              build = [c for c in commands if re.search(r"^\s*cmd LC_BUILD_VERSION$", c, re.M)]
+              minos = re.findall(r"^\s*minos (\S+)$", "\n".join(build), re.M)
+              if len(build) != 1 or len(minos) != 1:
+                  sys.exit(f"::error::{binary} must have exactly one LC_BUILD_VERSION minos, got {minos}")
+              if version(minos[0]) > version(ceiling):
+                  sys.exit(f"::error::{binary} requires macOS {minos[0]}, newer than {ceiling}")
+              print(f"{binary}: minos {minos[0]}, no LC_RPATH, dylibs {dylibs}")
+          PY
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned-aarch64-apple-darwin
@@ -807,14 +847,14 @@ jobs:
     name: Sign & notarize (${{ matrix.target }})
     needs: [meta, verify-macos, plugins, brain-macos]
     if: needs.meta.outputs.run_full == 'true' && needs.verify-macos.result == 'success' && needs.brain-macos.result == 'success'
-    runs-on: [self-hosted, macOS, ARM64, velvet-release-macos]
+    runs-on: ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '["self-hosted","macOS","ARM64","velvet-release-macos"]' || '"macos-15"') }}
     environment: release-signing
     timeout-minutes: 30
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      # Both legs edit the same user's keychain search list and bind the same smoke-test port.
+      # On the release Mac both legs edit the same user's keychain search list.
       max-parallel: 1
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
@@ -854,31 +894,44 @@ jobs:
           chmod 0755 "$bin"
           ent="packaging/macos/entitlements.plist"
           ident="tv.getvelvet.brain"
-          work="$(mktemp -d "$RUNNER_TEMP/macsign.XXXXXX")"
+          # `security` reports resolved paths, so resolve ours before comparing them.
+          temp_root="$(cd "$RUNNER_TEMP" && pwd -P)"
+          work="$(mktemp -d "$temp_root/macsign.XXXXXX")"
           kc="$work/velvet-signing.keychain-db"
 
           # The search list belongs to the Mac's owner: put it back exactly, whatever happens below.
+          # Only a keychain under this runner's own temp directory is ours to drop from it.
+          orig_out="$(security list-keychains -d user)" \
+            || { echo "::error::could not read the keychain search list"; rm -rf "$work"; exit 1; }
           orig_kcs=()
           while IFS= read -r l; do
             l="${l#"${l%%[![:space:]]*}"}"
             l="${l//\"/}"
-            # Drop our own keychain if a killed run left it listed.
-            [[ -n "$l" && "$l" != */velvet-signing.keychain-db ]] && orig_kcs+=("$l")
-          done < <(security list-keychains -d user)
+            case "$l" in
+              "" | "$temp_root"/macsign.*/velvet-signing.keychain-db) ;;
+              *) orig_kcs+=("$l") ;;
+            esac
+          done <<<"$orig_out"
 
-          keychain_created=false
+          keychain_touched=false
           cleanup() {
             local rc=$?
-            if [[ "$keychain_created" == true ]]; then
+            trap '' INT TERM
+            if [[ "$keychain_touched" == true ]]; then
               security list-keychains -d user -s "${orig_kcs[@]}" \
                 || { echo "::error::could not restore the keychain search list: ${orig_kcs[*]}"; rc=1; }
-              security delete-keychain "$kc" \
-                || { echo "::error::could not delete the temporary signing keychain"; rc=1; }
+              if [[ -e "$kc" ]]; then
+                security delete-keychain "$kc" \
+                  || { echo "::error::could not delete the temporary signing keychain"; rc=1; }
+              fi
             fi
             rm -rf "$work"
             exit "$rc"
           }
           trap cleanup EXIT
+          # macOS bash 3.2 skips the EXIT trap when a cancelled run signals it, unless these exit.
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
 
           n=0
           for v in APPLE_CERT_P12_BASE64 APPLE_CERT_P12_PASSWORD APPLE_NOTARY_KEY_BASE64 APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
@@ -910,8 +963,10 @@ jobs:
             [[ -s "$work/cert.p12" ]] || { echo "::error::decoded APPLE_CERT_P12_BASE64 is empty"; exit 1; }
             (( ${#orig_kcs[@]} > 0 )) \
               || { echo "::error::could not read the keychain search list; refusing to change it"; exit 1; }
+            # Tells the last step which keychain to remove if this one is killed.
+            printf '%s\n' "$kc" > "$temp_root/macsign-active-keychain"
+            keychain_touched=true
             security create-keychain -p "$kc_pass" "$kc"
-            keychain_created=true
             security set-keychain-settings -lut 21600 "$kc"
             security unlock-keychain -p "$kc_pass" "$kc"
             security import "$work/cert.p12" -k "$kc" -f pkcs12 -P "$APPLE_CERT_P12_PASSWORD" \
@@ -968,19 +1023,6 @@ jobs:
             echo "team_id=$team_id"
           } >> "$GITHUB_OUTPUT"
 
-      # The step above cleans up after itself unless it was killed, for example by a cancelled run.
-      # delete-keychain also takes the keychain off the search list and leaves the others alone.
-      - name: Remove any leftover signing keychain
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          security list-keychains -d user \
-            | sed -nE 's|^[[:space:]]*"(.*/velvet-signing\.keychain-db)"$|\1|p' \
-            | while IFS= read -r kc; do
-                security delete-keychain "$kc" || echo "::warning::could not delete leftover keychain $kc"
-              done
-
       - name: Smoke test (boot + /health)
         shell: bash
         run: |
@@ -997,29 +1039,69 @@ jobs:
               exit 0
             fi
           fi
-          data="$(mktemp -d)"
-          log="$(mktemp)"
+          work="$(mktemp -d "$RUNNER_TEMP/smoke.XXXXXX")"
+          data="$work/data"
+          receipt="$work/receipt.json"
+          log="$work/brain.log"
+          mkdir "$data"
           pid=""
-          # No VM teardown here: never leave the brain running after a failed check.
-          trap '[[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true; rm -rf "$data" "$log"' EXIT
+          # The release Mac outlives the job: stop the brain before removing the files it writes.
+          cleanup() {
+            local rc=$?
+            trap '' INT TERM
+            if [[ -n "$pid" ]]; then
+              kill "$pid" 2>/dev/null || true
+              for _ in $(seq 1 30); do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.1
+              done
+              if kill -0 "$pid" 2>/dev/null; then
+                echo "::warning::velvet-brain ignored SIGTERM for 3 s; killing it"
+                kill -9 "$pid" 2>/dev/null || true
+              fi
+              wait "$pid" 2>/dev/null || true
+            fi
+            rm -rf "$work"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           while read -r v; do unset "$v"; done < <(compgen -v | grep '^VELVET_' || true)
-          # A private HOME keeps the brain away from the owner's ~/.config/velvet/velvet.toml.
-          env -u XDG_CONFIG_HOME HOME="$data" "${run_cmd[@]}" --bind 127.0.0.1:17420 --data-dir "$data" --plugins-dir dist/plugins \
-            >"$log" 2>&1 &
+          # A private HOME keeps the brain away from the owner's ~/.config/velvet/velvet.toml. The
+          # system picks the port, so a brain the owner is running cannot answer for this one.
+          env -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME="$data" "${run_cmd[@]}" --json --bind 127.0.0.1:0 \
+            --data-dir "$data" --plugins-dir dist/plugins >"$receipt" 2>"$log" &
           pid=$!
+          base=""
           ok=0
           for _ in $(seq 1 90); do
-            if curl -fsS http://127.0.0.1:17420/health >"$data/health.json" 2>/dev/null; then ok=1; break; fi
             kill -0 "$pid" 2>/dev/null || break
+            # With --json, the brain prints one line on stdout once it is listening.
+            if [[ -z "$base" ]] && grep -q '}$' "$receipt"; then
+              base="$(python3 -I - "$receipt" <<'PY'
+          import json, re, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              receipt = json.loads(f.readline())
+          assert receipt.get("status") == "listening", receipt
+          assert re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]*", receipt.get("bind", "")), receipt
+          print("http://" + receipt["bind"])
+          PY
+              )"
+            fi
+            if [[ -n "$base" ]] && curl -fsS --max-time 5 "$base/health" >"$work/health.json" 2>/dev/null; then
+              ok=1
+              break
+            fi
             sleep 1
           done
           if [[ "$ok" != 1 ]]; then
             echo "::error::velvet-brain did not become healthy"
-            cat "$log"
+            cat "$receipt" "$log"
             exit 1
           fi
-          cat "$data/health.json"; echo
-          python3 -I - "$data/health.json" $SHIPPED_PLUGINS <<'PY'
+          cat "$work/health.json"; echo
+          python3 -I - "$work/health.json" $SHIPPED_PLUGINS <<'PY'
           import json, sys
           health = json.load(open(sys.argv[1]))
           expected = sorted(sys.argv[2:])
@@ -1028,10 +1110,8 @@ jobs:
           assert health.get("ranker") == "goose-c", health
           assert loaded == expected, f"expected plugins {expected}, got {loaded}"
           PY
-          remote_html="$(curl -fsS http://127.0.0.1:17420/remote)"
+          remote_html="$(curl -fsS --max-time 10 "$base/remote")"
           grep -q '<html' <<< "$remote_html"
-          kill "$pid" 2>/dev/null || true
-          wait "$pid" 2>/dev/null || true
 
       - name: Notarize (macOS)
         id: notarize_macos
@@ -1046,6 +1126,8 @@ jobs:
           bin="dist/unsigned/velvet-brain"
           work="$(mktemp -d "$RUNNER_TEMP/notary.XXXXXX")"
           trap 'rm -rf "$work"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           ( umask 077; tr -d '[:space:]' <<<"$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$work/AuthKey.p8" )
           [[ -s "$work/AuthKey.p8" ]] || { echo "::error::decoded APPLE_NOTARY_KEY_BASE64 is empty"; exit 1; }
           zip="$work/velvet-brain-$TARGET.zip"
@@ -1142,6 +1224,53 @@ jobs:
           path: dist/meta/signing-${{ matrix.target }}.json
           if-no-files-found: error
           retention-days: 7
+
+      # The steps above clean up after themselves unless they were killed outright. A crash or reboot
+      # can also leave a search-list entry whose file is gone, which delete-keychain cannot remove.
+      - name: Remove any leftover signing files
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          temp_root="$(cd "$RUNNER_TEMP" && pwd -P)"
+          active=""
+          if [[ -f "$temp_root/macsign-active-keychain" ]]; then
+            active="$(cat "$temp_root/macsign-active-keychain")"
+          fi
+          keep=()
+          stale=()
+          if list_out="$(security list-keychains -d user)"; then
+            while IFS= read -r l; do
+              l="${l#"${l%%[![:space:]]*}"}"
+              l="${l//\"/}"
+              case "$l" in
+                "") ;;
+                "$temp_root"/macsign.*/velvet-signing.keychain-db) stale+=("$l") ;;
+                *) keep+=("$l") ;;
+              esac
+            done <<<"$list_out"
+          else
+            echo "::error::could not read the keychain search list"
+            rc=1
+          fi
+          if (( ${#stale[@]} > 0 && ${#keep[@]} > 0 )); then
+            security list-keychains -d user -s "${keep[@]}" \
+              || { echo "::error::could not restore the keychain search list: ${keep[*]}"; rc=1; }
+          fi
+          # The active keychain may exist without being listed.
+          case "$active" in
+            "$temp_root"/macsign.*/velvet-signing.keychain-db) stale+=("$active") ;;
+          esac
+          if (( ${#stale[@]} > 0 )); then
+            for kc in "${stale[@]}"; do
+              if [[ -e "$kc" ]]; then
+                security delete-keychain "$kc" || echo "::warning::could not delete leftover keychain $kc"
+              fi
+            done
+          fi
+          rm -rf "$temp_root"/macsign.* "$temp_root"/notary.* "$temp_root"/smoke.* "$temp_root/macsign-active-keychain"
+          exit "$rc"
 
   # Isolated Windows Authenticode signing, smoke test, and packaging job.
   # Never compiles third-party build scripts; runs in `environment: release-signing` so

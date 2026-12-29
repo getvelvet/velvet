@@ -5,9 +5,11 @@ How [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds, 
 ## Security & Isolation Architecture
 
 - **Signing isolation:** Rust compilation (`brain`, `brain-macos`) runs with `permissions: contents: read` and zero signing secrets or OIDC tokens, so third-party `build.rs` scripts and proc-macros never execute in a job with signing credentials. Dedicated `sign-macos` and `sign-windows` jobs download the compiled binaries inside the **`release-signing`** GitHub Environment, sign, smoke-test, notarize, and package them.
-- **Self-hosted macOS runner:** `verify-macos`, `brain-macos`, and `sign-macos` run on `velvet-release-macos`, a persistent Mac rather than a disposable VM, in the `release-macos-build` or `release-signing` environment (both limited to `master` and `v*` tags).
-  - **Shared machine:** the build and signing jobs run on the same Mac. Signing secrets reach only `sign-macos`, but there is no fresh VM between the two as there is on Windows.
-  - **Host state:** Rust uses throwaway `RUSTUP_HOME` and `CARGO_HOME` directories. Signing uses a temporary keychain, then restores the owner's keychain search list; it never changes the default or login keychain.
+- **macOS runner:** `verify-macos`, `brain-macos`, and `sign-macos` run in the `release-macos-build` or `release-signing` environment, both limited to `master` and `v*` tags. The ref decides the runner:
+  - **`v*` tags** run on the self-hosted `velvet-release-macos`, a persistent Mac rather than a disposable VM. Its pre-job hook refuses any job that is not `release.yml` on a `v*` tag.
+  - **Manual dispatches from `master`** run on GitHub-hosted `macos-15`, including a dispatch that names an existing tag in the `tag` input. To republish on the release Mac, dispatch the workflow from the tag itself.
+  - **Shared machine:** on tag runs, the build and signing jobs use the same Mac. Signing secrets reach only `sign-macos`, but there is no fresh VM between the two as there is on Windows.
+  - **Host state:** Rust uses throwaway `RUSTUP_HOME` and `CARGO_HOME` directories. Signing uses a temporary keychain, then restores the owner's keychain search list; it never changes the default or login keychain. The last step removes signing files and search-list entries that a killed run left in the runner's temp directory.
   - **Rosetta:** install it once with `softwareupdate --install-rosetta`. Without it, the job warns and checks the x86_64 binary's architecture and signature without booting it.
 - **Three-state invariant** (shared across macOS, Windows, and Android dry runs):
   1. **Zero secrets configured (and no pin variable set)** → clean fallback (`ad-hoc` on macOS, `unsigned` on Windows, ephemeral key on Android **dry runs only**), clearly reported in the GitHub Release notes. **Published Android releases (`publish == true`) always fail closed** unless signing secrets and `ANDROID_RELEASE_CERT_SHA256` are both configured, preventing users from ever receiving a throwaway-signed APK that breaks future upgrades.
@@ -29,6 +31,8 @@ How [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds, 
 ---
 
 ## 2. macOS Developer ID Signing & Notarization (`sign-macos`)
+
+Before `brain-macos` uploads either binary, its Mach-O ABI step requires system dylibs only (`/usr/lib/`, `/System/Library/`), no `LC_RPATH`, and a minimum macOS version of 11.0 or older. The release Mac has Homebrew, so a binary linked against it would still pass the smoke test there.
 
 Configure these secrets and optional variable in the **`release-signing`** GitHub Environment (or repository settings):
 

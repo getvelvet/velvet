@@ -15,10 +15,10 @@
 # "Rust sources" are crates/, wit/, testdata/, .cargo/, .github/actions/, Cargo.toml, Cargo.lock,
 # rust-toolchain.toml, and this file. Markdown never selects a lane.
 #
-# Native macOS tests do not run here. release.yml runs them on the protected
-# `velvet-release-macos` runner before anything is signed or published; run them locally on a Mac
-# for macOS-specific changes. That runner is a persistent machine and this workflow runs pull
-# request code, so no job here may use a self-hosted runner (scripts/check-contracts.py enforces it).
+# Native macOS tests do not run here. release.yml runs them before anything is signed or published;
+# run them locally on a Mac for macOS-specific changes. Its `v*` tag runs use the self-hosted
+# `velvet-release-macos` runner, a persistent machine, and this workflow runs pull request code, so
+# no job here may use a self-hosted runner (scripts/check-contracts.py enforces it).
 #
 # Dispatch modes:
 #   tier=tier1, lane=default  -> Linux lanes only (contracts+site, Rust, arm64 check, zig, android).

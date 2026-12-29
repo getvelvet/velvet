@@ -787,7 +787,12 @@ def _step_by_name(job: dict, name: str) -> dict:
 # GitHub-hosted labels. Any other label, group, or expression counts as self-hosted, because a job
 # can reach a self-hosted runner through a custom label without naming `self-hosted`.
 _HOSTED_RUNNER_RE = re.compile(r"(?:ubuntu|windows|macos)-(?:latest|\d+(?:\.\d+)?)(?:-(?:arm|intel|large|xlarge))?")
-_SELF_HOSTED_RELEASE_LABELS = {"self-hosted", "macOS", "ARM64", "velvet-release-macos"}
+# Only a run on a `v*` tag may select the self-hosted runner, whose own pre-job hook also refuses every
+# other ref. Matched exactly, so any other expression that could reach the runner is rejected.
+_SELF_HOSTED_RELEASE_RUNS_ON = (
+    "${{ fromJSON(startsWith(github.ref, 'refs/tags/v') "
+    """&& '["self-hosted","macOS","ARM64","velvet-release-macos"]' || '"macos-15"') }}"""
+)
 _SELF_HOSTED_RELEASE_JOBS = {
     "verify-macos": "release-macos-build",
     "brain-macos": "release-macos-build",
@@ -824,19 +829,17 @@ def check_self_hosted_runner_isolation() -> None:
             where = f"{path.name} job {job_name!r}"
             if "uses" in job:
                 # A local reusable workflow is checked as its own file.
-                if not str(job["uses"]).startswith("./.github/workflows/"):
-                    raise AssertionError(f"{where} must not call a reusable workflow from another repository")
+                if not re.fullmatch(r"\./\.github/workflows/[\w.-]+\.ya?ml", str(job["uses"])):
+                    raise AssertionError(f"{where} may only call a reusable workflow directly inside .github/workflows, got {job['uses']!r}")
                 continue
             if _uses_hosted_runner(job):
                 continue
             runs_on = job.get("runs-on")
             if path.name != "release.yml":
                 raise AssertionError(f"{where} must use a GitHub-hosted runner; only release.yml may use self-hosted, got {runs_on!r}")
-            env = job.get("environment")
-            env_name = env.get("name") if isinstance(env, dict) else env
-            if env_name not in _SELF_HOSTED_RELEASE_JOBS.values():
+            if job_name not in _SELF_HOSTED_RELEASE_JOBS:
                 raise AssertionError(
-                    f"{where} runs on {runs_on!r} and must set environment release-macos-build or release-signing, got {env_name!r}"
+                    f"{where} must use a GitHub-hosted runner; only {sorted(_SELF_HOSTED_RELEASE_JOBS)} may use self-hosted, got {runs_on!r}"
                 )
 
     wf = _load_release_yaml()
@@ -847,8 +850,8 @@ def check_self_hosted_runner_isolation() -> None:
     for job_name, expected_env in _SELF_HOSTED_RELEASE_JOBS.items():
         job = wf["jobs"][job_name]
         runs_on = job.get("runs-on")
-        if not isinstance(runs_on, list) or set(runs_on) != _SELF_HOSTED_RELEASE_LABELS:
-            raise AssertionError(f"{job_name} must run on {sorted(_SELF_HOSTED_RELEASE_LABELS)}, got {runs_on!r}")
+        if runs_on != _SELF_HOSTED_RELEASE_RUNS_ON:
+            raise AssertionError(f"{job_name} must use the tag-guarded runner {_SELF_HOSTED_RELEASE_RUNS_ON!r}, got {runs_on!r}")
         if job.get("environment") != expected_env:
             raise AssertionError(f"{job_name} must use environment {expected_env!r}, got {job.get('environment')!r}")
         if job.get("permissions") != {"contents": "read"}:
@@ -867,7 +870,7 @@ def check_self_hosted_runner_isolation() -> None:
             for tok in ("RUSTUP_HOME=$RUNNER_TEMP/", "CARGO_HOME=$RUNNER_TEMP/"):
                 if tok not in before:
                     raise AssertionError(f"{job_name} must set {tok!r} before rust-toolchain, which changes the rustup default")
-    print("  [ok] Self-hosted runner isolation: release.yml only, protected environments, no pull request triggers")
+    print("  [ok] Self-hosted runner isolation: 3 release.yml jobs, v* tags only, protected environments, no pull request triggers")
 
 
 def check_macos_signing_contract() -> None:
@@ -887,6 +890,31 @@ def check_macos_signing_contract() -> None:
     for target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
         if f'"unsigned-{target}"' not in json.dumps(jobs["brain-macos"]):
             raise AssertionError(f"brain-macos must upload the artifact sign-macos downloads: unsigned-{target}")
+
+    # The release Mac has Homebrew, so linkage must be checked before the binaries leave the job.
+    build_job = jobs["brain-macos"]
+    build_steps = build_job["steps"]
+    macho_step = _step_by_name(build_job, "Verify Mach-O ABI (system dylibs, no LC_RPATH, minos)")
+    if "if" in macho_step or "continue-on-error" in macho_step:
+        raise AssertionError("brain-macos Mach-O ABI step must always run and must fail the job")
+    if (build_job.get("env") or {}).get("MACOSX_DEPLOYMENT_TARGET") != "11.0":
+        raise AssertionError("brain-macos must set MACOSX_DEPLOYMENT_TARGET to '11.0'")
+    macho_run = macho_step.get("run") or ""
+    for tok in (
+        '"$MACOSX_DEPLOYMENT_TARGET"',
+        'otool("-L", binary)',
+        'otool("-l", binary)',
+        '("/usr/lib/", "/System/Library/")',
+        "LC_RPATH",
+        "LC_BUILD_VERSION",
+        "target/aarch64-apple-darwin/release/velvet-brain",
+        "target/x86_64-apple-darwin/release/velvet-brain",
+    ):
+        if tok not in macho_run:
+            raise AssertionError(f"brain-macos Mach-O ABI step missing contract token: {tok!r}")
+    first_upload = next(i for i, s in enumerate(build_steps) if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+    if not build_steps.index(_step_by_name(build_job, "Build")) < build_steps.index(macho_step) < first_upload:
+        raise AssertionError("brain-macos must verify the Mach-O ABI after Build and before any upload")
 
     mac_job = jobs["sign-macos"]
     if mac_job.get("environment") != "release-signing":
@@ -955,8 +983,28 @@ def check_macos_signing_contract() -> None:
     for line in mac_lines:
         if re.search(r"security\s+(?:create-keychain|delete-keychain|unlock-keychain|set-keychain-settings|set-key-partition-list)\b", line) and '"$kc"' not in line:
             raise AssertionError(f"sign-macos keychain command must name the temporary keychain: {line!r}")
-        if re.search(r"security\s+list-keychains\b.*\s-s\b", line) and '"${orig_kcs[@]}"' not in line:
+        if re.search(r"security\s+list-keychains\b.*\s-s\b", line) and not ('"${orig_kcs[@]}"' in line or '"${keep[@]}"' in line):
             raise AssertionError(f"sign-macos must keep the owner's keychains on the search list: {line!r}")
+        if re.search(r"<\(\s*security\b", line):
+            raise AssertionError(f"sign-macos must not read `security` through process substitution, which hides its exit status: {line!r}")
+        # A looser pattern could drop or delete one of the owner's keychains.
+        if "velvet-signing.keychain-db" in line and not line.startswith(
+            ('kc="$work/velvet-signing.keychain-db"', '"$temp_root"/macsign.*/velvet-signing.keychain-db)', '"" | "$temp_root"/macsign.*/velvet-signing.keychain-db)')
+        ):
+            raise AssertionError(f"sign-macos may only match signing keychains under the runner's temp directory: {line!r}")
+    # macOS bash 3.2 skips the EXIT trap when a cancelled run signals it, unless INT and TERM exit.
+    for step in (sign_step, smoke_step, notary_step):
+        run_lines = [line.strip() for line in (step.get("run") or "").splitlines()]
+        exit_traps = [line for line in run_lines if re.fullmatch(r"trap .+ EXIT", line)]
+        if len(exit_traps) != 1 or "trap 'exit 130' INT" not in run_lines or "trap 'exit 143' TERM" not in run_lines:
+            raise AssertionError(f"sign-macos {step['name']!r} must clean up in an EXIT trap that INT and TERM also reach")
+    smoke_run = smoke_step.get("run") or ""
+    for tok in ("--json --bind 127.0.0.1:0 ", "-u XDG_CONFIG_HOME -u XDG_DATA_HOME", 'mktemp -d "$RUNNER_TEMP/smoke.XXXXXX"'):
+        if tok not in smoke_run:
+            raise AssertionError(f"sign-macos smoke test missing contract token: {tok!r}")
+    last_step = steps_list[-1]
+    if last_step.get("name") != "Remove any leftover signing files" or last_step.get("if") != "always()":
+        raise AssertionError("sign-macos must end with an `if: always()` step that removes leftover signing files")
     cleanup = re.search(r"cleanup\(\) \{\n(.*?)\n\}", sign_run, re.S)
     if not cleanup or "trap cleanup EXIT" not in sign_run:
         raise AssertionError("sign-macos 'Sign (macOS)' must clean up in an EXIT trap")

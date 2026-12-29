@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Velvet's deterministic packaging generators and ELF ABI gate."""
+"""Unit tests for Velvet's deterministic packaging generators and ELF and Mach-O ABI gates."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import ast
 import hashlib
 import importlib.util
 import json
+import os
 import pathlib
 import plistlib
 import shutil
@@ -493,6 +494,56 @@ class TestStageWebTv(unittest.TestCase):
         result = self._stage("app")
         self.assertEqual(result.returncode, 1)
         self.assertIn("unexpected entry client-tv/webos/notes", result.stderr)
+
+
+
+class TestMachoAbiStep(unittest.TestCase):
+    """Runs release.yml's own brain-macos step against a stub `otool`."""
+
+    SYSTEM = ("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", "/usr/lib/libSystem.B.dylib")
+
+    def _run(self, dylibs: tuple[str, ...] = SYSTEM, minos: str = "11.0", extra: str = "") -> subprocess.CompletedProcess[str]:
+        workflow = yaml.safe_load((PACKAGING_DIR.parent / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        job = workflow["jobs"]["brain-macos"]
+        step = next(s for s in job["steps"] if s.get("name", "").startswith("Verify Mach-O ABI"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "libraries").write_text(
+                "bin:\n" + "".join(f"\t{d} (compatibility version 1.0.0, current version 1.0.0)\n" for d in dylibs),
+                encoding="utf-8",
+            )
+            (root / "commands").write_text(
+                "bin:\nLoad command 0\n      cmd LC_SEGMENT_64\nLoad command 1\n      cmd LC_BUILD_VERSION\n"
+                f" platform 1\n    minos {minos}\n      sdk 27.3\n{extra}",
+                encoding="utf-8",
+            )
+            otool = root / "otool"
+            otool.write_text('#!/bin/sh\ncase "$1" in -L) f=libraries ;; -l) f=commands ;; esac\ncat "${0%/*}/$f"\n', encoding="utf-8")
+            otool.chmod(0o755)
+            env = {**os.environ, **job["env"], "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}
+            return subprocess.run(["bash", "-c", step["run"]], cwd=root, env=env, capture_output=True, text=True)
+
+    def test_accepts_system_libraries_at_or_below_the_ceiling(self) -> None:
+        for minos in ("11.0", "10.15"):
+            with self.subTest(minos):
+                res = self._run(minos=minos)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                self.assertEqual(res.stdout.count(f"minos {minos}"), 2)
+
+    def test_rejects_bad_linkage_and_versions(self) -> None:
+        rpath = "Load command 2\n          cmd LC_RPATH\n         path /tmp (offset 12)\n"
+        cases = [
+            ({"dylibs": (*self.SYSTEM, lib)}, "system dylibs only")
+            for lib in ("/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "/usr/local/lib/libz.dylib", "@rpath/libfoo.dylib", "/usr/lib/../local/lib/libz.dylib")
+        ]
+        cases += [({"dylibs": ()}, "system dylibs only"), ({"extra": rpath}, "LC_RPATH")]
+        cases += [({"minos": v}, "newer than 11.0") for v in ("11.1", "12.0", "26.0")]
+        cases += [({"minos": "n/a"}, "invalid macOS version")]
+        for kwargs, message in cases:
+            with self.subTest(**kwargs):
+                res = self._run(**kwargs)
+                self.assertEqual(res.returncode, 1, msg=res.stdout)
+                self.assertIn(message, res.stderr)
 
 
 if __name__ == "__main__":

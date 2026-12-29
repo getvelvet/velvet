@@ -101,7 +101,7 @@ node --test web-remote/app.test.mjs
 
 "Rust sources" are `crates/`, `wit/`, `testdata/`, `.cargo/`, `.github/actions/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, and `ci.yml`.
 
-CI has no native macOS lane: PRs and `master` get `aarch64-apple-darwin` cross-Clippy plus the NEON tests on `ubuntu-24.04-arm`. For macOS-specific changes, run the `verify-macos` commands from [release.yml](.github/workflows/release.yml) on a Mac. Releases run them on the self-hosted `velvet-release-macos` runner before signing or publishing. That runner is a persistent machine, not a disposable VM: only `release.yml` jobs in the `release-macos-build` or `release-signing` environment (`master` and `v*` tags) may use it, and `check-contracts.py` rejects any other self-hosted job.
+CI has no native macOS lane: PRs and `master` get `aarch64-apple-darwin` cross-Clippy plus the NEON tests on `ubuntu-24.04-arm`. For macOS-specific changes, run the `verify-macos` commands from [release.yml](.github/workflows/release.yml) on a Mac. Releases run them before signing or publishing: `v*` tags on the self-hosted `velvet-release-macos` runner, manual `master` dispatches on GitHub-hosted `macos-15`. The self-hosted runner is a persistent machine, not a disposable VM. The `release-macos-build` and `release-signing` environments admit only `master` and `v*` tags, the runner's own pre-job hook admits only `release.yml` on `v*` tags, and `check-contracts.py` allows only the three tag-guarded macOS jobs in `release.yml` to select it.
 
 CI supports manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|zig|android`); `tier=tier2` runs every lane, and `tier=perf` accepts only `lane=default|all|rust`.
 
