@@ -75,6 +75,11 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS adapter_items_imdb ON adapter_items(imdb_id);
         CREATE INDEX IF NOT EXISTS adapter_items_tvdb ON adapter_items(tvdb_id);
         CREATE INDEX IF NOT EXISTS adapter_items_norm_title ON adapter_items(norm_title);
+        -- Display order, with what a search filters by. `migration_rows_present`
+        -- looks for the name.
+        CREATE INDEX IF NOT EXISTS adapter_items_newest ON adapter_items(
+            COALESCE(date_added, indexed_at) DESC, item_uid, norm_title, media_kind
+        ) WHERE missing_since IS NULL;
 
         CREATE TABLE IF NOT EXISTS adapter_variants (
             variant_uid TEXT PRIMARY KEY,
@@ -357,6 +362,27 @@ const ITEM_WIDTH: usize = 26;
 const VARIANT_COLS: &str = "v.variant_uid, v.item_uid, v.adapter_id, v.locator_kind,
     v.locator_value, v.filename, v.container, v.size_bytes, v.duration_ms, v.bitrate_bps,
     v.revision, v.facts_hash, v.missing_since";
+
+/// The two passes of [`VelvetDb::visit_adapter_search`]: exact titles, then
+/// the others that contain `?1`. Each walks an index that is in display order
+/// already. One query for both would have to sort every match, and hold them
+/// all in memory, before it returned the first.
+fn adapter_search_sql() -> [String; 2] {
+    [
+        "i.norm_title = ?1",
+        "i.norm_title <> ?1 AND i.norm_title LIKE '%' || ?1 || '%'",
+    ]
+    .map(|title_matches| {
+        format!(
+            "SELECT {ITEM_COLS}
+             FROM adapter_items i INDEXED BY adapter_items_newest
+             WHERE i.missing_since IS NULL
+               AND {title_matches}
+               AND (?2 IS NULL OR i.media_kind = ?2)
+             ORDER BY COALESCE(i.date_added, i.indexed_at) DESC, i.item_uid ASC"
+        )
+    })
+}
 
 fn parse_item_row(r: &Row, offset: usize) -> Result<AdapterItem> {
     let genres_json: String = r.get(offset + 9)?;
@@ -833,7 +859,7 @@ impl VelvetDb {
     /// *card* budget even when an entire season precedes the next title in the
     /// index; no row after that is read or decoded.
     ///
-    /// The title filter has no index, so the scan runs on the blocking pool.
+    /// The title filter cannot seek, so the scan runs on the blocking pool.
     /// If the caller is cancelled, it stops at the next row.
     pub async fn visit_adapter_search<T: Send + 'static>(
         &self,
@@ -846,34 +872,38 @@ impl VelvetDb {
         if norm.is_empty() {
             return Ok(found);
         }
-        let pattern = format!("%{norm}%");
         let media_kind = media_kind.map(str::to_owned);
         let conn = self.lock_conn_owned().await?;
-        let sql = format!(
-            "SELECT {ITEM_COLS}
-             FROM adapter_items i
-             WHERE i.missing_since IS NULL
-               AND i.norm_title LIKE ?1
-               AND (?2 IS NULL OR i.media_kind = ?2)
-             ORDER BY CASE WHEN i.norm_title = ?3 THEN 0 ELSE 1 END,
-                      COALESCE(i.date_added, i.indexed_at) DESC,
-                      i.item_uid ASC"
-        );
         // Closed as soon as this future is dropped.
         let (abandoned, _caller) = tokio::sync::oneshot::channel::<()>();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            runtime.block_on(conn.try_for_each(
-                &sql,
-                params![pattern, media_kind, norm],
-                |row| {
-                    if abandoned.is_closed() {
-                        return Ok(ControlFlow::Break(()));
+            let scan = async {
+                // Both passes see one snapshot, whatever a sync commits.
+                conn.execute("BEGIN", ()).await?;
+                let mut flow = ControlFlow::Continue(());
+                for sql in adapter_search_sql() {
+                    if flow.is_break() || abandoned.is_closed() {
+                        break;
                     }
-                    let row = Row::from_rusqlite(row, ITEM_WIDTH)?;
-                    Ok(visit(&mut found, parse_item_row(&row, 0)?))
-                },
-            ))?;
+                    conn.try_for_each(&sql, params![&norm, media_kind.as_deref()], |row| {
+                        flow = if abandoned.is_closed() {
+                            ControlFlow::Break(())
+                        } else {
+                            let row = Row::from_rusqlite(row, ITEM_WIDTH)?;
+                            visit(&mut found, parse_item_row(&row, 0)?)
+                        };
+                        Ok(flow)
+                    })
+                    .await?;
+                }
+                anyhow::Ok(())
+            };
+            let scanned = runtime.block_on(scan);
+            // It only read. The snapshot has to end after an error as well.
+            let ended = conn.rollback_sync();
+            scanned?;
+            ended?;
             Ok(found)
         })
         .await
@@ -2509,6 +2539,94 @@ mod tests {
         assert!(db.adapter_search("story", None, 2).await.is_err());
         // Neither way of stopping leaves a statement or a lock behind.
         db.kv_set("probe_key", "written").await.unwrap();
+    }
+
+    /// A sort would hold every match in memory before the first one is visited.
+    #[tokio::test]
+    async fn a_search_never_sorts() {
+        async fn assert_no_sort(db: &VelvetDb) {
+            let conn = db.lock_conn().await.unwrap();
+            for sql in adapter_search_sql() {
+                for (explain, column, expected) in [
+                    ("EXPLAIN QUERY PLAN", 3, "USING INDEX adapter_items_newest"),
+                    ("EXPLAIN", 1, "ResultRow"),
+                ] {
+                    let mut rows = conn
+                        .query(format!("{explain} {sql}"), params!["story", None::<&str>])
+                        .await
+                        .unwrap();
+                    let mut steps = Vec::new();
+                    while let Some(row) = rows.next().await.unwrap() {
+                        steps.push(row.get::<String>(column).unwrap());
+                    }
+                    let steps = steps.join("\n");
+                    assert!(steps.contains(expected), "{sql}\n{steps}");
+                    for sort in ["TEMP B-TREE", "Sorter", "OpenEphemeral"] {
+                        assert!(!steps.contains(sort), "{sql}\n{steps}");
+                    }
+                }
+            }
+        }
+
+        let (db, dir) = test_db("adapter-search-plan").await;
+        assert_no_sort(&db).await;
+        publish(&db, &[update(1, "Story", None, &[], &[])], true)
+            .await
+            .unwrap();
+
+        // A database of the same epoch from before the index, with a stamp that
+        // is otherwise current.
+        {
+            let conn = db.lock_write_conn().await.unwrap();
+            conn.execute("DROP INDEX adapter_items_newest", ())
+                .await
+                .unwrap();
+            let stamp = crate::schema_stamp(&conn).await.unwrap().unwrap();
+            conn.execute(format!("PRAGMA user_version = {stamp}"), ())
+                .await
+                .unwrap();
+        }
+        drop(db);
+        let db = VelvetDb::open(dir.0.join("velvet.db")).await.unwrap();
+        assert_no_sort(&db).await;
+        assert_eq!(db.adapter_search("story", None, 9).await.unwrap().len(), 1);
+    }
+
+    /// Exact titles first, then the others; each newest first, then by id.
+    #[tokio::test]
+    async fn a_search_keeps_display_order_across_both_passes() {
+        let (db, _dir) = test_db("adapter-search-order").await;
+        let updates: Vec<_> = [
+            (1, "Story Time", Some("2026-03-01"), "movie"),
+            (2, "Story", Some("2026-01-01"), "series"),
+            (3, "Story", Some("2026-02-01"), "movie"),
+            (4, "A Story", Some("2026-04-01"), "series"),
+            (5, "Story", Some("2026-01-01"), "movie"),
+            // Falls back to when it was indexed, which is now.
+            (6, "Toy Story", None, "movie"),
+            (7, "Other", Some("2026-05-01"), "movie"),
+        ]
+        .into_iter()
+        .map(|(n, title, date_added, kind)| {
+            let mut update = update(n, title, None, &[], &[]);
+            update.item.date_added = date_added.map(str::to_owned);
+            update.item.media_kind = kind.into();
+            update
+        })
+        .collect();
+        publish(&db, &updates, true).await.unwrap();
+
+        for (kind, limit, expected) in [
+            (None, 9, &[3, 2, 5, 6, 4, 1][..]),
+            (None, 3, &[3, 2, 5]),
+            (None, 4, &[3, 2, 5, 6]),
+            (Some("movie"), 9, &[3, 5, 6, 1]),
+        ] {
+            let found = db.adapter_search("story", kind, limit).await.unwrap();
+            let found: Vec<_> = found.into_iter().map(|item| item.item_uid).collect();
+            let expected: Vec<_> = expected.iter().map(|n| format!("item{n}")).collect();
+            assert_eq!(found, expected, "{kind:?}, {limit}");
+        }
     }
 
     #[tokio::test]

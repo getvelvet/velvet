@@ -121,6 +121,9 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// refuse databases written by a newer epoch so downgrades cannot corrupt newer
 /// state. Must stay in `1..=0x7FFF` so `(SCHEMA_EPOCH << 16)` remains a
 /// positive signed 32-bit SQLite `user_version`.
+/// The one exception is an index that every build of the same epoch maintains
+/// correctly: [`migration_rows_present`] can ask for it by name instead, and
+/// going back to an older build stays possible.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
 const SCHEMA_EPOCH: i64 = 0x560B;
@@ -496,16 +499,17 @@ impl VelvetDb {
             })?;
         }
         let supplied = path;
-        let path = &stamp::resolve(supplied);
+        let path = &stamp::resolve(supplied)?;
         stamp::refuse_stray_sidecars(supplied, path)?;
         let mut open_databases = stamp::open_databases().await;
         let shared = open_databases.get(path).await?;
+        // Also when the lease is shared: the link can be newer than that.
+        stamp::refuse_hard_links(path)?;
         let is_shared = shared.is_some();
         let mut from_turso = false;
         let lease = match shared {
             Some(lease) => lease,
             None => {
-                stamp::refuse_hard_links(path)?;
                 // A database from a newer Velvet is refused before SQLite, or
                 // even the lock file, can touch its directory. The check after
                 // connecting stays, for a database that this cannot make sense
@@ -4419,13 +4423,16 @@ async fn read_integer_pragma(conn: &Connection, sql: &str) -> Result<i64> {
     Ok(value)
 }
 
-/// Data-only compatibility fixes must still run even when no DDL changed.
+/// Data-only compatibility fixes must still run even when no DDL changed, and
+/// so must an index that came without a new [`SCHEMA_EPOCH`].
 async fn migration_rows_present(conn: &Connection) -> Result<bool> {
     let row = conn
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM work_id_sequence WHERE singleton = 1)
             AND EXISTS (SELECT 1 FROM search_revision WHERE id = 1)
             AND EXISTS (SELECT 1 FROM brain_kv WHERE key = 'lens.cursor_key')
+            AND EXISTS (SELECT 1 FROM sqlite_schema
+               WHERE type = 'index' AND name = 'adapter_items_newest')
             AND NOT EXISTS (SELECT 1 FROM brain_kv
                WHERE key >= 'segments:v1:introdb:' AND key < 'segments:v1:introdb;')
             AND NOT EXISTS (SELECT 1 FROM brain_kv

@@ -107,11 +107,24 @@ impl Drop for OpenLease {
 
 /// The name SQLite gives the database at `path`. It follows a symlink before
 /// it names the WAL, so everything that looks for a sidecar has to as well.
-pub(crate) fn resolve(path: &Path) -> PathBuf {
-    path.is_symlink()
-        .then(|| std::fs::canonicalize(path).ok())
-        .flatten()
-        .unwrap_or_else(|| path.to_path_buf())
+///
+/// A symlink that leads nowhere is an error, not a new database: its target
+/// can be on a drive that is not mounted, with the latest commits in a WAL
+/// next to the symlink. A name that does not exist at all is fine.
+pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => std::fs::canonicalize(path).with_context(|| {
+            format!(
+                "refusing to open database {}: it is a symlink, and its target cannot be \
+                 reached. Restore the target (is its drive mounted?), or remove the symlink to \
+                 start with a new database",
+                path.display()
+            )
+        }),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
 }
 
 /// Refuse a sidecar that lies next to a symlink instead of the database.
@@ -801,6 +814,53 @@ mod tests {
         }
     }
 
+    /// The target can come back with a drive. Until then, neither a new
+    /// database there nor a lock is created, and the WAL is left alone.
+    #[tokio::test]
+    async fn a_symlink_that_leads_nowhere_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("dangling-symlink");
+        let (real, links) = (dir.0.join("real"), dir.0.join("links"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&links).unwrap();
+        let link = links.join("velvet.db");
+        let wal = crate::append_os_suffix(&link, "-wal");
+        // No such file, no such directory, and a loop.
+        for target in [
+            real.join("velvet.db"),
+            dir.0.join("unmounted/velvet.db"),
+            link.clone(),
+        ] {
+            symlink(&target, &link).unwrap();
+            for has_wal in [false, true] {
+                if has_wal {
+                    std::fs::write(&wal, b"latest commits").unwrap();
+                }
+                let err = VelvetDb::open(&link).await.err().unwrap().to_string();
+                assert!(err.contains("its target cannot be reached"), "{err}");
+                assert!(err.contains(link.to_str().unwrap()), "{err}");
+                let entries = std::fs::read_dir(&links).unwrap().count();
+                assert_eq!(entries, 1 + usize::from(has_wal));
+                assert!(files(&real).is_empty());
+                assert!(!dir.0.join("unmounted").exists());
+            }
+            assert_eq!(std::fs::read(&wal).unwrap(), b"latest commits");
+            std::fs::remove_file(&wal).unwrap();
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        // The same goes for the directory, while one that is there will do.
+        let data = dir.0.join("data");
+        symlink(dir.0.join("unmounted"), &data).unwrap();
+        assert!(VelvetDb::open(data.join("velvet.db")).await.is_err());
+        assert!(!dir.0.join("unmounted").exists());
+        std::fs::remove_file(&data).unwrap();
+        symlink(&real, &data).unwrap();
+        drop(VelvetDb::open(data.join("velvet.db")).await.unwrap());
+        assert!(real.join("velvet.db").is_file());
+    }
+
     /// Each name would get a lock and a WAL of its own, in this process or in
     /// another one.
     #[tokio::test]
@@ -821,7 +881,17 @@ mod tests {
             assert_eq!(files(&dir.0), before);
         }
         std::fs::remove_file(&link).unwrap();
+
+        // A link that appears while the database is open is no better, even
+        // for an open that would share the lease.
+        let first = VelvetDb::open(&path).await.unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        let err = VelvetDb::open(&path).await.err().unwrap().to_string();
+        assert!(err.contains("2 hard links"), "{err}");
+        assert_locked(&path, "a refused open");
+        std::fs::remove_file(&link).unwrap();
         drop(VelvetDb::open(&path).await.unwrap());
+        drop(first);
     }
 
     /// Without the WAL, the header is that of an earlier commit: it could hide
