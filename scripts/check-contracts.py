@@ -499,16 +499,17 @@ def check_goose_freshness() -> None:
     stale = [p for p in ("generated", "goose", "build.rs") if (ranker_dir / p).exists()]
     if stale:
         raise AssertionError(f"Stale Goose ranker artifacts must not coexist with pure-Rust ranker: {stale}")
-    for rel in (
-        "Dockerfile",
-        ".github/workflows/release.yml",
-        "packaging/generate-manifests.py",
-        "docs/legal/THIRD_PARTY_NOTICES.md",
-    ):
-        text = (ROOT / rel).read_text(encoding="utf-8")
-        for gone in ("GOOSE-LICENSE", "velvet-ranker/generated", "velvet-ranker/goose"):
-            if gone in text:
-                raise AssertionError(f"{rel} still references the removed {gone}")
+    # Everything in the checkout but this file, which has to name them.
+    gone = ("GOOSE-LICENSE", "velvet-ranker/generated", "velvet-ranker/goose")
+    grep = subprocess.run(
+        ["git", "grep", "--untracked", "-l", "-F", *(arg for name in gone for arg in ("-e", name)),
+         "--", ".", ":(exclude)scripts/check-contracts.py"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    if grep.returncode not in (0, 1):  # 1: no match
+        raise AssertionError(f"git grep failed: {grep.stderr.strip()}")
+    if grep.stdout:
+        raise AssertionError(f"Still referencing a removed {' or '.join(gone)}: {grep.stdout.split()}")
     print("  [ok] Pure-Rust velvet-ranker has no stale generated Goose C artifacts or references")
 
 
@@ -523,11 +524,16 @@ def _shell_commands(text: str) -> list[list[str]]:
     return commands
 
 
+# Where release jobs build, download or generate files, relative to the directory of the step.
+BUILD_OUTPUTS = ("dist/", "target/", "zig-out/", "out/homebrew/", "out/scoop/")
+
+
 def check_packaged_files_exist() -> None:
     """Files copied from the checkout into the image or a release archive must exist.
 
-    A missing one only fails the release itself. Build outputs are not in the checkout:
-    `dist/` (gitignored or CI-made), absolute, `$`-expanded and working-directory-relative paths.
+    A missing one only fails the release itself. Not in the checkout, and so not checked,
+    are `BUILD_OUTPUTS`, absolute and `$`-expanded paths. Any other path is, so that a
+    copy from a removed directory fails here too.
     """
     sources: list[tuple[str, str]] = []
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -537,21 +543,15 @@ def check_packaged_files_exist() -> None:
         sources += [("Dockerfile", w) for w in words[1:-1] if not w.startswith("--")]
     in_dockerfile = len(sources)
 
-    tracked = set(subprocess.run(
-        ["git", "ls-files"], cwd=ROOT, check=True, capture_output=True, text=True,
-    ).stdout.splitlines())
-    top_level = {path.split("/", 1)[0] for path in tracked}
     for job_name, job in _load_release_yaml()["jobs"].items():
         for step in job.get("steps", []):
-            if "working-directory" in step:
-                continue
+            cwd = step.get("working-directory")
             for words in _shell_commands(step.get("run") or ""):
                 if words[:1] == ["cp"]:
                     sources += [
-                        (f"release.yml job {job_name}", w) for w in words[1:-1]
-                        # A bare name is always a repository file; a path is one when its
-                        # first directory is.
-                        if not w.startswith("-") and ("/" not in w or w.split("/", 1)[0] in top_level)
+                        (f"release.yml job {job_name}", f"{cwd}/{w}" if cwd and not w.startswith(("/", "$")) else w)
+                        for w in words[1:-1]
+                        if not w.startswith(("-", *BUILD_OUTPUTS))
                     ]
     if not in_dockerfile or len(sources) == in_dockerfile:
         raise AssertionError("Found no packaged repository files in Dockerfile or release.yml")
@@ -559,7 +559,7 @@ def check_packaged_files_exist() -> None:
     missing = []
     checked = set()
     for where, src in sources:
-        if "$" in src or src.startswith(("/", "dist/")):
+        if "$" in src or src.startswith(("/", *BUILD_OUTPUTS)):
             continue
         checked.add(src)
         if not any(ROOT.glob(src.rstrip("/"))):

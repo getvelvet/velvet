@@ -9,8 +9,9 @@ use anyhow::{Context, Result, anyhow};
 #[cfg(test)]
 use chrono::TimeZone;
 use chrono::{DateTime, Utc};
+use stamp::{Leased, LeasedConnection};
 use tokio::sync::Mutex;
-use turso::{Builder, Connection, Value as TursoValue};
+use turso::{Connection, Value as TursoValue};
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, ExternalIds, HistoryRemoveResponse,
     HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, TrailerResponse,
@@ -142,15 +143,15 @@ pub struct CommittedRevision((u32, u64));
 
 #[derive(Clone)]
 pub struct VelvetDb {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<LeasedConnection>>,
     /// Database handle retained for file-backed DBs so the bulk connection can
     /// reconnect lazily if a cancelled transaction or failed rollback evicts it.
-    bulk_db: Option<Arc<turso::Database>>,
+    bulk_db: Option<Arc<Leased<turso::Database>>>,
     /// Second connection reserved for long bulk publish transactions (adapter
     /// syncs, local scans, inventory deletes) so foreground reads on `conn`
     /// keep running against the last committed snapshot while a publish is in
     /// flight. `None` for in-memory databases or while evicted.
-    bulk: Arc<Mutex<Option<Connection>>>,
+    bulk: Arc<Mutex<Option<LeasedConnection>>>,
     /// Writer gate acquired BEFORE `conn` or `bulk` by foreground writers and
     /// bulk publishes. Prevents a foreground writer from holding `conn` while
     /// waiting on `busy_timeout`, keeping foreground reads unblocked.
@@ -389,7 +390,7 @@ pub(crate) struct WriteConn(
     /// Always `Some` until dropped.
     Option<(
         tokio::sync::OwnedMutexGuard<()>,
-        tokio::sync::OwnedMutexGuard<Connection>,
+        tokio::sync::OwnedMutexGuard<LeasedConnection>,
     )>,
 );
 
@@ -486,13 +487,16 @@ impl VelvetDb {
             .unwrap_or(false);
         let file_before = works::search::file_id(&filename);
         let is_shared = shared.is_some();
-        let mut db =
-            match shared {
-                Some(db) => db,
-                None => Arc::new(Builder::new_local(&filename).build().await.with_context(
-                    || format!("failed to open Turso database {}", path.display()),
-                )?),
-            };
+        let mut db = match shared {
+            Some(db) => db,
+            None => {
+                let db = Arc::new(Leased::open(&filename).await.with_context(|| {
+                    format!("failed to open Turso database {}", path.display())
+                })?);
+                open_databases.insert(path, &db);
+                db
+            }
+        };
         let mut conn = db
             .connect()
             .context("failed to connect to Turso database")?;
@@ -510,32 +514,27 @@ impl VelvetDb {
             drop(conn);
             drop(db);
             // Copying closes descriptors too (see `stamp`). Only a failed
-            // migration can leave an old database open here.
+            // migration can leave an old database, or its WAL, open here.
             anyhow::ensure!(
                 !open_databases.contains(path),
                 "database {} needs a migration but is still open in this process",
                 path.display()
             );
             snapshot_before_migration(path, stored_epoch)?;
-            db = Arc::new(
-                Builder::new_local(&filename)
-                    .build()
-                    .await
-                    .with_context(|| {
-                        format!("failed to reopen Turso database {}", path.display())
-                    })?,
-            );
+            db =
+                Arc::new(Leased::open(&filename).await.with_context(|| {
+                    format!("failed to reopen Turso database {}", path.display())
+                })?);
+            open_databases.insert(path, &db);
             conn = db
                 .connect()
                 .context("failed to reconnect to Turso database")?;
             configure_conn(&conn).await?;
             conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
         }
-        if !is_shared {
-            open_databases.insert(path, &db)?;
-        }
 
         let file_id = file_before.filter(|&id| works::search::file_id(&filename) == Some(id));
+        let search = works::search::SearchCache::new(&filename, file_id, db.lease());
         let bulk_db = is_file_backed.then_some(db);
         let this = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -543,11 +542,14 @@ impl VelvetDb {
             bulk: Arc::new(Mutex::new(None)),
             write_gate: Arc::new(Mutex::new(())),
             cache: Arc::new(DbCache {
-                search: works::search::SearchCache::new(&filename, file_id),
+                search,
                 ..DbCache::default()
             }),
         };
         this.migrate().await?;
+        if !is_shared {
+            open_databases.record_wal(path);
+        }
         drop(open_databases);
         this.load_caches().await?;
         this.reconcile_works().await?;
@@ -651,7 +653,7 @@ impl VelvetDb {
     /// left behind (a dropped request future can stop between any two
     /// awaits): an open transaction is rolled back, and a COMMIT whose cache
     /// publish never ran makes the caches reload from disk.
-    pub(crate) async fn lock_conn(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
+    pub(crate) async fn lock_conn(&self) -> Result<tokio::sync::MutexGuard<'_, LeasedConnection>> {
         let conn = self.conn.lock().await;
         self.recover_if_abandoned(&conn).await?;
         Ok(conn)
@@ -5039,7 +5041,7 @@ async fn run_write_tx<T>(
     }
 }
 
-async fn connect_bulk(db: &turso::Database) -> Result<Connection> {
+async fn connect_bulk(db: &Leased<turso::Database>) -> Result<LeasedConnection> {
     let bulk = db
         .connect()
         .context("failed to connect bulk Turso connection")?;
@@ -5055,7 +5057,7 @@ async fn connect_bulk(db: &turso::Database) -> Result<Connection> {
 /// so the write lock is released promptly and nobody reuses a dirty connection.
 struct BulkTxGuard(
     Option<(
-        tokio::sync::OwnedMutexGuard<Option<Connection>>,
+        tokio::sync::OwnedMutexGuard<Option<LeasedConnection>>,
         tokio::sync::OwnedMutexGuard<()>,
     )>,
 );
@@ -5256,6 +5258,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    use turso::Builder;
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 

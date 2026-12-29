@@ -9,6 +9,7 @@ use turso::{Connection, core};
 use super::recall_index::RecallIndex;
 use super::text::{TitleForm, query_terms, strip_article};
 use super::*;
+use crate::stamp::{Leased, OpenLease};
 
 /// Turso does not expose SQLite's `PRAGMA data_version`. A transactional
 /// revision makes the cache coherent even when another handle (or an older
@@ -97,10 +98,10 @@ pub(crate) fn file_id(path: &str) -> Option<(u64, u64)> {
     }
 }
 
-struct WalReader(Mutex<Arc<core::Connection>>);
+struct WalReader(Leased<Mutex<Arc<core::Connection>>>);
 
 impl WalReader {
-    fn open(path: &str, expected: (u64, u64)) -> Option<Self> {
+    fn open(path: &str, expected: (u64, u64), lease: &Arc<OpenLease>) -> Option<Self> {
         // Core and the async SDK share Turso's inode-keyed Database registry.
         // The extra connection pins the same committed WAL view without SQL.
         // Only use it for a verified regular file, never for memory or MVCC.
@@ -114,7 +115,8 @@ impl WalReader {
         {
             return None;
         }
-        Some(Self(Mutex::new(database.connect().ok()?)))
+        let conn = Mutex::new(database.connect().ok()?);
+        Some(Self(Leased::new(conn, Arc::clone(lease))))
     }
 
     fn position(&self) -> Option<WalPosition> {
@@ -138,23 +140,23 @@ struct Published {
 #[derive(Default)]
 pub(crate) struct SearchCache {
     published: RwLock<Option<Published>>,
-    file: Option<(String, (u64, u64))>,
+    file: Option<(String, (u64, u64), Arc<OpenLease>)>,
     reader: OnceLock<Option<WalReader>>,
 }
 
 impl SearchCache {
-    pub(crate) fn new(path: &str, file: Option<(u64, u64)>) -> Self {
+    pub(crate) fn new(path: &str, file: Option<(u64, u64)>, lease: Arc<OpenLease>) -> Self {
         Self {
-            file: file.map(|id| (path.to_owned(), id)),
+            file: file.map(|id| (path.to_owned(), id, lease)),
             ..Self::default()
         }
     }
 
     fn init_reader(&self) {
         self.reader.get_or_init(|| {
-            let (path, id) = self.file.as_ref()?;
+            let (path, id, lease) = self.file.as_ref()?;
             (file_id(path) == Some(*id))
-                .then(|| WalReader::open(path, *id))
+                .then(|| WalReader::open(path, *id, lease))
                 .flatten()
         });
     }
