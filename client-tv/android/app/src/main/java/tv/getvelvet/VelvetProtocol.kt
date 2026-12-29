@@ -731,6 +731,42 @@ enum class PlaybackAction(val wire: String) {
     }
 }
 
+/**
+ * What a `device_list` frame says about this TV; the defaults mean it is not listed.
+ * [justRegistered] is the state Brain resets a row to when a new socket takes it over, and that no
+ * `device_state` report has touched since.
+ */
+data class OwnDeviceRow(
+    val effectiveDolbyVision: Boolean? = null,
+    val roomRev: Long = 0L,
+    val justRegistered: Boolean = false,
+)
+
+/**
+ * Recognizes when one socket's own `register_device` took effect, so `device_list` rows describe
+ * this TV's current profile rather than a previous session's.
+ *
+ * Brain sends no reply to `register_device`, and frames sent before it was processed can still
+ * arrive afterwards. Two facts about Brain identify it: the first list on every socket is the
+ * connect snapshot, always older than the registration; and taking over a row clears its reported
+ * state and advances `room_rev`, then broadcasts it before reading this socket's next frame.
+ */
+internal class RegistrationWatch {
+    private var snapshotRoomRev: Long? = null
+    private var registered = false
+
+    /** Feeds the next `device_list` row in arrival order; true once this socket is registered. */
+    fun observe(row: OwnDeviceRow): Boolean {
+        val snapshot = snapshotRoomRev
+        if (snapshot == null) {
+            snapshotRoomRev = row.roomRev
+        } else if (row.justRegistered && row.roomRev != snapshot) {
+            registered = true
+        }
+        return registered
+    }
+}
+
 /** The subset of `velvet_proto::RemoteEvent` a TV acts on. */
 sealed interface RemoteCommand {
     /** Device controls normally address the room. Honor an explicit viewer fence if present. */
@@ -837,13 +873,22 @@ sealed interface RemoteCommand {
          * Extracts the Brain's effective `supports_dolby_vision` flag for [deviceId] from a
          * `device_list` frame, completely independent of [DeviceAudience] viewer state.
          */
-        fun parseEffectiveDolbyVision(json: String, deviceId: String): Boolean? {
+        fun parseEffectiveDolbyVision(json: String, deviceId: String): Boolean? =
+            parseOwnDeviceRow(json, deviceId)?.effectiveDolbyVision
+
+        /** This TV's row in a `device_list` frame, or null for any other frame. */
+        fun parseOwnDeviceRow(json: String, deviceId: String): OwnDeviceRow? {
             val o = parseObject(json) ?: return null
             if (o.str("type") != "device_list") return null
             val device = o.optJSONArray("devices")?.objects()?.firstOrNull { it.str("device_id") == deviceId }
-                ?: return null
-            val profile = device.optJSONObject("profile") ?: return null
-            return DeviceProfiles.parseEffectiveDolbyVision(profile, deviceId)
+                ?: return OwnDeviceRow()
+            return OwnDeviceRow(
+                effectiveDolbyVision = device.optJSONObject("profile")
+                    ?.let { DeviceProfiles.parseEffectiveDolbyVision(it, deviceId) },
+                roomRev = device.optLong("room_rev", 0L),
+                justRegistered = device.optBoolean("online", false) &&
+                    device.isNull("screen") && device.isNull("now_playing") && device.isNull("telemetry"),
+            )
         }
 
         /** Returns null for other devices' commands and for events a TV only ever sends. */

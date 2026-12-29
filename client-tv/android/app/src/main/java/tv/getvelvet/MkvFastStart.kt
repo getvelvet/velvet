@@ -649,6 +649,10 @@ internal class BoundedDtsMatroskaExtractor(
         private var firstClusterTimecode = C.TIME_UNSET
         private var latestClusterTimecode = C.TIME_UNSET
 
+        // Media3 keeps the current track's BlockAddIDType private, so mirror it.
+        private var blockAddIdType = 0L
+        private var hasTruncatedDoviRecord = false
+
         fun isWaitingForDts(): Boolean =
             (0 until dtsTracks.size()).any { dtsTracks.valueAt(it).waitingForDtsAnalysis }
 
@@ -670,6 +674,10 @@ internal class BoundedDtsMatroskaExtractor(
 
         override fun startMasterElement(id: Int, contentPosition: Long, contentSize: Long) {
             super.startMasterElement(id, contentPosition, contentSize)
+            if (id == ID_TRACK_ENTRY) {
+                blockAddIdType = 0L
+                hasTruncatedDoviRecord = false
+            }
             if (id == ID_CLUSTER && firstClusterPosition == C.INDEX_UNSET.toLong()) {
                 firstClusterPosition = contentPosition
             }
@@ -679,11 +687,26 @@ internal class BoundedDtsMatroskaExtractor(
             super.integerElement(id, value)
             when (id) {
                 ID_TIMECODE_SCALE -> timecodeScaleNs = value
+                ID_BLOCK_ADD_ID_TYPE -> blockAddIdType = value
                 ID_CLUSTER_TIMECODE -> {
                     if (firstClusterTimecode == C.TIME_UNSET) firstClusterTimecode = value
                     latestClusterTimecode = value
                 }
             }
+        }
+
+        /**
+         * `DolbyVisionConfig.parse` reads four bytes unconditionally, so storing a shorter
+         * `dvcC`/`dvvC` would abort extraction of the whole file. Skip it instead.
+         */
+        override fun handleBlockAddIDExtraData(track: Track, input: ExtractorInput, contentSize: Int) {
+            val isDoviRecord = blockAddIdType == BLOCK_ADD_ID_TYPE_DVCC || blockAddIdType == BLOCK_ADD_ID_TYPE_DVVC
+            if (isDoviRecord && contentSize < MIN_DOVI_RECORD_BYTES) {
+                hasTruncatedDoviRecord = true
+                input.skipFully(contentSize)
+                return
+            }
+            super.handleBlockAddIDExtraData(track, input, contentSize)
         }
 
         override fun endMasterElement(id: Int) {
@@ -707,6 +730,16 @@ internal class BoundedDtsMatroskaExtractor(
                 }
             }
             super.endMasterElement(id)
+            if (track != null && hasTruncatedDoviRecord && track.dolbyVisionConfigBytes == null) {
+                // The file says Dolby Vision but not which profile, so an HEVC base layer cannot be
+                // assumed: keep the DV MIME type, which is unsupported whenever DV is off.
+                track.format?.takeIf { MimeTypes.isVideo(it.sampleMimeType) }?.let {
+                    track.format = it.buildUpon()
+                        .setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION)
+                        .setCodecs(null)
+                        .build()
+                }
+            }
             if (track == null || !track.waitingForDtsAnalysis) return
             if (track.codecId == CODEC_ID_DTS_EXPRESS) {
                 // Media3 declares this as core DTS too, but its samples have no core to find.
@@ -735,6 +768,10 @@ internal class BoundedDtsMatroskaExtractor(
         private const val ID_CLUSTER = 0x1F43B675
         private const val ID_CLUSTER_TIMECODE = 0xE7
         private const val ID_TRACK_ENTRY = 0xAE
+        private const val ID_BLOCK_ADD_ID_TYPE = 0x41E7
+        private const val BLOCK_ADD_ID_TYPE_DVCC = 0x64766343L
+        private const val BLOCK_ADD_ID_TYPE_DVVC = 0x64767643L
+        private const val MIN_DOVI_RECORD_BYTES = 4
         private const val CODEC_ID_DTS_EXPRESS = "A_DTS/EXPRESS"
         private val SUPPRESSED_DOVI_BYTES = ByteArray(4)
 

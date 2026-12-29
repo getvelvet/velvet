@@ -339,7 +339,13 @@ class VelvetPlaybackController(
     private var audioCodecInitAtMs = 0L
     private var trackOverrideWrites = 0
     @Volatile private var allowDolbyVision = supportsDolbyVision
-    private var itemPreparedAllowDolbyVision = supportsDolbyVision
+
+    /**
+     * [allowDolbyVision] as of the current item's prepare. The renderer, codec selector and
+     * extractors read this on the playback and loader threads, so a policy change never reaches
+     * an item already playing.
+     */
+    @Volatile private var itemPreparedAllowDolbyVision = supportsDolbyVision
     private var videoUnsupportedReportedForItem = false
 
     /** Where a boxed trailer sits; null while the video is fullscreen. */
@@ -623,7 +629,7 @@ class VelvetPlaybackController(
                 if (videoCodecInitAtMs == 0L) {
                     videoCodecInitAtMs = SystemClock.elapsedRealtime()
                 }
-                Log.i(TAG, "Video decoder initialized: $decoderName allowDolbyVision=$allowDolbyVision")
+                Log.i(TAG, "Video decoder initialized: $decoderName allowDolbyVision=$itemPreparedAllowDolbyVision")
             }
         }
 
@@ -903,9 +909,8 @@ class VelvetPlaybackController(
     internal val currentAllowDolbyVision: Boolean get() = allowDolbyVision
 
     /**
-     * Updates the effective Dolby Vision playback policy. Applies immediately to idle/prewarmed
-     * players on the next [prepare] without tearing down the player, and takes effect at the next
-     * source boundary if a feature is currently playing.
+     * Updates the effective Dolby Vision playback policy for the next [prepare], without tearing
+     * down the player. The current item keeps the policy it was prepared with.
      */
     fun setSupportsDolbyVision(supported: Boolean) {
         allowDolbyVision = supported
@@ -2446,7 +2451,7 @@ class VelvetPlaybackController(
                         enableDecoderFallback = enableDecoderFallback,
                         eventHandler = eventHandler,
                         eventListener = eventListener,
-                        allowDolbyVision = { allowDolbyVision },
+                        allowDolbyVision = { itemPreparedAllowDolbyVision },
                     ),
                 )
             }
@@ -2521,7 +2526,7 @@ class VelvetPlaybackController(
                 arrayOf<Extractor>(
                     FastStartMatroskaExtractor(
                         subtitleParserFactory = subtitleParserFactory,
-                        allowDolbyVision = { allowDolbyVision },
+                        allowDolbyVision = { itemPreparedAllowDolbyVision },
                     ) { durUs, firstClusterOff ->
                         mkvIgnition.createDeferredSeekMap(durUs, firstClusterOff)
                     },
@@ -2529,7 +2534,7 @@ class VelvetPlaybackController(
             } else {
                 BoundedDtsMatroskaExtractor.createDefaultExtractors(
                     subtitleParserFactory = subtitleParserFactory,
-                    allowDolbyVision = { allowDolbyVision },
+                    allowDolbyVision = { itemPreparedAllowDolbyVision },
                 )
             }
         }
@@ -2606,7 +2611,7 @@ class VelvetPlaybackController(
     private fun handleUnsupportedVideoTrack() {
         val failedSession = session
         val errorCodeName = "ERROR_CODE_VIDEO_UNSUPPORTED"
-        Log.w(TAG, "No supported video track (allowDolbyVision=$allowDolbyVision); triggering fallback")
+        Log.w(TAG, "No supported video track (allowDolbyVision=$itemPreparedAllowDolbyVision); triggering fallback")
         telemetry.onError("Unsupported video format")
         logMediaState("playback_error", "error_code" to errorCodeName)
         // Use 3003 (3xxx range) so MainActivity routes through SourceRollback.Reason.DECODE and

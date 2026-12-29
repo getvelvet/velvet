@@ -1818,6 +1818,47 @@ mod tests {
         }
     }
 
+    /// Android's `RegistrationWatch` depends on this to ignore a stale profile: there is no
+    /// other acknowledgement of `register_device`.
+    #[tokio::test]
+    async fn a_takeover_follows_the_connect_snapshot_with_a_cleared_row_at_a_new_revision() {
+        let hub = RemoteHub::default();
+        let row = |frame: String| {
+            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(frame["type"], "device_list");
+            frame["devices"][0].clone()
+        };
+        let mut profile = DeviceProfile::fire_tv_aftdct31("tv-1");
+        profile.supports_dolby_vision = true;
+        let (old, _old_rx) = hub.connect().unwrap();
+        assert!(hub.register_device(old, profile.clone()));
+        hub.handle_event(
+            old,
+            RemoteEvent::DeviceState {
+                device_id: "tv-1".into(),
+                device_name: "Living Room".into(),
+                screen: "home".into(),
+                now_playing: None,
+                telemetry: Some(velvet_proto::DeviceTelemetry::default()),
+            },
+        );
+
+        let (new, mut rx) = hub.connect().unwrap();
+        profile.supports_dolby_vision = false;
+        assert!(hub.register_device_with_mode(new, profile, DeviceReplaceMode::ReplaceAny));
+
+        let snapshot = row(rx.try_recv().unwrap());
+        assert_eq!(snapshot["screen"], "home");
+        assert_eq!(snapshot["profile"]["supports_dolby_vision"], true);
+        let takeover = row(rx.try_recv().unwrap());
+        assert_eq!(takeover["online"], true);
+        for cleared in ["screen", "now_playing", "telemetry"] {
+            assert!(takeover[cleared].is_null(), "{cleared}");
+        }
+        assert_ne!(takeover["room_rev"], snapshot["room_rev"]);
+        assert_eq!(takeover["profile"]["supports_dolby_vision"], false);
+    }
+
     #[tokio::test]
     async fn device_disconnect_broadcasts_offline_device_list() {
         let hub = RemoteHub::default();

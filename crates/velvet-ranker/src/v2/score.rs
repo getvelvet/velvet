@@ -36,6 +36,9 @@ impl Picture {
             // cannot distinguish MEL from FEL, so preserve the named layer.
             r.hdr = if hdr != 0 {
                 hdr
+            } else if matches!((profile, t.dv_bl_compat), (8, Some(1)) | (7, Some(6))) {
+                // The record itself proves an HDR10 base layer.
+                DV_HDR10
             } else if r.hdr & DV != 0 {
                 r.hdr
             } else {

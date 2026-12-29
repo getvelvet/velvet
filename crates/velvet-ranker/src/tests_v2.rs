@@ -2230,3 +2230,49 @@ fn dv_disabled_keeps_hybrid_hdr10_parity_and_rejects_profile_5_contradictions() 
     );
     assert_eq!(partial_result.veto, VETO_DV_EL_UNSUPPORTED);
 }
+
+#[test]
+fn verified_hdr10_base_layer_plays_without_dolby_vision_or_a_release_tag() {
+    let no_dv = DeviceCaps {
+        supports_dolby_vision: false,
+        supports_hdr10: true,
+        ..fire_tv()
+    };
+    let scored = |dv_profile, dv_bl_compat| {
+        let truth = with_truth(ContainerTruth {
+            hdr: None,
+            dv_profile: Some(dv_profile),
+            dv_bl_compat,
+            dv_has_el: dv_profile == 7,
+            ..mkv_truth()
+        });
+        score(
+            "Film.2024.2160p.WEB-DL.HEVC.DDP5.1",
+            &no_dv,
+            &movie(),
+            &truth,
+        )
+    };
+
+    for (profile, compat) in [(8, 1), (7, 6)] {
+        let s = scored(profile, Some(compat));
+        assert_eq!((s.veto, hdr_fit(s)), (0, 5), "P{profile} compat {compat}");
+        assert_eq!(Why(s.why).hdr_class(), 5, "P{profile} compat {compat}");
+    }
+    // No HDR10 base layer: Profile 5 whatever it claims, SDR/HLG bases, and unverified ones.
+    for (profile, compat) in [
+        (5, Some(0)),
+        (5, Some(1)),
+        (5, None),
+        (8, Some(2)),
+        (8, Some(4)),
+        (8, None),
+        (7, None),
+    ] {
+        assert_eq!(
+            scored(profile, compat).veto,
+            VETO_DV_EL_UNSUPPORTED,
+            "P{profile} compat {compat:?}"
+        );
+    }
+}

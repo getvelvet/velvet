@@ -534,8 +534,8 @@ class VelvetBrainClient(
         controlPost("/api/v1/devices/register", profile.toJson(), token, publish = false) { result ->
             result.onSuccess { body ->
                 // HTTP /register may return a stale online base while a previous socket lingers on
-                // Brain (lib.rs short-circuit), so only narrow true -> false here; WS device_list
-                // is authoritative for widening false -> true.
+                // Brain (lib.rs short-circuit), so only narrow true -> false here; device_list
+                // widens false -> true once this TV's socket is registered (RegistrationWatch).
                 val effectiveDv = runCatching {
                     DeviceProfiles.parseEffectiveDolbyVision(JSONObject(body), profile.deviceId)
                 }.getOrNull()
@@ -2102,6 +2102,7 @@ class VelvetBrainClient(
                 // Reader-thread only. Adjacent device_list and Play frames can both arrive
                 // before the main thread has even started the authoritative roster read.
                 private var announced: RemoteCommand.DeviceAudience? = null
+                private val registration = RegistrationWatch()
 
                 private fun onMain(webSocket: WebSocket, block: () -> Unit) {
                     main.post { if (expected == epoch && socket === webSocket) block() }
@@ -2121,9 +2122,14 @@ class VelvetBrainClient(
 
                 // Parsed on OkHttp's reader thread; only the dispatch hops to main.
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    val effectiveDv = RemoteCommand.parseEffectiveDolbyVision(text, profile.deviceId)
-                    if (effectiveDv != null) {
-                        onMain(webSocket) { applyEffectiveDolbyVision(effectiveDv) }
+                    RemoteCommand.parseOwnDeviceRow(text, profile.deviceId)?.let { row ->
+                        val registered = registration.observe(row)
+                        val effectiveDv = row.effectiveDolbyVision ?: return@let
+                        // Until this socket is registered, the row can still be a lingering old
+                        // socket's profile, so it may turn Dolby Vision off but not on.
+                        if (registered || !effectiveDv) {
+                            onMain(webSocket) { applyEffectiveDolbyVision(effectiveDv) }
+                        }
                     }
                     val receivedFor = viewer
                     val command = RemoteCommand.parse(text, profile.deviceId) ?: return

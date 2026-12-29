@@ -5,8 +5,8 @@ package tv.getvelvet
 import android.content.Context
 import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaFormat
-import android.os.Build
 import android.os.Handler
+import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.CodecSpecificDataUtil
@@ -16,6 +16,7 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation.DISCARD_REASON_WORKAROUN
 import androidx.media3.exoplayer.DecoderReuseEvaluation.REUSE_RESULT_NO
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.FormatHolder
+import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -96,12 +97,27 @@ internal object DolbyVisionCompat {
     ): Boolean = suppressedMkvDoviConfig(codecId, doviBytes, allowDolbyVision) != null
 
     /**
+     * True for a Matroska/WebM track that is still `video/dolby-vision` while DV is disallowed.
+     *
+     * Extraction already turned every MKV track with a verified compatible base layer into
+     * `video/hevc` ([suppressedMkvDoviConfig]), so what is left has no base layer, an unknown
+     * compatibility ID or an unreadable record. The profile alone must not send it to HEVC, here
+     * or through Media3's own Profile 8 fallback (`MediaCodecUtil.getAlternativeCodecMimeType`).
+     */
+    fun isResidualMatroskaDolbyVision(format: Format, allowDolbyVision: Boolean): Boolean =
+        !allowDolbyVision &&
+            format.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION &&
+            MimeTypes.isMatroska(format.containerMimeType)
+
+    /**
      * Rewrites non-MKV (MP4/HLS) Dolby Vision Profile 7/8 tracks to `video/hevc` when DV decoding
      * is disallowed, preserving CSD and color metadata. Profile 5 and other profiles stay untouched
-     * so P5 fails cleanly instead of producing broken colors.
+     * so P5 fails cleanly instead of producing broken colors, and so do Matroska tracks
+     * ([isResidualMatroskaDolbyVision]).
      */
     fun rewriteFormatForBaseLayer(format: Format, allowDolbyVision: Boolean): Format {
         if (allowDolbyVision || format.sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION) return format
+        if (isResidualMatroskaDolbyVision(format, allowDolbyVision)) return format
         if (!isProfile7Or8(format)) return format
         val baseCodecs = runCatching {
             NalUnitUtil.getH265BaseLayerCodecsString(format.initializationData)
@@ -151,21 +167,40 @@ internal class VelvetVideoCodecSelector(
 
 /**
  * Stock [MediaCodecVideoRenderer] with three targeted guards for Dolby Vision fallback:
- * 1. Rewrites non-MKV DV P7/P8 formats to `video/hevc` when [allowDolbyVision] is false.
- * 2. Avoids leaking Dolby Vision `MediaFormat.KEY_PROFILE` onto non-DV fallback decoders
+ * 1. When [allowDolbyVision] is false, rewrites non-MKV DV P7/P8 formats to `video/hevc` and
+ *    refuses MKV tracks extraction left as DV. [VelvetVideoCodecSelector] sees only a MIME type,
+ *    so the container check has to live here.
+ * 2. Avoids leaking Dolby Vision `MediaFormat.KEY_PROFILE` onto base-layer HEVC/AVC/AV1 decoders
  *    (Media3 1.9.5 checks `format.sampleMimeType` instead of `codecMimeType`, and
- *    `MediaFormat.removeKey()` does not exist before API 29).
+ *    `MediaFormat.removeKey()` does not exist before API 29). Vendor DV decoders under aliases
+ *    such as `video/hevcdv` still need the profile.
  * 3. Refuses to reuse a `video/dolby-vision` codec after [allowDolbyVision] flips to false.
  */
 internal open class VelvetVideoRenderer(
     builder: Builder,
     private val allowDolbyVision: () -> Boolean,
 ) : MediaCodecVideoRenderer(builder) {
-    override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int =
-        super.supportsFormat(
+    override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int {
+        val allowDv = allowDolbyVision()
+        if (DolbyVisionCompat.isResidualMatroskaDolbyVision(format, allowDv)) {
+            return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
+        }
+        return super.supportsFormat(
             mediaCodecSelector,
-            DolbyVisionCompat.rewriteFormatForBaseLayer(format, allowDolbyVision()),
+            DolbyVisionCompat.rewriteFormatForBaseLayer(format, allowDv),
         )
+    }
+
+    override fun getDecoderInfos(
+        mediaCodecSelector: MediaCodecSelector,
+        format: Format,
+        requiresSecureDecoder: Boolean,
+    ): List<MediaCodecInfo> =
+        if (DolbyVisionCompat.isResidualMatroskaDolbyVision(format, allowDolbyVision())) {
+            emptyList()
+        } else {
+            super.getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder)
+        }
 
     override fun onInputFormatChanged(formatHolder: FormatHolder): DecoderReuseEvaluation? {
         formatHolder.format = formatHolder.format?.let {
@@ -184,7 +219,7 @@ internal open class VelvetVideoRenderer(
     ): MediaFormat {
         val sanitizedFormat = if (
             MimeTypes.VIDEO_DOLBY_VISION == format.sampleMimeType &&
-            MimeTypes.VIDEO_DOLBY_VISION != codecMimeType
+            codecMimeType in BASE_LAYER_MIME_TYPES
         ) {
             format.buildUpon().setSampleMimeType(codecMimeType).build()
         } else {
@@ -218,6 +253,9 @@ internal open class VelvetVideoRenderer(
     }
 
     companion object {
+        private val BASE_LAYER_MIME_TYPES =
+            setOf(MimeTypes.VIDEO_H265, MimeTypes.VIDEO_H264, MimeTypes.VIDEO_AV1)
+
         fun create(
             context: Context,
             codecAdapterFactory: MediaCodecAdapter.Factory,
@@ -237,9 +275,6 @@ internal open class VelvetVideoRenderer(
                 .setEventHandler(eventHandler)
                 .setEventListener(eventListener)
                 .setMaxDroppedFramesToNotify(DefaultRenderersFactory.MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                builder.experimentalSetEnableMediaCodecBufferDecodeOnlyFlag(true)
-            }
             return VelvetVideoRenderer(builder, allowDolbyVision)
         }
     }

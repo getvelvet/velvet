@@ -16,6 +16,7 @@ import androidx.media3.common.TrackGroup
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
@@ -42,7 +43,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -159,24 +160,7 @@ class DolbyVisionFallbackTest {
         val p5Mkv = buildHevcMkv(doviRecord(profile = 5, level = 6, rpu = true, el = false, bl = true, compatId = 0))
         val plainMkv = buildHevcMkv(doviBytes = null)
 
-        val factories: List<(allowDv: Boolean) -> Extractor> = listOf(
-            { allowDv ->
-                BoundedDtsMatroskaExtractor(
-                    SubtitleParser.Factory.UNSUPPORTED,
-                    allowDolbyVision = { allowDv },
-                )
-            },
-            { allowDv ->
-                FastStartMatroskaExtractor(
-                    SubtitleParser.Factory.UNSUPPORTED,
-                    allowDolbyVision = { allowDv },
-                ) { durUs, firstClusterOff ->
-                    DeferredCuesSeekMap(durUs, firstClusterOff)
-                }
-            },
-        )
-
-        for (create in factories) {
+        for (create in matroskaExtractors) {
             // DV off: P8.1 and P7 come out as native HEVC; P5 stays video/dolby-vision.
             val p81Off = extractVideoFormat(create(false), p81Mkv)
             assertEquals(MimeTypes.VIDEO_H265, p81Off.sampleMimeType)
@@ -199,7 +183,103 @@ class DolbyVisionFallbackTest {
         }
     }
 
+    @Test
+    fun truncatedDoviRecordNeverAbortsExtractionOrPassesAsHevc() {
+        registerAftmmVideoDecoders()
+        val renderer = TestableVelvetVideoRenderer(context) { false }
+        val selector = VelvetVideoCodecSelector(MediaCodecSelector.DEFAULT) { false }
+
+        for (create in matroskaExtractors) {
+            for (mappingType in listOf(DVCC, DVVC)) {
+                for (size in 0..3) {
+                    val case = "type=${mappingType.toString(16)} size=$size"
+                    val record = doviRecord(profile = 8, level = 6, rpu = true, el = false, bl = true, compatId = 1)
+                    val mkv = buildHevcMkv(record.copyOf(size), mappingType, withAudio = true)
+                    for (allowDv in listOf(false, true)) {
+                        val formats = extractFormats(create(allowDv), mkv)
+                        assertEquals(
+                            case,
+                            listOf(MimeTypes.VIDEO_DOLBY_VISION, MimeTypes.AUDIO_AC3),
+                            formats.map { it.sampleMimeType },
+                        )
+                        assertTrue(case, formats[0].initializationData.isNotEmpty())
+                    }
+                    val video = extractVideoFormat(create(false), mkv)
+                    assertEquals(
+                        case,
+                        C.FORMAT_UNSUPPORTED_SUBTYPE,
+                        RendererCapabilities.getFormatSupport(renderer.checkSupportsFormat(selector, video)),
+                    )
+                }
+            }
+        }
+    }
+
     // ---- Media3 API 25 decoder selection & KEY_PROFILE sanitization -----------------------
+
+    @Test
+    fun matroskaDvWithoutVerifiedBaseLayerIsUnsupportedNotRewrittenToHevc() {
+        registerAftmmVideoDecoders()
+        val renderer = TestableVelvetVideoRenderer(context) { false }
+        val selector = VelvetVideoCodecSelector(MediaCodecSelector.DEFAULT) { false }
+        fun support(format: Format) =
+            RendererCapabilities.getFormatSupport(renderer.checkSupportsFormat(selector, format))
+
+        val unverified = mapOf(
+            "P8 without a base layer" to
+                doviRecord(profile = 8, level = 6, rpu = true, el = false, bl = false, compatId = 1),
+            "P8 with unknown compat 0" to
+                doviRecord(profile = 8, level = 6, rpu = true, el = false, bl = true, compatId = 0),
+            "P8 with unknown compat 3" to
+                doviRecord(profile = 8, level = 6, rpu = true, el = false, bl = true, compatId = 3),
+            "P7 without a base layer" to
+                doviRecord(profile = 7, level = 6, rpu = true, el = true, bl = false, compatId = 6),
+            "P7 with unknown compat 1" to
+                doviRecord(profile = 7, level = 6, rpu = true, el = true, bl = true, compatId = 1),
+        )
+        for (create in matroskaExtractors) {
+            for ((case, record) in unverified) {
+                val mkv = extractVideoFormat(create(false), buildHevcMkv(record))
+                assertEquals(case, MimeTypes.VIDEO_DOLBY_VISION, mkv.sampleMimeType)
+                for (container in listOf(MimeTypes.VIDEO_MATROSKA, MimeTypes.VIDEO_WEBM)) {
+                    val format = mkv.buildUpon().setContainerMimeType(container).build()
+                    assertSame(case, format, DolbyVisionCompat.rewriteFormatForBaseLayer(format, allowDolbyVision = false))
+                    assertEquals(case, C.FORMAT_UNSUPPORTED_SUBTYPE, support(format))
+                    assertTrue(case, renderer.decodersFor(selector, format).isEmpty())
+                }
+                // Other containers have no extraction seam and still rely on the profile rewrite.
+                val mp4 = mkv.buildUpon().setContainerMimeType(MimeTypes.VIDEO_MP4).build()
+                assertEquals(case, C.FORMAT_HANDLED, support(mp4))
+            }
+            // A verified base layer leaves the extractor as HEVC and stays playable.
+            val p81 = doviRecord(profile = 8, level = 6, rpu = true, el = false, bl = true, compatId = 1)
+            assertEquals(C.FORMAT_HANDLED, support(extractVideoFormat(create(false), buildHevcMkv(p81))))
+        }
+    }
+
+    @Test
+    fun keyProfileIsStrippedForBaseLayerDecodersButKeptForVendorDvAliases() {
+        val renderer = TestableVelvetVideoRenderer(context) { true }
+        val p8 = Format.Builder()
+            .setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION)
+            .setCodecs("dvhe.08.06")
+            .setWidth(3840)
+            .setHeight(2160)
+            .build()
+
+        for (mime in listOf(MimeTypes.VIDEO_H265, MimeTypes.VIDEO_H264, MimeTypes.VIDEO_AV1)) {
+            assertFalse(mime, renderer.buildMediaFormat(p8, mime).containsKey(MediaFormat.KEY_PROFILE))
+        }
+        for (mime in listOf(MimeTypes.VIDEO_DOLBY_VISION, "video/hevcdv", "video/dv_hevc")) {
+            val mediaFormat = renderer.buildMediaFormat(p8, mime)
+            assertEquals(mime, mediaFormat.getString(MediaFormat.KEY_MIME))
+            assertEquals(
+                mime,
+                CodecProfileLevel.DolbyVisionProfileDvheSt,
+                mediaFormat.getInteger(MediaFormat.KEY_PROFILE),
+            )
+        }
+    }
 
     @Test
     fun api25RendererSelectsMtkHevcWithoutDvKeyProfileWhenDvDisallowed() {
@@ -305,6 +385,75 @@ class DolbyVisionFallbackTest {
         assertFalse(VelvetPlaybackController.hasOnlyUnsupportedVideoTracks(audioOnly))
     }
 
+    // ---- Per-item policy snapshot ---------------------------------------------------------
+
+    @Test
+    fun preparedItemKeepsItsDolbyVisionPolicyUntilTheNextPrepare() {
+        registerAftmmVideoDecoders()
+        val controller = VelvetPlaybackController(
+            context = context,
+            brainUrl = { "http://127.0.0.1:1" },
+            audioOutput = AudioOutput.STEREO_PCM,
+            videoSurface = android.view.SurfaceView(context),
+            videoFrame = androidx.media3.ui.AspectRatioFrameLayout(context),
+            subtitles = VelvetSubtitleView(context),
+            listener = object : VelvetPlaybackController.Listener {
+                override fun onPlaybackChanged() = Unit
+                override fun onMediaClosing(
+                    session: VelvetPlaybackController.Session,
+                    positionSecs: Double,
+                    durationSecs: Double,
+                    ended: Boolean,
+                    firstFrameRendered: Boolean,
+                ) = Unit
+                override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) = Unit
+                override fun onTrailerFinished() = Unit
+            },
+            supportsDolbyVision = true,
+        )
+        fun play() = assertTrue(
+            controller.playMedia(
+                VelvetPlaybackController.Session("http://127.0.0.1:1/film.mkv", "Film", "", context = null),
+                startPositionSecs = 0.0,
+            ),
+        )
+        val p5 = Format.Builder()
+            .setContainerMimeType(MimeTypes.VIDEO_MATROSKA)
+            .setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION)
+            .setCodecs("dvhe.05.06")
+            .setWidth(3840)
+            .setHeight(2160)
+            .build()
+
+        /** Whether the live player's own video renderer takes a Profile 5 MKV track. */
+        fun activeItemDecodesDolbyVision(): Boolean {
+            val player = VelvetPlaybackController::class.java.getDeclaredField("player")
+                .apply { isAccessible = true }
+                .get(controller) as ExoPlayer
+            val video = (0 until player.rendererCount)
+                .first { player.getRendererType(it) == C.TRACK_TYPE_VIDEO }
+                .let { player.getRenderer(it) }
+            return RendererCapabilities.getFormatSupport(video.capabilities.supportsFormat(p5)) == C.FORMAT_HANDLED
+        }
+
+        try {
+            play()
+            assertTrue(activeItemDecodesDolbyVision())
+            assertNotEquals(SeamlessBinge.Blocker.VIDEO_POLICY_CHANGED, controller.adoptionBlocker())
+
+            controller.setSupportsDolbyVision(false)
+            assertFalse(controller.currentAllowDolbyVision)
+            assertTrue("A mid-playback flip must not reach the active item", activeItemDecodesDolbyVision())
+            assertEquals(SeamlessBinge.Blocker.VIDEO_POLICY_CHANGED, controller.adoptionBlocker())
+
+            play()
+            assertFalse("The next prepare uses the new policy", activeItemDecodesDolbyVision())
+            assertNotEquals(SeamlessBinge.Blocker.VIDEO_POLICY_CHANGED, controller.adoptionBlocker())
+        } finally {
+            controller.shutdown()
+        }
+    }
+
     // ---- Effective profile parsing & Brain -> TV sync -------------------------------------
 
     @Test
@@ -342,46 +491,8 @@ class DolbyVisionFallbackTest {
 
     @Test
     fun brainClientAppliesHttpNarrowingAndLiveDeviceListWithoutPoisoningBaseProfile() {
-        val identity = TestBrainIdentity()
-        val sockets = CopyOnWriteArrayList<WebSocket>()
-        val registerPayloads = CopyOnWriteArrayList<JSONObject>()
-        var registerDvReply = false
-        val server = MockWebServer()
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                val path = request.requestUrl?.encodedPath.orEmpty()
-                return when {
-                    path == "/api/v1/identity/challenge" ->
-                        identity.challenge(request.body.readUtf8(), requireAuth = false)
-                    path == "/api/v1/devices/register" -> {
-                        val raw = request.body.readUtf8()
-                        registerPayloads += JSONObject(raw)
-                        MockResponse().setBody(
-                            JSONObject(raw).put("supports_dolby_vision", registerDvReply).toString(),
-                        )
-                    }
-                    path == "/api/v1/profiles" ->
-                        MockResponse().setResponseCode(404)
-                    path == "/api/v1/home" ->
-                        MockResponse().setBody("""{"brain_name":"B","rails":[]}""")
-                    path == "/api/v1/pairing" ->
-                        MockResponse().setBody("""{"pair_code":"123456","remote_url":"http://x"}""")
-                    path == "/ws/remote" -> MockResponse().withWebSocketUpgrade(
-                        object : WebSocketListener() {
-                            override fun onOpen(webSocket: WebSocket, response: Response) {
-                                sockets += webSocket
-                            }
-
-                            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                                webSocket.close(1000, null)
-                            }
-                        },
-                    )
-                    else -> MockResponse().setResponseCode(404)
-                }
-            }
-        }
-        server.start()
+        val brain = FakeBrain(registerDvReply = false)
+        val server = brain.server
 
         val observedDv = CopyOnWriteArrayList<Boolean?>()
         val wsOpen = AtomicInteger(0)
@@ -429,22 +540,12 @@ class DolbyVisionFallbackTest {
             client.start(server.url("/").toString().trimEnd('/'))
             await { wsOpen.get() == 1 && observedDv.contains(false) }
             assertEquals(listOf<Boolean?>(false), observedDv.toList())
-            assertTrue("Base profile registered to Brain must stay hardware truth", registerPayloads.first().getBoolean("supports_dolby_vision"))
+            assertTrue("Base profile registered to Brain must stay hardware truth", brain.registerPayloads.first().getBoolean("supports_dolby_vision"))
 
             // Repeated device_list with supports_dolby_vision=false is deduplicated (no extra callback).
-            fun deviceListJson(dv: Boolean): String = JSONObject()
-                .put("type", "device_list")
-                .put(
-                    "devices",
-                    org.json.JSONArray().put(
-                        JSONObject()
-                            .put("device_id", "tv-sync")
-                            .put("profile", JSONObject().put("device_id", "tv-sync").put("supports_dolby_vision", dv)),
-                    ),
-                )
-                .toString()
-
-            sockets.first().send(deviceListJson(false))
+            val socket = brain.sockets.first()
+            socket.send(deviceList("tv-sync", dv = false, roomRev = 4, online = false))
+            socket.send(deviceList("tv-sync", dv = false, roomRev = 5))
             repeat(5) {
                 shadowOf(Looper.getMainLooper()).idle()
                 Thread.sleep(15)
@@ -452,7 +553,7 @@ class DolbyVisionFallbackTest {
             assertEquals(listOf<Boolean?>(false), observedDv.toList())
 
             // Live device_list widening back to true applies immediately (even with legacy viewer).
-            sockets.first().send(deviceListJson(true))
+            socket.send(deviceList("tv-sync", dv = true, roomRev = 6, screen = "home"))
             await { observedDv.size == 2 }
             assertEquals(listOf<Boolean?>(false, true), observedDv.toList())
 
@@ -462,7 +563,7 @@ class DolbyVisionFallbackTest {
                 start()
             }
             try {
-                registerDvReply = true // HTTP register true must not emit spurious change when switching
+                brain.registerDvReply = true // HTTP register true must not emit spurious change when switching
                 client.start(second.url("/").toString().trimEnd('/'))
                 await { observedDv.size >= 3 && observedDv[2] == null }
                 assertEquals(null, observedDv[2])
@@ -471,9 +572,107 @@ class DolbyVisionFallbackTest {
             }
         } finally {
             client.shutdown()
-            sockets.forEach { it.close(1000, null) }
-            runCatching { server.shutdown() }
+            brain.close()
         }
+    }
+
+    @Test
+    fun staleDeviceListBeforeRegistrationCannotReenableDolbyVisionOnAftmm() {
+        // Brain still holds the pre-upgrade profile (DV on) of a lingering old socket.
+        val brain = FakeBrain(registerDvReply = true)
+        brain.onSocketOpen = { it.send(deviceList("tv-aftmm", dv = true, roomRev = 7, screen = "home")) }
+        val profile = DeviceProfiles.resolve(
+            model = "AFTMM",
+            device = "mantis",
+            deviceId = "tv-aftmm",
+            probe = { CodecSupport(hevc = true, av1 = false, dolbyVision = true, hdr10 = true) },
+        )
+        assertFalse(profile.supportsDolbyVision)
+
+        val events = CopyOnWriteArrayList<Any?>()
+        val client = VelvetBrainClient(
+            context.cacheDir,
+            context.filesDir,
+            profile,
+            object : VelvetBrainClient.Listener {
+                override fun onHome(json: String, home: JSONObject, cached: Boolean) = Unit
+                override fun onStatus(status: VelvetBrainClient.Status) = Unit
+                override fun onPairing(info: JSONObject) = Unit
+                override fun onEffectiveDolbyVision(supported: Boolean?) {
+                    events += supported
+                }
+                override fun onRemoteCommand(command: RemoteCommand) {
+                    if (command is RemoteCommand.WrestlingPrefs) events += command
+                }
+                override fun onRemoteConnected() = Unit
+            },
+        )
+
+        fun awaitEvents(vararg expected: Any?) {
+            val deadline = System.currentTimeMillis() + 15_000
+            while (events.size < expected.size && System.currentTimeMillis() < deadline) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(20)
+            }
+            assertEquals(expected.toList(), events.toList())
+        }
+
+        try {
+            client.start(brain.server.url("/").toString().trimEnd('/'))
+            val deadline = System.currentTimeMillis() + 15_000
+            while (brain.socketRegistrations.get() == 0 && System.currentTimeMillis() < deadline) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(20)
+            }
+            assertEquals(1, brain.socketRegistrations.get())
+            val socket = brain.sockets.single()
+
+            // Broadcasts Brain queued before it processed the registration: another TV's update,
+            // then the old socket changing screens. The wrestling frame marks the end of them.
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 7, screen = "home"))
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 8, screen = "detail"))
+            socket.send("""{"type":"wrestling_prefs","enabled":true,"rev":1}""")
+            val fence = RemoteCommand.WrestlingPrefs(enabled = true, rev = 1L)
+            awaitEvents(fence)
+
+            // The registration's own broadcast, then an explicit Brain override for this TV.
+            socket.send(deviceList("tv-aftmm", dv = false, roomRev = 9))
+            awaitEvents(fence, false)
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 10, screen = "home"))
+            awaitEvents(fence, false, true)
+        } finally {
+            client.shutdown()
+            brain.close()
+        }
+    }
+
+    @Test
+    fun registrationWatchAcceptsOnlyThisSocketsTakeover() {
+        val fresh = OwnDeviceRow(roomRev = 5, justRegistered = true)
+
+        // The connect snapshot never counts, even for a TV that has not reported a state yet,
+        // and neither does the same revision repeated by another TV's update.
+        RegistrationWatch().run {
+            assertFalse(observe(fresh))
+            assertFalse(observe(fresh))
+            assertTrue(observe(fresh.copy(roomRev = 6)))
+            assertTrue("Later rows stay trusted", observe(OwnDeviceRow(roomRev = 7)))
+        }
+        // A TV the Brain has never seen is absent from the snapshot.
+        RegistrationWatch().run {
+            assertFalse(observe(OwnDeviceRow()))
+            assertTrue(observe(OwnDeviceRow(roomRev = 1, justRegistered = true)))
+        }
+        // Only an online row without any reported state is a takeover.
+        val rows = listOf(
+            deviceList("tv", dv = true, roomRev = 2, online = false),
+            deviceList("tv", dv = true, roomRev = 2, screen = "home"),
+        )
+        for (row in rows) {
+            assertFalse(RemoteCommand.parseOwnDeviceRow(row, "tv")!!.justRegistered)
+        }
+        val takeover = RemoteCommand.parseOwnDeviceRow(deviceList("tv", dv = true, roomRev = 2), "tv")
+        assertEquals(OwnDeviceRow(effectiveDolbyVision = true, roomRev = 2, justRegistered = true), takeover)
     }
 
     @Test
@@ -501,6 +700,98 @@ class DolbyVisionFallbackTest {
     }
 
     // ---- Helpers --------------------------------------------------------------------------
+
+    /** The standard and fast-start Matroska extractors, each given a fixed DV policy. */
+    private val matroskaExtractors: List<(allowDv: Boolean) -> Extractor> = listOf(
+        { allowDv ->
+            BoundedDtsMatroskaExtractor(
+                SubtitleParser.Factory.UNSUPPORTED,
+                allowDolbyVision = { allowDv },
+            )
+        },
+        { allowDv ->
+            FastStartMatroskaExtractor(
+                SubtitleParser.Factory.UNSUPPORTED,
+                allowDolbyVision = { allowDv },
+            ) { durUs, firstClusterOff ->
+                DeferredCuesSeekMap(durUs, firstClusterOff)
+            }
+        },
+    )
+
+    /** A `device_list` frame as Brain serializes it: `now_playing` null, absent `screen` omitted. */
+    private fun deviceList(
+        deviceId: String,
+        dv: Boolean,
+        roomRev: Long,
+        online: Boolean = true,
+        screen: String? = null,
+    ): String {
+        val row = JSONObject()
+            .put("device_id", deviceId)
+            .put("online", online)
+            .put("now_playing", JSONObject.NULL)
+            .put("room_rev", roomRev)
+            .put("profile", JSONObject().put("device_id", deviceId).put("supports_dolby_vision", dv))
+        if (screen != null) row.put("screen", screen)
+        return JSONObject().put("type", "device_list").put("devices", org.json.JSONArray().put(row)).toString()
+    }
+
+    /** The endpoints a TV needs to reach `/ws/remote`; tests script the socket's frames. */
+    private class FakeBrain(@Volatile var registerDvReply: Boolean) {
+        private val identity = TestBrainIdentity()
+        val sockets = CopyOnWriteArrayList<WebSocket>()
+        val registerPayloads = CopyOnWriteArrayList<JSONObject>()
+        val socketRegistrations = AtomicInteger(0)
+
+        @Volatile var onSocketOpen: (WebSocket) -> Unit = {}
+
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    when (request.requestUrl?.encodedPath.orEmpty()) {
+                        "/api/v1/identity/challenge" ->
+                            identity.challenge(request.body.readUtf8(), requireAuth = false)
+                        "/api/v1/devices/register" -> {
+                            val raw = request.body.readUtf8()
+                            registerPayloads += JSONObject(raw)
+                            MockResponse().setBody(
+                                JSONObject(raw).put("supports_dolby_vision", registerDvReply).toString(),
+                            )
+                        }
+                        "/api/v1/home" -> MockResponse().setBody("""{"brain_name":"B","rails":[]}""")
+                        "/api/v1/pairing" ->
+                            MockResponse().setBody("""{"pair_code":"123456","remote_url":"http://x"}""")
+                        "/ws/remote" -> MockResponse().withWebSocketUpgrade(socketListener)
+                        else -> MockResponse().setResponseCode(404)
+                    }
+            }
+        }
+
+        private val socketListener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                sockets += webSocket
+                onSocketOpen(webSocket)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (JSONObject(text).optString("type") == "register_device") socketRegistrations.incrementAndGet()
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+        }
+
+        init {
+            server.start()
+        }
+
+        fun close() {
+            sockets.forEach { it.close(1000, null) }
+            runCatching { server.shutdown() }
+        }
+    }
 
     private fun registerAftmmVideoDecoders() {
         fun addVideoDecoder(name: String, mime: String, profileLevels: List<CodecProfileLevel>) {
@@ -561,6 +852,9 @@ class DolbyVisionFallbackTest {
         fun checkSupportsFormat(selector: MediaCodecSelector, format: Format): Int =
             supportsFormat(selector, format)
 
+        fun decodersFor(selector: MediaCodecSelector, format: Format): List<MediaCodecInfo> =
+            getDecoderInfos(selector, format, /* requiresSecureDecoder = */ false)
+
         fun buildMediaFormat(format: Format, codecMimeType: String): MediaFormat =
             getMediaFormat(
                 format,
@@ -600,8 +894,15 @@ class DolbyVisionFallbackTest {
         return out
     }
 
-    /** Minimal valid Matroska segment with one HEVC video track and optional `dvcC` mapping. */
-    private fun buildHevcMkv(doviBytes: ByteArray?): ByteArray {
+    /**
+     * Minimal valid Matroska segment with one HEVC video track, an optional `dvcC`/`dvvC` mapping
+     * and, with [withAudio], a second AC-3 track.
+     */
+    private fun buildHevcMkv(
+        doviBytes: ByteArray?,
+        mappingType: Long = DVCC,
+        withAudio: Boolean = false,
+    ): ByteArray {
         val ebmlHeader = elem(
             byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte()),
             elem(byteArrayOf(0x42, 0x82.toByte()), "matroska".toByteArray()),
@@ -619,7 +920,7 @@ class DolbyVisionFallbackTest {
         val blockAdditions = if (doviBytes != null) {
             elem(
                 byteArrayOf(0x41, 0xE4.toByte()), // BlockAdditionMapping
-                elem(byteArrayOf(0x41, 0xE7.toByte()), uintBytes(0x64766343L)) + // dvcC
+                elem(byteArrayOf(0x41, 0xE7.toByte()), uintBytes(mappingType)) +
                     elem(byteArrayOf(0x41, 0xED.toByte()), doviBytes),
             )
         } else {
@@ -634,7 +935,17 @@ class DolbyVisionFallbackTest {
                 video +
                 blockAdditions,
         )
-        val tracks = elem(byteArrayOf(0x16, 0x54, 0xAE.toByte(), 0x6B), trackEntry)
+        val audioEntry = if (withAudio) {
+            elem(
+                byteArrayOf(0xAE.toByte()),
+                elem(byteArrayOf(0xD7.toByte()), uintBytes(2)) +
+                    elem(byteArrayOf(0x83.toByte()), uintBytes(2)) + // audio
+                    elem(byteArrayOf(0x86.toByte()), "A_AC3".toByteArray()),
+            )
+        } else {
+            ByteArray(0)
+        }
+        val tracks = elem(byteArrayOf(0x16, 0x54, 0xAE.toByte(), 0x6B), trackEntry + audioEntry)
         val simpleBlock = elem(
             byteArrayOf(0xA3.toByte()),
             byteArrayOf(0x81.toByte(), 0x00, 0x00, 0x80.toByte(), 0x00, 0x00, 0x00, 0x01, 0x26),
@@ -663,13 +974,18 @@ class DolbyVisionFallbackTest {
         return header + arrayEntry
     }
 
-    private fun extractVideoFormat(extractor: Extractor, mkvBytes: ByteArray): Format {
-        var captured: Format? = null
+    private fun extractVideoFormat(extractor: Extractor, mkvBytes: ByteArray): Format =
+        extractFormats(extractor, mkvBytes).single { MimeTypes.isVideo(it.sampleMimeType) }
+
+    /** Every track format, read until the extractor declares its tracks complete. */
+    private fun extractFormats(extractor: Extractor, mkvBytes: ByteArray): List<Format> {
+        val formats = LinkedHashMap<Int, Format>()
+        var tracksEnded = false
         extractor.init(
             object : ExtractorOutput {
                 override fun track(id: Int, type: Int): TrackOutput = object : TrackOutput {
                     override fun format(format: Format) {
-                        if (type == C.TRACK_TYPE_VIDEO) captured = format
+                        formats[id] = format
                     }
 
                     override fun sampleData(
@@ -692,7 +1008,10 @@ class DolbyVisionFallbackTest {
                     ) = Unit
                 }
 
-                override fun endTracks() = Unit
+                override fun endTracks() {
+                    tracksEnded = true
+                }
+
                 override fun seekMap(seekMap: SeekMap) = Unit
             },
         )
@@ -709,12 +1028,12 @@ class DolbyVisionFallbackTest {
         val realInput = DefaultExtractorInput(byteReader, 0L, mkvBytes.size.toLong())
         val posHolder = PositionHolder()
         var steps = 0
-        while (captured == null && steps++ < 64) {
+        while (!tracksEnded && steps++ < 64) {
             val res = extractor.read(realInput, posHolder)
             if (res == Extractor.RESULT_END_OF_INPUT) break
         }
-        assertNotNull("Expected extracted video format", captured)
-        return captured!!
+        assertTrue("Extractor never declared its tracks", tracksEnded)
+        return formats.values.toList()
     }
 
     private fun ebmlVintSize(len: Int): ByteArray = when {
@@ -736,5 +1055,10 @@ class DolbyVisionFallbackTest {
             }
         }
         return out.toByteArray()
+    }
+
+    private companion object {
+        const val DVCC = 0x64766343L
+        const val DVVC = 0x64767643L
     }
 }
