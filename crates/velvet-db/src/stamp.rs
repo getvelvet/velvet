@@ -125,8 +125,10 @@ pub(crate) async fn open_databases() -> MutexGuard<'static, OpenDatabases> {
 
 /// The main file and the WAL that opening `path` would open, without doing so.
 fn files_at(path: &Path) -> (Option<FileId>, Option<FileId>) {
-    let id = |path: &Path| file_id(&path.to_string_lossy());
-    (id(path), id(&crate::append_os_suffix(path, "-wal")))
+    (
+        file_id(path),
+        file_id(crate::append_os_suffix(path, "-wal")),
+    )
 }
 
 impl OpenDatabase {
@@ -317,6 +319,7 @@ fn signed(bytes: &[u8], at: usize) -> i64 {
 mod tests {
     use std::os::fd::AsRawFd;
     use std::process::{Command, Stdio};
+    use std::task::Poll;
 
     use super::*;
     use crate::VelvetDb;
@@ -408,6 +411,36 @@ mod tests {
         assert_eq!(stamp >> 16, crate::SCHEMA_EPOCH);
     }
 
+    /// A probe goes by the path as it is, not by a lossy copy that names no
+    /// file. The engine cannot open such a path, so an open refuses it.
+    #[tokio::test]
+    async fn a_path_that_is_not_utf8_keeps_the_locks() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = TempDir::new("non-utf8");
+        let real = dir.0.join("real");
+        let path = real.join("velvet.db");
+        let wal = crate::append_os_suffix(&path, "-wal");
+        let _first = VelvetDb::open(&path).await.unwrap();
+
+        let link = dir.0.join(std::ffi::OsStr::from_bytes(b"alias-\xff"));
+        // Apple file systems refuse the name, which leaves only the open to test.
+        let linked = std::os::unix::fs::symlink(&real, &link);
+        assert_eq!(linked.is_ok(), cfg!(not(target_vendor = "apple")));
+        let alias = link.join("velvet.db");
+        assert_eq!(open_databases().await.contains(&alias), linked.is_ok());
+
+        assert_eq!(open_databases().await.user_version(&alias), None);
+        assert!(is_locked(&path), "database unlocked by a probe");
+        assert!(is_locked(&wal), "WAL unlocked by a probe");
+        let err = VelvetDb::open(&alias).await.err().unwrap();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+        assert!(is_locked(&path), "database unlocked by an open");
+        assert!(is_locked(&wal), "WAL unlocked by an open");
+        let lossy = dir.0.join("alias-\u{fffd}");
+        assert!(!lossy.exists(), "a refused open created a directory");
+    }
+
     /// A closed `VelvetDb` does not mean closed files: whatever still uses
     /// the engine's database needs its locks.
     #[tokio::test]
@@ -444,17 +477,19 @@ mod tests {
         assert!(is_locked(&crate::append_os_suffix(&path, "-wal")));
     }
 
-    /// A connection that takes a while to close, after saying that it began.
+    /// A connection that says when it begins to close, and then waits for
+    /// permission, or for a failed test to drop the sender.
     struct SlowClose {
         connection: Option<turso::Connection>,
         began: Option<tokio::sync::oneshot::Sender<()>>,
+        may_close: std::sync::mpsc::Receiver<()>,
         lease_ended: watch::Receiver<bool>,
     }
 
     impl Drop for SlowClose {
         fn drop(&mut self) {
             let _ = self.began.take().unwrap().send(());
-            std::thread::sleep(Duration::from_millis(100));
+            let _ = self.may_close.recv();
             drop(self.connection.take());
             assert!(!*self.lease_ended.borrow(), "lease ended before the close");
         }
@@ -468,23 +503,42 @@ mod tests {
         let path = dir.0.join("velvet.db");
         let db = VelvetDb::open(&path).await.unwrap();
         let (began, closing) = tokio::sync::oneshot::channel();
-        let last = {
+        let (allow_close, may_close) = std::sync::mpsc::channel();
+        let (last, lease) = {
             let conn = db.conn.lock().await;
             let slow = SlowClose {
                 connection: Some(turso::Connection::clone(&conn)),
                 began: Some(began),
+                may_close,
                 lease_ended: conn.lease().0.subscribe(),
             };
-            Leased::new(slow, conn.lease())
+            let lease = Arc::downgrade(&conn.lease());
+            (Leased::new(slow, conn.lease()), lease)
         };
         drop(db);
         let closer = tokio::task::spawn_blocking(move || drop(last));
         closing.await.unwrap();
         assert!(open_databases().await.contains(&path));
-        let _reopened = VelvetDb::open(&path).await.unwrap();
+
+        // An open that waits for the lease has a receiver of its own. Being
+        // pending is not enough: another test may hold the process-wide lock.
+        let receivers = || lease.upgrade().unwrap().0.receiver_count();
+        let before = receivers();
+        let mut reopen = std::pin::pin!(VelvetDb::open(&path));
+        std::future::poll_fn(|cx| {
+            assert!(reopen.as_mut().poll(cx).is_pending(), "did not wait");
+            if receivers() > before {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        allow_close.send(()).unwrap();
+        let _reopened = reopen.await.unwrap();
+        closer.await.unwrap();
         assert!(is_locked(&path));
         assert!(is_locked(&crate::append_os_suffix(&path, "-wal")));
-        closer.await.unwrap();
     }
 
     /// Reopening races with the end of every kind of connection: the shared

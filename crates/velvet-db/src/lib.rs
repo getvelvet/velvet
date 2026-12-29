@@ -468,6 +468,10 @@ impl HousekeepingReport {
 impl VelvetDb {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        // The engine takes a `str`. A lossy one would name another file.
+        let filename = path
+            .to_str()
+            .with_context(|| format!("database path {} is not valid UTF-8", path.display()))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("failed to create database directory {}", parent.display())
@@ -481,16 +485,15 @@ impl VelvetDb {
         if let Some(stamp) = open_databases.user_version(path) {
             check_schema_epoch(stamp, Some(path))?;
         }
-        let filename = path.to_string_lossy();
         let existed_nonempty = std::fs::metadata(path)
             .map(|m| m.len() > 0)
             .unwrap_or(false);
-        let file_before = works::search::file_id(&filename);
+        let file_before = works::search::file_id(path);
         let is_shared = shared.is_some();
         let mut db = match shared {
             Some(db) => db,
             None => {
-                let db = Arc::new(Leased::open(&filename).await.with_context(|| {
+                let db = Arc::new(Leased::open(filename).await.with_context(|| {
                     format!("failed to open Turso database {}", path.display())
                 })?);
                 open_databases.insert(path, &db);
@@ -507,7 +510,7 @@ impl VelvetDb {
 
         let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
         let stored_epoch = check_schema_epoch(stamp, Some(path))?;
-        let is_file_backed = works::search::file_id(&filename).is_some();
+        let is_file_backed = works::search::file_id(path).is_some();
         if is_file_backed && existed_nonempty && stored_epoch < SCHEMA_EPOCH {
             // Release all Turso handles before copying so the main file and WAL
             // are quiescent and readable on every OS (including Windows).
@@ -522,7 +525,7 @@ impl VelvetDb {
             );
             snapshot_before_migration(path, stored_epoch)?;
             db =
-                Arc::new(Leased::open(&filename).await.with_context(|| {
+                Arc::new(Leased::open(filename).await.with_context(|| {
                     format!("failed to reopen Turso database {}", path.display())
                 })?);
             open_databases.insert(path, &db);
@@ -533,8 +536,8 @@ impl VelvetDb {
             conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
         }
 
-        let file_id = file_before.filter(|&id| works::search::file_id(&filename) == Some(id));
-        let search = works::search::SearchCache::new(&filename, file_id, db.lease());
+        let file_id = file_before.filter(|&id| works::search::file_id(path) == Some(id));
+        let search = works::search::SearchCache::new(filename, file_id, db.lease());
         let bulk_db = is_file_backed.then_some(db);
         let this = Self {
             conn: Arc::new(Mutex::new(conn)),
