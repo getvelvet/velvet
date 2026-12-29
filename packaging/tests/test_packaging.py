@@ -524,7 +524,7 @@ class TestMachoAbiStep(unittest.TestCase):
             return subprocess.run(["bash", "-c", step["run"]], cwd=root, env=env, capture_output=True, text=True)
 
     def test_accepts_system_libraries_at_or_below_the_ceiling(self) -> None:
-        for minos in ("11.0", "10.15"):
+        for minos in ("11.0", "11.0.0", "10.15", "10.15.7"):
             with self.subTest(minos):
                 res = self._run(minos=minos)
                 self.assertEqual(res.returncode, 0, msg=res.stderr)
@@ -537,8 +537,8 @@ class TestMachoAbiStep(unittest.TestCase):
             for lib in ("/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "/usr/local/lib/libz.dylib", "@rpath/libfoo.dylib", "/usr/lib/../local/lib/libz.dylib")
         ]
         cases += [({"dylibs": ()}, "system dylibs only"), ({"extra": rpath}, "LC_RPATH")]
-        cases += [({"minos": v}, "newer than 11.0") for v in ("11.1", "12.0", "26.0")]
-        cases += [({"minos": "n/a"}, "invalid macOS version")]
+        cases += [({"minos": v}, "newer than 11.0") for v in ("11.0.1", "11.1", "12.0", "26.0")]
+        cases += [({"minos": v}, "invalid macOS version") for v in ("n/a", "11.", "11.0.x", "11.0.0.1")]
         for kwargs, message in cases:
             with self.subTest(**kwargs):
                 res = self._run(**kwargs)

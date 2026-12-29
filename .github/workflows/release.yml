@@ -801,10 +801,10 @@ jobs:
           import posixpath, re, subprocess, sys
 
           def version(raw):
-              m = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", raw)
+              m = re.fullmatch(r"([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?", raw)
               if not m:
                   sys.exit(f"::error::invalid macOS version {raw!r}")
-              return int(m[1]), int(m[2])
+              return tuple(int(part or 0) for part in m.groups())
 
           def otool(flag, binary):
               return subprocess.run(["otool", flag, binary], capture_output=True, text=True, check=True).stdout
@@ -900,17 +900,19 @@ jobs:
           kc="$work/velvet-signing.keychain-db"
 
           # The search list belongs to the Mac's owner: put it back exactly, whatever happens below.
-          # Only a keychain under this runner's own temp directory is ours to drop from it.
+          # Only a keychain directly in one of this runner's own macsign.* directories is ours to drop.
+          is_signing_keychain() {
+            [[ "$1" == "$temp_root/macsign."* && "${1#"$temp_root/macsign."}" =~ ^[^/]+/velvet-signing\.keychain-db$ ]]
+          }
           orig_out="$(security list-keychains -d user)" \
             || { echo "::error::could not read the keychain search list"; rm -rf "$work"; exit 1; }
           orig_kcs=()
           while IFS= read -r l; do
             l="${l#"${l%%[![:space:]]*}"}"
             l="${l//\"/}"
-            case "$l" in
-              "" | "$temp_root"/macsign.*/velvet-signing.keychain-db) ;;
-              *) orig_kcs+=("$l") ;;
-            esac
+            if [[ -n "$l" ]] && ! is_signing_keychain "$l"; then
+              orig_kcs+=("$l")
+            fi
           done <<<"$orig_out"
 
           keychain_touched=false
@@ -1234,6 +1236,9 @@ jobs:
           set -euo pipefail
           rc=0
           temp_root="$(cd "$RUNNER_TEMP" && pwd -P)"
+          is_signing_keychain() {
+            [[ "$1" == "$temp_root/macsign."* && "${1#"$temp_root/macsign."}" =~ ^[^/]+/velvet-signing\.keychain-db$ ]]
+          }
           active=""
           if [[ -f "$temp_root/macsign-active-keychain" ]]; then
             active="$(cat "$temp_root/macsign-active-keychain")"
@@ -1244,11 +1249,11 @@ jobs:
             while IFS= read -r l; do
               l="${l#"${l%%[![:space:]]*}"}"
               l="${l//\"/}"
-              case "$l" in
-                "") ;;
-                "$temp_root"/macsign.*/velvet-signing.keychain-db) stale+=("$l") ;;
-                *) keep+=("$l") ;;
-              esac
+              if is_signing_keychain "$l"; then
+                stale+=("$l")
+              elif [[ -n "$l" ]]; then
+                keep+=("$l")
+              fi
             done <<<"$list_out"
           else
             echo "::error::could not read the keychain search list"
@@ -1257,11 +1262,15 @@ jobs:
           if (( ${#stale[@]} > 0 && ${#keep[@]} > 0 )); then
             security list-keychains -d user -s "${keep[@]}" \
               || { echo "::error::could not restore the keychain search list: ${keep[*]}"; rc=1; }
+          elif (( ${#stale[@]} > 0 )); then
+            # Still delete the leftovers below, but the owner has to repair the list.
+            echo "::error::the keychain search list has only leftover signing keychains, so there is nothing to restore; add the owner's keychains back by hand"
+            rc=1
           fi
           # The active keychain may exist without being listed.
-          case "$active" in
-            "$temp_root"/macsign.*/velvet-signing.keychain-db) stale+=("$active") ;;
-          esac
+          if is_signing_keychain "$active"; then
+            stale+=("$active")
+          fi
           if (( ${#stale[@]} > 0 )); then
             for kc in "${stale[@]}"; do
               if [[ -e "$kc" ]]; then

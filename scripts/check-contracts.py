@@ -988,8 +988,9 @@ def check_macos_signing_contract() -> None:
         if re.search(r"<\(\s*security\b", line):
             raise AssertionError(f"sign-macos must not read `security` through process substitution, which hides its exit status: {line!r}")
         # A looser pattern could drop or delete one of the owner's keychains.
-        if "velvet-signing.keychain-db" in line and not line.startswith(
-            ('kc="$work/velvet-signing.keychain-db"', '"$temp_root"/macsign.*/velvet-signing.keychain-db)', '"" | "$temp_root"/macsign.*/velvet-signing.keychain-db)')
+        if re.search(r"velvet-signing\\?\.keychain-db", line) and line not in (
+            'kc="$work/velvet-signing.keychain-db"',
+            r'''[[ "$1" == "$temp_root/macsign."* && "${1#"$temp_root/macsign."}" =~ ^[^/]+/velvet-signing\.keychain-db$ ]]''',
         ):
             raise AssertionError(f"sign-macos may only match signing keychains under the runner's temp directory: {line!r}")
     # macOS bash 3.2 skips the EXIT trap when a cancelled run signals it, unless INT and TERM exit.
