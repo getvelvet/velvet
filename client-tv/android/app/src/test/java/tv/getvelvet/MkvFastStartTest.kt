@@ -247,7 +247,13 @@ class MkvFastStartTest {
             .setTargetBufferBytes(tinyByteCap)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
-        val ctrl = IgnitionLoadControl(base, initialPlaybackUs = 42_000L, minRecoveryBufferUs = 5_000_000L)
+        val recoveryByteCap = 4 * tinyByteCap
+        val ctrl = IgnitionLoadControl(
+            base,
+            initialPlaybackUs = 42_000L,
+            minRecoveryBufferUs = 5_000_000L,
+            maxRecoveryBufferBytes = recoveryByteCap,
+        )
         ctrl.onPrepared(PlayerId.UNSET)
         ctrl.onFirstFrameRendered()
 
@@ -289,6 +295,20 @@ class MkvFastStartTest {
         assertTrue("IgnitionLoadControl overrides byte cap below recovery floor (1s)", ctrl.shouldContinueLoading(params(1_000_000L)))
         assertTrue("IgnitionLoadControl overrides byte cap below recovery floor (4.5s)", ctrl.shouldContinueLoading(params(4_500_000L)))
         assertFalse("IgnitionLoadControl still enforces byte cap above recovery floor (6s)", ctrl.shouldContinueLoading(params(6_000_000L)))
+
+        // An empty selected track reports 0 buffered forever, so the override itself has a hard cap.
+        while (allocator.totalBytesAllocated < recoveryByteCap) {
+            assertTrue("Below the recovery cap", ctrl.shouldContinueLoading(params(0L)))
+            allocs += allocator.allocate()
+        }
+        assertFalse("The recovery cap holds at 0s buffered", ctrl.shouldContinueLoading(params(0L)))
+        assertFalse("The recovery cap holds at 4.5s buffered", ctrl.shouldContinueLoading(params(4_500_000L)))
+        assertTrue("A stream stopped by the recovery cap still leaves the rebuffer", ctrl.shouldStartPlayback(params(1_000_000L)))
+        val maxUhdBluRayBytes = 128_000_000L / 8 * IgnitionLoadControl.MIN_RECOVERY_BUFFER_US / 1_000_000L
+        assertTrue(
+            "The default cap must fit the recovery floor at the UHD Blu-ray peak bitrate",
+            IgnitionLoadControl.MAX_RECOVERY_BUFFER_BYTES >= maxUhdBluRayBytes,
+        )
 
         ctrl.onPrepared(PlayerId.UNSET)
         assertFalse("Re-preparing restores the byte cap", ctrl.shouldContinueLoading(params(0L)))

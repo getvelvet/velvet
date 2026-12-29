@@ -14,6 +14,7 @@ import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
@@ -27,6 +28,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorInput
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorOutput
@@ -38,6 +40,7 @@ import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.test.utils.FakeAudioRenderer
 import androidx.media3.test.utils.FakeClock
+import androidx.media3.test.utils.FakeVideoRenderer
 import androidx.media3.test.utils.robolectric.RobolectricUtil
 import androidx.media3.test.utils.robolectric.ShadowMediaCodecConfig
 import androidx.media3.test.utils.robolectric.TestPlayerRunHelper
@@ -59,6 +62,7 @@ import org.robolectric.shadows.ShadowMediaCodecList
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Regression tests for getvelvet/velvet#109:
@@ -110,6 +114,14 @@ class MkvDtsHdDetectionTest {
             pos += toRead
             return toRead
         }
+    }
+
+    private class CountingDataSource(
+        private val source: DataSource,
+        private val bytesRead: AtomicLong,
+    ) : DataSource by source {
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            source.read(buffer, offset, length).also { if (it > 0) bytesRead.addAndGet(it.toLong()) }
     }
 
     private class CapturingExtractorOutput : ExtractorOutput {
@@ -206,7 +218,12 @@ class MkvDtsHdDetectionTest {
         return out
     }
 
-    private class TestTrack(val number: Int, val codecId: String, val channels: Int = 0) {
+    private class TestTrack(
+        val number: Int,
+        val codecId: String,
+        val channels: Int = 0,
+        val language: String = "eng",
+    ) {
         val isAudio get() = channels > 0
     }
 
@@ -234,7 +251,7 @@ class MkvDtsHdDetectionTest {
                 elem(byteArrayOf(0x73, 0xC5.toByte()), uintBytes(track.number.toLong())) + // TrackUID
                 elem(byteArrayOf(0x83.toByte()), uintBytes(if (track.isAudio) 2L else 1L)) + // TrackType
                 elem(byteArrayOf(0x86.toByte()), track.codecId.toByteArray(StandardCharsets.US_ASCII)) + // CodecID
-                elem(byteArrayOf(0x22, 0xB5.toByte(), 0x9C.toByte()), "eng".toByteArray(StandardCharsets.US_ASCII)) +
+                elem(byteArrayOf(0x22, 0xB5.toByte(), 0x9C.toByte()), track.language.toByteArray(StandardCharsets.US_ASCII)) +
                 settings,
         )
     }
@@ -534,6 +551,157 @@ class MkvDtsHdDetectionTest {
         }
     }
 
+    @Test
+    fun dtsExpressKeepsItsIdentityOnBothPathsAndRanksAsHeavyOnOptical() {
+        // DTS Express has no core frame: samples start at the extension substream sync word.
+        val expressSample = ByteArray(256).also { ByteBuffer.wrap(it).putInt(0x64582025) }
+        val tracks = listOf(
+            TestTrack(1, "A_DTS/EXPRESS", channels = 6),
+            TestTrack(2, "A_DTS", channels = 6),
+            TestTrack(3, "A_DTS", channels = 6),
+        )
+        val dtsBlocks = arrayOf(
+            TestBlock(2, buildDtsSample(includeDtsHdExtension = false)),
+            TestBlock(3, buildDtsSample(includeDtsHdExtension = true)),
+        )
+        val withSamples = buildMkv(tracks, listOf(TestCluster(0L, TestBlock(1, expressSample), *dtsBlocks)))
+        val withoutSamples = buildMkv(tracks, listOf(TestCluster(0L, *dtsBlocks)))
+        val expected = listOf(MimeTypes.AUDIO_DTS_EXPRESS, MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_DTS_HD)
+        for ((path, extractor) in extractorPaths) {
+            for ((case, mkv) in mapOf("samples" to withSamples, "empty" to withoutSamples)) {
+                val output = CapturingExtractorOutput()
+                extract(mkv, extractor(), output, stop = { false })
+                assertEquals("$path, $case", 1, output.endTracksCalls)
+                assertEquals("$path, $case", expected, (1..3).map { output.formatsAtEndTracks[it]?.sampleMimeType })
+                assertEquals("$path, $case", expected, (1..3).map { output.formats[it]?.sampleMimeType })
+            }
+
+            val express = prepareAndGetAudioFormats(withSamples, extractor).first()
+            assertEquals(path, MimeTypes.AUDIO_DTS_EXPRESS, express.sampleMimeType)
+            fun input(index: Int, mime: String?, channels: Int) = TrackCatalog.AudioInput(
+                id = "1:$index", containerIndex = index + 1, rawLanguage = "eng", rawLabel = null,
+                sampleMimeType = mime, channelCount = channels, defaultFlag = index == 0,
+                commentaryRole = false, audioDescriptionRole = false, selected = index == 0,
+            )
+            val inputs = listOf(
+                input(0, express.sampleMimeType, express.channelCount),
+                input(1, MimeTypes.AUDIO_AAC, 2),
+            )
+            assertEquals(
+                "$path: optical must prefer AAC over default-flagged DTS Express",
+                1,
+                TrackCatalog.pickBestDefaultAudioIndex(inputs, listOf("en"), AudioOutput.OPTICAL_SPDIF),
+            )
+            val catalog = TrackCatalog.build(
+                subtitleInputs = emptyList(),
+                audioInputs = inputs,
+                textDisabled = true,
+                unsupportedSubCount = 0,
+                preferredSubLangs = listOf("en"),
+                preferredAudioLangs = listOf("en"),
+                audioOutput = AudioOutput.OPTICAL_SPDIF,
+                tracksLoaded = true,
+            )
+            assertEquals(path, "English · DTS-HD 5.1", catalog.audioLabel)
+            assertTrue(
+                "$path: ${catalog.audioTracks.first().detail}",
+                catalog.audioTracks.first().detail.orEmpty().contains("Heavy for optical"),
+            )
+        }
+    }
+
+    /**
+     * Media3 reports the least-buffered selected track, so selecting an empty one pins the buffered
+     * duration at 0 for the whole file.
+     */
+    @Test
+    fun selectedEmptyDtsTrackStopsLoadingAtTheRecoveryByteCap() {
+        val clusters = (0L until 40L).map { second ->
+            TestCluster(
+                second * 1_000L,
+                TestBlock(1, ByteArray(MIB / 2)),
+                TestBlock(3, buildDtsSample(includeDtsHdExtension = false)),
+            )
+        }
+        val mkv = buildMkv(
+            listOf(
+                TestTrack(1, "V_VP9"),
+                TestTrack(2, "A_DTS", channels = 6, language = "eng"), // Never gets a sample.
+                TestTrack(3, "A_DTS", channels = 6, language = "jpn"),
+            ),
+            clusters,
+        )
+        val targetBytes = 4 * MIB
+        val recoveryCapBytes = 6 * MIB
+        for ((path, extractor) in extractorPaths) {
+            val context = RuntimeEnvironment.getApplication()
+            val clock = FakeClock(/* isAutoAdvancing = */ true)
+            val bytesRead = AtomicLong()
+            val renderersFactory = object : DefaultRenderersFactory(context) {
+                override fun buildAudioRenderers(
+                    context: Context,
+                    extensionRendererMode: Int,
+                    mediaCodecSelector: MediaCodecSelector,
+                    enableDecoderFallback: Boolean,
+                    audioSink: AudioSink,
+                    eventHandler: Handler,
+                    eventListener: AudioRendererEventListener,
+                    out: ArrayList<Renderer>,
+                ) {
+                    out.add(FakeAudioRenderer(clock.createHandler(eventHandler.looper, null), eventListener))
+                }
+
+                override fun buildVideoRenderers(
+                    context: Context,
+                    extensionRendererMode: Int,
+                    mediaCodecSelector: MediaCodecSelector,
+                    enableDecoderFallback: Boolean,
+                    eventHandler: Handler,
+                    eventListener: VideoRendererEventListener,
+                    allowedVideoJoiningTimeMs: Long,
+                    out: ArrayList<Renderer>,
+                ) {
+                    out.add(FakeVideoRenderer(clock.createHandler(eventHandler.looper, null), eventListener))
+                }
+            }
+            val loadControl = IgnitionLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000, 50_000, 350, 3_000)
+                    .setTargetBufferBytes(targetBytes)
+                    .setPrioritizeTimeOverSizeThresholds(false)
+                    .build(),
+                maxRecoveryBufferBytes = recoveryCapBytes,
+            )
+            val player = ExoPlayer.Builder(context, renderersFactory)
+                .setClock(clock)
+                .setLoadControl(loadControl)
+                .build()
+            try {
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setPreferredAudioLanguage("en")
+                    .build()
+                player.setMediaSource(mkvSource(mkv, extractor, bytesRead))
+                // Left paused: Media3 fails a playing player that stays stuck, which would hide the load state.
+                player.prepare()
+                RobolectricUtil.runMainLooperUntil {
+                    player.playerError?.let { throw AssertionError("$path: playback failed", it) }
+                    !player.currentTracks.isEmpty && !player.isLoading
+                }
+                val selectedAudio = player.currentTracks.groups
+                    .single { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
+                    .getTrackFormat(0)
+                assertEquals(path, "en", selectedAudio.language)
+                // Media3 asks the load control again once per MiB loaded.
+                assertTrue(
+                    "$path: read ${bytesRead.get()} of ${mkv.size} bytes",
+                    bytesRead.get() in recoveryCapBytes.toLong()..(recoveryCapBytes + 2L * MIB),
+                )
+            } finally {
+                player.release()
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     private val earcCaps = AudioCapabilities(intArrayOf(C.ENCODING_AC3, C.ENCODING_DTS, C.ENCODING_DTS_HD), 8)
 
@@ -706,8 +874,12 @@ class MkvDtsHdDetectionTest {
         assertSame(express, PcmPreferringAudioSink(RecordingSink(opticalCaps)) { false }.playableFormat(express))
     }
 
-    private fun mkvSource(mkv: ByteArray, extractor: () -> Extractor): MediaSource = ProgressiveMediaSource.Factory(
-        DataSource.Factory { ByteArrayDataSource(mkv) },
+    private fun mkvSource(
+        mkv: ByteArray,
+        extractor: () -> Extractor,
+        bytesRead: AtomicLong = AtomicLong(),
+    ): MediaSource = ProgressiveMediaSource.Factory(
+        DataSource.Factory { CountingDataSource(ByteArrayDataSource(mkv), bytesRead) },
         ExtractorsFactory { arrayOf(extractor()) },
     ).createMediaSource(
         MediaItem.Builder()

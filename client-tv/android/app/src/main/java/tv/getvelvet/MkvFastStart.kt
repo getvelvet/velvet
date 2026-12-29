@@ -4,6 +4,7 @@ package tv.getvelvet
 
 import android.util.SparseArray
 import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.LoadControl
@@ -584,7 +585,7 @@ internal object MkvEbmlParser {
  *
  * Once the analysis window closes, or the input ends, tracks still waiting are declared as core DTS.
  * Analysis stays armed: a late track that turns out to be DTS-HD upgrades its format on its first
- * sample.
+ * sample. `A_DTS/EXPRESS` tracks need no analysis and are declared as DTS Express up front.
  */
 internal class BoundedDtsMatroskaExtractor(
     subtitleParserFactory: SubtitleParser.Factory,
@@ -685,7 +686,16 @@ internal class BoundedDtsMatroskaExtractor(
         override fun endMasterElement(id: Int) {
             val track = if (id == ID_TRACK_ENTRY) getCurrentTrack(id) else null
             super.endMasterElement(id)
-            if (track != null && track.waitingForDtsAnalysis) dtsTracks.put(track.number, track)
+            if (track == null || !track.waitingForDtsAnalysis) return
+            if (track.codecId == CODEC_ID_DTS_EXPRESS) {
+                // Media3 declares this as core DTS too, but its samples have no core to find.
+                track.format = checkNotNull(track.format).buildUpon()
+                    .setSampleMimeType(MimeTypes.AUDIO_DTS_EXPRESS)
+                    .build()
+                track.waitingForDtsAnalysis = false
+            } else {
+                dtsTracks.put(track.number, track)
+            }
         }
     }
 
@@ -704,6 +714,7 @@ internal class BoundedDtsMatroskaExtractor(
         private const val ID_CLUSTER = 0x1F43B675
         private const val ID_CLUSTER_TIMECODE = 0xE7
         private const val ID_TRACK_ENTRY = 0xAE
+        private const val CODEC_ID_DTS_EXPRESS = "A_DTS/EXPRESS"
 
         /** Media3's default extractors, with the Matroska one bounded. */
         fun createDefaultExtractors(subtitleParserFactory: SubtitleParser.Factory): Array<Extractor> =
@@ -780,6 +791,7 @@ internal class IgnitionLoadControl(
     private val delegate: DefaultLoadControl,
     private val initialPlaybackUs: Long = INITIAL_FIRST_FRAME_BUFFER_US,
     private val minRecoveryBufferUs: Long = MIN_RECOVERY_BUFFER_US,
+    private val maxRecoveryBufferBytes: Int = MAX_RECOVERY_BUFFER_BYTES,
 ) : LoadControl {
     @Volatile
     private var firstFrameRendered: Boolean = false
@@ -832,7 +844,13 @@ internal class IgnitionLoadControl(
         // to starve playback below the rebuffer recovery floor (which would permanently deadlock
         // `STATE_BUFFERING` when `shouldContinueLoading() == false && shouldStartPlayback() == false`).
         // A period still preparing always reports 0 buffered, so there the byte cap must hold.
-        if (parameters.bufferedDurationUs < minRecoveryBufferUs && parameters.mediaPeriodId == preparedPeriodId) {
+        // A selected track with no samples also reports 0, for the whole file, so the override has a
+        // hard cap of its own. That can't bring the deadlock back: once its byte cap is reached,
+        // DefaultLoadControl.shouldStartPlayback() no longer waits for a buffered duration.
+        if (parameters.bufferedDurationUs < minRecoveryBufferUs &&
+            parameters.mediaPeriodId == preparedPeriodId &&
+            delegate.getAllocator(parameters.playerId).totalBytesAllocated < maxRecoveryBufferBytes
+        ) {
             return true
         }
         return delegate.shouldContinueLoading(parameters)
@@ -857,10 +875,17 @@ internal class IgnitionLoadControl(
         const val INITIAL_FIRST_FRAME_BUFFER_US: Long = 42_000L
 
         /**
-         * Minimum buffered duration that must always be allowed to load even if the byte cap
-         * (e.g. 40 MiB on 32-bit Fire TV) is reached: strictly above `BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS`
+         * Minimum buffered duration that may load past the byte cap (e.g. 40 MiB on 32-bit Fire TV),
+         * up to [MAX_RECOVERY_BUFFER_BYTES]: strictly above `BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS`
          * (3,000 ms) so rebuffering can never deadlock against the byte cap.
          */
         const val MIN_RECOVERY_BUFFER_US: Long = 5_000_000L
+
+        /**
+         * Hard byte cap on loading below [MIN_RECOVERY_BUFFER_US]. It fits those 5 s at UHD Blu-ray's
+         * 128 Mbps peak. Without it, a selected track with no samples would load the whole file into
+         * memory, since Media3 reports the buffer of the least-buffered selected track.
+         */
+        const val MAX_RECOVERY_BUFFER_BYTES: Int = 80 * 1024 * 1024
     }
 }
