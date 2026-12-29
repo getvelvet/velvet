@@ -13,6 +13,7 @@
 //! - `16..`:   concatenated ETC2 RGB8 mip levels, level 0 first.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use image::RgbImage;
@@ -510,7 +511,7 @@ fn quant_7(v: i32) -> u32 {
 }
 
 /// Pack a Planar block, ensuring `B + dB` overflows `0..=31` while `R + dR` and `G + dG` stay in `0..=31`.
-fn pack_planar(o: [u32; 3], h: [u32; 3], v: [u32; 3]) -> [u8; 8] {
+fn pack_planar([o, h, v]: Planar) -> [u8; 8] {
     let [ro, go, bo] = o;
     let [rh, gh, bh] = h;
     let [rv, gv, bv] = v;
@@ -716,8 +717,8 @@ fn eval_subblock(
 }
 
 // SIMD backends. Each one is a `simd` module with the interface documented at
-// the top of `etc2_simd.rs`; the shared code below picks it per level through
-// `const SIMD: bool` and contains no architecture-specific code.
+// the top of `etc2_simd.rs`; the shared code below picks it per run of blocks
+// through `use_simd` and contains no architecture-specific code.
 //
 // To add a backend, declare it here with its own `#[cfg]` + `#[path]`
 // and exclude that configuration from the portable placeholder below.
@@ -744,45 +745,49 @@ mod simd {
         false
     }
 
+    #[derive(Clone, Copy)]
+    pub(super) struct Rows;
+    #[derive(Clone, Copy)]
+    pub(super) struct Plane;
     pub(super) struct Block;
     pub(super) struct Split;
 
+    impl Rows {
+        pub(super) unsafe fn load(_: &[u8], _: usize, _: usize) -> Self {
+            unreachable!()
+        }
+        pub(super) unsafe fn fit(&self) -> Plane {
+            unreachable!()
+        }
+        pub(super) unsafe fn block(&self) -> Block {
+            unreachable!()
+        }
+    }
+
+    impl Plane {
+        pub(super) unsafe fn err(&self) -> i64 {
+            unreachable!()
+        }
+        pub(super) unsafe fn corners(&self) -> super::Planar {
+            unreachable!()
+        }
+    }
+
     impl Block {
-        pub(super) unsafe fn new(_: &[[u8; 3]; 16]) -> Self {
-            unreachable!()
-        }
-        pub(super) unsafe fn pair(_: [&[[u8; 3]; 8]; 4]) -> [Self; 2] {
-            unreachable!()
-        }
-        pub(super) unsafe fn planar(&self) -> (super::Planar, i64) {
-            unreachable!()
-        }
         pub(super) unsafe fn split(&self, _: bool) -> (Split, [[i32; 3]; 2]) {
             unreachable!()
         }
     }
 
-    pub(super) unsafe fn planar_pair(_: &Block, _: &Block) -> [(super::Planar, i64); 2] {
-        unreachable!()
-    }
-    // The two entry points have the shape every backend gives them.
-    pub(super) unsafe fn search(
-        block: &Block,
-        planar: (super::Planar, i64),
+    // The entry point has the shape every backend gives it.
+    pub(super) unsafe fn encode_tiles(
+        rgb: &[u8],
+        at: usize,
+        stride: usize,
+        out: &mut [[u8; 8]],
         ctx: &mut super::Ctx,
-    ) -> [u8; 8] {
-        super::search_modes(super::Tile::Simd(block), planar, ctx)
-    }
-    pub(super) unsafe fn encode_pair(
-        rows: [&[[u8; 3]; 8]; 4],
-        ctx: &mut super::Ctx,
-    ) -> [[u8; 8]; 2] {
-        // SAFETY: never called, because `available()` is `false`.
-        unsafe {
-            let [first, second] = Block::pair(rows);
-            let [pa, pb] = planar_pair(&first, &second);
-            [search(&first, pa, ctx), search(&second, pb, ctx)]
-        }
+    ) {
+        super::encode_batches(rgb, at, stride, out, ctx);
     }
     pub(super) unsafe fn narrow_pair(
         _: &Split,
@@ -954,7 +959,7 @@ fn try_planar(pixels: &[[u8; 3]; 16], mask: u16) -> (Planar, i64) {
     let bv = quant_6(cv_v[2]);
 
     let planar = [[ro, go, bo], [rh, gh, bh], [rv, gv, bv]];
-    let dec = decode_block(pack_planar(planar[0], planar[1], planar[2]));
+    let dec = decode_block(pack_planar(planar));
     let mut err = 0i64;
     for i in 0..16 {
         if (mask & (1u16 << i)) != 0 {
@@ -1209,30 +1214,80 @@ pub fn encode_block(pixels: &[[u8; 3]; 16], mask: u16) -> [u8; 8] {
         tuning: &Etc2Tuning::DEFAULT,
         stats: &mut Etc2Stats::default(),
     };
-    if simd::available() {
-        return encode_block_impl::<true>(pixels, mask, ctx);
-    }
-    encode_block_impl::<false>(pixels, mask, ctx)
+    encode_tile(pixels, mask, ctx)
 }
 
-/// `SIMD` may only be `true` after `simd::available()` returned `true`.
-/// Partially masked blocks always take the portable path.
-fn encode_block_impl<const SIMD: bool>(
-    pixels: &[[u8; 3]; 16],
-    mask: u16,
-    ctx: &mut Ctx,
-) -> [u8; 8] {
-    if mask != u16::MAX {
-        return search_scalar(pixels, mask, try_planar(pixels, mask), ctx);
+fn use_simd(tuning: &Etc2Tuning) -> bool {
+    !tuning.force_scalar && simd::available()
+}
+
+/// Encode one tile that was copied out of its image. Partially masked tiles
+/// always take the portable path.
+fn encode_tile(pixels: &[[u8; 3]; 16], mask: u16, ctx: &mut Ctx) -> [u8; 8] {
+    if mask == u16::MAX && use_simd(ctx.tuning) {
+        let mut out = [[0; 8]];
+        // SAFETY: `use_simd` checked `simd::available()`.
+        unsafe { simd::encode_tiles(&padded(pixels), 0, 16, &mut out, ctx) };
+        return out[0];
     }
-    if SIMD {
-        // SAFETY: the caller selected this specialization after `simd::available()`.
-        return unsafe {
-            let block = simd::Block::new(pixels);
-            simd::search(&block, block.planar(), ctx)
-        };
+    let (planar, err) = if mask == u16::MAX {
+        try_planar_full(pixels)
+    } else {
+        try_planar(pixels, mask)
+    };
+    search_scalar(pixels, mask, err, ctx).unwrap_or_else(|| pack_planar(planar))
+}
+
+/// A tile as a four-row image with room for the backends' 16-byte row loads.
+fn padded(pixels: &[[u8; 3]; 16]) -> [u8; 64] {
+    let mut out = [0; 64];
+    for (out, row) in out
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(pixels.as_chunks::<4>().0)
+    {
+        out[..12].copy_from_slice(row.as_flattened());
     }
-    search_scalar(pixels, mask, try_planar_full(pixels), ctx)
+    out
+}
+
+/// Tiles whose planes are fitted together. Whether a plane is good enough is
+/// hard to predict, so a batch fits all of its planes before the first such
+/// branch: the fits overlap, and a wrong guess about one tile does not throw
+/// away the next one's fit.
+const BATCH: usize = 8;
+
+/// Encode `out.len()` horizontally adjacent full tiles, the first at byte `at`.
+///
+/// Always inlined into its one caller, `simd::encode_tiles`, so that it, the
+/// mode search and the kernels are all compiled with the backend's CPU
+/// features. Do not call it from anywhere else.
+#[inline(always)]
+fn encode_batches(rgb: &[u8], at: usize, stride: usize, out: &mut [[u8; 8]], ctx: &mut Ctx) {
+    let exit = ctx.tuning.planar_exit * 16;
+    for (batch, out) in out.chunks_mut(BATCH).enumerate() {
+        let at = |i: usize| at + (batch * BATCH + i) * 12;
+        // SAFETY: only reached through `simd::encode_tiles`, whose caller
+        // checked `simd::available()`.
+        unsafe {
+            let mut fits = [None; BATCH];
+            for (i, fit) in fits.iter_mut().enumerate().take(out.len()) {
+                *fit = Some(simd::Rows::load(rgb, at(i), stride).fit());
+            }
+            for (i, (out, fit)) in out.iter_mut().zip(fits.iter().flatten()).enumerate() {
+                // The most common exit, taken before the search needs its
+                // channel planes.
+                let better = if fit.err() <= exit {
+                    None
+                } else {
+                    let block = simd::Rows::load(rgb, at(i), stride).block();
+                    search_modes(Tile::Simd(&block), fit.err(), ctx)
+                };
+                *out = better.unwrap_or_else(|| pack_planar(fit.corners()));
+            }
+        }
+    }
 }
 
 /// What the mode search reads a tile from.
@@ -1244,34 +1299,29 @@ enum Tile<'a> {
     Simd(&'a simd::Block),
 }
 
-/// The one portable instance of the search. The SIMD instance is
-/// `simd::search`, compiled with the backend's CPU features enabled.
+/// The one portable instance of the search. The SIMD instance is inside
+/// `simd::encode_tiles`, compiled with the backend's CPU features enabled.
 #[inline(never)]
 fn search_scalar(
     pixels: &[[u8; 3]; 16],
     mask: u16,
-    planar: (Planar, i64),
+    planar_err: i64,
     ctx: &mut Ctx,
-) -> [u8; 8] {
-    search_modes(Tile::Portable(pixels, mask), planar, ctx)
+) -> Option<[u8; 8]> {
+    search_modes(Tile::Portable(pixels, mask), planar_err, ctx)
 }
 
-/// Mode search after the planar fit.
+/// The best block that beats a planar fit with error `planar_err`, or `None`
+/// to keep the plane.
 ///
-/// Always inlined into its two callers, `search_scalar` and `simd::search`:
+/// Always inlined into its two callers, `search_scalar` and `encode_batches`:
 /// each passes a fixed `Tile` variant, so the other variant's arms fold away,
-/// and inside `simd::search` the body is compiled with the backend's CPU
+/// and inside `encode_batches` the body is compiled with the backend's CPU
 /// features so its kernels can inline too. Do not call it from anywhere else.
 #[inline(always)]
-fn search_modes(
-    tile: Tile,
-    ([origin, horizontal, vertical], mut best_err): (Planar, i64),
-    ctx: &mut Ctx,
-) -> [u8; 8] {
-    // `None` is the planar fit, which is only packed if it survives.
+fn search_modes(tile: Tile, planar_err: i64, ctx: &mut Ctx) -> Option<[u8; 8]> {
     let mut best_blk = None;
-    let pack_best =
-        |blk: Option<[u8; 8]>| blk.unwrap_or_else(|| pack_planar(origin, horizontal, vertical));
+    let mut best_err = planar_err;
     let tuning = ctx.tuning;
     let n = match tile {
         Tile::Portable(_, mask) => i64::from(mask.count_ones()),
@@ -1279,7 +1329,7 @@ fn search_modes(
     };
     // A plane within ~2 RMS levels per channel is visually exact.
     if best_err <= tuning.planar_exit * n {
-        return pack_best(best_blk);
+        return None;
     }
 
     // Near a good planar fit, keep searching the narrow intensity tables:
@@ -1395,7 +1445,7 @@ fn search_modes(
                 // A good differential fit still models texture, unlike accepting
                 // the plane alone, so it may stop the search at a higher error.
                 if narrow && best_err <= tuning.diff_exit * n {
-                    return blk;
+                    return best_blk;
                 }
             }
             // Unclamped 5-bit endpoints are at least as fine as the 4-bit pair.
@@ -1448,11 +1498,11 @@ fn search_modes(
             }
         };
         if let Some((blk, _)) = better {
-            return blk;
+            return Some(blk);
         }
     }
 
-    pack_best(best_blk)
+    best_blk
 }
 
 /// Encodes one RGB8 level (`width * height * 3` bytes) into tightly packed ETC2 RGB8 blocks.
@@ -1477,527 +1527,350 @@ fn encode_level_ctx(
         bail!("RGB buffer length mismatch for {width}x{height}");
     }
     if w != 0 && h != 0 {
-        encode_levels_parallel(rgb, w, h, 1, out, ctx);
+        encode_levels(rgb, w, h, 1, out, ctx);
     }
     Ok(())
 }
 
-/// Target number of 4x4 blocks per parallel job. Wide rows are split into
-/// segments of about this size, so the slowest last job stays short.
+/// Fewest 4x4 blocks a thread claims at a time.
 const JOB_BLOCKS: usize = 48;
 
-/// How one mip level is cut into parallel jobs.
-#[derive(Clone, Copy, Default)]
-struct LevelJobs {
-    /// Index of this level's first job.
-    first: usize,
-    /// Byte offset of the level in the new data.
-    offset: usize,
-    /// Blocks per row.
-    bx: usize,
-    /// Block rows.
-    by: usize,
-    /// Columns per row segment (`bx` when whole rows are grouped); even.
-    seg: usize,
-    /// Segments per row (`1` when whole rows are grouped).
-    segs: usize,
-    /// Rows per job when whole rows are grouped (`1` otherwise).
-    rows: usize,
-}
+/// Payloads with fewer blocks than this are encoded on the calling thread.
+const PARALLEL_BLOCKS: usize = 4 * JOB_BLOCKS;
 
-impl LevelJobs {
-    /// `(y0, y1, x0, x1)` in blocks for this level's job `k`.
-    #[inline]
-    fn area(&self, k: usize) -> (usize, usize, usize, usize) {
-        if self.segs > 1 {
-            let (y, s) = (k / self.segs, k % self.segs);
-            let x0 = s * self.seg;
-            (y, y + 1, x0, (x0 + self.seg).min(self.bx))
-        } else {
-            let y0 = k * self.rows;
-            (y0, (y0 + self.rows).min(self.by), 0, self.bx)
-        }
-    }
-}
-
-/// Encode level 0 (`rgb`, `w` x `h`) and `levels - 1` box-filtered mips in
-/// order, appending to `out`. Row bands (or segments of wide rows) are
-/// spread over the shared worker pool; each block is encoded exactly as the
-/// sequential encoder would, so the output never depends on scheduling. The
-/// mip chain itself is built by the first job while the others encode level 0.
-fn encode_levels_parallel(
-    rgb: &[u8],
+/// One mip level's pixels, tightly packed.
+#[derive(Clone, Copy)]
+struct Level<'a> {
+    rgb: &'a [u8],
     w: usize,
     h: usize,
-    levels: usize,
-    out: &mut Vec<u8>,
-    ctx: &mut Ctx,
-) {
-    let mip_job = usize::from(levels > 1);
-    let mut plan = [LevelJobs::default(); 16];
-    assert!(levels <= plan.len(), "ETC2 mip chain exceeds max levels");
-    let mut jobs = 0usize;
-    let mut total = 0usize;
-    let (mut lw, mut lh) = (w, h);
-    for level in plan.iter_mut().take(levels) {
-        let bx = lw.div_ceil(4);
-        let by = lh.div_ceil(4);
-        let (seg, segs, rows) = if bx > JOB_BLOCKS {
-            // Even-sized segments keep SIMD tile pairs aligned.
-            let seg = bx.div_ceil(bx.div_ceil(JOB_BLOCKS)).next_multiple_of(2);
-            (seg, bx.div_ceil(seg), 1)
-        } else {
-            (bx, 1, (JOB_BLOCKS / bx).max(1))
-        };
-        *level = LevelJobs {
-            first: jobs,
-            offset: total,
-            bx,
-            by,
-            seg,
-            segs,
-            rows,
-        };
-        jobs += if segs > 1 {
-            by * segs
-        } else {
-            by.div_ceil(rows)
-        };
-        total += bx * by * 8;
-        lw = (lw / 2).max(1);
-        lh = (lh / 2).max(1);
+}
+
+impl Level<'_> {
+    fn blocks(&self) -> usize {
+        self.w.div_ceil(4) * self.h.div_ceil(4)
     }
-    let plan = &plan[..levels];
-    out.reserve(total);
-    let base = out.len();
+}
+
+/// A box-filtered level: its pixels, width and height.
+type Mip = (Vec<u8>, usize, usize);
+
+/// Encode level 0 (`rgb`, `w` x `h`) and `levels - 1` box-filtered mips in
+/// order, appending to `out`.
+///
+/// Blocks are numbered across the whole payload and each is encoded on its
+/// own, so every split of that range into runs gives the same bytes. Threads
+/// of the shared pool claim runs from the front, large ones first; whoever
+/// takes the first run builds the mip chain while the others encode level 0.
+fn encode_levels(rgb: &[u8], w: usize, h: usize, levels: usize, out: &mut Vec<u8>, ctx: &mut Ctx) {
     let tuning = ctx.tuning;
-    let simd = !tuning.force_scalar && simd::available();
-    type MipChain = Vec<(Vec<u8>, usize, usize)>;
-    let mips: std::sync::OnceLock<Option<MipChain>> = std::sync::OnceLock::new();
+    let base = Level { rgb, w, h };
+    let mips = OnceLock::new();
     let build_mips = || {
-        let mut chain: Vec<(Vec<u8>, usize, usize)> = Vec::with_capacity(levels - 1);
+        let mut chain: Vec<Mip> = Vec::with_capacity(levels - 1);
         for _ in 1..levels {
-            let (src, sw, sh) = chain
-                .last()
-                .map_or((rgb, w, h), |(v, w, h)| (v.as_slice(), *w, *h));
-            let (next, nw, nh) = downsample_2x2(src, sw as u32, sh as u32, tuning.force_scalar);
-            chain.push((next, nw as usize, nh as usize));
+            let (src, w, h) = chain.last().map_or((rgb, w, h), |(v, w, h)| (v, *w, *h));
+            let (next, w, h) = downsample_2x2(src, w as u32, h as u32, tuning.force_scalar);
+            chain.push((next, w as usize, h as usize));
         }
         chain
     };
-    let pair_evals = std::sync::atomic::AtomicU64::new(0);
-    let th_blocks = std::sync::atomic::AtomicU64::new(0);
-    // SAFETY: `reserve` made room for `total` bytes past `base`.
-    let dst = SyncPtr(unsafe { out.as_mut_ptr().add(base) });
-    // Encode jobs `range`, accumulating the search counters once per claim.
-    let run = |range: std::ops::Range<usize>| {
-        let mut stats = Etc2Stats::default();
-        for j in range {
-            if j < mip_job {
-                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_mips));
-                match built {
-                    Ok(chain) => {
-                        let _ = mips.set(Some(chain));
-                        continue;
-                    }
-                    Err(payload) => {
-                        let _ = mips.set(None);
-                        std::panic::resume_unwind(payload);
-                    }
-                }
-            }
-            let j = j - mip_job;
-            let level = plan.iter().rposition(|l| l.first <= j).unwrap_or(0);
-            let lj = &plan[level];
-            let (y0, y1, x0, x1) = lj.area(j - lj.first);
-            let (rgb, w, h) = if level == 0 {
-                (rgb, w, h)
-            } else {
-                // Job 0 was claimed before this one and is running or done.
-                let mut spins = 0u32;
-                let chain = loop {
-                    if let Some(entry) = mips.get() {
-                        break entry.as_ref().expect("ETC2 mip builder failed");
-                    }
-                    spins = spins.wrapping_add(1);
-                    if spins.is_multiple_of(64) {
-                        std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
-                    }
-                };
-                let (v, w, h) = &chain[level - 1];
-                (v.as_slice(), *w, *h)
-            };
-            let pixels = rgb.as_chunks::<3>().0;
-            let len = (x1 - x0) * (y1 - y0) * 8;
-            let offset = lj.offset + (y0 * lj.bx + x0) * 8;
-            // SAFETY: jobs cover disjoint byte ranges of the reserved tail
-            // of `out`, which outlives the pool run.
-            let mut sink = unsafe { Sink::new(dst.get().add(offset), len) };
-            let ctx = &mut Ctx {
-                tuning,
-                stats: &mut stats,
-            };
-            let area = (y0, y1, x0, x1);
-            if simd {
-                encode_rows::<true>(pixels, w, h, area, &mut sink, ctx);
-            } else {
-                encode_rows::<false>(pixels, w, h, area, &mut sink, ctx);
-            }
-            assert_eq!(sink.pos, len);
-        }
-        use std::sync::atomic::Ordering::Relaxed;
-        if stats.pair_evals != 0 {
-            pair_evals.fetch_add(stats.pair_evals, Relaxed);
-        }
-        if stats.th_blocks != 0 {
-            th_blocks.fetch_add(stats.th_blocks, Relaxed);
+    let level = |i: usize| match i {
+        0 => base,
+        _ => {
+            let (rgb, w, h) = &mips.get_or_init(build_mips)[i - 1];
+            Level { rgb, w: *w, h: *h }
         }
     };
-    let count = jobs + mip_job;
-    if total / 8 < 4 * JOB_BLOCKS || jobs < 2 {
-        run(0..count);
-    } else {
-        pool::run(count, &run);
-    }
-    // SAFETY: every job wrote its whole range (asserted above, and a panic
-    // in any job propagates before this point), so all `total` bytes are
-    // initialized.
-    unsafe { out.set_len(base + total) };
-    ctx.stats.pair_evals += pair_evals.into_inner();
-    ctx.stats.th_blocks += th_blocks.into_inner();
-}
 
-#[derive(Clone, Copy)]
-struct SyncPtr(*mut u8);
-// SAFETY: only used to hand disjoint output ranges to pool jobs.
-unsafe impl Sync for SyncPtr {}
-unsafe impl Send for SyncPtr {}
-impl SyncPtr {
-    #[inline]
-    fn get(self) -> *mut u8 {
-        self.0
-    }
-}
-
-/// Fixed-size output cursor for one job, over possibly uninitialized bytes.
-struct Sink {
-    ptr: *mut u8,
-    len: usize,
-    pos: usize,
-}
-
-impl Sink {
-    /// # Safety
-    /// `ptr..ptr + len` must be valid for writes and not otherwise accessed
-    /// while the sink is in use.
-    unsafe fn new(ptr: *mut u8, len: usize) -> Self {
-        Self { ptr, len, pos: 0 }
+    let start = out.len();
+    let side = |size: usize, i: usize| (size >> i).max(1).div_ceil(4);
+    let payload: usize = (0..levels).map(|i| side(w, i) * side(h, i)).sum();
+    out.resize(start + payload * 8, 0);
+    let blocks = out[start..].as_chunks_mut::<8>().0;
+    if payload < PARALLEL_BLOCKS {
+        encode_payload(&level, 0, blocks, ctx);
+        return;
     }
 
-    #[inline]
-    fn put(&mut self, bytes: &[u8]) {
-        assert!(
-            bytes.len() <= self.len - self.pos,
-            "ETC2 job output overflow"
-        );
-        // SAFETY: bounds checked above; see `new`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(self.pos), bytes.len());
+    let share = pool::threads() * CLAIMS_PER_THREAD;
+    let unclaimed = Mutex::new((0, blocks));
+    let claim = || {
+        let mut unclaimed = pool::lock(&unclaimed);
+        let (first, rest) = &mut *unclaimed;
+        let run = (rest.len() / share).max(JOB_BLOCKS).min(rest.len());
+        let run = rest.split_off_mut(..run).filter(|run| !run.is_empty())?;
+        let at = *first;
+        *first += run.len();
+        Some((at, run))
+    };
+    let totals = Mutex::new(&mut *ctx.stats);
+    pool::run(&|| {
+        let mut stats = Etc2Stats::default();
+        while let Some((first, run)) = claim() {
+            if first == 0 && levels > 1 {
+                mips.get_or_init(build_mips);
+            }
+            let stats = &mut stats;
+            encode_payload(&level, first, run, &mut Ctx { tuning, stats });
         }
-        self.pos += bytes.len();
+        let mut totals = pool::lock(&totals);
+        totals.pair_evals += stats.pair_evals;
+        totals.th_blocks += stats.th_blocks;
+    });
+}
+
+/// Claims per thread in the geometric decay of the run sizes.
+const CLAIMS_PER_THREAD: usize = 4;
+
+/// Encode blocks `first..first + out.len()` of the whole payload, across levels.
+fn encode_payload<'a>(
+    level: &impl Fn(usize) -> Level<'a>,
+    mut first: usize,
+    mut out: &mut [[u8; 8]],
+    ctx: &mut Ctx,
+) {
+    let mut index = 0;
+    while !out.is_empty() {
+        let level = level(index);
+        let left = level.blocks().saturating_sub(first);
+        let (run, rest) = out.split_at_mut(left.min(out.len()));
+        encode_run(level, first, run, ctx);
+        first = first.saturating_sub(level.blocks());
+        out = rest;
+        index += 1;
     }
 }
 
-/// Minimal persistent worker pool (std only). One run at a time; a caller
-/// that finds it busy just encodes on its own thread.
+/// Encode blocks `first..first + out.len()` of one level, in row-major order.
+fn encode_run(level: Level, mut first: usize, mut out: &mut [[u8; 8]], ctx: &mut Ctx) {
+    let Level { rgb, w, h } = level;
+    // The first tile's 16-byte loads need six pixels in a row.
+    let simd = w >= 6 && use_simd(ctx.tuning);
+    while !out.is_empty() {
+        let (by, bx) = (first / w.div_ceil(4), first % w.div_ceil(4));
+        let row = (w.div_ceil(4) - bx).min(out.len());
+        let full = if simd && by < h / 4 {
+            (w / 4).saturating_sub(bx).min(row)
+        } else {
+            0
+        };
+        let (run, rest) = out.split_at_mut(row);
+        let (tiles, copied) = run.split_at_mut(full);
+        if !tiles.is_empty() {
+            let stride = w * 3;
+            // SAFETY: `use_simd` checked `simd::available()`.
+            unsafe { simd::encode_tiles(rgb, by * 4 * stride + bx * 12, stride, tiles, ctx) };
+        }
+        for (i, out) in copied.iter_mut().enumerate() {
+            *out = encode_copied(level, (bx + full + i) * 4, by * 4, ctx);
+        }
+        first += row;
+        out = rest;
+    }
+}
+
+/// Encode a tile through a copy: any tile for the portable encoder, border
+/// tiles for both.
+fn encode_copied(Level { rgb, w, h }: Level, x: usize, y: usize, ctx: &mut Ctx) -> [u8; 8] {
+    let rgb = rgb.as_chunks::<3>().0;
+    let (nx, ny) = ((w - x).min(4), (h - y).min(4));
+    let mut tile = [[0; 3]; 16];
+    if (nx, ny) == (4, 4) {
+        for (i, row) in tile.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            row.copy_from_slice(&rgb[(y + i) * w + x..][..4]);
+        }
+        return encode_tile(&tile, u16::MAX, ctx);
+    }
+    let mut mask = 0u16;
+    for (i, pixel) in tile.iter_mut().enumerate() {
+        let (px, py) = (i % 4, i / 4);
+        // Clamp-to-edge padding makes a border tile an ordinary full one.
+        if ctx.tuning.replicate_edges || (px < nx && py < ny) {
+            *pixel = rgb[(y + py.min(ny - 1)) * w + x + px.min(nx - 1)];
+            mask |= 1 << i;
+        }
+    }
+    encode_tile(&tile, mask, ctx)
+}
+
+/// Minimal persistent worker pool (std only), shared by every image being
+/// encoded: idle workers join whichever running job has the fewest.
 mod pool {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
     use std::time::{Duration, Instant};
 
-    type Task = dyn Fn(std::ops::Range<usize>) + Sync;
+    /// Claims work until there is none left to claim.
+    type Task = dyn Fn() + Sync;
 
-    struct Job {
-        task: *const Task,
-        count: usize,
-        /// Guided scheduling: each claim takes `remaining / divisor` indices.
-        divisor: usize,
-        next: AtomicUsize,
-        done: AtomicUsize,
+    #[derive(Default)]
+    struct Progress {
+        /// Workers inside the task. Only raised under the `jobs` lock, while
+        /// the job is still listed.
+        active: AtomicUsize,
+        unlisted: AtomicBool,
         panicked: AtomicBool,
     }
 
-    impl Job {
-        fn work(&self) {
-            // SAFETY: the task outlives every claimed index (see `run`).
-            let task = unsafe { &*self.task };
-            loop {
-                let seen = self.next.load(Ordering::Relaxed);
-                if seen >= self.count {
-                    return;
-                }
-                let want = ((self.count - seen) / self.divisor).max(1);
-                let start = self.next.fetch_add(want, Ordering::Relaxed);
-                if start >= self.count {
-                    return;
-                }
-                let end = (start + want).min(self.count);
-                if catch_unwind(AssertUnwindSafe(|| task(start..end))).is_err() {
-                    self.panicked.store(true, Ordering::Relaxed);
-                }
-                self.done.fetch_add(end - start, Ordering::Release);
-            }
-        }
+    struct Job {
+        task: &'static Task,
+        progress: Arc<Progress>,
     }
 
-    struct Shared {
-        generation: AtomicU64,
-        /// The current job, published without a lock. Workers announce
-        /// themselves in `users` before reading it, and `run` clears it and
-        /// waits for `users == 0` before the job goes out of scope.
-        slot: AtomicPtr<Job>,
-        users: AtomicUsize,
-        lock: Mutex<()>,
-        wake: Condvar,
-        sleepers: AtomicUsize,
-    }
-
+    #[derive(Default)]
     struct Pool {
-        shared: &'static Shared,
         workers: usize,
-        submit: Mutex<()>,
+        /// Jobs that may have unclaimed work. Held for a few instructions.
+        jobs: Mutex<Vec<Job>>,
+        /// `jobs.len()`, for polling without the lock.
+        listed: AtomicUsize,
+        /// Workers parked on `wake`.
+        parked: AtomicUsize,
+        wake: Condvar,
     }
 
     /// How long an idle worker keeps polling before it parks.
     const SPIN: Duration = Duration::from_micros(400);
-    /// Upper bound on pool size (main thread included).
+    /// Upper bound on pool size (one calling thread included).
     const MAX_THREADS: usize = 32;
 
-    fn worker(shared: &'static Shared) {
-        let mut seen = 0u64;
+    /// Lock a mutex that is only ever held for a few instructions. Every
+    /// thread arrives at once, and parking one costs more than its wait.
+    pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        let mut spins = 0u32;
         loop {
-            let start = Instant::now();
-            let mut spins = 0u32;
+            match mutex.try_lock() {
+                Ok(guard) => return guard,
+                Err(TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(TryLockError::WouldBlock) => pause(&mut spins),
+            }
+        }
+    }
+
+    /// Spin, and now and then yield so a preempted thread can get a core back.
+    fn pause(spins: &mut u32) {
+        *spins = spins.wrapping_add(1);
+        if spins.is_multiple_of(64) {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+
+    impl Pool {
+        /// Unlist a job, so that no further worker enters it.
+        fn retire(&self, progress: &Arc<Progress>) {
+            if progress.unlisted.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut jobs = lock(&self.jobs);
+            progress.unlisted.store(true, Ordering::Relaxed);
+            jobs.retain(|job| !Arc::ptr_eq(&job.progress, progress));
+            self.listed.store(jobs.len(), Ordering::Release);
+        }
+
+        fn work(&self) {
             loop {
-                let g = shared.generation.load(Ordering::Acquire);
-                if g != seen {
-                    seen = g;
-                    break;
+                self.wait();
+                let (task, progress) = {
+                    let jobs = lock(&self.jobs);
+                    let active = |job: &&Job| job.progress.active.load(Ordering::Relaxed);
+                    let Some(job) = jobs.iter().min_by_key(active) else {
+                        continue;
+                    };
+                    job.progress.active.fetch_add(1, Ordering::Relaxed);
+                    (job.task, Arc::clone(&job.progress))
+                };
+                if catch_unwind(AssertUnwindSafe(task)).is_err() {
+                    progress.panicked.store(true, Ordering::Relaxed);
                 }
-                spins = spins.wrapping_add(1);
-                if !spins.is_multiple_of(64) {
+                self.retire(&progress);
+                // `run` may return, and `task` dangle, from here on.
+                progress.active.fetch_sub(1, Ordering::Release);
+            }
+        }
+
+        /// Poll for a listed job, then park until there is one.
+        fn wait(&self) {
+            let start = Instant::now();
+            while start.elapsed() < SPIN {
+                for _ in 0..64 {
+                    if self.listed.load(Ordering::Acquire) != 0 {
+                        return;
+                    }
                     std::hint::spin_loop();
-                    continue;
                 }
-                if start.elapsed() < SPIN {
-                    // Yield so a preempted job holder can get a core back.
-                    std::thread::yield_now();
-                    continue;
-                }
-                let guard = shared.lock.lock().unwrap_or_else(|e| e.into_inner());
-                shared.sleepers.fetch_add(1, Ordering::SeqCst);
-                let guard = shared
-                    .wake
-                    .wait_while(guard, |_| shared.generation.load(Ordering::SeqCst) == seen)
-                    .unwrap_or_else(|e| e.into_inner());
-                shared.sleepers.fetch_sub(1, Ordering::SeqCst);
-                drop(guard);
+                // Yield so a preempted worker can get a core back.
+                std::thread::yield_now();
             }
-            shared.users.fetch_add(1, Ordering::SeqCst);
-            let job = shared.slot.load(Ordering::SeqCst);
-            if !job.is_null() {
-                // SAFETY: a non-null slot stays alive while `users` counts us.
-                unsafe { (*job).work() };
-            }
-            shared.users.fetch_sub(1, Ordering::SeqCst);
+            let jobs = lock(&self.jobs);
+            self.parked.fetch_add(1, Ordering::Relaxed);
+            drop(self.wake.wait_while(jobs, |jobs| jobs.is_empty()));
+            self.parked.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
     fn get() -> &'static Pool {
-        static POOL: OnceLock<Pool> = OnceLock::new();
+        static POOL: OnceLock<&'static Pool> = OnceLock::new();
         POOL.get_or_init(|| {
-            let shared: &'static Shared = Box::leak(Box::new(Shared {
-                generation: AtomicU64::new(0),
-                slot: AtomicPtr::new(std::ptr::null_mut()),
-                users: AtomicUsize::new(0),
-                lock: Mutex::new(()),
-                wake: Condvar::new(),
-                sleepers: AtomicUsize::new(0),
-            }));
-            // Guided scheduling keeps the last claims short, so a preempted
-            // worker delays little and every core can take part.
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let threads = cores.min(MAX_THREADS);
-            let mut workers = 0;
-            for i in 1..threads {
-                let spawned = std::thread::Builder::new()
+            let pool: &'static Pool = Box::leak(Box::new(Pool {
+                workers: cores.min(MAX_THREADS) - 1,
+                ..Pool::default()
+            }));
+            for i in 1..=pool.workers {
+                // A thread that fails to start only means less help.
+                let _ = std::thread::Builder::new()
                     .name(format!("etc2-{i}"))
-                    .spawn(move || worker(shared));
-                if spawned.is_ok() {
-                    workers += 1;
-                }
+                    .spawn(|| pool.work());
             }
-            Pool {
-                shared,
-                workers,
-                submit: Mutex::new(()),
-            }
+            pool
         })
     }
 
-    /// Claims per thread in the guided schedule's geometric decay.
-    const DIVISOR: usize = 4;
+    /// Threads that can work on one job.
+    pub(super) fn threads() -> usize {
+        get().workers + 1
+    }
 
-    /// Call `task` on ranges covering every index below `count` once,
-    /// possibly in parallel.
-    pub(super) fn run<'a>(count: usize, task: &'a (dyn Fn(std::ops::Range<usize>) + Sync + 'a)) {
+    /// Call `task` on this thread and on every worker that is free before its
+    /// work runs out. Returns once all of those calls have.
+    pub(super) fn run<'a>(task: &'a (dyn Fn() + Sync + 'a)) {
         let pool = get();
-        let guard = match pool.submit.try_lock() {
-            Ok(guard) if pool.workers > 0 => guard,
-            _ => {
-                task(0..count);
-                return;
-            }
-        };
-        // SAFETY: lifetime erasure only; every dereference happens before
-        // this function returns (it waits for `done == count` and `users == 0`).
-        let task: *const Task = unsafe {
-            std::mem::transmute::<&'a (dyn Fn(std::ops::Range<usize>) + Sync + 'a), &'static Task>(
-                task,
-            )
-        };
-        let job = Job {
-            task,
-            count,
-            divisor: (pool.workers + 1) * DIVISOR,
-            next: AtomicUsize::new(0),
-            done: AtomicUsize::new(0),
-            panicked: AtomicBool::new(false),
-        };
-        let shared = pool.shared;
-        shared
-            .slot
-            .store(std::ptr::from_ref(&job).cast_mut(), Ordering::SeqCst);
+        let progress = Arc::new(Progress::default());
+        // SAFETY: lifetime erasure only. Workers get the task from the list
+        // and count themselves in `active` under its lock, and this function
+        // does not return or unwind before the job is unlisted and `active`
+        // is back to zero.
+        let erased =
+            unsafe { std::mem::transmute::<&'a (dyn Fn() + Sync + 'a), &'static Task>(task) };
         {
-            // Bumped under the lock so a parking worker cannot miss it.
-            let _lock = shared.lock.lock().unwrap_or_else(|e| e.into_inner());
-            shared.generation.fetch_add(1, Ordering::SeqCst);
-        }
-        if shared.sleepers.load(Ordering::SeqCst) > 0 {
-            shared.wake.notify_all();
-        }
-        job.work();
-        let mut spins = 0u32;
-        while job.done.load(Ordering::Acquire) < count {
-            spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(64) {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
+            let mut jobs = lock(&pool.jobs);
+            jobs.push(Job {
+                task: erased,
+                progress: Arc::clone(&progress),
+            });
+            pool.listed.store(jobs.len(), Ordering::Release);
+            // A worker counts itself under this lock before it parks.
+            if pool.parked.load(Ordering::Relaxed) != 0 {
+                pool.wake.notify_all();
             }
         }
-        shared.slot.store(std::ptr::null_mut(), Ordering::SeqCst);
-        while shared.users.load(Ordering::SeqCst) != 0 {
-            std::hint::spin_loop();
+        let result = catch_unwind(AssertUnwindSafe(task));
+        pool.retire(&progress);
+        let mut spins = 0u32;
+        while progress.active.load(Ordering::Acquire) != 0 {
+            pause(&mut spins);
         }
-        drop(guard);
+        if let Err(payload) = result {
+            resume_unwind(payload);
+        }
         assert!(
-            !job.panicked.load(Ordering::Relaxed),
+            !progress.panicked.load(Ordering::Relaxed),
             "ETC2 encode job panicked"
         );
-    }
-}
-
-/// `SIMD` may only be `true` after `simd::available()` returned `true`.
-#[cfg(test)]
-fn encode_tiles<const SIMD: bool>(
-    rgb: &[[u8; 3]],
-    w: usize,
-    h: usize,
-    out: &mut Vec<u8>,
-    ctx: &mut Ctx,
-) {
-    let base = out.len();
-    let len = w.div_ceil(4) * h.div_ceil(4) * 8;
-    out.resize(base + len, 0);
-    // SAFETY: the resized tail holds `len` bytes and is only written here.
-    let mut sink = unsafe { Sink::new(out[base..].as_mut_ptr(), len) };
-    encode_rows::<SIMD>(
-        rgb,
-        w,
-        h,
-        (0, h.div_ceil(4), 0, w.div_ceil(4)),
-        &mut sink,
-        ctx,
-    );
-}
-
-/// Encode block rows `y0..y1`, block columns `x0..x1` (`x0` even).
-/// `SIMD` may only be `true` after `simd::available()` returned `true`.
-fn encode_rows<const SIMD: bool>(
-    rgb: &[[u8; 3]],
-    w: usize,
-    h: usize,
-    (y0, y1, x0, x1): (usize, usize, usize, usize),
-    out: &mut Sink,
-    ctx: &mut Ctx,
-) {
-    let append_edge = |x: usize, y: usize, out: &mut Sink, ctx: &mut Ctx| {
-        let mut tile = [[0; 3]; 16];
-        let (nx, ny) = ((w - x).min(4), (h - y).min(4));
-        if ctx.tuning.replicate_edges {
-            // Clamp-to-edge padding makes this an ordinary full block.
-            for (i, pixel) in tile.iter_mut().enumerate() {
-                *pixel = rgb[(y + (i / 4).min(ny - 1)) * w + x + (i % 4).min(nx - 1)];
-            }
-            out.put(&encode_block_impl::<SIMD>(&tile, u16::MAX, ctx));
-            return;
-        }
-        let mut mask = 0u16;
-        for j in 0..ny {
-            let start = (y + j) * w + x;
-            tile[j * 4..j * 4 + nx].copy_from_slice(&rgb[start..start + nx]);
-            mask |= ((1 << nx) - 1) << (4 * j);
-        }
-        out.put(&encode_block_impl::<false>(&tile, mask, ctx));
-    };
-    let (start, stop) = (x0 * 4, (x1 * 4).min(w));
-    // Full tiles end here; a partial tile may follow.
-    let full = stop.min(w / 4 * 4).max(start);
-    for by in y0..y1 {
-        let y = by * 4;
-        if y + 4 > h {
-            for x in (start..stop).step_by(4) {
-                append_edge(x, y, out, ctx);
-            }
-            continue;
-        }
-        let rows: [&[[u8; 3]]; 4] = std::array::from_fn(|i| &rgb[(y + i) * w..(y + i + 1) * w]);
-        let mut x = start;
-        if SIMD {
-            // Two tiles at a time, loaded straight from the image rows.
-            while x + 8 <= full {
-                let pair = rows.map(|row| row[x..x + 8].as_array::<8>().unwrap());
-                // SAFETY: the caller selected this specialization after `simd::available()`.
-                let pair = unsafe { simd::encode_pair(pair, ctx) };
-                out.put(pair.as_flattened());
-                x += 8;
-            }
-        }
-        while x + 4 <= full {
-            let mut tile = [[0; 3]; 16];
-            for (dst, row) in tile.as_chunks_mut::<4>().0.iter_mut().zip(rows) {
-                dst.copy_from_slice(&row[x..x + 4]);
-            }
-            out.put(&encode_block_impl::<SIMD>(&tile, u16::MAX, ctx));
-            x += 4;
-        }
-        if x < stop {
-            append_edge(x, y, out, ctx);
-        }
     }
 }
 
@@ -2090,7 +1963,7 @@ pub fn build_container_tuned(
     if w0 * h0 * 3 != rgb.len() {
         bail!("RGB buffer length mismatch for {width}x{height}");
     }
-    encode_levels_parallel(rgb, w0, h0, usize::from(levels), &mut out, ctx);
+    encode_levels(rgb, w0, h0, usize::from(levels), &mut out, ctx);
     debug_assert_eq!(out.len(), ETC2_HEADER_BYTES + payload_len);
     Ok(out)
 }
@@ -2113,16 +1986,26 @@ pub fn container_from_artwork_bytes(bytes: &[u8], variant: ArtworkVariant) -> Re
 mod tests {
     use super::*;
 
-    fn encode_with<const SIMD: bool>(
-        pixels: &[[u8; 3]; 16],
-        tuning: &Etc2Tuning,
-    ) -> ([u8; 8], Etc2Stats) {
+    fn encode_with(pixels: &[[u8; 3]; 16], tuning: Etc2Tuning) -> ([u8; 8], Etc2Stats) {
         let mut stats = Etc2Stats::default();
         let ctx = &mut Ctx {
-            tuning,
+            tuning: &tuning,
             stats: &mut stats,
         };
-        (encode_block_impl::<SIMD>(pixels, u16::MAX, ctx), stats)
+        (encode_tile(pixels, u16::MAX, ctx), stats)
+    }
+
+    fn scalar(tuning: Etc2Tuning) -> Etc2Tuning {
+        Etc2Tuning {
+            force_scalar: true,
+            ..tuning
+        }
+    }
+
+    /// Only call after `simd::available()` returned `true`.
+    fn load(pixels: &[[u8; 3]; 16]) -> simd::Rows {
+        // SAFETY: see above.
+        unsafe { simd::Rows::load(&padded(pixels), 0, 16) }
     }
 
     // The `avx2_*` parity tests only use the shared backend interface, so they
@@ -2152,19 +2035,17 @@ mod tests {
             });
             for tuning in [Etc2Tuning::DEFAULT, Etc2Tuning::LEGACY] {
                 assert_eq!(
-                    encode_with::<true>(&pixels, &tuning),
-                    encode_with::<false>(&pixels, &tuning)
+                    encode_with(&pixels, tuning),
+                    encode_with(&pixels, scalar(tuning))
                 );
             }
             if i % 7 == 0 {
-                let other = std::array::from_fn(|_| [next(), next(), next()]);
                 // SAFETY: backend support was checked before entering the loop.
-                let plans = unsafe {
-                    simd::planar_pair(&simd::Block::new(&pixels), &simd::Block::new(&other))
+                let (plane, block) = unsafe {
+                    let plane = load(&pixels).fit();
+                    ((plane.corners(), plane.err()), load(&pixels).block())
                 };
-                assert_eq!(plans, [try_planar_full(&pixels), try_planar_full(&other)]);
-                // SAFETY: backend support was checked before entering the loop.
-                let block = unsafe { simd::Block::new(&pixels) };
+                assert_eq!(plane, try_planar_full(&pixels));
                 for iterations in 0..=3 {
                     let expected = th_endpoints(&pixels, u16::MAX, iterations);
                     // SAFETY: backend support was checked before entering the loop.
@@ -2204,7 +2085,7 @@ mod tests {
             let pixels =
                 std::array::from_fn(|_| center.map(|c| (c + next() % 63 - 31).clamp(0, 255) as u8));
             // SAFETY: backend support was checked above.
-            let block = unsafe { simd::Block::new(&pixels) };
+            let block = unsafe { load(&pixels).block() };
             for (flip, s0, s1) in [(false, &SUB_LEFT, &SUB_RIGHT), (true, &SUB_TOP, &SUB_BOT)] {
                 let tables = &MODIFIER_TABLES[..2];
                 let (cw0, err0, sel0) = eval_subblock(&pixels, u16::MAX, s0, a, tables);
@@ -2259,28 +2140,65 @@ mod tests {
                         replicate_edges,
                         ..Etc2Tuning::DEFAULT
                     };
-                    let (mut simd_stats, mut scalar_stats) =
-                        (Etc2Stats::default(), Etc2Stats::default());
-                    let (mut vector, mut scalar) = (Vec::new(), Vec::new());
-                    let pixels = rgb.as_chunks::<3>().0;
-                    let ctx = &mut Ctx {
-                        tuning: &tuning,
-                        stats: &mut simd_stats,
+                    let encode = |tuning: Etc2Tuning, runs: usize| {
+                        let mut stats = Etc2Stats::default();
+                        let ctx = &mut Ctx {
+                            tuning: &tuning,
+                            stats: &mut stats,
+                        };
+                        let (rgb, w, h) = (&rgb[..], w as usize, h as usize);
+                        let mut out = vec![[0; 8]; Level { rgb, w, h }.blocks()];
+                        for (i, run) in out.chunks_mut(runs).enumerate() {
+                            encode_run(Level { rgb, w, h }, i * runs, run, ctx);
+                        }
+                        (out.into_flattened(), stats)
                     };
-                    encode_tiles::<true>(pixels, w as usize, h as usize, &mut vector, ctx);
-                    let ctx = &mut Ctx {
-                        tuning: &tuning,
-                        stats: &mut scalar_stats,
-                    };
-                    encode_tiles::<false>(pixels, w as usize, h as usize, &mut scalar, ctx);
-                    assert_eq!(vector, scalar);
-                    assert_eq!(simd_stats, scalar_stats);
+                    let whole = encode(scalar(tuning), usize::MAX);
+                    // Any split of the blocks into runs gives the same bytes.
+                    for runs in [1, 3, usize::MAX] {
+                        assert_eq!(encode(tuning, runs), whole);
+                    }
                     if replicate_edges == Etc2Tuning::DEFAULT.replicate_edges {
-                        assert_eq!(encode_level(&rgb, w, h).unwrap(), scalar);
+                        assert_eq!(encode_level(&rgb, w, h).unwrap(), whole.0);
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn concurrent_images_share_the_pool_and_survive_a_panicking_job() {
+        let (w, h) = (300u32, 200u32);
+        let images: Vec<Vec<u8>> = (0..4u32)
+            .map(|seed| {
+                let byte = |i: u32| (i.wrapping_mul(73 + seed) ^ (i / 97)) as u8;
+                (0..w * h * 3).map(byte).collect()
+            })
+            .collect();
+        let build = |rgb: &[u8], tuning: &Etc2Tuning| {
+            let mut stats = Etc2Stats::default();
+            let bytes = build_container_tuned(rgb, w, h, true, tuning, &mut stats).unwrap();
+            (bytes, stats)
+        };
+        let expected: Vec<_> = images
+            .iter()
+            .map(|rgb| build(rgb, &scalar(Etc2Tuning::DEFAULT)))
+            .collect();
+        std::thread::scope(|scope| {
+            for (rgb, expected) in images.iter().zip(&expected) {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        assert_eq!(build(rgb, &Etc2Tuning::DEFAULT), *expected);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for _ in 0..3 {
+                    let job = || pool::run(&|| panic!("expected by this test"));
+                    assert!(std::panic::catch_unwind(job).is_err());
+                }
+            });
+        });
     }
 
     #[test]
@@ -2335,8 +2253,8 @@ mod tests {
                 ];
             }
         }
-        let ([o, h, v], p_err) = try_planar(&grad, 0xFFFF);
-        let p_blk = pack_planar(o, h, v);
+        let (planar, p_err) = try_planar(&grad, 0xFFFF);
+        let p_blk = pack_planar(planar);
         assert!(p_err < 2500, "planar gradient error too high: {p_err}");
         let hi = u32::from_be_bytes(p_blk[0..4].try_into().unwrap());
         assert_ne!(hi & 2, 0, "planar must set diff bit");

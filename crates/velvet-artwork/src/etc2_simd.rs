@@ -9,20 +9,23 @@
 //! ```text
 //! const BACKEND_ID: u8;       // 1 = AVX2, 2 = NEON (bench `backend_id`)
 //! fn available() -> bool;     // runtime CPU check, safe to call anywhere
-//! struct Block;               // one full 4x4 tile, in whatever layout suits the backend
+//! struct Rows;                // one full 4x4 tile as loaded from its image rows (`Copy`)
+//! struct Plane;               // a tile's planar fit, still packed (`Copy`)
+//! struct Block;               // a tile regrouped for the mode search
 //! struct Split;               // a Block regrouped into its two sub-blocks
 //!
-//! // Loading
-//! Block::new(pixels: &[[u8; 3]; 16]) -> Block             // row-major tile
-//! Block::pair(rows: [&[[u8; 3]; 8]; 4]) -> [Block; 2]     // two adjacent tiles, four image rows
+//! // Entry point: owns the per-tile control flow. Encodes `out.len()`
+//! // horizontally adjacent full tiles, the first at byte `at` of `rgb`.
+//! encode_tiles(rgb: &[u8], at: usize, stride: usize, out: &mut [[u8; 8]], ctx: &mut Ctx)
 //!
-//! // Entry points: these two own the per-tile control flow
-//! search(block: &Block, planar: (Planar, i64), ctx: &mut Ctx) -> [u8; 8]
-//! encode_pair(rows: [&[[u8; 3]; 8]; 4], ctx: &mut Ctx) -> [[u8; 8]; 2]
+//! // Kernels called back by the shared batch loop
+//! Rows::load(rgb: &[u8], at: usize, stride: usize) -> Rows
+//! Rows::fit(&self) -> Plane
+//! Plane::err(&self) -> i64
+//! Plane::corners(&self) -> Planar
+//! Rows::block(&self) -> Block
 //!
 //! // Kernels called back by the shared search
-//! Block::planar(&self) -> (Planar, i64)
-//! planar_pair(a: &Block, b: &Block) -> [(Planar, i64); 2]
 //! Block::split(&self, flip: bool) -> (Split, [[i32; 3]; 2])
 //! subblock(split: &Split, flip: bool, second: bool, base: [i32; 3], tables: usize)
 //!     -> (usize, i64, u32)
@@ -43,17 +46,18 @@
 //!   is called inside `unsafe {}` after `available()` returned `true`. Here
 //!   that is implied by `#[target_feature]`; a backend whose functions would
 //!   be safe to call must declare them `unsafe fn`.
-//! * `search` is a one-line trampoline,
-//!   `super::search_modes(super::Tile::Simd(block), planar, ctx)`. The shared
-//!   search is `#[inline(always)]`, so it is compiled here with the backend's
-//!   CPU features and the kernels inline into it. `encode_pair` is
-//!   `Block::pair`, `planar_pair`, then one `search` per tile.
+//! * `encode_tiles` is a one-line trampoline,
+//!   `super::encode_batches(rgb, at, stride, out, ctx)`. The shared batch loop
+//!   and mode search are `#[inline(always)]`, so they are compiled here with
+//!   the backend's CPU features and the kernels inline into them.
+//! * `Rows::load` reads 16 bytes per 12-byte row: from 4 bytes before the tile,
+//!   or from the tile itself when `at < 4`. It must bounds-check them.
 //! * Results are **bit-exact** with the portable functions in `etc2.rs`,
 //!   including tie-breaks (first minimum wins):
 //!
 //!   | backend            | portable reference                         |
 //!   | ------------------ | ------------------------------------------ |
-//!   | `Block::planar`, `planar_pair` | `try_planar_full`              |
+//!   | `Rows::fit`        | `try_planar_full`                          |
 //!   | `Block::split` means | `subblock_mean`                          |
 //!   | `subblock`         | `eval_subblock` over `MODIFIER_TABLES[..tables]` |
 //!   | `narrow_pair`      | the best pair of two `eval_subblock` calls |
@@ -63,8 +67,8 @@
 //!
 //!   The `avx2_matches_scalar_*` tests (backend-neutral despite the name) and
 //!   the bench's `container_fnv` under `--scalar` enforce it.
-//! * The planar fit is returned unpacked (`Planar`, three RGB corners) with
-//!   its error; the shared search packs it only if no other mode beats it.
+//! * The shared search only needs the planar fit's error; its corners
+//!   (`Planar`) are extracted and packed only if no other mode beats it.
 //! * `subblock` returns `(table, error, selectors)` for the best of the first
 //!   `tables` modifier tables (2 in the narrow tier, otherwise all 8).
 //!   `selectors` is this sub-block's share of the block's 32-bit selector
@@ -128,145 +132,194 @@ pub(super) fn downsample_row(top: &[u8], bot: &[u8], dst: &mut [u8]) -> usize {
     done
 }
 
+/// Four image rows of a full tile, each as `RRRR GGGG BBBB 0000`.
+#[derive(Clone, Copy)]
+pub(super) struct Rows([__m128i; 4]);
+
+/// `(a, b, c, d)` in every four 16-bit lanes: one weight per image column.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn columns(a: i16, b: i16, c: i16, d: i16) -> __m256i {
+    _mm256_setr_epi16(a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d)
+}
+
+/// Even lanes: `a[2k] + a[2k + 1]`. Odd lanes: the same of `b`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn pair_sums(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_add_epi32(
+        _mm256_blend_epi32::<0b1010_1010>(a, _mm256_slli_epi64::<32>(b)),
+        _mm256_blend_epi32::<0b1010_1010>(_mm256_srli_epi64::<32>(a), b),
+    )
+}
+
+/// Corner numerators over 80 to `R6 G7 B6`, channels in lane pairs.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn quantize_corners(n: __m256i) -> __m256i {
+    let rounded = _mm256_add_epi32(n, _mm256_set1_epi32(40));
+    let rounded = _mm256_min_epi32(
+        _mm256_max_epi32(rounded, _mm256_setzero_si256()),
+        _mm256_set1_epi32(255 * 80),
+    );
+    // Exact division by 80 on [0, 20400], then an exact (t + 128) / 255. All
+    // factors fit in i16, so `madd` stands in for the slower 32-bit multiply.
+    let color = _mm256_srli_epi32::<21>(_mm256_madd_epi16(rounded, _mm256_set1_epi32(26_215)));
+    let levels = _mm256_setr_epi32(63, 63, 127, 127, 63, 63, 0, 0);
+    let t = _mm256_add_epi32(_mm256_madd_epi16(color, levels), _mm256_set1_epi32(128));
+    _mm256_srli_epi32::<8>(_mm256_add_epi32(
+        _mm256_add_epi32(t, _mm256_set1_epi32(1)),
+        _mm256_srli_epi32::<8>(t),
+    ))
+}
+
+/// `R6 G7 B6` back to 8 bits: `(q * 65) >> 4` and `(q * 129) >> 6` in one shift.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn expand_corners(q: __m256i) -> __m256i {
+    let factors = _mm256_setr_epi32(260, 260, 129, 129, 260, 260, 0, 0);
+    _mm256_srli_epi32::<6>(_mm256_madd_epi16(q, factors))
+}
+
+impl Rows {
+    /// Every tile but an image's first is loaded from 4 bytes early, which
+    /// keeps the image's last tile inside the buffer.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn load(rgb: &[u8], at: usize, stride: usize) -> Self {
+        let (from, key) = if at < 4 {
+            let key = _mm_setr_epi8(0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, -1, -1, -1, -1);
+            (at, key)
+        } else {
+            let key = _mm_setr_epi8(4, 7, 10, 13, 5, 8, 11, 14, 6, 9, 12, 15, -1, -1, -1, -1);
+            (at - 4, key)
+        };
+        Self(std::array::from_fn(|y| {
+            let row: &[u8; 16] = rgb[from + y * stride..].first_chunk().unwrap();
+            // SAFETY: one unaligned 16-byte load from a 16-byte array.
+            _mm_shuffle_epi8(unsafe { _mm_loadu_si128(row.as_ptr().cast()) }, key)
+        }))
+    }
+
+    /// Least-squares plane through the tile, all three channels at once.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn fit(&self) -> Plane {
+        let rows = self.0.map(|row| _mm256_cvtepu8_epi16(row));
+        let [a, b, c, d] = rows;
+        // Each corner of `try_planar_full` is a dot product with the pixels.
+        // Its x weights fall on the column sums and its y weights on the row
+        // slope, so no channel needs a loop of its own.
+        let sums = _mm256_add_epi16(_mm256_add_epi16(a, b), _mm256_add_epi16(c, d));
+        let slope = _mm256_add_epi16(
+            _mm256_mullo_epi16(_mm256_sub_epi16(d, a), _mm256_set1_epi16(3)),
+            _mm256_sub_epi16(c, b),
+        );
+        let left = _mm256_madd_epi16(sums, columns(14, 8, 2, -4));
+        let right = _mm256_madd_epi16(sums, columns(-10, 0, 10, 20));
+        let upper = _mm256_madd_epi16(slope, _mm256_set1_epi16(-3));
+        let lower = _mm256_madd_epi16(slope, _mm256_set1_epi16(5));
+        let oh = quantize_corners(pair_sums(
+            _mm256_add_epi32(left, upper),
+            _mm256_add_epi32(right, upper),
+        ));
+        let v = _mm256_add_epi32(left, lower);
+        let v = quantize_corners(pair_sums(v, v));
+
+        // Rebuild the plane as the decoder will, one image row at a time.
+        let (oh_rgb, v_rgb) = (expand_corners(oh), expand_corners(v));
+        // The even or odd 32-bit lanes, each repeated over four 16-bit ones.
+        let even = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            0, 1, 0, 1, 0, 1, 0, 1, 8, 9, 8, 9, 8, 9, 8, 9,
+        ));
+        let odd = _mm256_add_epi8(even, _mm256_set1_epi8(4));
+        let origin = _mm256_shuffle_epi8(oh_rgb, even);
+        let across = _mm256_sub_epi16(_mm256_shuffle_epi8(oh_rgb, odd), origin);
+        let down = _mm256_sub_epi16(_mm256_shuffle_epi8(v_rgb, even), origin);
+        let mut fitted = _mm256_add_epi16(
+            _mm256_add_epi16(_mm256_slli_epi16::<2>(origin), _mm256_set1_epi16(2)),
+            _mm256_mullo_epi16(across, columns(0, 1, 2, 3)),
+        );
+        let weights = _mm256_setr_epi16(3, 3, 3, 3, 5, 5, 5, 5, 2, 2, 2, 2, 0, 0, 0, 0);
+        let mut err = _mm256_setzero_si256();
+        for row in rows {
+            let color = _mm256_max_epi16(
+                _mm256_setzero_si256(),
+                _mm256_min_epi16(_mm256_set1_epi16(255), _mm256_srai_epi16::<2>(fitted)),
+            );
+            let diff = _mm256_sub_epi16(row, color);
+            let weighted = _mm256_mullo_epi16(diff, weights);
+            err = _mm256_add_epi32(err, _mm256_madd_epi16(diff, weighted));
+            fitted = _mm256_add_epi16(fitted, down);
+        }
+        Plane {
+            oh,
+            v,
+            err: sum(err),
+        }
+    }
+
+    /// Row-major channel planes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn block(&self) -> Block {
+        let [a, b, c, d] = self.0;
+        let (rg0, rg1) = (_mm_unpacklo_epi32(a, b), _mm_unpacklo_epi32(c, d));
+        let (b0, b1) = (_mm_unpackhi_epi32(a, b), _mm_unpackhi_epi32(c, d));
+        Block([
+            _mm_unpacklo_epi64(rg0, rg1),
+            _mm_unpackhi_epi64(rg0, rg1),
+            _mm_unpacklo_epi64(b0, b1),
+        ])
+    }
+}
+
+/// A planar fit: the quantized origin and horizontal corners in the even and
+/// odd lanes of `oh`, the vertical one in the even lanes of `v`.
+#[derive(Clone, Copy)]
+pub(super) struct Plane {
+    oh: __m256i,
+    v: __m256i,
+    err: i32,
+}
+
+impl Plane {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn err(&self) -> i64 {
+        i64::from(self.err)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn corners(&self) -> super::Planar {
+        let (oh, v) = (store8(self.oh), store8(self.v));
+        [
+            [oh[0], oh[2], oh[4]],
+            [oh[1], oh[3], oh[5]],
+            [v[0], v[2], v[4]],
+        ]
+        .map(|corner| corner.map(|q| q as u32))
+    }
+}
+
+/// Encode adjacent full tiles. The shared batch loop and mode search are
+/// inlined here, so they and the kernels are compiled with AVX2 enabled.
+#[target_feature(enable = "avx2")]
+pub(super) fn encode_tiles(
+    rgb: &[u8],
+    at: usize,
+    stride: usize,
+    out: &mut [[u8; 8]],
+    ctx: &mut super::Ctx,
+) {
+    super::encode_batches(rgb, at, stride, out, ctx);
+}
+
+/// A full tile's row-major channel planes.
 pub(super) struct Block([__m128i; 3]);
 
 impl Block {
-    #[target_feature(enable = "avx2")]
-    pub(super) fn new(pixels: &[[u8; 3]; 16]) -> Self {
-        let p = pixels.as_ptr().cast::<u8>();
-        // SAFETY: all four unaligned loads stay inside the 48-byte block.
-        let (a, b, c, d) = unsafe {
-            let load = |off| _mm_loadu_si128(p.add(off).cast());
-            (load(0), load(12), load(24), _mm_srli_si128::<4>(load(32)))
-        };
-        let channel = |i| {
-            let key = _mm_setr_epi8(
-                i,
-                i + 3,
-                i + 6,
-                i + 9,
-                -1,
-                -1,
-                -1,
-                -1,
-                -1,
-                -1,
-                -1,
-                -1,
-                -1,
-                -1,
-                -1,
-                -1,
-            );
-            let row = |v| _mm_shuffle_epi8(v, key);
-            _mm_unpacklo_epi64(
-                _mm_unpacklo_epi32(row(a), row(b)),
-                _mm_unpacklo_epi32(row(c), row(d)),
-            )
-        };
-        Self([channel(0), channel(1), channel(2)])
-    }
-
-    /// Two adjacent tiles from four rows of eight pixels. Every load stays
-    /// inside its 24-byte row, and reads the image directly: going through a
-    /// copied tile would stall on store-to-load forwarding.
-    #[target_feature(enable = "avx2")]
-    pub(super) fn pair(rows: [&[[u8; 3]; 8]; 4]) -> [Self; 2] {
-        let tile = |offset: usize| {
-            // SAFETY: `offset` is 0 or 8, so each 16-byte load fits the row.
-            let load = |row: usize| unsafe {
-                _mm_loadu_si128(rows[row].as_ptr().cast::<u8>().add(offset).cast())
-            };
-            // The tile's 12 bytes start at byte 0 or 12 of the row.
-            let skip = (offset / 2) as i8;
-            let planar = _mm256_broadcastsi128_si256(_mm_setr_epi8(
-                skip,
-                skip + 3,
-                skip + 6,
-                skip + 9,
-                skip + 1,
-                skip + 4,
-                skip + 7,
-                skip + 10,
-                skip + 2,
-                skip + 5,
-                skip + 8,
-                skip + 11,
-                -1,
-                -1,
-                -1,
-                -1,
-            ));
-            // As dwords: [R0 G0 B0 _ | R1 G1 B1 _] and [R2 G2 B2 _ | R3 G3 B3 _].
-            let top = _mm256_shuffle_epi8(_mm256_set_m128i(load(1), load(0)), planar);
-            let bottom = _mm256_shuffle_epi8(_mm256_set_m128i(load(3), load(2)), planar);
-            let rows_first = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-            // [R0 R2 G0 G2 | R1 R3 G1 G3] -> [R0 R1 R2 R3 | G0 G1 G2 G3]
-            let rg = _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi32(top, bottom), rows_first);
-            let b = _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi32(top, bottom), rows_first);
-            Self([
-                _mm256_castsi256_si128(rg),
-                _mm256_extracti128_si256::<1>(rg),
-                _mm256_castsi256_si128(b),
-            ])
-        };
-        [tile(0), tile(8)]
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(super) fn planar(&self) -> (super::Planar, i64) {
-        let wx = _mm_setr_epi8(-3, -1, 1, 3, -3, -1, 1, 3, -3, -1, 1, 3, -3, -1, 1, 3);
-        let wy = _mm_setr_epi8(-3, -3, -3, -3, -1, -1, -1, -1, 1, 1, 1, 1, 3, 3, 3, 3);
-        let mut endpoints = [[0; 3]; 3];
-        let mut err = 0;
-        for (i, p) in self.0.into_iter().enumerate() {
-            let dot = |w| {
-                let v = _mm_madd_epi16(_mm_maddubs_epi16(p, w), _mm_set1_epi16(1));
-                let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0x4e>(v));
-                _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32::<0xb1>(v)))
-            };
-            let dx = dot(wx);
-            let dy = dot(wy);
-            let s = _mm_sad_epu8(p, _mm_setzero_si128());
-            let total = _mm_cvtsi128_si32(s) + _mm_extract_epi32::<2>(s);
-            let orig = 5 * total - 3 * (dx + dy);
-            let endpoint = |n: i32| {
-                let value = (n + 40) / 80;
-                let q = if i == 1 {
-                    super::quant_7(value)
-                } else {
-                    super::quant_6(value)
-                };
-                if i == 1 {
-                    (q, super::extend_7to8(q))
-                } else {
-                    (q, super::extend_6to8(q))
-                }
-            };
-            let (o, eo) = endpoint(orig);
-            let (h, eh) = endpoint(orig + 8 * dx);
-            let (v, ev) = endpoint(orig + 8 * dy);
-            endpoints[0][i] = o;
-            endpoints[1][i] = h;
-            endpoints[2][i] = v;
-            let x = _mm256_setr_epi16(0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3);
-            let y = _mm256_setr_epi16(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
-            let a = _mm256_mullo_epi16(x, _mm256_set1_epi16((eh - eo) as i16));
-            let b = _mm256_mullo_epi16(y, _mm256_set1_epi16((ev - eo) as i16));
-            let fitted = _mm256_srai_epi16::<2>(_mm256_add_epi16(
-                _mm256_add_epi16(a, b),
-                _mm256_set1_epi16((4 * eo + 2) as i16),
-            ));
-            let bound = _mm256_max_epi16(
-                _mm256_setzero_si256(),
-                _mm256_min_epi16(_mm256_set1_epi16(255), fitted),
-            );
-            let diff = _mm256_sub_epi16(_mm256_cvtepu8_epi16(p), bound);
-            err += [3, 5, 2][i] * sum(_mm256_madd_epi16(diff, diff));
-        }
-        (endpoints, i64::from(err))
-    }
-
     #[target_feature(enable = "avx2")]
     pub(super) fn split(&self, flip: bool) -> (Split, [[i32; 3]; 2]) {
         let key = if flip {
@@ -286,116 +339,6 @@ impl Block {
 fn sum_each_128(v: __m256i) -> __m256i {
     let pairs = _mm256_add_epi32(v, _mm256_shuffle_epi32::<0x4e>(v));
     _mm256_add_epi32(pairs, _mm256_shuffle_epi32::<0xb1>(pairs))
-}
-
-/// Keep adjacent tiles in separate 128-bit lanes through the planar fit.
-#[target_feature(enable = "avx2")]
-pub(super) fn planar_pair(a: &Block, b: &Block) -> [(super::Planar, i64); 2] {
-    let wx = _mm256_broadcastsi128_si256(_mm_setr_epi8(
-        -3, -1, 1, 3, -3, -1, 1, 3, -3, -1, 1, 3, -3, -1, 1, 3,
-    ));
-    let wy = _mm256_broadcastsi128_si256(_mm_setr_epi8(
-        -3, -3, -3, -3, -1, -1, -1, -1, 1, 1, 1, 1, 3, 3, 3, 3,
-    ));
-    let zero = _mm256_setzero_si256();
-    let mut err = zero;
-    // Per channel: lanes 0..3 are block `a`'s [origin, horizontal, vertical, _],
-    // lanes 4..7 block `b`'s.
-    let mut quantized = [[0u32; 8]; 3];
-    for i in 0..3 {
-        let src = _mm256_set_m128i(b.0[i], a.0[i]);
-        let moment = |w| {
-            sum_each_128(_mm256_madd_epi16(
-                _mm256_maddubs_epi16(src, w),
-                _mm256_set1_epi16(1),
-            ))
-        };
-        let (dx, dy) = (moment(wx), moment(wy));
-        let totals = _mm256_sad_epu8(src, zero);
-        let totals = _mm256_add_epi32(totals, _mm256_shuffle_epi32::<0x4e>(totals));
-        let totals = _mm256_shuffle_epi32::<0>(totals);
-        let xy = _mm256_add_epi32(dx, dy);
-        let o = _mm256_sub_epi32(
-            _mm256_add_epi32(totals, _mm256_slli_epi32::<2>(totals)),
-            _mm256_add_epi32(xy, _mm256_slli_epi32::<1>(xy)),
-        );
-        let h = _mm256_add_epi32(o, _mm256_slli_epi32::<3>(dx));
-        let v = _mm256_add_epi32(o, _mm256_slli_epi32::<3>(dy));
-        let n = _mm256_blend_epi32::<0x44>(_mm256_blend_epi32::<0x22>(o, h), v);
-        let n = _mm256_min_epi32(
-            _mm256_max_epi32(_mm256_add_epi32(n, _mm256_set1_epi32(40)), zero),
-            _mm256_set1_epi32(255 * 80),
-        );
-        // Exact unsigned division by 80 on [0, 20400]. The following /255
-        // identity is exact for t in [0, 65534].
-        let color = _mm256_srli_epi32::<22>(_mm256_mullo_epi32(n, _mm256_set1_epi32(52429)));
-        let t = _mm256_add_epi32(
-            _mm256_mullo_epi32(color, _mm256_set1_epi32(if i == 1 { 127 } else { 63 })),
-            _mm256_set1_epi32(128),
-        );
-        let q = _mm256_srli_epi32::<8>(_mm256_add_epi32(
-            _mm256_add_epi32(t, _mm256_set1_epi32(1)),
-            _mm256_srli_epi32::<8>(t),
-        ));
-        // SAFETY: one unaligned 32-byte store into a 32-byte array.
-        unsafe { _mm256_storeu_si256(quantized[i].as_mut_ptr().cast(), q) };
-        let expanded = if i == 1 {
-            _mm256_or_si256(_mm256_slli_epi32::<1>(q), _mm256_srli_epi32::<6>(q))
-        } else {
-            _mm256_or_si256(_mm256_slli_epi32::<2>(q), _mm256_srli_epi32::<4>(q))
-        };
-        let expand_lanes = |v| _mm256_packs_epi32(v, v);
-        let o = _mm256_shuffle_epi32::<0>(expanded);
-        let dx = expand_lanes(_mm256_sub_epi32(_mm256_shuffle_epi32::<0x55>(expanded), o));
-        let dy = expand_lanes(_mm256_sub_epi32(_mm256_shuffle_epi32::<0xaa>(expanded), o));
-        let x = _mm256_setr_epi16(0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3);
-        let y = _mm256_setr_epi16(0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1);
-        let start = _mm256_add_epi16(
-            expand_lanes(_mm256_slli_epi32::<2>(o)),
-            _mm256_set1_epi16(2),
-        );
-        let top = _mm256_add_epi16(
-            start,
-            _mm256_add_epi16(_mm256_mullo_epi16(dx, x), _mm256_mullo_epi16(dy, y)),
-        );
-        let bottom = _mm256_add_epi16(top, _mm256_slli_epi16::<1>(dy));
-        let residual = |p, fitted| {
-            let fitted = _mm256_srai_epi16::<2>(fitted);
-            let fitted = _mm256_max_epi16(zero, _mm256_min_epi16(_mm256_set1_epi16(255), fitted));
-            let diff = _mm256_sub_epi16(p, fitted);
-            _mm256_madd_epi16(diff, diff)
-        };
-        let rgb = _mm256_add_epi32(
-            residual(_mm256_unpacklo_epi8(src, zero), top),
-            residual(_mm256_unpackhi_epi8(src, zero), bottom),
-        );
-        err = _mm256_add_epi32(
-            err,
-            _mm256_mullo_epi32(rgb, _mm256_set1_epi32([3, 5, 2][i])),
-        );
-    }
-    let err = sum_each_128(err);
-    let endpoints =
-        |lane: usize| std::array::from_fn(|k| quantized.map(|channel| channel[lane + k]));
-    [
-        (endpoints(0), i64::from(_mm256_extract_epi32::<0>(err))),
-        (endpoints(4), i64::from(_mm256_extract_epi32::<4>(err))),
-    ]
-}
-
-/// The SIMD instance of the shared mode search: `search_modes` is inlined
-/// here, so it and the kernels it calls are compiled with AVX2 enabled.
-#[target_feature(enable = "avx2")]
-pub(super) fn search(block: &Block, planar: (super::Planar, i64), ctx: &mut super::Ctx) -> [u8; 8] {
-    super::search_modes(super::Tile::Simd(block), planar, ctx)
-}
-
-/// Two adjacent full tiles: one shared planar fit, then a search each.
-#[target_feature(enable = "avx2")]
-pub(super) fn encode_pair(rows: [&[[u8; 3]; 8]; 4], ctx: &mut super::Ctx) -> [[u8; 8]; 2] {
-    let [first, second] = Block::pair(rows);
-    let [pa, pb] = planar_pair(&first, &second);
-    [search(&first, pa, ctx), search(&second, pb, ctx)]
 }
 
 pub(super) struct Split([__m128i; 3]);

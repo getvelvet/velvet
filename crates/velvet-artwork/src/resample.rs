@@ -108,7 +108,9 @@ fn taps(src: u32, axis: Axis, filter: FilterType) -> Vec<Tap> {
             1.0
         } else {
             let x = x * std::f32::consts::PI;
-            x.sin() / x
+            // Through f64: libms disagree on the last bit of `f32::sin`, which
+            // can move a cached pixel by one between platforms.
+            f64::from(x).sin() as f32 / x
         }
     }
 

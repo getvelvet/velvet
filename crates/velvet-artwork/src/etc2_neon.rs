@@ -20,9 +20,9 @@ type Error = [int32x4_t; 2];
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn load_indices(indices: &[u8; 16]) -> uint8x16_t {
+fn load_bytes(bytes: &[u8; 16]) -> uint8x16_t {
     // SAFETY: the array has 16 readable bytes and the module requires NEON.
-    unsafe { vld1q_u8(indices.as_ptr()) }
+    unsafe { vld1q_u8(bytes.as_ptr()) }
 }
 
 #[inline]
@@ -124,38 +124,78 @@ pub(super) unsafe fn downsample_row(top: &[u8], bot: &[u8], dst: &mut [u8]) -> u
     done
 }
 
+/// A full tile as loaded. The planar fit and the mode search both work on
+/// channel planes here, so this is already the `Block`.
+#[derive(Clone, Copy)]
+pub(super) struct Rows(Block);
+
+impl Rows {
+    /// Every tile but an image's first is loaded from 4 bytes early, which
+    /// keeps the image's last tile inside the buffer.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn load(rgb: &[u8], at: usize, stride: usize) -> Self {
+        const AT_0: [u8; 16] = [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, 255, 255, 255, 255];
+        const AT_4: [u8; 16] = [4, 7, 10, 13, 5, 8, 11, 14, 6, 9, 12, 15, 255, 255, 255, 255];
+        let (from, key) = if at < 4 { (at, &AT_0) } else { (at - 4, &AT_4) };
+        let key = load_bytes(key);
+        // Each row as [RRRR GGGG BBBB 0000].
+        let [a, b, c, d]: [_; 4] = std::array::from_fn(|y| {
+            let row: &[u8; 16] = rgb[from + y * stride..].first_chunk().unwrap();
+            vreinterpretq_u32_u8(vqtbl1q_u8(load_bytes(row), key))
+        });
+        let (rg0, rg1) = (vzip1q_u32(a, b), vzip1q_u32(c, d));
+        let (b0, b1) = (vzip2q_u32(a, b), vzip2q_u32(c, d));
+        let halves = |a, b| (vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b));
+        let (rg, b) = (halves(rg0, rg1), halves(b0, b1));
+        Self(Block([
+            vreinterpretq_u8_u64(vzip1q_u64(rg.0, rg.1)),
+            vreinterpretq_u8_u64(vzip2q_u64(rg.0, rg.1)),
+            vreinterpretq_u8_u64(vzip1q_u64(b.0, b.1)),
+        ]))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn fit(&self) -> Plane {
+        let (corners, err) = self.0.planar();
+        Plane { corners, err }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn block(&self) -> Block {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Plane {
+    corners: Planar,
+    err: i64,
+}
+
+impl Plane {
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn err(&self) -> i64 {
+        self.err
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn corners(&self) -> Planar {
+        self.corners
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Block([uint8x16_t; 3]);
 
 impl Block {
     #[inline]
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn new(pixels: &[[u8; 3]; 16]) -> Self {
-        // SAFETY: the array holds all 48 bytes read by the three-way load,
-        // which supports unaligned input. This module is compiled with NEON.
-        let rgb = unsafe { vld3q_u8(pixels.as_ptr().cast()) };
-        Self([rgb.0, rgb.1, rgb.2])
-    }
-
-    #[inline]
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn pair(rows: [&[[u8; 3]; 8]; 4]) -> [Self; 2] {
-        let rows = rows.map(|row| {
-            // SAFETY: each row holds the eight RGB pixels read by vld3_u8.
-            let rgb = unsafe { vld3_u8(row.as_ptr().cast()) };
-            [rgb.0, rgb.1, rgb.2].map(|c| vreinterpret_u32_u8(c))
-        });
-        let channels: [_; 3] = std::array::from_fn(|c| {
-            // One u32 lane holds a tile's four pixels from one image row.
-            let even = vcombine_u32(rows[0][c], rows[2][c]);
-            let odd = vcombine_u32(rows[1][c], rows[3][c]);
-            [vtrn1q_u32(even, odd), vtrn2q_u32(even, odd)].map(|c| vreinterpretq_u8_u32(c))
-        });
-        [Self(channels.map(|c| c[0])), Self(channels.map(|c| c[1]))]
-    }
-
-    #[inline]
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn planar(&self) -> (Planar, i64) {
+    fn planar(&self) -> (Planar, i64) {
         const WX: [i16; 8] = [-3, -1, 1, 3, -3, -1, 1, 3];
         const WY: [i16; 8] = [-3, -3, -3, -3, -1, -1, -1, -1];
         const X: [i16; 8] = [0, 1, 2, 3, 0, 1, 2, 3];
@@ -260,7 +300,7 @@ impl Block {
     #[inline]
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn split(&self, flip: bool) -> (Split, [[i32; 3]; 2]) {
-        let indices = load_indices(if flip { &FLIPPED } else { &TRANSPOSE });
+        let indices = load_bytes(if flip { &FLIPPED } else { &TRANSPOSE });
         let split = Split(self.0.map(|c| vqtbl1q_u8(c, indices)));
         let means = split.means();
         (split, means)
@@ -305,7 +345,7 @@ impl Block {
     /// Score both T orders and the parity-compatible H order per distance.
     #[target_feature(enable = "neon")]
     fn th_modes(&self, [q0, q1]: [[u32; 3]; 2], limit: i64) -> Option<([u8; 8], i64)> {
-        let indices = load_indices(&TRANSPOSE);
+        let indices = load_bytes(&TRANSPOSE);
         let data = self.0.map(|c| vqtbl1q_u8(c, indices));
         let pixels = [widen(data, false), widen(data, true)];
         let c0 = Endpoint::new(pixels, q0.map(super::extend_4to8));
@@ -365,26 +405,15 @@ impl Block {
     }
 }
 
-#[inline]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn planar_pair(a: &Block, b: &Block) -> [(Planar, i64); 2] {
-    // SAFETY: the caller guarantees NEON.
-    unsafe { [a.planar(), b.planar()] }
-}
-
-#[target_feature(enable = "neon")]
-pub(super) unsafe fn search(block: &Block, planar: (Planar, i64), ctx: &mut Ctx) -> [u8; 8] {
-    super::search_modes(super::Tile::Simd(block), planar, ctx)
-}
-
-#[target_feature(enable = "neon")]
-pub(super) unsafe fn encode_pair(rows: [&[[u8; 3]; 8]; 4], ctx: &mut Ctx) -> [[u8; 8]; 2] {
-    // SAFETY: the caller guarantees NEON.
-    unsafe {
-        let [first, second] = Block::pair(rows);
-        let [pa, pb] = planar_pair(&first, &second);
-        [search(&first, pa, ctx), search(&second, pb, ctx)]
-    }
+pub(super) unsafe fn encode_tiles(
+    rgb: &[u8],
+    at: usize,
+    stride: usize,
+    out: &mut [[u8; 8]],
+    ctx: &mut Ctx,
+) {
+    super::encode_batches(rgb, at, stride, out, ctx);
 }
 
 #[target_feature(enable = "neon")]
