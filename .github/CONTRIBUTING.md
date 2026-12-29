@@ -62,7 +62,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 | :--- | :--- | :--- |
 | `crates/velvet-proto` | Rust (MIT) | Canonical HTTP/WS wire structs, device profiles, and network helpers |
 | `crates/velvet-ranker` | Rust | Zero-allocation release title parser and optical/HDR/codec stream scorer |
-| `crates/velvet-db` | Rust (Turso 0.8) | Embedded async database for watch progress, warm rails, palettes, devices, and tokens |
+| `crates/velvet-db` | Rust (SQLite 3 / `rusqlite` 0.43) | Embedded WAL-mode SQLite database for watch progress, warm rails, palettes, devices, and tokens |
 | `crates/velvet-artwork` | Rust | Pre-sized artwork cache (JPEG q84 opaque + WebP clearlogo) and adaptive focus RGB extraction |
 | `crates/velvet-plugins` | Rust (Wasmtime 51) | Component Model plugin host, capability-gated HTTP, `auth-slot` injection, SSRF guards |
 | `crates/velvet-mcp` | Rust | MCP server (stdio and opt-in Streamable HTTP) exposing safe setup, diagnostics, and playback tools |
@@ -83,8 +83,8 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 
 - **Rust workspace (`crates/`):**
   - [`rust-toolchain.toml`](../rust-toolchain.toml) pins Rust `1.99` with Clippy and rustfmt, matching CI. The workspace MSRV is Rust `>= 1.97` (edition 2024, Wasmtime 51).
-  - A host C compiler (`cc`), which the `ring` TLS dependency needs. Velvet's own crates are pure Rust.
-  - For `./scripts/verify.sh --cross`, install the Rust targets you want to check with `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin`. Windows GNU builds use `windres` for Turso’s version resource. The verifier also accepts `x86_64-w64-mingw32-windres`, `llvm-windres` or the LLVM tools from an installed Android NDK.
+  - A host C compiler (`cc`), which the bundled SQLite (`libsqlite3-sys`) and the `ring` TLS dependency need. Velvet's own crates are pure Rust.
+  - For `./scripts/verify.sh --cross`, install the Rust targets you want to check with `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin`. The C code in `libsqlite3-sys` and `ring` is cross-compiled with `zig cc`.
 - **TV UI engine (`client-tv/engine`):**
   - Zig `0.17.1`.
   - On Linux, `libegl-dev` and `libgles-dev` (or distro equivalents) are only needed for `zig build` and the headless `velvet-sim` simulator (`zig build test` is GL-free).

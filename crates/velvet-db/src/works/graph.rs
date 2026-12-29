@@ -18,11 +18,11 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
 
+use crate::sqlite::Connection;
+#[cfg(test)]
+use crate::sqlite::Value as TursoValue;
 use anyhow::{Context, Result};
 use chrono::Utc;
-use turso::Connection;
-#[cfg(test)]
-use turso::Value as TursoValue;
 use velvet_proto::{
     ConnectionRole, EdgeKind, EdgeNodeKind, EntityHop, WorkConnection, WorkRecord,
     select_connections,

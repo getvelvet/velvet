@@ -1,15 +1,17 @@
 //! A lazily loaded, immutable snapshot of the title search tables.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use anyhow::{Context, Result};
-use turso::{Connection, core};
+
+use crate::sqlite::Connection;
+use crate::stamp::OpenLease;
 
 use super::recall_index::RecallIndex;
 use super::text::{TitleForm, query_terms, strip_article};
 use super::*;
-use crate::stamp::{Leased, OpenLease};
 
 /// Turso does not expose SQLite's `PRAGMA data_version`. A transactional
 /// revision makes the cache coherent even when another handle (or an older
@@ -98,37 +100,29 @@ pub(crate) fn file_id(path: impl AsRef<std::path::Path>) -> Option<(u64, u64)> {
     }
 }
 
-struct WalReader(Leased<Mutex<Arc<core::Connection>>>);
+static NEXT_OBSERVER_GEN: AtomicU32 = AtomicU32::new(1);
+
+struct WalReader {
+    gen_id: u32,
+    conn: Connection,
+}
 
 impl WalReader {
-    fn open(path: &str, expected: (u64, u64), lease: &Arc<OpenLease>) -> Option<Self> {
-        // Core and the async SDK share Turso's inode-keyed Database registry.
-        // The extra connection pins the same committed WAL view without SQL.
-        // Only use it for a verified regular file, never for memory or MVCC.
-        let opts =
-            core::OpenOptions::new(Arc::new(core::SqliteDialect)).flags(core::OpenFlags::ReadOnly);
-        let database =
-            core::Database::open(core::Database::io_for_path(path).ok()?, path, opts).ok()?;
-        if file_id(path) != Some(expected)
-            || database.is_in_memory_db()
-            || database.get_mv_store().is_some()
-        {
+    fn open(lease: &Arc<OpenLease>, expected: (u64, u64)) -> Option<Self> {
+        if file_id(lease.path()) != Some(expected) {
             return None;
         }
-        let conn = Mutex::new(database.connect().ok()?);
-        Some(Self(Leased::new(conn, Arc::clone(lease))))
+        let conn = Connection::open_stamp(lease).ok()?;
+        if file_id(lease.path()) != Some(expected) {
+            return None;
+        }
+        let gen_id = NEXT_OBSERVER_GEN.fetch_add(1, Ordering::Relaxed);
+        Some(Self { gen_id, conn })
     }
 
     fn position(&self) -> Option<WalPosition> {
-        let conn = self.0.lock().ok()?;
-        if conn.mvcc_enabled() {
-            return None;
-        }
-        let pager = conn.get_pager();
-        pager.begin_read_tx().ok()?;
-        let pos = pager.wal_pos();
-        pager.end_read_tx();
-        (pos != (u32::MAX, u64::MAX)).then_some(pos)
+        let ver = self.conn.data_version_sync().ok()?;
+        u64::try_from(ver).ok().map(|v| (self.gen_id, v))
     }
 }
 
@@ -140,24 +134,22 @@ struct Published {
 #[derive(Default)]
 pub(crate) struct SearchCache {
     published: RwLock<Option<Published>>,
-    file: Option<(String, (u64, u64), Arc<OpenLease>)>,
+    file: Option<(Arc<OpenLease>, (u64, u64))>,
     reader: OnceLock<Option<WalReader>>,
 }
 
 impl SearchCache {
-    pub(crate) fn new(path: &str, file: Option<(u64, u64)>, lease: Arc<OpenLease>) -> Self {
+    pub(crate) fn new(lease: Option<&Arc<OpenLease>>) -> Self {
         Self {
-            file: file.map(|id| (path.to_owned(), id, lease)),
+            file: lease.and_then(|lease| Some((Arc::clone(lease), file_id(lease.path())?))),
             ..Self::default()
         }
     }
 
     fn init_reader(&self) {
         self.reader.get_or_init(|| {
-            let (path, id, lease) = self.file.as_ref()?;
-            (file_id(path) == Some(*id))
-                .then(|| WalReader::open(path, *id, lease))
-                .flatten()
+            let (lease, id) = self.file.as_ref()?;
+            WalReader::open(lease, *id)
         });
     }
 
@@ -168,6 +160,11 @@ impl SearchCache {
     pub(crate) fn stamp(&self) -> Option<crate::CommittedRevision> {
         self.init_reader();
         self.position().map(crate::CommittedRevision)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_stamp(&self) {
+        let _ = self.reader.set(None);
     }
 
     #[cfg(all(test, any(unix, windows)))]
@@ -484,32 +481,33 @@ impl TitleIndex {
                 titles: Vec::new(),
             });
         }
-        let mut rows = conn.query(
+        conn.for_each(
             "SELECT work_id, title_kind, title, norm_title FROM work_titles ORDER BY work_id, title_kind, title",
             (),
-        ).await?;
-        while let Some(row) = rows.next().await? {
-            if let Some(&doc) = by_id.get(&col_i64(&row, 0)?)
-                && let Some(kind) = TitleKind::parse(&col_text(&row, 1)?)
-            {
-                works[doc as usize].titles.push(Title {
-                    kind,
-                    title: col_text(&row, 2)?,
-                    norm: col_text(&row, 3)?,
-                });
-            }
-        }
-        drop(rows);
+            |row| {
+                let work_id: i64 = row.get(0)?;
+                if let Some(&doc) = by_id.get(&work_id) {
+                    let kind_str: String = row.get(1)?;
+                    if let Some(kind) = TitleKind::parse(&kind_str) {
+                        works[doc as usize].titles.push(Title {
+                            kind,
+                            title: row.get(2)?,
+                            norm: row.get(3)?,
+                        });
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await?;
         // Use the stored posting table rather than regenerating it: legacy
         // tokenizer upgrades and bounded evidence imports own its contents.
         let mut words = BTreeMap::<String, Vec<u32>>::new();
         let mut whole_titles = BTreeMap::<String, Vec<u32>>::new();
-        let mut rows = conn
-            .query("SELECT token, work_id FROM work_title_tokens", ())
-            .await?;
-        while let Some(row) = rows.next().await? {
-            if let Some(&doc) = by_id.get(&col_i64(&row, 1)?) {
-                let token = col_text(&row, 0)?;
+        conn.for_each("SELECT token, work_id FROM work_title_tokens", (), |row| {
+            let work_id: i64 = row.get(1)?;
+            if let Some(&doc) = by_id.get(&work_id) {
+                let token: String = row.get(0)?;
                 // Both title forms were probed with both query forms. Their
                 // union has the same candidates and ranking, without reading
                 // the duplicate full/stripped posting for article-free titles.
@@ -521,8 +519,9 @@ impl TitleIndex {
                     words.entry(token).or_default().push(doc);
                 }
             }
-        }
-        drop(rows);
+            Ok(())
+        })
+        .await?;
         let mut lex: Vec<_> = (0..works.len()).collect();
         lex.sort_unstable_by_key(|&doc| (&works[doc].record.sort_title, works[doc].record.work_id));
         let mut sort_ord = vec![0; works.len()];

@@ -6,9 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::sqlite::{Connection, Row, params};
 use anyhow::Result;
 use serde::Serialize;
-use turso::{Connection, Row, params};
 use velvet_proto::profiles::AdapterLibraryEntry;
 
 use crate::{
@@ -320,10 +320,10 @@ struct PlaybackFacts {
     evidence: i64,
 }
 
-fn parse_playback_facts(r: &Row, offset: usize) -> Result<Option<PlaybackFacts>> {
+fn parse_playback_facts(r: &rusqlite::Row<'_>, offset: usize) -> Result<Option<PlaybackFacts>> {
     // The non-null container distinguishes a missing left join from a probe
     // with an empty track list.
-    let Some(container) = r.get::<Option<String>>(offset)? else {
+    let Some(container) = r.get::<_, Option<String>>(offset)? else {
         return Ok(None);
     };
     Ok(Some(PlaybackFacts {
@@ -471,46 +471,54 @@ impl VelvetDb {
         adapter_id: &str,
         mut visit: impl FnMut(AdapterFileIdentity<'_>),
     ) -> Result<()> {
-        let mut rows = conn
-            .query(
-                "SELECT i.item_uid, i.media_kind, i.work_id, i.tmdb_id, i.imdb_id, i.match_state,
-                    v.variant_uid, v.revision, v.filename, v.size_bytes,
-                    (SELECT json_group_array(json_array(u.season, u.episode, u.abs_episode))
-                       FROM adapter_item_units u WHERE u.item_uid=i.item_uid),
-                    (SELECT json_group_array(json_array(s.lang, s.forced, s.revision))
-                       FROM adapter_sidecars s WHERE s.variant_uid=v.variant_uid),
-                    i.parent_upstream_id, f.container, f.duration_ms, f.size_bytes,
-                    f.vcodec, f.width, f.height, f.bit_depth, f.hdr, f.dv_profile,
-                    f.dv_bl_compat, f.dv_has_el, f.has_cues, f.has_ordered_chapters,
-                    f.audio_tracks_json, f.sub_tracks_json, f.evidence
-             FROM adapter_variants v JOIN adapter_items i ON i.item_uid=v.item_uid
-             LEFT JOIN release_facts f ON f.info_hash=v.facts_hash AND f.file_idx=0
-             WHERE v.adapter_id=?1 AND i.missing_since IS NULL AND v.missing_since IS NULL",
-                (adapter_id,),
-            )
-            .await?;
-        while let Some(r) = rows.next().await? {
-            visit(
-                AdapterFileIdentity {
-                    item_uid: &r.get::<String>(0)?,
-                    media_kind: &r.get::<String>(1)?,
-                    work_id: r.get(2)?,
-                    tmdb_id: r.get(3)?,
-                    imdb_id: r.get::<Option<String>>(4)?.as_deref(),
-                    match_state: r.get(5)?,
-                    variant_uid: &r.get::<String>(6)?,
-                    revision: &r.get::<String>(7)?,
-                    filename: &r.get::<String>(8)?,
-                    size_bytes: r.get(9)?,
-                    units: serde_json::from_str(&r.get::<String>(10)?)?,
-                    subtitles: serde_json::from_str(&r.get::<String>(11)?)?,
-                    parent_upstream_id: r.get::<Option<String>>(12)?.as_deref(),
-                    facts: parse_playback_facts(&r, 13)?,
-                }
-                .ordered(),
-            );
-        }
-        Ok(())
+        conn.for_each(
+            "SELECT i.item_uid, i.media_kind, i.work_id, i.tmdb_id, i.imdb_id, i.match_state,
+                v.variant_uid, v.revision, v.filename, v.size_bytes,
+                (SELECT json_group_array(json_array(u.season, u.episode, u.abs_episode))
+                   FROM adapter_item_units u WHERE u.item_uid=i.item_uid),
+                (SELECT json_group_array(json_array(s.lang, s.forced, s.revision))
+                   FROM adapter_sidecars s WHERE s.variant_uid=v.variant_uid),
+                i.parent_upstream_id, f.container, f.duration_ms, f.size_bytes,
+                f.vcodec, f.width, f.height, f.bit_depth, f.hdr, f.dv_profile,
+                f.dv_bl_compat, f.dv_has_el, f.has_cues, f.has_ordered_chapters,
+                f.audio_tracks_json, f.sub_tracks_json, f.evidence
+         FROM adapter_variants v JOIN adapter_items i ON i.item_uid=v.item_uid
+         LEFT JOIN release_facts f ON f.info_hash=v.facts_hash AND f.file_idx=0
+         WHERE v.adapter_id=?1 AND i.missing_since IS NULL AND v.missing_since IS NULL",
+            (adapter_id,),
+            |r| {
+                let item_uid: String = r.get(0)?;
+                let media_kind: String = r.get(1)?;
+                let imdb_id: Option<String> = r.get(4)?;
+                let variant_uid: String = r.get(6)?;
+                let revision: String = r.get(7)?;
+                let filename: String = r.get(8)?;
+                let units_json: String = r.get(10)?;
+                let subs_json: String = r.get(11)?;
+                let parent_upstream_id: Option<String> = r.get(12)?;
+                visit(
+                    AdapterFileIdentity {
+                        item_uid: &item_uid,
+                        media_kind: &media_kind,
+                        work_id: r.get(2)?,
+                        tmdb_id: r.get(3)?,
+                        imdb_id: imdb_id.as_deref(),
+                        match_state: r.get(5)?,
+                        variant_uid: &variant_uid,
+                        revision: &revision,
+                        filename: &filename,
+                        size_bytes: r.get(9)?,
+                        units: serde_json::from_str(&units_json)?,
+                        subtitles: serde_json::from_str(&subs_json)?,
+                        parent_upstream_id: parent_upstream_id.as_deref(),
+                        facts: parse_playback_facts(r, 13)?,
+                    }
+                    .ordered(),
+                );
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Map existing `(locator_kind, locator_value) -> revision` for delta skipping.
@@ -519,18 +527,18 @@ impl VelvetDb {
         adapter_id: &str,
     ) -> Result<HashMap<(String, String), String>> {
         let conn = self.lock_conn().await?;
-        let mut rows = conn
-            .query(
-                "SELECT locator_kind, locator_value, revision
-                 FROM adapter_variants
-                 WHERE adapter_id = ?1 AND missing_since IS NULL",
-                (adapter_id,),
-            )
-            .await?;
         let mut out = HashMap::new();
-        while let Some(r) = rows.next().await? {
-            out.insert((r.get(0)?, r.get(1)?), r.get(2)?);
-        }
+        conn.for_each(
+            "SELECT locator_kind, locator_value, revision
+             FROM adapter_variants
+             WHERE adapter_id = ?1 AND missing_since IS NULL",
+            (adapter_id,),
+            |r| {
+                out.insert((r.get(0)?, r.get(1)?), r.get(2)?);
+                Ok(())
+            },
+        )
+        .await?;
         Ok(out)
     }
 
@@ -1328,9 +1336,13 @@ async fn mark_missing(
             "UPDATE {table} SET missing_since = ?1 WHERE missing_since IS NULL AND {key} IN ({})",
             list.join(",")
         );
-        let mut params: Vec<turso::Value> = Vec::with_capacity(chunk.len() + 1);
-        params.push(turso::Value::Text(now.to_owned()));
-        params.extend(chunk.iter().map(|u| turso::Value::Text((*u).to_owned())));
+        let mut params: Vec<crate::sqlite::Value> = Vec::with_capacity(chunk.len() + 1);
+        params.push(crate::sqlite::Value::Text(now.to_owned()));
+        params.extend(
+            chunk
+                .iter()
+                .map(|u| crate::sqlite::Value::Text((*u).to_owned())),
+        );
         conn.prepare_cached(&sql).await?.execute(params).await?;
     }
     Ok(())
@@ -1603,9 +1615,13 @@ async fn write_adapter_sync(
                 "UPDATE adapter_items SET indexed_at = ?1 WHERE item_uid IN ({})",
                 list.join(",")
             );
-            let mut params: Vec<turso::Value> = Vec::with_capacity(chunk.len() + 1);
-            params.push(turso::Value::Text(now.clone()));
-            params.extend(chunk.iter().map(|u| turso::Value::Text((*u).to_owned())));
+            let mut params: Vec<crate::sqlite::Value> = Vec::with_capacity(chunk.len() + 1);
+            params.push(crate::sqlite::Value::Text(now.clone()));
+            params.extend(
+                chunk
+                    .iter()
+                    .map(|u| crate::sqlite::Value::Text((*u).to_owned())),
+            );
             conn.prepare_cached(&sql).await?.execute(params).await?;
         }
     }
@@ -1821,7 +1837,7 @@ mod tests {
         use std::time::Duration;
         let (db, _dir) = test_db("bulk-snapshot").await;
         assert!(
-            db.bulk.lock().await.is_some(),
+            db.bulk.conn.lock().await.is_some(),
             "file-backed databases get a bulk connection"
         );
         publish(

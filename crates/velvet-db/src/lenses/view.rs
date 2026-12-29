@@ -91,18 +91,22 @@ struct Tag {
     name: String,
 }
 
-fn int(row: &turso::Row, i: usize) -> Result<Option<i64>> {
-    match row.get_value(i)? {
-        TursoValue::Null => Ok(None),
-        TursoValue::Integer(n) => Ok(Some(n)),
+fn int_ref(row: &rusqlite::Row<'_>, i: usize) -> Result<Option<i64>> {
+    match row.get_ref(i)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Integer(n) => Ok(Some(n)),
         _ => Err(anyhow!("non-integer lens data")),
     }
 }
 
-fn text(row: &turso::Row, i: usize) -> Result<Option<String>> {
-    match row.get_value(i)? {
-        TursoValue::Null => Ok(None),
-        TursoValue::Text(s) => Ok(Some(s)),
+fn text_ref(row: &rusqlite::Row<'_>, i: usize) -> Result<Option<String>> {
+    match row.get_ref(i)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Text(b) => Ok(Some(
+            std::str::from_utf8(b)
+                .context("non-UTF-8 lens text")?
+                .to_owned(),
+        )),
         _ => Err(anyhow!("non-text lens data")),
     }
 }
@@ -125,188 +129,192 @@ impl LensView {
     async fn load(conn: &Connection) -> Result<Self> {
         let mut space = Space(20 * 1024 * 1024);
         let mut view = Self::default();
-        let mut rows = conn.query(
+        conn.for_each(
             "SELECT w.work_id, w.entity_kind, w.domain, w.canonical_title, w.year, w.runtime_mins,
              w.episode_count, w.status, w.poster_url, w.backdrop_url, s.season, s.season_year,
              s.next_airing_at, s.next_episode, w.sort_title, w.updated_at
              FROM works w LEFT JOIN work_schedule s ON s.work_id = w.work_id",
             (),
-        ).await?;
-        while let Some(row) = rows.next().await? {
-            let work_id = row.get(0)?;
-            let kind = row.get::<String>(1)?;
-            let domain = row.get::<String>(2)?;
-            let kind = EntityKind::parse(&kind)
-                .filter(|k| k.as_str() == kind)
-                .context("noncanonical lens work kind")?;
-            let domain = WorkDomain::parse(&domain)
-                .filter(|d| d.as_str() == domain)
-                .context("noncanonical lens domain")?;
-            let year = int(&row, 4)?;
-            let runtime = int(&row, 5)?;
-            let episodes = int(&row, 6)?;
-            let season_year = int(&row, 11)?;
-            let status_text = text(&row, 7)?;
-            let season_text = text(&row, 10)?;
-            let status = status_text.as_deref().and_then(WorkStatus::parse);
-            let season = season_text.as_deref().and_then(AnimeSeason::parse);
-            if status.is_some_and(|s| Some(s.as_str()) != status_text.as_deref())
-                || season.is_some_and(|s| Some(s.as_str()) != season_text.as_deref())
-            {
-                return Err(anyhow!("noncanonical status or season"));
-            }
-            let item = LensItem {
-                work_id,
-                media_id: None,
-                kind,
-                domain,
-                status,
-                season,
-                tags: Vec::new(),
-                title: row.get(3)?,
-                year: year.and_then(|n| n.try_into().ok()),
-                runtime_mins: runtime.and_then(|n| n.try_into().ok()),
-                episode_count: episodes.and_then(|n| n.try_into().ok()),
-                poster_url: text(&row, 8)?,
-                backdrop_url: text(&row, 9)?,
-                season_year: season_year.and_then(|n| n.try_into().ok()),
-                next_airing_at: int(&row, 12)?,
-                next_episode: int(&row, 13)?.and_then(|n| n.try_into().ok()),
-            };
-            let title: String = row.get(14)?;
-            let updated: String = row.get(15)?;
-            space.charge(
-                700 + title.len()
-                    + updated.len()
-                    + item.title.len()
-                    + item.poster_url.as_ref().map_or(0, String::len)
-                    + item.backdrop_url.as_ref().map_or(0, String::len),
-            )?;
-            if let Some(status) = status {
-                view.statuses.entry(status).or_default().push(work_id);
-            }
-            if let Some(year) = season_year {
-                view.seasons.entry((year, None)).or_default().push(work_id);
-                if season.is_some() {
-                    view.seasons
-                        .entry((year, season))
-                        .or_default()
-                        .push(work_id);
+            |row| {
+                let work_id: i64 = row.get(0)?;
+                let kind: String = row.get(1)?;
+                let domain: String = row.get(2)?;
+                let kind = EntityKind::parse(&kind)
+                    .filter(|k| k.as_str() == kind)
+                    .context("noncanonical lens work kind")?;
+                let domain = WorkDomain::parse(&domain)
+                    .filter(|d| d.as_str() == domain)
+                    .context("noncanonical lens domain")?;
+                let year = int_ref(row, 4)?;
+                let runtime = int_ref(row, 5)?;
+                let episodes = int_ref(row, 6)?;
+                let season_year = int_ref(row, 11)?;
+                let status_text = text_ref(row, 7)?;
+                let season_text = text_ref(row, 10)?;
+                let status = status_text.as_deref().and_then(WorkStatus::parse);
+                let season = season_text.as_deref().and_then(AnimeSeason::parse);
+                if status.is_some_and(|s| Some(s.as_str()) != status_text.as_deref())
+                    || season.is_some_and(|s| Some(s.as_str()) != season_text.as_deref())
+                {
+                    return Err(anyhow!("noncanonical status or season"));
                 }
-            }
-            view.docs.insert(
-                work_id,
-                Doc {
-                    item,
-                    year,
-                    runtime,
-                    episodes,
-                    season_year,
-                    title,
-                    updated,
+                let item = LensItem {
+                    work_id,
+                    media_id: None,
+                    kind,
+                    domain,
+                    status,
+                    season,
                     tags: Vec::new(),
-                    top_tags: [Vec::new(), Vec::new()],
-                    tag_rows: [0; 2],
-                    tmdb: Vec::new(),
-                    legacy: None,
-                    alternate_media_id: None,
-                },
-            );
-        }
-        drop(rows);
-        let mut rows = conn
-            .query(
-                "SELECT work_id, tag_slug, tag_name, rank, is_spoiler FROM work_tags",
-                (),
-            )
-            .await?;
-        while let Some(row) = rows.next().await? {
-            let id = row.get(0)?;
-            let slug: String = row.get(1)?;
-            let name: String = row.get(2)?;
-            let rank = int(&row, 3)?.context("missing tag rank")?;
-            let spoiler = match int(&row, 4)? {
-                Some(0) => 0,
-                Some(1) => 1,
-                _ => return Err(anyhow!("noncanonical spoiler flag")),
-            };
-            space.charge(220 + 4 * slug.len() + 3 * name.len())?;
-            view.tags.entry(slug.clone()).or_default()[spoiler].push((rank, id));
-            if let Some(doc) = view.docs.get_mut(&id) {
-                doc.tags.push(Tag {
-                    slug,
-                    name,
-                    rank,
-                    visible: spoiler == 0,
-                });
-            }
-        }
-        drop(rows);
+                    title: row.get(3)?,
+                    year: year.and_then(|n| n.try_into().ok()),
+                    runtime_mins: runtime.and_then(|n| n.try_into().ok()),
+                    episode_count: episodes.and_then(|n| n.try_into().ok()),
+                    poster_url: text_ref(row, 8)?,
+                    backdrop_url: text_ref(row, 9)?,
+                    season_year: season_year.and_then(|n| n.try_into().ok()),
+                    next_airing_at: int_ref(row, 12)?,
+                    next_episode: int_ref(row, 13)?.and_then(|n| n.try_into().ok()),
+                };
+                let title: String = row.get(14)?;
+                let updated: String = row.get(15)?;
+                space.charge(
+                    700 + title.len()
+                        + updated.len()
+                        + item.title.len()
+                        + item.poster_url.as_ref().map_or(0, String::len)
+                        + item.backdrop_url.as_ref().map_or(0, String::len),
+                )?;
+                if let Some(status) = status {
+                    view.statuses.entry(status).or_default().push(work_id);
+                }
+                if let Some(year) = season_year {
+                    view.seasons.entry((year, None)).or_default().push(work_id);
+                    if season.is_some() {
+                        view.seasons
+                            .entry((year, season))
+                            .or_default()
+                            .push(work_id);
+                    }
+                }
+                view.docs.insert(
+                    work_id,
+                    Doc {
+                        item,
+                        year,
+                        runtime,
+                        episodes,
+                        season_year,
+                        title,
+                        updated,
+                        tags: Vec::new(),
+                        top_tags: [Vec::new(), Vec::new()],
+                        tag_rows: [0; 2],
+                        tmdb: Vec::new(),
+                        legacy: None,
+                        alternate_media_id: None,
+                    },
+                );
+                Ok(())
+            },
+        )
+        .await?;
+        conn.for_each(
+            "SELECT work_id, tag_slug, tag_name, rank, is_spoiler FROM work_tags",
+            (),
+            |row| {
+                let id: i64 = row.get(0)?;
+                let slug: String = row.get(1)?;
+                let name: String = row.get(2)?;
+                let rank = int_ref(row, 3)?.context("missing tag rank")?;
+                let spoiler = match int_ref(row, 4)? {
+                    Some(0) => 0,
+                    Some(1) => 1,
+                    _ => return Err(anyhow!("noncanonical spoiler flag")),
+                };
+                space.charge(220 + 4 * slug.len() + 3 * name.len())?;
+                view.tags.entry(slug.clone()).or_default()[spoiler].push((rank, id));
+                if let Some(doc) = view.docs.get_mut(&id) {
+                    doc.tags.push(Tag {
+                        slug,
+                        name,
+                        rank,
+                        visible: spoiler == 0,
+                    });
+                }
+                Ok(())
+            },
+        )
+        .await?;
         for group in view.tags.values_mut().flatten() {
             group.sort_unstable_by_key(|&(rank, _)| std::cmp::Reverse(rank));
         }
-        let mut rows = conn.query(
+        conn.for_each(
             "SELECT src_id, edge_kind, dst_id FROM entity_edges WHERE
              (src_kind = 'work' AND dst_kind = 'person' AND edge_kind IN ('directed_by','written_by','scored_by'))
              OR (src_kind = 'person' AND dst_kind = 'work' AND edge_kind = 'acted_in')
-             OR (src_kind = 'work' AND dst_kind = 'studio' AND edge_kind IN ('produced_by','distributed_by'))", (),
-        ).await?;
-        while let Some(row) = rows.next().await? {
-            let src: String = row.get(0)?;
-            let dst: String = row.get(2)?;
-            let branch = match row.get::<String>(1)?.as_str() {
-                "directed_by" => 0,
-                "written_by" => 1,
-                "scored_by" => 2,
-                "acted_in" => 3,
-                "produced_by" => 4,
-                "distributed_by" => 5,
-                _ => unreachable!("restricted to lens credits"),
-            };
-            let (raw, other) = if branch == 3 { (dst, src) } else { (src, dst) };
-            let id: i64 = raw
-                .parse()
-                .ok()
-                .filter(|id: &i64| *id > 0 && id.to_string() == raw)
-                .context("noncanonical credit endpoint")?;
-            space.charge(100 + other.len())?;
-            view.credits.entry(other).or_default()[branch].push(id);
-        }
-        drop(rows);
+             OR (src_kind = 'work' AND dst_kind = 'studio' AND edge_kind IN ('produced_by','distributed_by'))",
+            (),
+            |row| {
+                let src: String = row.get(0)?;
+                let dst: String = row.get(2)?;
+                let kind: String = row.get(1)?;
+                let branch = match kind.as_str() {
+                    "directed_by" => 0,
+                    "written_by" => 1,
+                    "scored_by" => 2,
+                    "acted_in" => 3,
+                    "produced_by" => 4,
+                    "distributed_by" => 5,
+                    _ => unreachable!("restricted to lens credits"),
+                };
+                let (raw, other) = if branch == 3 { (dst, src) } else { (src, dst) };
+                let id: i64 = raw
+                    .parse()
+                    .ok()
+                    .filter(|id: &i64| *id > 0 && id.to_string() == raw)
+                    .context("noncanonical credit endpoint")?;
+                space.charge(100 + other.len())?;
+                view.credits.entry(other).or_default()[branch].push(id);
+                Ok(())
+            },
+        )
+        .await?;
         for ids in view.credits.values_mut().flatten() {
             ids.sort_unstable();
         }
-        let mut rows = conn
-            .query(
-                "SELECT work_id, namespace, entity_kind, external_id FROM entity_aliases
+        conn.for_each(
+            "SELECT work_id, namespace, entity_kind, external_id FROM entity_aliases
              WHERE namespace = 'legacy' OR (namespace = 'tmdb' AND state = 'confirmed'
                AND span_json IS NULL AND provenance != 'crosswalk')",
-                (),
-            )
-            .await?;
-        while let Some(row) = rows.next().await? {
-            let id = row.get(0)?;
-            if let Some(doc) = view.docs.get_mut(&id) {
-                if row.get::<String>(1)? == "legacy" {
-                    let key: String = row.get(3)?;
-                    space.charge(key.len())?;
-                    doc.legacy = Some(key);
-                } else if doc.tmdb.len() < 2 {
-                    let kind: String = row.get(2)?;
-                    let external: String = row.get(3)?;
-                    space.charge(kind.len() + external.len())?;
-                    doc.tmdb.push((kind, external));
+            (),
+            |row| {
+                let id: i64 = row.get(0)?;
+                if let Some(doc) = view.docs.get_mut(&id) {
+                    let ns: String = row.get(1)?;
+                    if ns == "legacy" {
+                        let key: String = row.get(3)?;
+                        space.charge(key.len())?;
+                        doc.legacy = Some(key);
+                    } else if doc.tmdb.len() < 2 {
+                        let kind: String = row.get(2)?;
+                        let external: String = row.get(3)?;
+                        space.charge(kind.len() + external.len())?;
+                        doc.tmdb.push((kind, external));
+                    }
                 }
-            }
-        }
-        drop(rows);
+                Ok(())
+            },
+        )
+        .await?;
         let mut catalog = HashSet::new();
-        let mut rows = conn.query("SELECT id FROM catalog_items", ()).await?;
-        while let Some(row) = rows.next().await? {
+        conn.for_each("SELECT id FROM catalog_items", (), |row| {
             let id: String = row.get(0)?;
             space.charge(64 + id.len())?;
             catalog.insert(id);
-        }
+            Ok(())
+        })
+        .await?;
         for (&id, doc) in &mut view.docs {
             doc.finish(&catalog);
             let part = Some((doc.item.domain, doc.item.kind));

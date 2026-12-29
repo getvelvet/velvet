@@ -38,7 +38,9 @@ Authentication uses `VELVET_TOKEN` (bound to `VELVET_BRAIN_URL` for non-loopback
 
 ## Canonical JSON Schema & Endpoint Contract
 
-`POST /api/v1/progress/batch` accepts up to **5,000** `WatchProgress` entries per request inside an `{"items": [...]}` envelope and upserts them transactionally into Turso DB:
+`velvet-brain import redlight` opens the source SQLite database strictly read-only. If the source file is in WAL mode without sidecar files, import from a local copy in a writable directory so SQLite can attach a read-only shared-memory index.
+
+`POST /api/v1/progress/batch` accepts up to **5,000** `WatchProgress` entries per request inside an `{"items": [...]}` envelope and upserts them transactionally into SQLite:
 
 ```json
 {

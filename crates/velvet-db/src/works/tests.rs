@@ -334,13 +334,14 @@ async fn parental_alias_queries_bind_full_lookup_and_work_indexes_and_guard_imdb
     {
         let conn = db.lock_conn().await?;
         let page_sql = super::parental::parental_page_sql(2);
-        let page_params: Vec<turso::Value> = (0..14).map(|_| turso::Value::Null).collect();
+        let page_params: Vec<crate::sqlite::Value> =
+            (0..14).map(|_| crate::sqlite::Value::Null).collect();
         let mut rows = conn
             .query(format!("EXPLAIN QUERY PLAN {page_sql}"), page_params)
             .await?;
         let mut page_plan = String::new();
         while let Some(row) = rows.next().await? {
-            if let turso::Value::Text(detail) = row.get_value(3)? {
+            if let crate::sqlite::Value::Text(detail) = row.get_value(3)? {
                 page_plan.push_str(&detail);
                 page_plan.push('\n');
             }
@@ -351,13 +352,14 @@ async fn parental_alias_queries_bind_full_lookup_and_work_indexes_and_guard_imdb
         );
 
         let backing_sql = super::parental::read_backing_sql(2, None);
-        let backing_params: Vec<turso::Value> = (0..20).map(|_| turso::Value::Null).collect();
+        let backing_params: Vec<crate::sqlite::Value> =
+            (0..20).map(|_| crate::sqlite::Value::Null).collect();
         let mut rows = conn
             .query(format!("EXPLAIN QUERY PLAN {backing_sql}"), backing_params)
             .await?;
         let mut backing_plan = String::new();
         while let Some(row) = rows.next().await? {
-            if let turso::Value::Text(detail) = row.get_value(3)? {
+            if let crate::sqlite::Value::Text(detail) = row.get_value(3)? {
                 backing_plan.push_str(&detail);
                 backing_plan.push('\n');
             }
@@ -411,17 +413,28 @@ async fn parental_alias_queries_bind_full_lookup_and_work_indexes_and_guard_imdb
 }
 
 #[tokio::test]
-async fn turso_lacks_fts5_so_titles_use_a_token_index_and_foreign_keys_are_enforced() {
+async fn bundled_sqlite_meets_wal_reset_floor_and_enforces_foreign_keys() {
+    assert!(
+        crate::sqlite::version_number() >= crate::sqlite::MIN_SQLITE_VERSION,
+        "bundled SQLite {} must be >= {}",
+        crate::sqlite::version_number(),
+        crate::sqlite::MIN_SQLITE_VERSION,
+    );
     let (db, path) = open("engine").await;
     {
         let conn = db.conn.lock().await;
-        // Executable documentation of the search design decision: if Turso
-        // ever ships FTS5 in this configuration, revisit work_title_tokens.
-        let err = conn
-            .execute("CREATE VIRTUAL TABLE fts_probe USING fts5(title)", ())
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("fts5"), "{err}");
+        let mut mode_rows = conn.query("PRAGMA journal_mode", ()).await.unwrap();
+        assert_eq!(
+            mode_rows
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap()
+                .to_ascii_lowercase(),
+            "wal"
+        );
         let mut rows = conn.query("PRAGMA foreign_keys", ()).await.unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),

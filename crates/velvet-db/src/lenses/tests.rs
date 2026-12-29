@@ -722,10 +722,10 @@ async fn every_statement_shape_pins_its_index_with_bound_columns() {
                 vec![key_val.clone()],
             ),
         ];
-        let from_op = if sort.key_desc() { "<=" } else { ">=" };
+        // SQLite EXPLAIN QUERY PLAN displays both `<`/`<=` as `<` and `>`/`>=` as `>`.
         bounds.push((
             Bound::From,
-            format!("{index} (domain=? AND entity_kind=? AND {col}{from_op}?)"),
+            format!("{index} (domain=? AND entity_kind=? AND {col}{k}?)"),
             vec![key_val.clone()],
         ));
         if sort.nullable() {
@@ -768,7 +768,7 @@ async fn every_statement_shape_pins_its_index_with_bound_columns() {
     for (bound, want, bound_params) in [
         (
             Bound::From,
-            "idx_work_schedule_next (next_airing_at>=?)",
+            "idx_work_schedule_next (next_airing_at>?)",
             vec![TursoValue::Integer(0)],
         ),
         (
@@ -811,11 +811,11 @@ async fn every_statement_shape_pins_its_index_with_bound_columns() {
         ),
         (
             DriverKind::TagsAll,
-            "idx_work_tags_slug_rank (tag_slug=? AND is_spoiler=? AND rank<=?)",
+            "idx_work_tags_slug_rank (tag_slug=? AND is_spoiler=? AND rank>?)",
         ),
         (
             DriverKind::TagsAny,
-            "idx_work_tags_slug_rank (tag_slug=? AND is_spoiler=? AND rank<=?)",
+            "idx_work_tags_slug_rank (tag_slug=? AND is_spoiler=? AND rank>?)",
         ),
         (DriverKind::Status, "idx_works_lens_status (status=?)"),
     ] {
@@ -1111,6 +1111,8 @@ async fn keyset_walks_equal_the_full_ordered_result_for_every_sort_and_plan() {
 #[tokio::test]
 async fn committed_lens_view_matches_sql_pages_and_driver_accounting() {
     let (sql, path) = open("covering-view").await;
+    sql.cache.search.disable_stamp();
+    assert!(sql.committed_revision().await.unwrap().is_none());
     seed(&sql, &fixture(13, 180)).await;
     let indexed = VelvetDb::open(&path).await.unwrap();
     assert!(indexed.committed_revision().await.unwrap().is_some());
@@ -1146,6 +1148,10 @@ async fn committed_lens_view_matches_sql_pages_and_driver_accounting() {
                 .discover_with_stats(&p, now(), limits)
                 .await
                 .unwrap();
+            assert!(
+                want_stats.statements > 0,
+                "SQL reference must execute SQL: {query}"
+            );
             assert_eq!(got_stats.statements, 0, "{query}");
             got_stats.statements = 0;
             want_stats.statements = 0;

@@ -68,7 +68,7 @@ If you didn't run `velvet-brain service install`, create `~/.config/systemd/user
 
 ```ini
 [Unit]
-Description=Velvet Headless Media Brain (Turso + Wasmtime 51 + Goose)
+Description=Velvet Headless Media Brain (SQLite 3 + Wasmtime 51 + Goose)
 After=network-online.target
 Wants=network-online.target
 

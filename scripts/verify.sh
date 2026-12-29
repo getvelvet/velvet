@@ -9,7 +9,7 @@
 #                                 full Android Robolectric, Android ABI + nm -D)
 #   ./scripts/verify.sh --cross   Clippy for installed rustup targets (Windows GNU,
 #                                 macOS arm64). Requires `zig` on PATH to
-#                                 cross-compile turso/velvet-ranker C code.
+#                                 cross-compile the libsqlite3-sys and ring C code.
 #                                 Native CI covers Windows MSVC and runs OS tests.
 #   ./scripts/verify.sh --provider-pack  Test against a companion provider-pack checkout
 #                                        (uses VELVET_PROVIDER_PACK_DIR or ../provider-pack)
@@ -182,16 +182,6 @@ WRAP
         if [[ "$(uname -s)" == Darwin && -z "${AR_x86_64_pc_windows_gnu:-${TARGET_AR:-${AR:-}}}" ]]; then
           export AR_x86_64_pc_windows_gnu="$xcc/zig-ar"
         fi
-      fi
-      # Turso runs an unprefixed windres for the Windows version resource.
-      # Keep the adapter local to this target and preserve the LLVM driver name.
-      if ! command -v windres >/dev/null 2>&1; then
-        VELVET_WINDRES="$(python3 "$ROOT/scripts/ndk_tools.py")"
-        export VELVET_WINDRES
-        mkdir -p "$xcc/win-tools"
-        printf '#!/bin/sh\nexec "$VELVET_WINDRES" --target=pe-x86-64 "$@"\n' > "$xcc/win-tools/windres"
-        chmod +x "$xcc/win-tools/windres"
-        export PATH="$xcc/win-tools:$PATH"
       fi
       cargo clippy --locked --target x86_64-pc-windows-gnu \
         -p velvet-brain -p velvet-db -p velvet-mcp -p velvet-plugins -p velvet-ranker --all-targets -- -D warnings

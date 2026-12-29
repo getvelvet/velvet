@@ -1,7 +1,7 @@
 //! Pin ownership and inventory upgrades run in the database schema transaction.
 
+use crate::sqlite::Connection;
 use anyhow::{Context, Result};
-use turso::Connection;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS print_pins (

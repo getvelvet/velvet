@@ -9,14 +9,16 @@ use anyhow::{Context, Result, anyhow};
 #[cfg(test)]
 use chrono::TimeZone;
 use chrono::{DateTime, Utc};
-use stamp::{Leased, LeasedConnection};
+use stamp::OpenLease;
 use tokio::sync::Mutex;
-use turso::{Connection, Value as TursoValue};
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, ExternalIds, HistoryRemoveResponse,
     HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, TrailerResponse,
     UpNextRef, WatchProgress,
 };
+
+pub(crate) mod sqlite;
+use sqlite::{Connection, Value as TursoValue};
 
 pub mod pins;
 pub mod plans;
@@ -128,8 +130,20 @@ const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 /// alongside the live database file.
 const MAX_MIGRATION_BACKUPS: usize = 2;
 
-/// Connection tuning: a bounded 8 MiB page cache and in-memory temp B-trees.
-const PRAGMAS: &[&str] = &["PRAGMA cache_size = -8192", "PRAGMA temp_store = MEMORY"];
+/// Connection tuning: a bounded 8 MiB page cache, in-memory temp B-trees,
+/// no mmap (keeps mapped pages out of RSS), and bounded WAL checkpointing.
+const PRAGMAS: &[&str] = &[
+    "PRAGMA cache_size = -8192",
+    "PRAGMA temp_store = MEMORY",
+    "PRAGMA mmap_size = 0",
+    "PRAGMA synchronous = FULL",
+    "PRAGMA wal_autocheckpoint = 1000",
+    "PRAGMA journal_size_limit = 16777216",
+];
+
+/// Foreground and bulk statement cache capacities (default rusqlite LRU is 16).
+const FOREGROUND_STMT_CACHE: usize = 128;
+const BULK_STMT_CACHE: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnrolledRole {
@@ -143,20 +157,23 @@ pub struct CommittedRevision((u32, u64));
 
 #[derive(Clone)]
 pub struct VelvetDb {
-    conn: Arc<Mutex<LeasedConnection>>,
-    /// Database handle retained for file-backed DBs so the bulk connection can
-    /// reconnect lazily if a cancelled transaction or failed rollback evicts it.
-    bulk_db: Option<Arc<Leased<turso::Database>>>,
+    // Fields drop in this order, so that the connection that closes last is a
+    // read-write one and SQLite's final WAL checkpoint runs cleanly:
+    // `cache` (with `SearchCache`'s observer), then `bulk`, then `conn`.
+    cache: Arc<DbCache>,
     /// Second connection reserved for long bulk publish transactions (adapter
     /// syncs, local scans, inventory deletes) so foreground reads on `conn`
     /// keep running against the last committed snapshot while a publish is in
     /// flight. `None` for in-memory databases or while evicted.
-    bulk: Arc<Mutex<Option<LeasedConnection>>>,
+    bulk: Arc<BulkWriter>,
+    conn: Arc<Mutex<Connection>>,
+    /// Opens the bulk connection again after a failed rollback evicted it.
+    /// `None` for in-memory databases.
+    lease: Option<Arc<OpenLease>>,
     /// Writer gate acquired BEFORE `conn` or `bulk` by foreground writers and
     /// bulk publishes. Prevents a foreground writer from holding `conn` while
     /// waiting on `busy_timeout`, keeping foreground reads unblocked.
     write_gate: Arc<Mutex<()>>,
-    cache: Arc<DbCache>,
 }
 
 /// Read-through memory caches. Every write path updates or invalidates its
@@ -381,43 +398,32 @@ impl DbCache {
 /// [`VelvetDb::lock_write_conn`] a compile error.
 ///
 /// Dropped inside a transaction (a cancelled caller, or an early return
-/// between `BEGIN` and `COMMIT`), it rolls back on the Tokio runtime before
-/// it lets go of the connection and the gate. The next [`VelvetDb::lock_conn`]
-/// would do the same, but a bulk publish has its own connection and would
-/// wait for the abandoned write lock until some foreground call came along.
+/// between `BEGIN` and `COMMIT`), it rolls back before it lets go of the
+/// connection and the gate. The next [`VelvetDb::lock_conn`] would do the
+/// same, but a bulk publish has its own connection and would wait for the
+/// abandoned write lock until some foreground call came along.
 #[must_use = "dropping the write connection rolls back its open transaction"]
-pub(crate) struct WriteConn(
-    /// Always `Some` until dropped.
-    Option<(
-        tokio::sync::OwnedMutexGuard<()>,
-        tokio::sync::OwnedMutexGuard<LeasedConnection>,
-    )>,
-);
+pub(crate) struct WriteConn {
+    conn: tokio::sync::OwnedMutexGuard<Connection>,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+}
 
 impl std::ops::Deref for WriteConn {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        &self.0.as_ref().expect("write connection present").1
+        &self.conn
     }
 }
 
 impl Drop for WriteConn {
     fn drop(&mut self) {
-        let Some((gate, conn)) = self.0.take() else {
-            return;
-        };
-        if conn.is_autocommit().unwrap_or(true) {
+        if self.conn.is_autocommit() {
             return;
         }
-        // Without a runtime the transaction stays open and `lock_conn` undoes it.
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _gate = gate;
-                tracing::warn!("rolling back a transaction abandoned by a cancelled database call");
-                if let Err(err) = conn.execute("ROLLBACK", ()).await {
-                    tracing::warn!(error = %err, "failed to roll back an abandoned transaction");
-                }
-            });
+        tracing::warn!("rolling back a transaction abandoned by a cancelled database call");
+        // If this fails, the transaction stays open and `lock_conn` undoes it.
+        if let Err(err) = self.conn.rollback_sync() {
+            tracing::warn!(error = %err, "failed to roll back an abandoned transaction");
         }
     }
 }
@@ -468,111 +474,136 @@ impl HousekeepingReport {
 impl VelvetDb {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        // The engine takes a `str`. A lossy one would name another file.
-        let filename = path
-            .to_str()
-            .with_context(|| format!("database path {} is not valid UTF-8", path.display()))?;
+        if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+            let conn = Connection::open_in_memory(FOREGROUND_STMT_CACHE)
+                .context("failed to open in-memory SQLite database")?;
+            configure_conn(&conn, false).await?;
+            let this = Self::new(conn, None);
+            this.migrate().await?;
+            this.load_caches().await?;
+            this.reconcile_works().await?;
+            return Ok(this);
+        }
+        // SQLite takes UTF-8 names on Windows, and snapshots are named in it.
+        anyhow::ensure!(
+            path.to_str().is_some(),
+            "database path {} is not valid UTF-8",
+            path.display()
+        );
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("failed to create database directory {}", parent.display())
             })?;
         }
-        // A database from a newer Velvet is refused before the engine can touch
-        // it. The check after connecting stays, for whatever this cannot read
-        // and for a database this process already has open.
+        let path = &stamp::resolve(path);
         let mut open_databases = stamp::open_databases().await;
         let shared = open_databases.get(path).await?;
-        if let Some(stamp) = open_databases.user_version(path) {
-            check_schema_epoch(stamp, Some(path))?;
-        }
-        let existed_nonempty = std::fs::metadata(path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
-        let file_before = works::search::file_id(path);
         let is_shared = shared.is_some();
-        let mut db = match shared {
-            Some(db) => db,
+        let mut from_turso = false;
+        let lease = match shared {
+            Some(lease) => lease,
             None => {
-                let db = Arc::new(Leased::open(filename).await.with_context(|| {
-                    format!("failed to open Turso database {}", path.display())
-                })?);
-                open_databases.insert(path, &db);
-                db
+                // A database from a newer Velvet is refused before SQLite, or
+                // even the lock file, can touch its directory. The check after
+                // connecting stays, for whatever this cannot read and for a
+                // database this process already has open.
+                if let Some(header) = open_databases.header(path) {
+                    check_schema_epoch(header.user_version, Some(path))?;
+                }
+                let lease = OpenLease::acquire(path)?;
+                // Look again under the lock: until then, another process may
+                // have created or migrated the database.
+                if let Some(header) = open_databases.header(path) {
+                    let stored_epoch = check_schema_epoch(header.user_version, Some(path))?;
+                    from_turso = header.writer == stamp::TURSO_VERSION;
+                    if stored_epoch < SCHEMA_EPOCH || from_turso {
+                        snapshot_before_migration(path, stored_epoch)?;
+                    }
+                }
+                lease
             }
         };
-        let mut conn = db
-            .connect()
-            .context("failed to connect to Turso database")?;
-        configure_conn(&conn).await?;
+        let conn = Connection::create(&lease, FOREGROUND_STMT_CACHE)
+            .with_context(|| format!("failed to open SQLite database {}", path.display()))?;
+        if !is_shared {
+            open_databases.insert(&lease);
+        }
+        configure_conn(&conn, true).await?;
+        let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
+        let stored_epoch = check_schema_epoch(stamp, Some(path))?;
+        // Only a failed migration can leave an old database open here, and
+        // copying one that is open would unlock it (see `stamp`).
+        anyhow::ensure!(
+            !is_shared || stored_epoch == SCHEMA_EPOCH,
+            "database {} needs a migration but is still open in this process",
+            path.display()
+        );
         // Foreground writes that collide with a bulk publish wait for its
         // commit (previously they queued on the shared mutex indefinitely).
         conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
 
-        let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
-        let stored_epoch = check_schema_epoch(stamp, Some(path))?;
-        let is_file_backed = works::search::file_id(path).is_some();
-        if is_file_backed && existed_nonempty && stored_epoch < SCHEMA_EPOCH {
-            // Release all Turso handles before copying so the main file and WAL
-            // are quiescent and readable on every OS (including Windows).
-            drop(conn);
-            drop(db);
-            // Copying closes descriptors too (see `stamp`). Only a failed
-            // migration can leave an old database, or its WAL, open here.
-            anyhow::ensure!(
-                !open_databases.contains(path),
-                "database {} needs a migration but is still open in this process",
-                path.display()
-            );
-            snapshot_before_migration(path, stored_epoch)?;
-            db =
-                Arc::new(Leased::open(filename).await.with_context(|| {
-                    format!("failed to reopen Turso database {}", path.display())
-                })?);
-            open_databases.insert(path, &db);
-            conn = db
-                .connect()
-                .context("failed to reconnect to Turso database")?;
-            configure_conn(&conn).await?;
-            conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
-        }
-
-        let file_id = file_before.filter(|&id| works::search::file_id(path) == Some(id));
-        let search = works::search::SearchCache::new(filename, file_id, db.lease());
-        let bulk_db = is_file_backed.then_some(db);
-        let this = Self {
-            conn: Arc::new(Mutex::new(conn)),
-            bulk_db,
-            bulk: Arc::new(Mutex::new(None)),
-            write_gate: Arc::new(Mutex::new(())),
-            cache: Arc::new(DbCache {
-                search,
-                ..DbCache::default()
-            }),
-        };
+        let this = Self::new(conn, Some(Arc::clone(&lease)));
         this.migrate().await?;
+        if from_turso {
+            // Dirty page 1 and checkpoint so header offset 96 updates from
+            // Turso's `3047000` to bundled SQLite's version; subsequent
+            // restarts then leave the pristine pre-upgrade `.pre-560b` copy
+            // untouched instead of overwriting it.
+            let conn = this.lock_conn().await?;
+            let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
+            conn.execute(format!("PRAGMA user_version = {stamp}"), ())
+                .await?;
+            match conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
+                Ok(mut rows) => {
+                    if let Ok(Some(row)) = rows.next().await
+                        && row.get::<i64>(0).unwrap_or(0) != 0
+                    {
+                        tracing::warn!(
+                            "post-Turso header checkpoint was busy; header update remains in WAL until next checkpoint"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "post-Turso header checkpoint failed; header update remains in WAL"
+                    );
+                }
+            }
+        }
         if !is_shared {
-            open_databases.record_wal(path);
+            open_databases.record_wal(&lease);
         }
         drop(open_databases);
         this.load_caches().await?;
         this.reconcile_works().await?;
         // Connect the bulk writer only after migrations so it never caches a
         // pre-migration schema.
-        if let Some(ref db) = this.bulk_db {
-            let bulk = connect_bulk(db).await?;
-            *this.bulk.lock().await = Some(bulk);
-        }
+        *this.bulk.conn.lock().await = Some(connect_bulk(&lease).await?);
         Ok(this)
+    }
+
+    fn new(conn: Connection, lease: Option<Arc<OpenLease>>) -> Self {
+        Self {
+            cache: Arc::new(DbCache {
+                search: works::search::SearchCache::new(lease.as_ref()),
+                ..DbCache::default()
+            }),
+            bulk: Arc::default(),
+            conn: Arc::new(Mutex::new(conn)),
+            lease,
+            write_gate: Arc::new(Mutex::new(())),
+        }
     }
 
     /// Acquire the writer gate before `conn`, so a foreground write waiting on
     /// an active bulk publish never holds `conn` and stalls foreground reads.
     /// Lock ordering: always `write_gate` -> `conn` (or `write_gate` -> `bulk`).
     pub(crate) async fn lock_write_conn(&self) -> Result<WriteConn> {
-        let gate = self.write_gate.clone().lock_owned().await;
+        let _gate = self.write_gate.clone().lock_owned().await;
         let conn = self.conn.clone().lock_owned().await;
         self.recover_if_abandoned(&conn).await?;
-        Ok(WriteConn(Some((gate, conn))))
+        Ok(WriteConn { conn, _gate })
     }
 
     /// Run `write` inside one `BEGIN IMMEDIATE` transaction on the foreground
@@ -601,31 +632,33 @@ impl VelvetDb {
         write: impl AsyncFnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
         let gate = self.write_gate.clone().lock_owned().await;
-        let Some(ref db) = self.bulk_db else {
+        let Some(lease) = &self.lease else {
             let conn = self.lock_conn().await?;
             return run_write_tx(&conn, context, write).await;
         };
-        let mut guard = self.bulk.clone().lock_owned().await;
+        let mut guard = self.bulk.conn.clone().lock_owned().await;
         // Heal or evict any leftover open transaction before starting.
         if let Some(conn) = guard.as_ref()
-            && !conn.is_autocommit().unwrap_or(true)
-            && conn.execute("ROLLBACK", ()).await.is_err()
+            && !conn.is_autocommit()
+            && conn.rollback_sync().is_err()
         {
             *guard = None;
         }
         if guard.is_none() {
-            *guard = Some(connect_bulk(db).await?);
+            *guard = Some(connect_bulk(lease).await?);
         }
         let mut tx = BulkTxGuard(Some((guard, gate)));
         let result = run_write_tx(tx.conn(), context, write).await;
-        if let Some((mut guard, _gate)) = tx.0.take()
-            && result.is_err()
-            && guard
-                .as_ref()
-                .is_some_and(|c| !c.is_autocommit().unwrap_or(true))
-        {
-            tracing::warn!("evicting bulk connection after failed rollback");
-            *guard = None;
+        if let Some((mut guard, gate)) = tx.0.take() {
+            if result.is_err() && guard.as_ref().is_some_and(|c| !c.is_autocommit()) {
+                tracing::warn!("evicting bulk connection after failed rollback");
+                *guard = None;
+            } else if result.is_ok() {
+                // No `.await` may follow the COMMIT, or a cancelled caller
+                // could skip its in-memory publication.
+                drop(gate);
+                self.bulk.checkpoint_in_background(guard);
+            }
         }
         result
     }
@@ -656,14 +689,14 @@ impl VelvetDb {
     /// left behind (a dropped request future can stop between any two
     /// awaits): an open transaction is rolled back, and a COMMIT whose cache
     /// publish never ran makes the caches reload from disk.
-    pub(crate) async fn lock_conn(&self) -> Result<tokio::sync::MutexGuard<'_, LeasedConnection>> {
+    pub(crate) async fn lock_conn(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
         let conn = self.conn.lock().await;
         self.recover_if_abandoned(&conn).await?;
         Ok(conn)
     }
 
     async fn recover_if_abandoned(&self, conn: &Connection) -> Result<()> {
-        let dangling = !conn.is_autocommit().unwrap_or(true);
+        let dangling = !conn.is_autocommit();
         if dangling || self.cache.publishing.load(AtomicOrdering::Acquire) {
             // On failure the marker (open transaction / publishing flag) stays,
             // so the next caller retries the repair instead of using a
@@ -676,10 +709,8 @@ impl VelvetDb {
     async fn recover_cancelled_holder(&self, conn: &Connection, dangling: bool) -> Result<()> {
         if dangling {
             tracing::warn!("rolling back a transaction abandoned by a cancelled database call");
-            // Turso may already have rolled back its own dropped transaction
-            // guard on this call; only a still-open transaction is a fault.
-            if let Err(err) = conn.execute("ROLLBACK", ()).await
-                && !conn.is_autocommit().unwrap_or(false)
+            if let Err(err) = conn.rollback_sync()
+                && !conn.is_autocommit()
             {
                 return Err(
                     anyhow::Error::new(err).context("failed to roll back an abandoned transaction")
@@ -4336,11 +4367,27 @@ async fn kind_hint_for_title(
     None
 }
 
-async fn configure_conn(conn: &Connection) -> Result<()> {
+async fn configure_conn(conn: &Connection, file_backed: bool) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    if file_backed {
+        let mut rows = conn.query("PRAGMA journal_mode = WAL", ()).await?;
+        let mode = rows
+            .next()
+            .await?
+            .and_then(|r| r.get::<String>(0).ok())
+            .unwrap_or_default();
+        if !mode.eq_ignore_ascii_case("wal") {
+            anyhow::bail!(
+                "SQLite WAL mode could not be enabled (got journal_mode={mode:?}); \
+                 ensure the data directory is on a local filesystem that supports WAL shared memory"
+            );
+        }
+    }
     // Foreign keys are required on every open, including when the schema
     // has already been stamped.
     run_pragma(conn, "PRAGMA foreign_keys = ON").await?;
+    let fk = read_integer_pragma(conn, "PRAGMA foreign_keys").await?;
+    anyhow::ensure!(fk == 1, "SQLite failed to enable PRAGMA foreign_keys = ON");
     for pragma in PRAGMAS {
         if let Err(err) = run_pragma(conn, pragma).await {
             tracing::warn!(pragma, error = %err, "database pragma rejected; continuing with the default");
@@ -4431,42 +4478,47 @@ fn append_os_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
-fn copy_file_atomic(src: &Path, dst: &Path) -> Result<()> {
-    let tmp = append_os_suffix(dst, &format!(".tmp-{}", std::process::id()));
-    let res = (|| -> Result<()> {
-        std::fs::copy(src, &tmp).with_context(|| {
-            format!(
-                "failed to copy pre-migration snapshot {} -> {}",
-                src.display(),
-                tmp.display()
-            )
-        })?;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .with_context(|| format!("failed to sync pre-migration snapshot {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed to sync pre-migration snapshot {}", tmp.display()))?;
-        drop(file);
-        #[cfg(windows)]
-        if dst.exists() {
-            std::fs::remove_file(dst).with_context(|| {
-                format!("failed to replace existing snapshot {}", dst.display())
-            })?;
-        }
-        std::fs::rename(&tmp, dst).with_context(|| {
-            format!(
-                "failed to publish pre-migration snapshot {} -> {}",
-                tmp.display(),
-                dst.display()
-            )
-        })?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+fn stage_synced_copy(src: &Path, tmp: &Path) -> Result<()> {
+    std::fs::copy(src, tmp).with_context(|| {
+        format!(
+            "failed to copy pre-migration snapshot {} -> {}",
+            src.display(),
+            tmp.display()
+        )
+    })?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(tmp)
+        .with_context(|| format!("failed to sync pre-migration snapshot {}", tmp.display()))?;
+    file.sync_all()
+        .with_context(|| format!("failed to sync pre-migration snapshot {}", tmp.display()))?;
+    Ok(())
+}
+
+fn rename_replace(tmp: &Path, dst: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if dst.exists() {
+        std::fs::remove_file(dst)
+            .with_context(|| format!("failed to replace existing snapshot {}", dst.display()))?;
     }
-    res
+    std::fs::rename(tmp, dst).with_context(|| {
+        format!(
+            "failed to publish pre-migration snapshot {} -> {}",
+            tmp.display(),
+            dst.display()
+        )
+    })
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(anyhow::Error::new(err).context(format!(
+            "failed to remove stale snapshot {}",
+            path.display()
+        ))),
+    }
 }
 
 fn snapshot_before_migration(path: &Path, stored_epoch: i64) -> Result<()> {
@@ -4479,15 +4531,37 @@ fn snapshot_before_migration(path: &Path, stored_epoch: i64) -> Result<()> {
         .and_then(|n| n.to_str())
         .context("database path has no valid file name")?;
     let backup_path = parent.join(format!("{db_name}.pre-{stored_epoch:04x}"));
-    copy_file_atomic(path, &backup_path)?;
-
     let wal_src = append_os_suffix(path, "-wal");
     let wal_dst = append_os_suffix(&backup_path, "-wal");
-    if wal_src.is_file() {
-        copy_file_atomic(&wal_src, &wal_dst)?;
-    } else if wal_dst.exists() {
-        let _ = std::fs::remove_file(&wal_dst);
+
+    // Stage and fsync both files to temporary paths BEFORE touching any
+    // existing snapshot, then remove any old main snapshot, publish/clear the
+    // WAL, and finally publish the new main snapshot so an interrupted write
+    // can never pair an old main file with a newer WAL or stale WAL.
+    let tmp_suffix = format!(".tmp-{}", std::process::id());
+    let main_tmp = append_os_suffix(&backup_path, &tmp_suffix);
+    let wal_tmp = append_os_suffix(&wal_dst, &tmp_suffix);
+    let has_wal = wal_src.is_file();
+
+    let res = (|| -> Result<()> {
+        stage_synced_copy(path, &main_tmp)?;
+        if has_wal {
+            stage_synced_copy(&wal_src, &wal_tmp)?;
+        }
+        remove_if_exists(&backup_path)?;
+        if has_wal {
+            rename_replace(&wal_tmp, &wal_dst)?;
+        } else {
+            remove_if_exists(&wal_dst)?;
+        }
+        rename_replace(&main_tmp, &backup_path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&main_tmp);
+        let _ = std::fs::remove_file(&wal_tmp);
     }
+    res?;
 
     tracing::info!(
         from_epoch = %format!("{stored_epoch:#x}"),
@@ -4609,7 +4683,7 @@ async fn upsert_watch_progress_conn(
     .context("failed to upsert watch progress")
 }
 
-fn raw_row_to_progress(row: &turso::Row) -> Result<WatchProgress> {
+fn raw_row_to_progress(row: &sqlite::Row) -> Result<WatchProgress> {
     let raw_kind = row.get::<String>(1)?;
     Ok(WatchProgress {
         media_id: row.get(0)?,
@@ -4997,12 +5071,11 @@ const BULK_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 /// first-scan publish on the bulk connection.
 const FOREGROUND_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Prepare only on the first changed row. Even a cached Turso query allocates
-/// a fresh statement and registers its cursors if prepared for every item.
+/// Prepare only on the first changed row, reusing SQLite's statement LRU cache.
 struct InventoryWrite<'a> {
     conn: &'a Connection,
     sql: &'static str,
-    stmt: Option<turso::Statement>,
+    stmt: Option<sqlite::Statement>,
 }
 
 impl<'a> InventoryWrite<'a> {
@@ -5014,15 +5087,12 @@ impl<'a> InventoryWrite<'a> {
         }
     }
 
-    async fn execute(&mut self, params: impl turso::IntoParams) -> turso::Result<u64> {
+    async fn execute(&mut self, params: impl sqlite::IntoParams) -> sqlite::Result<u64> {
         let stmt = match &mut self.stmt {
             Some(stmt) => stmt,
             None => self.stmt.insert(self.conn.prepare_cached(self.sql).await?),
         };
-        let changed = stmt.execute(params).await?;
-        // Release cursors before another statement touches the same table.
-        stmt.reset()?;
-        Ok(changed)
+        stmt.execute(params).await
     }
 }
 
@@ -5038,32 +5108,100 @@ async fn run_write_tx<T>(
             Ok(value)
         }
         Err(err) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
+            let _ = conn.rollback_sync();
             Err(err)
         }
     }
 }
 
-async fn connect_bulk(db: &Leased<turso::Database>) -> Result<LeasedConnection> {
-    let bulk = db
-        .connect()
-        .context("failed to connect bulk Turso connection")?;
-    configure_conn(&bulk).await?;
+async fn connect_bulk(lease: &Arc<OpenLease>) -> Result<Connection> {
+    let bulk = Connection::open(lease, BULK_STMT_CACHE).with_context(|| {
+        format!(
+            "failed to open bulk SQLite connection {}",
+            lease.path().display()
+        )
+    })?;
+    configure_conn(&bulk, true).await?;
+    // Disable inline auto-checkpoint during bulk COMMIT so Tokio workers never
+    // stall on WAL checkpoint I/O; `BulkWriter` runs a PASSIVE checkpoint on
+    // `spawn_blocking` immediately after the publish.
+    let _ = run_pragma(&bulk, "PRAGMA wal_autocheckpoint = 0").await;
     // Bulk publishes are background work: wait out foreground writers.
     bulk.busy_timeout(BULK_BUSY_TIMEOUT)?;
     Ok(bulk)
 }
 
+type BulkGuard = tokio::sync::OwnedMutexGuard<Option<Connection>>;
+
+/// The bulk connection, and the WAL checkpoint that follows each publish.
+///
+/// Dropping it, with the last `VelvetDb`, closes the connection before the
+/// drop returns. Otherwise a checkpoint could keep the files open for a while
+/// longer, and Windows refuses to delete or replace a file SQLite has open.
+#[derive(Default)]
+struct BulkWriter {
+    conn: Arc<Mutex<Option<Connection>>>,
+    /// Holds the connection from a publish until its checkpoint is done.
+    checkpoint: CheckpointSlot,
+}
+
+type CheckpointSlot = Arc<std::sync::Mutex<Option<BulkGuard>>>;
+
+impl BulkWriter {
+    /// Run a `PASSIVE` checkpoint on the blocking pool. The connection stays
+    /// locked meanwhile, so the next publish awaits it instead of blocking.
+    fn checkpoint_in_background(&self, conn: BulkGuard) {
+        *lock_slot(&self.checkpoint) = Some(conn);
+        let job = CheckpointJob(Some(Arc::clone(&self.checkpoint)));
+        drop(tokio::task::spawn_blocking(move || job.run()));
+    }
+}
+
+impl Drop for BulkWriter {
+    fn drop(&mut self) {
+        // Cancels a checkpoint that has not started, and waits for one that
+        // has: it holds the slot. That cannot deadlock, because a running one
+        // only does file I/O and has its thread already. Closing the last
+        // connection checkpoints the whole WAL anyway.
+        lock_slot(&self.checkpoint).take();
+    }
+}
+
+fn lock_slot(slot: &CheckpointSlot) -> std::sync::MutexGuard<'_, Option<BulkGuard>> {
+    slot.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A queued checkpoint. It owns no part of the database, only the slot.
+struct CheckpointJob(Option<CheckpointSlot>);
+
+impl CheckpointJob {
+    fn run(mut self) {
+        let Some(slot) = self.0.take() else {
+            return;
+        };
+        let mut slot = lock_slot(&slot);
+        // Let go of the connection before the slot, see `BulkWriter::drop`.
+        if let Some(guard) = slot.take()
+            && let Some(conn) = guard.as_ref()
+        {
+            let _ = conn.checkpoint_passive_sync();
+        }
+    }
+}
+
+impl Drop for CheckpointJob {
+    fn drop(&mut self) {
+        // The runtime shut down before the checkpoint ran.
+        if let Some(slot) = self.0.take() {
+            lock_slot(&slot).take();
+        }
+    }
+}
+
 /// Holds the bulk connection and writer gate for one transaction; if dropped
-/// mid-transaction (cancelled caller) it rolls back on the Tokio runtime (or
-/// evicts and drops the connection synchronously if no runtime is available),
-/// so the write lock is released promptly and nobody reuses a dirty connection.
-struct BulkTxGuard(
-    Option<(
-        tokio::sync::OwnedMutexGuard<Option<LeasedConnection>>,
-        tokio::sync::OwnedMutexGuard<()>,
-    )>,
-);
+/// mid-transaction (cancelled caller) it synchronously rolls back (or evicts
+/// the connection if rollback fails) BEFORE releasing `write_gate`.
+struct BulkTxGuard(Option<(BulkGuard, tokio::sync::OwnedMutexGuard<()>)>);
 
 impl BulkTxGuard {
     fn conn(&self) -> &Connection {
@@ -5076,31 +5214,16 @@ impl BulkTxGuard {
 
 impl Drop for BulkTxGuard {
     fn drop(&mut self) {
-        let Some((mut guard, gate)) = self.0.take() else {
+        let Some((mut guard, _gate)) = self.0.take() else {
             return;
         };
-        let dirty = guard
-            .as_ref()
-            .is_some_and(|c| !c.is_autocommit().unwrap_or(true));
-        if !dirty {
-            return;
-        }
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _gate = gate;
-                if let Some(conn) = guard.as_ref() {
-                    tracing::warn!(
-                        "rolling back a bulk transaction abandoned by a cancelled caller"
-                    );
-                    if conn.execute("ROLLBACK", ()).await.is_err() {
-                        *guard = None;
-                    }
-                }
-            });
-        } else {
-            // Runtime shutting down: drop the connection immediately so no
-            // surviving VelvetDb clone can observe an open transaction.
-            *guard = None;
+        if let Some(conn) = guard.as_ref()
+            && !conn.is_autocommit()
+        {
+            tracing::warn!("rolling back a bulk transaction abandoned by a cancelled caller");
+            if conn.rollback_sync().is_err() || !conn.is_autocommit() {
+                *guard = None;
+            }
         }
     }
 }
@@ -5109,7 +5232,7 @@ impl Drop for BulkTxGuard {
 /// connection is never left inside a transaction, then return the error.
 async fn commit_or_rollback(conn: &Connection, context: &'static str) -> Result<()> {
     if let Err(err) = conn.execute("COMMIT", ()).await {
-        let _ = conn.execute("ROLLBACK", ()).await;
+        let _ = conn.rollback_sync();
         return Err(anyhow::Error::new(err).context(context));
     }
     Ok(())
@@ -5261,7 +5384,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
-    use turso::Builder;
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -6333,13 +6455,8 @@ mod tests {
     async fn older_enrollment_rows_migrate_to_remote_role() {
         let path = temp_path("legacy-enrollment");
         {
-            let legacy = Builder::new_local(&path.to_string_lossy())
-                .build()
-                .await
-                .unwrap();
+            let legacy = Connection::open_raw(&path).unwrap();
             legacy
-                .connect()
-                .unwrap()
                 .execute_batch(
                     "CREATE TABLE enrolled_devices (
                     token_hash TEXT PRIMARY KEY, device_name TEXT NOT NULL, created_at TEXT NOT NULL
@@ -8402,7 +8519,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(db.conn.lock().await.is_autocommit().unwrap());
+        assert!(db.conn.lock().await.is_autocommit());
         assert_eq!(db.enrolled_role("tok-tv-2").await.unwrap(), None);
 
         // Simulate a cancelled commit_and_publish where the row committed on disk
@@ -8788,17 +8905,12 @@ mod tests {
             .collect();
         assert!(backups.is_empty(), "refused open must not write snapshots");
 
-        let raw = Builder::new_local(path.to_string_lossy().as_ref())
-            .build()
-            .await
-            .unwrap();
-        let conn = raw.connect().unwrap();
+        let conn = Connection::open_raw(&path).unwrap();
         let stamp_after = read_integer_pragma(&conn, "PRAGMA user_version")
             .await
             .unwrap();
         assert_eq!(stamp_after, newer_stamp);
         drop(conn);
-        drop(raw);
 
         // Negative / overflow user_version is also rejected.
         assert!(check_schema_epoch(-1, None).is_err());
@@ -8823,6 +8935,14 @@ mod tests {
         files
     }
 
+    /// Open `path` like a process that crashes before its last checkpoint.
+    fn open_keeping_the_wal(path: &Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let no_checkpoint = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        conn.set_db_config(no_checkpoint, true).unwrap();
+        conn
+    }
+
     /// The refusal comes before the engine opens the file: not a byte, a
     /// timestamp or a sidecar changes, wherever the newer stamp is stored.
     #[tokio::test]
@@ -8836,20 +8956,13 @@ mod tests {
         let wal = append_os_suffix(&path, "-wal");
         let newer = ((SCHEMA_EPOCH + 1) << 16) | 7;
         drop(VelvetDb::open(&path).await.unwrap());
-        let set_stamp = async |checkpoint: bool| {
-            let raw = Builder::new_local(path.to_str().unwrap())
-                .build()
-                .await
-                .unwrap();
-            let conn = raw.connect().unwrap();
-            conn.execute(format!("PRAGMA user_version = {newer}"), ())
-                .await
-                .unwrap();
-            if checkpoint {
-                run_pragma(&conn, "PRAGMA wal_checkpoint(TRUNCATE)")
-                    .await
-                    .unwrap();
-            }
+        let set_stamp = |checkpoint: bool| {
+            let conn = if checkpoint {
+                rusqlite::Connection::open(&path).unwrap()
+            } else {
+                open_keeping_the_wal(&path)
+            };
+            conn.pragma_update(None, "user_version", newer).unwrap();
         };
         let refused = async || {
             let before = dir_state(&dir);
@@ -8862,8 +8975,8 @@ mod tests {
             assert!(dir_state(&dir) == before, "a refused open changed a file");
         };
 
-        // As the engine leaves it: only the WAL knows the newer stamp.
-        set_stamp(false).await;
+        // As a crash, or Turso, leaves it: only the WAL knows the newer stamp.
+        set_stamp(false);
         let main = std::fs::read(&path).unwrap();
         assert_ne!(main[60..64], (newer as u32).to_be_bytes());
         refused().await;
@@ -8876,8 +8989,8 @@ mod tests {
         refused().await;
 
         // Fully checkpointed, and no sidecar that an open could reuse.
-        set_stamp(true).await;
-        std::fs::remove_file(&wal).unwrap();
+        set_stamp(true);
+        assert!(!wal.exists());
         let main = std::fs::read(&path).unwrap();
         assert_eq!(main[60..64], (newer as u32).to_be_bytes());
         refused().await;
@@ -8900,33 +9013,23 @@ mod tests {
         assert_eq!(stamp::open_databases().await.user_version(&path), None);
         std::fs::remove_file(&path).unwrap();
 
-        let engine = async || {
-            let raw = Builder::new_local(path.to_str().unwrap())
-                .build()
-                .await
-                .unwrap();
-            let conn = raw.connect().unwrap();
-            read_integer_pragma(&conn, "PRAGMA user_version")
-                .await
+        let engine = || -> i64 {
+            open_keeping_the_wal(&path)
+                .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap()
         };
         drop(VelvetDb::open(&path).await.unwrap());
-        let migrated = engine().await;
+        let migrated = engine();
         assert_eq!(migrated >> 16, SCHEMA_EPOCH);
         assert_eq!(
             stamp::open_databases().await.user_version(&path),
             Some(migrated)
         );
 
-        let raw = Builder::new_local(path.to_str().unwrap())
-            .build()
-            .await
+        open_keeping_the_wal(&path)
+            .pragma_update(None, "user_version", -5)
             .unwrap();
-        let conn = raw.connect().unwrap();
-        conn.execute("PRAGMA user_version = -5", ()).await.unwrap();
-        drop(conn);
-        drop(raw);
-        assert_eq!(engine().await, -5);
+        assert_eq!(engine(), -5);
         assert_eq!(stamp::open_databases().await.user_version(&path), Some(-5));
 
         // Damage the last frame: both fall back to the commit before it.
@@ -8938,9 +9041,95 @@ mod tests {
             stamp::open_databases().await.user_version(&path),
             Some(migrated)
         );
-        assert_eq!(engine().await, migrated);
+        assert_eq!(engine(), migrated);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dropping the last handle closes the files, whatever became of the
+    /// checkpoint after its last publish. Windows refuses to delete a file
+    /// that SQLite has open; elsewhere the lock file tells.
+    #[test]
+    fn dropping_the_last_handle_closes_the_files_despite_a_checkpoint() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (release, busy) = std::sync::mpsc::channel::<()>();
+            let mut busy = Some(busy);
+            for round in 0..20 {
+                let dir = std::env::temp_dir().join(format!(
+                    "velvet-db-teardown-{}",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let db = VelvetDb::open(dir.join("velvet.db")).await.unwrap();
+                // At first the checkpoint stays queued behind the only blocking
+                // thread. Later ones race with the drop.
+                if let Some(busy) = busy.take() {
+                    drop(tokio::task::spawn_blocking(move || busy.recv()));
+                }
+                db.bulk_write_tx("publish", async |conn| {
+                    conn.execute(
+                        "INSERT INTO brain_kv (key, value, updated_at) \
+                         VALUES ('big', hex(zeroblob(1000000)), 'now')",
+                        (),
+                    )
+                    .await?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                drop(db);
+                let lock = std::fs::File::open(dir.join("velvet.db.lock")).unwrap();
+                assert!(lock.try_lock().is_ok(), "still open in round {round}");
+                drop(lock);
+                assert!(!dir.join("velvet.db-wal").exists());
+                std::fs::remove_dir_all(&dir).unwrap();
+                let _ = release.send(());
+            }
+        });
+    }
+
+    /// A runtime that shuts down with a checkpoint still queued must not leave
+    /// the bulk connection locked for a handle that outlives it.
+    #[test]
+    fn a_checkpoint_lost_with_its_runtime_frees_the_bulk_connection() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-lost-checkpoint-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let publish = async |db: &VelvetDb| {
+            let write = db.bulk_write_tx("publish", async |conn| {
+                conn.execute("DELETE FROM brain_kv", ()).await?;
+                Ok(())
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), write)
+                .await
+                .expect("the bulk connection is still locked")
+                .unwrap();
+        };
+        let first = runtime();
+        let (release, busy) = std::sync::mpsc::channel::<()>();
+        let db = first.block_on(async {
+            let db = VelvetDb::open(dir.join("velvet.db")).await.unwrap();
+            drop(tokio::task::spawn_blocking(move || busy.recv()));
+            publish(&db).await;
+            db
+        });
+        first.shutdown_background();
+        drop(release);
+        runtime().block_on(publish(&db));
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A foreground write dropped inside its transaction gives the write lock
@@ -9068,6 +9257,194 @@ mod tests {
             .filter(|n| n.contains(".pre-") && !n.ends_with("-wal"))
             .collect();
         assert_eq!(remaining.len(), MAX_MIGRATION_BACKUPS);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_refuses_newer_schema_epoch_in_uncheckpointed_wal_without_mutating_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-wal-downgrade-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("velvet.db");
+        let wal_path = append_os_suffix(&path, "-wal");
+
+        // Create a valid DB at SCHEMA_EPOCH, then write a newer user_version
+        // ONLY into an uncheckpointed -wal file while main header still holds SCHEMA_EPOCH.
+        let db = VelvetDb::open(&path).await.unwrap();
+        drop(db);
+
+        let newer_stamp = ((SCHEMA_EPOCH + 1) << 16) | 3;
+        {
+            let c1 = rusqlite::Connection::open(&path).unwrap();
+            c1.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            // Pin a second reader transaction so c1 cannot auto-checkpoint on close.
+            let c2 = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            c2.execute_batch("BEGIN").unwrap();
+            let _: i64 = c2
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+                .unwrap();
+            c1.execute_batch(&format!("PRAGMA user_version = {newer_stamp};"))
+                .unwrap();
+            // Copy out the uncheckpointed main + WAL pair into a clean sibling dir
+            // while c2 holds the WAL uncheckpointed.
+            let wal_bytes = std::fs::read(&wal_path).unwrap();
+            assert!(
+                !wal_bytes.is_empty(),
+                "expected non-empty uncheckpointed WAL"
+            );
+            let staged_dir = dir.join("staged");
+            std::fs::create_dir_all(&staged_dir).unwrap();
+            let staged_db = staged_dir.join("velvet.db");
+            let staged_wal = staged_dir.join("velvet.db-wal");
+            std::fs::copy(&path, &staged_db).unwrap();
+            std::fs::write(&staged_wal, &wal_bytes).unwrap();
+            drop(c2);
+            drop(c1);
+
+            let db_before = std::fs::read(&staged_db).unwrap();
+            let wal_before = std::fs::read(&staged_wal).unwrap();
+            let entries_before: HashSet<_> = std::fs::read_dir(&staged_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+
+            let err = match VelvetDb::open(&staged_db).await {
+                Ok(_) => panic!("opening DB with newer epoch in WAL must fail"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string()
+                    .contains("newer than this Velvet build supports"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(std::fs::read(&staged_db).unwrap(), db_before);
+            assert_eq!(std::fs::read(&staged_wal).unwrap(), wal_before);
+            let entries_after: HashSet<_> = std::fs::read_dir(&staged_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert_eq!(
+                entries_after, entries_before,
+                "refused WAL preflight must not create .lock, -shm, or .pre-* files"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn readonly_sqlite_can_inspect_live_wal_and_drop_checkpoints_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-wal-ro-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("velvet.db");
+
+        let db = VelvetDb::open(&path).await.unwrap();
+        db.kv_set("live-check", "visible").await.unwrap();
+
+        // Read-only SQLite connection inspects live WAL DB without lock contention.
+        let ro = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let val: String = ro
+            .query_row(
+                "SELECT value FROM brain_kv WHERE key = 'live-check'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(val, "visible");
+        drop(ro);
+
+        // Cross-process advisory lock (`velvet.db.lock`) must reject an
+        // independent handle while `db` is open.
+        let lock_path = append_os_suffix(&path, ".lock");
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(
+            contender.try_lock().is_err(),
+            "velvet.db.lock must be held exclusively while VelvetDb is open"
+        );
+        drop(contender);
+
+        // Dropping VelvetDb checkpoints the WAL cleanly and releases the lock.
+        drop(db);
+        let wal_path = append_os_suffix(&path, "-wal");
+        let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len, 0,
+            "dropping the last VelvetDb handle must checkpoint and clear -wal"
+        );
+        let after_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        after_lock
+            .try_lock()
+            .expect("velvet.db.lock must be released after VelvetDb drops");
+        let _ = after_lock.unlock();
+
+        let check = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let integrity: String = check
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let fk_rows: i64 = check
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_rows, 0);
+        drop(check);
+
+        // Simulate a current-epoch Turso-created header (version 3047000 at
+        // offset 96): first open takes a pre-560b snapshot and updates header
+        // offset 96 via checkpoint; second restart leaves the original backup
+        // bytes untouched.
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[96..100].copy_from_slice(&stamp::TURSO_VERSION.to_be_bytes());
+        std::fs::write(&path, &raw).unwrap();
+
+        let upgraded = VelvetDb::open(&path).await.unwrap();
+        upgraded.kv_set("after-turso", "v1").await.unwrap();
+        drop(upgraded);
+
+        let snap_path = dir.join(format!("velvet.db.pre-{SCHEMA_EPOCH:04x}"));
+        assert!(snap_path.is_file(), "expected Turso pre-560b snapshot");
+        let original_snap = std::fs::read(&snap_path).unwrap();
+        assert_eq!(original_snap, raw);
+
+        // Second restart must NOT overwrite the pristine pre-upgrade snapshot.
+        let restarted = VelvetDb::open(&path).await.unwrap();
+        restarted.kv_set("after-turso", "v2").await.unwrap();
+        drop(restarted);
+        assert_eq!(
+            std::fs::read(&snap_path).unwrap(),
+            original_snap,
+            "subsequent restart must preserve the original pre-Turso snapshot"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

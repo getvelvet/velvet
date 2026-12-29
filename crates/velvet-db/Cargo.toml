@@ -1,6 +1,6 @@
 [package]
 name = "velvet-db"
-description = "Embedded Turso database layer for Velvet watch history, pins, palettes, devices, and schema migrations"
+description = "Embedded SQLite database layer for Velvet watch history, pins, palettes, devices, and schema migrations"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,7 +20,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-turso.workspace = true
+rusqlite.workspace = true
 uuid.workspace = true
 velvet-proto = { path = "../velvet-proto" }
 

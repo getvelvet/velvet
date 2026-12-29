@@ -938,9 +938,7 @@ impl LogSink {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .with_filter(
-                tracing_subscriber::filter::Targets::new()
-                    .with_default(tracing::Level::TRACE)
-                    .with_target("turso_core", tracing::Level::INFO),
+                tracing_subscriber::filter::Targets::new().with_default(tracing::Level::TRACE),
             );
         tracing::subscriber::set_default(tracing_subscriber::registry().with(layer))
     }

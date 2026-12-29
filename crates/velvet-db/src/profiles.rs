@@ -1,7 +1,7 @@
 //! The personal data tables use the stable viewer key, never a display name.
 //! Everyone keeps the pre-profile data and playback preferences in place.
+use crate::sqlite::Connection;
 use anyhow::Result;
-use turso::Connection;
 
 pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(

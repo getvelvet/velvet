@@ -4,9 +4,9 @@
 
 use std::collections::HashMap;
 
+use crate::sqlite::{Connection, params};
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
-use turso::{Connection, params};
 use velvet_proto::{ExternalIds, MediaItem, MediaKind, WatchProgress};
 
 use crate::{
@@ -796,14 +796,14 @@ mod tests {
         );
         // Rollback must have executed before returning so the raw connection is
         // back in autocommit mode without relying on next-holder recovery.
-        assert!(db.conn.lock().await.is_autocommit().unwrap());
+        assert!(db.conn.lock().await.is_autocommit());
 
         assert!(
             db.set_saved("movie:603", MediaKind::Movie, "", None, false)
                 .await
                 .is_err()
         );
-        assert!(db.conn.lock().await.is_autocommit().unwrap());
+        assert!(db.conn.lock().await.is_autocommit());
     }
 
     fn saved_episode_progress() -> WatchProgress {

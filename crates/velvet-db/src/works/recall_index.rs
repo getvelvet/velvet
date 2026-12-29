@@ -10,9 +10,9 @@ use super::graph::{
 use super::search::Tokens;
 use super::text::{TitleForm, query_terms, whole_title_token};
 use super::{RecallHits, RecallVia, RecallWork, WorkSearchHit, col_i64, col_text};
+use crate::sqlite::Connection;
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
-use turso::Connection;
 
 #[derive(Default)]
 struct NodeRows {

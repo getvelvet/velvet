@@ -31,8 +31,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::sqlite::Connection;
 use anyhow::{Result, ensure};
-use turso::Connection;
 use velvet_proto::lenses::{
     CreditEvidence, CreditRole, EvidenceAlias, EvidenceIds, ImportReport, RelationEvidence,
     RelationKind, WorkEvidence, WorkRef, WorkSchedule, is_tag_slug,

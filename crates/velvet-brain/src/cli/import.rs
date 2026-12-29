@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use reqwest::Method;
+use rusqlite::{Connection as SqliteConnection, OpenFlags, types::ValueRef as Sql};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use turso::Value as Sql;
 use url::Url;
 use velvet_proto::{MediaKind, WatchProgress};
 
@@ -270,14 +270,11 @@ async fn load_redlight(path: &Path) -> Result<History> {
     let path = path
         .to_str()
         .context("Red Light database path must be UTF-8")?;
-    let db = turso::Builder::new_local(path)
-        .read_only(true)
-        .build()
-        .await
-        .context("could not open Red Light database read-only")?;
-    let conn = db
-        .connect()
-        .context("could not connect to Red Light database")?;
+    let conn = SqliteConnection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .context("could not open Red Light database read-only")?;
     let mut history = History::default();
     const QUERIES: [(bool, &str); 2] = [
         (
@@ -290,37 +287,37 @@ async fn load_redlight(path: &Path) -> Result<History> {
         ),
     ];
     for (watched, query) in QUERIES {
-        let mut rows = conn
-            .query(query, ())
-            .await
+        let mut stmt = conn
+            .prepare(query)
             .context("could not read Red Light tables")?;
-        while let Some(row) = rows.next().await.context("could not read Red Light row")? {
-            history.add(redlight_item(&row, watched)?);
+        let mut rows = stmt.query([]).context("could not read Red Light tables")?;
+        while let Some(row) = rows.next().context("could not read Red Light row")? {
+            history.add(redlight_item(row, watched)?);
         }
     }
     Ok(history)
 }
 
-fn redlight_item(row: &turso::Row, watched: bool) -> Result<Option<WatchProgress>> {
-    let db_type = sql_text(row.get_value(0)?);
+fn redlight_item(row: &rusqlite::Row<'_>, watched: bool) -> Result<Option<WatchProgress>> {
+    let db_type = sql_text(row.get_ref(0)?);
     let kind = match db_type.as_deref() {
         Some("movie") => MediaKind::Movie,
         Some("episode" | "tvshow") => MediaKind::Series,
         _ => return Ok(None),
     };
-    let Some(id) = sql_text(row.get_value(1)?).filter(|id| !id.trim().is_empty()) else {
+    let Some(id) = sql_text(row.get_ref(1)?).filter(|id| !id.trim().is_empty()) else {
         return Ok(None);
     };
-    let title = sql_text(row.get_value(5)?).filter(|title| !title.trim().is_empty());
+    let title = sql_text(row.get_ref(5)?).filter(|title| !title.trim().is_empty());
     let (season, episode) = if kind == MediaKind::Movie {
         (None, None)
     } else {
-        (sql_index(row.get_value(2)?), sql_index(row.get_value(3)?))
+        (sql_index(row.get_ref(2)?), sql_index(row.get_ref(3)?))
     };
     let percent = if watched {
         100.0
     } else {
-        let raw = sql_number(row.get_value(6)?).unwrap_or_default();
+        let raw = sql_number(row.get_ref(6)?).unwrap_or_default();
         if 0.0 < raw && raw <= 1.0 {
             raw * 100.0
         } else {
@@ -328,14 +325,14 @@ fn redlight_item(row: &turso::Row, watched: bool) -> Result<Option<WatchProgress
         }
     };
     let last_played =
-        sql_text(row.get_value(4)?).map_or(DateTime::UNIX_EPOCH, |ts| text_timestamp(&ts));
+        sql_text(row.get_ref(4)?).map_or(DateTime::UNIX_EPOCH, |ts| text_timestamp(&ts));
     Ok(Some(WatchProgress {
         media_id: media_id(kind, id.trim()),
         kind,
         title: title.unwrap_or(id),
         season,
         episode,
-        position_secs: sql_number(row.get_value(7)?).unwrap_or_default(),
+        position_secs: sql_number(row.get_ref(7)?).unwrap_or_default(),
         duration_secs: None,
         percent: percent.clamp(0.0, 100.0) as f32,
         watched: watched || percent >= 95.0,
@@ -376,9 +373,9 @@ fn json_truthy(value: &Value) -> bool {
     }
 }
 
-fn sql_text(value: Sql) -> Option<String> {
+fn sql_text(value: Sql<'_>) -> Option<String> {
     match value {
-        Sql::Text(text) => Some(text),
+        Sql::Text(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
         Sql::Integer(value) => Some(value.to_string()),
         Sql::Real(value) => Some(format!("{value:?}")),
         _ => None,
@@ -392,11 +389,11 @@ fn json_number(value: &Value) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
-fn sql_number(value: Sql) -> Option<f64> {
+fn sql_number(value: Sql<'_>) -> Option<f64> {
     match value {
         Sql::Real(value) => Some(value),
         Sql::Integer(value) => Some(value as f64),
-        Sql::Text(value) => value.trim().parse().ok(),
+        Sql::Text(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
         _ => None,
     }
     .filter(|value| value.is_finite())
@@ -410,9 +407,9 @@ fn json_index(value: &Value) -> Option<u16> {
     }
 }
 
-fn sql_index(value: Sql) -> Option<u16> {
+fn sql_index(value: Sql<'_>) -> Option<u16> {
     match value {
-        Sql::Text(value) => value.trim().parse().ok(),
+        Sql::Text(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
         Sql::Integer(value) => value.try_into().ok(),
         Sql::Real(value) => rounded_index(value),
         _ => None,

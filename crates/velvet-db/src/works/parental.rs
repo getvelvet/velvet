@@ -65,7 +65,7 @@ fn inventory_params(
     id: &str,
     work_id: Option<i64>,
     catalog_imdb: Option<&str>,
-) -> [turso::Value; 10] {
+) -> [crate::sqlite::Value; 10] {
     let (title, season, episode) = title_and_unit(id);
     let tmdb = parse_tmdb_media_id(title).and_then(|v| i64::try_from(v).ok());
     let imdb = title
@@ -377,7 +377,7 @@ impl VelvetDb {
 
     async fn read_backing(
         conn: &Connection,
-        params: Vec<turso::Value>,
+        params: Vec<crate::sqlite::Value>,
         output: &mut [TitleParentalEvidence],
         only: Option<&str>,
     ) -> Result<()> {

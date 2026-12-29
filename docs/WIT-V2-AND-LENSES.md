@@ -20,7 +20,7 @@ This specification covers three additive capabilities built on Velvet's plugin h
    - caps on every nested collection.
 
    Retained heap after repeated v2 calls is gated at `0.00 MiB` (under 5 KiB of growth over 100 calls).
-5. **Bounded lens work.** Every lens statement pins its index with `INDEXED BY`. `EXPLAIN QUERY PLAN` tests assert the **bound columns** of each seek (not just the absence of `SCAN`) and count rows visited. Each request has a hard visit budget. Turso 0.8.4 rules apply: no `fts5`, no `MAX(id)`, `prepare_cached` only for fixed-shape SQL, and `lock_conn` everywhere.
+5. **Bounded lens work.** Every lens statement pins its index with `INDEXED BY`. `EXPLAIN QUERY PLAN` tests assert the **bound columns** of each seek (not just the absence of `SCAN`) and count rows visited. Each request has a hard visit budget. Portable SQLite query-plan rules apply: no `fts5`, no `MAX(id)`, `prepare_cached` only for fixed-shape SQL, and `lock_conn` everywhere.
 6. **Backward-compatible HTTP.** `GET /api/v1/discovery` with no query string, or an empty one (`?`), delegates to the legacy handler and returns the byte-identical `DiscoveryCatalog` (pinned by a router-level test including `Content-Type`). `/api/v1/home`, `/api/v1/media/{id}`, and `/api/v1/series/{tmdb_id}` are unchanged.
 
 ---

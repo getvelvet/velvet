@@ -23,7 +23,7 @@ error format.
 | Binary | `~/.local/bin/velvet-brain` (+ `velvet` symlink) | `/usr/local/bin/velvet-brain` (+ `velvet`) |
 | Config | `~/.config/velvet/velvet.toml` | `./config/velvet.toml` → `/config/velvet.toml` |
 | Secrets | `~/.config/velvet/secrets.toml` (`0600`) | `./config/secrets.toml` → `/config/secrets.toml` (`0600`) |
-| Data (Turso DB, artwork cache) | `~/.local/share/velvet/data` | `./data` → `/data` |
+| Data (SQLite 3 DB, artwork cache) | `~/.local/share/velvet/data` | `./data` → `/data` |
 | Local admin token | `<data_dir>/admin.token` (`0600`, new on every start) | `/data/admin.token` (`0600`) |
 | MCP HTTP token | `<data_dir>/mcp.token` (`0600`, optional, for `mcp --http`) | `/data/mcp.token` (`0600`) |
 | First-run setup link | `<data_dir>/first-run-setup.url` (`0600`, until setup completes) | `/data/first-run-setup.url` |
@@ -918,7 +918,7 @@ require `SetupToken` scope (admin token, minted setup token, or enrolled Remote 
   `io::Error` strings, filenames, entry counts, or canonical paths.
 - `POST /api/v1/setup/local-libraries`, `PATCH /api/v1/setup/local-libraries/{id}`, and
   `DELETE /api/v1/setup/local-libraries/{id}` mutate `[[local_libraries]]` atomically in `velvet.toml`
-  (preserving comments via `toml_edit`, file-locked, private atomic write-temp-rename), update Turso in
+  (preserving comments via `toml_edit`, file-locked, private atomic write-temp-rename), update SQLite in
   one transaction (rolling back `velvet.toml` on DB failure), hot-reload the live Brain snapshot, and
   rotate per-library playback leases so disabling/repointing/removing immediately revokes active tickets
   and streams.

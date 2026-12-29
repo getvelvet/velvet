@@ -304,7 +304,7 @@ ${providerPackSection()}
 | Service | systemd user unit / launchd agent | Task Scheduler \`\\Velvet\\VelvetBrain\` | \`restart: unless-stopped\` |
 | Run a command | \`velvet-brain <cmd>\` | \`velvet-brain <cmd>\` | \`docker compose exec velvet velvet <cmd>\` |
 
-\`secrets.toml\` sits beside the config and \`admin.token\` in the data directory. Both are private: never open them. While the brain runs it holds an exclusive lock on \`velvet.db\`; use the CLI, MCP, or HTTP API rather than opening the database.
+\`secrets.toml\` sits beside the config and \`admin.token\` in the data directory. Both are private: never open them. While the brain runs it holds a single-writer lock (\`velvet.db.lock\`) and runs \`velvet.db\` in SQLite WAL mode; use the CLI, MCP, or HTTP API rather than writing to the database directly.
 
 Release assets have stable names under ${m.repoUrl}/releases/latest/download/: \`velvet-brain-{x86_64,aarch64}-unknown-linux-gnu.tar.gz\`, \`velvet-brain-{aarch64,x86_64}-apple-darwin.tar.gz\`, \`velvet-brain-x86_64-pc-windows-msvc.zip\`, \`velvet-tv.apk\`, \`velvet-webos.ipk\`, and \`SHA256SUMS.txt\`.
 

@@ -20,9 +20,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+use crate::sqlite::{Connection, Row, Value};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
-use turso::{Connection, Row, Value};
 
 use super::VelvetDb;
 
@@ -2261,24 +2261,19 @@ mod tests {
         )])
         .await
         .unwrap();
-        assert!(db.conn.lock().await.is_autocommit().unwrap());
+        assert!(db.conn.lock().await.is_autocommit());
 
-        // A dropped (cancelled) `Transaction` is settled the same way.
+        // A dropped (cancelled) `WriteConn` rolls back its transaction on drop.
         {
-            let conn = db.conn.lock().await;
-            let tx = turso::transaction::Transaction::new_unchecked(
-                &conn,
-                turso::transaction::TransactionBehavior::Immediate,
-            )
-            .await
-            .unwrap();
+            let conn = db.lock_write_conn().await.unwrap();
+            conn.execute("BEGIN IMMEDIATE", ()).await.unwrap();
             conn.execute(
                 "INSERT INTO debrid_cache_state VALUES ('ad', ?1, 'ready', '2026-11-30T12:00:00.000Z', '2099-01-01T00:00:00.000Z')",
                 (hash(3),),
             )
             .await
             .unwrap();
-            drop(tx);
+            drop(conn);
         }
         assert!(
             db.fresh_debrid_cache_states(&[hash(3)], t0())

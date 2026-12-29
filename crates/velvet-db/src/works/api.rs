@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::sqlite::{Connection, Value as TursoValue};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use turso::{Connection, Value as TursoValue};
 use velvet_proto::{
     EdgeKind, EdgeNodeKind, EntityAlias, EntityEdge, EntityKind, MediaKind, TitleKind, UnitKind,
     WatchCut, WatchProgress, WatchReceipt, WorkDomain, WorkRecord, WorkTag, WorkTitle,
@@ -2765,12 +2765,12 @@ async fn intersect_word_postings(
     domain: &TursoValue,
     limit: i64,
 ) -> Result<Option<Vec<(i64, String)>>> {
-    let started_tx = conn.is_autocommit().unwrap_or(false);
+    let started_tx = conn.is_autocommit();
     if started_tx {
         conn.execute("BEGIN", ()).await?;
     }
     let result = intersect_word_postings_inner(conn, terms, domain, limit).await;
-    if started_tx && !conn.is_autocommit().unwrap_or(true) {
+    if started_tx && !conn.is_autocommit() {
         let end_sql = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
         let _ = conn.execute(end_sql, ()).await;
     }
@@ -3045,7 +3045,7 @@ async fn aliases_for_external_conn(
     Ok(out)
 }
 
-fn decode_tag(row: &turso::Row) -> Result<WorkTag> {
+fn decode_tag(row: &crate::sqlite::Row) -> Result<WorkTag> {
     Ok(WorkTag {
         work_id: col_i64(row, 0)?,
         tag_slug: col_text(row, 1)?,

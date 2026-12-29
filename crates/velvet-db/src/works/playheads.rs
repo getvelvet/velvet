@@ -14,9 +14,9 @@
 //! * The legacy `watch_progress` row (and its receipt projection) is written one way from an
 //!   accepted receipt, inside the same `BEGIN IMMEDIATE` transaction.
 
+use crate::sqlite::{Connection, Value as TursoValue};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
-use turso::{Connection, Value as TursoValue};
 use velvet_proto::WatchProgress;
 
 use super::super::{
@@ -372,7 +372,7 @@ fn opt_int(value: Option<i64>) -> TursoValue {
     value.map_or(TursoValue::Null, TursoValue::Integer)
 }
 
-fn col_opt_i64(row: &turso::Row, idx: usize) -> Result<Option<i64>> {
+fn col_opt_i64(row: &crate::sqlite::Row, idx: usize) -> Result<Option<i64>> {
     Ok(match row.get_value(idx)? {
         TursoValue::Integer(i) => Some(i),
         TursoValue::Real(f) => Some(f as i64),
@@ -380,7 +380,7 @@ fn col_opt_i64(row: &turso::Row, idx: usize) -> Result<Option<i64>> {
     })
 }
 
-fn col_opt_f64(row: &turso::Row, idx: usize) -> Result<Option<f64>> {
+fn col_opt_f64(row: &crate::sqlite::Row, idx: usize) -> Result<Option<f64>> {
     Ok(match row.get_value(idx)? {
         TursoValue::Real(f) => Some(f),
         TursoValue::Integer(i) => Some(i as f64),
@@ -388,7 +388,7 @@ fn col_opt_f64(row: &turso::Row, idx: usize) -> Result<Option<f64>> {
     })
 }
 
-fn decode(row: &turso::Row) -> Result<Playhead> {
+fn decode(row: &crate::sqlite::Row) -> Result<Playhead> {
     let opt_ts = |idx: usize| -> Result<Option<DateTime<Utc>>> {
         Ok(nullable_text(row.get_value(idx)?).map(|raw| parse_timestamp(&raw)))
     };

@@ -2,8 +2,8 @@
 //! are also keyed by the target screen. No playback credentials are persisted.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::sqlite::{Connection, Row, Value};
 use anyhow::Result;
-use turso::{Connection, Row, Value};
 
 pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(

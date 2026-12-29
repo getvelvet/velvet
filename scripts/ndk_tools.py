@@ -1,4 +1,4 @@
-"""Find host tools for the Android ELF gate and Windows GNU cross-checks."""
+"""Find host tools for the Android ELF gate."""
 
 from __future__ import annotations
 
@@ -43,9 +43,7 @@ def ndk_sysroot() -> Path | None:
 
 def binutil(name: str) -> str:
     """Prefer host binutils on Linux. Apple's nm is for Mach-O, so try LLVM first there."""
-    if name == "windres":
-        candidates = ("windres", "x86_64-w64-mingw32-windres", "llvm-windres")
-    elif sys.platform == "darwin":
+    if sys.platform == "darwin":
         candidates = ("llvm-" + name, "g" + name)
     else:
         candidates = (name, "llvm-" + name)
@@ -58,12 +56,7 @@ def binutil(name: str) -> str:
         for ndk in _ndk_roots():
             directory = ndk / "toolchains/llvm/prebuilt" / tag / "bin"
             if found := shutil.which("llvm-" + name, path=str(directory)):
-                # Keep the driver name. llvm-windres is commonly a symlink to llvm-rc.
                 return str(Path(found).absolute())
-    if sys.platform == "darwin" and name != "windres" and (found := shutil.which(name)):
+    if sys.platform == "darwin" and (found := shutil.which(name)):
         return str(Path(found).absolute())
     raise SystemExit(f"Missing {name}. Install binutils or set ANDROID_NDK_HOME to an NDK with llvm-{name}.")
-
-
-if __name__ == "__main__":
-    print(binutil("windres"))

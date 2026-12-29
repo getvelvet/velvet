@@ -55,7 +55,7 @@ People paste these dossiers into **public GitHub issues**. A single leaked token
 ### Never read or run
 - **Never** read, print, hash, or inspect `secrets.toml`, `admin.token`, `first-run-setup.url`, `.env`, SSH private keys, browser cookies, or Stremio addon URLs.
 - **Never** ask the user for API keys, passwords, tokens, or addon URLs.
-- **Never** open a live `velvet.db` with `sqlite3` (Turso holds an exclusive lock while `velvet-brain` runs).
+- **Never** open `velvet.db` read-write while `velvet-brain` runs (use the CLI/MCP/HTTP API, or read-only `sqlite3 "file:velvet.db?mode=ro"` if ever needed).
 - **Never** run `env` / `printenv` / `docker inspect` dumps into output (they routinely contain tokens).
 
 ### Mandatory redaction before showing the dossier

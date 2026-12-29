@@ -384,10 +384,13 @@ def check_toolchain_pins() -> None:
         "Cargo.toml": extract_one(cargo_toml, r'wasmtime\s*=\s*\{\s*version\s*=\s*"(\d+)"', "Cargo.toml wasmtime"),
         "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"Wasmtime\s+v?([0-9]+(?:\.[0-9]+)*)", "docs/ARCHITECTURE.md Wasmtime version"),
     })
-    eq("Architecture Turso version", {
-        "Cargo.toml": extract_one(cargo_toml, r'turso\s*=\s*\{\s*version\s*=\s*"([^"]+)"', "Cargo.toml turso"),
-        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"`turso`\s+v?([0-9]+(?:\.[0-9]+)*)", "docs/ARCHITECTURE.md turso version"),
+    eq("Architecture SQLite (rusqlite) version", {
+        "Cargo.toml": extract_one(cargo_toml, r'rusqlite\s*=\s*\{\s*version\s*=\s*"([^"]+)"', "Cargo.toml rusqlite"),
+        "docs/ARCHITECTURE.md": extract_unique(architecture_md, r"`rusqlite`\s+v?([0-9]+(?:\.[0-9]+)*)", "docs/ARCHITECTURE.md rusqlite version"),
     })
+    cargo_lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+    if 'name = "turso"' in cargo_lock or 'name = "turso_core"' in cargo_lock:
+        raise AssertionError("Cargo.lock must not depend on turso/turso_core; velvet-db uses bundled rusqlite")
     gles_hex = int(extract_one(manifest_xml, r'glEsVersion="(0x[0-9a-fA-F]+)"', "AndroidManifest glEsVersion"), 16)
     gles_ver = f"{(gles_hex >> 16) & 0xFFFF}.{gles_hex & 0xFFFF}"
     eq("Architecture GLES floor", {

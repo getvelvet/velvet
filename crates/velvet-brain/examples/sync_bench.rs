@@ -1,4 +1,4 @@
-//! End-to-end media-server sync + local NAS rescan + Turso contention benchmark.
+//! End-to-end media-server sync + local NAS rescan + DB contention benchmark.
 //!
 //! ```sh
 //! CARGO_BUILD_JOBS=6 nice -n 10 cargo run -q --release -p velvet-brain --example sync_bench [-- --holdout]
@@ -29,9 +29,10 @@
 //!
 //! `METRIC composite = sync_wall_ms + 10 * resolve_p95_ms + 2 * peak_rss_mib`,
 //! where `sync_wall_ms = jellyfin_sync_ms + plex_sync_ms + webdav_crawl_ms +
-//! local_rescan_ms + delta_rescan_ms + turso_publish_ms` (each `*_sync_ms` /
-//! `webdav_crawl_ms` is the full `sync_adapter` wall time; `turso_publish_ms`
-//! sums every adapter and local publish phase).
+//! local_rescan_ms + delta_rescan_ms + db_publish_ms` (each `*_sync_ms` /
+//! `webdav_crawl_ms` is the full `sync_adapter` wall time; `db_publish_ms`,
+//! also emitted as `turso_publish_ms` for baseline compatibility, sums every
+//! adapter and local publish phase).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -1418,13 +1419,13 @@ async fn main() {
 
     let resolve_p95_ms = percentile(&samples, 0.95);
     let adapter_publish_ms = jf_phases.publish_ms + plex_phases.publish_ms + dav_phases.publish_ms;
-    let turso_publish_ms = adapter_publish_ms + full_phases.publish_ms + delta_phases.publish_ms;
+    let db_publish_ms = adapter_publish_ms + full_phases.publish_ms + delta_phases.publish_ms;
     let sync_wall_ms = jellyfin_sync_ms
         + plex_sync_ms
         + webdav_crawl_ms
         + local_rescan_ms
         + delta_rescan_ms
-        + turso_publish_ms;
+        + db_publish_ms;
     let adapter_sync_ms = jellyfin_sync_ms + plex_sync_ms + webdav_crawl_ms + adapter_publish_ms;
     let first_render_art_hit_pct =
         100.0 * (jf_hits + plex_hits) as f64 / (2 * ART_PROBES_PER_ADAPTER) as f64;
@@ -1464,7 +1465,8 @@ async fn main() {
     println!("METRIC webdav_crawl_ms={webdav_crawl_ms:.1}");
     println!("METRIC local_rescan_ms={local_rescan_ms:.1}");
     println!("METRIC delta_rescan_ms={delta_rescan_ms:.1}");
-    println!("METRIC turso_publish_ms={turso_publish_ms:.1}");
+    println!("METRIC db_publish_ms={db_publish_ms:.1}");
+    println!("METRIC turso_publish_ms={db_publish_ms:.1}");
     println!("METRIC resolve_p95_ms={resolve_p95_ms:.2}");
     println!("METRIC first_render_art_hit_pct={first_render_art_hit_pct:.1}");
     println!("METRIC peak_rss_mib={peak_rss_mib:.1}");

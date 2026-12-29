@@ -5,9 +5,9 @@
 //! `(principal_id, idempotency_key)` is unique, so a retried plan or commit (an agent that
 //! timed out, a double tap) replays the stored outcome instead of acting twice.
 
+use crate::sqlite::{Connection, Value as TursoValue};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
-use turso::{Connection, Value as TursoValue};
 
 use super::{VelvetDb, nullable_text, parse_timestamp};
 
@@ -87,7 +87,7 @@ pub enum CommitDecision {
     Stale(Vec<String>),
 }
 
-fn decode(row: &turso::Row) -> Result<StoredPlan> {
+fn decode(row: &crate::sqlite::Row) -> Result<StoredPlan> {
     Ok(StoredPlan {
         plan_id: row.get(0)?,
         principal_id: row.get(1)?,

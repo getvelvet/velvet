@@ -436,7 +436,7 @@ jobs:
           RUSTUP_SHA256_X86_64: ""
           RUSTUP_SHA256_AARCH64: ""
         with:
-          shared-key: ci-rust-debug-v2
+          shared-key: ci-rust-debug-v3
           save-if: "false" # ci.yml's rust-linux saves it
 
       - name: Workspace fmt, Clippy, and Rust tests

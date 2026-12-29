@@ -52,9 +52,7 @@ APPROVED_LICENSES = {
 }
 
 # Crates that specify `license-file` instead of an SPDX string, audited manually.
-AUDITED_LICENSE_FILES = {
-    ("cfg_block", "LICENSE"): "Apache-2.0",
-}
+AUDITED_LICENSE_FILES: dict[tuple[str, str], str] = {}
 
 # Android dependencies from releaseRuntimeClasspath and coreLibraryDesugaring
 # (excluding test-only JUnit / Robolectric / MockWebServer). Versions keyed to build.gradle.kts
@@ -407,10 +405,11 @@ def generate_section() -> str:
             _read_crate_file(pkg_dirs, "ring", "LICENSE-BoringSSL"),
             "```",
             "",
-            "#### `cfg_block` (`LICENSE` — Apache-2.0)",
+            "#### SQLite 3 Amalgamation (Public Domain, bundled via `libsqlite3-sys`)",
             "",
             "```text",
-            _read_crate_file(pkg_dirs, "cfg_block", "LICENSE"),
+            "The author disclaims copyright to the SQLite source code. In place of a legal notice,",
+            "SQLite is dedicated to the public domain (https://www.sqlite.org/copyright.html).",
             "```",
         ]
     )

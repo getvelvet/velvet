@@ -41,9 +41,9 @@ mod view;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::sqlite::{Connection, Statement, Value as TursoValue};
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
-use turso::{Connection, Statement, Value as TursoValue};
 use velvet_proto::lenses::{
     AnimeSeason, AppliedLens, DiscoveryPage, ITEM_TAG_LIMIT, LensError, LensItem, LensParams,
     LensQuery, LensSort, LensTag, WorkSchedule,
@@ -189,8 +189,8 @@ impl From<anyhow::Error> for DiscoverError {
     }
 }
 
-impl From<turso::Error> for DiscoverError {
-    fn from(err: turso::Error) -> Self {
+impl From<crate::sqlite::Error> for DiscoverError {
+    fn from(err: crate::sqlite::Error) -> Self {
         Self::Db(err.into())
     }
 }
@@ -1200,9 +1200,9 @@ fn branches(q: &LensQuery, kind: DriverKind) -> Vec<Vec<Branch>> {
                 STUDIO_EDGES
                     .iter()
                     .map(|edge| Branch {
-                        // (src, edge, studio) is the edge PK, so DISTINCT never
-                        // drops a raw row: the LIMIT caps raw hits.
-                        sql: "SELECT DISTINCT CAST(src_id AS INTEGER) FROM entity_edges INDEXED BY idx_entity_edges_dst \
+                        // (src_kind, src_id, edge_kind, dst_kind, dst_id) is the edge PK,
+                        // so src_id is already unique for fixed (studio, edge) without DISTINCT.
+                        sql: "SELECT CAST(src_id AS INTEGER) FROM entity_edges INDEXED BY idx_entity_edges_dst \
                               WHERE dst_kind = 'studio' AND dst_id = ?1 AND edge_kind = ?2 AND src_kind = 'work' LIMIT ?3",
                         params: vec![t(&studio), t(edge)],
                     })

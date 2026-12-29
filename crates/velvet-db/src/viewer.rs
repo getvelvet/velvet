@@ -9,9 +9,9 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
+use crate::sqlite::Connection;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use turso::Connection;
 
 use crate::{HOUSEHOLD_VIEWER, VelvetDb, profiles::StoredProfile, saved, write};
 

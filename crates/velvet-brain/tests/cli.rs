@@ -1707,18 +1707,14 @@ async fn import_redlight_reads_sqlite_and_preserves_watched_precedence() {
     let dir = Scratch::new();
     let path = dir.path("watched.db");
     {
-        let db = turso::Builder::new_local(path.to_str().unwrap())
-            .build()
-            .await
-            .unwrap();
-        let conn = db.connect().unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
         for statement in [
             "CREATE TABLE watched(db_type, media_id, season, episode, last_played, title)",
             "CREATE TABLE progress(db_type, media_id, season, episode, resume_point, curr_time, last_played, title)",
             "INSERT INTO watched VALUES ('movie', '12', 9, 9, '2024-01-01 12:00:00', 'Movie'), ('unknown', '4', NULL, NULL, NULL, NULL)",
             "INSERT INTO progress VALUES ('movie', '12', 9, 9, '0.4', 80, '2024-01-01T12:00:00Z', 'At tie'), ('episode', 'imdb:tt1', '1', 2.5, 0.5, '44.5', '1704110401', NULL)",
         ] {
-            conn.execute(statement, ()).await.unwrap();
+            conn.execute(statement, []).unwrap();
         }
     }
     let original = fs::read(&path).unwrap();

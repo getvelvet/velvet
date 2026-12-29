@@ -46,7 +46,7 @@ if [ -x "$ROOT/plugins/build.sh" ]; then
   (cd "$ROOT" && ./plugins/build.sh --prod-only)
 fi
 
-echo "==> [2/4] Building release velvet-brain (Goose ranker + Turso DB + Wasmtime)..."
+echo "==> [2/4] Building release velvet-brain (Goose ranker + SQLite 3 + Wasmtime)..."
 (cd "$ROOT" && cargo build --release --locked -p velvet-brain)
 
 echo "==> [3/4] Cross-compiling Zig + Clay + GLES 3.2 TV engine (armv7 + arm64)..."

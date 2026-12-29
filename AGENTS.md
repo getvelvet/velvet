@@ -9,7 +9,7 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 | Path | Role |
 | --- | --- |
 | `crates/velvet-brain` | Headless Rust server (`axum`, LAN/mDNS discovery, playback proxy & LAN ignition, local libraries, Jellyfin/Plex/WebDAV adapters, Watch Here playback, web remote host, CLI) |
-| `crates/velvet-db` | Embedded Turso (`turso`) database, watch history, pins, and schema migrations |
+| `crates/velvet-db` | Embedded statically linked SQLite 3 (`rusqlite` bundled, WAL mode) database, watch history, pins, and schema migrations |
 | `crates/velvet-plugins` | Wasmtime WASI Preview 2 / Component Model plugin host |
 | `crates/velvet-ranker` | Pure-Rust release parser and stream ranker (Goose v2) |
 | `crates/velvet-artwork`, `crates/velvet-mcp` | Artwork cache/encoding (`VET2`/`ETC2`) and MCP server |
@@ -25,7 +25,7 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 
 ## Runtime & security gotchas
 
-- **Live `velvet.db` locking:** `velvet.db` uses embedded Turso with an exclusive whole-file lock while `velvet-brain` is running: don't query the live file directly with `sqlite3` (even `?mode=ro` + `.timeout` fails, and `?immutable=1` skips `-wal`); use the brain HTTP/MCP API, or copy `velvet.db` and `velvet.db-wal` to a temp dir for ad-hoc inspection.
+- **Live `velvet.db` locking:** `velvet.db` uses embedded SQLite 3 in WAL mode with a separate single-writer process lock (`velvet.db.lock`): read-only inspection via `sqlite3 "file:velvet.db?mode=ro"` is safe while `velvet-brain` is running, though only one `velvet-brain` process may open a database read-write at a time; prefer the brain HTTP/MCP API for normal queries and never write to `velvet.db` out-of-band while the brain is running.
 - **Golden Secret Rule:** Never read, print, commit, or pass credentials (`secrets.toml`, `admin.token`, custom addon URLs, media-server tokens/passwords, API keys, `.jks`/`.keystore`). Inspect health via `velvet-brain doctor --json` and route user credentials through `velvet-brain auth <provider> --no-wait --json` or `velvet-brain setup-url --json`.
 
 ## Invariants
@@ -56,7 +56,7 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 | TV interaction | Build with `(cd client-tv/engine && zig build)`, then run `client-tv/engine/zig-out/bin/velvet-sim --mcp` over stdio (or `--ndjson`) for scripted input and snapshots. |
 | D-pad regressions | Inspect [recorded journeys](client-tv/engine/src/dpad_journeys.json) and replay them with `(cd client-tv/engine && zig build test)`. |
 | Physical TVs | Read [hardware verification](docs/HARDWARE-VERIFICATION.md) before using `python3 scripts/tv-qa-matrix.py --help`. The matrix defaults to read-only. |
-| Platform-specific Rust | `./scripts/verify.sh --cross` runs Clippy for installed rustup targets `x86_64-pc-windows-gnu` and `aarch64-apple-darwin`; it requires `zig` on `PATH` to cross-compile the C and assembly in `ring`. CI runs native Windows MSVC tests; native macOS tests run only in `release.yml` and on your own Mac (see below). |
+| Platform-specific Rust | `./scripts/verify.sh --cross` runs Clippy for installed rustup targets `x86_64-pc-windows-gnu` and `aarch64-apple-darwin`; it requires `zig` on `PATH` to cross-compile the C and assembly in `libsqlite3-sys` and `ring`. CI runs native Windows MSVC tests; native macOS tests run only in `release.yml` and on your own Mac (see below). |
 
 ### Local checks
 

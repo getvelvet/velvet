@@ -26,7 +26,7 @@ Velvet surfaces title reception on the Phone Remote (`/remote`) using official, 
 - **HTTP:**
   - `GET /api/v1/reception/settings` · `POST /api/v1/reception/settings` (`{"reviews_enabled": bool}`)
   - `GET /api/v1/media/{id}/reception?refresh=0|1` (enforces profile parental checks via `check_media`, `Cache-Control: no-store`)
-- **Bounded Turso cache (`reception_cache`, schema epoch `0x560B`):** Separate from `brain_kv` and durable user state. 14-day hit TTL, 24-hour empty-miss TTL, 30-day stale-on-error fallback grace, and a hard **1,500-entry LRU cap per kind** (`scores` / `reviews`). Per-provider cooldowns prevent hammering throttled upstreams.
+- **Bounded SQLite cache (`reception_cache`, schema epoch `0x560B`):** Separate from `brain_kv` and durable user state. 14-day hit TTL, 24-hour empty-miss TTL, 30-day stale-on-error fallback grace, and a hard **1,500-entry LRU cap per kind** (`scores` / `reviews`). Per-provider cooldowns prevent hammering throttled upstreams.
 
 ## Phase 2 (Planned, On Hold): Circle Taste & Velvet-to-Velvet
 - Viewer-scoped `circle_members` + `circle_ratings` tables + generic `POST /api/v1/taste/ingest`.

@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
+use crate::sqlite::{Connection, Row, params};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use turso::{Connection, Row, params};
 
 use crate::{
     InventoryWrite, ReleaseFactsRow, VelvetDb, check_failpoint,
@@ -463,7 +463,7 @@ impl VelvetDb {
     async fn query_local(
         &self,
         sql: &str,
-        params: impl turso::IntoParams,
+        params: impl crate::sqlite::IntoParams,
     ) -> Result<Vec<LocalFile>> {
         let conn = self.lock_conn().await?;
         let mut rows = conn.query(sql, params).await?;
@@ -507,9 +507,9 @@ impl VelvetDb {
                  WHERE file_id IN ({}) ORDER BY file_id, season, episode",
                 placeholders.join(",")
             );
-            let params: Vec<turso::Value> = chunk
+            let params: Vec<crate::sqlite::Value> = chunk
                 .iter()
-                .map(|id| turso::Value::Text((*id).to_owned()))
+                .map(|id| crate::sqlite::Value::Text((*id).to_owned()))
                 .collect();
             let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
             while let Some(r) = rows.next().await? {
@@ -538,7 +538,7 @@ impl VelvetDb {
     async fn query_sidecars(
         &self,
         filter: &str,
-        params: impl turso::IntoParams,
+        params: impl crate::sqlite::IntoParams,
     ) -> Result<HashMap<String, Vec<LocalSidecar>>> {
         let conn = self.lock_conn().await?;
         let sql = format!(
@@ -930,9 +930,13 @@ async fn write_scan(
             "UPDATE local_files SET missing_since=COALESCE(missing_since,?1) WHERE file_id IN ({})",
             list.join(",")
         );
-        let mut values: Vec<turso::Value> = Vec::with_capacity(chunk.len() + 1);
-        values.push(turso::Value::Text(now.clone()));
-        values.extend(chunk.iter().map(|id| turso::Value::Text(id.clone())));
+        let mut values: Vec<crate::sqlite::Value> = Vec::with_capacity(chunk.len() + 1);
+        values.push(crate::sqlite::Value::Text(now.clone()));
+        values.extend(
+            chunk
+                .iter()
+                .map(|id| crate::sqlite::Value::Text(id.clone())),
+        );
         conn.prepare_cached(&sql).await?.execute(values).await?;
     }
 

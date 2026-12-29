@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use crate::sqlite::{Connection, Row, Value as SqlValue, params};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
-use turso::{Connection, Row, Value as SqlValue, params};
 use velvet_proto::pins::{
     FileDefect, FileIdentity, PinFile, PinFileState, PinHit, PinInventory, PinNextFrom,
     PinRevision, PinSelection, PinSpec, PinUnit, PrintPin, UnitSpan,
@@ -1749,6 +1749,7 @@ mod tests {
                 ACTIVE,
                 params![1, "default", "household"]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(work_id=? AND cut=? AND viewer_id=?)",
@@ -1757,6 +1758,7 @@ mod tests {
                 choices::EPOCH,
                 params![1, "default", "household"]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(viewer_id=? AND work_id=? AND cut=?)",
@@ -1765,6 +1767,7 @@ mod tests {
                 choices::RECENT,
                 params!["household", "default"]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(viewer_id=? AND cut=?)",
@@ -1773,14 +1776,16 @@ mod tests {
                 UNIT_RUN,
                 params![1, "episode", -1, 2]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
-                "(pin_id=? AND unit_kind=? AND season_key=? AND unit_start<=?)",
+                "(pin_id=? AND unit_kind=? AND season_key=? AND unit_start<?)",
             ),
             (
                 EXACT_FILE,
                 params![1, 1]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(pin_id=? AND file_idx=?)",
@@ -1789,6 +1794,7 @@ mod tests {
                 FILES,
                 params![1]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(pin_id=?)",
@@ -1797,6 +1803,7 @@ mod tests {
                 FAILURE,
                 params![1, HASH_A, "file", 100]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(work_id=? AND info_hash=? AND file_path=? AND byte_length=?)",
@@ -1805,6 +1812,7 @@ mod tests {
                 FAILURES,
                 params![1, HASH_A]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(work_id=? AND info_hash=?)",
@@ -1813,6 +1821,7 @@ mod tests {
                 BINDING,
                 params!["test", "household"]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(playback_id=?)",
@@ -1821,6 +1830,7 @@ mod tests {
                 DELETE_PIN,
                 params![1, "household"]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(rowid=?)",
@@ -1829,6 +1839,7 @@ mod tests {
                 DELETE_FAILURE,
                 params![1, HASH_A, "file", 100]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(work_id=? AND info_hash=? AND file_path=? AND byte_length=?)",
@@ -1837,6 +1848,7 @@ mod tests {
                 ACTIVE_COPIES,
                 params![1, HASH_A]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(work_id=?)",
@@ -1845,6 +1857,7 @@ mod tests {
                 MATCHING_FILE,
                 params![1, "file", 100]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(pin_id=? AND file_path=?)",
@@ -1853,6 +1866,7 @@ mod tests {
                 MAPPED_FILE,
                 params![1, 1]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(pin_id=? AND file_idx=?)",
@@ -1861,6 +1875,7 @@ mod tests {
                 SET_FILE_STATE,
                 params![1, 1, "quarantined"]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(pin_id=? AND file_idx=?)",
@@ -1869,6 +1884,7 @@ mod tests {
                 BUMP_REVISION,
                 params![1]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(rowid=?)",
@@ -1877,6 +1893,7 @@ mod tests {
                 TOUCH,
                 params![1, "now", "household"]
                     .into_iter()
+                    .map(|p| p.into_value())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .unwrap(),
                 "(rowid=?)",

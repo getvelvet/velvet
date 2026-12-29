@@ -44,9 +44,9 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::OnceLock;
 
+use crate::sqlite::{Connection, Value as TursoValue};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
-use turso::{Connection, Value as TursoValue};
 use velvet_proto::{
     AliasSpan, AliasState, EdgeKind, EdgeNodeKind, EntityAlias, EntityEdge, EntityKind, MediaItem,
     MediaKind, TitleKind, UnitKind, WatchCut, WatchProgress, WatchReceipt, WorkDomain, WorkRecord,
@@ -359,7 +359,7 @@ fn opt_int(i: Option<i64>) -> TursoValue {
     i.map_or(TursoValue::Null, TursoValue::Integer)
 }
 
-fn col_i64(row: &turso::Row, idx: usize) -> Result<i64> {
+fn col_i64(row: &crate::sqlite::Row, idx: usize) -> Result<i64> {
     match row.get_value(idx)? {
         TursoValue::Integer(i) => Ok(i),
         TursoValue::Real(f) => Ok(f as i64),
@@ -367,7 +367,7 @@ fn col_i64(row: &turso::Row, idx: usize) -> Result<i64> {
     }
 }
 
-fn col_opt_i64(row: &turso::Row, idx: usize) -> Result<Option<i64>> {
+fn col_opt_i64(row: &crate::sqlite::Row, idx: usize) -> Result<Option<i64>> {
     match row.get_value(idx)? {
         TursoValue::Null => Ok(None),
         TursoValue::Integer(i) => Ok(Some(i)),
@@ -376,7 +376,7 @@ fn col_opt_i64(row: &turso::Row, idx: usize) -> Result<Option<i64>> {
     }
 }
 
-fn col_f64(row: &turso::Row, idx: usize) -> Result<f64> {
+fn col_f64(row: &crate::sqlite::Row, idx: usize) -> Result<f64> {
     match row.get_value(idx)? {
         TursoValue::Real(f) => Ok(f),
         TursoValue::Integer(i) => Ok(i as f64),
@@ -384,11 +384,11 @@ fn col_f64(row: &turso::Row, idx: usize) -> Result<f64> {
     }
 }
 
-fn col_text(row: &turso::Row, idx: usize) -> Result<String> {
+fn col_text(row: &crate::sqlite::Row, idx: usize) -> Result<String> {
     nullable_text(row.get_value(idx)?).ok_or_else(|| anyhow!("column {idx}: expected text"))
 }
 
-fn col_opt_text(row: &turso::Row, idx: usize) -> Result<Option<String>> {
+fn col_opt_text(row: &crate::sqlite::Row, idx: usize) -> Result<Option<String>> {
     Ok(nullable_text(row.get_value(idx)?))
 }
 
@@ -2515,7 +2515,7 @@ fn edge_endpoints(kind: EdgeKind) -> (&'static [EdgeNodeKind], &'static [EdgeNod
 // Row decoding
 // ---------------------------------------------------------------------------
 
-fn decode_work(row: &turso::Row) -> Result<Option<WorkRecord>> {
+fn decode_work(row: &crate::sqlite::Row) -> Result<Option<WorkRecord>> {
     let work_id = col_i64(row, 0)?;
     let (Some(entity_kind), Some(domain)) = (
         EntityKind::parse(&col_text(row, 1)?),
@@ -2545,7 +2545,7 @@ fn decode_work(row: &turso::Row) -> Result<Option<WorkRecord>> {
     }))
 }
 
-fn decode_alias(row: &turso::Row) -> Result<Option<EntityAlias>> {
+fn decode_alias(row: &crate::sqlite::Row) -> Result<Option<EntityAlias>> {
     let Some(state) = AliasState::parse(&col_text(row, 8)?) else {
         tracing::warn!("skipping alias with an unknown state");
         return Ok(None);
@@ -2575,7 +2575,7 @@ fn decode_alias(row: &turso::Row) -> Result<Option<EntityAlias>> {
     }))
 }
 
-fn decode_edge(row: &turso::Row) -> Result<Option<EntityEdge>> {
+fn decode_edge(row: &crate::sqlite::Row) -> Result<Option<EntityEdge>> {
     let (Some(src_kind), Some(edge_kind), Some(dst_kind)) = (
         EdgeNodeKind::parse(&col_text(row, 0)?),
         EdgeKind::parse(&col_text(row, 2)?),
@@ -2598,7 +2598,7 @@ fn decode_edge(row: &turso::Row) -> Result<Option<EntityEdge>> {
 }
 
 /// Decode a receipt; `watched` is normalized against `domain`.
-fn decode_receipt(row: &turso::Row, domain: WorkDomain) -> Result<Option<WatchReceipt>> {
+fn decode_receipt(row: &crate::sqlite::Row, domain: WorkDomain) -> Result<Option<WatchReceipt>> {
     let (Some(unit_kind), Some(cut)) = (
         UnitKind::parse(&col_text(row, 2)?),
         WatchCut::parse(&col_text(row, 6)?),

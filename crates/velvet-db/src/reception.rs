@@ -2,8 +2,8 @@
 //! community reviews). Kept separate from `brain_kv` so review blobs stay
 //! hard-bounded by LRU cap and TTL and never bloat durable user state.
 
+use crate::sqlite::Connection;
 use anyhow::{Context, Result};
-use turso::Connection;
 
 use crate::VelvetDb;
 

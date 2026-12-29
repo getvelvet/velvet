@@ -68,7 +68,7 @@ Aliases with provenance `user` are sticky: an automated import never overwrites 
 
 ## Local title search
 
-Turso 0.8 has no FTS5 in this workspace's configuration. A test asserts that, so the design gets revisited if it ever changes. Search runs on `work_title_tokens` instead:
+Search runs on the `work_title_tokens` posting table (portable across engines without FTS5 virtual tables):
 
 - **Folding:** titles fold diacritics (romaji macrons included) and full-width forms to ASCII, lowercase, drop apostrophes, and treat other punctuation as spaces.
 - **Tokens:** every word becomes a token. Each title also gets two *whole-title* tokens: one marker plus the complete normalized title, and a second marker plus the article-stripped title. They are never truncated, and titles are bounded at 1,024 bytes on write, so distinct titles never share a token. Both query forms (full and article-stripped) probe both title forms. So "A-Team" finds "The A-Team", and "The A-Team" finds "A-Team". Each work ranks by its best (exact-first, then shorter) pair. That is exactly what SQL orders each probe by, so merging the probes' top-N lists is exact. That gives canonical and alternative titles the same exact/prefix tier, independent of custom sort titles.

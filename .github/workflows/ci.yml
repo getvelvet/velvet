@@ -336,7 +336,7 @@ jobs:
         run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-rust-debug-v2
+          shared-key: ci-rust-debug-v3
           save-if: "false" # rust-linux saves it
       - name: Clippy (full workspace)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -369,7 +369,7 @@ jobs:
       - id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ (inputs.tier || 'tier1') == 'perf' && 'ci-rust-perf' || 'ci-rust-debug-v2' }}
+          shared-key: ${{ (inputs.tier || 'tier1') == 'perf' && 'ci-rust-perf' || 'ci-rust-debug-v3' }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - id: moon-cache
         if: (inputs.tier || 'tier1') != 'perf'
@@ -453,7 +453,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-arm64-macos-check-v2
+          shared-key: ci-arm64-macos-check-v3
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: NEON artwork Clippy and tests (native arm64)
         run: |
@@ -529,7 +529,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-windows-msvc-debug-v2
+          shared-key: ci-windows-msvc-debug-v3
           save-if: "false" # windows-brain saves it
       - name: Clippy (Windows MSVC crates)
         shell: bash
@@ -560,7 +560,7 @@ jobs:
       - id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-windows-msvc-debug-v2
+          shared-key: ci-windows-msvc-debug-v3
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Brain tests (Win32 ACLs, NTFS NtCreateFile, CLI) and both executables
         shell: bash
@@ -601,7 +601,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-windows-msvc-debug-v2
+          shared-key: ci-windows-msvc-debug-v3
           save-if: "false" # windows-brain saves it
       - name: Database, MCP, and MSVC Goose ranker tests
         shell: bash
