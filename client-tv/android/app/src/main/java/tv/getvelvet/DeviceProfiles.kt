@@ -216,6 +216,26 @@ object DeviceProfiles {
         model.equals("SHIELD Android TV", ignoreCase = true) || shieldGeneration(device) != null
 
     /**
+     * Amazon Fire TV Stick 4K 1st Gen (`AFTMM` / `mantis`, Fire OS 6 / MT8695).
+     * Its `OMX.MTK.VIDEO.DECODER.DVHE.STH` decoder fails silently with black video on 4K hybrid
+     * DV+HDR10 / DV+HDR10+ MKVs; disabling DV by default routes compatible bases to hardware HEVC
+     * while Brain's `/api/v1/devices/{id}/profile` override can still re-enable DV explicitly.
+     */
+    internal fun isAftmm(model: String, device: String): Boolean =
+        model.equals("AFTMM", ignoreCase = true) || device.equals("mantis", ignoreCase = true)
+
+    /**
+     * Extracts `supports_dolby_vision` from a Brain effective `DeviceProfile` JSON payload.
+     * Validates `device_id` when present and requires a literal JSON boolean so legacy/empty
+     * responses return null ("keep local base").
+     */
+    fun parseEffectiveDolbyVision(json: JSONObject, expectedDeviceId: String): Boolean? {
+        val reportedId = json.opt("device_id") as? String
+        if (reportedId != null && reportedId != expectedDeviceId) return null
+        return json.opt("supports_dolby_vision") as? Boolean
+    }
+
+    /**
      * @param model `Build.MODEL`
      * @param device `Build.DEVICE`. Chromecast with Google TV reports MODEL "Chromecast" and
      *   DEVICE "sabrina", so both have to be checked.
@@ -280,10 +300,11 @@ object DeviceProfiles {
             else -> {
                 val codecs = probe()
                 val resolution = highestResolution(displayModes())
+                val dolbyVision = if (isAftmm(model, device)) false else codecs.dolbyVision
                 VelvetDeviceProfile(
                     deviceId, "Velvet TV ($model)", model, resolution.width, resolution.height,
                     supportsHevc = codecs.hevc, supportsAv1 = codecs.av1,
-                    supportsDolbyVision = codecs.dolbyVision, supportsHdr10 = codecs.hdr10,
+                    supportsDolbyVision = dolbyVision, supportsHdr10 = codecs.hdr10,
                     audioOutput = resolvedAudio, maxBitrateMbps = bitrateCapForHeight(resolution.height),
                     hasHi10pHw = codecs.hi10pHw,
                 )

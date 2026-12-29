@@ -50,6 +50,9 @@ internal object SeamlessBinge {
 
         /** The playlist is not exactly the one item the outgoing session registered. */
         UNEXPECTED_ITEM,
+
+        /** Effective Dolby Vision policy changed since the outgoing item prepared. */
+        VIDEO_POLICY_CHANGED,
     }
 
     /** Why the captured commit no longer applies to this start, or null when it does. */

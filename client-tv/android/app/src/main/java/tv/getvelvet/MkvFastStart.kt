@@ -2,6 +2,7 @@
 
 package tv.getvelvet
 
+import android.util.Log
 import android.util.SparseArray
 import androidx.media3.common.C
 import androidx.media3.common.MimeTypes
@@ -590,8 +591,9 @@ internal object MkvEbmlParser {
 internal class BoundedDtsMatroskaExtractor(
     subtitleParserFactory: SubtitleParser.Factory,
     flags: Int = 0,
+    allowDolbyVision: () -> Boolean = { true },
 ) : Extractor {
-    private val delegate = DtsTrackingMatroskaExtractor(subtitleParserFactory, flags)
+    private val delegate = DtsTrackingMatroskaExtractor(subtitleParserFactory, flags, allowDolbyVision)
     private var output: ExtractorOutput? = null
     private var tracksEnded = false
 
@@ -638,6 +640,7 @@ internal class BoundedDtsMatroskaExtractor(
     private class DtsTrackingMatroskaExtractor(
         subtitleParserFactory: SubtitleParser.Factory,
         flags: Int,
+        private val allowDolbyVision: () -> Boolean,
     ) : MatroskaExtractor(subtitleParserFactory, flags) {
         // Keyed by track number, so re-parsing the header after a load retry replaces entries.
         private val dtsTracks = SparseArray<Track>()
@@ -685,6 +688,24 @@ internal class BoundedDtsMatroskaExtractor(
 
         override fun endMasterElement(id: Int) {
             val track = if (id == ID_TRACK_ENTRY) getCurrentTrack(id) else null
+            if (track != null) {
+                val suppressed = DolbyVisionCompat.suppressedMkvDoviConfig(
+                    codecId = track.codecId,
+                    doviBytes = track.dolbyVisionConfigBytes,
+                    allowDolbyVision = allowDolbyVision(),
+                )
+                if (suppressed != null) {
+                    // dolbyVisionConfigBytes is @MonotonicNonNull in Media3; 4 zero bytes parses as
+                    // profile 0, causing DolbyVisionConfig.parse() to return null and keep stock HEVC.
+                    track.dolbyVisionConfigBytes = SUPPRESSED_DOVI_BYTES
+                    runCatching {
+                        Log.i(
+                            "VelvetVideo",
+                            "Using HEVC base layer for MKV DV profile=${suppressed.profile} compat=${suppressed.blCompatId}",
+                        )
+                    }
+                }
+            }
             super.endMasterElement(id)
             if (track == null || !track.waitingForDtsAnalysis) return
             if (track.codecId == CODEC_ID_DTS_EXPRESS) {
@@ -715,13 +736,23 @@ internal class BoundedDtsMatroskaExtractor(
         private const val ID_CLUSTER_TIMECODE = 0xE7
         private const val ID_TRACK_ENTRY = 0xAE
         private const val CODEC_ID_DTS_EXPRESS = "A_DTS/EXPRESS"
+        private val SUPPRESSED_DOVI_BYTES = ByteArray(4)
 
         /** Media3's default extractors, with the Matroska one bounded. */
-        fun createDefaultExtractors(subtitleParserFactory: SubtitleParser.Factory): Array<Extractor> =
+        fun createDefaultExtractors(
+            subtitleParserFactory: SubtitleParser.Factory,
+            allowDolbyVision: () -> Boolean = { true },
+        ): Array<Extractor> =
             DefaultExtractorsFactory()
                 .setSubtitleParserFactory(subtitleParserFactory)
                 .createExtractors()
-                .map { if (it is MatroskaExtractor) BoundedDtsMatroskaExtractor(subtitleParserFactory) else it }
+                .map {
+                    if (it is MatroskaExtractor) {
+                        BoundedDtsMatroskaExtractor(subtitleParserFactory, allowDolbyVision = allowDolbyVision)
+                    } else {
+                        it
+                    }
+                }
                 .toTypedArray()
     }
 }
@@ -733,11 +764,13 @@ internal class BoundedDtsMatroskaExtractor(
  */
 internal class FastStartMatroskaExtractor(
     subtitleParserFactory: SubtitleParser.Factory,
+    allowDolbyVision: () -> Boolean = { true },
     private val createDeferredSeekMap: (durationUs: Long, firstClusterOffset: Long) -> DeferredCuesSeekMap,
 ) : Extractor {
     private val delegate = BoundedDtsMatroskaExtractor(
         subtitleParserFactory,
         MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES,
+        allowDolbyVision = allowDolbyVision,
     )
     private var lastReadPosition: Long = 0L
 

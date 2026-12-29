@@ -9,15 +9,18 @@ import android.graphics.Path
 import android.graphics.Region
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.os.Build
 import androidx.media3.common.text.Cue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowBuild
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [25], qualifiers = "xhdpi")
@@ -66,12 +69,42 @@ class Api25CompatibilityTest {
         assertTrue(DeviceProfiles.usesAutoAudioProbe("AFTMM", null))
         val profile = DeviceProfiles.resolve(
             model = "AFTMM", device = "mantis", deviceId = "stick",
-            probe = { CodecSupport(hevc = true, av1 = false, dolbyVision = false, hdr10 = true) },
+            probe = { CodecSupport(hevc = true, av1 = false, dolbyVision = true, hdr10 = true) },
             audioCapabilities = { route },
+            displayModes = { listOf(DisplayResolution(3840, 2160)) },
         )
         assertEquals("AFTMM", profile.model)
+        assertEquals(3840, profile.maxWidth)
+        assertEquals(2160, profile.maxHeight)
         assertTrue(profile.supportsHevc)
         assertFalse(profile.supportsAv1)
+        assertFalse("AFTMM defaults Dolby Vision off even when decoder probe reports it", profile.supportsDolbyVision)
+        assertTrue(profile.supportsHdr10)
         assertEquals(AudioOutput.STEREO_PCM, profile.audioOutput)
+    }
+
+    @Test
+    fun aftmmDisablesDolbyVisionEvenWithStaleCachedDecoderMask() {
+        ShadowBuild.setModel("AFTMM")
+        ShadowBuild.setDevice("mantis")
+        context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE).edit()
+            .putString("codec_cache_fingerprint", Build.FINGERPRINT)
+            .putInt(
+                "codec_cache_mask",
+                DeviceProfiles.encodeCodecSupport(
+                    CodecSupport(hevc = true, av1 = false, dolbyVision = true, hdr10 = true),
+                ),
+            )
+            .commit()
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        try {
+            val activity = controller.get()
+            assertEquals("AFTMM", activity.currentProfile.model)
+            assertTrue(activity.currentProfile.supportsHevc)
+            assertFalse(activity.currentProfile.supportsDolbyVision)
+            assertFalse(activity.currentEffectiveDolbyVision)
+        } finally {
+            controller.destroy()
+        }
     }
 }

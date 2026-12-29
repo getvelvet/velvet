@@ -8883,7 +8883,7 @@ mod tests {
                 .name,
             "Den"
         );
-        let (connection, _rx) = state.hub.connect().unwrap();
+        let (connection, mut rx) = state.hub.connect().unwrap();
         // Device state is accepted only from the socket that registered the ID.
         assert!(matches!(
             state
@@ -8892,6 +8892,40 @@ mod tests {
                 .unwrap(),
             DeviceRegistration::Registered(_)
         ));
+        // Patching supports_dolby_vision=false while online broadcasts the effective profile in
+        // device_list and leaves the stored base profile intact on disk.
+        let dv_off = client
+            .post(format!("{base}/api/v1/devices/tv-override/profile"))
+            .header(&ADMIN_HEADER, &state.admin_token)
+            .json(&json!({ "supports_dolby_vision": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dv_off.status(), StatusCode::OK);
+        let dv_off_profile: DeviceProfile = dv_off.json().await.unwrap();
+        assert!(!dv_off_profile.supports_dolby_vision);
+        let mut saw_dv_off_broadcast = false;
+        while let Ok(frame) = rx.try_recv() {
+            let payload: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            if payload["type"] == "device_list"
+                && let Some(devices) = payload["devices"].as_array()
+                && devices.iter().any(|d| {
+                    d["device_id"] == "tv-override"
+                        && d["profile"]["supports_dolby_vision"] == false
+                })
+            {
+                saw_dv_off_broadcast = true;
+            }
+        }
+        assert!(
+            saw_dv_off_broadcast,
+            "online TV must receive supports_dolby_vision=false in live device_list broadcast"
+        );
+        let stored_base = state.db.get_device("tv-override").await.unwrap().unwrap();
+        assert!(
+            stored_base.supports_dolby_vision,
+            "override must not overwrite the TV's stored hardware base profile"
+        );
         let old: RemoteEvent = serde_json::from_value(json!({
             "type": "device_state", "device_id": "tv-override", "device_name": "From TV", "screen": "home", "now_playing": null
         })).unwrap();

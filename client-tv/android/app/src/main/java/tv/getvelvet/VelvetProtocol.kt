@@ -833,6 +833,19 @@ sealed interface RemoteCommand {
     data class BrainConnectivity(val wanOnline: Boolean) : RemoteCommand
 
     companion object {
+        /**
+         * Extracts the Brain's effective `supports_dolby_vision` flag for [deviceId] from a
+         * `device_list` frame, completely independent of [DeviceAudience] viewer state.
+         */
+        fun parseEffectiveDolbyVision(json: String, deviceId: String): Boolean? {
+            val o = parseObject(json) ?: return null
+            if (o.str("type") != "device_list") return null
+            val device = o.optJSONArray("devices")?.objects()?.firstOrNull { it.str("device_id") == deviceId }
+                ?: return null
+            val profile = device.optJSONObject("profile") ?: return null
+            return DeviceProfiles.parseEffectiveDolbyVision(profile, deviceId)
+        }
+
         /** Returns null for other devices' commands and for events a TV only ever sends. */
         fun parse(json: String, deviceId: String): RemoteCommand? {
             val o = parseObject(json) ?: return null

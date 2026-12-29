@@ -68,6 +68,7 @@ class MainActivity :
     private val main = Handler(Looper.getMainLooper())
 
     private lateinit var profile: VelvetDeviceProfile
+    private var effectiveDolbyVision: Boolean = true
     private lateinit var brain: VelvetBrainClient
     private var enrollmentDialog: AlertDialog? = null
     private var brainUrlDialog: AlertDialog? = null
@@ -97,6 +98,8 @@ class MainActivity :
     internal val currentPlaybackSettings: PlaybackSettings get() = loadPlaybackSettings()
 
     internal val currentProfile: VelvetDeviceProfile get() = profile
+
+    internal val currentEffectiveDolbyVision: Boolean get() = effectiveDolbyVision
 
     private var lastBrainStatus: VelvetBrainClient.Status? = null
     private var seekStepSecs: Double = SeekStep.DEFAULT.secs.toDouble()
@@ -658,6 +661,7 @@ class MainActivity :
         appliedAudioOverride = AudioOutput.fromWire(savedAudioOverride())?.wire
         cachedAudioRoute = probeAudioRouteIfAuto()
         profile = buildProfile()
+        effectiveDolbyVision = profile.supportsDolbyVision
         emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
         val choice = readBrainChoice()
         brainUrl = choice.url
@@ -682,6 +686,7 @@ class MainActivity :
             this, { brainUrl }, profile.audioOutput, videoSurface, videoFrame, subtitles, this,
             manualBrain = ::isManualBrain,
             manualResolver = { brainHostResolver(it) },
+            supportsDolbyVision = effectiveDolbyVision,
         ).also {
             it.updateTrackPreferences(
                 audioOutput = profile.audioOutput,
@@ -1140,7 +1145,7 @@ class MainActivity :
         val codecs = buildList {
             if (profile.supportsHevc) add("HEVC")
             if (profile.supportsAv1) add("AV1")
-            if (profile.supportsDolbyVision) add("DV")
+            if (effectiveDolbyVision) add("DV")
             if (profile.supportsHdr10) add("HDR10")
         }.joinToString(" · ").ifEmpty { "H.264" }
         val maxRes = when {
@@ -1935,6 +1940,11 @@ class MainActivity :
         updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
         brainReachable = false
         brainFailed = false
+        if (effectiveDolbyVision != profile.supportsDolbyVision) {
+            effectiveDolbyVision = profile.supportsDolbyVision
+            playback.setSupportsDolbyVision(effectiveDolbyVision)
+            syncSettingsToEngine()
+        }
         notice?.let { showNotice(it) }
         if (started) connect()
     }
@@ -3182,6 +3192,16 @@ class MainActivity :
                 remoteUrl = info.str("remote_url"),
             )
         }
+    }
+
+    override fun onEffectiveDolbyVision(supported: Boolean?) {
+        val next = supported ?: profile.supportsDolbyVision
+        if (next == effectiveDolbyVision) return
+        effectiveDolbyVision = next
+        playback.setSupportsDolbyVision(next)
+        if (pendingPreparedAttach == null) clearPreparedPlay()
+        playbackQueue?.forgetPreResolved()
+        syncSettingsToEngine()
     }
 
     override fun onRemoteConnected() {
