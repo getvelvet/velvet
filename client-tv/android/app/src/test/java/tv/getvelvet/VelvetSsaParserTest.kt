@@ -399,7 +399,162 @@ class VelvetSsaParserTest {
         )
     }
 
-    /** Valid SPU header/control table whose RLE fields end after 1 row (48-row box) — hangs stock VobsubParser 1.6.1. */
+    private val vobSubIdx = """
+        size: 720x480
+        palette: 000000, ffffff, 808080, ff0000, 00ff00, 0000ff, ffff00, 00ffff, ff00ff, 800000, 008000, 000080, 808000, 008080, 800080, c0c0c0
+    """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+    /** Runs [spu] through the guard, returning the packet handed to Media3's parser, or null if refused. */
+    private fun vobSubPacketPassedUpstream(spu: ByteArray): ByteArray? {
+        var passed: ByteArray? = null
+        val upstream = object : SubtitleParser {
+            override fun getCueReplacementBehavior() = Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE
+            override fun parse(
+                data: ByteArray,
+                offset: Int,
+                length: Int,
+                outputOptions: SubtitleParser.OutputOptions,
+                output: Consumer<CuesWithTiming>,
+            ) {
+                passed = data.copyOfRange(offset, offset + length)
+            }
+        }
+        VelvetVobsubParser(upstream, listOf(vobSubIdx))
+            .parse(spu, 0, spu.size, SubtitleParser.OutputOptions.allCues()) {}
+        return passed
+    }
+
+    private fun decodeVobSub(spu: ByteArray): List<Cue> {
+        val format = Format.Builder()
+            .setSampleMimeType(MimeTypes.APPLICATION_VOBSUB)
+            .setInitializationData(listOf(vobSubIdx))
+            .build()
+        val out = ArrayList<CuesWithTiming>()
+        VelvetSubtitleParserFactory().create(format)
+            .parse(spu, 0, spu.size, SubtitleParser.OutputOptions.allCues()) { out += it }
+        return out.flatMap { it.cues }
+    }
+
+    private fun u16(value: Int) = byteArrayOf((value shr 8).toByte(), value.toByte())
+
+    /**
+     * Builds an SPU for an 8x4 box from [sequences] of raw commands. [next] picks each sequence's link
+     * from the offsets of all of them; the default is the DVD layout, where the last links to itself.
+     */
+    private fun buildSpu(
+        rle: ByteArray,
+        sequences: List<ByteArray>,
+        next: (index: Int, offsets: List<Int>) -> Int = { i, offsets -> offsets.getOrElse(i + 1) { offsets[i] } },
+    ): ByteArray {
+        var offset = 4 + rle.size
+        val offsets = sequences.map { commands -> offset.also { offset += 4 + commands.size } }
+        val table = sequences.foldIndexed(ByteArray(0)) { i, acc, commands ->
+            acc + u16(0) + u16(next(i, offsets)) + commands
+        }
+        return u16(offset) + u16(offsets.first()) + rle + table
+    }
+
+    // Two even and two odd rows, each "fill the row with color 1".
+    private val fullRle = byteArrayOf(0, 1, 0, 1, 0, 1, 0, 1)
+    private val colors = byteArrayOf(3, 0x32, 0x10, 4, 0xFF.toByte(), 0xF0.toByte())
+    private val area = byteArrayOf(5, 0, 0, 7, 0, 0, 3)
+    private val offsets = byteArrayOf(6, 0, 4, 0, 8)
+    private val end = byteArrayOf(0xFF.toByte())
+
+    @Test
+    fun vobSubDecodesSingleSequenceAndSplitMultiSequenceSpus() {
+        val spus = mapOf(
+            "single, self-linked" to buildSpu(fullRle, listOf(colors + area + offsets + end)),
+            "display then stop" to
+                buildSpu(fullRle, listOf(byteArrayOf(1) + colors + area + offsets + end, byteArrayOf(2) + end)),
+            "setup split across sequences" to buildSpu(fullRle, listOf(colors + end, area + end, offsets + end)),
+        )
+        for ((name, spu) in spus) {
+            assertNotNull(name, vobSubPacketPassedUpstream(spu))
+            val bitmap = decodeVobSub(spu).single().bitmap!!
+            assertEquals(name, 8, bitmap.width)
+            assertEquals(name, 4, bitmap.height)
+        }
+    }
+
+    @Test
+    fun vobSubRefusesTruncatedRleInAnySequenceLayout() {
+        // Points both fields at the packet's last byte, so the RLE reader runs out of data.
+        fun truncated(sequences: (offsets: ByteArray) -> List<ByteArray>): ByteArray {
+            val last = buildSpu(fullRle, sequences(offsets)).size - 1
+            return buildSpu(fullRle, sequences(byteArrayOf(6) + u16(last) + u16(last)))
+        }
+        val spus = mapOf(
+            "single, self-linked" to truncated { listOf(colors + area + it + end) },
+            "setup split across sequences" to truncated { listOf(colors + end, area + end, it + end) },
+            "later sequence overrides good offsets" to truncated { listOf(colors + area + offsets + end, it + end) },
+            "offsets past the packet" to
+                buildSpu(fullRle, listOf(colors + end, area + byteArrayOf(6, 0x7F, 0, 0x7F, 0) + end)),
+        )
+        for ((name, spu) in spus) assertNull(name, vobSubPacketPassedUpstream(spu))
+    }
+
+    @Test
+    fun vobSubRefusesCyclicControlSequences() {
+        val two = listOf(colors + area + offsets + end, byteArrayOf(2) + end)
+        assertNull("seq0 -> seq1 -> seq0", vobSubPacketPassedUpstream(buildSpu(fullRle, two) { i, at -> at[1 - i] }))
+        val three = two + listOf(byteArrayOf(2) + end)
+        assertNull(
+            "seq0 -> seq1 -> seq2 -> seq1",
+            vobSubPacketPassedUpstream(buildSpu(fullRle, three) { i, at -> if (i == 2) at[1] else at[i + 1] }),
+        )
+        // Before the control table, into the image data.
+        assertNull(vobSubPacketPassedUpstream(buildSpu(fullRle, two) { i, at -> if (i == 0) at[1] else 4 }))
+    }
+
+    /** Whatever the guard lets through must terminate, without throwing, in Media3's real parser. */
+    @Test
+    fun mutatedVobSubSpusThatPassTheGuardAlwaysTerminateUpstream() {
+        val random = kotlin.random.Random(109)
+        val seeds = listOf(
+            buildSpu(fullRle, listOf(colors + area + offsets + end)),
+            buildSpu(fullRle, listOf(colors + area + offsets + end, byteArrayOf(2) + end)),
+            buildSpu(fullRle, listOf(colors + end, area + end, offsets + end)),
+        )
+        val upstream = DefaultSubtitleParserFactory().create(
+            Format.Builder()
+                .setSampleMimeType(MimeTypes.APPLICATION_VOBSUB)
+                .setInitializationData(listOf(vobSubIdx))
+                .build(),
+        )
+        var passedUpstream = 0
+        var refused = 0
+        var current = ByteArray(0)
+        var failure: Throwable? = null
+        val worker = Thread {
+            try {
+                repeat(20_000) {
+                    val spu = seeds.random(random).copyOf()
+                    repeat(random.nextInt(1, 4)) {
+                        val i = random.nextInt(2, spu.size)
+                        spu[i] = if (random.nextBoolean()) random.nextInt(spu.size).toByte() else random.nextInt(256).toByte()
+                    }
+                    current = spu
+                    val passed = vobSubPacketPassedUpstream(spu)
+                    if (passed == null) {
+                        refused++
+                    } else {
+                        passedUpstream++
+                        upstream.parse(passed, 0, passed.size, SubtitleParser.OutputOptions.allCues()) {}
+                    }
+                }
+            } catch (t: Throwable) {
+                failure = t
+            }
+        }.apply { isDaemon = true; start() }
+        worker.join(60_000)
+        val spu = current.joinToString("") { "%02x".format(it) }
+        assertFalse("Upstream parser hung on $spu", worker.isAlive)
+        failure?.let { throw AssertionError("Upstream parser threw on $spu", it) }
+        assertTrue("Expected both outcomes, got $passedUpstream passed, $refused refused", passedUpstream > 500 && refused > 500)
+    }
+
+    /** Valid SPU header/control table whose RLE fields end after 1 row (48-row box) — hangs stock VobsubParser 1.9.5. */
     private fun buildTruncatedVobSubSpu(left: Int, right: Int, top: Int, bottom: Int): ByteArray {
         val controlOffset = 8
         val packetSize = 31

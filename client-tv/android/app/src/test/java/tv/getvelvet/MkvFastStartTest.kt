@@ -13,6 +13,7 @@ import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.SinglePeriodTimeline
+import androidx.media3.exoplayer.source.TrackGroupArray
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -280,10 +281,17 @@ class MkvFastStartTest {
             C.TIME_UNSET,
         )
 
+        assertFalse("Byte cap holds while the period is still preparing", ctrl.shouldContinueLoading(params(0L)))
+        ctrl.onTracksSelected(params(0L), TrackGroupArray.EMPTY, emptyArray())
+        assertTrue("A prepared period may always reach the recovery floor", ctrl.shouldContinueLoading(params(0L)))
+
         assertFalse("Delegate byte cap blocks loading at 1s buffered", base.shouldContinueLoading(params(1_000_000L)))
         assertTrue("IgnitionLoadControl overrides byte cap below recovery floor (1s)", ctrl.shouldContinueLoading(params(1_000_000L)))
         assertTrue("IgnitionLoadControl overrides byte cap below recovery floor (4.5s)", ctrl.shouldContinueLoading(params(4_500_000L)))
         assertFalse("IgnitionLoadControl still enforces byte cap above recovery floor (6s)", ctrl.shouldContinueLoading(params(6_000_000L)))
+
+        ctrl.onPrepared(PlayerId.UNSET)
+        assertFalse("Re-preparing restores the byte cap", ctrl.shouldContinueLoading(params(0L)))
 
         for (a in allocs) allocator.release(a)
     }

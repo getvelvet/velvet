@@ -41,9 +41,11 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
@@ -56,7 +58,6 @@ import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
-import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -2412,6 +2413,30 @@ class VelvetPlaybackController(
                 out.add(companion)
             }
 
+            override fun buildAudioRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                audioSink: AudioSink,
+                eventHandler: Handler,
+                eventListener: AudioRendererEventListener,
+                out: ArrayList<Renderer>,
+            ) {
+                // Replaces the stock MediaCodecAudioRenderer; Velvet bundles no extension renderers.
+                out.add(
+                    VelvetAudioRenderer(
+                        context,
+                        codecAdapterFactory,
+                        mediaCodecSelector,
+                        enableDecoderFallback,
+                        eventHandler,
+                        eventListener,
+                        audioSink as PcmPreferringAudioSink,
+                    ),
+                )
+            }
+
             override fun buildAudioSink(
                 context: Context,
                 enableFloatOutput: Boolean,
@@ -2436,8 +2461,6 @@ class VelvetPlaybackController(
             }
         }
         val mkvDataSourceFactory = mkvIgnition.wrapFactory(streamingHttp)
-        val fallbackExtractors = DefaultExtractorsFactory()
-            .setSubtitleParserFactory(subtitleParserFactory)
         val velvetExtractors = ExtractorsFactory {
             if (mkvIgnition.shouldUseFastStart() && !hasMergedSubtitles) {
                 arrayOf<Extractor>(
@@ -2446,7 +2469,7 @@ class VelvetPlaybackController(
                     },
                 )
             } else {
-                fallbackExtractors.createExtractors()
+                BoundedDtsMatroskaExtractor.createDefaultExtractors(subtitleParserFactory)
             }
         }
         val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
@@ -2726,6 +2749,7 @@ class VelvetPlaybackController(
                     MimeTypes.AUDIO_E_AC3,
                     MimeTypes.AUDIO_TRUEHD,
                     MimeTypes.AUDIO_DTS,
+                    MimeTypes.AUDIO_DTS_HD,
                 )) {
                     runCatching { MediaCodecUtil.warmDecoderInfoCache(mime, false, false) }
                 }

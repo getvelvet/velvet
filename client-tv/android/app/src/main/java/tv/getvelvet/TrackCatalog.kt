@@ -416,7 +416,9 @@ object TrackCatalog {
         if (mime.isEmpty()) return null
         return when (audioOutput) {
             AudioOutput.OPTICAL_SPDIF -> when {
-                mime == "audio/ac3" || mime == "audio/vnd.dts" -> "Optical native"
+                // DTS-HD carries a core DTS stream that passes over optical untouched. DTS Express
+                // (`audio/vnd.dts.hd;profile=lbr`) has no core, so it stays heavy below.
+                mime == "audio/ac3" || mime == "audio/vnd.dts" || mime == "audio/vnd.dts.hd" -> "Optical native"
                 // IEC 60958 Optical S/PDIF carries uncompressed LPCM up to 2.0 stereo only;
                 // multichannel LPCM (5.1/7.1) cannot pass through natively and must be downmixed.
                 mime == "audio/raw" -> if (channelCount <= 2) "Optical native" else "Optical downmix"
@@ -518,8 +520,10 @@ object TrackCatalog {
             if (audioOutput == AudioOutput.OPTICAL_SPDIF && mime == "audio/raw" && t.channelCount > 2) {
                 return prefs.size
             }
+            // Profiled DTS-HD variants (DTS Express) have no core DTS, so optical can't carry them.
+            val matchDtsHdVariants = audioOutput != AudioOutput.OPTICAL_SPDIF
             val idx = prefs.indexOfFirst { pref ->
-                mime == pref || (pref == "audio/vnd.dts.hd" && mime.startsWith("audio/vnd.dts.hd"))
+                mime == pref || (matchDtsHdVariants && pref == "audio/vnd.dts.hd" && mime.startsWith("audio/vnd.dts.hd"))
             }
             return if (idx >= 0) idx else prefs.size
         }

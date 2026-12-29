@@ -3,6 +3,7 @@
 package tv.getvelvet
 
 import android.content.Context
+import android.media.MediaFormat
 import android.os.Handler
 import androidx.media3.common.C
 import androidx.media3.common.DataReader
@@ -12,13 +13,19 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSource
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.DefaultExtractorInput
 import androidx.media3.extractor.Extractor
@@ -31,15 +38,24 @@ import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.test.utils.FakeAudioRenderer
 import androidx.media3.test.utils.FakeClock
+import androidx.media3.test.utils.robolectric.RobolectricUtil
+import androidx.media3.test.utils.robolectric.ShadowMediaCodecConfig
 import androidx.media3.test.utils.robolectric.TestPlayerRunHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.MediaCodecInfoBuilder
+import org.robolectric.shadows.ShadowAudioTrack
+import org.robolectric.shadows.ShadowMediaCodec
+import org.robolectric.shadows.ShadowMediaCodecList
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -48,15 +64,45 @@ import java.nio.charset.StandardCharsets
  * Regression tests for getvelvet/velvet#109:
  * Real-world Blu-ray MKV remuxes tag DTS-HD MA tracks with Matroska `CodecID = A_DTS` (not
  * `A_DTS/LOSSLESS`). Media3 1.9+ inspects the first audio sample in `MatroskaExtractor` to
- * distinguish DTS-HD (`audio/vnd.dts.hd`) from core DTS (`audio/vnd.dts`), across both stock
- * `MatroskaExtractor` and Velvet's `FastStartMatroskaExtractor` (`FLAG_DISABLE_SEEK_FOR_CUES`).
+ * distinguish DTS-HD (`audio/vnd.dts.hd`) from core DTS (`audio/vnd.dts`). Covers detection, the
+ * bounded wait for it, and playback of the detected format on DTS-HD, core DTS, and PCM-only outputs,
+ * through both Velvet's default Matroska extractor and `FastStartMatroskaExtractor`.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30]) // NVIDIA Shield TV Pro 2019 (mdarcy) runs Android 11 (API 30)
 class MkvDtsHdDetectionTest {
 
-    private class ByteArrayDataReader(private val data: ByteArray) : DataReader {
-        private var pos = 0
+    /** Clears the codecs a test registers, and Media3's cache of them. */
+    @get:Rule
+    val codecs: ShadowMediaCodecConfig = ShadowMediaCodecConfig.withNoDefaultSupportedCodecs()
+
+    /** Makes a 5.1 core DTS decoder, and no DTS-HD one, available to Media3. */
+    private fun addCoreDtsDecoder() {
+        ShadowMediaCodecList.addCodec(
+            MediaCodecInfoBuilder.newBuilder()
+                .setName(CORE_DTS_DECODER)
+                .setCapabilities(
+                    MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
+                        .setMediaFormat(
+                            // Keys as in media_codecs.xml, since the platform has no DTS defaults.
+                            MediaFormat().apply {
+                                setString(MediaFormat.KEY_MIME, MimeTypes.AUDIO_DTS)
+                                setString("max-channel-count", "6")
+                                setString("sample-rate-ranges", "48000")
+                            },
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        ShadowMediaCodec.addDecoder(
+            CORE_DTS_DECODER,
+            ShadowMediaCodec.CodecConfig(20_000, 20_000) { input, output -> output.put(input) },
+        )
+        MediaCodecUtil.clearDecoderInfoCache()
+    }
+
+    private class ByteArrayDataReader(private val data: ByteArray, private var pos: Int = 0) : DataReader {
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (pos >= data.size) return C.RESULT_END_OF_INPUT
             val toRead = minOf(length, data.size - pos)
@@ -68,7 +114,9 @@ class MkvDtsHdDetectionTest {
 
     private class CapturingExtractorOutput : ExtractorOutput {
         val formats = HashMap<Int, Format>()
-        var tracksEnded = false
+        val formatsAtEndTracks = HashMap<Int, Format>()
+        var endTracksCalls = 0
+        val tracksEnded get() = endTracksCalls > 0
         var seekMap: SeekMap? = null
 
         override fun track(id: Int, type: Int): TrackOutput = object : TrackOutput {
@@ -95,7 +143,7 @@ class MkvDtsHdDetectionTest {
         }
 
         override fun endTracks() {
-            tracksEnded = true
+            if (endTracksCalls++ == 0) formatsAtEndTracks += formats
         }
 
         override fun seekMap(seekMap: SeekMap) {
@@ -106,11 +154,7 @@ class MkvDtsHdDetectionTest {
     private fun ebmlVintSize(len: Int): ByteArray = when {
         len < 0x7F -> byteArrayOf((0x80 or len).toByte())
         len < 0x3FFF -> byteArrayOf((0x40 or (len shr 8)).toByte(), (len and 0xFF).toByte())
-        else -> byteArrayOf(
-            (0x20 or (len shr 16)).toByte(),
-            ((len shr 8) and 0xFF).toByte(),
-            (len and 0xFF).toByte(),
-        )
+        else -> ByteBuffer.allocate(4).putInt(0x10000000 or len).array()
     }
 
     private fun elem(id: ByteArray, body: ByteArray): ByteArray {
@@ -162,59 +206,146 @@ class MkvDtsHdDetectionTest {
         return out
     }
 
-    /** Builds a valid Matroska container with a single `A_DTS` 5.1 48 kHz English audio track. */
-    private fun buildMkvWithADtsTrack(samplePayload: ByteArray): ByteArray {
+    private class TestTrack(val number: Int, val codecId: String, val channels: Int = 0) {
+        val isAudio get() = channels > 0
+    }
+
+    private class TestBlock(val track: Int, val payload: ByteArray, val timecodeMs: Int = 0)
+
+    private class TestCluster(val timecodeMs: Long, vararg val blocks: TestBlock)
+
+    private fun trackEntry(track: TestTrack): ByteArray {
+        val settings = if (track.isAudio) {
+            elem(
+                byteArrayOf(0xE1.toByte()),
+                elem(byteArrayOf(0xB5.toByte()), ByteBuffer.allocate(8).putDouble(48_000.0).array()) +
+                    elem(byteArrayOf(0x9F.toByte()), uintBytes(track.channels.toLong())) +
+                    elem(byteArrayOf(0x62, 0x64), uintBytes(24L)),
+            )
+        } else {
+            elem(
+                byteArrayOf(0xE0.toByte()),
+                elem(byteArrayOf(0xB0.toByte()), uintBytes(1920L)) + elem(byteArrayOf(0xBA.toByte()), uintBytes(1080L)),
+            )
+        }
+        return elem(
+            byteArrayOf(0xAE.toByte()),
+            elem(byteArrayOf(0xD7.toByte()), uintBytes(track.number.toLong())) + // TrackNumber
+                elem(byteArrayOf(0x73, 0xC5.toByte()), uintBytes(track.number.toLong())) + // TrackUID
+                elem(byteArrayOf(0x83.toByte()), uintBytes(if (track.isAudio) 2L else 1L)) + // TrackType
+                elem(byteArrayOf(0x86.toByte()), track.codecId.toByteArray(StandardCharsets.US_ASCII)) + // CodecID
+                elem(byteArrayOf(0x22, 0xB5.toByte(), 0x9C.toByte()), "eng".toByteArray(StandardCharsets.US_ASCII)) +
+                settings,
+        )
+    }
+
+    private fun simpleBlock(block: TestBlock): ByteArray = elem(
+        byteArrayOf(0xA3.toByte()),
+        byteArrayOf(
+            (0x80 or block.track).toByte(),
+            (block.timecodeMs shr 8).toByte(),
+            block.timecodeMs.toByte(),
+            0x80.toByte(), // Keyframe
+        ) + block.payload,
+    )
+
+    /** Builds a Matroska file. [withCuesAtEnd] adds a SeekHead that sends the stock extractor there first. */
+    private fun buildMkv(
+        tracks: List<TestTrack>,
+        clusters: List<TestCluster>,
+        withCuesAtEnd: Boolean = false,
+    ): ByteArray {
         val docType = elem(byteArrayOf(0x42, 0x82.toByte()), "matroska".toByteArray(StandardCharsets.US_ASCII))
         val ebml = elem(byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte()), docType)
 
         val scale = elem(byteArrayOf(0x2A, 0xD7.toByte(), 0xB1.toByte()), uintBytes(1_000_000L))
         val duration = elem(byteArrayOf(0x44, 0x89.toByte()), ByteBuffer.allocate(8).putDouble(10_000.0).array())
-        val info = elem(byteArrayOf(0x15, 0x49, 0xA9.toByte(), 0x66), scale + duration)
+        val header = elem(byteArrayOf(0x15, 0x49, 0xA9.toByte(), 0x66), scale + duration) +
+            elem(byteArrayOf(0x16, 0x54, 0xAE.toByte(), 0x6B), tracks.map(::trackEntry).reduce(ByteArray::plus))
+        val body = ByteArrayOutputStream()
+        for (cluster in clusters) {
+            val content = ByteArrayOutputStream()
+            content.write(elem(byteArrayOf(0xE7.toByte()), uintBytes(cluster.timecodeMs)))
+            for (block in cluster.blocks) content.write(simpleBlock(block))
+            body.write(elem(byteArrayOf(0x1F, 0x43, 0xB6.toByte(), 0x75), content.toByteArray()))
+        }
 
-        val audioSettings = elem(
-            byteArrayOf(0xE1.toByte()),
-            elem(byteArrayOf(0xB5.toByte()), ByteBuffer.allocate(8).putDouble(48_000.0).array()) +
-                elem(byteArrayOf(0x9F.toByte()), uintBytes(6L)) +
-                elem(byteArrayOf(0x62, 0x64), uintBytes(24L)),
+        val cuesId = byteArrayOf(0x1C, 0x53, 0xBB.toByte(), 0x6B)
+        fun seekHead(cuesPosition: Long) = elem(
+            byteArrayOf(0x11, 0x4D, 0x9B.toByte(), 0x74),
+            elem(
+                byteArrayOf(0x4D, 0xBB.toByte()),
+                elem(byteArrayOf(0x53, 0xAB.toByte()), cuesId) +
+                    elem(byteArrayOf(0x53, 0xAC.toByte()), ByteBuffer.allocate(8).putLong(cuesPosition).array()),
+            ),
         )
-        val trackEntry = elem(
-            byteArrayOf(0xAE.toByte()),
-            elem(byteArrayOf(0xD7.toByte()), uintBytes(1L)) + // TrackNumber = 1
-                elem(byteArrayOf(0x73, 0xC5.toByte()), uintBytes(1L)) + // TrackUID = 1
-                elem(byteArrayOf(0x83.toByte()), uintBytes(2L)) + // TrackType = Audio (2)
-                elem(byteArrayOf(0x86.toByte()), "A_DTS".toByteArray(StandardCharsets.US_ASCII)) + // CodecID
-                elem(byteArrayOf(0x22, 0xB5.toByte(), 0x9C.toByte()), "eng".toByteArray(StandardCharsets.US_ASCII)) +
-                audioSettings,
-        )
-        val tracks = elem(byteArrayOf(0x16, 0x54, 0xAE.toByte(), 0x6B), trackEntry)
+        val segment = if (withCuesAtEnd) {
+            val firstCluster = (seekHead(0L).size + header.size).toLong()
+            val cues = elem(
+                cuesId,
+                elem(
+                    byteArrayOf(0xBB.toByte()),
+                    elem(byteArrayOf(0xB3.toByte()), uintBytes(0L)) +
+                        elem(
+                            byteArrayOf(0xB7.toByte()),
+                            elem(byteArrayOf(0xF7.toByte()), uintBytes(tracks.first().number.toLong())) +
+                                elem(byteArrayOf(0xF1.toByte()), uintBytes(firstCluster)),
+                        ),
+                ),
+            )
+            seekHead(firstCluster + body.size()) + header + body.toByteArray() + cues
+        } else {
+            header + body.toByteArray()
+        }
+        return ebml + elem(byteArrayOf(0x18, 0x53, 0x80.toByte(), 0x67), segment)
+    }
 
-        // SimpleBlock: track=1 (vint 0x81), timecode=0 (0x0000), flags=keyframe (0x80) + payload
-        val simpleBlockBody = ByteArray(4 + samplePayload.size)
-        simpleBlockBody[0] = 0x81.toByte()
-        simpleBlockBody[1] = 0x00
-        simpleBlockBody[2] = 0x00
-        simpleBlockBody[3] = 0x80.toByte()
-        System.arraycopy(samplePayload, 0, simpleBlockBody, 4, samplePayload.size)
-        val cluster = elem(
-            byteArrayOf(0x1F, 0x43, 0xB6.toByte(), 0x75),
-            elem(byteArrayOf(0xE7.toByte()), uintBytes(0L)) +
-                elem(byteArrayOf(0xA3.toByte()), simpleBlockBody),
-        )
+    /** Builds a valid Matroska container with a single `A_DTS` 48 kHz English audio track. */
+    private fun buildMkvWithADtsTrack(samplePayload: ByteArray, channels: Int = 6): ByteArray = buildMkv(
+        listOf(TestTrack(1, "A_DTS", channels)),
+        listOf(TestCluster(0L, TestBlock(1, samplePayload))),
+    )
 
-        val segment = elem(byteArrayOf(0x18, 0x53, 0x80.toByte(), 0x67), info + tracks + cluster)
-        return ebml + segment
+    private fun fastStartExtractor(): Extractor =
+        FastStartMatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED) { durUs, firstClusterOff ->
+            DeferredCuesSeekMap(durUs, firstClusterOff)
+        }
+
+    /** The Matroska extractor Velvet uses when fast start is off. */
+    private fun defaultExtractor(): Extractor =
+        BoundedDtsMatroskaExtractor.createDefaultExtractors(SubtitleParser.Factory.UNSUPPORTED).let { all ->
+            assertTrue("No unbounded MatroskaExtractor may remain", all.none { it is MatroskaExtractor })
+            all.single { it is BoundedDtsMatroskaExtractor }
+        }
+
+    private val extractorPaths: Map<String, () -> Extractor> =
+        mapOf("default" to ::defaultExtractor, "fast start" to ::fastStartExtractor)
+
+    /** Runs [extractor] until [stop] or the end of input, returning the position it reached. */
+    private fun extract(
+        mkv: ByteArray,
+        extractor: Extractor,
+        output: CapturingExtractorOutput,
+        stop: () -> Boolean = { output.tracksEnded },
+    ): Long {
+        fun inputAt(position: Long) = DefaultExtractorInput(
+            ByteArrayDataReader(mkv, position.toInt()), position, mkv.size.toLong(),
+        )
+        extractor.init(output)
+        var input = inputAt(0L)
+        val seekPosition = PositionHolder()
+        while (!stop()) {
+            when (extractor.read(input, seekPosition)) {
+                Extractor.RESULT_END_OF_INPUT -> break
+                Extractor.RESULT_SEEK -> input = inputAt(seekPosition.position)
+            }
+        }
+        return input.position
     }
 
     private fun extractSingleAudioTrack(mkvBytes: ByteArray, extractor: Extractor): Format {
         val output = CapturingExtractorOutput()
-        extractor.init(output)
-        val input = DefaultExtractorInput(ByteArrayDataReader(mkvBytes), 0L, mkvBytes.size.toLong())
-        val posHolder = PositionHolder()
-        var steps = 0
-        while (!output.tracksEnded && steps++ < 64) {
-            val res = extractor.read(input, posHolder)
-            if (res == Extractor.RESULT_END_OF_INPUT) break
-        }
+        extract(mkvBytes, extractor, output)
         assertTrue("Extractor must finish track analysis and call endTracks()", output.tracksEnded)
         val format = output.formats[1]
         assertNotNull("Expected extracted audio track format", format)
@@ -227,7 +358,7 @@ class MkvDtsHdDetectionTest {
 
         val stockFormat = extractSingleAudioTrack(
             mkv,
-            MatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED),
+            defaultExtractor(),
         )
         assertEquals(MimeTypes.AUDIO_DTS_HD, stockFormat.sampleMimeType)
         assertEquals(6, stockFormat.channelCount)
@@ -235,9 +366,7 @@ class MkvDtsHdDetectionTest {
 
         val fastStartFormat = extractSingleAudioTrack(
             mkv,
-            FastStartMatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED) { durUs, firstClusterOff ->
-                DeferredCuesSeekMap(durUs, firstClusterOff)
-            },
+            fastStartExtractor(),
         )
         assertEquals(MimeTypes.AUDIO_DTS_HD, fastStartFormat.sampleMimeType)
         assertEquals(6, fastStartFormat.channelCount)
@@ -250,15 +379,13 @@ class MkvDtsHdDetectionTest {
 
         val stockFormat = extractSingleAudioTrack(
             mkv,
-            MatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED),
+            defaultExtractor(),
         )
         assertEquals(MimeTypes.AUDIO_DTS, stockFormat.sampleMimeType)
 
         val fastStartFormat = extractSingleAudioTrack(
             mkv,
-            FastStartMatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED) { durUs, firstClusterOff ->
-                DeferredCuesSeekMap(durUs, firstClusterOff)
-            },
+            fastStartExtractor(),
         )
         assertEquals(MimeTypes.AUDIO_DTS, fastStartFormat.sampleMimeType)
     }
@@ -268,21 +395,15 @@ class MkvDtsHdDetectionTest {
         val mkv = buildMkvWithADtsTrack(buildDtsSample(includeDtsHdExtension = true))
         val format = extractSingleAudioTrack(
             mkv,
-            FastStartMatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED) { durUs, firstClusterOff ->
-                DeferredCuesSeekMap(durUs, firstClusterOff)
-            },
+            fastStartExtractor(),
         )
 
         // Shield TV Pro 2019 (HDMI eARC -> soundbar advertising DTS + DTS-HD) opens ENCODING_DTS_HD.
-        @Suppress("DEPRECATION")
-        val earcCaps = AudioCapabilities(intArrayOf(C.ENCODING_AC3, C.ENCODING_DTS, C.ENCODING_DTS_HD), 8)
         val earcSelection = earcCaps.getEncodingAndChannelConfigForPassthrough(format, VelvetPlaybackController.movieAudio)
         assertNotNull("DTS-HD passthrough must be selected on eARC sinks advertising ENCODING_DTS_HD", earcSelection)
         assertEquals(C.ENCODING_DTS_HD, earcSelection!!.first)
 
         // Optical S/PDIF sink advertising core DTS only still plays cleanly via core DTS fallback.
-        @Suppress("DEPRECATION")
-        val opticalCaps = AudioCapabilities(intArrayOf(C.ENCODING_AC3, C.ENCODING_DTS), 6)
         val opticalSelection = opticalCaps.getEncodingAndChannelConfigForPassthrough(format, VelvetPlaybackController.movieAudio)
         assertNotNull("Optical S/PDIF sink must fall back to core ENCODING_DTS", opticalSelection)
         assertEquals(C.ENCODING_DTS, opticalSelection!!.first)
@@ -321,9 +442,282 @@ class MkvDtsHdDetectionTest {
     }
 
     @Test
-    fun exoPlayerExposesDtsHdTrackFromFastStartMkvWithADtsCodecId() {
+    fun videoPlusDtsHdIsDetectedOnBothPathsIncludingTheCuesDetour() {
+        val tracks = listOf(TestTrack(1, "V_VP9"), TestTrack(2, "A_DTS", channels = 8))
+        val clusters = listOf(
+            TestCluster(
+                0L,
+                TestBlock(1, ByteArray(2 * MIB)),
+                TestBlock(2, buildDtsSample(includeDtsHdExtension = true)),
+            ),
+            // Puts the Cues further from the first cluster than the analysis window.
+            TestCluster(1_000L, *Array(9) { TestBlock(1, ByteArray(MIB)) }),
+        )
+        for (withCues in listOf(false, true)) {
+            val mkv = buildMkv(tracks, clusters, withCuesAtEnd = withCues)
+            for ((path, extractor) in extractorPaths) {
+                val output = CapturingExtractorOutput()
+                extract(mkv, extractor(), output)
+                val case = "$path, cues=$withCues"
+                assertEquals(case, MimeTypes.VIDEO_VP9, output.formatsAtEndTracks[1]?.sampleMimeType)
+                assertEquals(case, MimeTypes.AUDIO_DTS_HD, output.formatsAtEndTracks[2]?.sampleMimeType)
+                assertEquals(case, 8, output.formatsAtEndTracks[2]?.channelCount)
+                // Only a real Cues parse gives the default path a seekable map.
+                if (path == "default") assertEquals(case, withCues, output.seekMap!!.isSeekable)
+            }
+        }
+    }
+
+    @Test
+    fun emptySecondaryDtsTrackEndsTracksAtEndOfInputOnBothPaths() {
+        val mkv = buildMkv(
+            listOf(TestTrack(1, "A_DTS", channels = 6), TestTrack(2, "A_DTS", channels = 2)),
+            listOf(TestCluster(0L, TestBlock(1, buildDtsSample(includeDtsHdExtension = true)))),
+        )
+        for ((path, extractor) in extractorPaths) {
+            val output = CapturingExtractorOutput()
+            extract(mkv, extractor(), output, stop = { false })
+            assertEquals(path, 1, output.endTracksCalls)
+            assertEquals(path, MimeTypes.AUDIO_DTS_HD, output.formatsAtEndTracks[1]?.sampleMimeType)
+            assertEquals(path, MimeTypes.AUDIO_DTS, output.formatsAtEndTracks[2]?.sampleMimeType)
+            assertEquals(path, 2, output.formatsAtEndTracks[2]?.channelCount)
+
+            // ExoPlayer reported "Loading finished before preparation is complete" here.
+            val prepared = prepareAndGetAudioFormats(mkv, extractor)
+            assertEquals(path, listOf(MimeTypes.AUDIO_DTS_HD, MimeTypes.AUDIO_DTS), prepared.map { it.sampleMimeType })
+        }
+    }
+
+    @Test
+    fun lateSecondaryDtsTrackEndsTracksWithinTheByteWindowThenUpgrades() {
+        val video = Array(12) { TestBlock(1, ByteArray(MIB)) }
+        val mkv = buildMkv(
+            listOf(TestTrack(1, "V_VP9"), TestTrack(2, "A_DTS", channels = 6), TestTrack(3, "A_DTS", channels = 6)),
+            listOf(
+                TestCluster(
+                    0L,
+                    TestBlock(2, buildDtsSample(includeDtsHdExtension = true)),
+                    *video,
+                    TestBlock(3, buildDtsSample(includeDtsHdExtension = true)),
+                ),
+            ),
+        )
+        for ((path, extractor) in extractorPaths) {
+            val instance = extractor()
+            val output = CapturingExtractorOutput()
+            val position = extract(mkv, instance, output)
+            assertTrue("$path: read $position bytes", position in (8 * MIB)..(10 * MIB).toLong())
+            assertEquals(path, MimeTypes.AUDIO_DTS_HD, output.formatsAtEndTracks[2]?.sampleMimeType)
+            assertEquals(path, MimeTypes.AUDIO_DTS, output.formatsAtEndTracks[3]?.sampleMimeType)
+
+            val full = CapturingExtractorOutput()
+            extract(mkv, extractor(), full, stop = { false })
+            assertEquals("$path: endTracks() must be called once", 1, full.endTracksCalls)
+            assertEquals("$path: late upgrade", MimeTypes.AUDIO_DTS_HD, full.formats[3]?.sampleMimeType)
+
+            val prepared = prepareAndGetAudioFormats(mkv, extractor)
+            assertEquals(path, listOf(MimeTypes.AUDIO_DTS_HD, MimeTypes.AUDIO_DTS), prepared.map { it.sampleMimeType })
+        }
+    }
+
+    @Test
+    fun lowBitrateFileEndsTracksWithinTheTimeWindow() {
+        val clusters = (0L until 10L).map { TestCluster(it * 1_000L, TestBlock(1, byteArrayOf(it.toByte()))) }
+        val tracks = listOf(TestTrack(1, "V_VP9"), TestTrack(2, "A_DTS", channels = 6))
+        val throughFourthCluster = buildMkv(tracks, clusters.take(4)).size
+        for ((path, extractor) in extractorPaths) {
+            val output = CapturingExtractorOutput()
+            val position = extract(buildMkv(tracks, clusters), extractor(), output)
+            // The segment size field may be a byte or two longer in the full file.
+            assertTrue("$path: read $position", position in (throughFourthCluster - 2L)..(throughFourthCluster + 4L))
+            assertEquals(path, MimeTypes.AUDIO_DTS, output.formatsAtEndTracks[2]?.sampleMimeType)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private val earcCaps = AudioCapabilities(intArrayOf(C.ENCODING_AC3, C.ENCODING_DTS, C.ENCODING_DTS_HD), 8)
+
+    @Suppress("DEPRECATION")
+    private val opticalCaps = AudioCapabilities(intArrayOf(C.ENCODING_AC3, C.ENCODING_DTS), 6)
+
+    @Suppress("DEPRECATION")
+    private val pcmCaps = AudioCapabilities(intArrayOf(C.ENCODING_PCM_16BIT), 8)
+
+    /** A real [DefaultAudioSink] on the given output that records what the renderer configures. */
+    private class RecordingSink(caps: AudioCapabilities) : ForwardingAudioSink(
+        @Suppress("DEPRECATION")
+        DefaultAudioSink.Builder().setAudioCapabilities(caps).build(),
+    ) {
+        @Volatile
+        var configured: Format? = null
+
+        override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+            configured = inputFormat
+            super.configure(inputFormat, specifiedBufferSize, outputChannels)
+        }
+    }
+
+    /** What the production audio renderer did with a track: the format it consumed and the sink's input. */
+    private class RenderedAudio(val support: Int, val consumed: Format, val sinkInput: Format, val decoder: String?)
+
+    private fun renderAudio(
+        mkv: ByteArray,
+        caps: AudioCapabilities,
+        leveling: Boolean = false,
+        hasPcmDecoder: (Format) -> Boolean = { false },
+    ): RenderedAudio {
         val context = RuntimeEnvironment.getApplication()
-        val mkv = buildMkvWithADtsTrack(buildDtsSample(includeDtsHdExtension = true))
+        val recording = RecordingSink(caps)
+        val sink = PcmPreferringAudioSink(recording, hasPcmDecoder).apply { preferPcmForLeveling = leveling }
+        val renderersFactory = object : DefaultRenderersFactory(context) {
+            override fun buildAudioRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                audioSink: AudioSink,
+                eventHandler: Handler,
+                eventListener: AudioRendererEventListener,
+                out: ArrayList<Renderer>,
+            ) {
+                out.add(
+                    VelvetAudioRenderer(
+                        context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback,
+                        eventHandler, eventListener, sink,
+                    ),
+                )
+            }
+        }
+        var consumed: Format? = null
+        var decoder: String? = null
+        val player = ExoPlayer.Builder(context, renderersFactory).setClock(FakeClock(true)).build()
+        try {
+            player.addAnalyticsListener(object : AnalyticsListener {
+                override fun onAudioInputFormatChanged(
+                    eventTime: AnalyticsListener.EventTime,
+                    format: Format,
+                    decoderReuseEvaluation: DecoderReuseEvaluation?,
+                ) {
+                    consumed = format
+                }
+
+                override fun onAudioDecoderInitialized(
+                    eventTime: AnalyticsListener.EventTime,
+                    decoderName: String,
+                    initializedTimestampMs: Long,
+                    initializationDurationMs: Long,
+                ) {
+                    decoder = decoderName
+                }
+            })
+            player.setMediaSource(mkvSource(mkv, ::fastStartExtractor))
+            player.prepare()
+            RobolectricUtil.runMainLooperUntil {
+                player.playerError?.let { throw AssertionError("Playback failed", it) }
+                consumed != null && recording.configured != null && !player.currentTracks.isEmpty
+            }
+            val group = player.currentTracks.groups.single()
+            // The track itself stays DTS-HD for the track list, whatever it renders as.
+            assertEquals(MimeTypes.AUDIO_DTS_HD, group.getTrackFormat(0).sampleMimeType)
+            return RenderedAudio(group.getTrackSupport(0), consumed!!, recording.configured!!, decoder)
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun dtsHd71PassesThroughInFullOnEarcAndAsCoreDtsOnOptical() {
+        ShadowAudioTrack.addAllowedNonPcmEncoding(C.ENCODING_DTS)
+        ShadowAudioTrack.addAllowedNonPcmEncoding(C.ENCODING_DTS_HD)
+        val mkv = buildMkvWithADtsTrack(buildDtsSample(includeDtsHdExtension = true), channels = 8)
+        val attributes = VelvetPlaybackController.movieAudio
+
+        val earc = renderAudio(mkv, earcCaps)
+        assertEquals(C.FORMAT_HANDLED, earc.support)
+        assertEquals(MimeTypes.AUDIO_DTS_HD, earc.sinkInput.sampleMimeType)
+        assertEquals(8, earc.sinkInput.channelCount)
+        assertEquals(
+            C.ENCODING_DTS_HD,
+            earcCaps.getEncodingAndChannelConfigForPassthrough(earc.sinkInput, attributes)?.first,
+        )
+
+        // Unmodified, the 8-channel format exceeds the sink's 6-channel core DTS.
+        val detected = extractSingleAudioTrack(mkv, fastStartExtractor())
+        assertNull(opticalCaps.getEncodingAndChannelConfigForPassthrough(detected, attributes))
+        val optical = renderAudio(mkv, opticalCaps)
+        assertEquals(C.FORMAT_HANDLED, optical.support)
+        assertEquals(MimeTypes.AUDIO_DTS, optical.sinkInput.sampleMimeType)
+        assertEquals(6, optical.sinkInput.channelCount)
+        assertNull("Passthrough needs no decoder", optical.decoder)
+        assertEquals(
+            C.ENCODING_DTS,
+            opticalCaps.getEncodingAndChannelConfigForPassthrough(optical.sinkInput, attributes)?.first,
+        )
+    }
+
+    @Test
+    fun dtsHdDecodesThroughACoreOnlyDecoderOnPcmOutputsAndInNightMode() {
+        addCoreDtsDecoder()
+        // Whole 5.1 PCM frames, since the fake codec copies its input to its output.
+        val sample = buildDtsSample(coreSizeBytes = 1028, includeDtsHdExtension = true)
+        val coreDecoderOnly = { format: Format ->
+            format.sampleMimeType == MimeTypes.AUDIO_DTS && format.channelCount <= 6
+        }
+        for (channels in listOf(6, 8)) {
+            val mkv = buildMkvWithADtsTrack(sample, channels)
+            // Night mode must decode even where the output could take the bitstream.
+            for ((caps, leveling) in listOf(pcmCaps to false, earcCaps to true, opticalCaps to true)) {
+                val case = "$channels ch, leveling=$leveling, $caps"
+                val rendered = renderAudio(mkv, caps, leveling, coreDecoderOnly)
+                assertEquals(case, C.FORMAT_HANDLED, rendered.support)
+                assertEquals(case, MimeTypes.AUDIO_DTS, rendered.consumed.sampleMimeType)
+                assertEquals(case, 6, rendered.consumed.channelCount)
+                assertEquals(case, CORE_DTS_DECODER, rendered.decoder)
+                assertEquals(case, MimeTypes.AUDIO_RAW, rendered.sinkInput.sampleMimeType)
+            }
+        }
+    }
+
+    @Test
+    fun dtsHdStaysDtsHdWheneverItsOwnPassthroughOrDecoderIsUsable() {
+        val dtsHd = Format.Builder()
+            .setSampleMimeType(MimeTypes.AUDIO_DTS_HD).setChannelCount(8).setSampleRate(48_000).build()
+        val hdDecoder = { format: Format -> format.sampleMimeType == MimeTypes.AUDIO_DTS_HD }
+        val anyDecoder = { _: Format -> true }
+        fun playable(caps: AudioCapabilities, leveling: Boolean, decoder: (Format) -> Boolean) =
+            PcmPreferringAudioSink(RecordingSink(caps), decoder)
+                .apply { preferPcmForLeveling = leveling }
+                .playableFormat(dtsHd)
+
+        assertSame(dtsHd, playable(earcCaps, leveling = false, anyDecoder))
+        assertSame(dtsHd, playable(pcmCaps, leveling = false, anyDecoder))
+        assertSame(dtsHd, playable(earcCaps, leveling = true, anyDecoder))
+        assertSame("Night mode must not fall back to core passthrough", dtsHd, playable(opticalCaps, leveling = true, hdDecoder))
+        assertSame("No decoder: night mode keeps passthrough", dtsHd, playable(earcCaps, leveling = true) { false })
+        assertEquals(MimeTypes.AUDIO_DTS, playable(opticalCaps, leveling = true) { false }.sampleMimeType)
+
+        // A late 7.1 track is provisionally declared as 8-channel plain DTS.
+        val provisional = dtsHd.buildUpon().setSampleMimeType(MimeTypes.AUDIO_DTS).build()
+        val provisionalOnOptical = PcmPreferringAudioSink(RecordingSink(opticalCaps)) { false }
+        assertTrue(provisionalOnOptical.supportsFormat(provisionalOnOptical.playableFormat(provisional)))
+
+        // DTS Express has no core stream to fall back to.
+        val express = dtsHd.buildUpon().setSampleMimeType(MimeTypes.AUDIO_DTS_EXPRESS).build()
+        assertSame(express, PcmPreferringAudioSink(RecordingSink(opticalCaps)) { false }.playableFormat(express))
+    }
+
+    private fun mkvSource(mkv: ByteArray, extractor: () -> Extractor): MediaSource = ProgressiveMediaSource.Factory(
+        DataSource.Factory { ByteArrayDataSource(mkv) },
+        ExtractorsFactory { arrayOf(extractor()) },
+    ).createMediaSource(
+        MediaItem.Builder()
+            .setUri("velvet://test/dts-hd-ma.mkv")
+            .setMimeType(MimeTypes.VIDEO_MATROSKA)
+            .build(),
+    )
+
+    private fun prepareAndGetAudioFormats(mkv: ByteArray, extractor: () -> Extractor): List<Format> {
+        val context = RuntimeEnvironment.getApplication()
         val clock = FakeClock(/* isAutoAdvancing = */ true)
         val renderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildAudioRenderers(
@@ -339,40 +733,32 @@ class MkvDtsHdDetectionTest {
                 out.add(FakeAudioRenderer(clock.createHandler(eventHandler.looper, null), eventListener))
             }
         }
-        val extractorsFactory = ExtractorsFactory {
-            arrayOf<Extractor>(
-                FastStartMatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED) { durUs, firstClusterOff ->
-                    DeferredCuesSeekMap(durUs, firstClusterOff)
-                },
-            )
-        }
-        val mediaSource = ProgressiveMediaSource.Factory(
-            DataSource.Factory { ByteArrayDataSource(mkv) },
-            extractorsFactory,
-        ).createMediaSource(
-            MediaItem.Builder()
-                .setUri("velvet://test/dts-hd-ma.mkv")
-                .setMimeType(MimeTypes.VIDEO_MATROSKA)
-                .build(),
-        )
-
         val player = ExoPlayer.Builder(context, renderersFactory)
             .setClock(clock)
             .build()
         try {
-            player.setMediaSource(mediaSource)
+            player.setMediaSource(mkvSource(mkv, extractor))
             player.prepare()
             TestPlayerRunHelper.runUntilPlaybackState(player, androidx.media3.common.Player.STATE_READY)
-
-            val audioFormats = player.currentTracks.groups
+            return player.currentTracks.groups
                 .filter { it.type == C.TRACK_TYPE_AUDIO }
                 .flatMap { group -> (0 until group.length).map { group.getTrackFormat(it) } }
-            assertEquals(1, audioFormats.size)
-            assertEquals(MimeTypes.AUDIO_DTS_HD, audioFormats[0].sampleMimeType)
-            assertEquals(6, audioFormats[0].channelCount)
-            assertEquals(48_000, audioFormats[0].sampleRate)
         } finally {
             player.release()
         }
+    }
+
+    @Test
+    fun exoPlayerExposesDtsHdTrackFromFastStartMkvWithADtsCodecId() {
+        val mkv = buildMkvWithADtsTrack(buildDtsSample(includeDtsHdExtension = true))
+        val format = prepareAndGetAudioFormats(mkv, ::fastStartExtractor).single()
+        assertEquals(MimeTypes.AUDIO_DTS_HD, format.sampleMimeType)
+        assertEquals(6, format.channelCount)
+        assertEquals(48_000, format.sampleRate)
+    }
+
+    private companion object {
+        const val MIB = 1024 * 1024
+        const val CORE_DTS_DECODER = "OMX.test.dts.core.decoder"
     }
 }

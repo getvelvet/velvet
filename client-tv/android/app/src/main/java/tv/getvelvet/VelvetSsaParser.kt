@@ -118,11 +118,13 @@ private class LazyResilientSubtitleParser(
 }
 
 /**
- * Guards Media3 1.6.1's `VobsubParser` against two upstream hazards on malformed DVD/MKV streams:
+ * Guards Media3 1.9.5's `VobsubParser` against three upstream hazards on malformed DVD/MKV streams:
  * 1. Zero/negative IDX plane dimensions (`size: 0x0`), which otherwise divide by zero and emit `NaN`
  *    cue geometry.
  * 2. Truncated or malformed DVD SPU RLE data, which causes upstream `VobsubParser.parseRleData` to
  *    spin indefinitely when `parseRun` returns `length = 0` at end-of-buffer.
+ * 3. SPU control sequences that link back to an earlier one, which cause upstream
+ *    `parseSpuControlSequenceTable` (multi-sequence since 1.9.2) to loop indefinitely.
  */
 internal class VelvetVobsubParser(
     private val delegate: SubtitleParser,
@@ -181,13 +183,11 @@ internal class VelvetVobsubParser(
         val packetSize = scratch.readUnsignedShort()
         if (packetSize != bytesLeft) return false
 
+        // Mirrors VobsubParser.parseSpuControlSequenceTable: every sequence contributes to one cue,
+        // so colors, area, and RLE offsets may arrive in different sequences (last write wins).
         val controlOffset = scratch.readUnsignedShort()
-        // Mirrors VobsubParser.parseSpu: skipBytes(controlOffset - 2) then readUnsignedShort().
-        val controlSkip = controlOffset - 2
-        if (controlSkip < 0 || scratch.bytesLeft() < controlSkip + 2) return false
-        scratch.skipBytes(controlSkip)
-        val end = scratch.readUnsignedShort()
-        if (end > scratch.limit()) return false
+        if (controlOffset > scratch.limit()) return false
+        scratch.setPosition(controlOffset)
 
         var hasColors = false
         var width = -1
@@ -195,40 +195,52 @@ internal class VelvetVobsubParser(
         var dataOffset0 = -1
         var dataOffset1 = -1
 
-        while (scratch.position < end && scratch.bytesLeft() > 0) {
-            when (scratch.readUnsignedByte()) {
-                3 -> { // CMD_COLORS
-                    if (scratch.bytesLeft() < 2) break
-                    scratch.skipBytes(2)
-                    hasColors = true
+        while (scratch.bytesLeft() >= 4) {
+            val sequenceStart = scratch.position
+            scratch.skipBytes(2) // Date
+            val nextSequence = scratch.readUnsignedShort()
+            val hasNextSequence = nextSequence != sequenceStart && nextSequence < scratch.limit()
+            // Sequences are stored in order. A backward link can cycle, which upstream never exits.
+            if (hasNextSequence && nextSequence < sequenceStart) return false
+            val sequenceEnd = if (hasNextSequence) nextSequence else scratch.limit()
+
+            while (scratch.position < sequenceEnd) {
+                when (scratch.readUnsignedByte()) {
+                    0, 1, 2 -> Unit // CMD_FORCE_START, CMD_START, CMD_STOP
+                    3 -> { // CMD_COLORS
+                        if (scratch.bytesLeft() < 2) break
+                        scratch.skipBytes(2)
+                        hasColors = true
+                    }
+                    4 -> { // CMD_ALPHA
+                        if (scratch.bytesLeft() < 2 || !hasColors) break
+                        scratch.skipBytes(2)
+                    }
+                    5 -> { // CMD_AREA
+                        if (scratch.bytesLeft() < 6) break
+                        val b0 = scratch.readUnsignedByte()
+                        val b1 = scratch.readUnsignedByte()
+                        val b2 = scratch.readUnsignedByte()
+                        val left = (b0 shl 4) or (b1 ushr 4)
+                        val right = ((b1 and 0x0F) shl 8) or b2
+                        val b3 = scratch.readUnsignedByte()
+                        val b4 = scratch.readUnsignedByte()
+                        val b5 = scratch.readUnsignedByte()
+                        val top = (b3 shl 4) or (b4 ushr 4)
+                        val bottom = ((b4 and 0x0F) shl 8) or b5
+                        width = right - left + 1
+                        height = bottom - top + 1
+                    }
+                    6 -> { // CMD_OFFSETS
+                        if (scratch.bytesLeft() < 4) break
+                        dataOffset0 = scratch.readUnsignedShort()
+                        dataOffset1 = scratch.readUnsignedShort()
+                    }
+                    else -> break // CMD_END (255) or unrecognized
                 }
-                4 -> { // CMD_ALPHA
-                    if (scratch.bytesLeft() < 2 || !hasColors) break
-                    scratch.skipBytes(2)
-                }
-                5 -> { // CMD_AREA
-                    if (scratch.bytesLeft() < 6) break
-                    val b0 = scratch.readUnsignedByte()
-                    val b1 = scratch.readUnsignedByte()
-                    val b2 = scratch.readUnsignedByte()
-                    val left = (b0 shl 4) or (b1 ushr 4)
-                    val right = ((b1 and 0x0F) shl 8) or b2
-                    val b3 = scratch.readUnsignedByte()
-                    val b4 = scratch.readUnsignedByte()
-                    val b5 = scratch.readUnsignedByte()
-                    val top = (b3 shl 4) or (b4 ushr 4)
-                    val bottom = ((b4 and 0x0F) shl 8) or b5
-                    width = right - left + 1
-                    height = bottom - top + 1
-                }
-                6 -> { // CMD_OFFSETS
-                    if (scratch.bytesLeft() < 4) break
-                    dataOffset0 = scratch.readUnsignedShort()
-                    dataOffset1 = scratch.readUnsignedShort()
-                }
-                0, 1, 2 -> Unit
-                else -> break
             }
+            if (!hasNextSequence) break
+            scratch.setPosition(nextSequence)
         }
 
         if (!hasColors || width < 2 || height < 2 || dataOffset0 < 0 || dataOffset1 < 0) {

@@ -305,6 +305,31 @@ class TrackCatalogTest {
     }
 
     @Test
+    fun opticalSpdifTreatsDtsHdAsItsCoreDtsButNotDtsExpress() {
+        fun track(index: Int, mime: String, channels: Int, default: Boolean = false) = TrackCatalog.AudioInput(
+            id = "1:$index", containerIndex = index + 1, rawLanguage = "eng", rawLabel = null,
+            sampleMimeType = mime, channelCount = channels, defaultFlag = default,
+            commentaryRole = false, audioDescriptionRole = false, selected = false,
+        )
+        fun best(vararg tracks: TrackCatalog.AudioInput) = TrackCatalog.pickBestDefaultAudioIndex(
+            tracks = tracks.toList(),
+            preferredLangs = listOf("en"),
+            audioOutput = AudioOutput.OPTICAL_SPDIF,
+        )
+        val dtsHd = track(9, "audio/vnd.dts.hd", 6)
+        for (stereo in listOf("audio/mp4a-latm", "audio/eac3")) {
+            assertEquals(stereo, 1, best(track(0, stereo, 2, default = true), dtsHd))
+        }
+        assertEquals("plain DTS and AC-3 still win", 0, best(track(0, "audio/vnd.dts", 6), dtsHd))
+        assertEquals(0, best(track(0, "audio/ac3", 6), dtsHd))
+
+        assertEquals("Optical native", TrackCatalog.audioOpticalTruth("audio/vnd.dts.hd", AudioOutput.OPTICAL_SPDIF, 8))
+        val express = "audio/vnd.dts.hd;profile=lbr"
+        assertEquals("Heavy for optical", TrackCatalog.audioOpticalTruth(express, AudioOutput.OPTICAL_SPDIF, 6))
+        assertEquals(0, best(track(0, "audio/mp4a-latm", 2), track(1, express, 6)))
+    }
+
+    @Test
     fun opticalSpdifGatesLpcmNativeToStereoAndDemotesMultichannelPcm() {
         assertEquals("Optical native", TrackCatalog.audioOpticalTruth("audio/raw", AudioOutput.OPTICAL_SPDIF, channelCount = 1))
         assertEquals("Optical native", TrackCatalog.audioOpticalTruth("audio/raw", AudioOutput.OPTICAL_SPDIF, channelCount = 2))

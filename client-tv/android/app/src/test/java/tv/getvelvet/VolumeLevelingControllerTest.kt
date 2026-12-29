@@ -258,6 +258,21 @@ class VolumeLevelingControllerTest {
     }
 
     @Test
+    fun realPlayerRendersAudioThroughVelvetsDtsHdFallback() {
+        val player = VelvetPlaybackController::class.java.getDeclaredMethod("buildPlayer")
+            .apply { isAccessible = true }
+            .invoke(PlaybackFixture().controller) as ExoPlayer
+        try {
+            val audio = (0 until player.rendererCount)
+                .filter { player.getRendererType(it) == C.TRACK_TYPE_AUDIO }
+                .map { player.getRenderer(it) }
+            assertTrue("Got $audio", audio.single() is VelvetAudioRenderer)
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
     fun platformDecoderProbeChecksRateChannelCountAndProfileForMatchingMime() {
         val mime = MimeTypes.AUDIO_AAC
         val caps = MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()

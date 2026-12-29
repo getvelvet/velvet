@@ -2,6 +2,7 @@
 
 package tv.getvelvet
 
+import android.util.SparseArray
 import androidx.media3.common.C
 import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -11,6 +12,7 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.TrackGroupArray
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.exoplayer.upstream.Allocator
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
@@ -574,7 +576,147 @@ internal object MkvEbmlParser {
 }
 
 /**
- * Wraps [MatroskaExtractor] with `FLAG_DISABLE_SEEK_FOR_CUES` and substitutes a
+ * [MatroskaExtractor] that never waits indefinitely for an `A_DTS` track's first sample.
+ *
+ * Media3 1.9+ withholds an `A_DTS` track's format, and `endTracks()` for the whole file, until that
+ * track's first sample shows whether it is DTS-HD. An empty or late secondary track would therefore
+ * fail preparation at end of input, or buffer every other track without limit until it turned up.
+ *
+ * Once the analysis window closes, or the input ends, tracks still waiting are declared as core DTS.
+ * Analysis stays armed: a late track that turns out to be DTS-HD upgrades its format on its first
+ * sample.
+ */
+internal class BoundedDtsMatroskaExtractor(
+    subtitleParserFactory: SubtitleParser.Factory,
+    flags: Int = 0,
+) : Extractor {
+    private val delegate = DtsTrackingMatroskaExtractor(subtitleParserFactory, flags)
+    private var output: ExtractorOutput? = null
+    private var tracksEnded = false
+
+    @Throws(IOException::class)
+    override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
+
+    override fun init(output: ExtractorOutput) {
+        this.output = output
+        delegate.init(object : ExtractorOutput {
+            override fun track(id: Int, type: Int): TrackOutput = output.track(id, type)
+
+            // The delegate calls this again once every track it was waiting for has arrived.
+            override fun endTracks() = endTracksOnce()
+
+            override fun seekMap(seekMap: SeekMap) = output.seekMap(seekMap)
+        })
+    }
+
+    @Throws(IOException::class)
+    override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
+        val result = delegate.read(input, seekPosition)
+        if (!tracksEnded && delegate.isWaitingForDts()) {
+            // RESULT_SEEK is the Cues detour, where the position says nothing about media read.
+            val windowClosed = result == Extractor.RESULT_END_OF_INPUT ||
+                (result == Extractor.RESULT_CONTINUE && delegate.isPastAnalysisWindow(input.position))
+            if (windowClosed) {
+                delegate.outputWaitingFormats()
+                endTracksOnce()
+            }
+        }
+        return result
+    }
+
+    override fun seek(position: Long, timeUs: Long) = delegate.seek(position, timeUs)
+
+    override fun release() = delegate.release()
+
+    private fun endTracksOnce() {
+        if (tracksEnded) return
+        tracksEnded = true
+        output?.endTracks()
+    }
+
+    private class DtsTrackingMatroskaExtractor(
+        subtitleParserFactory: SubtitleParser.Factory,
+        flags: Int,
+    ) : MatroskaExtractor(subtitleParserFactory, flags) {
+        // Keyed by track number, so re-parsing the header after a load retry replaces entries.
+        private val dtsTracks = SparseArray<Track>()
+        private var timecodeScaleNs = DEFAULT_TIMECODE_SCALE_NS
+        private var firstClusterPosition = C.INDEX_UNSET.toLong()
+        private var firstClusterTimecode = C.TIME_UNSET
+        private var latestClusterTimecode = C.TIME_UNSET
+
+        fun isWaitingForDts(): Boolean =
+            (0 until dtsTracks.size()).any { dtsTracks.valueAt(it).waitingForDtsAnalysis }
+
+        fun isPastAnalysisWindow(position: Long): Boolean {
+            if (firstClusterPosition == C.INDEX_UNSET.toLong()) return false
+            if (position - firstClusterPosition >= DTS_ANALYSIS_MAX_BYTES) return true
+            if (firstClusterTimecode == C.TIME_UNSET) return false
+            val clusterSpanUs = (latestClusterTimecode - firstClusterTimecode) * timecodeScaleNs / 1_000L
+            return clusterSpanUs >= DTS_ANALYSIS_MAX_CLUSTER_SPAN_US
+        }
+
+        fun outputWaitingFormats() {
+            for (i in 0 until dtsTracks.size()) {
+                val track = dtsTracks.valueAt(i)
+                // Still the provisional AUDIO_DTS format: analysis is what would change it.
+                if (track.waitingForDtsAnalysis) track.output?.format(checkNotNull(track.format))
+            }
+        }
+
+        override fun startMasterElement(id: Int, contentPosition: Long, contentSize: Long) {
+            super.startMasterElement(id, contentPosition, contentSize)
+            if (id == ID_CLUSTER && firstClusterPosition == C.INDEX_UNSET.toLong()) {
+                firstClusterPosition = contentPosition
+            }
+        }
+
+        override fun integerElement(id: Int, value: Long) {
+            super.integerElement(id, value)
+            when (id) {
+                ID_TIMECODE_SCALE -> timecodeScaleNs = value
+                ID_CLUSTER_TIMECODE -> {
+                    if (firstClusterTimecode == C.TIME_UNSET) firstClusterTimecode = value
+                    latestClusterTimecode = value
+                }
+            }
+        }
+
+        override fun endMasterElement(id: Int) {
+            val track = if (id == ID_TRACK_ENTRY) getCurrentTrack(id) else null
+            super.endMasterElement(id)
+            if (track != null && track.waitingForDtsAnalysis) dtsTracks.put(track.number, track)
+        }
+    }
+
+    internal companion object {
+        /**
+         * Media read past the first cluster before giving up. Muxers interleave tracks far more
+         * tightly than this, and it stays well under the 40 MiB low-RAM buffer cap.
+         */
+        const val DTS_ANALYSIS_MAX_BYTES: Long = 8L * 1024 * 1024
+
+        /** The same limit in media time, so low-bitrate files don't download 8 MiB to start. */
+        const val DTS_ANALYSIS_MAX_CLUSTER_SPAN_US: Long = 3_000_000L
+
+        private const val DEFAULT_TIMECODE_SCALE_NS = 1_000_000L
+        private const val ID_TIMECODE_SCALE = 0x2AD7B1
+        private const val ID_CLUSTER = 0x1F43B675
+        private const val ID_CLUSTER_TIMECODE = 0xE7
+        private const val ID_TRACK_ENTRY = 0xAE
+
+        /** Media3's default extractors, with the Matroska one bounded. */
+        fun createDefaultExtractors(subtitleParserFactory: SubtitleParser.Factory): Array<Extractor> =
+            DefaultExtractorsFactory()
+                .setSubtitleParserFactory(subtitleParserFactory)
+                .createExtractors()
+                .map { if (it is MatroskaExtractor) BoundedDtsMatroskaExtractor(subtitleParserFactory) else it }
+                .toTypedArray()
+    }
+}
+
+/**
+ * Wraps [BoundedDtsMatroskaExtractor] with `FLAG_DISABLE_SEEK_FOR_CUES` and substitutes a
  * [DeferredCuesSeekMap] (either pre-populated from a VKC2 disk capsule's compact [MkvSeekIndex],
  * or deferred for background post-first-frame Cues hydration on cold `0:00` starts).
  */
@@ -582,7 +724,7 @@ internal class FastStartMatroskaExtractor(
     subtitleParserFactory: SubtitleParser.Factory,
     private val createDeferredSeekMap: (durationUs: Long, firstClusterOffset: Long) -> DeferredCuesSeekMap,
 ) : Extractor {
-    private val delegate = MatroskaExtractor(
+    private val delegate = BoundedDtsMatroskaExtractor(
         subtitleParserFactory,
         MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES,
     )
@@ -642,6 +784,9 @@ internal class IgnitionLoadControl(
     @Volatile
     private var firstFrameRendered: Boolean = false
 
+    /** The last period to finish preparing. Playback thread only. */
+    private var preparedPeriodId: MediaSource.MediaPeriodId? = null
+
     fun resetForNewItem() {
         firstFrameRendered = false
     }
@@ -652,6 +797,7 @@ internal class IgnitionLoadControl(
 
     override fun onPrepared(playerId: PlayerId) {
         firstFrameRendered = false
+        preparedPeriodId = null
         delegate.onPrepared(playerId)
     }
 
@@ -660,6 +806,7 @@ internal class IgnitionLoadControl(
         trackGroups: TrackGroupArray,
         trackSelections: Array<out ExoTrackSelection?>,
     ) {
+        preparedPeriodId = parameters.mediaPeriodId
         delegate.onTracksSelected(parameters, trackGroups, trackSelections)
     }
 
@@ -684,7 +831,8 @@ internal class IgnitionLoadControl(
         // Never allow DefaultLoadControl's byte cap (`prioritizeTimeOverSizeThresholds = false`)
         // to starve playback below the rebuffer recovery floor (which would permanently deadlock
         // `STATE_BUFFERING` when `shouldContinueLoading() == false && shouldStartPlayback() == false`).
-        if (parameters.bufferedDurationUs < minRecoveryBufferUs) {
+        // A period still preparing always reports 0 buffered, so there the byte cap must hold.
+        if (parameters.bufferedDurationUs < minRecoveryBufferUs && parameters.mediaPeriodId == preparedPeriodId) {
             return true
         }
         return delegate.shouldContinueLoading(parameters)

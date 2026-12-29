@@ -13,9 +13,10 @@ enum class AudioOutput(
         "optical_spdif",
         "Optical SPDIF",
         // AC-3 / DTS / stereo (2.0) LPCM reach the soundbar untouched (multichannel LPCM is gated
-        // in TrackCatalog). AAC decodes to PCM. DD+ needs a TV-side downmix, so it ranks last;
-        // TrueHD and DTS-HD are deliberately unlisted.
-        listOf("audio/ac3", "audio/vnd.dts", "audio/raw", "audio/mp4a-latm", "audio/eac3"),
+        // in TrackCatalog). DTS-HD reaches it as its embedded core DTS, so it ranks right behind
+        // plain DTS. AAC decodes to PCM. DD+ needs a TV-side downmix, so it ranks last; TrueHD has
+        // no core to fall back to and is deliberately unlisted.
+        listOf("audio/ac3", "audio/vnd.dts", "audio/vnd.dts.hd", "audio/raw", "audio/mp4a-latm", "audio/eac3"),
     ),
     HDMI_EARC(
         "hdmi_earc",
