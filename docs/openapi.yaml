@@ -7571,6 +7571,16 @@ components:
         - {$ref: "#/components/schemas/RemoteEventPlaybackControl"}
         - {$ref: "#/components/schemas/RemoteEventSkipSegment"}
         - {$ref: "#/components/schemas/RemoteEventSearchText"}
+    WsDeviceRegistered:
+      description: >-
+        This socket's `register_device` succeeded. Sent only to that socket, before any `device_list` that
+        includes the registration. A row with a lower `room_rev` predates it.
+      type: object
+      required: [type, device_id, room_rev]
+      properties:
+        type: {const: device_registered}
+        device_id: {type: string}
+        room_rev: {type: integer, format: uint64, minimum: 1}
     WsHistoryRemoved:
       description: A title left history.
       type: object
@@ -7639,6 +7649,7 @@ components:
         - {$ref: "#/components/schemas/RemoteEventPlaybackFailed"}
         - {$ref: "#/components/schemas/RemoteEventPlayheadMoved"}
         - {$ref: "#/components/schemas/RemoteEventBrainConnectivity"}
+        - {$ref: "#/components/schemas/WsDeviceRegistered"}
         - {$ref: "#/components/schemas/WsPlaybackPrefs"}
         - {$ref: "#/components/schemas/WsWatchProgress"}
         - {$ref: "#/components/schemas/WsWatchedChanged"}

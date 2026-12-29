@@ -11926,6 +11926,9 @@ mod tests {
         let pushed: serde_json::Value = serde_json::from_str(&next_text(&mut tv).await).unwrap();
         assert_eq!(pushed["type"], "household_prefs");
         assert_eq!(pushed["lights_out_mins"], 1350);
+        let registered: serde_json::Value =
+            serde_json::from_str(&next_text(&mut tv).await).unwrap();
+        assert_eq!(registered["type"], "device_registered");
         assert!(next_text(&mut tv).await.contains("\"online\":true"));
 
         // A later change reaches both.

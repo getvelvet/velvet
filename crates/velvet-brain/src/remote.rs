@@ -618,13 +618,17 @@ impl RemoteHub {
 
     /// Claim `profile.device_id` for `connection_id`, optionally atomically replacing a
     /// stale incumbent under one lock without an offline flicker or audience reset.
+    ///
+    /// The connection alone gets a `device_registered` acknowledgement, queued under that same
+    /// lock: every `device_list` built from the new row reaches it later, and one built earlier
+    /// carries an older `room_rev` even if it is delivered afterwards.
     pub(crate) fn register_device_with_mode(
         &self,
         connection_id: Uuid,
         profile: DeviceProfile,
         mode: DeviceReplaceMode,
     ) -> bool {
-        let displaced_entry = {
+        let (displaced_entry, acknowledged) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !valid_device_profile(&profile)
                 || !inner.can_claim_device_with_mode(connection_id, &profile.device_id, mode)
@@ -641,6 +645,7 @@ impl RemoteHub {
             connection
                 .device_id
                 .get_or_insert_with(|| profile.device_id.clone());
+            let tx = connection.tx.clone();
             let entry = upsert_profile(&mut inner, profile);
             if entry.connection_id != Some(connection_id) {
                 entry.reported_at = None;
@@ -651,13 +656,17 @@ impl RemoteHub {
             entry.summary.online = true;
             entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
             entry.connection_id = Some(connection_id);
-            displaced
+            let acknowledged = tx.try_send(device_registered_message(&entry.summary));
+            (displaced, acknowledged)
         };
         if let Some(old_entry) = displaced_entry {
             // Signal Replaced BEFORE dropping old_entry.tx so the writer never races
             // with channel closure (WriterGone) and always emits close code 4001.
             old_entry.ctl.request_end(WsEnd::Replaced);
             drop(old_entry);
+        }
+        if let Err(TrySendError::Full(_)) = acknowledged {
+            self.evict(connection_id);
         }
         self.broadcast_device_list();
         true
@@ -1318,6 +1327,16 @@ fn device_id_prefix(device_id: &str) -> Option<&str> {
     }
 }
 
+/// `{"type":"device_registered","device_id":<str>,"room_rev":<u64>}`.
+fn device_registered_message(device: &ConnectedDeviceSummary) -> String {
+    json!({
+        "type": "device_registered",
+        "device_id": device.device_id,
+        "room_rev": device.room_rev,
+    })
+    .to_string()
+}
+
 /// `{"type":"household_prefs","lights_out_mins":<num|null>,"rev":<u64>}`.
 pub(crate) fn household_prefs_message(prefs: &velvet_proto::HouseholdPrefs) -> String {
     json!({
@@ -1818,45 +1837,74 @@ mod tests {
         }
     }
 
-    /// Android's `RegistrationWatch` depends on this to ignore a stale profile: there is no
-    /// other acknowledgement of `register_device`.
+    /// Android's `RegistrationWatch` trusts a `device_list` row only after this frame, and only
+    /// from its `room_rev` on.
     #[tokio::test]
-    async fn a_takeover_follows_the_connect_snapshot_with_a_cleared_row_at_a_new_revision() {
+    async fn registration_is_acknowledged_to_its_own_socket_before_the_new_row() {
+        fn frames(rx: &mut mpsc::Receiver<String>) -> Vec<serde_json::Value> {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|frame| serde_json::from_str(&frame).unwrap())
+                .collect()
+        }
         let hub = RemoteHub::default();
-        let row = |frame: String| {
-            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-            assert_eq!(frame["type"], "device_list");
-            frame["devices"][0].clone()
-        };
         let mut profile = DeviceProfile::fire_tv_aftdct31("tv-1");
         profile.supports_dolby_vision = true;
-        let (old, _old_rx) = hub.connect().unwrap();
+        let (old, mut old_rx) = hub.connect().unwrap();
         assert!(hub.register_device(old, profile.clone()));
-        hub.handle_event(
-            old,
-            RemoteEvent::DeviceState {
-                device_id: "tv-1".into(),
-                device_name: "Living Room".into(),
-                screen: "home".into(),
-                now_playing: None,
-                telemetry: Some(velvet_proto::DeviceTelemetry::default()),
-            },
-        );
-
+        let (_phone, mut phone_rx) = hub.connect().unwrap();
         let (new, mut rx) = hub.connect().unwrap();
-        profile.supports_dolby_vision = false;
-        assert!(hub.register_device_with_mode(new, profile, DeviceReplaceMode::ReplaceAny));
+        frames(&mut old_rx);
 
-        let snapshot = row(rx.try_recv().unwrap());
-        assert_eq!(snapshot["screen"], "home");
-        assert_eq!(snapshot["profile"]["supports_dolby_vision"], true);
-        let takeover = row(rx.try_recv().unwrap());
-        assert_eq!(takeover["online"], true);
-        for cleared in ["screen", "now_playing", "telemetry"] {
-            assert!(takeover[cleared].is_null(), "{cleared}");
+        // The incumbent never reported a state, so an audience change looks just like a
+        // takeover: a new revision of an online row with nothing playing. It is no ack.
+        let sam = velvet_proto::Audience {
+            kind: velvet_proto::AudienceKind::Viewer,
+            name: Some("Sam".into()),
+            ..Default::default()
+        };
+        assert!(hub.set_audience("tv-1", sam));
+        let before = frames(&mut rx);
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|frame| frame["type"] == "device_list"));
+        let changed = &before[1]["devices"][0];
+        assert_ne!(changed["room_rev"], before[0]["devices"][0]["room_rev"]);
+        assert_eq!(changed["online"], true);
+        for empty in ["screen", "now_playing", "telemetry"] {
+            assert!(changed[empty].is_null(), "{empty}");
         }
-        assert_ne!(takeover["room_rev"], snapshot["room_rev"]);
-        assert_eq!(takeover["profile"]["supports_dolby_vision"], false);
+
+        profile.supports_dolby_vision = false;
+        assert!(!hub.register_device(new, profile.clone()));
+        assert!(frames(&mut rx).is_empty(), "a refused claim gets no ack");
+        assert!(hub.register_device_with_mode(new, profile.clone(), DeviceReplaceMode::ReplaceAny));
+
+        let after = frames(&mut rx);
+        assert_eq!(after.len(), 2);
+        let room_rev = hub.device("tv-1").unwrap().room_rev;
+        assert!(room_rev > changed["room_rev"].as_u64().unwrap());
+        assert_eq!(
+            after[0],
+            json!({"type": "device_registered", "device_id": "tv-1", "room_rev": room_rev})
+        );
+        let row = &after[1]["devices"][0];
+        assert_eq!(row["room_rev"], room_rev);
+        assert_eq!(row["profile"]["supports_dolby_vision"], false);
+
+        // An explicit profile override keeps the acknowledged revision.
+        profile.supports_dolby_vision = true;
+        assert!(hub.register_disconnected_device(profile));
+        let overridden = frames(&mut rx);
+        let row = &overridden[0]["devices"][0];
+        assert_eq!(row["room_rev"], room_rev);
+        assert_eq!(row["profile"]["supports_dolby_vision"], true);
+
+        for others in [&mut old_rx, &mut phone_rx] {
+            assert!(
+                frames(others)
+                    .iter()
+                    .all(|frame| frame["type"] == "device_list")
+            );
+        }
     }
 
     #[tokio::test]

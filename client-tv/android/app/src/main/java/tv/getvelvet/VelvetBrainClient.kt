@@ -2122,15 +2122,10 @@ class VelvetBrainClient(
 
                 // Parsed on OkHttp's reader thread; only the dispatch hops to main.
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    RemoteCommand.parseOwnDeviceRow(text, profile.deviceId)?.let { row ->
-                        val registered = registration.observe(row)
-                        val effectiveDv = row.effectiveDolbyVision ?: return@let
-                        // Until this socket is registered, the row can still be a lingering old
-                        // socket's profile, so it may turn Dolby Vision off but not on.
-                        if (registered || !effectiveDv) {
-                            onMain(webSocket) { applyEffectiveDolbyVision(effectiveDv) }
-                        }
-                    }
+                    RemoteCommand.parseRegisteredRoomRev(text, profile.deviceId)?.let(registration::acknowledge)
+                    RemoteCommand.parseOwnDeviceRow(text, profile.deviceId)
+                        ?.let(registration::dolbyVisionFrom)
+                        ?.let { effectiveDv -> onMain(webSocket) { applyEffectiveDolbyVision(effectiveDv) } }
                     val receivedFor = viewer
                     val command = RemoteCommand.parse(text, profile.deviceId) ?: return
                     if (command is RemoteCommand.DeviceAudience) announced = command

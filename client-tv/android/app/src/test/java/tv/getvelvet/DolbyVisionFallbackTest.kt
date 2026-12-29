@@ -545,6 +545,7 @@ class DolbyVisionFallbackTest {
             // Repeated device_list with supports_dolby_vision=false is deduplicated (no extra callback).
             val socket = brain.sockets.first()
             socket.send(deviceList("tv-sync", dv = false, roomRev = 4, online = false))
+            socket.send(deviceRegistered("tv-sync", roomRev = 5))
             socket.send(deviceList("tv-sync", dv = false, roomRev = 5))
             repeat(5) {
                 shadowOf(Looper.getMainLooper()).idle()
@@ -578,9 +579,10 @@ class DolbyVisionFallbackTest {
 
     @Test
     fun staleDeviceListBeforeRegistrationCannotReenableDolbyVisionOnAftmm() {
-        // Brain still holds the pre-upgrade profile (DV on) of a lingering old socket.
+        // Brain still holds the pre-upgrade profile (DV on) of a lingering old socket that never
+        // reported a state.
         val brain = FakeBrain(registerDvReply = true)
-        brain.onSocketOpen = { it.send(deviceList("tv-aftmm", dv = true, roomRev = 7, screen = "home")) }
+        brain.onSocketOpen = { it.send(deviceList("tv-aftmm", dv = true, roomRev = 7)) }
         val profile = DeviceProfiles.resolve(
             model = "AFTMM",
             device = "mantis",
@@ -627,19 +629,33 @@ class DolbyVisionFallbackTest {
             assertEquals(1, brain.socketRegistrations.get())
             val socket = brain.sockets.single()
 
-            // Broadcasts Brain queued before it processed the registration: another TV's update,
-            // then the old socket changing screens. The wrestling frame marks the end of them.
-            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 7, screen = "home"))
-            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 8, screen = "detail"))
-            socket.send("""{"type":"wrestling_prefs","enabled":true,"rev":1}""")
-            val fence = RemoteCommand.WrestlingPrefs(enabled = true, rev = 1L)
-            awaitEvents(fence)
+            // Each wrestling frame marks the end of the lists sent before it.
+            val expected = mutableListOf<Any?>()
+            fun fence() {
+                val rev = expected.size + 1L
+                socket.send("""{"type":"wrestling_prefs","enabled":true,"rev":$rev}""")
+                expected += RemoteCommand.WrestlingPrefs(enabled = true, rev = rev)
+                awaitEvents(*expected.toTypedArray())
+            }
 
-            // The registration's own broadcast, then an explicit Brain override for this TV.
+            // Broadcasts Brain queued before it processed the registration: another TV's update,
+            // then an audience change, which moves the old socket's still stateless row to a new
+            // revision. Neither is this socket's registration.
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 7))
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 8))
+            fence()
+
+            // The registration, then a list built before it but delivered after.
+            socket.send(deviceRegistered("tv-aftmm", roomRev = 9))
             socket.send(deviceList("tv-aftmm", dv = false, roomRev = 9))
-            awaitEvents(fence, false)
-            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 10, screen = "home"))
-            awaitEvents(fence, false, true)
+            expected += false
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 8))
+            fence()
+
+            // An explicit Brain override for this TV keeps the registration's revision.
+            socket.send(deviceList("tv-aftmm", dv = true, roomRev = 9))
+            expected += true
+            fence()
         } finally {
             client.shutdown()
             brain.close()
@@ -647,32 +663,34 @@ class DolbyVisionFallbackTest {
     }
 
     @Test
-    fun registrationWatchAcceptsOnlyThisSocketsTakeover() {
-        val fresh = OwnDeviceRow(roomRev = 5, justRegistered = true)
+    fun registrationWatchTrustsRowsOnlyFromTheAcknowledgedRevision() {
+        fun row(dv: Boolean?, roomRev: Long) = OwnDeviceRow(dv, roomRev)
 
-        // The connect snapshot never counts, even for a TV that has not reported a state yet,
-        // and neither does the same revision repeated by another TV's update.
         RegistrationWatch().run {
-            assertFalse(observe(fresh))
-            assertFalse(observe(fresh))
-            assertTrue(observe(fresh.copy(roomRev = 6)))
-            assertTrue("Later rows stay trusted", observe(OwnDeviceRow(roomRev = 7)))
+            // Before the acknowledgement no revision turns Dolby Vision on, but any may turn it off.
+            for (rev in 5L..7L) assertNull(dolbyVisionFrom(row(true, rev)))
+            assertEquals(false, dolbyVisionFrom(row(false, 5)))
+
+            acknowledge(8)
+            for (dv in listOf(true, false)) {
+                assertNull("An older list is stale either way", dolbyVisionFrom(row(dv, 7)))
+                assertEquals(dv, dolbyVisionFrom(row(dv, 8)))
+                assertEquals(dv, dolbyVisionFrom(row(dv, 9)))
+            }
+            assertNull("Not listed", dolbyVisionFrom(OwnDeviceRow()))
+
+            // Registering again on the same socket moves the floor.
+            acknowledge(10)
+            assertNull(dolbyVisionFrom(row(true, 9)))
+            assertEquals(true, dolbyVisionFrom(row(true, 10)))
         }
-        // A TV the Brain has never seen is absent from the snapshot.
-        RegistrationWatch().run {
-            assertFalse(observe(OwnDeviceRow()))
-            assertTrue(observe(OwnDeviceRow(roomRev = 1, justRegistered = true)))
-        }
-        // Only an online row without any reported state is a takeover.
-        val rows = listOf(
-            deviceList("tv", dv = true, roomRev = 2, online = false),
-            deviceList("tv", dv = true, roomRev = 2, screen = "home"),
-        )
-        for (row in rows) {
-            assertFalse(RemoteCommand.parseOwnDeviceRow(row, "tv")!!.justRegistered)
-        }
-        val takeover = RemoteCommand.parseOwnDeviceRow(deviceList("tv", dv = true, roomRev = 2), "tv")
-        assertEquals(OwnDeviceRow(effectiveDolbyVision = true, roomRev = 2, justRegistered = true), takeover)
+
+        val ack = deviceRegistered("tv", roomRev = 4)
+        assertEquals(4L, RemoteCommand.parseRegisteredRoomRev(ack, "tv"))
+        assertNull(RemoteCommand.parseRegisteredRoomRev(ack, "other"))
+        assertNull(RemoteCommand.parseRegisteredRoomRev(deviceList("tv", dv = true, roomRev = 4), "tv"))
+        assertNull(RemoteCommand.parseRegisteredRoomRev("""{"type":"device_registered","device_id":"tv"}""", "tv"))
+        assertNull("Not a command", RemoteCommand.parse(ack, "tv"))
     }
 
     @Test
@@ -736,6 +754,10 @@ class DolbyVisionFallbackTest {
         if (screen != null) row.put("screen", screen)
         return JSONObject().put("type", "device_list").put("devices", org.json.JSONArray().put(row)).toString()
     }
+
+    /** Brain's acknowledgement of this socket's own `register_device`. */
+    private fun deviceRegistered(deviceId: String, roomRev: Long): String =
+        JSONObject().put("type", "device_registered").put("device_id", deviceId).put("room_rev", roomRev).toString()
 
     /** The endpoints a TV needs to reach `/ws/remote`; tests script the socket's frames. */
     private class FakeBrain(@Volatile var registerDvReply: Boolean) {

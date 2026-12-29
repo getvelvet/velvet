@@ -731,39 +731,33 @@ enum class PlaybackAction(val wire: String) {
     }
 }
 
-/**
- * What a `device_list` frame says about this TV; the defaults mean it is not listed.
- * [justRegistered] is the state Brain resets a row to when a new socket takes it over, and that no
- * `device_state` report has touched since.
- */
+/** What a `device_list` frame says about this TV; the defaults mean it is not listed. */
 data class OwnDeviceRow(
     val effectiveDolbyVision: Boolean? = null,
     val roomRev: Long = 0L,
-    val justRegistered: Boolean = false,
 )
 
 /**
- * Recognizes when one socket's own `register_device` took effect, so `device_list` rows describe
- * this TV's current profile rather than a previous session's.
+ * Decides which `device_list` rows may set this TV's Dolby Vision policy on one socket.
  *
- * Brain sends no reply to `register_device`, and frames sent before it was processed can still
- * arrive afterwards. Two facts about Brain identify it: the first list on every socket is the
- * connect snapshot, always older than the registration; and taking over a row clears its reported
- * state and advances `room_rev`, then broadcasts it before reading this socket's next frame.
+ * Brain answers this socket's own `register_device` with `device_registered`, carrying the
+ * `room_rev` the registration created, before any list built from it. Until then a row can still be
+ * a lingering previous socket's profile, and a list built earlier can be delivered even later.
  */
 internal class RegistrationWatch {
-    private var snapshotRoomRev: Long? = null
-    private var registered = false
+    private var registeredRoomRev: Long? = null
 
-    /** Feeds the next `device_list` row in arrival order; true once this socket is registered. */
-    fun observe(row: OwnDeviceRow): Boolean {
-        val snapshot = snapshotRoomRev
-        if (snapshot == null) {
-            snapshotRoomRev = row.roomRev
-        } else if (row.justRegistered && row.roomRev != snapshot) {
-            registered = true
-        }
-        return registered
+    /** Feeds a `device_registered` revision; a repeated registration moves the floor up. */
+    fun acknowledge(roomRev: Long) {
+        registeredRoomRev = roomRev
+    }
+
+    /** The Dolby Vision policy to apply from [row], or null to keep the current one. */
+    fun dolbyVisionFrom(row: OwnDeviceRow): Boolean? {
+        val supported = row.effectiveDolbyVision ?: return null
+        // Not registered yet: the row may turn Dolby Vision off but not on.
+        val floor = registeredRoomRev ?: return if (supported) null else false
+        return supported.takeIf { row.roomRev >= floor }
     }
 }
 
@@ -886,9 +880,14 @@ sealed interface RemoteCommand {
                 effectiveDolbyVision = device.optJSONObject("profile")
                     ?.let { DeviceProfiles.parseEffectiveDolbyVision(it, deviceId) },
                 roomRev = device.optLong("room_rev", 0L),
-                justRegistered = device.optBoolean("online", false) &&
-                    device.isNull("screen") && device.isNull("now_playing") && device.isNull("telemetry"),
             )
+        }
+
+        /** The `room_rev` of a `device_registered` frame for [deviceId], or null for any other frame. */
+        fun parseRegisteredRoomRev(json: String, deviceId: String): Long? {
+            val o = parseObject(json) ?: return null
+            if (o.str("type") != "device_registered" || o.str("device_id") != deviceId) return null
+            return o.optLong("room_rev", 0L).takeIf { it > 0L }
         }
 
         /** Returns null for other devices' commands and for events a TV only ever sends. */
