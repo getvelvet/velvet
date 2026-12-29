@@ -5,20 +5,28 @@
 # single-lane runs, or perf gates. Run `./scripts/verify.sh` locally for fast iteration
 # (`--tier1`, `--tier2`, `--cross`, `--perf`).
 #
-# Automatic native runners (pull requests only; pushes to `master` stay on Linux):
-#   Windows + macOS -> any non-Markdown change under crates/, wit/, web-remote/, testdata/,
-#                      .cargo/, .github/actions/, or Cargo.toml, Cargo.lock,
-#                      rust-toolchain.toml, .github/workflows/ci.yml.
-#   Windows only    -> site/src/install-ps1.ts, site/src/index.ts, site/test/routes.test.ts
-#                      (PowerShell 5.1/7 installer tests).
-#   Both also run when the PR diff base is unavailable.
+# Automatic lanes beyond contracts/site, which always run. `plan` holds the exact path filters:
+#   Rust Linux (lint, tests)   -> Rust sources, plugins/, and the web-remote/ files the brain embeds.
+#   Rust arm64 + macOS check   -> Rust sources, or scripts/verify.sh. Linux runner: NEON artwork
+#                                 tests plus cross-Clippy for aarch64-apple-darwin.
+#   Windows (Clippy, brain, crates) -> Rust sources.
+#   Windows installer          -> the PowerShell installer, its route tests, or this file.
+#   Rust macOS (native)        -> every Rust change on `master`; PRs only when they touch
+#                                 macOS-specific code, macOS packaging, or the toolchain.
+#   All of them run when the diff base is unavailable.
+# "Rust sources" are crates/, wit/, testdata/, .cargo/, .github/actions/, Cargo.toml, Cargo.lock,
+# rust-toolchain.toml, and this file. Markdown never selects a lane.
 #
 # Dispatch modes:
-#   tier=tier1, lane=default  -> Fast Linux lanes (contracts+site, rust+wasm, zig, android).
-#                                Skips 2x Windows and 10x macOS runners unless requested.
-#   tier=tier2, lane=default  -> Full pre-merge/release sweep across all 6 lanes (incl. Windows & macOS).
+#   tier=tier1, lane=default  -> Linux lanes only (contracts+site, Rust, arm64 check, zig, android).
+#   tier=tier2, lane=default  -> Full pre-merge/release sweep, adding Windows and macOS.
 #   lane=windows|macos|...    -> Run a single lane independently (e.g. `-f lane=windows`).
 #   tier=perf                 -> Linux release-mode performance benchmark gates.
+#
+# Rust caches: jobs with the same `shared-key` and the same CARGO_*/RUST* env share one cache, and
+# only a passing run on `master` saves it. rust-cache never overwrites an existing key, so if every job could save,
+# the first to finish would fix the cache without the others' artifacts. Each key has one writer
+# job; where others share it, the writer also builds what they need before saving.
 #
 # Supply chain: every `uses:` is pinned to a full 40-char commit SHA (release tag in
 # the trailing comment), and every downloaded toolchain archive is fetched to a file
@@ -43,7 +51,7 @@ on:
           - tier2
           - perf
       lane:
-        description: "Lane selection ('default' = Linux on tier1, all 6 on tier2; or pick one lane)"
+        description: "Lane selection ('default' = Linux on tier1, everything on tier2; or pick one lane)"
         type: choice
         default: default
         options:
@@ -59,8 +67,9 @@ on:
 permissions:
   contents: read
 
+# Pushes group by commit: a newer push must not cancel a queued one, whose diff nothing else checks.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.tier || 'tier1' }}-${{ inputs.lane || 'default' }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}-${{ inputs.tier || 'tier1' }}-${{ inputs.lane || 'default' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -68,6 +77,7 @@ env:
   RUST_VERSION: "1.99"
   ZIG_VERSION: "0.17.1"
   ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+  ZIG_SHA256_AARCH64: "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
   MOONBIT_VERSION: "1.0.0-rc1+3c0520448"
   MOONBIT_SHA256: "113527a9037fe12e463e6ac1e7698116bf703730243096328e4ac7e2774307c0"
   MOONBIT_CORE_SHA256: "a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751"
@@ -88,7 +98,10 @@ jobs:
     outputs:
       run_contracts: ${{ steps.lanes.outputs.run_contracts }}
       run_rust: ${{ steps.lanes.outputs.run_rust }}
+      run_rust_lint: ${{ steps.lanes.outputs.run_rust_lint }}
+      run_macos_fast: ${{ steps.lanes.outputs.run_macos_fast }}
       run_windows: ${{ steps.lanes.outputs.run_windows }}
+      run_windows_installer: ${{ steps.lanes.outputs.run_windows_installer }}
       run_macos: ${{ steps.lanes.outputs.run_macos }}
       run_zig: ${{ steps.lanes.outputs.run_zig }}
       run_android: ${{ steps.lanes.outputs.run_android }}
@@ -109,7 +122,10 @@ jobs:
           set -euo pipefail
           run_contracts=false
           run_rust=false
+          run_rust_lint=false
+          run_macos_fast=false
           run_windows=false
+          run_windows_installer=false
           run_macos=false
           run_zig=false
           run_android=false
@@ -120,11 +136,14 @@ jobs:
                 run_rust=true
                 if [[ "$TIER" != "perf" ]]; then
                   run_contracts=true
+                  run_rust_lint=true
+                  run_macos_fast=true
                   run_zig=true
                   run_android=true
                 fi
                 if [[ "$TIER" == "tier2" ]]; then
                   run_windows=true
+                  run_windows_installer=true
                   run_macos=true
                 fi
                 ;;
@@ -132,15 +151,29 @@ jobs:
                 run_contracts=true
                 run_rust=true
                 if [[ "$TIER" != "perf" ]]; then
+                  run_rust_lint=true
+                  run_macos_fast=true
                   run_windows=true
+                  run_windows_installer=true
                   run_macos=true
                   run_zig=true
                   run_android=true
                 fi
                 ;;
               contracts) run_contracts=true ;;
-              rust)      run_rust=true ;;
-              windows)   [[ "$TIER" != "perf" ]] && run_windows=true ;;
+              rust)
+                run_rust=true
+                if [[ "$TIER" != "perf" ]]; then
+                  run_rust_lint=true
+                  run_macos_fast=true
+                fi
+                ;;
+              windows)
+                if [[ "$TIER" != "perf" ]]; then
+                  run_windows=true
+                  run_windows_installer=true
+                fi
+                ;;
               macos)     [[ "$TIER" != "perf" ]] && run_macos=true ;;
               zig)       [[ "$TIER" != "perf" ]] && run_zig=true ;;
               android)   [[ "$TIER" != "perf" ]] && run_android=true ;;
@@ -174,34 +207,50 @@ jobs:
             fi
 
             if [[ "$full_fallback" == "1" ]]; then
-              echo "Diff base unavailable; enabling all Tier 1 lanes."
+              echo "Diff base unavailable; enabling every lane."
               run_rust=true
-              if [[ "$EVENT_NAME" == "pull_request" ]]; then
-                run_windows=true
-                run_macos=true
-              fi
+              run_rust_lint=true
+              run_macos_fast=true
+              run_windows=true
+              run_windows_installer=true
+              run_macos=true
               run_zig=true
               run_android=true
             else
               echo "Changed files:"
               printf '  %s\n' $changed
+              # Inputs that every Rust lane builds or tests.
+              rust_re='^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|wit/|testdata/|\.github/(workflows/ci\.yml$|actions/))'
+              # Code, tests, and packaging that behave differently on macOS, plus the toolchain.
+              # http.rs and lib.rs also hold a little macOS code, but most PRs touch them: those
+              # get cross-Clippy on the PR and native tests on `master`.
+              macos_re='^(crates/velvet-artwork/|crates/velvet-brain/(Cargo\.toml$|src/(cli|local)/|src/(fs_acl|lan|library|main|mdns|tools)\.rs$|tests/(cli|lifecycle_cli_e2e)\.rs$)|crates/velvet-mcp/src/history\.rs$|crates/velvet-plugins/src/artifact_cache\.rs$|packaging/macos/|site/src/install-sh|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.github/(workflows/ci\.yml$|actions/))'
               while IFS= read -r f; do
                 [[ -z "$f" ]] && continue
                 # Pure documentation files are validated by contracts-and-web only.
                 [[ "$f" == *.md ]] && continue
-                # PRs use native runners for inputs the Windows and macOS lanes build or test.
-                if [[ "$EVENT_NAME" == "pull_request" ]]; then
-                  if [[ "$f" =~ ^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|wit/|web-remote/|testdata/|\.github/(workflows/ci\.yml$|actions/)) ]]; then
-                    run_windows=true
-                    run_macos=true
-                  fi
-                  # The Windows lane also runs the PowerShell 5.1/7 installer tests.
-                  if [[ "$f" =~ ^site/(src/install-ps1\.ts|src/index\.ts|test/routes\.test\.ts)$ ]]; then
-                    run_windows=true
-                  fi
-                fi
-                if [[ "$f" =~ ^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|wit/|plugins/|web-remote/|testdata/|assets/|\.github/(workflows/ci\.yml|actions/)) ]]; then
+                # contracts-and-web runs this test; the brain does not embed it.
+                [[ "$f" == web-remote/app.test.mjs ]] && continue
+                if [[ "$f" =~ $rust_re ]]; then
                   run_rust=true
+                  run_rust_lint=true
+                  run_macos_fast=true
+                  run_windows=true
+                  [[ "$EVENT_NAME" == "push" ]] && run_macos=true
+                fi
+                if [[ "$f" =~ $macos_re ]]; then
+                  run_macos=true
+                fi
+                if [[ "$f" =~ ^(plugins/|web-remote/) ]]; then
+                  run_rust=true
+                  run_rust_lint=true
+                fi
+                # The arm64 + macOS check runs `verify.sh --cross`.
+                if [[ "$f" == scripts/verify.sh ]]; then
+                  run_macos_fast=true
+                fi
+                if [[ "$f" =~ ^(site/(src/install-ps1\.ts|src/index\.ts|test/routes\.test\.ts)|\.github/workflows/ci\.yml)$ ]]; then
+                  run_windows_installer=true
                 fi
                 if [[ "$f" =~ ^(client-tv/(engine|web-shell|webos|tizen)/|web-remote/icons/|scripts/(stage-web-tv\.py|sideload-(webos|tizen)\.sh)$|testdata/contract/|\.github/(workflows/ci\.yml|actions/)) ]]; then
                   run_zig=true
@@ -214,15 +263,17 @@ jobs:
           fi
 
           echo "Lane plan (event=$EVENT_NAME tier=$TIER lane=$LANE):"
-          echo "  contracts=$run_contracts rust=$run_rust windows=$run_windows macos=$run_macos zig=$run_zig android=$run_android"
           {
             echo "run_contracts=$run_contracts"
             echo "run_rust=$run_rust"
+            echo "run_rust_lint=$run_rust_lint"
+            echo "run_macos_fast=$run_macos_fast"
             echo "run_windows=$run_windows"
+            echo "run_windows_installer=$run_windows_installer"
             echo "run_macos=$run_macos"
             echo "run_zig=$run_zig"
             echo "run_android=$run_android"
-          } >> "$GITHUB_OUTPUT"
+          } | tee -a "$GITHUB_OUTPUT"
 
   contracts-and-web:
     name: Contracts, Hygiene, Scripts & Site
@@ -265,7 +316,41 @@ jobs:
           npm run typecheck
           npm test
 
-  rust:
+  rust-lint:
+    name: Rust Lint (fmt + Clippy)
+    needs: [plan]
+    if: needs.plan.outputs.run_rust_lint == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_NET_RETRY: "10"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Ensure lld linker is installed
+        run: |
+          set -euo pipefail
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+          fi
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-rust-debug-v2
+          save-if: "false" # rust-linux saves it
+      - name: Clippy (full workspace)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  rust-linux:
     name: Rust Linux (${{ inputs.tier || 'tier1' }})
     needs: [plan]
     if: needs.plan.outputs.run_rust == 'true'
@@ -289,17 +374,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          components: ${{ (inputs.tier || 'tier1') == 'perf' && '' || 'rustfmt, clippy' }}
-      - name: Check Rust formatting
-        if: (inputs.tier || 'tier1') != 'perf'
-        run: cargo fmt --all -- --check
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          components: ${{ (inputs.tier || 'tier1') == 'perf' && '' || 'clippy' }}
+      - id: rust-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ (inputs.tier || 'tier1') == 'perf' && 'ci-rust-perf' || 'ci-rust-debug' }}
-          cache-on-failure: true
-      - name: Clippy (full workspace)
-        if: (inputs.tier || 'tier1') != 'perf'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+          shared-key: ${{ (inputs.tier || 'tier1') == 'perf' && 'ci-rust-perf' || 'ci-rust-debug-v2' }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - id: moon-cache
         if: (inputs.tier || 'tier1') != 'perf'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -353,23 +433,71 @@ jobs:
           VELVET_REQUIRE_PLUGINS: "1"
         run: |
           ./plugins/build.sh
-          cargo nextest run --workspace --locked --no-fail-fast
+          cargo nextest run --workspace --lib --bins --tests --locked --no-fail-fast
+      - name: Add rust-lint's artifacts before saving a new cache
+        if: (inputs.tier || 'tier1') != 'perf' && github.ref == 'refs/heads/master' && steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo clippy --workspace --all-targets --locked
       - name: Release performance benchmarks
         if: (inputs.tier || 'tier1') == 'perf'
         run: ./scripts/verify.sh --perf
 
-  windows:
-    name: Windows MSVC (${{ inputs.tier || 'tier1' }})
+  rust-arm64-and-macos-check:
+    name: Rust arm64 NEON + macOS cross-Clippy
     needs: [plan]
-    if: needs.plan.outputs.run_windows == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 40
+    if: needs.plan.outputs.run_macos_fast == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_NET_RETRY: "10"
       VELVET_SKIP_PLUGINS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-darwin
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-arm64-macos-check-v2
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: NEON artwork Clippy and tests (native arm64)
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p velvet-artwork --all-targets -- -D warnings
+          cargo test --locked -p velvet-artwork --lib --tests
+      - id: zig-bin-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/zig-toolchain/${{ env.ZIG_VERSION }}
+          key: zig-bin-${{ runner.os }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256_AARCH64 }}
+      - name: Install Zig ${{ env.ZIG_VERSION }} (SHA-256 verified)
+        if: steps.zig-bin-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig.tar.xz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$archive" \
+            "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-linux-$ZIG_VERSION.tar.xz"
+          printf '%s  %s\n' "$ZIG_SHA256_AARCH64" "$archive" | sha256sum --check --strict --status -
+          zig_home="$HOME/zig-toolchain/$ZIG_VERSION"
+          mkdir -p "$zig_home"
+          tar -xJf "$archive" --no-same-owner --strip-components=1 -C "$zig_home"
+      # Checks only the cross targets rustup has installed, here aarch64-apple-darwin.
+      - name: Clippy for macOS (cross-compiled)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/zig-toolchain/$ZIG_VERSION:$PATH"
+          ./scripts/verify.sh --cross
+
+  windows-installer:
+    name: Windows Installer (PowerShell 7 + 5.1)
+    needs: [plan]
+    if: needs.plan.outputs.run_windows_installer == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - name: Disable Git CRLF conversion
         shell: bash
@@ -385,6 +513,24 @@ jobs:
           # site/test/routes.test.ts uses Node native TypeScript type-stripping with zero node_modules deps.
           VELVET_PS_ENGINE=pwsh node --test --test-name-pattern='install\.ps1' test/routes.test.ts
           VELVET_PS_ENGINE=powershell node --test --test-name-pattern='install\.ps1' test/routes.test.ts
+
+  windows-clippy:
+    name: Windows Clippy (MSVC)
+    needs: [plan]
+    if: needs.plan.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_NET_RETRY: "10"
+      VELVET_SKIP_PLUGINS: "1"
+    steps:
+      - name: Disable Git CRLF conversion
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -392,29 +538,89 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ci-windows-msvc-debug
-          cache-on-failure: true
+          shared-key: ci-windows-msvc-debug-v2
+          save-if: "false" # windows-brain saves it
       - name: Clippy (Windows MSVC crates)
         shell: bash
         run: cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-ranker -p velvet-db --lib --bins --tests -- -D warnings
-      - name: Native Windows tests (Win32 ACLs, NTFS NtCreateFile, CLI, MCP, MSVC Goose ranker, SQLite)
+
+  windows-brain:
+    name: Windows Brain (MSVC)
+    needs: [plan]
+    if: needs.plan.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_NET_RETRY: "10"
+      VELVET_SKIP_PLUGINS: "1"
+    steps:
+      - name: Disable Git CRLF conversion
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+      - id: rust-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-windows-msvc-debug-v2
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Brain tests (Win32 ACLs, NTFS NtCreateFile, CLI) and both executables
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-ranker -p velvet-db -- --test-threads=4
-          if [[ ! -f target/debug/velvet-brainw.exe ]]; then
-            cargo build --locked -p velvet-brain --bin velvet-brainw
-          fi
+          cargo test --locked -p velvet-brain --lib --bins --tests -- --test-threads=4
+          # The CLI tests need the executables, so Cargo has already built them.
           test -f target/debug/velvet-brain.exe
           test -f target/debug/velvet-brainw.exe
+      - name: Add the other Windows jobs' artifacts before saving a new cache
+        if: github.ref == 'refs/heads/master' && steps.rust-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p velvet-db -p velvet-mcp -p velvet-ranker --lib --bins --tests --no-run
+          cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-ranker -p velvet-db --lib --bins --tests
+
+  windows-crates:
+    name: Windows Crates (MSVC)
+    needs: [plan]
+    if: needs.plan.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_NET_RETRY: "10"
+      VELVET_SKIP_PLUGINS: "1"
+    steps:
+      - name: Disable Git CRLF conversion
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-windows-msvc-debug-v2
+          save-if: "false" # windows-brain saves it
+      - name: Database, MCP, and MSVC Goose ranker tests
+        shell: bash
+        run: cargo test --locked -p velvet-db -p velvet-mcp -p velvet-ranker --lib --bins --tests -- --test-threads=4
 
   rust-macos:
-    name: Rust macOS (${{ inputs.tier || 'tier1' }})
+    name: Rust macOS arm64
     needs: [plan]
     if: needs.plan.outputs.run_macos == 'true'
-    # Tier 1 uses the Intel pool: arm64 macOS runners are often out of capacity.
-    # Tier 2 keeps arm64, and with it the NEON artwork paths.
-    runs-on: ${{ (inputs.tier || 'tier1') == 'tier2' && 'macos-15' || 'macos-15-intel' }}
+    runs-on: macos-15
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
@@ -424,22 +630,24 @@ jobs:
       VELVET_SKIP_PLUGINS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: install.sh tests (BSD userland)
+        working-directory: site
+        run: node --test --test-name-pattern='install\.sh' test/routes.test.ts
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ci-macos-${{ runner.arch }}-debug
-          cache-on-failure: true
-      - name: Clippy (macOS ${{ runner.arch }})
+          shared-key: ci-macos-arm64-debug-v2
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Clippy (aarch64-apple-darwin)
         run: cargo clippy --locked -p velvet-brain -p velvet-mcp -p velvet-artwork --lib --bins --tests -- -D warnings
-      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, CLI, MCP, artwork)
-        run: |
-          set -euo pipefail
-          cargo test --locked -p velvet-brain --lib -- --test-threads=4
-          cargo test --locked -p velvet-brain --test cli --test lifecycle_cli_e2e -- --test-threads=4
-          cargo test --locked -p velvet-mcp -p velvet-artwork --lib --tests -- --test-threads=4
+      # One command, so Cargo compiles velvet-brain once. release.yml runs the same tests.
+      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, CLI, MCP, NEON artwork)
+        run: >-
+          cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-artwork
+          --lib --test cli --test lifecycle_cli_e2e --test 'mcp_*' -- --test-threads=4
 
   zig:
     name: Zig TV Engine (${{ inputs.tier || 'tier1' }})
@@ -563,50 +771,57 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [plan, contracts-and-web, rust, rust-macos, windows, zig, android]
-    if: ${{ always() && !cancelled() }}
+    needs:
+      - plan
+      - contracts-and-web
+      - rust-lint
+      - rust-linux
+      - rust-arm64-and-macos-check
+      - windows-installer
+      - windows-clippy
+      - windows-brain
+      - windows-crates
+      - rust-macos
+      - zig
+      - android
+    # Also runs when the workflow is cancelled: GitHub counts a skipped required check as passing.
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      RES_PLAN: ${{ needs.plan.result }}
-      NEED_CONTRACTS: ${{ needs.plan.outputs.run_contracts }}
-      NEED_RUST: ${{ needs.plan.outputs.run_rust }}
-      NEED_WINDOWS: ${{ needs.plan.outputs.run_windows }}
-      NEED_MACOS: ${{ needs.plan.outputs.run_macos }}
-      NEED_ZIG: ${{ needs.plan.outputs.run_zig }}
-      NEED_ANDROID: ${{ needs.plan.outputs.run_android }}
-      RES_CONTRACTS: ${{ needs.contracts-and-web.result }}
-      RES_RUST: ${{ needs.rust.result }}
-      RES_WINDOWS: ${{ needs.windows.result }}
-      RES_MACOS: ${{ needs.rust-macos.result }}
-      RES_ZIG: ${{ needs.zig.result }}
-      RES_ANDROID: ${{ needs.android.result }}
+      NEEDS: ${{ toJSON(needs) }}
     steps:
       - name: Verify every selected lane succeeded
         run: |
           set -euo pipefail
-          if [[ "$RES_PLAN" != "success" ]]; then
-            echo "::error::CI lane planner did not succeed ($RES_PLAN)"
-            exit 1
-          fi
-          check_lane() {
-            local name="$1" expected="$2" actual="$3"
-            echo "  $name: required=$expected actual=$actual"
-            if [[ "$expected" == "true" ]]; then
-              if [[ "$actual" != "success" ]]; then
-                echo "::error::Required CI lane '$name' did not succeed ($actual)"
-                exit 1
-              fi
-            else
-              if [[ "$actual" != "skipped" && "$actual" != "success" ]]; then
-                echo "::error::CI lane '$name' failed or was cancelled ($actual)"
-                exit 1
-              fi
+          failed=0
+          # Every job in `needs` must have succeeded, or been skipped by the plan.
+          while read -r job result; do
+            echo "  $job: $result"
+            if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+              echo "::error::CI job '$job' failed or was cancelled ($result)"
+              failed=1
+            fi
+          done < <(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$NEEDS")
+          # A job the plan selected must not have been skipped.
+          require() {
+            local job="$1" selected result
+            selected="$(jq -r --arg lane "$2" '.plan.outputs[$lane] // "missing"' <<<"$NEEDS")"
+            result="$(jq -r --arg job "$job" '.[$job].result // "missing"' <<<"$NEEDS")"
+            if [[ "$selected" != "false" && "$result" != "success" ]]; then
+              echo "::error::Required CI job '$job' did not succeed ($2=$selected result=$result)"
+              failed=1
             fi
           }
-          check_lane "contracts-and-web" "$NEED_CONTRACTS" "$RES_CONTRACTS"
-          check_lane "rust"              "$NEED_RUST"      "$RES_RUST"
-          check_lane "windows"           "$NEED_WINDOWS"   "$RES_WINDOWS"
-          check_lane "rust-macos"        "$NEED_MACOS"     "$RES_MACOS"
-          check_lane "zig"               "$NEED_ZIG"       "$RES_ZIG"
-          check_lane "android"           "$NEED_ANDROID"   "$RES_ANDROID"
+          require contracts-and-web          run_contracts
+          require rust-lint                  run_rust_lint
+          require rust-linux                 run_rust
+          require rust-arm64-and-macos-check run_macos_fast
+          require windows-installer          run_windows_installer
+          require windows-clippy             run_windows
+          require windows-brain              run_windows
+          require windows-crates             run_windows
+          require rust-macos                 run_macos
+          require zig                        run_zig
+          require android                    run_android
+          exit "$failed"

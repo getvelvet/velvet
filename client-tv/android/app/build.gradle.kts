@@ -102,6 +102,10 @@ android {
             val scratch = layout.buildDirectory.dir("tmp/unit-test-io").get().asFile
             it.doFirst { scratch.mkdirs() }
             it.systemProperty("java.io.tmpdir", scratch.absolutePath)
+            // Tests read these shared fixtures by path; undeclared, an edit would reuse old results.
+            it.inputs.files(fileTree(repoRoot.dir("testdata")) { include("**/*.json") })
+                .withPropertyName("sharedTestdata")
+                .withPathSensitivity(PathSensitivity.RELATIVE)
             // Fan Robolectric/JVM suites across half the available cores (2 forks on 4-vCPU CI),
             // but only when Robolectric's ~/.m2 jar cache is already warm: MavenArtifactFetcher
             // is not multi-process safe when multiple forks download the same SDK jar concurrently.

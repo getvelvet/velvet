@@ -149,22 +149,25 @@ run_cross_clippy() {
   installed="$(rustup target list --installed)"
   mkdir -p "$xcc"
   if command -v zig >/dev/null 2>&1; then
-    cat > "$xcc/win-cc" <<'WRAP'
+    # cc-rs also passes its own --target, in a form `zig cc` rejects; drop it.
+    local cc_target
+    for cc_target in win-cc:x86_64-windows-gnu mac-arm-cc:aarch64-macos-none; do
+      cat > "$xcc/${cc_target%%:*}" <<WRAP
 #!/bin/sh
 first=1
-for a in "$@"; do
-  if [ "$first" = 1 ]; then
+for a in "\$@"; do
+  if [ "\$first" = 1 ]; then
     set --
     first=0
   fi
-  case "$a" in
-    --target=x86_64-pc-windows-gnu) continue ;;
+  case "\$a" in
+    --target=*) continue ;;
   esac
-  set -- "$@" "$a"
+  set -- "\$@" "\$a"
 done
-exec zig cc -target x86_64-windows-gnu "$@"
+exec zig cc -target ${cc_target#*:} "\$@"
 WRAP
-    printf '#!/bin/sh\nexec zig cc -target aarch64-macos-none "$@"\n' > "$xcc/mac-arm-cc"
+    done
     printf '#!/bin/sh\nexec zig ar "$@"\n' > "$xcc/zig-ar"
     chmod +x "$xcc/win-cc" "$xcc/mac-arm-cc" "$xcc/zig-ar"
   fi

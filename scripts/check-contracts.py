@@ -979,12 +979,15 @@ def check_linux_abi_and_packaging_contract() -> None:
 
     # Release and Docker publish jobs must gate on verification and isolated signing jobs.
     rel_needs = set(jobs["release"].get("needs", []))
-    for req_need in ("verify", "brain", "sign-macos", "sign-windows", "apk"):
+    for req_need in ("verify", "verify-macos", "brain", "sign-macos", "sign-windows", "apk"):
         if req_need not in rel_needs:
             raise AssertionError(f"release job missing required dependency {req_need!r}")
     docker_pub_needs = set(jobs["docker-publish"].get("needs", []))
-    if "verify" not in docker_pub_needs:
-        raise AssertionError("docker-publish job missing required dependency 'verify'")
+    for req_need in ("verify", "verify-macos"):
+        if req_need not in docker_pub_needs:
+            raise AssertionError(f"docker-publish job missing required dependency {req_need!r}")
+    if "verify-macos" not in jobs["sign-macos"].get("needs", []):
+        raise AssertionError("sign-macos job missing required dependency 'verify-macos'")
     docker_pub_blob = json.dumps(jobs["docker-publish"])
     for tok in ("alias-policy", "promote_latest", "promote_minor"):
         if tok not in docker_pub_blob:

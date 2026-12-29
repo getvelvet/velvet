@@ -3304,7 +3304,7 @@ const EXHAUSTIVE_WALK_P95: Duration = Duration::from_millis(15);
 /// Release lens latency, gated (and reported) only under
 /// `VELVET_PERF_GATES` (`./scripts/verify.sh --perf`): representative pages
 /// against [`REPRESENTATIVE_P95`], budget-bound worst cases against
-/// [`BUDGET_BOUND_P95`]. Ungated runs still exercise every page.
+/// [`BUDGET_BOUND_P95`]. Ungated runs check every page once, not 40 times.
 #[tokio::test]
 async fn release_perf_pages_meet_their_named_p95_budgets() {
     let gates = std::env::var_os("VELVET_PERF_GATES").is_some();
@@ -3364,7 +3364,7 @@ async fn release_perf_pages_meet_their_named_p95_budgets() {
             params("domain=anime&tags_all=magic,school&airing_status=finished"),
         ),
     ];
-    let iterations = 40;
+    let iterations = if gates { 40 } else { 1 };
     let mut all = Vec::new();
     let mut gated: Vec<(String, Duration, Duration, bool)> = Vec::new();
     for (group, lenses) in [(true, &representative), (false, &worst_case)] {

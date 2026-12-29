@@ -423,7 +423,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-rust-debug
+          shared-key: ci-rust-debug-v2
           cache-on-failure: true
 
       - name: Workspace fmt, Clippy, and Rust tests
@@ -434,6 +434,36 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
+
+  # PRs run native macOS tests only for macOS-specific changes, so every release runs them
+  # before anything is signed or published. Same command as ci.yml's rust-macos.
+  verify-macos:
+    name: Verify Rust tests (macOS arm64)
+    needs: meta
+    if: needs.meta.outputs.run_full == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_NET_RETRY: "10"
+      VELVET_SKIP_PLUGINS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Native macOS tests
+        run: >-
+          cargo test --locked -p velvet-brain -p velvet-mcp -p velvet-artwork
+          --lib --test cli --test lifecycle_cli_e2e --test 'mcp_*' -- --test-threads=4
 
   brain:
     name: velvet-brain (${{ matrix.target }})
@@ -685,7 +715,7 @@ jobs:
   # Never compiles third-party build scripts; runs in the `release-signing` GitHub Environment.
   sign-macos:
     name: Sign & notarize (${{ matrix.target }})
-    needs: [meta, plugins, brain]
+    needs: [meta, verify-macos, plugins, brain]
     if: needs.meta.outputs.run_full == 'true'
     runs-on: ${{ matrix.runner }}
     environment: release-signing
@@ -1954,11 +1984,12 @@ jobs:
 
   docker-publish:
     name: Container image (ghcr.io, linux/amd64 + linux/arm64)
-    needs: [meta, verify, plugins, brain, docker-source, docker-smoke]
+    needs: [meta, verify, verify-macos, plugins, brain, docker-source, docker-smoke]
     if: >-
       always()
       && needs.meta.outputs.publish_image == 'true'
       && needs.verify.result == 'success'
+      && needs.verify-macos.result == 'success'
       && needs.plugins.result == 'success'
       && needs.brain.result == 'success'
       && needs.docker-smoke.result == 'success'
@@ -2074,13 +2105,14 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [meta, verify, plugins, brain, sign-macos, sign-windows, apk, docker-source, docker-smoke, docker-publish]
+    needs: [meta, verify, verify-macos, plugins, brain, sign-macos, sign-windows, apk, docker-source, docker-smoke, docker-publish]
     # docker-publish may only be skipped when this run was never meant to push an image;
     # a tag whose verification or multi-arch image fails gets no GitHub Release.
     if: >-
       always()
       && needs.meta.outputs.publish == 'true'
       && needs.verify.result == 'success'
+      && needs.verify-macos.result == 'success'
       && needs.plugins.result == 'success'
       && needs.brain.result == 'success'
       && needs.sign-macos.result == 'success'

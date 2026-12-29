@@ -62,7 +62,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-# Keep debug builds fast for artwork/compression codecs without reducing debuggability of Velvet's own crates.
+# Optimize the third-party crates that dominate debug test CPU: image/compression codecs,
+# the Turso engine, and Cranelift's code generator. Velvet's own crates stay at opt-level 0,
+# and debug assertions stay on. Optimizing the wasmtime crates too costs more compile time
+# than the tests get back. rust-cache does not hash this file, so bump the `-vN` cache keys
+# in .github/workflows/ when this list changes.
 [profile.dev.package.image]
 opt-level = 2
 [profile.dev.package.image-webp]
@@ -78,4 +82,14 @@ opt-level = 2
 [profile.dev.package.zune-core]
 opt-level = 2
 [profile.dev.package.zune-jpeg]
+opt-level = 2
+[profile.dev.package.turso_core]
+opt-level = 2
+[profile.dev.package.turso_parser]
+opt-level = 2
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+[profile.dev.package.regalloc2]
 opt-level = 2
