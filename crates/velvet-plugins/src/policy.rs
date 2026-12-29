@@ -477,6 +477,9 @@ pub(crate) fn redaction_needles(secrets: &SecretConfig) -> Vec<Vec<u8>> {
 
 pub(crate) const REDACTED: &[u8] = b"[redacted]";
 
+/// One credential snapshot: its [`redaction_needles`] and [`secret_values`].
+pub(crate) type SecretSpellings<'a> = (&'a [Vec<u8>], &'a [Vec<u8>]);
+
 /// How one configured secret can be spelled in a response.
 #[derive(Clone, Copy)]
 enum Spelling<'a> {
@@ -513,22 +516,25 @@ impl Spelling<'_> {
 /// overlap (of different secrets, or of one with itself) become a single
 /// replacement. Replacing one secret at a time would cut into the next one
 /// and leave the rest of it behind.
-fn redact(data: &[u8], needles: &[Vec<u8>], values: &[Vec<u8>]) -> Option<Vec<u8>> {
+///
+/// `sets` holds the `(needles, values)` of each credential snapshot to scrub.
+/// They need one pass for the same reason.
+fn redact(data: &[u8], sets: &[SecretSpellings]) -> Option<Vec<u8>> {
     // Without an escape character only the literal spellings can occur.
-    let values = match memchr::memchr2(b'%', b'\\', data) {
-        Some(_) => values,
-        None => &[],
-    };
+    let has_escape = memchr::memchr2(b'%', b'\\', data).is_some();
     // The next occurrence of each spelling that occurs, first start on top:
     // scratch space grows with the number of secrets, not of matches.
     let mut spellings = Vec::new();
     let mut upcoming = BinaryHeap::new();
-    let literal = needles
+    let literal = sets
         .iter()
+        .flat_map(|(needles, _)| *needles)
         .filter(|n| !n.is_empty())
         .map(|n| Spelling::Literal(n));
-    let escaped = values
+    let escaped = sets
         .iter()
+        .filter(|_| has_escape)
+        .flat_map(|(_, values)| *values)
         .filter(|v| !v.is_empty())
         .map(|v| Spelling::Escaped(v));
     for spelling in literal.chain(escaped) {
@@ -566,13 +572,18 @@ fn redact(data: &[u8], needles: &[Vec<u8>], values: &[Vec<u8>]) -> Option<Vec<u8
 /// case (no secret echoed) costs one SIMD substring scan per needle and no
 /// allocation.
 pub(crate) fn redact_owned(data: Vec<u8>, needles: &[Vec<u8>], values: &[Vec<u8>]) -> Vec<u8> {
-    redact(&data, needles, values).unwrap_or(data)
+    redact(&data, &[(needles, values)]).unwrap_or(data)
 }
 
 /// [`redact_owned`] for strings: returns the input `String` itself (no copy)
 /// when nothing matched.
 pub(crate) fn redact_string(s: String, needles: &[Vec<u8>], values: &[Vec<u8>]) -> String {
-    match redact(s.as_bytes(), needles, values).map(String::from_utf8) {
+    redact_string_sets(s, &[(needles, values)])
+}
+
+/// [`redact_string`] for the secrets of several credential snapshots at once.
+pub(crate) fn redact_string_sets(s: String, sets: &[SecretSpellings]) -> String {
+    match redact(s.as_bytes(), sets).map(String::from_utf8) {
         None => s,
         Some(Ok(redacted)) => redacted,
         Some(Err(e)) => String::from_utf8_lossy(e.as_bytes()).into_owned(),

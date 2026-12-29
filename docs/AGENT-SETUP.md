@@ -49,7 +49,7 @@ Release assets (stable names, so `releases/latest/download/<asset>` always works
 
 Each Unix tarball contains `velvet-brain`, a `velvet` symlink, `plugins/*.component.wasm`,
 `velvet.example.toml`, `README.md`, `LICENSE` (AGPL-3.0-only), `LICENSE-MIT` (`velvet-proto` + `wit/`),
-`THIRD_PARTY_NOTICES.md`, `GOOSE-LICENSE`, `VERSION`, and its own `SHA256SUMS.txt`. The Windows zip
+`THIRD_PARTY_NOTICES.md`, `VERSION`, and its own `SHA256SUMS.txt`. The Windows zip
 contains `velvet-brain.exe`, `velvet-brainw.exe`, and the same plugins and notices (with no symlink).
 
 Container image: `ghcr.io/getvelvet/velvet-brain:<version>` / `:latest`, `linux/amd64` + `linux/arm64`.

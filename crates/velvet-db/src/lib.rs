@@ -473,8 +473,11 @@ impl VelvetDb {
             })?;
         }
         // A database from a newer Velvet is refused before the engine can touch
-        // it. The check after connecting stays, for whatever this cannot read.
-        if let Some(stamp) = stamp::user_version(path) {
+        // it. The check after connecting stays, for whatever this cannot read
+        // and for a database this process already has open.
+        let mut open_databases = stamp::open_databases().await;
+        let shared = open_databases.get(path).await?;
+        if let Some(stamp) = open_databases.user_version(path) {
             check_schema_epoch(stamp, Some(path))?;
         }
         let filename = path.to_string_lossy();
@@ -482,10 +485,14 @@ impl VelvetDb {
             .map(|m| m.len() > 0)
             .unwrap_or(false);
         let file_before = works::search::file_id(&filename);
-        let mut db = Builder::new_local(&filename)
-            .build()
-            .await
-            .with_context(|| format!("failed to open Turso database {}", path.display()))?;
+        let is_shared = shared.is_some();
+        let mut db =
+            match shared {
+                Some(db) => db,
+                None => Arc::new(Builder::new_local(&filename).build().await.with_context(
+                    || format!("failed to open Turso database {}", path.display()),
+                )?),
+            };
         let mut conn = db
             .connect()
             .context("failed to connect to Turso database")?;
@@ -502,20 +509,34 @@ impl VelvetDb {
             // are quiescent and readable on every OS (including Windows).
             drop(conn);
             drop(db);
+            // Copying closes descriptors too (see `stamp`). Only a failed
+            // migration can leave an old database open here.
+            anyhow::ensure!(
+                !open_databases.contains(path),
+                "database {} needs a migration but is still open in this process",
+                path.display()
+            );
             snapshot_before_migration(path, stored_epoch)?;
-            db = Builder::new_local(&filename)
-                .build()
-                .await
-                .with_context(|| format!("failed to reopen Turso database {}", path.display()))?;
+            db = Arc::new(
+                Builder::new_local(&filename)
+                    .build()
+                    .await
+                    .with_context(|| {
+                        format!("failed to reopen Turso database {}", path.display())
+                    })?,
+            );
             conn = db
                 .connect()
                 .context("failed to reconnect to Turso database")?;
             configure_conn(&conn).await?;
             conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
         }
+        if !is_shared {
+            open_databases.insert(path, &db)?;
+        }
 
         let file_id = file_before.filter(|&id| works::search::file_id(&filename) == Some(id));
-        let bulk_db = is_file_backed.then(|| Arc::new(db));
+        let bulk_db = is_file_backed.then_some(db);
         let this = Self {
             conn: Arc::new(Mutex::new(conn)),
             bulk_db,
@@ -527,6 +548,7 @@ impl VelvetDb {
             }),
         };
         this.migrate().await?;
+        drop(open_databases);
         this.load_caches().await?;
         this.reconcile_works().await?;
         // Connect the bulk writer only after migrations so it never caches a
@@ -8825,7 +8847,10 @@ mod tests {
         };
         let refused = async || {
             let before = dir_state(&dir);
-            assert_eq!(stamp::user_version(&path), Some(newer));
+            assert_eq!(
+                stamp::open_databases().await.user_version(&path),
+                Some(newer)
+            );
             let err = VelvetDb::open(&path).await.err().expect("must refuse");
             assert!(err.to_string().contains("is newer than"), "{err}");
             assert!(dir_state(&dir) == before, "a refused open changed a file");
@@ -8864,9 +8889,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("velvet.db");
         let wal = append_os_suffix(&path, "-wal");
-        assert_eq!(stamp::user_version(&path), None);
+        assert_eq!(stamp::open_databases().await.user_version(&path), None);
         std::fs::write(&path, b"not a database").unwrap();
-        assert_eq!(stamp::user_version(&path), None);
+        assert_eq!(stamp::open_databases().await.user_version(&path), None);
         std::fs::remove_file(&path).unwrap();
 
         let engine = async || {
@@ -8882,7 +8907,10 @@ mod tests {
         drop(VelvetDb::open(&path).await.unwrap());
         let migrated = engine().await;
         assert_eq!(migrated >> 16, SCHEMA_EPOCH);
-        assert_eq!(stamp::user_version(&path), Some(migrated));
+        assert_eq!(
+            stamp::open_databases().await.user_version(&path),
+            Some(migrated)
+        );
 
         let raw = Builder::new_local(path.to_str().unwrap())
             .build()
@@ -8893,14 +8921,17 @@ mod tests {
         drop(conn);
         drop(raw);
         assert_eq!(engine().await, -5);
-        assert_eq!(stamp::user_version(&path), Some(-5));
+        assert_eq!(stamp::open_databases().await.user_version(&path), Some(-5));
 
         // Damage the last frame: both fall back to the commit before it.
         let mut bytes = std::fs::read(&wal).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
         std::fs::write(&wal, &bytes).unwrap();
-        assert_eq!(stamp::user_version(&path), Some(migrated));
+        assert_eq!(
+            stamp::open_databases().await.user_version(&path),
+            Some(migrated)
+        );
         assert_eq!(engine().await, migrated);
 
         let _ = std::fs::remove_dir_all(&dir);

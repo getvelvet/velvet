@@ -85,6 +85,11 @@ class TestGenerateManifests(unittest.TestCase):
             self.assertIn('bin.install "velvet-brain"', formula)
             self.assertIn('bin.install_symlink bin/"velvet-brain" => "velvet"', formula)
             self.assertIn('(pkgshare/"plugins").install Dir["plugins/*.component.wasm"]', formula)
+            self.assertIn(
+                'pkgshare.install "velvet.example.toml", "LICENSE", "LICENSE-MIT",\n'
+                '                     "THIRD_PARTY_NOTICES.md"\n',
+                formula,
+            )
             self.assertIn('(var/"velvet/plugins").mkpath', formula)
             self.assertIn("service do", formula)
             self.assertIn('VELVET_PLUGINS_DIR:  var/"velvet/plugins"', formula)

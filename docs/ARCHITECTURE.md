@@ -8,7 +8,7 @@ The TV stays thin: it renders a 60 fps OpenGL ES 3.0+ UI and hands direct CDN UR
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  Always-On Brain Host (Linux / macOS / Windows) — velvet-brain (:7420)     │
 │  ┌──────────────┐ ┌─────────────────────────┐ ┌─────────────────────────┐  │
-│  │  Turso DB    │ │ Wasmtime 51 WIT Sandbox │ │ Goose C-Emitted Kernel  │  │
+│  │  Turso DB    │ │ Wasmtime 51 WIT Sandbox │ │ Goose v2 Rust Kernel    │  │
 │  │ (velvet-db)  │ │ 3 Core MoonBit Plugins  │ │   (velvet-ranker)       │  │
 │  │ Watch state, │ │ tmdb · trakt · anilist  │ │ Zero-alloc release title│  │
 │  │ warm rails,  │ │ + optional MIT          │ │ parser + device optical │  │
@@ -55,7 +55,7 @@ These are the design targets Velvet is engineered around (reference presets targ
 | `crates/velvet-proto` | Canonical wire structs (`HomeSnapshot`, `MediaItem`, `StreamResolveRequest`, `WatchProgress`, `DeviceProfile`, `RemoteEvent`, `PairingInfo`, discovery & series payloads) |
 | `crates/velvet-db` | Embedded async **Turso DB** (`turso` 0.8) storing watch progress, warm catalog items, artwork palettes, device profiles, and pairing tokens |
 | `crates/velvet-artwork` | Pre-sized artwork cache (JPEG q84 for `poster`, `landscape`, `backdrop`; lossless WebP for `clearlogo`) and adaptive focus RGB extraction |
-| `crates/velvet-ranker` | **Goose** release parser + optical/HDR/codec ranker compiled to zero-allocation C and linked via `cc` |
+| `crates/velvet-ranker` | Zero-allocation Rust release parser + optical/HDR/codec ranker (**Goose v2**) |
 | `crates/velvet-plugins` | **Wasmtime 51** Component Model host with capability-gated HTTP, `auth-slot` injection, SSRF guards, and epoch preemption, plus the host-side client for user-configured Stremio addons |
 | `crates/velvet-brain` | Axum HTTP/WebSocket control plane, background catalog warming, trailer resolver, remote hub, static `/remote` server, and setup CLI |
 | `crates/velvet-mcp` | Local stdio and opt-in Streamable HTTP MCP server exposing typed diagnostics, device auth, catalog search, stream resolve, and playback tools (`velvet-brain mcp`) |

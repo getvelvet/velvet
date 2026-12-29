@@ -56,12 +56,12 @@ Your contribution ships under the license of the code it touches: [`AGPL-3.0-onl
 
 ## Repository Map
 
-The codebase spans a few languages, **but you only need the toolchain for the layer you're editing.** You don't need the Android NDK to fix a brain endpoint, and you don't need MoonBit or Goose to tweak the TV UI.
+The codebase spans a few languages, **but you only need the toolchain for the layer you're editing.** You don't need the Android NDK to fix a brain endpoint, and you don't need MoonBit to tweak the TV UI.
 
 | Path | Stack | What it owns |
 | :--- | :--- | :--- |
 | `crates/velvet-proto` | Rust (MIT) | Canonical HTTP/WS wire structs, device profiles, and network helpers |
-| `crates/velvet-ranker` | Rust + C (Goose) | Zero-allocation release title parser and optical/HDR/codec stream scorer |
+| `crates/velvet-ranker` | Rust | Zero-allocation release title parser and optical/HDR/codec stream scorer |
 | `crates/velvet-db` | Rust (Turso 0.8) | Embedded async database for watch progress, warm rails, palettes, devices, and tokens |
 | `crates/velvet-artwork` | Rust | Pre-sized artwork cache (JPEG q84 opaque + WebP clearlogo) and adaptive focus RGB extraction |
 | `crates/velvet-plugins` | Rust (Wasmtime 51) | Component Model plugin host, capability-gated HTTP, `auth-slot` injection, SSRF guards |
@@ -83,9 +83,8 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 
 - **Rust workspace (`crates/`):**
   - [`rust-toolchain.toml`](../rust-toolchain.toml) pins Rust `1.99` with Clippy and rustfmt, matching CI. The workspace MSRV is Rust `>= 1.97` (edition 2024, Wasmtime 51).
-  - A host C compiler (`cc`) for compiling `crates/velvet-ranker`.
+  - A host C compiler (`cc`), which the `ring` TLS dependency needs. Velvet's own crates are pure Rust.
   - For `./scripts/verify.sh --cross`, install the Rust targets you want to check with `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin`. Windows GNU builds use `windres` for Turso’s version resource. The verifier also accepts `x86_64-w64-mingw32-windres`, `llvm-windres` or the LLVM tools from an installed Android NDK.
-  - **Goose is NOT required** unless you are editing [`crates/velvet-ranker/goose/ranker.goose`](../crates/velvet-ranker/goose/ranker.goose). The emitted C kernel ([`crates/velvet-ranker/generated/ranker_goose.c`](../crates/velvet-ranker/generated/ranker_goose.c)) is checked in and compiled directly by `cc`. See [`crates/velvet-ranker/goose/BUILD.md`](../crates/velvet-ranker/goose/BUILD.md) for regeneration steps.
 - **TV UI engine (`client-tv/engine`):**
   - Zig `0.17.1`.
   - On Linux, `libegl-dev` and `libgles-dev` (or distro equivalents) are only needed for `zig build` and the headless `velvet-sim` simulator (`zig build test` is GL-free).

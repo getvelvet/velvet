@@ -269,7 +269,7 @@ def render_homebrew_formula(sv: SemVer, sums: dict[str, str], repo: str) -> str:
         '    bin.install_symlink bin/"velvet-brain" => "velvet"\n'
         '    (pkgshare/"plugins").install Dir["plugins/*.component.wasm"]\n'
         '    pkgshare.install "velvet.example.toml", "LICENSE", "LICENSE-MIT",\n'
-        '                     "THIRD_PARTY_NOTICES.md", "GOOSE-LICENSE"\n'
+        '                     "THIRD_PARTY_NOTICES.md"\n'
         "  end\n"
         "\n"
         "  def post_install\n"

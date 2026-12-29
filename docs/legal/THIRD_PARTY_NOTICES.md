@@ -7,10 +7,9 @@ Velvet's own code ships under two licenses:
 
 Neither license grants rights to the Velvet name, the Notched Swatch mark, or other brand assets; see [TRADEMARK.md](TRADEMARK.md).
 
-This repository vendors or bundles the following third-party source libraries, generated runtime code, and font assets, each governed by its respective license. All of them are compatible with distributing Velvet under `AGPL-3.0-only` (and with the MIT-licensed protocol crate, which uses none of them):
+This repository vendors or bundles the following third-party source libraries and font assets, each governed by its respective license. All of them are compatible with distributing Velvet under `AGPL-3.0-only` (and with the MIT-licensed protocol crate, which uses none of them):
 
 - **Kiln** (MIT), **Clay** (zlib/libpng, bundled via Kiln), and **`stb_truetype`** (MIT or Unlicense) are permissive and GPL-compatible.
-- **Goose runtime** (Apache-2.0) can be combined into GPLv3-family works, including AGPLv3; its full license text stays with the generated code in [`GOOSE-LICENSE`](../../crates/velvet-ranker/generated/GOOSE-LICENSE).
 - **Fraunces, Plus Jakarta Sans, JetBrains Mono, and Noto Sans** (SIL OFL 1.1) may be bundled with software under any license, as long as the fonts aren't sold on their own.
 
 ## Summary
@@ -20,7 +19,6 @@ This repository vendors or bundles the following third-party source libraries, g
 | Kiln | `v1.0.0-rc.1` (`50b3a05`) | [`client-tv/engine/build.zig.zon`](../../client-tv/engine/build.zig.zon) (`0xBreadguy/kiln`) | MIT | TV engine micro-engine (`kiln`, `kiln-core`) across Android TV, simulator, and webOS Wasm32 |
 | Clay | `0.14` | Provided via Kiln `v1.0.0-rc.1` (`deps/clay.h`) | zlib/libpng | Shipped in TV engine & simulator |
 | `stb_truetype` | `1.28` | Provided via Kiln `v1.0.0-rc.1` (`deps/stb_truetype.h`) | MIT or Public Domain (Unlicense) | Host-only simulator synthetic Clearlogo tool (excluded from Android `.so`) |
-| Goose Runtime / Compiler | Runtime `ce832afee04f` / Compiler `96bc6e2` | [`crates/velvet-ranker/generated/ranker_goose.c`](../../crates/velvet-ranker/generated/ranker_goose.c) | Apache-2.0 | Compiled into `velvet-ranker` |
 | Fraunces | `1.000` (`SOFT=100`, `opsz=72`) | `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`, `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2`, `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2` | SIL OFL 1.1 | Brand display, wordmark, and editorial titles across TV engine, webOS, Web Remote, and `getvelvet.tv` |
 | Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/web-shell/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
 | JetBrains Mono | `2.304` | `client-tv/engine/assets/JetBrainsMono-Medium.ttf`, `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`, `client-tv/web-shell/fonts/jetbrains-mono-medium.woff2`, `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | SIL OFL 1.1 | Tabular clocks, timecodes, pair codes, and technical copy |
@@ -28,7 +26,7 @@ This repository vendors or bundles the following third-party source libraries, g
 
 ---
 
-## Vendored Libraries & Generated Code
+## Vendored Libraries
 
 ### Kiln v1.0.0-rc.1 (`50b3a05`)
 
@@ -50,13 +48,6 @@ This repository vendors or bundles the following third-party source libraries, g
 - **Copyright:** `Copyright (c) 2017 Sean Barrett` (authored 2009–2021 by Sean Barrett / RAD Game Tools)
 - **License:** Dual-licensed under the MIT License or Public Domain (Unlicense) (full text embedded at the bottom of Kiln's `deps/stb_truetype.h`)
 - **Usage:** Host-only simulator synthetic Clearlogo rasterizer in `velvet-sim` (compiled from Kiln's `deps/stb_truetype_impl.c`) and Kiln's host-only `kiln-bake-atlas` build tool; excluded from Android `.so` builds.
-
-### Goose Runtime (`ce832afee04f`) & Compiler (`96bc6e2`)
-
-- **Upstream:** `aardappel/goose`
-- **Files:** [`crates/velvet-ranker/generated/ranker_goose.c`](../../crates/velvet-ranker/generated/ranker_goose.c), [`crates/velvet-ranker/generated/GOOSE-LICENSE`](../../crates/velvet-ranker/generated/GOOSE-LICENSE)
-- **License:** Apache License, Version 2.0 (full license text in [`crates/velvet-ranker/generated/GOOSE-LICENSE`](../../crates/velvet-ranker/generated/GOOSE-LICENSE))
-- **Usage:** Pre-emitted C kernel and embedded Goose runtime headers compiled via `cc` into `crates/velvet-ranker`.
 
 ---
 
@@ -113,7 +104,7 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 
 ## Additional Notes
 
-- **TV & release packaging:** `velvet-tv.apk` bundles `LICENSE` (AGPL-3.0-only), `LICENSE-MIT`, and `THIRD_PARTY_NOTICES.md` under `assets/licenses/`, and `velvet-webos.ipk` and `velvet-tizen-unsigned.wgt` bundle the same three files inside the application root. Release tarballs and the container image (`/usr/share/velvet/`) carry the same files plus `GOOSE-LICENSE`.
+- **TV & release packaging:** `velvet-tv.apk` bundles `LICENSE` (AGPL-3.0-only), `LICENSE-MIT`, and `THIRD_PARTY_NOTICES.md` under `assets/licenses/`, and `velvet-webos.ipk` and `velvet-tizen-unsigned.wgt` bundle the same three files inside the application root. Release tarballs and the container image (`/usr/share/velvet/`) carry the same files.
 - **Container runtime packages:** The official `ghcr.io/getvelvet/velvet-brain` image (`debian:bookworm-slim`) installs stock Debian packages (`ca-certificates`, `curl`, `ffmpeg`, `tini`). `velvet-brain` invokes `ffmpeg` only as a separate subprocess (never linked) for Watch Here remuxing; Debian's `ffmpeg` and its runtime libraries are distributed under their upstream LGPL/GPL/permissive licenses with per-package notices at `/usr/share/doc/*/copyright` inside the image and corresponding source packages published in the Debian Bookworm archive.
 - **Navigation sound effects:** The bundled WAV files in `client-tv/android/app/src/main/res/raw/nav_*.wav` and `client-tv/web-shell/audio/nav_*.wav` are procedurally synthesized in-repo by [`scripts/generate-nav-sounds.py`](../../scripts/generate-nav-sounds.py) and contain no third-party audio samples.
 - **Package-managed dependencies:** All redistributed Rust, Android/Kotlin, and MoonBit runtime dependencies—together with their crate-specific notices and full license texts—are inventoried in [Package-Managed Dependencies](#package-managed-dependencies) below and kept in sync with [`Cargo.lock`](../../Cargo.lock), [`client-tv/android/app/build.gradle.kts`](../../client-tv/android/app/build.gradle.kts), and [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) via `scripts/update-third-party-notices.py --check`.

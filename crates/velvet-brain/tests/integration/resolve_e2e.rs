@@ -2,7 +2,7 @@
 //!   POST /api/v1/streams/resolve
 //!     -> compiled MoonBit Wasm scraper via deterministic mock transport
 //!     -> compiled MoonBit Wasm debrid cache check
-//!     -> Goose C ranker (`velvet-ranker`) optical-SPDIF scoring + `auto_play` selection
+//!     -> Goose v2 ranker (`velvet-ranker`) optical-SPDIF scoring + `auto_play` selection
 //!   POST /api/v1/streams/play
 //!     -> real compiled MoonBit Wasm debrid resolution -> playable CDN URL
 //!

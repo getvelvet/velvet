@@ -5456,15 +5456,22 @@ fn scrub_raw(raw: &mut wit_types::RawStream, secrets: &[&Arc<HostContext>]) {
 
 /// Stream text a client sees (title, filename) without any spelling of a
 /// secret configured in `secrets` (literal, form-encoded, escaped).
+///
+/// One pass over all of them: while a credential rotates, the old and the new
+/// one can overlap in the text, and scrubbing the first would cut the second
+/// short and leave the rest of it behind.
 fn scrub_visible(text: String, secrets: &[&Arc<HostContext>]) -> String {
     let mut seen: Vec<&Arc<HostContext>> = Vec::new();
-    secrets.iter().fold(text, |text, ctx| {
-        if seen.iter().any(|s| Arc::ptr_eq(s, ctx)) {
-            return text;
+    for ctx in secrets {
+        if !seen.iter().any(|s| Arc::ptr_eq(s, ctx)) {
+            seen.push(ctx);
         }
-        seen.push(ctx);
-        policy::redact_string(text, &ctx.redactions, &ctx.secret_values)
-    })
+    }
+    let sets: Vec<policy::SecretSpellings> = seen
+        .iter()
+        .map(|ctx| (&ctx.redactions[..], &ctx.secret_values[..]))
+        .collect();
+    policy::redact_string_sets(text, &sets)
 }
 
 /// A lowercase BTIH: 40 hex characters, or 32 base32 characters.
@@ -5810,6 +5817,60 @@ fn fnv1a(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// During a rotation the request, addon and current snapshots each know
+    /// one credential. Where two overlap, scrubbing one snapshot at a time
+    /// left the tail of the second in the text.
+    #[test]
+    fn overlapping_secrets_of_different_snapshots_leave_no_fragment() {
+        let snapshot = |key: &str| {
+            let secrets = SecretConfig {
+                realdebrid_api_key: Some(key.into()),
+                ..Default::default()
+            };
+            let redactions = policy::redaction_needles(&secrets);
+            let secret_values = policy::secret_values(&secrets);
+            Arc::new(HostContext {
+                secret_matcher: Arc::new(policy::SecretMatcher::new(&redactions, &secret_values)),
+                redactions,
+                secret_values,
+                secrets,
+                transport: Arc::new(ReqwestTransport::new().unwrap()),
+                generation: 1,
+                account_generation: 1,
+            })
+        };
+        let old = snapshot("OldKey-1234-Shared");
+        let addon = snapshot("Shared-Middle-Link");
+        let new = snapshot("Link-5678-NewKey");
+        for text in [
+            "x OldKey-1234-Shared-Middle-Link-5678-NewKey y",
+            "x OldKey%2D1234-Shared-Middle-Link-5678%2DNewKey y",
+            r"x \u004fldKey-1234-Shared%2dMiddle-Link-5678-NewKe\u0079 y",
+        ] {
+            for order in [
+                [&old, &addon, &new],
+                [&old, &new, &addon],
+                [&addon, &old, &new],
+                [&addon, &new, &old],
+                [&new, &old, &addon],
+                [&new, &addon, &old],
+            ] {
+                assert_eq!(
+                    scrub_visible(text.into(), &order),
+                    "x [redacted] y",
+                    "{text}"
+                );
+            }
+        }
+        // Repeating a snapshot changes nothing, and neither does clean text.
+        let twice = scrub_visible("OldKey-1234-Shared!".into(), &[&old, &old]);
+        assert_eq!(twice, "[redacted]!");
+        assert_eq!(
+            scrub_visible("a 100% clean".into(), &[&old, &new]),
+            "a 100% clean"
+        );
+    }
 
     /// A resolve's window starts once it holds a call slot: queueing behind
     /// busy guests never eats into the time its cleanup needs, and a slot

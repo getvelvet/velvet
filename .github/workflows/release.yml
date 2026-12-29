@@ -669,7 +669,7 @@ jobs:
           chmod 0755 "$stage/velvet-brain"
           ln -s velvet-brain "$stage/velvet"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
-          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
+          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md "$stage/"
           printf '%s\n' "$VERSION" > "$stage/VERSION"
           (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
             | while read -r f; do sha256sum "$f"; done > ../SHA256SUMS.tmp)
@@ -1190,7 +1190,7 @@ jobs:
           codesign --verify --strict "$stage/velvet-brain"
           ln -s velvet-brain "$stage/velvet"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
-          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
+          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md "$stage/"
           printf '%s\n' "$VERSION" > "$stage/VERSION"
           (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
             | while read -r f; do shasum -a 256 "$f"; done > ../SHA256SUMS.tmp)
@@ -1560,7 +1560,7 @@ jobs:
           cp "dist/unsigned/velvet-brain.exe" "$stage/velvet-brain.exe"
           cp "dist/unsigned/velvet-brainw.exe" "$stage/velvet-brainw.exe"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
-          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
+          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md "$stage/"
           printf '%s\n' "$VERSION" > "$stage/VERSION"
           (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
             | while read -r f; do sha256sum "$f"; done > ../SHA256SUMS.tmp)
@@ -1715,7 +1715,7 @@ jobs:
           chmod 0755 "$stage/velvet-brain"
           ln -s velvet-brain "$stage/velvet"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
-          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
+          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md "$stage/"
           printf '%s\n' "$VERSION" > "$stage/VERSION"
           tar -C dist/pkg -czf "dist/musl/$name.tar.gz" "$name"
 
@@ -2135,7 +2135,7 @@ jobs:
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/plugins/$p.component.wasm" \
               || { echo "::error::$SMOKE_IMAGE is missing plugin $p.component.wasm"; exit 1; }
           done
-          for f in LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md GOOSE-LICENSE; do
+          for f in LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md; do
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/$f" \
               || { echo "::error::$SMOKE_IMAGE is missing /usr/share/velvet/$f"; exit 1; }
           done
@@ -2228,7 +2228,7 @@ jobs:
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/plugins/$p.component.wasm" \
               || { echo "::error::$SMOKE_IMAGE is missing plugin $p.component.wasm"; exit 1; }
           done
-          for f in LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md GOOSE-LICENSE; do
+          for f in LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md; do
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/$f" \
               || { echo "::error::$SMOKE_IMAGE is missing /usr/share/velvet/$f"; exit 1; }
           done

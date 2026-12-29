@@ -26,3 +26,6 @@ velvet-proto = { path = "../velvet-proto" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

@@ -11,7 +11,7 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 | `crates/velvet-brain` | Headless Rust server (`axum`, LAN/mDNS discovery, playback proxy & LAN ignition, local libraries, Jellyfin/Plex/WebDAV adapters, Watch Here playback, web remote host, CLI) |
 | `crates/velvet-db` | Embedded Turso (`turso`) database, watch history, pins, and schema migrations |
 | `crates/velvet-plugins` | Wasmtime WASI Preview 2 / Component Model plugin host |
-| `crates/velvet-ranker` | Goose-compiled stream ranker (C11 via `cc`) |
+| `crates/velvet-ranker` | Pure-Rust release parser and stream ranker (Goose v2) |
 | `crates/velvet-artwork`, `crates/velvet-mcp` | Artwork cache/encoding (`VET2`/`ETC2`) and MCP server |
 | `crates/velvet-proto`, `wit/` | Wire types and WIT v2 plugin interface contracts (**MIT-licensed**) |
 | `plugins/` | Built-in MoonBit Wasm catalog/metadata plugins (TMDb, Trakt, AniList); optional scraper/debrid plugins live in the separate MIT-licensed [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) repo |
@@ -33,7 +33,7 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 - **License boundary:** Core repository code is `AGPL-3.0-only` ([LICENSE](LICENSE)); `crates/velvet-proto` and `wit/` are `MIT` ([docs/legal/LICENSE-MIT](docs/legal/LICENSE-MIT)). Do not pull AGPL code into MIT crates or components (or into the separate MIT-licensed `getvelvet/provider-pack` companion repo).
 - **Zero-GMS Android:** `client-tv/android` must never add Google Play Services or Firebase dependencies; it targets Fire TV and de-Googled Android TV as first-class devices.
 - **Native OS parity:** `velvet-brain` ships natively on Linux, macOS (`aarch64`/`x86_64`), and Windows (`x86_64-pc-windows-msvc`). Keep local library filesystem safety, service integration (`systemd` / `launchd` / Task Scheduler), and file-permission handling cross-platform.
-- **Cross-layer contracts & pins:** Any change to Kotlin/Zig JNI bindings, shared wire enums, Goose ranker sources, discovery catalogs, web-remote font budgets, or toolchain pins (`RUST_VERSION`, `ZIG_VERSION`, MoonBit, `wasm-tools`, `wit-bindgen`, Android NDK in [.github/workflows/ci.yml](.github/workflows/ci.yml)) must pass `python3 scripts/check-contracts.py`.
+- **Cross-layer contracts & pins:** Any change to Kotlin/Zig JNI bindings, shared wire enums, release packaging files, discovery catalogs, web-remote font budgets, or toolchain pins (`RUST_VERSION`, `ZIG_VERSION`, MoonBit, `wasm-tools`, `wit-bindgen`, Android NDK in [.github/workflows/ci.yml](.github/workflows/ci.yml)) must pass `python3 scripts/check-contracts.py`.
 - **Brand & TV aesthetic:** Follow the Velvet v3 **Nap × Oxblood** visual language (`#0A0908` Mineral Obsidian ground, `#131110` Espresso / `#1C1917` Basalt surfaces, 5-dye OKLCH Swatch Book anchored in `#5C1420` Velvet Oxblood for tactile felt surfaces, `#E9DABB` Quiet Champagne reserved strictly for subtle lamplight highlights — every focus ring, selection highlight, ambient lamp bloom, bevel sheen, and all linear progress/scrub filaments including card pills, detail watched bars, trailer/OSD scrub, start-time tracks, and countdowns, never solid surface fills; `#F2EFEA` Warm Ivory reserved for text ink, scrub thumbs/watched checks, and quiet resting hairlines; `Fraunces` Soft SemiBold (`SOFT=100`, `opsz=72`) for the lowercase `velvet` lockup, display headlines & editorial titles, `Plus Jakarta Sans` for UI & body copy, `JetBrains Mono` for telemetry & CLI; zero neon or retired iris hexes). See [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md).
 - **Repo hygiene:** Never commit local scratch directories, personal home paths, personal hostnames, secrets, signing material, or database files; `bash scripts/check-hygiene.sh` checks for tracked secret/database/signing filenames and hardcoded `/home/...` / `/Users/...` personal home paths.
 
@@ -56,7 +56,7 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 | TV interaction | Build with `(cd client-tv/engine && zig build)`, then run `client-tv/engine/zig-out/bin/velvet-sim --mcp` over stdio (or `--ndjson`) for scripted input and snapshots. |
 | D-pad regressions | Inspect [recorded journeys](client-tv/engine/src/dpad_journeys.json) and replay them with `(cd client-tv/engine && zig build test)`. |
 | Physical TVs | Read [hardware verification](docs/HARDWARE-VERIFICATION.md) before using `python3 scripts/tv-qa-matrix.py --help`. The matrix defaults to read-only. |
-| Platform-specific Rust | `./scripts/verify.sh --cross` runs Clippy for installed rustup targets `x86_64-pc-windows-gnu` and `aarch64-apple-darwin`; it requires `zig` on `PATH` to cross-compile the C code in `turso` and `velvet-ranker`. CI runs native Windows MSVC tests; native macOS tests run only in `release.yml` and on your own Mac (see below). |
+| Platform-specific Rust | `./scripts/verify.sh --cross` runs Clippy for installed rustup targets `x86_64-pc-windows-gnu` and `aarch64-apple-darwin`; it requires `zig` on `PATH` to cross-compile the C and assembly in `ring`. CI runs native Windows MSVC tests; native macOS tests run only in `release.yml` and on your own Mac (see below). |
 
 ### Local checks
 

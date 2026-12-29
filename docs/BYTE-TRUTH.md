@@ -28,7 +28,7 @@ model, which closes the loop.
 | OpenSubtitles hash | `crates/velvet-brain/src/preflight/oshash.rs` |
 | Debrid budget pool | `crates/velvet-brain/src/preflight/budget.rs` |
 | Cache oracle, shared play resolves | `crates/velvet-brain/src/preflight/oracle.rs` |
-| Goose v2 kernel | `crates/velvet-ranker/goose/ranker.goose`, `goose/kernel.c`, `src/v2.rs` |
+| Goose v2 kernel (pure Rust) | `crates/velvet-ranker/src/parser.rs`, `src/v2.rs`, `src/v2/score.rs`, `src/v2/audio.rs` |
 | Pre-rank signals | `BrainState::rank_with_goose_v2` in `crates/velvet-brain/src/lib.rs` |
 | Play hooks, outcome endpoint | `crates/velvet-brain/src/http.rs` |
 | Hash-matched subtitles | `crates/velvet-brain/src/subtitles.rs` |

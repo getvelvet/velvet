@@ -239,7 +239,7 @@ COPY --from=brain /out/velvet-brain /usr/local/bin/velvet-brain
 COPY --chmod=0644 --from=plugins /out/ /usr/share/velvet/plugins/
 COPY web-remote/ /usr/share/velvet/web-remote/
 COPY docs/velvet.example.toml /usr/share/velvet/velvet.example.toml
-COPY LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE /usr/share/velvet/
+COPY LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md /usr/share/velvet/
 RUN ln -s velvet-brain /usr/local/bin/velvet \
  && find /usr/share/velvet/web-remote -type f -name '*.test.*' -delete
 

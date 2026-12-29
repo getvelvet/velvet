@@ -1710,6 +1710,9 @@ mod pool {
         /// Workers inside the task. Only raised under the `jobs` lock, while
         /// the job is still listed.
         active: AtomicUsize,
+        /// Set under the `jobs` lock when the job is taken off the list. Read
+        /// without it, so it carries the ordering the lock would: whoever
+        /// sees it set also sees every worker counted in `active`.
         unlisted: AtomicBool,
         panicked: AtomicBool,
     }
@@ -1760,13 +1763,17 @@ mod pool {
     }
 
     impl Pool {
-        /// Unlist a job, so that no further worker enters it.
+        /// Unlist a job, so that no further worker enters it, and make every
+        /// worker that did visible in `active` to the caller.
         fn retire(&self, progress: &Arc<Progress>) {
-            if progress.unlisted.load(Ordering::Relaxed) {
+            // Acquire pairs with the Release below. Relaxed would let `run`
+            // skip the lock and still read an `active` of zero from before a
+            // worker entered, then free the task under it.
+            if progress.unlisted.load(Ordering::Acquire) {
                 return;
             }
             let mut jobs = lock(&self.jobs);
-            progress.unlisted.store(true, Ordering::Relaxed);
+            progress.unlisted.store(true, Ordering::Release);
             jobs.retain(|job| !Arc::ptr_eq(&job.progress, progress));
             self.listed.store(jobs.len(), Ordering::Release);
         }
@@ -1843,7 +1850,7 @@ mod pool {
         // SAFETY: lifetime erasure only. Workers get the task from the list
         // and count themselves in `active` under its lock, and this function
         // does not return or unwind before the job is unlisted and `active`
-        // is back to zero.
+        // is back to zero. `retire` orders the first before the second.
         let erased =
             unsafe { std::mem::transmute::<&'a (dyn Fn() + Sync + 'a), &'static Task>(task) };
         {

@@ -30,7 +30,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 - **[AIOStreams Playback Integration](AIOSTREAMS.md)** — Engineering specification for relaying Usenet/proxy streams through AIOStreams without NZB parsing or credential leaks.
 - **[Work Identity, Aliases, Graph & Watch Receipts](WORK-IDENTITY.md)** — Canonical works, non-1:1 external aliases, multilingual local title search, the typed franchise/credit graph, audience-aware receipts, and the zero-disruption bridge from `watch_progress`.
 - **[First-Class Anime on Velvet](ANIME-NATIVE.md)** — Zero-key AniList evidence, TMDb ↔ AniList crosswalk, Franchise Spine, SeaDex/Nyaa curation fusion, and native anime track/timeline craft.
-- **[Goose Ranker Kernel](../crates/velvet-ranker/goose/BUILD.md)** — Zero-allocation C release parser and optical/HDR/codec scorer embedded in `crates/velvet-ranker`.
+- **[Ranker Kernel](../crates/velvet-ranker/src/lib.rs)** — Zero-allocation Rust release parser and optical/HDR/codec scorer in `crates/velvet-ranker` (Goose v2).
 - **[Byte Truth](BYTE-TRUTH.md)** — Container preflight (64 KiB Range probes, Matroska/MP4/HEVC/Dolby Vision parsing), Goose v2 vetoes, lexicographic key and provenance, the debrid budget pool, cache truth, and closed-loop playback outcomes.
 - **[Whole-Season Playback](SEASON-PLAYBACK.md)** — Season and anime-cour pack planning, verified-print continuity across episodes, and manual override rules.
 - **[Print Pins & Structural Timeline v2](PINS-AND-TIMELINE.md)** — Pack inventory and playback binding, exact-file verification, IntroDB/AniSkip/chapter timeline merging, Up Next stinger suppression, Chapter Snap, and seamless binge adoption.
@@ -47,4 +47,4 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 - **[Contributor License Agreement](legal/CLA.md)** — One-time plain-English CLA for external PRs, including the AI/agent-assisted code clause.
 - **[Trademark and Brand Policy](legal/TRADEMARK.md)** — The Velvet name and Notched Swatch marks are outside the `AGPL-3.0-only` / `MIT` code licenses; what public forks must change.
 - **[Security Policy](../.github/SECURITY.md)** — Private vulnerability disclosure, Brain/Wasmtime/Android trust boundaries, and deployment caveats.
-- **[Third-Party Notices](legal/THIRD_PARTY_NOTICES.md)** — Attributions and licenses for vendored libraries, Goose generated runtime, and bundled fonts.
+- **[Third-Party Notices](legal/THIRD_PARTY_NOTICES.md)** — Attributions and licenses for vendored libraries, package-managed dependencies, and bundled fonts.
