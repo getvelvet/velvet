@@ -3,7 +3,11 @@
 use crate::{KernelRelease, codes::*, pixel_dimension_height};
 mod tables;
 mod tracks;
-use tables::{ASCII, Action, DIGIT, SEPARATOR, WORD, action};
+use tables::{
+    ASCII, Action, BRACKET, DIGIT, KIND_ATTACHED, KIND_AUDIO, KIND_CHANNELS, KIND_CODEC, KIND_HINT,
+    KIND_LAYER, KIND_RANGE, KIND_RASTER, KIND_RELEASE_TAG, KIND_REVISION, KIND_SOURCE, KIND_TAG,
+    KIND_UNIT, SEPARATOR, WORD, action,
+};
 use tracks::channel_at;
 
 #[derive(Default, Clone, Copy)]
@@ -29,22 +33,27 @@ fn read_word(t: &[u8], start: usize) -> Word {
         flags |= info;
         end += 1;
     }
-    if end - start > 8 {
+    let act = if end - start > 8 {
         key = 0;
-    }
+        Action::UNKNOWN
+    } else {
+        action(key)
+    };
     Word {
         start,
         end,
         key,
-        action: action(key),
+        action: act,
         digits: flags & DIGIT != 0,
     }
 }
 
+#[inline]
 fn boundary(t: &[u8], i: usize) -> bool {
-    t.get(i).is_none_or(|c| !c.is_ascii_alphanumeric())
+    t.get(i).is_none_or(|&c| ASCII[c as usize] & WORD == 0)
 }
 
+#[inline]
 fn skip(t: &[u8], mut i: usize) -> usize {
     while i < t.len() && ASCII[t[i] as usize] & SEPARATOR != 0 {
         i += 1;
@@ -63,7 +72,7 @@ fn after(t: &[u8], mut i: usize, pattern: &[u8]) -> Option<usize> {
             }
             i = next;
         } else {
-            if t.get(i)?.to_ascii_lowercase() != c {
+            if ASCII[*t.get(i)? as usize] as u8 != c {
                 return None;
             }
             i += 1;
@@ -85,7 +94,7 @@ fn follows(t: &[u8], i: usize, pattern: &[u8]) -> bool {
 }
 
 fn digit_end(t: &[u8], mut i: usize) -> usize {
-    while t.get(i).is_some_and(u8::is_ascii_digit) {
+    while t.get(i).is_some_and(|&c| ASCII[c as usize] & DIGIT != 0) {
         i += 1
     }
     i
@@ -128,23 +137,20 @@ fn fused_raster(key: u64) -> u16 {
     } else {
         return 0;
     };
-    if let Action::Raster(height) = action(raster) {
-        height
-    } else {
-        0
-    }
+    action(raster).raster_height()
 }
 
 fn compound_source(t: &[u8], w: Word) -> u8 {
-    use Action::*;
+    if w.action.kind() == KIND_SOURCE {
+        return w.action.payload() as u8;
+    }
     match w.action {
-        Source(code) => code,
-        Disc3d => BLURAY,
-        Web if tag(t, w.end, b" rip") => WEBRIP,
-        Web if tag(t, w.end, b" dl") => WEBDL,
-        Blu if tag(t, w.end, b" ray") || tag(t, w.end, b" ray3d") => BLURAY,
-        Br | Disc if tag(t, w.end, b" rip") => BLURAY,
-        Unknown if fused_raster(w.key) != 0 => BLURAY,
+        Action::DISC_3D => BLURAY,
+        Action::WEB if tag(t, w.end, b" rip") => WEBRIP,
+        Action::WEB if tag(t, w.end, b" dl") => WEBDL,
+        Action::BLU if tag(t, w.end, b" ray") || tag(t, w.end, b" ray3d") => BLURAY,
+        Action::BR | Action::DISC if tag(t, w.end, b" rip") => BLURAY,
+        Action::UNKNOWN if fused_raster(w.key) != 0 => BLURAY,
         _ => 0,
     }
 }
@@ -189,21 +195,22 @@ fn prefix(t: &[u8]) -> Prefix {
     let mut close = 0;
     let mut i = 0;
     while i < t.len() {
-        let c = t[i];
-        if !c.is_ascii_alphanumeric() {
-            match c {
-                b'[' | b'(' => {
+        let info = ASCII[t[i] as usize];
+        if info & WORD == 0 {
+            if info & BRACKET != 0 {
+                let c = t[i];
+                if c == b'[' || c == b'(' {
                     group = i + 1;
                     close = if c == b'[' { b']' } else { b')' };
+                } else {
+                    group = t.len();
                 }
-                b']' | b')' => group = t.len(),
-                _ => {}
             }
             i += 1;
             continue;
         }
         let w = read_word(t, i);
-        let first = c.to_ascii_lowercase();
+        let first = info as u8;
         let year = seen
             && matches!(w.key >> 16, 0x3138 | 0x3139 | 0x3230) // 18xx, 19xx, 20xx
             && ((w.key >> 8) as u8).is_ascii_digit()
@@ -223,7 +230,7 @@ fn prefix(t: &[u8]) -> Prefix {
             break;
         }
         if w.digits
-            || w.action != Action::Unknown
+            || !w.action.is_unknown()
             || (w.key == 0 && matches!(first, b'd' | b'h' | b'm' | b'u'))
         {
             // Replay the common short prefix without lexing it twice. Longer
@@ -235,20 +242,19 @@ fn prefix(t: &[u8]) -> Prefix {
                 p.count = 3;
             }
             if codec == t.len()
-                && (matches!(w.action, Action::Codec(_))
+                && (w.action.kind() == KIND_CODEC
                     || (matches!(w.action, Action::H | Action::X)
                         && separated_codec(t, w.end) != 0))
             {
                 codec = i;
             }
-            if matches!(w.action, Action::Raster(_))
-                || (matches!(first, b'b' | b'w') && compound_source(t, w) != 0)
+            if w.action.is_raster() || (matches!(first, b'b' | b'w') && compound_source(t, w) != 0)
             {
                 p.suffix = codec.min(i);
                 if group < p.suffix
                     && t[w.end..]
                         .iter()
-                        .find(|&&b| matches!(b, b'[' | b']' | b'(' | b')'))
+                        .find(|&&b| ASCII[b as usize] & BRACKET != 0)
                         == Some(&close)
                 {
                     p.suffix = group;
@@ -320,8 +326,11 @@ fn numbered_profile(t: &[u8], w: Word) -> u8 {
     {
         end += 2;
     }
-    if t.get(end) == Some(&b'.') && t.get(end + 1).is_some_and(u8::is_ascii_digit) {
-        if !matches!(read_word(t, end + 1).action, Action::Raster(_))
+    if t.get(end) == Some(&b'.')
+        && t.get(end + 1)
+            .is_some_and(|&c| ASCII[c as usize] & DIGIT != 0)
+    {
+        if !read_word(t, end + 1).action.is_raster()
             && !tag(t, end + 1, b"4k")
             && !tag(t, end + 1, b"10bit")
             && !tag(t, end + 1, b"8bit")
@@ -426,129 +435,162 @@ impl Scan {
     }
 
     fn reduce(&mut self, t: &[u8], w: Word, p: &Prefix) {
-        use Action::*;
         let i = w.start;
-        let end = w.end;
         let release = i >= p.suffix;
-        let suffix = || p.includes(t, i, end);
-        let r = &mut self.r;
-        let video = self.raster != 0 || r.height != 0 || r.source != 0 || r.codec != 0;
-        let metadata = video || r.hdr != 0;
-        match w.action {
-            Unknown => self.uncommon(t, w, release),
-            Raster(h) | Hint(h) if release || matches!(w.action, Raster(_)) => {
-                if matches!(w.action, Raster(_)) {
-                    self.raster = self.raster.max(h);
-                } else {
-                    r.height = r.height.max(h);
-                }
-                if h == 2160 && tag(t, end, b"-up") {
-                    r.tags |= TAG_UPSCALE;
+        if w.action.is_unknown() {
+            self.uncommon(t, w, release);
+            return;
+        }
+        let end = w.end;
+        let payload = w.action.payload();
+        match w.action.kind() {
+            KIND_RASTER => {
+                self.raster = self.raster.max(payload);
+                if payload == 2160 && tag(t, end, b"-up") {
+                    self.r.tags |= TAG_UPSCALE;
                 }
             }
-            Codec(code) if release => r.codec = r.codec.max(code),
-            Range(code) if release => r.hdr |= code,
-            Hdr10 if release => r.hdr |= if tag(t, end, b"+") { HDR10_PLUS } else { HDR10 },
-            Tag(bits) => r.tags |= bits,
-            ReleaseTag(bits) if release => r.tags |= bits,
-            Source(code) => r.source = r.source.max(code),
-            Disc3d => {
-                r.source = r.source.max(BLURAY);
-                r.flags |= STEREOSCOPIC;
-            }
-            Web | Disc | Br | Blu => {
-                let mut source = compound_source(t, w);
-                if source == 0 && matches!(w.action, Web | Disc) && suffix() {
-                    source = if w.action == Web { WEBDL } else { BLURAY };
-                }
-                if w.action == Blu && tag(t, end, b" ray3d") {
-                    r.flags |= STEREOSCOPIC;
-                }
-                r.source = r.source.max(source);
-            }
-            Cam if i >= p.cam_floor => r.source = CAM,
-            HdCam | HqCam
-                if i >= p.cam_floor
-                    && (tag(t, end, b" cam")
-                        || (w.action == HdCam && (tag(t, end, b" ts") || tag(t, end, b" tc")))) =>
-            {
-                r.source = CAM
-            }
-            AmbiguousCam if suffix() => r.source = CAM,
-            Remux if suffix() => r.source = r.source.max(REMUX),
-            Stereo => r.flags |= STEREOSCOPIC,
-            Stereo3d if video || stereo_suffix(t, end, true) => r.flags |= STEREOSCOPIC,
-            StereoVideo if video => r.flags |= STEREOSCOPIC,
-            StereoPrefix if stereo_suffix(t, end, false) => r.flags |= STEREOSCOPIC,
-            Over if video && tag(t, end, b" under") => r.flags |= STEREOSCOPIC,
-            Sbs if tag(t, end, b" 3d") => r.flags |= STEREOSCOPIC,
-            Sbs if video => r.flags |= PENDING_SBS,
-            Depth => {
-                let bit = skip(t, i + 2);
-                if tag(t, bit, b"bit") && p.includes(t, i, bit + 3) {
-                    r.bit_depth = r.bit_depth.max(if t[i + 1] == b'0' { 10 } else { 12 });
+            KIND_HINT if release => {
+                self.r.height = self.r.height.max(payload);
+                if payload == 2160 && tag(t, end, b"-up") {
+                    self.r.tags |= TAG_UPSCALE;
                 }
             }
-            Hi10 if suffix() => {
-                r.bit_depth = r.bit_depth.max(10);
-                if r.codec == 0 {
-                    r.codec = AVC;
-                }
+            KIND_CODEC if release => self.r.codec = self.r.codec.max(payload as u8),
+            KIND_RANGE if release => self.r.hdr |= payload as u8,
+            KIND_TAG => self.r.tags |= payload,
+            KIND_RELEASE_TAG if release => self.r.tags |= payload,
+            KIND_SOURCE => self.r.source = self.r.source.max(payload as u8),
+            KIND_CHANNELS if i >= self.bound => self.loose = self.loose.max(payload as u8),
+            KIND_REVISION => self.r.revision = self.r.revision.max(payload as u8),
+            KIND_AUDIO if release && (payload as u8 != AC3 || !follows(t, i, b"e")) => {
+                let code = payload as u8;
+                self.audio(t, end, code, matches!(code, AC3 | PCM), false);
             }
-            H | X => {
-                let code = if release { separated_codec(t, end) } else { 0 };
-                if code > r.codec {
-                    r.codec = code;
-                } else if w.action == H && stereo_suffix(t, end, false) {
-                    r.flags |= STEREOSCOPIC;
-                }
+            KIND_ATTACHED if release => {
+                self.audio(t, end - 1, payload as u8, false, false);
             }
-            Layer(code)
-                if metadata
-                    && priority(code) > priority(r.dv_profile)
-                    && !profile_group(t, i, end) =>
-            {
-                r.dv_profile = code
-            }
-            Profile | DvNumber if release && (metadata || w.action == DvNumber) => {
-                let code = numbered_profile(t, w);
-                if code != 0 && w.action == DvNumber {
-                    r.hdr |= DV;
-                }
-                if priority(code) > priority(r.dv_profile) {
+            KIND_LAYER => {
+                let code = payload as u8;
+                let r = &mut self.r;
+                let metadata = self.raster != 0
+                    || r.height != 0
+                    || r.source != 0
+                    || r.codec != 0
+                    || r.hdr != 0;
+                if metadata && priority(code) > priority(r.dv_profile) && !profile_group(t, i, end)
+                {
                     r.dv_profile = code;
                 }
             }
-            Dual if metadata || tag(t, end, b" audio") => r.tags |= TAG_DUAL_AUDIO,
-            Multi
-                if tag(t, end, b" sub") || tag(t, end, b" subs") || tag(t, end, b" subtitles") =>
-            {
-                r.tags |= TAG_MULTI_SUB
+            KIND_UNIT => {
+                let suffix = || p.includes(t, i, end);
+                let r = &mut self.r;
+                let video = self.raster != 0 || r.height != 0 || r.source != 0 || r.codec != 0;
+                let metadata = video || r.hdr != 0;
+                match w.action {
+                    Action::HDR10_WORD if release => {
+                        r.hdr |= if tag(t, end, b"+") { HDR10_PLUS } else { HDR10 }
+                    }
+                    Action::DISC_3D => {
+                        r.source = r.source.max(BLURAY);
+                        r.flags |= STEREOSCOPIC;
+                    }
+                    Action::WEB | Action::DISC | Action::BR | Action::BLU => {
+                        let mut source = compound_source(t, w);
+                        if source == 0 && matches!(w.action, Action::WEB | Action::DISC) && suffix()
+                        {
+                            source = if w.action == Action::WEB {
+                                WEBDL
+                            } else {
+                                BLURAY
+                            };
+                        }
+                        if w.action == Action::BLU && tag(t, end, b" ray3d") {
+                            r.flags |= STEREOSCOPIC;
+                        }
+                        r.source = r.source.max(source);
+                    }
+                    Action::CAM if i >= p.cam_floor => r.source = CAM,
+                    Action::HD_CAM | Action::HQ_CAM
+                        if i >= p.cam_floor
+                            && (tag(t, end, b" cam")
+                                || (w.action == Action::HD_CAM
+                                    && (tag(t, end, b" ts") || tag(t, end, b" tc")))) =>
+                    {
+                        r.source = CAM
+                    }
+                    Action::AMBIGUOUS_CAM if suffix() => r.source = CAM,
+                    Action::REMUX_WORD if suffix() => r.source = r.source.max(REMUX),
+                    Action::STEREO_TAG => r.flags |= STEREOSCOPIC,
+                    Action::STEREO_3D if video || stereo_suffix(t, end, true) => {
+                        r.flags |= STEREOSCOPIC
+                    }
+                    Action::STEREO_VIDEO if video => r.flags |= STEREOSCOPIC,
+                    Action::STEREO_PREFIX if stereo_suffix(t, end, false) => {
+                        r.flags |= STEREOSCOPIC
+                    }
+                    Action::OVER if video && tag(t, end, b" under") => r.flags |= STEREOSCOPIC,
+                    Action::SBS if tag(t, end, b" 3d") => r.flags |= STEREOSCOPIC,
+                    Action::SBS if video => r.flags |= PENDING_SBS,
+                    Action::DEPTH => {
+                        let bit = skip(t, i + 2);
+                        if tag(t, bit, b"bit") && p.includes(t, i, bit + 3) {
+                            r.bit_depth = r.bit_depth.max(if t[i + 1] == b'0' { 10 } else { 12 });
+                        }
+                    }
+                    Action::HI10 if suffix() => {
+                        r.bit_depth = r.bit_depth.max(10);
+                        if r.codec == 0 {
+                            r.codec = AVC;
+                        }
+                    }
+                    Action::H | Action::X => {
+                        let code = if release { separated_codec(t, end) } else { 0 };
+                        if code > r.codec {
+                            r.codec = code;
+                        } else if w.action == Action::H && stereo_suffix(t, end, false) {
+                            r.flags |= STEREOSCOPIC;
+                        }
+                    }
+                    Action::PROFILE | Action::DV_NUMBER
+                        if release && (metadata || w.action == Action::DV_NUMBER) =>
+                    {
+                        let code = numbered_profile(t, w);
+                        if code != 0 && w.action == Action::DV_NUMBER {
+                            r.hdr |= DV;
+                        }
+                        if priority(code) > priority(r.dv_profile) {
+                            r.dv_profile = code;
+                        }
+                    }
+                    Action::DUAL if metadata || tag(t, end, b" audio") => r.tags |= TAG_DUAL_AUDIO,
+                    Action::MULTI
+                        if tag(t, end, b" sub")
+                            || tag(t, end, b" subs")
+                            || tag(t, end, b" subtitles") =>
+                    {
+                        r.tags |= TAG_MULTI_SUB
+                    }
+                    Action::MULTIPLE if tag(t, end, b" subtitle") || tag(t, end, b" subtitles") => {
+                        r.tags |= TAG_MULTI_SUB
+                    }
+                    Action::HC if metadata => r.tags |= TAG_HARDSUB,
+                    Action::MINI if metadata => r.tags |= TAG_MINI,
+                    Action::RAW if metadata && release => r.tags |= TAG_RAW,
+                    Action::RAWS if raw_group(t, w) => r.tags |= TAG_RAW,
+                    Action::REPACK if suffix() => r.revision = r.revision.max(2),
+                    Action::ATMOS if release => {
+                        self.audio(t, end, TRUEHD, false, true);
+                    }
+                    Action::FLAC if release => {
+                        self.audio(t, end, PCM, false, false);
+                        self.r.tags |= TAG_FLAC;
+                    }
+                    Action::ALIAS if release => self.audio_alias(t, w),
+                    _ => {}
+                }
             }
-            Multiple if tag(t, end, b" subtitle") || tag(t, end, b" subtitles") => {
-                r.tags |= TAG_MULTI_SUB
-            }
-            Hc if metadata => r.tags |= TAG_HARDSUB,
-            Mini if metadata => r.tags |= TAG_MINI,
-            Raw if metadata && release => r.tags |= TAG_RAW,
-            Raws if raw_group(t, w) => r.tags |= TAG_RAW,
-            Repack if suffix() => r.revision = r.revision.max(2),
-            Revision(v) => r.revision = r.revision.max(v),
-            Channels(n) if i >= self.bound => self.loose = self.loose.max(n),
-            Audio(code) if release && (code != AC3 || !follows(t, i, b"e")) => {
-                self.audio(t, end, code, matches!(code, AC3 | PCM), false);
-            }
-            Attached(code) if release => {
-                self.audio(t, end - 1, code, false, false);
-            }
-            Atmos if release => {
-                self.audio(t, end, TRUEHD, false, true);
-            }
-            Flac if release => {
-                self.audio(t, end, PCM, false, false);
-                self.r.tags |= TAG_FLAC;
-            }
-            Alias if release => self.audio_alias(t, w),
             _ => {}
         }
     }
@@ -571,7 +613,7 @@ fn scan(input: &str) -> KernelRelease {
     }
     let mut i = p.resume;
     while i < t.len() {
-        if t[i].is_ascii_alphanumeric() {
+        if ASCII[t[i] as usize] & WORD != 0 {
             let w = read_word(t, i);
             s.reduce(t, w, &p);
             i = w.end;
