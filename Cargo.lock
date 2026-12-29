@@ -3765,7 +3765,6 @@ dependencies = [
 name = "velvet-ranker"
 version = "0.7.0"
 dependencies = [
- "cc",
  "velvet-proto",
 ]
 

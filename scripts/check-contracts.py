@@ -9,7 +9,7 @@ Checks:
   3. Toolchain version & SHA-256 pin agreement across Dockerfile, release.yml, ci.yml,
      client-tv/engine/build.zig, and client-tv/android/app/build.gradle.kts.
   4. Web Remote subsetted font byte budgets.
-  5. Goose ranker source hash vs generated/ranker.goose.sha256.
+  5. Pure-Rust ranker contract (no stale generated Goose C artifacts).
   6. Discovery catalog parity: velvet-brain series.rs `build_discovery_catalog` vs the TV
      engine's `BUILTIN_CATEGORIES` defaults (ids, labels, groups, sections, order), including
      the Movies Studios / Series Networks shelves.
@@ -495,29 +495,13 @@ def check_web_font_budgets() -> None:
 
 def check_goose_freshness() -> None:
     ranker_dir = ROOT / "crates/velvet-ranker"
-    stamp = ranker_dir / "generated/ranker.goose.sha256"
-    entries: dict[str, str] = {}
-    for line in stamp.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        digest, rel = line.split(None, 1)
-        entries[rel.strip()] = digest.strip()
-    required = ("goose/ranker.goose", "generated/ranker_goose.c")
-    for rel in required:
-        if rel not in entries:
-            raise AssertionError(
-                f"{stamp.relative_to(ROOT)} missing hash entry for {rel}; "
-                "run crates/velvet-ranker/goose/regenerate.sh"
-            )
-        actual = hashlib.sha256((ranker_dir / rel).read_bytes()).hexdigest()
-        expected = entries[rel]
-        if actual != expected:
-            raise AssertionError(
-                f"{rel} changed ({actual[:12]} != {expected[:12]}); "
-                "run crates/velvet-ranker/goose/regenerate.sh to update generated/ranker_goose.c and its stamp"
-            )
-    print("  [ok] Goose ranker source + generated C hashes match generated/ranker.goose.sha256")
+    stale = [
+        p for p in ("generated/ranker_goose.c", "generated/ranker.goose.sha256", "goose/ranker.goose")
+        if (ranker_dir / p).exists()
+    ]
+    if stale:
+        raise AssertionError(f"Stale Goose ranker artifacts must not coexist with pure-Rust ranker: {stale}")
+    print("  [ok] Pure-Rust velvet-ranker has no stale generated Goose C artifacts")
 
 
 def check_discovery_catalog_parity() -> None:
