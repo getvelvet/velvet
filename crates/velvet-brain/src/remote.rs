@@ -167,6 +167,9 @@ pub struct RemoteHub {
 struct HubInner {
     connections: HashMap<Uuid, ConnectionEntry>,
     devices: HashMap<String, DeviceEntry>,
+    /// Highest `room_rev` of any removed device. New rows start here, so a list built before a
+    /// removal never outranks the same ID registering again.
+    removed_room_rev: u64,
 }
 
 struct ConnectionEntry {
@@ -1039,6 +1042,7 @@ impl RemoteHub {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             match inner.devices.get(device_id) {
                 Some(entry) if entry.connection_id.is_none() => {
+                    inner.removed_room_rev = inner.removed_room_rev.max(entry.summary.room_rev);
                     inner.devices.remove(device_id).is_some()
                 }
                 _ => false,
@@ -1422,7 +1426,7 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
                 screen: None,
                 telemetry: None,
                 profile: None,
-                room_rev: 0,
+                room_rev: inner.removed_room_rev,
                 audience: None,
             },
             connection_id: None,
@@ -1835,6 +1839,36 @@ mod tests {
             assert!(after.room_rev > before.room_rev);
             assert_eq!(after.audience, Some(alex.audience()));
         }
+    }
+
+    #[tokio::test]
+    async fn room_rev_keeps_rising_when_a_removed_device_registers_again() {
+        let hub = RemoteHub::default();
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-1");
+        let (old, _old_rx) = hub.connect().unwrap();
+        for _ in 0..8 {
+            assert!(hub.register_device(old, profile.clone()));
+        }
+        hub.disconnect(old);
+        let removed = hub.device("tv-1").unwrap().room_rev;
+        assert!(removed >= 8);
+        assert!(hub.remove_offline_device("tv-1"));
+        assert!(hub.device("tv-1").is_none());
+
+        // Removing a younger row must not lower the mark.
+        assert!(hub.register_disconnected_device(DeviceProfile::fire_tv_aftdct31("tv-2")));
+        assert!(hub.remove_offline_device("tv-2"));
+
+        let (new, mut rx) = hub.connect().unwrap();
+        while rx.try_recv().is_ok() {}
+        assert!(hub.register_device(new, profile));
+        let room_rev = hub.device("tv-1").unwrap().room_rev;
+        assert!(room_rev > removed, "{room_rev} <= {removed}");
+        let ack: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            ack,
+            json!({"type": "device_registered", "device_id": "tv-1", "room_rev": room_rev})
+        );
     }
 
     /// Android's `RegistrationWatch` trusts a `device_list` row only after this frame, and only
