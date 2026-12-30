@@ -3183,7 +3183,7 @@ async fn a_relayed_mkv_is_remuxed_by_ffmpeg_through_a_twelve_second_cold_start()
     };
     let total = file.len() as u64;
     let (aio, brain) = aio_with_files_and_brain(vec![("remuxmkv", file)], false).await;
-    if brain.state.watch.probe().await.is_none() {
+    if brain.state.watch.probe().await.is_err() {
         eprintln!("skipping: the brain found no ffmpeg");
         return;
     }

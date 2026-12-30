@@ -459,6 +459,7 @@ async fn inspect_ffmpeg(live_version: Option<String>) -> FfmpegInfo {
     if let Some(path) = found_path {
         let version = crate::watch::supervisor::probe_ffmpeg()
             .await
+            .ok()
             .map(|info| info.version);
         return FfmpegInfo {
             available: true,

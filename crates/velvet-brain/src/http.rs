@@ -6241,16 +6241,25 @@ pub async fn serve_until(
     if let Some(mdns_url) = state.mdns_url() {
         tracing::info!(%mdns_url, "mDNS friendly remote URL advertised");
     }
-    // Probed once at boot: diagnostics only.
-    if let Some(version) = state.watch.probe().await {
-        tracing::info!(%version, "ffmpeg found for Watch Here remux");
-    } else {
-        #[cfg(target_os = "macos")]
-        tracing::info!(
-            "ffmpeg not found; install with `brew install ffmpeg` to enable Watch Here remuxing"
-        );
-        #[cfg(not(target_os = "macos"))]
-        tracing::info!("ffmpeg not found; Watch Here remuxing disabled until ffmpeg is installed");
+    use crate::watch::supervisor::FfmpegProbeError;
+    match state.watch.probe().await {
+        Ok(info) => tracing::info!(version = %info.version, "ffmpeg found for Watch Here remux"),
+        Err(FfmpegProbeError::TimedOut) => {
+            tracing::warn!("initial ffmpeg probe timed out, will retry on demand");
+        }
+        Err(FfmpegProbeError::Failed) => {
+            tracing::warn!("initial ffmpeg probe failed, will retry on demand");
+        }
+        Err(FfmpegProbeError::NotFound) => {
+            #[cfg(target_os = "macos")]
+            tracing::info!(
+                "ffmpeg not found; install with `brew install ffmpeg` to enable Watch Here remuxing"
+            );
+            #[cfg(not(target_os = "macos"))]
+            tracing::info!(
+                "ffmpeg not found; Watch Here remuxing disabled until ffmpeg is installed"
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     let wake_task = {

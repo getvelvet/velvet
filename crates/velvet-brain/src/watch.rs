@@ -46,7 +46,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -63,7 +63,7 @@ use crate::preflight::mkv::subblocks::{
 use crate::preflight::model::{Container, SparseBytes};
 
 use lanes::{AudioPlan, Lane, LanePlan, PlaylistKind};
-use supervisor::{FfmpegInfo, RemuxArgs, Supervised};
+use supervisor::{FfmpegInfo, FfmpegProbeError, RemuxArgs, Supervised};
 
 /// A generation must write its init segment within this.
 pub const STARTUP_DEADLINE: Duration = Duration::from_secs(15);
@@ -1564,6 +1564,8 @@ impl WatchTuning {
 
 type ContentProbeEntry = (Instant, Arc<ProbedSource>, Option<Arc<SparseBytes>>);
 
+type FfmpegAttempt = Arc<tokio::sync::OnceCell<Result<(), FfmpegProbeError>>>;
+
 pub struct WatchService {
     root: PathBuf,
     /// [`STARTUP_DEADLINE`], and [`ADDON_STARTUP_DEADLINE`] for a relayed
@@ -1582,7 +1584,8 @@ pub struct WatchService {
     candidates: Mutex<CandidateCache>,
     start_keys: StartKeysMap,
     next_start_key_id: AtomicU64,
-    ffmpeg: tokio::sync::OnceCell<Option<FfmpegInfo>>,
+    ffmpeg: OnceLock<Option<FfmpegInfo>>,
+    ffmpeg_attempt: Mutex<FfmpegAttempt>,
     pub(crate) speech: crate::subsync::speech::Service,
     permits: Arc<Semaphore>,
     /// Dedicated range-fetch semaphore for embedded MKV subtitles (isolated from preflight & ffmpeg).
@@ -1619,7 +1622,8 @@ impl WatchService {
             candidates: Mutex::default(),
             start_keys: Arc::new(Mutex::new(HashMap::new())),
             next_start_key_id: AtomicU64::new(1),
-            ffmpeg: tokio::sync::OnceCell::new(),
+            ffmpeg: OnceLock::new(),
+            ffmpeg_attempt: Mutex::default(),
             speech: Default::default(),
             permits: Arc::new(Semaphore::new(supervisor::MAX_FFMPEG)),
             sub_range_permits: Arc::new(Semaphore::new(MAX_SUB_RANGE_PERMITS)),
@@ -1922,16 +1926,45 @@ impl WatchService {
         *self.startup_deadline.lock().unwrap() = (deadline, deadline);
     }
 
-    /// `ffmpeg`, probed once (at boot via [`Self::probe`]).
+    /// The boot probe warms this cache. Retry transient errors on demand.
     pub async fn ffmpeg(&self) -> Option<&FfmpegInfo> {
-        self.ffmpeg
-            .get_or_init(supervisor::probe_ffmpeg)
-            .await
-            .as_ref()
+        self.probe().await.ok()
     }
 
-    pub async fn probe(&self) -> Option<String> {
-        self.ffmpeg().await.map(|info| info.version.clone())
+    pub async fn probe(&self) -> Result<&FfmpegInfo, FfmpegProbeError> {
+        self.probe_with(supervisor::probe_ffmpeg).await
+    }
+
+    async fn probe_with<F>(
+        &self,
+        probe: impl FnOnce() -> F,
+    ) -> Result<&FfmpegInfo, FfmpegProbeError>
+    where
+        F: Future<Output = Result<FfmpegInfo, FfmpegProbeError>>,
+    {
+        if self.ffmpeg.get().is_none() {
+            // Share even a failed attempt with its waiters. get_or_try_init alone
+            // would make every queued caller run its own probe after a timeout.
+            let attempt = self.ffmpeg_attempt.lock().unwrap().clone();
+            (*attempt
+                .get_or_init(|| async {
+                    let info = match probe().await {
+                        Ok(info) => Some(info),
+                        Err(FfmpegProbeError::NotFound) => None,
+                        Err(err) => {
+                            *self.ffmpeg_attempt.lock().unwrap() = FfmpegAttempt::default();
+                            return Err(err);
+                        }
+                    };
+                    let _ = self.ffmpeg.set(info);
+                    Ok(())
+                })
+                .await)?;
+        }
+        self.ffmpeg
+            .get()
+            .and_then(Option::as_ref)
+            .ok_or(FfmpegProbeError::NotFound)
     }
 
     /// Already-probed state without waiting (diagnostics).

@@ -340,7 +340,7 @@ pub enum Locality {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Env {
-    /// `ffmpeg` was found and probed at boot.
+    /// `ffmpeg` was found and successfully probed.
     pub ffmpeg: bool,
     pub locality: Locality,
 }
