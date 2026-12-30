@@ -2538,6 +2538,31 @@ class VelvetPlaybackController(
         player = buildPlayer()
     }
 
+    internal fun velvetExtractors(subtitleParserFactory: VelvetSubtitleParserFactory): ExtractorsFactory =
+        object : ExtractorsFactory {
+            override fun createExtractors(): Array<Extractor> = createExtractors(Uri.EMPTY, emptyMap())
+
+            override fun createExtractors(uri: Uri, responseHeaders: Map<String, List<String>>): Array<Extractor> {
+                if (mkvIgnition.shouldUseFastStart() && !hasMergedSubtitles) {
+                    return arrayOf(
+                        FastStartMatroskaExtractor(
+                            subtitleParserFactory = subtitleParserFactory,
+                            allowDolbyVision = { itemPreparedAllowDolbyVision },
+                        ) { durUs, firstClusterOff ->
+                            mkvIgnition.createDeferredSeekMap(durUs, firstClusterOff)
+                        },
+                    )
+                }
+                // Without container hints Media3 can sniff an AVI's MP3 track before its RIFF header.
+                return BoundedDtsMatroskaExtractor.createDefaultExtractors(
+                    subtitleParserFactory = subtitleParserFactory,
+                    allowDolbyVision = { itemPreparedAllowDolbyVision },
+                    uri = uri,
+                    responseHeaders = responseHeaders,
+                )
+            }
+        }
+
     private fun buildPlayer(): ExoPlayer {
         val selector = CompanionTrackSelector(context) { extId -> extId in brainMergedExternalIds }
         selector.setCompanionEnabled(forcedOverlayEnabled)
@@ -2663,23 +2688,7 @@ class VelvetPlaybackController(
             }
         }
         val mkvDataSourceFactory = mkvIgnition.wrapFactory(streamingHttp)
-        val velvetExtractors = ExtractorsFactory {
-            if (mkvIgnition.shouldUseFastStart() && !hasMergedSubtitles) {
-                arrayOf<Extractor>(
-                    FastStartMatroskaExtractor(
-                        subtitleParserFactory = subtitleParserFactory,
-                        allowDolbyVision = { itemPreparedAllowDolbyVision },
-                    ) { durUs, firstClusterOff ->
-                        mkvIgnition.createDeferredSeekMap(durUs, firstClusterOff)
-                    },
-                )
-            } else {
-                BoundedDtsMatroskaExtractor.createDefaultExtractors(
-                    subtitleParserFactory = subtitleParserFactory,
-                    allowDolbyVision = { itemPreparedAllowDolbyVision },
-                )
-            }
-        }
+        val velvetExtractors = velvetExtractors(subtitleParserFactory)
         val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                 val httpErr = findHttpStatusException(loadErrorInfo.exception)

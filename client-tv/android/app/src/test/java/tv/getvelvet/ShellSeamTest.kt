@@ -1,11 +1,15 @@
 package tv.getvelvet
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.ViewGroup
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.extractor.avi.AviExtractor
+import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.mp3.Mp3Extractor
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -575,7 +579,7 @@ class ShellSeamTest {
         assertNull(session.context?.item?.optJSONObject("progress"))
     }
 
-    private fun withProgressClock(run: ((Long) -> Unit) -> Unit) {
+    private fun withProgressClock(firstFrameRendered: Boolean = true, run: ((Long) -> Unit) -> Unit) {
         // Keep the real registered item, but drive its clock without a codec or network video.
         val original = exoPlayer
         var positionMs = 40_000L
@@ -590,7 +594,7 @@ class ShellSeamTest {
         field.set(playback, player)
         try {
             VelvetPlaybackController::class.java.getDeclaredField("videoVisible")
-                .apply { isAccessible = true }.setBoolean(playback, true)
+                .apply { isAccessible = true }.setBoolean(playback, firstFrameRendered)
             fun advance(ms: Long) {
                 positionMs += ms
                 org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(ms))
@@ -3443,6 +3447,70 @@ class ShellSeamTest {
         await("episode six starts") { playback.session?.context?.episode == 6 }
         assertEquals(0, playback.adoptedItems)
         assertEquals(1, exoPlayer.mediaItemCount)
+    }
+
+    @Test
+    fun aviHintsPreferTheContainerOverEmbeddedMp3AndPreserveTheBoundedMkvFallback() {
+        val factory = playback.velvetExtractors(VelvetSubtitleParserFactory())
+        fun order(path: String, mime: String): List<Class<*>> =
+            factory.createExtractors(Uri.parse("https://example.test/$path"), mapOf("Content-Type" to listOf(mime)))
+                .map { it.javaClass }
+
+        val generic = order("stream", "application/octet-stream")
+        assertEquals(factory.createExtractors().map { it.javaClass }, generic)
+        assertTrue(AviExtractor::class.java in generic)
+        assertTrue(Mp3Extractor::class.java in generic)
+        assertEquals(1, generic.count { it == BoundedDtsMatroskaExtractor::class.java })
+        assertFalse(MatroskaExtractor::class.java in generic)
+        for (hinted in listOf(order("stream", "video/x-msvideo"), order("movie.avi", "application/octet-stream"))) {
+            assertEquals(generic.groupingBy { it }.eachCount(), hinted.groupingBy { it }.eachCount())
+            assertTrue(hinted.indexOf(AviExtractor::class.java) < hinted.indexOf(Mp3Extractor::class.java))
+        }
+    }
+
+    @Test
+    fun eofWithoutAPictureClosesTheQueueWithoutSavingProgress() {
+        knownSuccessor()
+        playEpisode()
+        awaitKnownSuccessor()
+        engine.playbackQueues.clear()
+        withProgressClock(firstFrameRendered = false) { advance ->
+            advance(80_000)
+            playerListener.onPlaybackStateChanged(Player.STATE_ENDED)
+        }
+        settle()
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        assertFalse(saw("POST /api/v1/progress"))
+        assertFalse(engine.playbackQueues.any { it.optBoolean("ended") })
+        assertFalse(engine.playbackQueues.last().getBoolean("active"))
+        assertFalse(engine.overlayNeedsArt.last())
+    }
+
+    @Test
+    fun guestEofWithoutAPictureStillStopsTheLeaseWithoutCompletingTheEpisode() {
+        val room = withProfiles("guest")
+        playStreamReply = { json("""{"url":"${server.url("/movie.mp4")}","lease_id":"transient"}""") }
+        playEpisode()
+        activity.onMediaClosing(playback.session!!, 0.5, 0.5, ended = true, firstFrameRendered = false)
+        fun stop() = room.log.firstOrNull {
+            it.route.endsWith("/progress") && JSONObject(it.body).optBoolean("playback_stopped")
+        }
+        await("guest lease stop") { stop() != null }
+        val report = JSONObject(requireNotNull(stop()).body)
+        assertEquals("transient", report.getString("lease_id"))
+        assertFalse(report.getBoolean("watched"))
+        assertFalse(engine.playbackQueues.any { it.optBoolean("ended") })
+    }
+
+    @Test
+    fun eofAfterAPictureMarksWatchedAndShowsTheCompletedEpisode() {
+        knownSuccessor()
+        playEpisode()
+        awaitKnownSuccessor()
+        withProgressClock { playerListener.onPlaybackStateChanged(Player.STATE_ENDED) }
+        await("watched report") { watchedReports() == 1 }
+        assertTrue(engine.playbackQueues.last().getBoolean("ended"))
+        assertTrue(engine.overlayNeedsArt.last())
     }
 
     @Test

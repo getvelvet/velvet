@@ -115,7 +115,8 @@ function shell(active = "household", language, WebSocket) {
     feed(kind, raw) { feeds.push({ kind, data: kind === ABI.FeedKind.search_query ? raw : JSON.parse(raw) }); },
     feedFailed(kind) { feeds.push({ kind, failed: true }); },
   };
-  const video = Object.assign(el("starfish-video"), { currentTime: 95, duration: 200, paused: false });
+  const video = Object.assign(el("starfish-video"), { currentTime: 95, duration: 200, paused: false,
+    videoWidth: 1920, videoHeight: 1080, play() { this.playingHandler(); } });
   const player = state.player = new context.VelvetStarfishPlayer({ brain, video, core: state.core });
   const actions = () => feeds.filter(f => f.kind === ABI.FeedKind.history_action).map(f => f.data);
   const start = async () => { await api.connectBrain(address); await flush(); };

@@ -171,9 +171,42 @@ test("episode progress overrides title progress and responds to watched edits", 
   assert.equal(resume(false).startSecs, 0);
 });
 
+test("EOF requires a picture before marking watched or keeping the post-episode slate", async () => {
+  for (const scenario of ["metadata only", "audio only", "guest", "video"]) {
+    const { brain, Player } = shell({ setInterval: () => 1, clearInterval() {} });
+    const events = {}, reports = [], releases = [];
+    const video = {
+      style: {}, currentTime: 120, duration: 120, paused: false,
+      videoWidth: 0, videoHeight: 0, load() {}, play() {}, pause() {}, removeAttribute() {},
+      addEventListener(name, handler) { events[name] = handler; },
+    };
+    brain.postProgress = p => reports.push(p);
+    brain.releaseStream = id => releases.push(id);
+    let completed = 0;
+    const player = new Player({ video, brain, onEnded() { completed++; return true; } });
+    await player.start({ mediaId: series, season: 2, episode: 1, leaseId: "lease",
+      viewer: { id: scenario === "guest" ? "guest" : "household" }, url: "https://example.test/stream" });
+    if (scenario === "video" || scenario === "metadata only") {
+      Object.assign(video, { videoWidth: 1920, videoHeight: 1080 });
+    }
+    events.loadedmetadata();
+    if (scenario !== "metadata only") events.playing();
+    video.paused = video.ended = true;
+    events.pause();
+    events.ended();
+    const shown = scenario === "video";
+    assert.equal(completed, shown ? 1 : 0, scenario);
+    assert.equal(player.active, shown, scenario);
+    assert.deepEqual(releases, shown ? [] : ["lease"], scenario);
+    assert.deepEqual(reports.map(p => [p.playback_stopped, p.watched]),
+      shown ? [[true, true]] : scenario === "guest" ? [[true, false]] : [], scenario);
+  }
+});
+
 test("Start Fresh protects the episode bookmark for the first two minutes", async () => {
   const { brain, state, Player, executeCommand } = shell({ setInterval: () => 1, clearInterval() {} });
-  const video = { style: {}, duration: 3000, addEventListener() {}, play() {}, load() {} };
+  const video = { style: {}, duration: 3000, videoWidth: 1920, videoHeight: 1080,
+    addEventListener(name, handler) { this[name + "Handler"] = handler; }, play() {}, load() {} };
   state.player = new Player({ video, brain });
   const reports = [];
   brain.postProgress = p => reports.push(p.position_secs);
@@ -183,6 +216,7 @@ test("Start Fresh protects the episode bookmark for the first two minutes", asyn
   brain.indexEpisode(series, 2, 1, bookmark);
   executeCommand({ cmd: "play_media", media_id: series, season: 2, episode: 1, start_from_beginning: true });
   await flush();
+  video.playingHandler();
   for (const pos of [15, 119, 120]) {
     video.currentTime = pos;
     state.player._reportProgress(false, false);
