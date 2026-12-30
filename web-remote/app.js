@@ -13210,6 +13210,7 @@
       INVALID_FILE_ID: "That file couldn’t be matched.",
       INVALID_MATCH: "Enter a TMDb ID (like 693134), an IMDb ID (like tt15239678), or paste a TMDb/IMDb link.",
       MATCH_CONFLICT: "That TMDb ID and IMDb ID point to different titles.",
+      EPISODE_REQUIRED: "This file has no episode number. Rename it with one (like S01E01) and rescan.",
       INVALID_ADAPTER: "Check the server link.",
       VALIDATION_FAILED: err?.status === 502 ? "Couldn’t reach that server." : "That server didn’t accept the sign-in.",
       ADAPTER_NOT_FOUND: "That server is no longer on your brain.",

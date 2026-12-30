@@ -777,6 +777,7 @@ pub async fn prepare_scoped_scan(
         .into_iter()
         .map(|f| ((f.library_id.clone(), f.rel_path.clone()), f))
         .collect();
+    let unitless_matches = db.local_unitless_episode_matches().await?;
     let saved: HashMap<_, _> = db
         .local_libraries()
         .await?
@@ -938,6 +939,7 @@ pub async fn prepare_scoped_scan(
                 f.probed_fp == fingerprint
                     && f.certification.as_deref() == applied.certification
                     && f.match_state != 0
+                    && !unitless_matches.contains(&f.file_id)
             });
             if unchanged && !force {
                 continue;
@@ -976,8 +978,13 @@ pub async fn prepare_scoped_scan(
             let preserve_manual = old.is_some_and(|prev| {
                 prev.match_state == MATCH_STATE_MANUAL && prev.media_kind == parsed.kind.as_str()
             });
+            // #142: a series/anime match is reachable only through its episode
+            // units, so a file without one stays its own playable `local:` card.
+            let unitless_episode =
+                parsed.kind != velvet_proto::MediaKind::Movie && parsed.units.is_empty();
             let preserve_remount = exact.filter(|old| {
-                scan.remounted
+                !unitless_episode
+                    && scan.remounted
                     && old.probed_fp == inventory_fingerprint(old.revision, &applied)
                     && same_hash(old, seen)
                     && old.match_state != 0
@@ -993,7 +1000,7 @@ pub async fn prepare_scoped_scan(
                 file.imdb_id.clone_from(&preserved.imdb_id);
                 file.work_id = preserved.work_id;
                 file.match_state = preserved.match_state;
-            } else {
+            } else if !unitless_episode {
                 to_match.push((updates.len(), matcher::identity_query(&parsed)));
             }
             let facts = seen

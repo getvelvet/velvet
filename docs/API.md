@@ -3257,7 +3257,7 @@ Body limit 16 KiB.
 - **Errors:**
   - `400` `INVALID_FILE_ID`, or a body that is malformed or over the limit.
   - `404` `FILE_NOT_FOUND`.
-  - `422` `INVALID_MATCH`, or `MATCH_CONFLICT`: the TMDb and IMDb IDs name different titles.
+  - `422` `INVALID_MATCH`; `MATCH_CONFLICT`: the TMDb and IMDb IDs name different titles; or `EPISODE_REQUIRED`: a series or anime file has no episode number, so it stays its own `local:` card.
 
 ### `GET /api/v1/setup/plugins`
 

@@ -575,6 +575,18 @@ async fn set_file_match(
                 "local inventory unavailable",
             )
         })?;
+        // #142: show cards reach local files only through episode units, so a
+        // unitless series/anime match would hide the file from every surface.
+        if file.media_kind != "movie" && units.is_empty() {
+            return Err(coded_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "EPISODE_REQUIRED",
+                "this file has no episode number, so it cannot be matched to a show",
+                Some(
+                    "Rename it with an episode number (S01E01, or \"Show - 01\" in a series or anime library) and rescan. Until then it stays playable as its own library card.",
+                ),
+            ));
+        }
         let hint = units.first().and_then(|u| {
             Some(EpisodeHint {
                 season: Some(u16::try_from(u.season).ok()?),
