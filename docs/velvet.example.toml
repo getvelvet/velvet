@@ -115,3 +115,8 @@ path = "./secrets.toml"
 # enabled = true
 # removable = true
 # sentinel = ".velvet-library"
+# nfo_precedence = "prefer_nfo"     # .nfo files and local artwork win over TMDb (default: they fill gaps)
+#
+# A series folder whose tvshow.nfo has a <title> and no TMDb, IMDb or TVDb ID is shown
+# as a show of its own, without asking TMDb. <lockdata>true</lockdata> in an .nfo makes
+# that file win whatever nfo_precedence says.
