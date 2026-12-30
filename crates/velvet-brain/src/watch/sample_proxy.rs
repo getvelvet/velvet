@@ -5,7 +5,10 @@ use super::{
     proxy::{self, ByteRange},
 };
 use crate::preflight::{
-    mkv::subblocks::{RangeSource, parse_content_range},
+    mkv::{
+        audio::{Step, Tap},
+        subblocks::{RangeSource, parse_content_range},
+    },
     model::SparseBytes,
 };
 use axum::{
@@ -53,7 +56,50 @@ impl Budget {
         take(&self.requests, 1)?;
         take(&self.bytes, len).map(|_| ())
     }
+    /// Pay for bytes read from this machine's own disk, which come in many small reads.
+    fn spend(&self, len: u64) -> Option<()> {
+        self.bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(len))
+            .ok()
+            .map(|_| ())
+    }
 }
+/// The least worth reading at once. Next door a jump over a video frame is free, so small reads
+/// pay. Across a network it costs a round trip, so the video is read through.
+const LOCAL_READ: usize = 32 << 10;
+const REMOTE_READ: usize = 1 << 20;
+/// One window of the heaviest soundtrack stays well under this.
+const MAX_COPY: usize = 48 << 20;
+
+/// What a walk has read and not yet used.
+#[derive(Default)]
+struct Ahead {
+    base: u64,
+    bytes: Vec<u8>,
+}
+impl Ahead {
+    /// Keep what is here from `at` on. What to read next, if `len` bytes are not all here.
+    fn want(&mut self, at: u64, len: usize, least: usize, size: u64) -> Option<(u64, usize)> {
+        match at.checked_sub(self.base).map(usize::try_from) {
+            Some(Ok(used)) if used <= self.bytes.len() => drop(self.bytes.drain(..used)),
+            _ => self.bytes.clear(),
+        }
+        self.base = at;
+        let next = at + self.bytes.len() as u64;
+        let missing = len.checked_sub(self.bytes.len()).filter(|n| *n > 0)?;
+        let left = usize::try_from(size.saturating_sub(next)).unwrap_or(usize::MAX);
+        Some((next, missing.max(least).min(left)))
+    }
+}
+
+/// Gives up the reads of a job that was dropped, wherever they run.
+pub struct Held(pub Arc<Reader>);
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.revoke();
+    }
+}
+
 pub struct Reader {
     service: Arc<WatchService>,
     source: SourceRecord,
@@ -151,6 +197,44 @@ impl Reader {
             }
         }
         Some(bytes)
+    }
+    /// The start of the file, as far as it is known without reading it again.
+    pub fn known_head(&self) -> Vec<u8> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let head = cache.available_from(0);
+        head[..head.len().min(REMOTE_READ)].to_vec()
+    }
+    /// Run `tap` to its end and hand it back with what it copied.
+    pub async fn copy(self: &Arc<Self>, mut tap: Tap) -> Option<(Tap, Vec<u8>)> {
+        let (mut out, mut ahead) = (vec![], Ahead::default());
+        if let SourceOrigin::Local(local) = self.source.origin() {
+            let (size, budget) = (self.size, self.budget.clone());
+            return local
+                .scan(self.cancel.subscribe(), move |read| {
+                    ahead.base = tap.at();
+                    while let Step::Need { at, len } =
+                        tap.walk(ahead.base, &ahead.bytes, &mut out)?
+                    {
+                        while let Some((at, len)) = ahead.want(at, len, LOCAL_READ, size) {
+                            (len > 0).then_some(())?;
+                            budget.spend(len as u64)?;
+                            ahead.bytes.extend(read(at, len).ok()?);
+                        }
+                        (out.len() <= MAX_COPY).then_some(())?;
+                    }
+                    Some((tap, out))
+                })
+                .await;
+        }
+        ahead.base = tap.at();
+        while let Step::Need { at, len } = tap.walk(ahead.base, &ahead.bytes, &mut out)? {
+            while let Some((at, len)) = ahead.want(at, len, REMOTE_READ, self.size) {
+                (len > 0).then_some(())?;
+                ahead.bytes.extend(self.read(at, len).await?);
+            }
+            (out.len() <= MAX_COPY).then_some(())?;
+        }
+        Some((tap, out))
     }
     async fn page(&self, at: u64, len: usize) -> Option<Vec<u8>> {
         {

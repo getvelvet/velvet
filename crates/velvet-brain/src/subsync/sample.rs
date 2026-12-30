@@ -1,14 +1,28 @@
 //! One revocable, low-priority decoder. Playback never acquires this permit.
-use super::vad::{self, Window};
+//!
+//! A Matroska soundtrack is cut out of its file here ([`Soundtrack`]) and fed to one FFmpeg a
+//! window at a time, so starting it is paid for once, and it neither sees the video nor opens a
+//! connection. The next window is only read if the last ones did not settle the question.
+//! Anything else goes through the loopback projection, one FFmpeg per window.
+use super::{
+    correlate::Proof,
+    vad::{self, Window},
+};
 use crate::{
     BrainState,
-    preflight::{mkv::clusters, model::Container},
+    preflight::{
+        cues::CueIndex,
+        mkv::{audio::Soundtrack, clusters},
+        model::{AudioCodec, AudioTrack, Container},
+    },
     watch::{
-        ProbedSource, SourceRecord,
-        sample_proxy::{Budget, LIMIT, Projection, Reader},
+        ProbedSource, SourceOrigin, SourceRecord,
+        sample_proxy::{Budget, Held, LIMIT, Projection, Reader},
+        supervisor::sample_child,
     },
 };
 use std::{
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
@@ -16,9 +30,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::{OwnedSemaphorePermit, watch},
-    time::{Instant, timeout_at},
+    time::{Instant, timeout, timeout_at},
 };
 
 pub fn plan(duration: i64, size: u64, cues: &[(i64, i64)]) -> Option<(Vec<i64>, i64)> {
@@ -96,11 +110,6 @@ pub(super) fn args(
     }
     // FFmpeg's default (no -copyts) subtracts input start_time and accurate
     // -ss subtracts the requested start. Pad any later first audio PTS.
-    let filter = if surround {
-        "pan=3c|c0=FC|c1=FL|c2=FR,aresample=8000:async=1:first_pts=0"
-    } else {
-        "aresample=8000:async=1:first_pts=0"
-    };
     a.extend(
         [
             "-f",
@@ -115,17 +124,71 @@ pub(super) fn args(
             "-sn",
             "-dn",
             "-af",
-            filter,
-            "-ac",
-            if surround { "3" } else { "1" },
-            "-ar",
-            "8000",
-            "-f",
-            "s16le",
-            "pipe:1",
+            if surround { SURROUND } else { MONO },
         ]
         .map(String::from),
     );
+    a.extend(pcm(surround));
+    a
+}
+const MONO: &str = "aresample=8000:async=1:first_pts=0";
+const SURROUND: &str = "pan=3c|c0=FC|c1=FL|c2=FR,aresample=8000:async=1:first_pts=0";
+fn pcm(surround: bool) -> impl Iterator<Item = String> {
+    let channels = if surround { "3" } else { "1" };
+    ["-ac", channels, "-ar", "8000", "-f", "s16le", "pipe:1"]
+        .into_iter()
+        .map(String::from)
+}
+
+/// For a decoder fed copied windows on a clock of their own. It may open nothing but its pipes.
+fn pipe_args(codec: AudioCodec, surround: bool) -> Vec<String> {
+    let mut a: Vec<_> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "quiet",
+        "-protocol_whitelist",
+        "pipe",
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
+        "-probesize",
+        "524288",
+        "-analyzeduration",
+        "500000",
+    ]
+    .map(String::from)
+    .to_vec();
+    if matches!(codec, AudioCodec::Dts | AudioCodec::DtsHd) {
+        // The lossless layer only refines what the core already says out loud.
+        a.extend(["-core_only", "1"].map(String::from));
+    }
+    let filter = if surround { SURROUND } else { MONO };
+    let filter = if codec == AudioCodec::TrueHd {
+        // 1200 frames a second cost more to pass around than to decode.
+        format!("asetnsamples=n=2400:p=0,{filter}")
+    } else {
+        filter.into()
+    };
+    // Keep the clock as given, and hold nothing back: the next window waits on this one.
+    a.extend(
+        [
+            "-copyts",
+            "-f",
+            "matroska",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:a:0",
+            "-af",
+            &filter,
+            "-flush_packets",
+            "1",
+        ]
+        .map(String::from),
+    );
+    a.extend(pcm(surround));
     a
 }
 
@@ -147,7 +210,7 @@ pub(super) async fn decode(
     if stop.has_changed().ok()? {
         return None;
     }
-    let child = crate::watch::supervisor::sample_child(info, &argv(&grant.url))?;
+    let child = sample_child(info, &argv(&grant.url), Stdio::null())?;
     let mut running = Running {
         grant: Some(grant),
         child: Some(child),
@@ -220,7 +283,7 @@ pub struct Reading {
 #[derive(Default)]
 struct Heard {
     /// Where to listen, and for how long. Fixed once the first window is in.
-    plan: (Vec<i64>, i64),
+    plan: Vec<(i64, i64)>,
     windows: Vec<Window>,
 }
 impl Reading {
@@ -263,6 +326,144 @@ impl Drop for Attempt<'_> {
     }
 }
 
+/// What listening came to.
+pub enum Verdict {
+    /// The subtitle is in sync. Not everything was read, only enough to prove that.
+    InSync,
+    /// Everything there was to hear.
+    Heard(Vec<Window>),
+}
+
+/// The soundtrack to decode for `track`. A TrueHD track costs ten times what the AC-3 made from
+/// the same mix does, and discs carry both. Only a surround track in the same language will do:
+/// a stereo one may be a commentary nobody labelled.
+fn cheapest<'a>(track: &'a AudioTrack, tracks: &'a [AudioTrack]) -> &'a AudioTrack {
+    if track.codec != AudioCodec::TrueHd {
+        return track;
+    }
+    let twin = |t: &&AudioTrack| {
+        matches!(t.codec, AudioCodec::Ac3 | AudioCodec::Eac3)
+            && t.channels.is_some_and(|n| n >= 6)
+            && !t.is_commentary
+            && t.stream_index.is_some()
+            && t.lang.is_some()
+            && t.lang == track.lang
+    };
+    tracks.iter().find(twin).unwrap_or(track)
+}
+
+/// Lead-in for a decoder to find its feet, and run-out so that nothing of the window is still
+/// inside it when the input pauses.
+const MARGIN: i64 = 300;
+/// Between two windows on the decoder's clock. FFmpeg fills a jump over 100 ms with silence,
+/// which puts every window exactly in its place. The rest is room for the longest audio frames.
+const JUMP: i64 = 1_000;
+/// Reading and decoding one window. The first also starts the decoder.
+const PER_WINDOW: Duration = Duration::from_secs(6);
+/// Windows at least twice this long are listened to in halves, the second halves last.
+const ENOUGH: i64 = 10_000;
+
+/// A decoder fed one copied window after another.
+struct Ear {
+    soundtrack: Soundtrack,
+    reader: Arc<Reader>,
+    surround: bool,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    /// Where the next window goes on the decoder's clock, and how much of that clock has been
+    /// read back.
+    next: i64,
+    read: i64,
+    running: Running,
+}
+impl Ear {
+    async fn open(
+        state: &BrainState,
+        reader: &Arc<Reader>,
+        track: &AudioTrack,
+        slot: &Slot,
+    ) -> Option<Self> {
+        let ordinal = track.stream_index?;
+        let soundtrack = match Soundtrack::read(&reader.known_head(), ordinal) {
+            Some(known) => known,
+            None => Soundtrack::read(&reader.read(0, 1 << 20).await?, ordinal)?,
+        };
+        let surround = is_surround(track);
+        let info = state.watch.ffmpeg().await?;
+        let mut child = sample_child(info, &pipe_args(track.codec, surround), Stdio::piped())?;
+        let (stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
+        let mut ear = Self {
+            soundtrack,
+            reader: reader.clone(),
+            surround,
+            stdin,
+            stdout,
+            next: 0,
+            read: 0,
+            running: Running {
+                grant: None,
+                child: Some(child),
+                slot: slot.clone(),
+            },
+        };
+        ear.stdin.write_all(ear.soundtrack.head()).await.ok()?;
+        Some(ear)
+    }
+
+    async fn hear(&mut self, index: Option<&CueIndex>, at: (i64, i64), end: i64) -> Option<Window> {
+        let (mut start, len) = at;
+        // Tracks are interleaved loosely, so begin a little before the lead-in.
+        let from = (start - 2 * MARGIN).max(0);
+        let keyframes = index.map_or(&[][..], |c| &c.keyframe_positions);
+        let cluster = if keyframes.is_empty() {
+            let (found, time) = clusters::project(self.reader.clone(), from, end).await?;
+            // It may only get near. Listen from where it did.
+            start = start.max(time + 2 * MARGIN);
+            found.base
+        } else {
+            let before = keyframes.partition_point(|&(ms, _)| ms <= from);
+            keyframes[before.saturating_sub(1)].1
+        };
+        let (from, to) = (start - MARGIN, start + len + MARGIN);
+        let tap = self
+            .soundtrack
+            .tap(cluster, self.reader.size, from, to, self.next);
+        let (mut tap, mut copy) = self.reader.copy(tap).await?;
+        if tap.last()? < to - MARGIN / 2 {
+            tap.repeat(to, &mut copy)?;
+        }
+        let width = if self.surround { 48 } else { 16 };
+        let skip = ((self.next + MARGIN - self.read) * width) as usize;
+        let mut pcm = vec![0; skip + (len * width) as usize];
+        // It writes while it reads, so do both.
+        tokio::try_join!(
+            self.stdin.write_all(&copy),
+            self.stdout.read_exact(&mut pcm)
+        )
+        .ok()?;
+        self.read = self.next + MARGIN + len;
+        self.next = self.read + MARGIN + JUMP;
+        let surround = self.surround;
+        tokio::task::spawn_blocking(move || vad::detect(start, &pcm[skip..], surround))
+            .await
+            .ok()
+    }
+
+    /// Nothing is left to say, so there is nothing to wait for but the end of the process.
+    async fn close(mut self) {
+        if let Some(child) = &mut self.running.child {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        self.running.child.take();
+    }
+}
+
+fn is_surround(track: &AudioTrack) -> bool {
+    track.channels.is_some_and(|n| n >= 4)
+}
+
+/// Listen until `proof` holds, or to everything there is.
 #[allow(clippy::too_many_arguments)]
 pub async fn sample(
     state: &BrainState,
@@ -270,26 +471,42 @@ pub async fn sample(
     p: &ProbedSource,
     audio: usize,
     cues: &[(i64, i64)],
+    mut proof: Option<Proof>,
     mut stop: watch::Receiver<u64>,
     slot: Slot,
     reading: &Reading,
-) -> Option<Vec<Window>> {
+) -> Option<Verdict> {
     let f = &p.facts;
     let size = f.size_bytes.or(source.size_bytes)?;
     let duration = i64::try_from(f.duration_ms?).ok()?;
-    let (starts, len) = {
-        let mut heard = reading.heard();
-        if heard.windows.is_empty() {
-            heard.plan = plan(duration, size, cues)?;
-        }
-        heard.plan.clone()
-    };
     let track = f
         .audio_tracks
         .iter()
         .find(|a| a.stream_index == Some(audio) && !a.is_commentary)?;
-    let surround = track.channels.is_some_and(|n| n >= 4);
+    let track = cheapest(track, &f.audio_tracks);
     let mp4 = f.container == Container::Mp4;
+    // What an interrupted attempt or another subtitle had read already may be enough.
+    let known = reading.heard().windows.clone();
+    if let Some(proof) = &mut proof
+        && known.iter().any(|w| proof.hear(w))
+    {
+        return Some(Verdict::InSync);
+    }
+    let plan = |halves: bool| {
+        let mut heard = reading.heard();
+        if heard.windows.is_empty() {
+            let (starts, len) = plan(duration, size, cues)?;
+            let parts = if halves && len >= 2 * ENOUGH { 2 } else { 1 };
+            let len = len / parts;
+            let part = |i| starts.iter().map(move |start| (start + i * len, len));
+            heard.plan = (0..parts).flat_map(part).collect();
+        }
+        Some(heard.plan.clone())
+    };
+    // Every window costs a remote reader the video before its lead-in as well, so only a file on
+    // this machine is worth visiting twice as often.
+    let local = matches!(source.origin(), SourceOrigin::Local(_));
+    let mut windows = plan(!mp4 && local)?;
     if !f.verified
         || (!mp4 && f.container != Container::Mkv)
         || !state.watch.upstream_allowed(source).await
@@ -301,50 +518,104 @@ pub async fn sample(
         had: reading.budget.bytes_left(),
         done: false,
     };
-    let reader = Reader::within(&state.watch, source, size, reading.budget.clone());
-    let finished = reading.heard().windows.len();
-    for start in starts.into_iter().skip(finished) {
+    let reader = || Reader::within(&state.watch, source, size, reading.budget.clone());
+    // However this ends, its reads end with it.
+    let mut held = Held(reader());
+    let mut shutdown = state.watch.shutdown_rx();
+    let mut ear = if mp4 {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return None,
+            _ = shutdown.wait_for(|v| *v) => return None,
+            ear = timeout(PER_WINDOW, Ear::open(state, &held.0, track, &slot)) => ear.ok().flatten(),
+        }
+    };
+    if ear.is_none() {
+        windows = plan(false)?;
+    }
+    let mut next = known.len();
+    while let Some(&at) = windows.get(next) {
         if stop.has_changed().ok()? {
             return None;
         }
-        let (projection, t0, seek) = if !mp4
-            && p.cue_index
-                .as_ref()
-                .is_none_or(|c| c.keyframe_positions.is_empty())
-        {
-            let (projection, t) = tokio::select! {
+        let mut window = None;
+        if let Some(open) = &mut ear {
+            let hear = open.hear(p.cue_index.as_deref(), at, duration);
+            window = tokio::select! {
                 biased;
                 _ = stop.changed() => return None,
-                p = clusters::project(reader.clone(), start, duration) => p?,
+                _ = shutdown.wait_for(|v| *v) => return None,
+                w = timeout(PER_WINDOW, hear) => w.ok().flatten(),
             };
-            (projection, t, None)
-        } else {
-            (
-                Projection {
-                    reader: reader.clone(),
-                    prefix: Arc::default(),
-                    base: 0,
-                },
-                start,
-                Some(start),
-            )
+            if window.is_none() {
+                // Not a layout this can cut, or not a stream FFmpeg takes from a pipe. The rest
+                // goes the long way round.
+                ear.take()?.close().await;
+                // A read that was too slow would otherwise go on beside the next.
+                held = Held(reader());
+                windows = plan(false)?;
+                continue;
+            }
+        }
+        let window = match window {
+            Some(window) => window,
+            None => project(state, p, track, &held.0, at, &mut stop, &slot).await?,
         };
-        let cap = len as usize * 16 * if surround { 3 } else { 1 };
-        let pcm = decode(
-            state,
-            projection,
-            |url| args(url, mp4, seek, len, audio, surround),
-            cap,
-            &mut stop,
-            &slot,
-        )
-        .await?;
-        let window = tokio::task::spawn_blocking(move || vad::detect(t0, &pcm, surround))
-            .await
-            .ok()?;
+        next += 1;
+        let proven = proof.as_mut().is_some_and(|proof| proof.hear(&window));
         reading.heard().windows.push(window);
+        if proven {
+            if let Some(ear) = ear {
+                ear.close().await;
+            }
+            attempt.done = true;
+            return Some(Verdict::InSync);
+        }
     }
-    reader.revoke();
+    if let Some(ear) = ear {
+        ear.close().await;
+    }
     attempt.done = true;
-    Some(reading.heard().windows.clone())
+    Some(Verdict::Heard(reading.heard().windows.clone()))
+}
+
+/// One window through the loopback projection, for what cannot be copied out of its file.
+#[allow(clippy::too_many_arguments)]
+async fn project(
+    state: &BrainState,
+    p: &ProbedSource,
+    track: &AudioTrack,
+    reader: &Arc<Reader>,
+    (start, len): (i64, i64),
+    stop: &mut watch::Receiver<u64>,
+    slot: &Slot,
+) -> Option<Window> {
+    let duration = i64::try_from(p.facts.duration_ms?).ok()?;
+    let mp4 = p.facts.container == Container::Mp4;
+    let surround = is_surround(track);
+    let index = p.cue_index.as_ref();
+    let (projection, t0, seek) = if !mp4 && index.is_none_or(|c| c.keyframe_positions.is_empty()) {
+        let (projection, t) = tokio::select! {
+            biased;
+            _ = stop.changed() => return None,
+            p = clusters::project(reader.clone(), start, duration) => p?,
+        };
+        (projection, t, None)
+    } else {
+        let projection = Projection {
+            reader: reader.clone(),
+            prefix: Arc::default(),
+            base: 0,
+        };
+        (projection, start, Some(start))
+    };
+    let audio = track.stream_index?;
+    let cap = len as usize * 16 * if surround { 3 } else { 1 };
+    let argv = |url: &str| args(url, mp4, seek, len, audio, surround);
+    let pcm = decode(state, projection, argv, cap, stop, slot).await?;
+    tokio::task::spawn_blocking(move || vad::detect(t0, &pcm, surround))
+        .await
+        .ok()
 }

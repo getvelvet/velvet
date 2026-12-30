@@ -98,6 +98,43 @@ impl LocalSource {
         .map_err(|e| anyhow!("local range task failed: {e}"))?
     }
 
+    /// Hand `work` positional reads of this file, all through one descriptor. Every read holds
+    /// the file to its revision and the library to its lease, as [`relay`] does, and stops once
+    /// `cancelled`. They wait behind other users of the disk.
+    pub async fn scan<T: Send + 'static>(
+        self: &Arc<Self>,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+        work: impl FnOnce(&mut dyn FnMut(u64, usize) -> io::Result<Vec<u8>>) -> Option<T>
+        + Send
+        + 'static,
+    ) -> Option<T> {
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = source.open().ok()?;
+            let revision = source.file.revision;
+            let allowed = || {
+                if *cancelled.borrow() || source.lease.is_revoked() {
+                    return Err(io::Error::from(ErrorKind::BrokenPipe));
+                }
+                if fs_safe::stat(&file)?.revision() != revision {
+                    return Err(io::Error::from(ErrorKind::InvalidData));
+                }
+                Ok(())
+            };
+            crate::process::background_io(|| {
+                work(&mut |at, len| {
+                    allowed()?;
+                    let bytes = probe::read_at(&file, at, len)?;
+                    allowed()?;
+                    Ok(bytes)
+                })
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Read a local MKV's `Cues` index (bounded by the same caps as remote preflight).
     pub async fn read_cue_index(self: &Arc<Self>) -> Option<crate::preflight::cues::CueIndex> {
         let source = self.clone();

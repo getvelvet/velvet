@@ -556,18 +556,25 @@ fn sample_env(
         .filter_map(move |&name| Some((name, var(name)?)))
 }
 
-/// Short-lived, read-only analysis child. No inherited FFREPORT or proxy credentials.
-pub(crate) fn sample_child(info: &FfmpegInfo, argv: &[String]) -> Option<tokio::process::Child> {
-    process::tokio_command(&info.path)
+/// Short-lived, read-only analysis child, behind playback in line for the CPU. No inherited
+/// FFREPORT or proxy credentials.
+pub(crate) fn sample_child(
+    info: &FfmpegInfo,
+    argv: &[String],
+    stdin: Stdio,
+) -> Option<tokio::process::Child> {
+    let child = process::tokio_command(&info.path)
         .env_clear()
         .envs(sample_env(|name| std::env::var_os(name)))
         .args(argv)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .ok()
+        .ok()?;
+    process::give_way(&child);
+    Some(child)
 }
 
 #[cfg(test)]

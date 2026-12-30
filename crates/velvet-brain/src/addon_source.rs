@@ -133,6 +133,16 @@ impl AddonSources {
         self.probes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether [`Self::probe`] would answer from memory.
+    pub(crate) fn is_probed(&self, relay: &AddonRelay) -> bool {
+        let now = Instant::now();
+        match self.probes().get(&relay.id()) {
+            Some(Probe::Known { again, .. }) => again.is_none_or(|again| now < again),
+            Some(Probe::Failed { until }) => now < *until,
+            Some(Probe::Flying { .. }) | None => false,
+        }
+    }
+
     /// Whether `relay` can still be read. Costs no request.
     pub(crate) fn is_live(&self, relay: &AddonRelay) -> bool {
         self.plugins.relay_is_live(relay)
