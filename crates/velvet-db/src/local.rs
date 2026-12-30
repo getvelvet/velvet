@@ -1,10 +1,12 @@
 //! Inventory and identity for host-configured media. Missing and offline rows retain their IDs.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::sqlite::{Connection, Row, params};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use velvet_proto::{MediaItem, MediaKind};
 
 use crate::{
     InventoryWrite, ReleaseFactsRow, VelvetDb, check_failpoint,
@@ -12,6 +14,7 @@ use crate::{
 };
 
 /// Exact normalized title recall on a held connection (at most two ids).
+/// The receipt work of a local-only show never claims an unrelated file.
 pub(crate) async fn title_works_conn(
     conn: &Connection,
     title: &str,
@@ -31,6 +34,9 @@ pub(crate) async fn title_works_conn(
              FROM work_title_tokens t JOIN works w USING(work_id)
              WHERE t.token=?1 AND w.domain=?3 AND (?4 IS NULL OR w.year=?4)
                AND w.entity_kind NOT IN ('franchise','extra')
+               AND NOT EXISTS (SELECT 1 FROM entity_aliases a WHERE a.work_id=w.work_id
+                   AND a.namespace='legacy' AND a.entity_kind='work'
+                   AND a.external_id GLOB 'show:lshow_*')
              ORDER BY w.work_id",
         )
         .await?
@@ -63,8 +69,22 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             probed_fp INTEGER NOT NULL, media_kind TEXT NOT NULL, title TEXT NOT NULL,
             year INTEGER, tmdb_id INTEGER, imdb_id TEXT, work_id INTEGER,
             match_state INTEGER NOT NULL, missing_since TEXT, indexed_at TEXT NOT NULL,
-            certification TEXT, UNIQUE(library_id, rel_path)
+            certification TEXT, local_show_id TEXT,
+            nfo_locked INTEGER NOT NULL DEFAULT 0, nfo_title TEXT, nfo_sort_title TEXT,
+            nfo_overview TEXT, nfo_aired TEXT, nfo_runtime_mins INTEGER, nfo_set_name TEXT,
+            poster_path TEXT, backdrop_path TEXT, still_path TEXT, clearlogo_path TEXT,
+            UNIQUE(library_id, rel_path)
         );
+        CREATE TABLE IF NOT EXISTS local_shows (
+            show_id TEXT PRIMARY KEY, library_id TEXT NOT NULL, rel_dir TEXT NOT NULL,
+            media_kind TEXT NOT NULL, title TEXT NOT NULL, sort_title TEXT, year INTEGER,
+            overview TEXT, premiered TEXT, certification TEXT, tmdb_id INTEGER, imdb_id TEXT,
+            nfo_locked INTEGER NOT NULL DEFAULT 0, poster_path TEXT, backdrop_path TEXT,
+            clearlogo_path TEXT, palette_json TEXT, nfo_fp INTEGER NOT NULL,
+            UNIQUE(library_id, rel_dir)
+        );
+        CREATE INDEX IF NOT EXISTS local_shows_tmdb ON local_shows(tmdb_id);
+        CREATE INDEX IF NOT EXISTS local_shows_imdb ON local_shows(imdb_id);
         CREATE INDEX IF NOT EXISTS local_files_tmdb ON local_files(tmdb_id);
         CREATE INDEX IF NOT EXISTS local_files_imdb ON local_files(imdb_id);
         CREATE INDEX IF NOT EXISTS local_files_work ON local_files(work_id);
@@ -73,6 +93,9 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS local_file_units (
             file_id TEXT NOT NULL REFERENCES local_files(file_id),
             season INTEGER NOT NULL, episode INTEGER NOT NULL, abs_episode INTEGER,
+            airs_before_season INTEGER, airs_before_episode INTEGER, airs_after_season INTEGER,
+            unit_title TEXT, unit_overview TEXT, unit_aired TEXT,
+            from_nfo INTEGER NOT NULL DEFAULT 0, unit_locked INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(file_id, season, episode)
         );
         CREATE INDEX IF NOT EXISTS local_units_episode ON local_file_units(season, episode);
@@ -86,7 +109,58 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
     )
     .await?;
     crate::ensure_column(conn, "local_libraries", "sentinel_stamp", "TEXT").await?;
-    crate::ensure_column(conn, "local_files", "certification", "TEXT").await
+    for (table, column, ty) in [
+        ("local_files", "certification", "TEXT"),
+        ("local_files", "local_show_id", "TEXT"),
+        ("local_files", "nfo_locked", "INTEGER NOT NULL DEFAULT 0"),
+        ("local_files", "nfo_title", "TEXT"),
+        ("local_files", "nfo_sort_title", "TEXT"),
+        ("local_files", "nfo_overview", "TEXT"),
+        ("local_files", "nfo_aired", "TEXT"),
+        ("local_files", "nfo_runtime_mins", "INTEGER"),
+        ("local_files", "nfo_set_name", "TEXT"),
+        ("local_files", "poster_path", "TEXT"),
+        ("local_files", "backdrop_path", "TEXT"),
+        ("local_files", "still_path", "TEXT"),
+        ("local_files", "clearlogo_path", "TEXT"),
+        ("local_file_units", "airs_before_season", "INTEGER"),
+        ("local_file_units", "airs_before_episode", "INTEGER"),
+        ("local_file_units", "airs_after_season", "INTEGER"),
+        ("local_file_units", "unit_title", "TEXT"),
+        ("local_file_units", "unit_overview", "TEXT"),
+        ("local_file_units", "unit_aired", "TEXT"),
+        ("local_file_units", "from_nfo", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "local_file_units",
+            "unit_locked",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        crate::ensure_column(conn, table, column, ty).await?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS local_files_show ON local_files(local_show_id);",
+    )
+    .await?;
+    Ok(())
+}
+
+/// `lshow_` plus 16 lowercase hex digits: a show that only a local
+/// `tvshow.nfo` describes.
+pub fn valid_local_show_id(raw: &str) -> bool {
+    raw.strip_prefix("lshow_").is_some_and(|hex| {
+        hex.len() == 16
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// The show id of a `series:lshow_…` media id (any show spelling).
+pub fn parse_local_show_id(media_id: &str) -> Option<&str> {
+    let (prefix, raw) = media_id.split_once(':')?;
+    (matches!(prefix, "series" | "anime" | "tv" | "show") && valid_local_show_id(raw))
+        .then_some(raw)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -135,7 +209,7 @@ pub struct LocalLibraryCounts {
     pub missing_files: i64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct FileRevision {
     pub dev: i64,
     pub ino: i64,
@@ -143,7 +217,29 @@ pub struct FileRevision {
     pub mtime_ns: i64,
 }
 
-#[derive(Clone, Debug)]
+/// Display metadata of one file's own `.nfo`, stored as written. Whether it
+/// wins over a provider is decided when a title is read.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalNfo {
+    pub locked: bool,
+    pub title: Option<String>,
+    pub sort_title: Option<String>,
+    pub overview: Option<String>,
+    pub aired: Option<String>,
+    pub runtime_mins: Option<i64>,
+    pub set_name: Option<String>,
+}
+
+/// Brain artwork paths of images found next to a file.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalArt {
+    pub poster: Option<String>,
+    pub backdrop: Option<String>,
+    pub still: Option<String>,
+    pub clearlogo: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct LocalFile {
     pub file_id: String,
     pub uid: String,
@@ -161,6 +257,124 @@ pub struct LocalFile {
     pub match_state: i64,
     pub missing_since: Option<String>,
     pub certification: Option<String>,
+    /// The local-only show this file belongs to. Never set with a provider match.
+    pub local_show_id: Option<String>,
+    pub nfo: LocalNfo,
+    pub art: LocalArt,
+}
+
+/// What one folder's `tvshow.nfo` says. With provider ids the row only supplies
+/// display metadata for that title; without any it is a show of its own.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalShow {
+    pub show_id: String,
+    pub library_id: String,
+    /// `.` for the library root.
+    pub rel_dir: String,
+    pub media_kind: String,
+    pub title: String,
+    pub sort_title: Option<String>,
+    pub year: Option<i64>,
+    pub overview: Option<String>,
+    pub premiered: Option<String>,
+    pub certification: Option<String>,
+    pub tmdb_id: Option<i64>,
+    pub imdb_id: Option<String>,
+    pub nfo_locked: bool,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub clearlogo_path: Option<String>,
+    pub palette_json: Option<String>,
+    pub nfo_fp: i64,
+}
+
+impl LocalShow {
+    pub fn is_local_only(&self) -> bool {
+        self.tmdb_id.is_none() && self.imdb_id.is_none()
+    }
+
+    pub fn media_id(&self) -> String {
+        format!("{}:{}", self.media_kind, self.show_id)
+    }
+
+    /// The card of a local-only show.
+    pub fn media_item(&self) -> MediaItem {
+        MediaItem {
+            id: self.media_id(),
+            kind: MediaKind::parse(&self.media_kind).unwrap_or(MediaKind::Series),
+            ids: Default::default(),
+            title: self.title.clone(),
+            year: self.year.and_then(|y| u16::try_from(y).ok()),
+            work_id: None,
+            certification: self.certification.clone(),
+            overview: self.overview.clone().unwrap_or_default(),
+            genres: vec![],
+            palette: self
+                .palette_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default(),
+            premiered: self.premiered.clone(),
+            rating: None,
+            rating_source: None,
+            mdblist_score: None,
+            runtime_mins: None,
+            director: None,
+            poster_path: self.poster_path.clone(),
+            landscape_path: None,
+            backdrop_path: self.backdrop_path.clone(),
+            clearlogo_path: self.clearlogo_path.clone(),
+            trailer_youtube_key: None,
+            original_language: None,
+            progress: None,
+            up_next: None,
+            airing: None,
+            poster_has_title: true,
+            backdrop_is_composed: false,
+            connections: vec![],
+            run: None,
+            print_ready: None,
+            saved: false,
+            watched: false,
+        }
+    }
+}
+
+/// Show rows one scan adds, changes or drops.
+#[derive(Clone, Debug, Default)]
+pub struct LocalShowChanges {
+    pub upserts: Vec<LocalShow>,
+    pub removed: Vec<String>,
+}
+
+impl LocalShowChanges {
+    pub fn is_empty(&self) -> bool {
+        self.upserts.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// A local-only show whose library is online, with its playable episodes in
+/// order. Mirrored in memory for Continue Watching and watched badges.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalShowView {
+    pub show: LocalShow,
+    pub episodes: Vec<LocalShowEpisode>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalShowEpisode {
+    pub season: u16,
+    pub episode: u16,
+    pub aired: Option<String>,
+}
+
+pub(crate) type LocalShowViews = HashMap<String, Arc<LocalShowView>>;
+
+/// The show whose local episodes are wanted.
+#[derive(Clone, Copy, Debug)]
+pub enum LocalShowKey<'a> {
+    Tmdb(i64),
+    Local(&'a str),
 }
 
 #[derive(Clone, Debug)]
@@ -169,11 +383,28 @@ pub struct LocalBrowseRow {
     pub indexed_at: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LocalUnit {
     pub season: i64,
     pub episode: i64,
     pub abs_episode: Option<i64>,
+    /// Where a special belongs in the regular run (stored, not yet shown).
+    pub airs_before_season: Option<i64>,
+    pub airs_before_episode: Option<i64>,
+    pub airs_after_season: Option<i64>,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub aired: Option<String>,
+    /// The coordinates come from an `.nfo`, not from the filename.
+    pub from_nfo: bool,
+    pub locked: bool,
+}
+
+impl LocalUnit {
+    /// An `.nfo` describes this episode.
+    pub fn has_nfo(&self) -> bool {
+        self.from_nfo || self.title.is_some() || self.overview.is_some() || self.aired.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -204,11 +435,22 @@ pub struct LocalLookup<'a> {
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub abs_episode: Option<i64>,
+    pub local_show_id: Option<&'a str>,
 }
 
 const COLS: &str = "f.file_id, f.uid, f.library_id, f.rel_path, f.dev, f.ino, f.size_bytes,
     f.mtime_ns, f.os_hash, f.probed_fp, f.media_kind, f.title, f.year, f.tmdb_id, f.imdb_id,
-    f.work_id, f.match_state, f.missing_since, f.certification";
+    f.work_id, f.match_state, f.missing_since, f.certification, f.local_show_id, f.nfo_locked,
+    f.nfo_title, f.nfo_sort_title, f.nfo_overview, f.nfo_aired, f.nfo_runtime_mins, f.nfo_set_name,
+    f.poster_path, f.backdrop_path, f.still_path, f.clearlogo_path";
+/// Number of columns in [`COLS`]: where a joined query's own columns start.
+const COL_COUNT: usize = 31;
+const UNIT_COLS: &str = "u.season, u.episode, u.abs_episode, u.airs_before_season,
+    u.airs_before_episode, u.airs_after_season, u.unit_title, u.unit_overview, u.unit_aired,
+    u.from_nfo, u.unit_locked";
+const SHOW_COLS: &str = "s.show_id, s.library_id, s.rel_dir, s.media_kind, s.title, s.sort_title,
+    s.year, s.overview, s.premiered, s.certification, s.tmdb_id, s.imdb_id, s.nfo_locked,
+    s.poster_path, s.backdrop_path, s.clearlogo_path, s.palette_json, s.nfo_fp";
 const LIVE: &str = "FROM local_files f JOIN local_libraries l USING(library_id)
     WHERE l.status = 'online' AND f.missing_since IS NULL";
 
@@ -235,7 +477,220 @@ fn file_row(r: &Row) -> Result<LocalFile> {
         match_state: r.get(16)?,
         missing_since: r.get(17)?,
         certification: r.get(18)?,
+        local_show_id: r.get(19)?,
+        nfo: LocalNfo {
+            locked: r.get::<i64>(20)? != 0,
+            title: r.get(21)?,
+            sort_title: r.get(22)?,
+            overview: r.get(23)?,
+            aired: r.get(24)?,
+            runtime_mins: r.get(25)?,
+            set_name: r.get(26)?,
+        },
+        art: LocalArt {
+            poster: r.get(27)?,
+            backdrop: r.get(28)?,
+            still: r.get(29)?,
+            clearlogo: r.get(30)?,
+        },
     })
+}
+
+/// A unit from [`UNIT_COLS`] starting at column `at`.
+fn unit_row(r: &Row, at: usize) -> Result<LocalUnit> {
+    Ok(LocalUnit {
+        season: r.get(at)?,
+        episode: r.get(at + 1)?,
+        abs_episode: r.get(at + 2)?,
+        airs_before_season: r.get(at + 3)?,
+        airs_before_episode: r.get(at + 4)?,
+        airs_after_season: r.get(at + 5)?,
+        title: r.get(at + 6)?,
+        overview: r.get(at + 7)?,
+        aired: r.get(at + 8)?,
+        from_nfo: r.get::<i64>(at + 9)? != 0,
+        locked: r.get::<i64>(at + 10)? != 0,
+    })
+}
+
+fn show_row(r: &Row) -> Result<LocalShow> {
+    Ok(LocalShow {
+        show_id: r.get(0)?,
+        library_id: r.get(1)?,
+        rel_dir: r.get(2)?,
+        media_kind: r.get(3)?,
+        title: r.get(4)?,
+        sort_title: r.get(5)?,
+        year: r.get(6)?,
+        overview: r.get(7)?,
+        premiered: r.get(8)?,
+        certification: r.get(9)?,
+        tmdb_id: r.get(10)?,
+        imdb_id: r.get(11)?,
+        nfo_locked: r.get::<i64>(12)? != 0,
+        poster_path: r.get(13)?,
+        backdrop_path: r.get(14)?,
+        clearlogo_path: r.get(15)?,
+        palette_json: r.get(16)?,
+        nfo_fp: r.get(17)?,
+    })
+}
+
+/// Every local-only show of an online library with at least one live episode.
+pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews> {
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT {SHOW_COLS}, u.season, u.episode, u.unit_aired
+                 FROM local_shows s
+                 JOIN local_libraries l ON l.library_id=s.library_id AND l.status='online'
+                 JOIN local_files f ON f.local_show_id=s.show_id AND f.missing_since IS NULL
+                 JOIN local_file_units u ON u.file_id=f.file_id
+                 WHERE s.tmdb_id IS NULL AND s.imdb_id IS NULL
+                 ORDER BY s.show_id, u.season, u.episode, u.unit_aired IS NULL, f.file_id"
+            ),
+            (),
+        )
+        .await?;
+    let mut views: HashMap<String, LocalShowView> = HashMap::new();
+    while let Some(r) = rows.next().await? {
+        let (Ok(season), Ok(episode)) = (
+            u16::try_from(r.get::<i64>(18)?),
+            u16::try_from(r.get::<i64>(19)?),
+        ) else {
+            continue;
+        };
+        let view = match views.entry(r.get(0)?) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(LocalShowView {
+                show: show_row(&r)?,
+                episodes: Vec::new(),
+            }),
+        };
+        if view
+            .episodes
+            .last()
+            .is_none_or(|e| (e.season, e.episode) != (season, episode))
+        {
+            view.episodes.push(LocalShowEpisode {
+                season,
+                episode,
+                aired: r.get(20)?,
+            });
+        }
+    }
+    Ok(views.into_iter().map(|(id, v)| (id, Arc::new(v))).collect())
+}
+
+/// Drop local-only shows nothing plays any more, then their catalog cards.
+async fn prune_shows(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM local_shows WHERE tmdb_id IS NULL AND imdb_id IS NULL AND NOT EXISTS (
+             SELECT 1 FROM local_files f
+             WHERE f.local_show_id=local_shows.show_id AND f.missing_since IS NULL)",
+        (),
+    )
+    .await?;
+    for kind in ["series", "anime"] {
+        conn.execute(
+            "DELETE FROM catalog_items WHERE id >= ?1 AND id < ?2 AND NOT EXISTS (
+                 SELECT 1 FROM local_shows s
+                 WHERE s.show_id=substr(catalog_items.id, length(?3)+2) AND s.media_kind=?3
+                   AND s.tmdb_id IS NULL AND s.imdb_id IS NULL)",
+            params![
+                format!("{kind}:lshow_").as_str(),
+                format!("{kind}:lshow`").as_str(),
+                kind
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Publish the card of a local-only show. It replaces the stored one: the
+/// folder is the only authority.
+async fn write_show_card(conn: &Connection, show: &LocalShow, now: &str) -> Result<()> {
+    if !show.is_local_only() {
+        return Ok(());
+    }
+    conn.prepare_cached(
+        "INSERT INTO catalog_items(id, kind, payload, updated_at) VALUES (?1,?2,?3,?4)
+         ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, payload=excluded.payload,
+             updated_at=excluded.updated_at",
+    )
+    .await?
+    .execute((
+        show.media_id(),
+        show.media_kind.as_str(),
+        serde_json::to_string(&show.media_item())?,
+        now,
+    ))
+    .await?;
+    Ok(())
+}
+
+async fn write_shows(conn: &Connection, changes: &LocalShowChanges, now: &str) -> Result<()> {
+    for id in &changes.removed {
+        conn.prepare_cached("DELETE FROM local_shows WHERE show_id=?1")
+            .await?
+            .execute((id.as_str(),))
+            .await?;
+    }
+    // Two folders can swap names in one scan.
+    for s in &changes.upserts {
+        conn.prepare_cached(
+            "UPDATE local_shows SET rel_dir='/' || show_id
+             WHERE library_id=?1 AND rel_dir=?2 AND show_id!=?3",
+        )
+        .await?
+        .execute((
+            s.library_id.as_str(),
+            s.rel_dir.as_str(),
+            s.show_id.as_str(),
+        ))
+        .await?;
+    }
+    for s in &changes.upserts {
+        conn.prepare_cached(
+            "INSERT INTO local_shows (show_id, library_id, rel_dir, media_kind, title, sort_title,
+                 year, overview, premiered, certification, tmdb_id, imdb_id, nfo_locked, poster_path,
+                 backdrop_path, clearlogo_path, palette_json, nfo_fp)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+             ON CONFLICT(show_id) DO UPDATE SET library_id=excluded.library_id,
+                 rel_dir=excluded.rel_dir, media_kind=excluded.media_kind, title=excluded.title,
+                 sort_title=excluded.sort_title, year=excluded.year, overview=excluded.overview,
+                 premiered=excluded.premiered, certification=excluded.certification,
+                 tmdb_id=excluded.tmdb_id, imdb_id=excluded.imdb_id,
+                 nfo_locked=excluded.nfo_locked, poster_path=excluded.poster_path,
+                 backdrop_path=excluded.backdrop_path, clearlogo_path=excluded.clearlogo_path,
+                 palette_json=excluded.palette_json, nfo_fp=excluded.nfo_fp",
+        )
+        .await?
+        .execute(params![
+            s.show_id.as_str(),
+            s.library_id.as_str(),
+            s.rel_dir.as_str(),
+            s.media_kind.as_str(),
+            s.title.as_str(),
+            s.sort_title.as_deref(),
+            s.year,
+            s.overview.as_deref(),
+            s.premiered.as_deref(),
+            s.certification.as_deref(),
+            s.tmdb_id,
+            s.imdb_id.as_deref(),
+            i64::from(s.nfo_locked),
+            s.poster_path.as_deref(),
+            s.backdrop_path.as_deref(),
+            s.clearlogo_path.as_deref(),
+            s.palette_json.as_deref(),
+            s.nfo_fp
+        ])
+        .await?;
+        write_show_card(conn, s, now).await?;
+    }
+    Ok(())
 }
 
 impl VelvetDb {
@@ -289,42 +744,200 @@ impl VelvetDb {
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
             let file = file_row(&r)?;
-            let indexed_at: String = r.get(19)?;
+            let indexed_at: String = r.get(COL_COUNT)?;
             out.push(LocalBrowseRow { file, indexed_at });
         }
         Ok(out)
     }
 
-    /// List live indexed episode units for a show `tmdb_id` across online local libraries
-    /// (used for TMDb-free series and season detail fallback alongside enabled adapters).
-    pub async fn local_series_units_by_tmdb(
+    /// Live indexed episode units of one show across online local libraries.
+    pub async fn local_series_units(
         &self,
-        tmdb_id: i64,
+        show: LocalShowKey<'_>,
         season: Option<u16>,
     ) -> Result<Vec<(LocalFile, LocalUnit)>> {
         let conn = self.lock_conn().await?;
+        let (column, id) = match show {
+            LocalShowKey::Tmdb(id) => ("f.tmdb_id", crate::sqlite::Value::Integer(id)),
+            LocalShowKey::Local(id) => {
+                ("f.local_show_id", crate::sqlite::Value::Text(id.to_owned()))
+            }
+        };
         let sql = format!(
-            "SELECT {COLS}, u.season, u.episode, u.abs_episode
+            "SELECT {COLS}, {UNIT_COLS}
              FROM local_files f
              JOIN local_libraries l USING(library_id)
              JOIN local_file_units u ON u.file_id = f.file_id
-             WHERE l.status = 'online' AND f.missing_since IS NULL
-               AND f.tmdb_id = ?1
+             WHERE l.status = 'online' AND f.missing_since IS NULL AND f.media_kind != 'movie'
+               AND {column} = ?1
                AND (?2 IS NULL OR u.season = ?2)
              ORDER BY u.season ASC, u.episode ASC, f.mtime_ns DESC, f.file_id ASC"
         );
+        let mut rows = conn.query(&sql, params![id, season.map(i64::from)]).await?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().await? {
+            out.push((file_row(&r)?, unit_row(&r, COL_COUNT)?));
+        }
+        Ok(out)
+    }
+
+    /// Every stored show folder, including those of offline libraries.
+    pub async fn local_shows(&self) -> Result<Vec<LocalShow>> {
+        let conn = self.lock_conn().await?;
         let mut rows = conn
-            .query(&sql, params![tmdb_id, season.map(i64::from)])
+            .query(
+                &format!("SELECT {SHOW_COLS} FROM local_shows s ORDER BY s.show_id"),
+                (),
+            )
             .await?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
-            let file = file_row(&r)?;
-            let unit = LocalUnit {
-                season: r.get(19)?,
-                episode: r.get(20)?,
-                abs_episode: r.get(21)?,
-            };
-            out.push((file, unit));
+            out.push(show_row(&r)?);
+        }
+        Ok(out)
+    }
+
+    /// A playable local-only show, from memory.
+    pub fn local_show_view(&self, show_id: &str) -> Option<Arc<LocalShowView>> {
+        crate::read(&self.cache.local_shows).get(show_id).cloned()
+    }
+
+    /// Every playable local-only show, from memory.
+    pub fn local_show_views(&self) -> Vec<Arc<LocalShowView>> {
+        crate::read(&self.cache.local_shows)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// `tvshow.nfo` metadata of provider-matched shows that still have a live
+    /// file under the same id.
+    pub async fn local_show_overlays(
+        &self,
+        tmdb_ids: &[i64],
+        imdb_ids: &[&str],
+    ) -> Result<Vec<LocalShow>> {
+        let conn = self.lock_conn().await?;
+        let mut out = Vec::new();
+        for (column, values) in overlay_keys(tmdb_ids, imdb_ids) {
+            for chunk in values.chunks(500) {
+                let sql = format!(
+                    "SELECT {SHOW_COLS} FROM local_shows s
+                     JOIN local_libraries l ON l.library_id=s.library_id AND l.status='online'
+                     WHERE s.{column} IN ({}) AND EXISTS (SELECT 1 FROM local_files f
+                         WHERE f.{column}=s.{column} AND f.library_id=s.library_id
+                           AND f.missing_since IS NULL AND f.media_kind != 'movie')
+                     ORDER BY s.nfo_locked DESC, s.show_id",
+                    placeholders(chunk.len())
+                );
+                let mut rows = conn
+                    .prepare_cached(&sql)
+                    .await?
+                    .query(chunk.to_vec())
+                    .await?;
+                while let Some(r) = rows.next().await? {
+                    out.push(show_row(&r)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Forget artwork paths whose image can't be shown, and keep the colors of
+    /// new show posters.
+    pub async fn settle_local_artwork(
+        &self,
+        unusable: &[String],
+        palettes: &[(String, String)],
+    ) -> Result<()> {
+        self.local_write_tx("failed to settle local artwork", async move |conn| {
+            let mut changed: HashSet<String> = HashSet::new();
+            for (id, palette) in palettes {
+                conn.execute(
+                    "UPDATE local_shows SET palette_json=?2 WHERE show_id=?1",
+                    (id.as_str(), palette.as_str()),
+                )
+                .await?;
+                changed.insert(id.clone());
+            }
+            for path in unusable {
+                for column in [
+                    "poster_path",
+                    "backdrop_path",
+                    "still_path",
+                    "clearlogo_path",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE local_files SET {column}=NULL WHERE {column}=?1"),
+                        (path.as_str(),),
+                    )
+                    .await?;
+                    if column == "still_path" {
+                        continue;
+                    }
+                    let mut rows = conn
+                        .query(
+                            &format!("SELECT show_id FROM local_shows WHERE {column}=?1"),
+                            (path.as_str(),),
+                        )
+                        .await?;
+                    while let Some(r) = rows.next().await? {
+                        changed.insert(r.get(0)?);
+                    }
+                    drop(rows);
+                    conn.execute(
+                        &format!("UPDATE local_shows SET {column}=NULL WHERE {column}=?1"),
+                        (path.as_str(),),
+                    )
+                    .await?;
+                }
+            }
+            let now = chrono::Utc::now().to_rfc3339();
+            for id in changed {
+                let mut rows = conn
+                    .query(
+                        &format!("SELECT {SHOW_COLS} FROM local_shows s WHERE s.show_id=?1"),
+                        (id.as_str(),),
+                    )
+                    .await?;
+                let show = match rows.next().await? {
+                    Some(r) => show_row(&r)?,
+                    None => continue,
+                };
+                drop(rows);
+                write_show_card(conn, &show, &now).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Live movie files that carry their own metadata or artwork.
+    pub async fn local_movie_overlays(
+        &self,
+        tmdb_ids: &[i64],
+        imdb_ids: &[&str],
+    ) -> Result<Vec<LocalFile>> {
+        let conn = self.lock_conn().await?;
+        let mut out = Vec::new();
+        for (column, values) in overlay_keys(tmdb_ids, imdb_ids) {
+            for chunk in values.chunks(500) {
+                let sql = format!(
+                    "SELECT {COLS} {LIVE} AND f.media_kind='movie' AND f.{column} IN ({})
+                       AND COALESCE(f.nfo_title,f.nfo_overview,f.nfo_aired,f.nfo_runtime_mins,
+                           f.poster_path,f.backdrop_path,f.clearlogo_path) IS NOT NULL
+                     ORDER BY f.nfo_locked DESC, f.file_id",
+                    placeholders(chunk.len())
+                );
+                let mut rows = conn
+                    .prepare_cached(&sql)
+                    .await?
+                    .query(chunk.to_vec())
+                    .await?;
+                while let Some(r) = rows.next().await? {
+                    out.push(file_row(&r)?);
+                }
+            }
         }
         Ok(out)
     }
@@ -393,6 +1006,12 @@ impl VelvetDb {
                 [id],
             )
             .await
+        } else if let Some(id) = parse_local_show_id(media_id) {
+            self.query_local(
+                &format!("SELECT {COLS} {LIVE} AND f.local_show_id=?1 ORDER BY f.file_id"),
+                [id],
+            )
+            .await
         } else {
             Ok(Vec::new())
         }
@@ -401,14 +1020,15 @@ impl VelvetDb {
     pub async fn local_lookup(&self, lookup: LocalLookup<'_>) -> Result<Vec<LocalFile>> {
         self.query_local(&format!(
             "SELECT {COLS} {LIVE}
-             AND f.match_state != 0 AND ((f.work_id = ?1) OR (f.tmdb_id = ?2) OR (f.imdb_id = ?3))
+             AND f.match_state != 0 AND ((f.work_id = ?1) OR (f.tmdb_id = ?2) OR (f.imdb_id = ?3)
+                  OR (f.local_show_id = ?8))
              AND (f.media_kind = ?4 OR (f.media_kind IN ('series','anime') AND ?4 IN ('series','anime')))
              AND ((?5 IS NULL AND ?6 IS NULL AND f.media_kind = 'movie')
                   OR EXISTS (SELECT 1 FROM local_file_units u WHERE u.file_id = f.file_id
                      AND ((u.season = ?5 AND u.episode = ?6) OR u.abs_episode = ?7)))
              ORDER BY f.file_id"
         ), params![lookup.work_id, lookup.tmdb_id, lookup.imdb_id, lookup.media_kind,
-            lookup.season, lookup.episode, lookup.abs_episode]).await
+            lookup.season, lookup.episode, lookup.abs_episode, lookup.local_show_id]).await
     }
 
     pub async fn local_unmatched(
@@ -429,6 +1049,7 @@ impl VelvetDb {
 
     /// Persist a manual match (or reset back to unmatched when `match_state == 0`)
     /// for a live indexed local file. Returns `Ok(None)` if the file is missing or unknown.
+    /// Either way the file leaves its local-only show; a rescan puts a cleared one back.
     pub async fn local_set_match(
         &self,
         file_id: &str,
@@ -438,11 +1059,12 @@ impl VelvetDb {
         match_state: i64,
     ) -> Result<Option<LocalFile>> {
         let updated = self
-            .write_tx("failed to update local file match", async move |conn| {
+            .local_write_tx("failed to update local file match", async move |conn| {
                 let changed = conn
                     .execute(
                         "UPDATE local_files
-                         SET tmdb_id = ?2, imdb_id = ?3, work_id = ?4, match_state = ?5
+                         SET tmdb_id = ?2, imdb_id = ?3, work_id = ?4, match_state = ?5,
+                             local_show_id = NULL
                          WHERE file_id = ?1 AND missing_since IS NULL
                            AND EXISTS (
                              SELECT 1 FROM local_libraries l
@@ -451,6 +1073,7 @@ impl VelvetDb {
                         params![file_id, tmdb_id, imdb_id, work_id, match_state],
                     )
                     .await?;
+                prune_shows(conn).await?;
                 Ok(changed > 0)
             })
             .await?;
@@ -477,16 +1100,12 @@ impl VelvetDb {
     pub async fn local_units(&self, file_id: &str) -> Result<Vec<LocalUnit>> {
         let conn = self.lock_conn().await?;
         let mut rows = conn.query(
-            "SELECT season, episode, abs_episode FROM local_file_units WHERE file_id = ?1 ORDER BY season, episode",
+            &format!("SELECT {UNIT_COLS} FROM local_file_units u WHERE u.file_id = ?1 ORDER BY u.season, u.episode"),
             (file_id,),
         ).await?;
         let mut units = Vec::new();
         while let Some(r) = rows.next().await? {
-            units.push(LocalUnit {
-                season: r.get(0)?,
-                episode: r.get(1)?,
-                abs_episode: r.get(2)?,
-            });
+            units.push(unit_row(&r, 0)?);
         }
         Ok(units)
     }
@@ -521,11 +1140,10 @@ impl VelvetDb {
         }
         let conn = self.lock_conn().await?;
         for chunk in file_ids.chunks(500) {
-            let placeholders: Vec<String> = (1..=chunk.len()).map(|n| format!("?{n}")).collect();
             let sql = format!(
-                "SELECT file_id, season, episode, abs_episode FROM local_file_units
-                 WHERE file_id IN ({}) ORDER BY file_id, season, episode",
-                placeholders.join(",")
+                "SELECT u.file_id, {UNIT_COLS} FROM local_file_units u
+                 WHERE u.file_id IN ({}) ORDER BY u.file_id, u.season, u.episode",
+                placeholders(chunk.len())
             );
             let params: Vec<crate::sqlite::Value> = chunk
                 .iter()
@@ -534,11 +1152,7 @@ impl VelvetDb {
             let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
             while let Some(r) = rows.next().await? {
                 let fid: String = r.get(0)?;
-                out.entry(fid).or_default().push(LocalUnit {
-                    season: r.get(1)?,
-                    episode: r.get(2)?,
-                    abs_episode: r.get(3)?,
-                });
+                out.entry(fid).or_default().push(unit_row(&r, 1)?);
             }
         }
         Ok(out)
@@ -621,7 +1235,7 @@ impl VelvetDb {
         if ops.is_empty() {
             return Ok(());
         }
-        self.write_tx("failed to reconcile local libraries", async move |conn| {
+        self.local_write_tx("failed to reconcile local libraries", async move |conn| {
             for op in ops {
                 match op {
                     LocalLibraryReconcileOp::MarkPending {
@@ -689,6 +1303,7 @@ impl VelvetDb {
                             (library_id.as_str(),),
                         )
                         .await?;
+                        delete_library_shows(conn, library_id).await?;
                         conn.execute(
                             "INSERT INTO local_libraries
                              (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
@@ -727,6 +1342,7 @@ impl VelvetDb {
                             (library_id.as_str(),),
                         )
                         .await?;
+                        delete_library_shows(conn, library_id).await?;
                         conn.execute(
                             "DELETE FROM local_libraries WHERE library_id = ?1",
                             (library_id.as_str(),),
@@ -750,7 +1366,7 @@ impl VelvetDb {
         kind: &str,
         clear_sentinel_stamp: bool,
     ) -> Result<()> {
-        self.write_tx("failed to mark local library pending", async move |conn| {
+        self.local_write_tx("failed to mark local library pending", async move |conn| {
             let sql = if clear_sentinel_stamp {
                 "INSERT INTO local_libraries
                  (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
@@ -783,7 +1399,7 @@ impl VelvetDb {
         root_path: &str,
         kind: &str,
     ) -> Result<()> {
-        self.write_tx("failed to disable local library", async move |conn| {
+        self.local_write_tx("failed to disable local library", async move |conn| {
             conn.execute(
                 "INSERT INTO local_libraries
                  (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
@@ -810,7 +1426,7 @@ impl VelvetDb {
         kind: &str,
         status: &str,
     ) -> Result<()> {
-        self.write_tx("failed to reset local library inventory", async move |conn| {
+        self.local_write_tx("failed to reset local library inventory", async move |conn| {
             conn.execute(
                 "DELETE FROM local_file_units WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
                 (library_id,),
@@ -823,6 +1439,7 @@ impl VelvetDb {
             .await?;
             conn.execute("DELETE FROM local_files WHERE library_id = ?1", (library_id,))
                 .await?;
+            delete_library_shows(conn, library_id).await?;
             conn.execute(
                 "INSERT INTO local_libraries
                  (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
@@ -847,7 +1464,7 @@ impl VelvetDb {
     /// Remove a local library row and its child inventory in one transaction.
     /// Watch progress, history, pins, and release facts are intentionally preserved.
     pub async fn local_library_delete(&self, library_id: &str) -> Result<()> {
-        self.write_tx("failed to delete local library", async move |conn| {
+        self.local_write_tx("failed to delete local library", async move |conn| {
             conn.execute(
                 "DELETE FROM local_file_units WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
                 (library_id,),
@@ -860,6 +1477,7 @@ impl VelvetDb {
             .await?;
             conn.execute("DELETE FROM local_files WHERE library_id = ?1", (library_id,))
                 .await?;
+            delete_library_shows(conn, library_id).await?;
             conn.execute(
                 "DELETE FROM local_libraries WHERE library_id = ?1",
                 (library_id,),
@@ -878,15 +1496,85 @@ impl VelvetDb {
         updates: &[LocalFileUpdate],
         missing: &[String],
     ) -> Result<()> {
-        let fail_after = self.local_scan_fail_limit();
-        self.bulk_write_tx(
-            "failed to commit local inventory",
-            async |conn: &Connection| {
-                write_scan(conn, fail_after, libraries, updates, missing).await
-            },
-        )
-        .await
+        self.apply_local_scan_with_shows(libraries, updates, missing, &LocalShowChanges::default())
+            .await
     }
+
+    /// [`Self::apply_local_scan`] together with the show folders it found. Files,
+    /// shows and their catalog cards become visible in one commit.
+    pub async fn apply_local_scan_with_shows(
+        &self,
+        libraries: &[LocalLibrary],
+        updates: &[LocalFileUpdate],
+        missing: &[String],
+        shows: &LocalShowChanges,
+    ) -> Result<()> {
+        let fail_after = self.local_scan_fail_limit();
+        let views = self
+            .bulk_write_tx(
+                "failed to commit local inventory",
+                async |conn: &Connection| {
+                    write_scan(conn, fail_after, libraries, updates, missing, shows).await?;
+                    load_show_views(conn).await
+                },
+            )
+            .await?;
+        *crate::write(&self.cache.local_shows) = views;
+        Ok(())
+    }
+
+    /// [`VelvetDb::write_tx`] for a change to the local inventory: the in-memory
+    /// shows follow the commit.
+    async fn local_write_tx<T>(
+        &self,
+        context: &'static str,
+        write: impl AsyncFnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let (out, views) = self
+            .write_tx(context, async move |conn: &Connection| {
+                let out = write(conn).await?;
+                Ok((out, load_show_views(conn).await?))
+            })
+            .await?;
+        *crate::write(&self.cache.local_shows) = views;
+        Ok(out)
+    }
+}
+
+fn placeholders(n: usize) -> String {
+    let list: Vec<String> = (1..=n).map(|n| format!("?{n}")).collect();
+    list.join(",")
+}
+
+fn overlay_keys(
+    tmdb_ids: &[i64],
+    imdb_ids: &[&str],
+) -> [(&'static str, Vec<crate::sqlite::Value>); 2] {
+    [
+        (
+            "tmdb_id",
+            tmdb_ids
+                .iter()
+                .map(|id| crate::sqlite::Value::Integer(*id))
+                .collect(),
+        ),
+        (
+            "imdb_id",
+            imdb_ids
+                .iter()
+                .map(|id| crate::sqlite::Value::Text((*id).to_owned()))
+                .collect(),
+        ),
+    ]
+}
+
+async fn delete_library_shows(conn: &Connection, library_id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM local_shows WHERE library_id = ?1",
+        (library_id,),
+    )
+    .await?;
+    prune_shows(conn).await
 }
 
 const UPSERT_LIBRARY: &str = "INSERT INTO local_libraries
@@ -902,8 +1590,11 @@ const VACATE_PATH: &str =
         OR (library_id=?2 AND rel_path=?3 AND file_id!=?1)";
 const UPSERT_FILE: &str = "INSERT INTO local_files
     (file_id, uid, library_id, rel_path, dev, ino, size_bytes, mtime_ns, os_hash, probed_fp,
-    media_kind, title, year, tmdb_id, imdb_id, work_id, match_state, missing_since, indexed_at, certification)
-    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?19)
+    media_kind, title, year, tmdb_id, imdb_id, work_id, match_state, missing_since, indexed_at, certification,
+    local_show_id, nfo_locked, nfo_title, nfo_sort_title, nfo_overview, nfo_aired, nfo_runtime_mins,
+    nfo_set_name, poster_path, backdrop_path, still_path, clearlogo_path)
+    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?19,
+        ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)
      ON CONFLICT(file_id) DO UPDATE SET library_id=excluded.library_id, rel_path=excluded.rel_path,
      dev=excluded.dev, ino=excluded.ino, size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns,
      os_hash=excluded.os_hash, probed_fp=excluded.probed_fp, media_kind=excluded.media_kind, title=excluded.title,
@@ -912,9 +1603,17 @@ const UPSERT_FILE: &str = "INSERT INTO local_files
      imdb_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.imdb_id ELSE excluded.imdb_id END,
      work_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.work_id ELSE excluded.work_id END,
      match_state=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.match_state ELSE excluded.match_state END,
+     local_show_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN NULL ELSE excluded.local_show_id END,
+     nfo_locked=excluded.nfo_locked, nfo_title=excluded.nfo_title, nfo_sort_title=excluded.nfo_sort_title,
+     nfo_overview=excluded.nfo_overview, nfo_aired=excluded.nfo_aired, nfo_runtime_mins=excluded.nfo_runtime_mins,
+     nfo_set_name=excluded.nfo_set_name, poster_path=excluded.poster_path, backdrop_path=excluded.backdrop_path,
+     still_path=excluded.still_path, clearlogo_path=excluded.clearlogo_path,
      missing_since=NULL, indexed_at=excluded.indexed_at";
 const DELETE_FILE_UNITS: &str = "DELETE FROM local_file_units WHERE file_id=?1";
-const INSERT_FILE_UNIT: &str = "INSERT INTO local_file_units VALUES (?1,?2,?3,?4)";
+const INSERT_FILE_UNIT: &str = "INSERT INTO local_file_units
+    (file_id, season, episode, abs_episode, airs_before_season, airs_before_episode, airs_after_season,
+     unit_title, unit_overview, unit_aired, from_nfo, unit_locked)
+    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)";
 const DELETE_FILE_SIDECARS: &str = "DELETE FROM local_sidecars WHERE file_id=?1";
 const INSERT_FILE_SIDECAR: &str = "INSERT INTO local_sidecars VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)";
 /// Ids per `IN (...)` statement when marking files missing.
@@ -926,6 +1625,7 @@ async fn write_scan(
     libraries: &[LocalLibrary],
     updates: &[LocalFileUpdate],
     missing: &[String],
+    shows: &LocalShowChanges,
 ) -> Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     for l in libraries {
@@ -1004,13 +1704,38 @@ async fn write_scan(
                 f.work_id,
                 f.match_state,
                 now.as_str(),
-                f.certification.as_deref()
+                f.certification.as_deref(),
+                f.local_show_id.as_deref(),
+                i64::from(f.nfo.locked),
+                f.nfo.title.as_deref(),
+                f.nfo.sort_title.as_deref(),
+                f.nfo.overview.as_deref(),
+                f.nfo.aired.as_deref(),
+                f.nfo.runtime_mins,
+                f.nfo.set_name.as_deref(),
+                f.art.poster.as_deref(),
+                f.art.backdrop.as_deref(),
+                f.art.still.as_deref(),
+                f.art.clearlogo.as_deref()
             ])
             .await?;
         delete_file_units.execute((f.file_id.as_str(),)).await?;
         for u in &update.units {
             insert_file_unit
-                .execute((f.file_id.as_str(), u.season, u.episode, u.abs_episode))
+                .execute(params![
+                    f.file_id.as_str(),
+                    u.season,
+                    u.episode,
+                    u.abs_episode,
+                    u.airs_before_season,
+                    u.airs_before_episode,
+                    u.airs_after_season,
+                    u.title.as_deref(),
+                    u.overview.as_deref(),
+                    u.aired.as_deref(),
+                    i64::from(u.from_nfo),
+                    i64::from(u.locked)
+                ])
                 .await?;
         }
         delete_file_sidecars.execute((f.file_id.as_str(),)).await?;
@@ -1033,7 +1758,8 @@ async fn write_scan(
             let _ = write_facts(&mut facts_stmt, facts).await?;
         }
     }
-    Ok(())
+    write_shows(conn, shows, &now).await?;
+    prune_shows(conn).await
 }
 
 #[cfg(test)]
@@ -1092,13 +1818,12 @@ mod tests {
                 imdb_id: None,
                 work_id: None,
                 match_state: 1,
-                missing_since: None,
-                certification: None,
+                ..LocalFile::default()
             },
             units: vec![LocalUnit {
                 season: 1,
                 episode: n,
-                abs_episode: None,
+                ..LocalUnit::default()
             }],
             sidecars: sidecars
                 .iter()
@@ -1245,5 +1970,313 @@ mod tests {
             .unwrap();
         let final_rows = snapshot(&db).await;
         assert!(final_rows.iter().any(|f| f.0 == "f060" && f.3.is_some()));
+    }
+
+    const SHOW: &str = "lshow_00000000000000aa";
+
+    fn show(id: &str, rel_dir: &str) -> LocalShow {
+        LocalShow {
+            show_id: id.into(),
+            library_id: "lib".into(),
+            rel_dir: rel_dir.into(),
+            media_kind: "series".into(),
+            title: "Reels".into(),
+            sort_title: None,
+            year: Some(1930),
+            overview: None,
+            premiered: None,
+            certification: Some("TV-G".into()),
+            tmdb_id: None,
+            imdb_id: None,
+            nfo_locked: false,
+            poster_path: Some(format!("/api/v1/artwork/poster/{}.webp", "b".repeat(64))),
+            backdrop_path: None,
+            clearlogo_path: None,
+            palette_json: None,
+            nfo_fp: 1,
+        }
+    }
+
+    fn episode(n: i64, show_id: &str) -> LocalFileUpdate {
+        let mut update = file(n, "Reels", &[]);
+        update.file.tmdb_id = None;
+        update.file.local_show_id = Some(show_id.into());
+        update.units[0].airs_before_season = Some(2);
+        update
+    }
+
+    async fn scan(db: &VelvetDb, files: &[LocalFileUpdate], upserts: Vec<LocalShow>) {
+        let shows = LocalShowChanges {
+            upserts,
+            removed: vec![],
+        };
+        db.apply_local_scan_with_shows(&[library()], files, &[], &shows)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn local_show_ids_have_one_spelling() {
+        assert!(valid_local_show_id(SHOW));
+        for bad in [
+            "lshow_",
+            "lshow_00000000000000AA",
+            "lshow_00000000000000a",
+            "lshow_00000000000000aaa",
+            "lshow_00000000000000ag",
+            "LSHOW_00000000000000aa",
+        ] {
+            assert!(!valid_local_show_id(bad), "{bad}");
+        }
+        for media in [
+            "series:lshow_00000000000000aa",
+            "anime:lshow_00000000000000aa",
+        ] {
+            assert_eq!(parse_local_show_id(media), Some(SHOW), "{media}");
+        }
+        for media in [
+            SHOW,
+            "movie:lshow_00000000000000aa",
+            "series:lshow_00000000000000aa:1:2",
+            "series:5",
+        ] {
+            assert_eq!(parse_local_show_id(media), None, "{media}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_show_lives_as_long_as_its_files() {
+        let (db, _dir) = test_db("local-shows").await;
+        let files = [episode(1, SHOW), episode(2, SHOW)];
+        scan(&db, &files, vec![show(SHOW, "Show")]).await;
+        let id = format!("series:{SHOW}");
+        let gone = async || {
+            assert!(db.local_shows().await.unwrap().is_empty());
+            assert!(db.local_show_view(SHOW).is_none());
+            assert!(db.get_catalog_item(&id).await.unwrap().is_none());
+        };
+
+        let view = db.local_show_view(SHOW).unwrap();
+        assert_eq!(view.episodes.len(), 2);
+        let card = db.get_catalog_item(&id).await.unwrap().unwrap();
+        assert_eq!((card.title.as_str(), card.year), ("Reels", Some(1930)));
+        let poster = view.show.poster_path.clone().unwrap();
+        assert!(db.active_artwork_paths().await.unwrap().contains(&poster));
+        let unit = db.local_units("f001").await.unwrap().remove(0);
+        assert_eq!(unit.airs_before_season, Some(2));
+
+        // What the parental check sees: the folder's rating, and only live files.
+        let evidence = db.resolve_title_parental_evidence(&id, None).await.unwrap();
+        assert_eq!(evidence.local_libraries, ["lib"]);
+        assert_eq!(evidence.certification.as_deref(), Some("TV-G"));
+        let none = db
+            .resolve_title_parental_evidence(&format!("{id}:1:9"), None)
+            .await
+            .unwrap();
+        assert!(none.local_libraries.is_empty());
+
+        // Files that vanish, an emptied library and a deleted one.
+        scan(&db, &files, vec![show(SHOW, "Show")]).await;
+        db.apply_local_scan(&[library()], &[], &["f001".into()])
+            .await
+            .unwrap();
+        assert_eq!(db.local_show_view(SHOW).unwrap().episodes.len(), 1);
+        db.apply_local_scan(&[library()], &[], &["f002".into()])
+            .await
+            .unwrap();
+        gone().await;
+        assert!(!db.active_artwork_paths().await.unwrap().contains(&poster));
+        scan(&db, &files, vec![show(SHOW, "Show")]).await;
+        db.local_library_delete("lib").await.unwrap();
+        gone().await;
+
+        scan(&db, &files, vec![show(SHOW, "Show")]).await;
+        // A file matched by hand leaves the show. The last one takes it along.
+        for n in ["f001", "f002"] {
+            assert!(db.local_show_view(SHOW).is_some());
+            db.local_set_match(n, Some(7), None, None, 2).await.unwrap();
+            let file = db.local_file(n).await.unwrap().unwrap();
+            assert_eq!((file.tmdb_id, file.local_show_id), (Some(7), None));
+        }
+        gone().await;
+        // Another scan of the same files respects the choice.
+        scan(&db, &files, vec![show(SHOW, "Show")]).await;
+        gone().await;
+    }
+
+    #[tokio::test]
+    async fn two_shows_can_trade_folders_in_one_scan() {
+        let (db, dir) = test_db("local-shows-swap").await;
+        let other = "lshow_00000000000000bb";
+        let files = [episode(1, SHOW), episode(2, other)];
+        scan(&db, &files, vec![show(SHOW, "A"), show(other, "B")]).await;
+        scan(&db, &[], vec![show(SHOW, "B"), show(other, "A")]).await;
+        let dirs = async |db: &VelvetDb| {
+            let mut dirs: Vec<_> = db
+                .local_shows()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.show_id, s.rel_dir))
+                .collect();
+            dirs.sort();
+            dirs
+        };
+        let swapped = [
+            (SHOW.to_owned(), "B".to_owned()),
+            (other.to_owned(), "A".to_owned()),
+        ];
+        assert_eq!(dirs(&db).await, swapped);
+
+        // An offline library hides its shows without forgetting them.
+        let mut offline = library();
+        offline.status = "offline".into();
+        db.apply_local_scan(&[offline], &[], &[]).await.unwrap();
+        assert!(db.local_show_view(SHOW).is_none());
+        assert_eq!(dirs(&db).await, swapped);
+        db.apply_local_scan(&[library()], &[], &[]).await.unwrap();
+        assert!(db.local_show_view(SHOW).is_some());
+
+        // They are in memory again after a restart.
+        drop(db);
+        let db = VelvetDb::open(dir.0.join("velvet.db")).await.unwrap();
+        assert_eq!(db.local_show_views().len(), 2);
+    }
+
+    /// The local tables as schema 0x560C had them.
+    const OLD_TABLES: &str = "
+        DROP TABLE local_shows;
+        DROP TABLE local_file_units;
+        DROP TABLE local_sidecars;
+        DROP TABLE local_files;
+        CREATE TABLE local_files (
+            file_id TEXT PRIMARY KEY, uid TEXT NOT NULL UNIQUE, library_id TEXT NOT NULL,
+            rel_path TEXT NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL,
+            size_bytes INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, os_hash TEXT,
+            probed_fp INTEGER NOT NULL, media_kind TEXT NOT NULL, title TEXT NOT NULL,
+            year INTEGER, tmdb_id INTEGER, imdb_id TEXT, work_id INTEGER,
+            match_state INTEGER NOT NULL, missing_since TEXT, indexed_at TEXT NOT NULL,
+            certification TEXT,
+            UNIQUE(library_id, rel_path)
+        );
+        CREATE TABLE local_file_units (
+            file_id TEXT NOT NULL REFERENCES local_files(file_id),
+            season INTEGER NOT NULL, episode INTEGER NOT NULL, abs_episode INTEGER,
+            PRIMARY KEY(file_id, season, episode)
+        );
+        INSERT INTO local_libraries (library_id, root_path, kind, status)
+            VALUES ('lib', '/media', 'series', 'online');
+        INSERT INTO local_files VALUES ('f001', 'loc:001', 'lib', 'Show/S01E01.mkv', 1, 11,
+            1048576, 7, 'hash', 1, 'series', 'Show', 1999, 5, 'tt5', NULL, 2, NULL,
+            '2026-01-01T00:00:00Z', 'TV-PG');
+        INSERT INTO local_file_units VALUES ('f001', 1, 1, 12);";
+
+    #[tokio::test]
+    async fn the_previous_schema_gains_local_shows_and_loses_nothing() {
+        let (db, dir) = test_db("local-shows-upgrade").await;
+        let path = dir.0.join("velvet.db");
+        // 0x560C is the schema that brought the Speech-Clock verdicts.
+        let (heard, now) = ("a".repeat(64), 1_800_000_000);
+        let verdict = crate::speech::SpeechVerdict::Timed {
+            ratio: 1.0,
+            offset_ms: -1_240.0,
+        };
+        db.put_speech_verdict(&heard, verdict, now).await.unwrap();
+        {
+            let conn = db.lock_write_conn().await.unwrap();
+            conn.execute_batch(OLD_TABLES).await.unwrap();
+            conn.execute(format!("PRAGMA user_version = {}", 0x560C_i64 << 16), ())
+                .await
+                .unwrap();
+        }
+        drop(db);
+        for _ in 0..2 {
+            let db = VelvetDb::open(&path).await.unwrap();
+            let file = db.local_file("f001").await.unwrap().unwrap();
+            assert_eq!((file.tmdb_id, file.match_state), (Some(5), 2));
+            assert_eq!(file.certification.as_deref(), Some("TV-PG"));
+            assert_eq!(
+                (file.local_show_id, file.nfo, file.art),
+                (None, LocalNfo::default(), LocalArt::default())
+            );
+            let unit = LocalUnit {
+                season: 1,
+                episode: 1,
+                abs_episode: Some(12),
+                ..Default::default()
+            };
+            assert_eq!(db.local_units("f001").await.unwrap(), [unit]);
+            assert!(db.local_shows().await.unwrap().is_empty());
+            let kept = db.speech_verdict(&heard, now).await.unwrap();
+            assert_eq!(kept, Some(verdict));
+            let conn = db.lock_conn().await.unwrap();
+            let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version")
+                .await
+                .unwrap();
+            assert_eq!(stamp >> 16, 0x560D);
+        }
+        // The copy to go back to is the old schema.
+        let backup = rusqlite::Connection::open(dir.0.join("velvet.db.pre-560c")).unwrap();
+        let columns: i64 = backup
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('local_files')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 20);
+        let verdicts: i64 = backup
+            .query_row("SELECT COUNT(*) FROM speech_verdicts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(verdicts, 1);
+
+        // The new tables work.
+        let db = VelvetDb::open(&path).await.unwrap();
+        scan(&db, &[episode(2, SHOW)], vec![show(SHOW, "Show")]).await;
+        assert!(db.local_show_view(SHOW).is_some());
+
+        // A build that is one schema behind refuses the file and leaves it alone.
+        let newer = 0x560E_i64 << 16;
+        {
+            let conn = db.lock_write_conn().await.unwrap();
+            conn.execute(format!("PRAGMA user_version = {newer}"), ())
+                .await
+                .unwrap();
+        }
+        drop(db);
+        let refused = VelvetDb::open(&path).await.err().expect("a newer schema");
+        assert!(refused.to_string().contains("newer than this Velvet build"));
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        let stamp: i64 = raw
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(stamp, newer);
+        assert!(!dir.0.join("velvet.db.pre-560e").exists());
+    }
+
+    #[tokio::test]
+    async fn unusable_artwork_is_forgotten_everywhere() {
+        let (db, _dir) = test_db("local-shows-art").await;
+        scan(&db, &[episode(1, SHOW)], vec![show(SHOW, "Show")]).await;
+        let id = format!("series:{SHOW}");
+        let poster = db.local_show_view(SHOW).unwrap().show.poster_path.clone();
+        let palette = serde_json::to_string(&velvet_proto::AdaptivePalette {
+            focus_rgb: [1, 2, 3],
+            ..Default::default()
+        })
+        .unwrap();
+        db.settle_local_artwork(&[], &[(SHOW.into(), palette)])
+            .await
+            .unwrap();
+        let card = db.get_catalog_item(&id).await.unwrap().unwrap();
+        assert_eq!(card.palette.focus_rgb, [1, 2, 3]);
+        assert_eq!(card.poster_path, poster);
+        db.settle_local_artwork(&[poster.unwrap()], &[])
+            .await
+            .unwrap();
+        assert_eq!(db.local_show_view(SHOW).unwrap().show.poster_path, None);
+        let card = db.get_catalog_item(&id).await.unwrap().unwrap();
+        assert_eq!(card.poster_path, None);
+        assert_eq!(card.palette.focus_rgb, [1, 2, 3]);
     }
 }

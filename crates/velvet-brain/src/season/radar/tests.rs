@@ -68,6 +68,7 @@ fn library_fixture() -> (tempfile::TempDir, BrainConfig) {
             enabled: true,
             removable: false,
             sentinel: None,
+            nfo_precedence: Default::default(),
         }],
         ..Default::default()
     };
@@ -185,6 +186,7 @@ pub(crate) fn disk(unit: u16) -> LocalFileUpdate {
             work_id: None,
             match_state: 1,
             missing_since: None,
+            ..LocalFile::default()
         },
         units: Vec::new(),
         sidecars: Vec::new(),
@@ -195,6 +197,7 @@ pub(crate) fn disk(unit: u16) -> LocalFileUpdate {
             season: 1,
             episode: i64::from(unit),
             abs_episode: None,
+            ..Default::default()
         });
     }
     f.facts = Some(facts(&f.file.uid, 0, unit));
@@ -536,6 +539,7 @@ async fn incomplete_and_contradictory_indexes_do_not_skip_the_requested_episode(
         season: 1,
         episode: 3,
         abs_episode: None,
+        ..Default::default()
     });
     let mut conflict = disk(4);
     conflict.file.imdb_id = Some("tt99999".into());

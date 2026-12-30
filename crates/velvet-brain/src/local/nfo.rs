@@ -1,13 +1,17 @@
-//! Safe, offline Jellyfin/Kodi `.nfo` provider ID extraction.
+//! Safe, offline Jellyfin/Kodi `.nfo` parsing: provider IDs, ratings, display
+//! metadata and episode coordinates.
 //!
 //! Reads regular files only via pinned descriptors (`fs_safe`), enforces a strict
-//! byte cap, rejects binary/malformed encodings, never expands XML entities or
-//! resolves external DTDs (zero XXE / billion-laughs surface), and tracks tag
+//! byte cap, rejects binary/malformed encodings, never expands declared entities or
+//! resolves external DTDs (zero XXE / billion-laughs surface; only the five XML
+//! escapes and numeric references are decoded, once), and tracks tag
 //! nesting depth so nested `<actor>` / `<set>` IDs are never mistaken for the
 //! movie or series identity.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io;
+use std::sync::Arc;
 
 use velvet_db::local::FileRevision;
 
@@ -23,6 +27,16 @@ const MAX_XML_DEPTH: usize = 64;
 /// Maximum character length accepted for `<mpaa>` / `<certification>` tags.
 const MAX_CERTIFICATION_CHARS: usize = 32;
 
+/// Decoded bytes kept of a `<plot>` / `<outline>`, and of any other field.
+const MAX_PLOT_BYTES: usize = 4096;
+const MAX_FIELD_BYTES: usize = 256;
+
+/// `<episodedetails>` blocks read from one multi-episode `.nfo`.
+const MAX_EPISODE_BLOCKS: usize = 16;
+
+/// Kodi's "after every episode of that season" marker in `<displayepisode>`.
+const DISPLAY_AFTER_SEASON: u16 = 4096;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum NfoKind {
     Movie,
@@ -32,21 +46,74 @@ pub(crate) enum NfoKind {
     Unknown,
 }
 
+impl NfoKind {
+    fn root_tag(self) -> Option<&'static str> {
+        match self {
+            Self::Movie => Some("movie"),
+            Self::TvShow => Some("tvshow"),
+            Self::Episode => Some("episodedetails"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// One `<episodedetails>` block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct NfoIds {
+pub(crate) struct EpisodeNfo {
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub aired: Option<String>,
+    pub runtime_mins: Option<i64>,
+    pub certification: Option<String>,
+    pub locked: bool,
+    pub airs_before_season: Option<u16>,
+    pub airs_before_episode: Option<u16>,
+    pub airs_after_season: Option<u16>,
+}
+
+impl EpisodeNfo {
+    /// Episode 0 names nothing; season 0 is Specials.
+    pub(crate) fn coordinates(&self) -> Option<(i64, i64)> {
+        let episode = self.episode.filter(|&e| e > 0)?;
+        Some((self.season?.into(), episode.into()))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Nfo {
     pub kind: NfoKind,
     pub tmdb: Option<i64>,
     pub imdb: Option<String>,
+    pub tvdb: Option<i64>,
+    /// Some other catalog (AniDB, TVmaze, …) scraped this title. Velvet can't
+    /// look the id up, but the folder isn't hand-curated either.
+    pub foreign_id: bool,
     pub certification: Option<String>,
+    /// `<lockdata>true</lockdata>`: these values are deliberate.
+    pub locked: bool,
+    pub title: Option<String>,
+    pub sort_title: Option<String>,
+    pub overview: Option<String>,
+    pub year: Option<i64>,
+    pub premiered: Option<String>,
+    pub runtime_mins: Option<i64>,
+    pub set_name: Option<String>,
+    pub episodes: Vec<EpisodeNfo>,
 }
 
-impl NfoIds {
+impl Nfo {
     pub(crate) fn has_ids(&self) -> bool {
-        self.tmdb.is_some() || self.imdb.is_some()
+        self.tmdb.is_some() || self.imdb.is_some() || self.tvdb.is_some()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        !self.has_ids() && self.certification.is_none()
+        *self
+            == Self {
+                kind: self.kind,
+                ..Self::default()
+            }
     }
 
     pub(crate) fn valid_for_movie(&self) -> bool {
@@ -64,22 +131,69 @@ impl NfoIds {
                 NfoKind::Episode | NfoKind::TvShow | NfoKind::Unknown
             )
     }
+
+    /// A `tvshow.nfo` with a title and no catalog behind it.
+    pub(crate) fn is_local_only_show(&self) -> bool {
+        self.kind == NfoKind::TvShow && self.title.is_some() && !self.has_ids() && !self.foreign_id
+    }
 }
 
-/// Candidate NFO IDs associated with a scanned video file.
+/// The `tvshow.nfo` that speaks for a directory. An unreadable or ambiguous
+/// one still marks the start of another show, so nothing is inherited past it.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum ShowNfo {
+    #[default]
+    Absent,
+    Valid(Arc<ShowFolder>),
+    Blocked {
+        /// The file is there but could not be read this time.
+        unreadable: bool,
+    },
+}
+
+impl ShowNfo {
+    pub(crate) fn valid(&self) -> Option<&Arc<ShowFolder>> {
+        match self {
+            Self::Valid(show) => Some(show),
+            _ => None,
+        }
+    }
+}
+
+/// One show folder: its `tvshow.nfo` and the artwork next to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShowFolder {
+    pub nfo: Nfo,
+    /// Relative to the library, `.` for its root.
+    pub rel_dir: String,
+    pub art: super::sidecar_art::Sidecars,
+    /// The folder's own name carries a provider tag.
+    pub tagged: bool,
+}
+
+impl ShowFolder {
+    pub(crate) fn is_local_only(&self) -> bool {
+        !self.tagged && self.nfo.is_local_only_show()
+    }
+}
+
+/// Candidate NFO metadata associated with a scanned video file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FileNfoCandidates {
     /// `<video_stem>.nfo` in the same directory as the video.
-    pub stem: Option<NfoIds>,
+    pub stem: Option<Arc<Nfo>>,
     /// `movie.nfo` in the same directory (populated ONLY when the directory has a single video).
-    pub movie_folder: Option<NfoIds>,
-    /// `tvshow.nfo` in the same directory or inherited from a show directory into a `Season N` child.
-    pub tvshow: Option<NfoIds>,
+    pub movie_folder: Option<Arc<Nfo>>,
+    /// The show folder this file sits in, directly or through a season folder.
+    pub show: Option<Arc<ShowFolder>>,
+    /// A local-only show further up. The file belongs to it only when it names
+    /// an episode itself.
+    pub outer_show: Option<Arc<ShowFolder>>,
 }
 
 /// Read and parse a pinned `.nfo` regular file without following symlinks or
 /// permitting TOCTOU swaps.
-pub(crate) fn read_nfo_pin(pin: &File, rev: FileRevision) -> io::Result<Option<NfoIds>> {
+pub(crate) fn read_nfo_pin(pin: &File, rev: FileRevision) -> io::Result<Option<Nfo>> {
     if !(1..=MAX_NFO_BYTES).contains(&rev.size_bytes) {
         return Ok(None);
     }
@@ -91,8 +205,8 @@ pub(crate) fn read_nfo_pin(pin: &File, rev: FileRevision) -> io::Result<Option<N
     Ok(parse_nfo_bytes(&bytes))
 }
 
-/// Parse provider IDs from raw `.nfo` bytes (UTF-8 with/without BOM, or UTF-16 LE/BE BOM).
-pub(crate) fn parse_nfo_bytes(bytes: &[u8]) -> Option<NfoIds> {
+/// Parse raw `.nfo` bytes (UTF-8 with/without BOM, or UTF-16 LE/BE BOM).
+pub(crate) fn parse_nfo_bytes(bytes: &[u8]) -> Option<Nfo> {
     if bytes.is_empty() || bytes.len() > MAX_NFO_BYTES as usize {
         return None;
     }
@@ -191,15 +305,48 @@ impl<T: PartialEq> FieldState<T> {
 enum CaptureTarget {
     Tmdb,
     Imdb,
+    Tvdb,
+    ForeignId,
     GenericId,
     Mpaa,
     Certification,
+    Lock,
+    Title,
+    SortTitle,
+    Plot,
+    Outline,
+    Year,
+    Premiered,
+    Runtime,
+    SetName,
+    Season,
+    Episode,
+    AirsBeforeSeason,
+    AirsBeforeEpisode,
+    AirsAfterSeason,
+    DisplaySeason,
+    DisplayEpisode,
+}
+
+impl CaptureTarget {
+    fn max_bytes(self) -> usize {
+        match self {
+            Self::Plot | Self::Outline => MAX_PLOT_BYTES,
+            _ => MAX_FIELD_BYTES,
+        }
+    }
 }
 
 struct ActiveCapture {
     depth: usize,
     target: CaptureTarget,
     value: String,
+}
+
+impl ActiveCapture {
+    fn push(&mut self, chunk: &str) {
+        push_bounded(&mut self.value, chunk, self.target.max_bytes());
+    }
 }
 
 fn push_bounded(dst: &mut String, chunk: &str, max_bytes: usize) {
@@ -218,10 +365,236 @@ fn push_bounded(dst: &mut String, chunk: &str, max_bytes: usize) {
     dst.push_str(&chunk[..end]);
 }
 
-/// Linear-time, zero-entity-expansion `.nfo` parser supporting Jellyfin/Kodi XML
-/// tags (`<tmdbid>`, `<imdbid>`, `<uniqueid type="tmdb|imdb">`, `<id>tt...</id>`)
-/// and Kodi URL-NFO / combination-NFO links.
-pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
+/// Decode the XML escapes and numeric references of one text run, once: what a
+/// reference decodes to is never read as another one. Anything else (a declared
+/// entity, a stray `&`, a control character) stays as written.
+fn unescape(chunk: &str) -> Cow<'_, str> {
+    if !chunk.contains('&') {
+        return Cow::Borrowed(chunk);
+    }
+    let mut out = String::with_capacity(chunk.len());
+    let mut rest = chunk;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // The longest reference worth decoding is `&#x10FFFF;`.
+        let decoded = rest.as_bytes()[1..]
+            .iter()
+            .take(10)
+            .position(|&b| b == b';')
+            .and_then(|end| Some((decode_reference(&rest[1..=end])?, end + 2)));
+        match decoded {
+            Some((ch, len)) => {
+                out.push(ch);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+fn decode_reference(name: &str) -> Option<char> {
+    let ch = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        _ => {
+            let digits = name.strip_prefix('#')?;
+            let code = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    u32::from_str_radix(hex, 16).ok()?
+                }
+                None if digits.bytes().all(|b| b.is_ascii_digit()) => digits.parse().ok()?,
+                _ => return None,
+            };
+            char::from_u32(code).filter(|&c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))?
+        }
+    };
+    Some(ch)
+}
+
+/// Fields of the root element, or of the current `<episodedetails>` block.
+struct Fields {
+    tmdb: FieldState<i64>,
+    imdb: FieldState<String>,
+    tvdb: FieldState<i64>,
+    foreign_id: bool,
+    mpaa: FieldState<String>,
+    certification: FieldState<String>,
+    locked: bool,
+    title: Option<String>,
+    sort_title: Option<String>,
+    plot: Option<String>,
+    outline: Option<String>,
+    year: Option<i64>,
+    premiered: Option<String>,
+    runtime_mins: Option<i64>,
+    set_name: Option<String>,
+    season: Option<u16>,
+    episode: Option<u16>,
+    airs_before_season: Option<u16>,
+    airs_before_episode: Option<u16>,
+    airs_after_season: Option<u16>,
+    display_season: Option<u16>,
+    display_episode: Option<u16>,
+}
+
+impl Default for Fields {
+    fn default() -> Self {
+        Self {
+            tmdb: FieldState::Unset,
+            imdb: FieldState::Unset,
+            tvdb: FieldState::Unset,
+            foreign_id: false,
+            mpaa: FieldState::Unset,
+            certification: FieldState::Unset,
+            locked: false,
+            title: None,
+            sort_title: None,
+            plot: None,
+            outline: None,
+            year: None,
+            premiered: None,
+            runtime_mins: None,
+            set_name: None,
+            season: None,
+            episode: None,
+            airs_before_season: None,
+            airs_before_episode: None,
+            airs_after_season: None,
+            display_season: None,
+            display_episode: None,
+        }
+    }
+}
+
+/// The first usable value of a repeated tag stays.
+fn keep_first<T>(slot: &mut Option<T>, value: Option<T>) {
+    if slot.is_none() {
+        *slot = value;
+    }
+}
+
+impl Fields {
+    fn record(&mut self, cap: ActiveCapture) {
+        let raw = cap.value.trim();
+        if raw.is_empty() {
+            return;
+        }
+        match cap.target {
+            CaptureTarget::Tmdb => {
+                if let Some(id) = parse_positive_id(raw) {
+                    self.tmdb.record(id);
+                }
+            }
+            CaptureTarget::Tvdb => {
+                if let Some(id) = parse_positive_id(raw) {
+                    self.tvdb.record(id);
+                }
+            }
+            CaptureTarget::ForeignId => self.foreign_id = true,
+            CaptureTarget::Imdb => {
+                if let Some(id) = parse_imdb_id(raw) {
+                    self.imdb.record(id);
+                }
+            }
+            CaptureTarget::GenericId => {
+                if let Some(id) = parse_imdb_id(raw) {
+                    self.imdb.record(id);
+                } else if parse_positive_id(raw).is_some() {
+                    // Kodi's old scrapers left their own number here without
+                    // saying whose it is.
+                    self.foreign_id = true;
+                }
+            }
+            CaptureTarget::Mpaa => {
+                if let Some(rating) = parse_certification(raw) {
+                    self.mpaa.record(rating);
+                }
+            }
+            CaptureTarget::Certification => {
+                if let Some(rating) = parse_certification(raw) {
+                    self.certification.record(rating);
+                }
+            }
+            CaptureTarget::Lock => self.locked |= raw == "1" || raw.eq_ignore_ascii_case("true"),
+            CaptureTarget::Title => keep_first(&mut self.title, line(raw)),
+            CaptureTarget::SortTitle => keep_first(&mut self.sort_title, line(raw)),
+            CaptureTarget::SetName => keep_first(&mut self.set_name, line(raw)),
+            CaptureTarget::Plot => keep_first(&mut self.plot, Some(raw.to_owned())),
+            CaptureTarget::Outline => keep_first(&mut self.outline, Some(raw.to_owned())),
+            CaptureTarget::Year => keep_first(&mut self.year, parse_year(raw)),
+            CaptureTarget::Premiered => keep_first(&mut self.premiered, parse_date(raw)),
+            CaptureTarget::Runtime => keep_first(&mut self.runtime_mins, parse_runtime(raw)),
+            CaptureTarget::Season => keep_first(&mut self.season, parse_number(raw)),
+            CaptureTarget::Episode => keep_first(&mut self.episode, parse_number(raw)),
+            CaptureTarget::AirsBeforeSeason => {
+                keep_first(&mut self.airs_before_season, parse_number(raw));
+            }
+            CaptureTarget::AirsBeforeEpisode => {
+                keep_first(&mut self.airs_before_episode, parse_number(raw));
+            }
+            CaptureTarget::AirsAfterSeason => {
+                keep_first(&mut self.airs_after_season, parse_number(raw));
+            }
+            CaptureTarget::DisplaySeason => {
+                keep_first(&mut self.display_season, parse_number(raw));
+            }
+            CaptureTarget::DisplayEpisode => {
+                keep_first(&mut self.display_episode, parse_number(raw));
+            }
+        }
+    }
+
+    fn rating(&self) -> Option<String> {
+        match &self.mpaa {
+            FieldState::Set(v) => Some(v.clone()),
+            FieldState::Conflict => None,
+            FieldState::Unset => self.certification.clone().into_option(),
+        }
+    }
+
+    fn into_episode(self) -> EpisodeNfo {
+        // Kodi's display position says the same as Jellyfin's airs-before tags.
+        let (mut before_season, mut before_episode) =
+            (self.airs_before_season, self.airs_before_episode);
+        let mut after_season = self.airs_after_season;
+        if before_season.is_none()
+            && after_season.is_none()
+            && let Some(season) = self.display_season
+        {
+            match self.display_episode {
+                Some(episode) if episode >= DISPLAY_AFTER_SEASON => after_season = Some(season),
+                episode => (before_season, before_episode) = (Some(season), episode),
+            }
+        }
+        EpisodeNfo {
+            certification: self.rating(),
+            season: self.season,
+            episode: self.episode,
+            title: self.title,
+            overview: self.plot.or(self.outline),
+            aired: self.premiered,
+            runtime_mins: self.runtime_mins,
+            locked: self.locked,
+            airs_before_season: before_season,
+            airs_before_episode: before_episode,
+            airs_after_season: after_season,
+        }
+    }
+}
+
+/// Linear-time `.nfo` parser supporting Jellyfin/Kodi XML
+/// tags (`<tmdbid>`, `<imdbid>`, `<uniqueid type="tmdb|imdb|tvdb">`, `<id>tt...</id>`),
+/// Kodi multi-episode files and Kodi URL-NFO / combination-NFO links.
+pub(crate) fn parse_nfo_str(text: &str) -> Option<Nfo> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -231,10 +604,11 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
     let mut stack: Vec<String> = Vec::new();
     let mut overflow_depth: usize = 0;
     let mut capture: Option<ActiveCapture> = None;
-    let mut tmdb = FieldState::<i64>::Unset;
-    let mut imdb = FieldState::<String>::Unset;
-    let mut mpaa = FieldState::<String>::Unset;
-    let mut certification = FieldState::<String>::Unset;
+    let mut fields = Fields::default();
+    let mut episodes: Vec<EpisodeNfo> = Vec::new();
+    // Only elements of the file's own kind count: `<episodedetails>` after a
+    // `<movie>` says nothing about the movie.
+    let mut inside_root = false;
     let mut top_level_text = String::new();
 
     while i < len {
@@ -246,7 +620,7 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
             let chunk = &text[start..i];
             if let Some(cap) = capture.as_mut() {
                 if overflow_depth == 0 && stack.len() == cap.depth {
-                    push_bounded(&mut cap.value, chunk, 256);
+                    cap.push(&unescape(chunk));
                 }
             } else if stack.is_empty() && overflow_depth == 0 {
                 push_bounded(&mut top_level_text, chunk, 4096);
@@ -272,7 +646,7 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
                         && overflow_depth == 0
                         && stack.len() == cap.depth
                     {
-                        push_bounded(&mut cap.value, cdata, 256);
+                        cap.push(cdata);
                     }
                     i = i + 9 + rel + 3;
                 }
@@ -320,16 +694,13 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
                 if let Some(cap) = capture.as_ref()
                     && cap.depth > pos
                 {
-                    let finished = capture.take().unwrap();
-                    record_capture(
-                        finished,
-                        &mut tmdb,
-                        &mut imdb,
-                        &mut mpaa,
-                        &mut certification,
-                    );
+                    fields.record(capture.take().unwrap());
                 }
                 stack.truncate(pos);
+                if pos == 0 && root_kind == Some(NfoKind::Episode) && inside_root {
+                    inside_root = false;
+                    flush_episode(&mut fields, &mut episodes);
+                }
             }
             continue;
         }
@@ -344,7 +715,7 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
                 && overflow_depth == 0
                 && stack.len() == cap.depth
             {
-                push_bounded(&mut cap.value, "<", 256);
+                cap.push("<");
             }
             i += 1;
             continue;
@@ -356,7 +727,7 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
                 && overflow_depth == 0
                 && stack.len() == cap.depth
             {
-                push_bounded(&mut cap.value, "<", 256);
+                cap.push("<");
             }
             i += 1;
             continue;
@@ -388,7 +759,8 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
                 "movie" => root_kind = Some(NfoKind::Movie),
                 "tvshow" => root_kind = Some(NfoKind::TvShow),
                 "episodedetails" => root_kind = Some(NfoKind::Episode),
-                "tmdbid" | "imdbid" | "uniqueid" | "id" | "mpaa" | "certification" => {
+                "tmdbid" | "imdbid" | "imdb_id" | "tvdbid" | "uniqueid" | "id" | "mpaa"
+                | "certification" => {
                     root_kind = Some(NfoKind::Unknown);
                     bare_snippet = true;
                 }
@@ -396,12 +768,12 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
             }
         }
 
+        if stack.is_empty() && overflow_depth == 0 && !self_closing {
+            inside_root = root_kind.is_some_and(|kind| kind.root_tag() == Some(tag_name.as_str()));
+        }
+
         let target_depth = if bare_snippet { 0 } else { 1 };
-        let eligible_parent = bare_snippet
-            || matches!(
-                root_kind,
-                Some(NfoKind::Movie | NfoKind::TvShow | NfoKind::Episode)
-            );
+        let eligible_parent = bare_snippet || inside_root;
 
         if !self_closing {
             if stack.len() >= MAX_XML_DEPTH {
@@ -417,6 +789,19 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
                         target,
                         value: String::new(),
                     })
+                } else if tag_name == "name"
+                    && overflow_depth == 0
+                    && stack.len() == 2
+                    && capture.as_ref().is_some_and(|c| {
+                        c.target == CaptureTarget::SetName && c.value.trim().is_empty()
+                    })
+                {
+                    // `<set><name>…</name></set>`; older files put the text in `<set>`.
+                    Some(ActiveCapture {
+                        depth: 3,
+                        target: CaptureTarget::SetName,
+                        value: String::new(),
+                    })
                 } else {
                     None
                 };
@@ -429,83 +814,134 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<NfoIds> {
     }
 
     let mut kind = root_kind.unwrap_or(NfoKind::Unknown);
+    if inside_root && kind == NfoKind::Episode {
+        // Cut off before its closing tag: what was complete still counts.
+        flush_episode(&mut fields, &mut episodes);
+    }
 
     // Kodi URL-NFO / combination-NFO fallback: scan only top-level text outside XML tags.
     if !top_level_text.is_empty() && kind != NfoKind::Episode {
-        extract_urls(&top_level_text, &mut kind, &mut tmdb, &mut imdb);
+        extract_urls(&top_level_text, &mut kind, &mut fields);
     }
 
-    let cert = match mpaa {
-        FieldState::Set(v) => Some(v),
-        FieldState::Conflict => None,
-        FieldState::Unset => certification.into_option(),
+    let nfo = if kind == NfoKind::Episode {
+        // The file is as mature as its most mature episode.
+        let certification = episodes
+            .iter()
+            .filter_map(|e| e.certification.clone())
+            .max_by_key(|c| crate::parental::normalize_certification(c));
+        Nfo {
+            kind,
+            certification,
+            locked: episodes.iter().any(|e| e.locked),
+            episodes,
+            ..Nfo::default()
+        }
+    } else {
+        Nfo {
+            kind,
+            certification: fields.rating(),
+            tmdb: fields.tmdb.into_option(),
+            imdb: fields.imdb.into_option(),
+            tvdb: fields.tvdb.into_option(),
+            foreign_id: fields.foreign_id,
+            locked: fields.locked,
+            title: fields.title,
+            sort_title: fields.sort_title,
+            overview: fields.plot.or(fields.outline),
+            year: fields.year,
+            premiered: fields.premiered,
+            runtime_mins: fields.runtime_mins,
+            set_name: fields.set_name,
+            episodes: Vec::new(),
+        }
     };
+    (!nfo.is_empty()).then_some(nfo)
+}
 
-    let ids = NfoIds {
-        kind,
-        tmdb: tmdb.into_option(),
-        imdb: imdb.into_option(),
-        certification: cert,
-    };
-    (!ids.is_empty()).then_some(ids)
+fn flush_episode(fields: &mut Fields, episodes: &mut Vec<EpisodeNfo>) {
+    let block = std::mem::take(fields).into_episode();
+    if block != EpisodeNfo::default() && episodes.len() < MAX_EPISODE_BLOCKS {
+        episodes.push(block);
+    }
 }
 
 fn classify_tag(tag_name: &str, attrs: &str, root_kind: Option<NfoKind>) -> Option<CaptureTarget> {
-    if root_kind == Some(NfoKind::Episode) {
-        return match tag_name {
-            "mpaa" => Some(CaptureTarget::Mpaa),
-            "certification" => Some(CaptureTarget::Certification),
-            _ => None,
-        };
-    }
-    match tag_name {
-        "tmdbid" => Some(CaptureTarget::Tmdb),
-        "imdbid" => Some(CaptureTarget::Imdb),
-        "id" => Some(CaptureTarget::GenericId),
-        "mpaa" => Some(CaptureTarget::Mpaa),
-        "certification" => Some(CaptureTarget::Certification),
-        "uniqueid" => match attr_value(attrs, "type")?.to_ascii_lowercase().as_str() {
-            "tmdb" | "themoviedb" => Some(CaptureTarget::Tmdb),
-            "imdb" => Some(CaptureTarget::Imdb),
-            _ => None,
+    let target = match tag_name {
+        "mpaa" => CaptureTarget::Mpaa,
+        "certification" => CaptureTarget::Certification,
+        "lockdata" => CaptureTarget::Lock,
+        "title" => CaptureTarget::Title,
+        "plot" => CaptureTarget::Plot,
+        "outline" => CaptureTarget::Outline,
+        "runtime" => CaptureTarget::Runtime,
+        _ if root_kind == Some(NfoKind::Episode) => match tag_name {
+            "aired" => CaptureTarget::Premiered,
+            "season" => CaptureTarget::Season,
+            "episode" => CaptureTarget::Episode,
+            "airsbefore_season" => CaptureTarget::AirsBeforeSeason,
+            "airsbefore_episode" => CaptureTarget::AirsBeforeEpisode,
+            "airsafter_season" => CaptureTarget::AirsAfterSeason,
+            "displayseason" => CaptureTarget::DisplaySeason,
+            "displayepisode" => CaptureTarget::DisplayEpisode,
+            _ => return None,
         },
-        _ => None,
-    }
+        "sorttitle" => CaptureTarget::SortTitle,
+        "year" => CaptureTarget::Year,
+        "premiered" => CaptureTarget::Premiered,
+        "set" if root_kind == Some(NfoKind::Movie) => CaptureTarget::SetName,
+        "tmdbid" => CaptureTarget::Tmdb,
+        "imdbid" | "imdb_id" => CaptureTarget::Imdb,
+        "tvdbid" => CaptureTarget::Tvdb,
+        "anidbid" | "anilistid" | "malid" | "tvmazeid" | "tvrageid" => CaptureTarget::ForeignId,
+        "id" => CaptureTarget::GenericId,
+        "uniqueid" => match attr_value(attrs, "type")?.to_ascii_lowercase().as_str() {
+            "tmdb" | "themoviedb" => CaptureTarget::Tmdb,
+            "imdb" => CaptureTarget::Imdb,
+            "tvdb" | "thetvdb" => CaptureTarget::Tvdb,
+            "anidb" | "anilist" | "mal" | "myanimelist" | "tvmaze" | "tvrage" | "trakt" => {
+                CaptureTarget::ForeignId
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(target)
 }
 
-fn record_capture(
-    cap: ActiveCapture,
-    tmdb: &mut FieldState<i64>,
-    imdb: &mut FieldState<String>,
-    mpaa: &mut FieldState<String>,
-    certification: &mut FieldState<String>,
-) {
-    let trimmed = cap.value.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    match cap.target {
-        CaptureTarget::Tmdb => {
-            if let Some(id) = parse_positive_id(trimmed) {
-                tmdb.record(id);
-            }
-        }
-        CaptureTarget::Imdb | CaptureTarget::GenericId => {
-            if let Some(id) = parse_imdb_id(trimmed) {
-                imdb.record(id);
-            }
-        }
-        CaptureTarget::Mpaa => {
-            if let Some(rating) = parse_certification(trimmed) {
-                mpaa.record(rating);
-            }
-        }
-        CaptureTarget::Certification => {
-            if let Some(rating) = parse_certification(trimmed) {
-                certification.record(rating);
-            }
-        }
-    }
+/// One display line: no control characters, runs of whitespace joined.
+fn line(raw: &str) -> Option<String> {
+    let joined = raw
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn parse_year(raw: &str) -> Option<i64> {
+    raw.parse().ok().filter(|y| (1800..=2200).contains(y))
+}
+
+/// `YYYY-MM-DD`, with or without a time behind it.
+fn parse_date(raw: &str) -> Option<String> {
+    let day = raw.get(..10)?;
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    Some(day.to_owned())
+}
+
+/// Minutes, as in `25` or `25 min`.
+fn parse_runtime(raw: &str) -> Option<i64> {
+    let end = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    raw[..end]
+        .parse()
+        .ok()
+        .filter(|mins| (1..=6000).contains(mins))
+}
+
+/// A season or episode number. Kodi writes `-1` for "not set".
+fn parse_number(raw: &str) -> Option<u16> {
+    raw.parse().ok()
 }
 
 fn parse_certification(raw: &str) -> Option<String> {
@@ -592,13 +1028,48 @@ fn attr_value<'a>(attrs: &'a str, wanted: &str) -> Option<&'a str> {
     None
 }
 
-fn extract_urls(
-    text: &str,
-    kind: &mut NfoKind,
-    tmdb: &mut FieldState<i64>,
-    imdb: &mut FieldState<String>,
-) {
-    let lower = text.to_ascii_lowercase();
+fn is_image_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    [".jpg", ".jpeg", ".png", ".webp", ".svg"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
+fn extract_urls(text: &str, kind: &mut NfoKind, fields: &mut Fields) {
+    // A link to a poster names the picture, not the title.
+    let lower = text
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .filter(|word| !is_image_url(word))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for link in lower.lines() {
+        if let Some((_, rest)) = link
+            .split_once("//thetvdb.com/")
+            .or_else(|| link.split_once("//www.thetvdb.com/"))
+        {
+            let number = |from: &str| {
+                let end = from
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(from.len());
+                parse_positive_id(&from[..end])
+            };
+            let query_id = rest
+                .split_once('?')
+                .into_iter()
+                .flat_map(|(_, query)| query.split('&'))
+                .find_map(|pair| number(pair.strip_prefix("id=")?));
+            let path_id = ["series/", "dereferrer/series/"]
+                .iter()
+                .find_map(|prefix| number(rest.strip_prefix(prefix)?));
+            if let Some(id) = path_id.or(query_id) {
+                fields.tvdb.record(id);
+                if *kind == NfoKind::Unknown {
+                    *kind = NfoKind::TvShow;
+                }
+            }
+        }
+    }
     for (needle, inferred) in [
         ("themoviedb.org/movie/", NfoKind::Movie),
         ("themoviedb.org/tv/", NfoKind::TvShow),
@@ -610,7 +1081,7 @@ fn extract_urls(
                 .find(|c: char| !c.is_ascii_digit())
                 .map_or(lower.len(), |rel| start + rel);
             if let Some(id) = parse_positive_id(&lower[start..digits_end]) {
-                tmdb.record(id);
+                fields.tmdb.record(id);
                 if *kind == NfoKind::Unknown {
                     *kind = inferred;
                 }
@@ -627,7 +1098,7 @@ fn extract_urls(
             .find(|c: char| !c.is_ascii_digit())
             .map_or(lower.len(), |rel| digits_start + rel);
         if let Some(id) = parse_imdb_id(&lower[tt_start..digits_end]) {
-            imdb.record(id);
+            fields.imdb.record(id);
         }
         cursor = digits_end;
     }
@@ -741,7 +1212,12 @@ mod tests {
   <uniqueid type="tmdb">2345678</uniqueid>
   <imdbid>tt11484208</imdbid>
 </episodedetails>"#;
-        assert_eq!(parse_nfo_str(episode), None);
+        let ids = parse_nfo_str(episode).unwrap();
+        assert!(!ids.has_ids() && !ids.valid_for_series() && !ids.valid_for_movie());
+        assert_eq!(
+            ids.episodes[0].title.as_deref(),
+            Some("Good News About Hell")
+        );
     }
 
     #[test]
@@ -759,6 +1235,7 @@ mod tests {
         let ids = parse_nfo_str(bomb).unwrap();
         assert_eq!(ids.tmdb, Some(693134));
         assert_eq!(ids.imdb, None);
+        assert_eq!(ids.title.as_deref(), Some("&lol2;&xxe;"));
 
         let entity_in_id =
             r#"<!DOCTYPE movie [<!ENTITY id "693134">]><movie><tmdbid>&id;</tmdbid></movie>"#;
@@ -919,5 +1396,212 @@ mod tests {
         let parsed = parse_nfo_str(conflict).unwrap();
         assert_eq!(parsed.tmdb, Some(7));
         assert_eq!(parsed.certification, None);
+    }
+    #[test]
+    fn text_is_decoded_once_and_bounded() {
+        let title = |raw: &str| {
+            parse_nfo_str(&format!("<tvshow><title>{raw}</title></tvshow>"))
+                .and_then(|nfo| nfo.title)
+        };
+        for (raw, want) in [
+            ("Tom &amp; Jerry", "Tom & Jerry"),
+            ("&lt;b&gt; &quot;x&quot; &apos;y&apos;", "<b> \"x\" 'y'"),
+            ("Caf&#233; &#xE9;&#Xe9;", "Café éé"),
+            // Never twice, however it is nested.
+            ("&amp;amp;", "&amp;"),
+            ("&amp;#38;lt;", "&#38;lt;"),
+            ("&#38;amp;", "&amp;"),
+            ("<![CDATA[A &amp; B]]>", "A &amp; B"),
+            // Not references: left as they are.
+            ("AT&T; R & D &", "AT&T; R & D &"),
+            (
+                "&custom; &#; &#x; &#+38; &#xD800; &#0;",
+                "&custom; &#; &#x; &#+38; &#xD800; &#0;",
+            ),
+            ("&#99999999999;", "&#99999999999;"),
+            ("  Two \n\t lines&#10;here ", "Two lines here"),
+            ("é&#x1F600;", "é😀"),
+        ] {
+            assert_eq!(title(raw).as_deref(), Some(want), "{raw}");
+        }
+        assert_eq!(title(" &#32; "), None);
+
+        // Cut on a character boundary.
+        let long = parse_nfo_str(&format!(
+            "<movie><title>x{}</title><plot>x{}</plot><outline>unused</outline></movie>",
+            "é".repeat(5000),
+            "é".repeat(5000)
+        ))
+        .unwrap();
+        assert_eq!(long.title.unwrap().len(), 255);
+        assert_eq!(long.overview.unwrap().len(), 4095);
+        let outline = "<movie><outline>Short.</outline><plot> </plot></movie>";
+        let outline = parse_nfo_str(outline).unwrap();
+        assert_eq!(outline.overview.as_deref(), Some("Short."));
+    }
+
+    #[test]
+    fn show_and_movie_fields() {
+        let show = parse_nfo_str(
+            "<tvshow><title>Show</title><sorttitle>Show, The</sorttitle><year>1930</year>
+             <premiered>1930-04-19T00:00:00</premiered><runtime>25 min</runtime>
+             <lockdata>TRUE</lockdata><thumb aspect=\"poster\">https://example.com/p.jpg</thumb>
+             <set><name>Not for shows</name></set>
+             <actor><title>Nested</title><tmdbid>9</tmdbid></actor></tvshow>",
+        )
+        .unwrap();
+        let want = Nfo {
+            kind: NfoKind::TvShow,
+            title: Some("Show".into()),
+            sort_title: Some("Show, The".into()),
+            year: Some(1930),
+            premiered: Some("1930-04-19".into()),
+            runtime_mins: Some(25),
+            locked: true,
+            ..Nfo::default()
+        };
+        assert_eq!(show, want);
+        assert!(show.is_local_only_show());
+
+        for (raw, want) in [
+            (
+                "<set><name>Vault</name><overview>x</overview></set>",
+                "Vault",
+            ),
+            ("<set>Vault</set>", "Vault"),
+        ] {
+            let movie = parse_nfo_str(&format!("<movie>{raw}</movie>")).unwrap();
+            assert_eq!(movie.set_name.as_deref(), Some(want), "{raw}");
+        }
+        let odd = "<movie><title>M</title><year>19x</year><premiered>soon</premiered>
+                   <runtime>-3</runtime><lockdata>false</lockdata></movie>";
+        let odd = parse_nfo_str(odd).unwrap();
+        assert_eq!(
+            (odd.year, odd.premiered, odd.runtime_mins),
+            (None, None, None)
+        );
+        assert!(!odd.locked);
+    }
+
+    #[test]
+    fn any_catalog_id_keeps_a_show_from_being_local_only() {
+        let show =
+            |ids: &str| parse_nfo_str(&format!("<tvshow><title>T</title>{ids}</tvshow>")).unwrap();
+        assert!(show("").is_local_only_show());
+        assert!(
+            show("<uniqueid type=\"home\">5</uniqueid><tvdbid>0</tvdbid>").is_local_only_show()
+        );
+        assert_eq!(show("<tvdbid>72227</tvdbid>").tvdb, Some(72227));
+        assert_eq!(
+            show("<uniqueid type=\"tvdb\">72227</uniqueid>").tvdb,
+            Some(72227)
+        );
+        // Sonarr's spelling.
+        let sonarr = show("<imdb_id>tt0898266</imdb_id>");
+        assert_eq!(sonarr.imdb.as_deref(), Some("tt0898266"));
+        for ids in [
+            "<tmdbid>1</tmdbid>",
+            "<imdb_id>tt0898266</imdb_id>",
+            "<tvdbid>72227</tvdbid>",
+            "<id>72227</id>",
+            "<uniqueid type=\"anidb\">1</uniqueid>",
+            "<tvmazeid>1</tvmazeid>",
+        ] {
+            assert!(!show(ids).is_local_only_show(), "{ids}");
+        }
+        assert!(
+            !parse_nfo_str("<tvshow><plot>x</plot></tvshow>")
+                .unwrap()
+                .is_local_only_show()
+        );
+        assert!(
+            !parse_nfo_str("<movie><title>x</title></movie>")
+                .unwrap()
+                .is_local_only_show()
+        );
+    }
+
+    #[test]
+    fn each_episode_block_stands_alone() {
+        let nfo = parse_nfo_str(
+            "<?xml version=\"1.0\"?>
+             <episodedetails><title>One</title><season>1</season><episode>1</episode>
+               <aired>2001-01-01</aired><mpaa>TV-G</mpaa><lockdata>true</lockdata></episodedetails>
+             <episodedetails><title>Two</title><season>1</season><episode>2</episode>
+               <mpaa>TV-MA</mpaa><uniqueid type=\"tmdb\">5</uniqueid></episodedetails>",
+        )
+        .unwrap();
+        assert_eq!(nfo.kind, NfoKind::Episode);
+        // An episode's own ids are never the show's.
+        assert!(!nfo.has_ids());
+        assert_eq!(nfo.certification.as_deref(), Some("TV-MA"));
+        let [one, two] = &nfo.episodes[..] else {
+            panic!("{nfo:?}")
+        };
+        assert_eq!((one.coordinates(), one.locked), (Some((1, 1)), true));
+        assert_eq!(one.aired.as_deref(), Some("2001-01-01"));
+        assert_eq!((two.coordinates(), two.locked), (Some((1, 2)), false));
+        assert_eq!((two.title.as_deref(), &two.aired), (Some("Two"), &None));
+
+        let many: String = (1..=40)
+            .map(|n| {
+                format!("<episodedetails><season>1</season><episode>{n}</episode></episodedetails>")
+            })
+            .collect();
+        assert_eq!(parse_nfo_str(&many).unwrap().episodes.len(), 16);
+        for (raw, want) in [
+            ("<season>0</season><episode>3</episode>", Some((0, 3))),
+            ("<season>1</season><episode>0</episode>", None),
+            ("<season>-1</season><episode>3</episode>", None),
+            ("<season>1</season><episode>70000</episode>", None),
+            ("<episode>3</episode>", None),
+        ] {
+            let nfo = parse_nfo_str(&format!(
+                "<episodedetails><title>T</title>{raw}</episodedetails>"
+            ));
+            assert_eq!(nfo.unwrap().episodes[0].coordinates(), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn specials_say_where_they_belong() {
+        for (raw, want) in [
+            (
+                "<airsbefore_season>2</airsbefore_season><airsbefore_episode>5</airsbefore_episode>",
+                (Some(2), Some(5), None),
+            ),
+            (
+                "<airsafter_season>3</airsafter_season>",
+                (None, None, Some(3)),
+            ),
+            (
+                "<displayseason>2</displayseason><displayepisode>5</displayepisode>",
+                (Some(2), Some(5), None),
+            ),
+            (
+                "<displayseason>2</displayseason><displayepisode>4096</displayepisode>",
+                (None, None, Some(2)),
+            ),
+            (
+                "<displayseason>-1</displayseason><displayepisode>-1</displayepisode>",
+                (None, None, None),
+            ),
+            (
+                "<airsafter_season>3</airsafter_season><displayseason>1</displayseason>",
+                (None, None, Some(3)),
+            ),
+        ] {
+            let nfo = format!("<episodedetails><title>T</title>{raw}</episodedetails>");
+            let ep = parse_nfo_str(&nfo).unwrap().episodes.remove(0);
+            assert_eq!(
+                (
+                    ep.airs_before_season,
+                    ep.airs_before_episode,
+                    ep.airs_after_season
+                ),
+                want,
+                "{raw}"
+            );
+        }
     }
 }

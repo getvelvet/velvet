@@ -32,6 +32,8 @@ impl InventoryChanges {
 
     pub(crate) fn local(&mut self, file: &LocalFile) {
         self.ids.insert(format!("local:{}", file.file_id));
+        self.ids
+            .extend(file.local_show_id.iter().map(|id| format!("series:{id}")));
         if file.match_state != 0 {
             self.ids.extend(Self::matched(
                 &file.media_kind,
@@ -74,6 +76,7 @@ pub(crate) fn same_match(before: &LocalFile, after: &LocalFile) -> bool {
     before.work_id == after.work_id
         && before.tmdb_id == after.tmdb_id
         && before.imdb_id == after.imdb_id
+        && before.local_show_id == after.local_show_id
         && (before.match_state != 0) == (after.match_state != 0)
 }
 

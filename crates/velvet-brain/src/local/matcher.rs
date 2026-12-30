@@ -1,8 +1,8 @@
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
-use velvet_db::local::{LocalFile, LocalUnit};
+use velvet_db::local::{LocalFile, LocalNfo, LocalUnit};
 use velvet_db::{EpisodeHint, IdentityMatch, IdentityQuery};
 use velvet_proto::MediaKind;
 
@@ -12,11 +12,15 @@ static TMDB: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:\{tmdb-(\d+)\}|\[tmdbid-(\d+)\])").unwrap());
 static IMDB: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:\{imdb-(tt\d+)\}|\[imdbid-(tt\d+)\])").unwrap());
+/// `S01E02`, and the year seasons of archive shows (`S1930E01`).
 static EPISODES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^\p{L}\p{N}])S(\d{1,3})((?:E\d{1,4})+)(?:$|[^\p{L}\p{N}])").unwrap()
+    Regex::new(
+        r"(?i)(?:^|[^\p{L}\p{N}])S((?:19|20)\d{2}|\d{1,3})((?:E\d{1,4})+)(?:$|[^\p{L}\p{N}])",
+    )
+    .unwrap()
 });
 static SEASON: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^season[ ._-]*(\d{1,3})$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^season[ ._-]*((?:19|20)\d{2}|\d{1,3})$").unwrap());
 static SHORT_SEASON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^s(\d{1,2})$").unwrap());
 static SEASON_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:E(?:p(?:isode)?)?[ ._-]*)?(\d{1,4})(?:[ ._\[\(-]|$)").unwrap()
@@ -47,8 +51,10 @@ pub struct Parsed {
     pub year: Option<i64>,
     pub tmdb: Option<i64>,
     pub imdb: Option<String>,
+    pub tvdb: Option<i64>,
     pub certification: Option<String>,
     pub units: Vec<LocalUnit>,
+    pub nfo: LocalNfo,
 }
 
 fn field(raw: &str, re: &Regex) -> Option<String> {
@@ -190,6 +196,62 @@ fn title_with_season(raw: &str, strip_season_e: bool) -> (String, Option<i64>) {
     )
 }
 
+/// A folder or file name with an explicit `{tmdb-…}` / `{imdb-…}` tag.
+pub(crate) fn has_provider_tag(name: &str) -> bool {
+    TMDB.is_match(name) || IMDB.is_match(name)
+}
+
+/// The filename itself names an episode (`S01E02`), whatever folder it is in.
+fn names_episode(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| EPISODES.is_match(&fs_safe::normalize_display_text(stem)))
+}
+
+fn is_specials(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("specials")
+}
+
+/// The show folder a file belongs to: the one it is filed under or, for a file
+/// that names an episode itself, a local-only show further up.
+pub(crate) fn show_for<'a>(
+    path: &Path,
+    candidates: &'a nfo::FileNfoCandidates,
+) -> Option<&'a Arc<nfo::ShowFolder>> {
+    candidates.show.as_ref().or_else(|| {
+        candidates.outer_show.as_ref().filter(|_| {
+            names_episode(path)
+                || candidates
+                    .stem
+                    .as_ref()
+                    .is_some_and(|n| n.kind == nfo::NfoKind::Episode)
+        })
+    })
+}
+
+/// [`parse`] with what the `.nfo` files around the video say about it: in a
+/// Mixed library they decide between a film and an episode.
+pub(crate) fn parse_with_nfo(
+    path: &Path,
+    configured: LocalLibraryKind,
+    candidates: &nfo::FileNfoCandidates,
+) -> Parsed {
+    let kind_of = |n: &Option<Arc<nfo::Nfo>>| n.as_ref().map(|n| n.kind);
+    let own = kind_of(&candidates.stem).or_else(|| kind_of(&candidates.movie_folder));
+    let in_show = match own {
+        Some(nfo::NfoKind::Episode) => true,
+        Some(nfo::NfoKind::Movie) => false,
+        // Films can lie next to a `tvshow.nfo` at the root of a mixed library.
+        _ => show_for(path, candidates).is_some_and(|show| show.rel_dir != "."),
+    };
+    let effective = if in_show && configured == LocalLibraryKind::Mixed {
+        LocalLibraryKind::Series
+    } else {
+        configured
+    };
+    parse(path, effective)
+}
+
 pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
     let raw_stem = path
         .file_stem()
@@ -219,16 +281,17 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
                 .and_then(|c| c[1].parse::<i64>().ok())
         })
         .flatten();
+    let specials = configured != LocalLibraryKind::Movies && parent.is_some_and(is_specials);
     let mut units = Vec::new();
     for caps in EPISODES.captures_iter(stem) {
-        let Ok(season) = caps[1].parse() else {
+        let Ok(season) = caps[1].parse::<u16>().map(i64::from) else {
             continue;
         };
         for episode in caps[2].split(['E', 'e']).filter_map(positive) {
             units.push(LocalUnit {
                 season,
                 episode,
-                abs_episode: None,
+                ..LocalUnit::default()
             });
         }
     }
@@ -236,10 +299,12 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
     // In `Mixed`, only treat bare `S1`/`S01` as a season folder when the
     // filename itself carries an episode signal so movies in an unrelated
     // `S1` directory never flip to `MediaKind::Series`.
-    let candidate_season = explicit_season.or(short_season);
+    let candidate_season = explicit_season
+        .or(short_season)
+        .or_else(|| specials.then_some(0));
     let is_mixed_short = configured == LocalLibraryKind::Mixed
         && explicit_season.is_none()
-        && short_season.is_some();
+        && (short_season.is_some() || specials);
     if units.is_empty()
         && let Some(season) = candidate_season
     {
@@ -248,18 +313,19 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
                 units.push(LocalUnit {
                     season,
                     episode,
-                    abs_episode: None,
+                    ..LocalUnit::default()
                 });
             }
         } else if let Some(episode) = season_leading_episode(clean_stem, !is_mixed_short) {
             units.push(LocalUnit {
                 season,
                 episode,
-                abs_episode: None,
+                ..LocalUnit::default()
             });
         }
     }
-    let season_folder = if is_mixed_short && units.is_empty() {
+    // A bonus clip in `Specials` without a number keeps its own title.
+    let season_folder = if (is_mixed_short || specials) && units.is_empty() {
         None
     } else {
         candidate_season
@@ -291,12 +357,13 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
             Some(season) if configured == LocalLibraryKind::Series => LocalUnit {
                 season,
                 episode,
-                abs_episode: None,
+                ..LocalUnit::default()
             },
             _ => LocalUnit {
                 season: 1,
                 episode,
                 abs_episode: Some(episode),
+                ..LocalUnit::default()
             },
         });
     }
@@ -331,20 +398,23 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
         year,
         tmdb: parse_id(&TMDB).as_deref().and_then(positive),
         imdb: parse_id(&IMDB),
+        tvdb: None,
         certification: None,
         units,
+        nfo: LocalNfo::default(),
     }
 }
 
 pub(crate) fn is_season_folder(name: &str, configured: LocalLibraryKind) -> bool {
     let normalized = fs_safe::normalize_display_text(name);
     SEASON.is_match(&normalized)
-        || (configured != LocalLibraryKind::Movies && SHORT_SEASON.is_match(&normalized))
+        || (configured != LocalLibraryKind::Movies
+            && (SHORT_SEASON.is_match(&normalized) || is_specials(&normalized)))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct AppliedNfo<'a> {
-    pub ids: Option<&'a nfo::NfoIds>,
+    pub ids: Option<&'a nfo::Nfo>,
     pub certification: Option<&'a str>,
 }
 
@@ -353,6 +423,7 @@ pub(crate) struct AppliedNfo<'a> {
 /// Sidecar `<mpaa>` / `<certification>` ratings are imported independently, with
 /// episode-level `.nfo` ratings taking precedence over inherited `tvshow.nfo`.
 pub(crate) fn apply_nfo<'a>(
+    path: &Path,
     parsed: &mut Parsed,
     candidates: &'a nfo::FileNfoCandidates,
 ) -> AppliedNfo<'a> {
@@ -360,28 +431,30 @@ pub(crate) fn apply_nfo<'a>(
         let chosen = match parsed.kind {
             MediaKind::Movie => candidates
                 .stem
-                .as_ref()
+                .as_deref()
                 .filter(|n| n.valid_for_movie() && n.has_ids())
                 .or_else(|| {
                     candidates
                         .movie_folder
-                        .as_ref()
+                        .as_deref()
                         .filter(|n| n.valid_for_movie() && n.has_ids())
                 }),
             MediaKind::Series | MediaKind::Anime => candidates
-                .tvshow
+                .show
                 .as_ref()
-                .filter(|n| n.valid_for_series() && n.has_ids())
+                .map(|show| &show.nfo)
+                .filter(|n| n.has_ids())
                 .or_else(|| {
                     candidates
                         .stem
-                        .as_ref()
+                        .as_deref()
                         .filter(|n| n.kind == nfo::NfoKind::TvShow && n.has_ids())
                 }),
         };
         if let Some(found) = chosen {
             parsed.tmdb = found.tmdb;
             parsed.imdb.clone_from(&found.imdb);
+            parsed.tvdb = found.tvdb;
         }
         chosen
     } else {
@@ -407,11 +480,7 @@ pub(crate) fn apply_nfo<'a>(
             .filter(|n| n.valid_for_episode_certification())
             .and_then(|n| n.certification.as_deref())
             .or_else(|| {
-                candidates
-                    .tvshow
-                    .as_ref()
-                    .filter(|n| n.valid_for_series())
-                    .and_then(|n| n.certification.as_deref())
+                show_for(path, candidates).and_then(|show| show.nfo.certification.as_deref())
             }),
     };
     if let Some(cert) = certification {
@@ -419,6 +488,99 @@ pub(crate) fn apply_nfo<'a>(
     }
 
     AppliedNfo { ids, certification }
+}
+
+/// Take episode numbers and display metadata from the file's own `.nfo`.
+///
+/// Numbers in the filename stand unless `nfo_wins`: nothing else describes the
+/// show, or its owner marked the file as deliberate. An `.nfo` that lists only
+/// some of the file's episodes never drops the others.
+pub(crate) fn apply_metadata(
+    parsed: &mut Parsed,
+    candidates: &nfo::FileNfoCandidates,
+    nfo_wins: bool,
+) {
+    if parsed.kind == MediaKind::Movie {
+        let Some(movie) = [&candidates.stem, &candidates.movie_folder]
+            .into_iter()
+            .flatten()
+            .find(|n| n.valid_for_movie())
+        else {
+            return;
+        };
+        let premiered_year = || movie.premiered.as_deref()?.get(..4)?.parse().ok();
+        parsed.year = parsed.year.or(movie.year).or_else(premiered_year);
+        parsed.nfo = LocalNfo {
+            locked: movie.locked,
+            title: movie.title.clone(),
+            sort_title: movie.sort_title.clone(),
+            overview: movie.overview.clone(),
+            aired: movie.premiered.clone(),
+            runtime_mins: movie.runtime_mins,
+            set_name: movie.set_name.clone(),
+        };
+        return;
+    }
+    let Some(nfo) = candidates
+        .stem
+        .as_ref()
+        .filter(|n| n.kind == nfo::NfoKind::Episode && !n.episodes.is_empty())
+    else {
+        return;
+    };
+    let listed: Vec<_> = nfo
+        .episodes
+        .iter()
+        .filter_map(|e| Some((e.coordinates()?, e)))
+        .collect();
+    let named =
+        |units: &[LocalUnit], at: (i64, i64)| units.iter().any(|u| (u.season, u.episode) == at);
+    let covered = listed.iter().all(|(at, _)| named(&parsed.units, *at));
+    if !listed.is_empty() && (parsed.units.is_empty() || (!covered && (nfo_wins || nfo.locked))) {
+        parsed.units.clear();
+        for ((season, episode), _) in &listed {
+            if !named(&parsed.units, (*season, *episode)) {
+                parsed.units.push(LocalUnit {
+                    season: *season,
+                    episode: *episode,
+                    from_nfo: true,
+                    ..LocalUnit::default()
+                });
+            }
+        }
+        parsed.units.sort_by_key(|u| (u.season, u.episode));
+    }
+    let only = match nfo.episodes.as_slice() {
+        [one] if parsed.units.len() <= 1 => Some(one),
+        _ => None,
+    };
+    for unit in &mut parsed.units {
+        let block = listed
+            .iter()
+            .find(|(at, _)| *at == (unit.season, unit.episode))
+            .map(|(_, e)| *e)
+            .or(only);
+        let Some(block) = block else {
+            continue;
+        };
+        unit.title.clone_from(&block.title);
+        unit.overview.clone_from(&block.overview);
+        unit.aired.clone_from(&block.aired);
+        unit.locked = block.locked;
+        unit.airs_before_season = block.airs_before_season.map(i64::from);
+        unit.airs_before_episode = block.airs_before_episode.map(i64::from);
+        unit.airs_after_season = block.airs_after_season.map(i64::from);
+    }
+    let first = &nfo.episodes[0];
+    parsed.nfo = LocalNfo {
+        locked: nfo.locked,
+        title: first.title.clone(),
+        sort_title: None,
+        overview: first.overview.clone(),
+        aired: first.aired.clone(),
+        runtime_mins: first.runtime_mins,
+        set_name: None,
+    };
 }
 
 /// The canonical-identity lookup for one parsed local file.
@@ -433,8 +595,7 @@ pub fn identity_query(parsed: &Parsed) -> IdentityQuery {
         domain,
         tmdb: parsed.tmdb,
         imdb: parsed.imdb.clone(),
-        // Local files never carry TVDb ids.
-        tvdb: None,
+        tvdb: parsed.tvdb,
         title: parsed.title.clone(),
         year: parsed.year,
         hint: parsed.units.first().and_then(|u| {
@@ -743,5 +904,60 @@ mod tests {
             );
             assert_eq!(units(path, LocalLibraryKind::Mixed), want_units, "{path}");
         }
+    }
+    #[test]
+    fn year_seasons_and_specials_folders() {
+        use LocalLibraryKind::{Mixed, Movies, Series};
+        for (path, kind, want) in [
+            (
+                "Show/Season 1930/Show S1930E02.mkv",
+                Series,
+                vec![(1930, 2, None)],
+            ),
+            ("Show/Season 1932/E03.mkv", Series, vec![(1932, 3, None)]),
+            ("Show/Specials/E03.mkv", Series, vec![(0, 3, None)]),
+            ("Show/specials/Show S00E04.mkv", Mixed, vec![(0, 4, None)]),
+        ] {
+            assert_eq!(units(path, kind), want, "{path}");
+        }
+        for name in ["Season 1930", "Specials", "SPECIALS", "S01"] {
+            assert!(is_season_folder(name, Series), "{name}");
+        }
+        for name in ["Specials 2", "Shorts", "1930", "The Specials"] {
+            assert!(!is_season_folder(name, Series), "{name}");
+        }
+        assert!(!is_season_folder("Specials", Movies));
+        let film = parsed("Specials/Heat (1995).mkv", Mixed);
+        assert_eq!((film.kind, film.units.len()), (MediaKind::Movie, 0));
+    }
+
+    #[test]
+    fn nfo_files_decide_what_a_mixed_library_holds() {
+        let nfo = |raw: &str| nfo::parse_nfo_str(raw).map(Arc::new);
+        let path = Path::new("Show/Pilot (2001).mkv");
+        let kind = |candidates: &nfo::FileNfoCandidates| {
+            parse_with_nfo(path, LocalLibraryKind::Mixed, candidates).kind
+        };
+        let episode = nfo("<episodedetails><title>Pilot</title></episodedetails>");
+        let film = nfo("<movie><title>Pilot</title></movie>");
+        let folder = |rel_dir: &str| {
+            Some(Arc::new(nfo::ShowFolder {
+                nfo: nfo::parse_nfo_str("<tvshow><title>Show</title></tvshow>").unwrap(),
+                rel_dir: rel_dir.into(),
+                art: Default::default(),
+                tagged: false,
+            }))
+        };
+        let with = |stem: &Option<Arc<nfo::Nfo>>, show| nfo::FileNfoCandidates {
+            stem: stem.clone(),
+            show,
+            ..Default::default()
+        };
+        assert_eq!(kind(&with(&None, None)), MediaKind::Movie);
+        assert_eq!(kind(&with(&episode, None)), MediaKind::Series);
+        assert_eq!(kind(&with(&None, folder("Show"))), MediaKind::Series);
+        assert_eq!(kind(&with(&film, folder("Show"))), MediaKind::Movie);
+        // Films next to a `tvshow.nfo` at the library root stay films.
+        assert_eq!(kind(&with(&None, folder("."))), MediaKind::Movie);
     }
 }

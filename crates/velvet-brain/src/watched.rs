@@ -172,9 +172,19 @@ async fn season_units(
     let episodes = match (show, work) {
         (Some(tmdb_id), _) => aired_tmdb_episodes(state, tmdb_id, season).await?,
         (None, Some(work_id)) => aired_work_units(state, work_id).await?,
-        (None, None) => match crate::imdb::parse_media_id(media_id) {
-            Some((_, imdb)) => aired_imdb_episodes(state, imdb, season).await?,
-            None => return Err(bad("season scope needs episodes or a show/work id")),
+        (None, None) => match (
+            velvet_db::local::parse_local_show_id(media_id),
+            crate::imdb::parse_media_id(media_id),
+        ) {
+            (Some(id), _) => {
+                let show = crate::series::ShowId::Local(id.to_owned());
+                aired_listed_episodes(state, &show, season, true).await?
+            }
+            (None, Some((_, imdb))) => {
+                let show = crate::series::ShowId::Imdb(imdb.to_owned());
+                aired_listed_episodes(state, &show, season, false).await?
+            }
+            (None, None) => return Err(bad("season scope needs episodes or a show/work id")),
         },
     };
     Ok(episodes
@@ -201,7 +211,7 @@ async fn work_target(
     media_id: &str,
     is_show: bool,
 ) -> Result<Option<i64>, WatchedError> {
-    if is_show {
+    if is_show || velvet_db::local::parse_local_show_id(media_id).is_some() {
         return Ok(None);
     }
     if let Some(work_id) = request.work_id.filter(|&w| w > 0) {
@@ -216,21 +226,22 @@ async fn work_target(
     Ok(None)
 }
 
-/// Episodes of an IMDb-only show's season that have aired.
-async fn aired_imdb_episodes(
+/// Episodes of a season without TMDb that have aired. An undated one counts
+/// when the household `owns` it: the file is there.
+async fn aired_listed_episodes(
     state: &Arc<BrainState>,
-    imdb: &str,
+    show: &crate::series::ShowId,
     season: u16,
+    owns: bool,
 ) -> Result<Vec<u16>, WatchedError> {
-    let show = crate::series::ShowId::Imdb(imdb.to_owned());
     let today = Utc::now().date_naive().to_string();
-    let listed = crate::series::fetch_show_season(state, &show, season)
+    let listed = crate::series::fetch_show_season(state, show, season)
         .await
         .map_err(|err| WatchedError::NotFound(err.to_string()))?;
     Ok(listed
         .episodes
         .into_iter()
-        .filter(|ep| ep.air_date.as_ref().is_some_and(|date| *date <= today))
+        .filter(|ep| ep.air_date.as_ref().map_or(owns, |date| *date <= today))
         .map(|ep| ep.episode)
         .collect())
 }

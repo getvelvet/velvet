@@ -225,6 +225,17 @@ fn card_richness(card: &MediaItem) -> u8 {
 struct BrowseEntry {
     card: MediaItem,
     added_epoch: i64,
+    /// `<sorttitle>` of a title nothing but its own files describes.
+    sort_title: Option<String>,
+}
+
+impl BrowseEntry {
+    fn alphabetical(&self) -> String {
+        self.sort_title
+            .as_deref()
+            .unwrap_or(&self.card.title)
+            .to_lowercase()
+    }
 }
 
 #[derive(Default)]
@@ -504,13 +515,25 @@ pub(crate) async fn fetch_library_feed_page(
                 continue;
             }
             let added_epoch = local_added_epoch(row.file.revision.mtime_ns, &row.indexed_at);
-            let Some(card) = crate::http::local_card(row.file) else {
+            let sort_title = match row.file.local_show_id.as_deref() {
+                Some(id) => state
+                    .db
+                    .local_show_view(id)
+                    .and_then(|view| view.show.sort_title.clone()),
+                None if row.file.match_state == 0 => row.file.nfo.sort_title.clone(),
+                None => None,
+            };
+            let Some(card) = state.local_file_card(row.file) else {
                 continue;
             };
             if !section.matches_kind(card.kind) {
                 continue;
             }
-            deduper.insert(BrowseEntry { card, added_epoch });
+            deduper.insert(BrowseEntry {
+                card,
+                added_epoch,
+                sort_title,
+            });
         }
     }
 
@@ -531,7 +554,11 @@ pub(crate) async fn fetch_library_feed_page(
             if !section.matches_kind(card.kind) {
                 continue;
             }
-            deduper.insert(BrowseEntry { card, added_epoch });
+            deduper.insert(BrowseEntry {
+                card,
+                added_epoch,
+                sort_title: None,
+            });
         }
     }
 
@@ -584,6 +611,10 @@ pub(crate) async fn fetch_library_feed_page(
         }
     }
 
+    state
+        .overlay_local_nfo(&profile, all.iter_mut().map(|entry| &mut entry.card))
+        .await;
+
     // 4. Deterministic sort before parental filtering & pagination.
     match sort {
         LibrarySort::Recent => {
@@ -601,10 +632,8 @@ pub(crate) async fn fetch_library_feed_page(
         }
         LibrarySort::Az => {
             all.sort_by(|a, b| {
-                a.card
-                    .title
-                    .to_lowercase()
-                    .cmp(&b.card.title.to_lowercase())
+                a.alphabetical()
+                    .cmp(&b.alphabetical())
                     .then_with(|| b.card.year.cmp(&a.card.year))
                     .then_with(|| a.card.id.cmp(&b.card.id))
             });
@@ -715,6 +744,10 @@ pub(crate) async fn fetch_library_feed_page(
                 .await;
             }));
         }
+    }
+
+    if attempted_hydrate {
+        state.overlay_local_nfo(&profile, &mut items).await;
     }
 
     // 7. Attach per-viewer progress, saved state, watched badges, and anime unification.
@@ -851,6 +884,7 @@ mod tests {
             enabled: true,
             removable: false,
             sentinel: None,
+            nfo_precedence: Default::default(),
         }
     }
 
@@ -898,6 +932,7 @@ mod tests {
             match_state: if tmdb_id.is_some() { 1 } else { 0 },
             missing_since: None,
             certification: None,
+            ..Default::default()
         }
     }
 
@@ -1002,6 +1037,7 @@ mod tests {
                     season: 1,
                     episode: ep,
                     abs_episode: None,
+                    ..Default::default()
                 }],
                 sidecars: vec![],
                 facts: None,
@@ -1308,14 +1344,17 @@ mod tests {
         deduper.insert(BrowseEntry {
             card: bare,
             added_epoch: 100,
+            sort_title: None,
         });
         deduper.insert(BrowseEntry {
             card: imdb_only,
             added_epoch: 300,
+            sort_title: None,
         });
         deduper.insert(BrowseEntry {
             card: rich,
             added_epoch: 200,
+            sort_title: None,
         });
 
         let tv_show = crate::http::local_card(local_file(
@@ -1341,10 +1380,12 @@ mod tests {
         deduper.insert(BrowseEntry {
             card: tv_show,
             added_epoch: 100,
+            sort_title: None,
         });
         deduper.insert(BrowseEntry {
             card: anime_show,
             added_epoch: 250,
+            sort_title: None,
         });
 
         let unmatched_e1 = crate::http::local_card(local_file(
@@ -1411,26 +1452,32 @@ mod tests {
         deduper.insert(BrowseEntry {
             card: unmatched_e1,
             added_epoch: 10,
+            sort_title: None,
         });
         deduper.insert(BrowseEntry {
             card: unmatched_e2,
             added_epoch: 20,
+            sort_title: None,
         });
         deduper.insert(BrowseEntry {
             card: imdb_ep1,
             added_epoch: 30,
+            sort_title: None,
         });
         deduper.insert(BrowseEntry {
             card: imdb_ep2,
             added_epoch: 40,
+            sort_title: None,
         });
         deduper.insert(BrowseEntry {
             card: rich_adapter,
             added_epoch: 50,
+            sort_title: None,
         });
         deduper.insert(BrowseEntry {
             card: canonical_movie,
             added_epoch: 60,
+            sort_title: None,
         });
 
         let deduped = deduper.into_vec();
@@ -1693,6 +1740,7 @@ mod tests {
                         season: 1,
                         episode: 1,
                         abs_episode: Some(1),
+                        ..Default::default()
                     }],
                     sidecars: vec![],
                     facts: None,

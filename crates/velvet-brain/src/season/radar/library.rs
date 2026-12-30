@@ -32,7 +32,7 @@ fn edition(scope: String, parent: String, name: &str, id: &str) -> Edition {
     Edition::Library(scope, parent, signature)
 }
 
-fn eligible(name: &str, bytes: u64, coords: Option<(u16, u16)>, unit: u16) -> bool {
+fn eligible(name: &str, bytes: u64, coords: Option<(u16, u16)>, unit: u16, numbered: bool) -> bool {
     if !(1..=MAX_FILE_BYTES).contains(&bytes)
         || pins::normalize_path(name).is_none()
         || pins::is_noise(name)
@@ -45,12 +45,13 @@ fn eligible(name: &str, bytes: u64, coords: Option<(u16, u16)>, unit: u16) -> bo
             pins::IndexedEpisode::Unnumbered
         );
     };
-    local::OwnedLookup::matches_episode(
-        name,
-        Some(i64::from(season)),
-        i64::from(episode),
-        Some(u32::from(unit)),
-    )
+    numbered
+        || local::OwnedLookup::matches_episode(
+            name,
+            Some(i64::from(season)),
+            i64::from(episode),
+            Some(u32::from(unit)),
+        )
 }
 
 pub(super) async fn gather(
@@ -93,6 +94,7 @@ pub(super) async fn gather(
         .or_else(|| target.and_then(|t| t.show))
         .and_then(|id| i64::try_from(id).ok());
     let imdb = r.ids.imdb.as_deref();
+    let local_show = velvet_db::local::parse_local_show_id(&r.media);
     let direct_local = local::file_id(&r.media);
     let direct_adapter = adapters::parse_adapter_media_id(&r.media);
     let mut owned = Vec::new();
@@ -121,12 +123,21 @@ pub(super) async fn gather(
                         season,
                         episode,
                         abs_episode,
+                        local_show_id: local_show,
                     })
                     .await?
             };
-            files.retain(|f| local_roots.contains(&f.library_id));
+            files.retain(|f| {
+                local_roots.contains(&f.library_id)
+                    && (direct_local.is_some() || f.local_show_id.as_deref() == local_show)
+            });
             obs.unknown |= files.len() > PER_ORIGIN;
+            let ids: Vec<_> = files.iter().map(|f| f.file_id.as_str()).collect();
+            let units = state.db.local_units_for_files(&ids).await?;
             for f in files.iter().take(PER_ORIGIN) {
+                let numbered = units
+                    .get(&f.file_id)
+                    .is_some_and(|rows| local::nfo_numbered(rows, season, episode));
                 let name = local::filename(f);
                 let bytes = u64::try_from(f.revision.size_bytes).unwrap_or_default();
                 if !local::valid_id(&f.file_id)
@@ -135,7 +146,7 @@ pub(super) async fn gather(
                     || !agrees(obs.work, f.work_id)
                     || !agrees(tmdb, f.tmdb_id)
                     || !agrees(imdb, f.imdb_id.as_deref())
-                    || !eligible(name, bytes, coords, unit)
+                    || !eligible(name, bytes, coords, unit, numbered)
                 {
                     continue;
                 }
@@ -217,7 +228,7 @@ pub(super) async fn gather(
                     || !agrees(obs.work, item.work_id)
                     || !agrees(tmdb, item.tmdb_id)
                     || !agrees(imdb, item.imdb_id.as_deref())
-                    || !eligible(name, bytes, coords, unit)
+                    || !eligible(name, bytes, coords, unit, false)
                 {
                     continue;
                 }

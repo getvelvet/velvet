@@ -1240,9 +1240,11 @@ async fn feed_page(
             };
             api_error(status, err)
         })?;
-    state
-        .filter_cards(&state.content_profile().await?, vec![&mut page.items])
-        .await?;
+    let profile = state.content_profile().await?;
+    state.filter_cards(&profile, vec![&mut page.items]).await?;
+    if feed.starts_with("saved_") || feed.starts_with("history_") {
+        state.overlay_local_nfo(&profile, &mut page.items).await;
+    }
     crate::series::stamp_title_watched(&state, &mut page.items);
     // "4K ready" is per TV and never cached with the page.
     if crate::tonight::is_tonight_feed(&feed) {
@@ -1294,6 +1296,7 @@ async fn recall(
     if let Err(err) = state.filter_cards(&profile, vec![&mut body.works]).await {
         return err.into_response();
     }
+    state.overlay_local_nfo(&profile, &mut body.works).await;
     ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
 }
 
@@ -1826,7 +1829,31 @@ pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem>
     let tmdb = file.tmdb_id.and_then(|id| u64::try_from(id).ok());
     let id = tmdb
         .map(|id| format!("{}:{id}", kind.as_str()))
+        .or_else(|| {
+            Some(format!(
+                "{}:{}",
+                kind.as_str(),
+                file.local_show_id.as_ref()?
+            ))
+        })
         .unwrap_or_else(|| format!("local:{}", file.file_id));
+    // Nothing else describes a file no provider matched. What an `.nfo` adds to
+    // a matched title depends on the library and is applied by the overlay. Only
+    // a film's title is used at once: it beats a guess from the filename until
+    // the provider's own card replaces both.
+    let film = (file.media_kind == "movie")
+        .then(|| file.nfo.title.clone())
+        .flatten();
+    let nfo = if id.starts_with("local:") {
+        file.nfo
+    } else {
+        Default::default()
+    };
+    let art = if id.starts_with("local:") {
+        file.art
+    } else {
+        Default::default()
+    };
     Some(MediaItem {
         id,
         kind,
@@ -1835,23 +1862,23 @@ pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem>
             imdb: file.imdb_id,
             trakt: None,
         },
-        title: file.title,
+        title: nfo.title.or(film).unwrap_or(file.title),
         year: file.year.and_then(|y| u16::try_from(y).ok()),
         work_id: file.work_id,
         certification: file.certification,
-        overview: String::new(),
+        overview: nfo.overview.unwrap_or_default(),
         genres: vec![],
         palette: Default::default(),
-        premiered: None,
+        premiered: nfo.aired,
         rating: None,
         rating_source: None,
         mdblist_score: None,
-        runtime_mins: None,
+        runtime_mins: nfo.runtime_mins.and_then(|m| u16::try_from(m).ok()),
         director: None,
-        poster_path: None,
-        landscape_path: None,
-        backdrop_path: None,
-        clearlogo_path: None,
+        poster_path: art.poster,
+        landscape_path: art.still,
+        backdrop_path: art.backdrop,
+        clearlogo_path: art.clearlogo,
         trailer_youtube_key: None,
         original_language: None,
         progress: None,
@@ -1867,6 +1894,17 @@ pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem>
     })
 }
 
+impl BrainState {
+    /// [`local_card`], where every episode of a local-only show stands for the
+    /// show itself.
+    pub(crate) fn local_file_card(&self, file: velvet_db::local::LocalFile) -> Option<MediaItem> {
+        match file.local_show_id.as_deref() {
+            Some(id) => Some(self.db.local_show_view(id)?.show.media_item()),
+            None => local_card(file),
+        }
+    }
+}
+
 async fn merge_local_matches(
     state: &BrainState,
     profile: &velvet_proto::profiles::Profile,
@@ -1877,6 +1915,10 @@ async fn merge_local_matches(
     if !state.has_local_libraries() {
         return Ok(());
     }
+    // A stored card outlives an unplugged drive; its show can't be opened then.
+    items.retain(|c| {
+        velvet_db::local::parse_local_show_id(&c.id).is_none() || state.local_show(&c.id).is_some()
+    });
     let needle = q.trim().to_lowercase();
     let files = state.db.local_browse_rows().await.map_err(|_| {
         api_error(
@@ -1891,9 +1933,12 @@ async fn merge_local_matches(
         .filter(|f| {
             f.missing_since.is_none()
                 && crate::parental::local_library_allowed(profile, &f.library_id)
-                && f.title.to_lowercase().contains(&needle)
+                && [Some(&f.title), f.nfo.title.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|title| title.to_lowercase().contains(&needle))
         })
-        .filter_map(local_card)
+        .filter_map(|file| state.local_file_card(file))
         .filter(|c| kind.is_none_or(|k| k == c.kind))
         .filter(|c| seen.insert(c.id.clone()));
     // The evidence query considers every copy of each title. Stop only
@@ -1934,6 +1979,7 @@ async fn search(
             crate::adapters::merge_search_card(&mut items, card);
         }
         state.filter_cards(&profile, vec![&mut items]).await?;
+        state.overlay_local_nfo(&profile, &mut items).await;
         crate::series::stamp_title_watched(&state, &mut items);
         return Ok(Json(items));
     }
@@ -1962,6 +2008,7 @@ async fn search(
         state
             .filter_cards(&profile, vec![&mut plugin_results])
             .await?;
+        state.overlay_local_nfo(&profile, &mut plugin_results).await;
         return Ok(Json(plugin_results));
     }
     state
@@ -1984,6 +2031,7 @@ async fn search(
     }
     crate::series::stamp_title_watched(&state, &mut local);
     state.filter_cards(&profile, vec![&mut local]).await?;
+    state.overlay_local_nfo(&profile, &mut local).await;
     Ok(Json(local))
 }
 
@@ -1999,7 +2047,7 @@ async fn inventory_detail(state: &BrainState, id: &str) -> anyhow::Result<Option
             .await?
             .into_iter()
             .filter(|file| crate::parental::local_library_allowed(&profile, &file.library_id))
-            .find_map(local_card)
+            .find_map(|file| state.local_file_card(file))
         {
             card.id = id.to_owned();
             return Ok(Some(card));
@@ -2129,6 +2177,10 @@ async fn media_detail(
     } else {
         state.authorize_card(&item).await?;
     }
+    // After the rating check above, which may store what the catalog says.
+    state
+        .overlay_local_nfo_for_viewer(std::slice::from_mut(&mut item))
+        .await;
     state.db.stamp_saved_item(&mut item);
     crate::connections::attach_known_connections(&state, &mut item).await;
     Ok(Json(item).into_response())
@@ -5374,9 +5426,11 @@ async fn list_saved(
         crate::saved::fetch_saved_feed_page(&state, feed, section, page).await
     }
     .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    let profile = state.content_profile().await?;
     state
-        .filter_cards(&state.content_profile().await?, vec![&mut result.items])
+        .filter_cards(&profile, vec![&mut result.items])
         .await?;
+    state.overlay_local_nfo(&profile, &mut result.items).await;
     Ok(Json(result))
 }
 

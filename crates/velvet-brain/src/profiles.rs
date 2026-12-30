@@ -336,8 +336,18 @@ fn strictest<'a>(a: Option<&'a str>, b: Option<&'a str>) -> Option<&'a str> {
     }
 }
 
+/// A media id without the `:season:episode` that [`parental::playback_id`] adds.
+fn local_title(id: &str) -> &str {
+    match id.match_indices(':').nth(1) {
+        Some((at, _)) => &id[..at],
+        None => id,
+    }
+}
+
 fn permitted(profile: &Profile, id: &str, evidence: &TitleEvidence<'_>) -> bool {
-    if id.starts_with("local:")
+    // Only its own live files can vouch for a title no provider knows.
+    if (id.starts_with("local:")
+        || velvet_db::local::parse_local_show_id(local_title(id)).is_some())
         && !evidence
             .local_libraries
             .iter()
@@ -453,6 +463,7 @@ impl BrainState {
             .certification
             .as_deref()
             .filter(|s| parental::normalize_certification(s).is_some())
+            && self.is_catalog_rating(card).await?
         {
             let work = match card.work_id {
                 Some(w) => Some(w),
@@ -470,6 +481,28 @@ impl BrainState {
             }
         }
         self.authorize_card(card).await
+    }
+
+    /// Whether a card's rating is the catalog's. One from an `.nfo` speaks for a
+    /// single copy or folder and must not become the work's.
+    async fn is_catalog_rating(&self, card: &MediaItem) -> Result<bool, ApiError> {
+        if velvet_db::local::parse_local_show_id(&card.id).is_some() {
+            return Ok(false);
+        }
+        let (libraries, rating) = self
+            .db
+            .local_backing_for_media_or_work(&card.id, card.work_id)
+            .await
+            .map_err(unavailable)?;
+        if libraries.is_empty() || rating.is_none() {
+            return Ok(true);
+        }
+        let stored = self
+            .db
+            .get_catalog_item(&card.id)
+            .await
+            .map_err(unavailable)?;
+        Ok(stored.is_some_and(|item| item.certification == card.certification))
     }
 
     // Inventory ratings belong to individual copies or episodes. Never

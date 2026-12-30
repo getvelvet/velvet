@@ -86,6 +86,14 @@ pub struct CachedArtwork {
     pub height: u32,
 }
 
+/// Delete one cached artwork file and its texture sibling.
+pub fn remove_cached(data_dir: &Path, variant: ArtworkVariant, sha256: &str) {
+    let path = artwork_cache_path(data_dir, variant, sha256);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("etc2"));
+    forget_cached(&path);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DemoArtworkSet {
     pub poster_hash: String,
@@ -1006,6 +1014,28 @@ pub fn decode_and_pre_size(bytes: &[u8], variant: ArtworkVariant) -> Result<Dyna
     Ok(pre_size(&img, variant))
 }
 
+/// Size of an untrusted image from its header alone, within the bounds every
+/// source image must keep.
+pub fn source_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ARTWORK_DIMENSION);
+    limits.max_image_height = Some(MAX_ARTWORK_DIMENSION);
+    limits.max_alloc = Some(MAX_ARTWORK_ALLOC);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .context("failed to sniff source artwork format")?;
+    reader.limits(limits);
+    let (src_w, src_h) = reader
+        .into_dimensions()
+        .context("failed to decode source artwork")?;
+    if src_w == 0 || src_h == 0 || src_w > MAX_ARTWORK_DIMENSION || src_h > MAX_ARTWORK_DIMENSION {
+        return Err(anyhow!(
+            "source artwork dimensions out of bounds: {src_w}x{src_h}"
+        ));
+    }
+    Ok((src_w, src_h))
+}
+
 pub fn cache_image_bytes(
     data_dir: &Path,
     variant: ArtworkVariant,
@@ -1015,26 +1045,7 @@ pub fn cache_image_bytes(
     let hash = sha256_hex(key);
     let path = artwork_cache_path(data_dir, variant, &hash);
     if let CachedProbe::Valid(width, height) = inspect_cached_artwork(&path, variant) {
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_ARTWORK_DIMENSION);
-        limits.max_image_height = Some(MAX_ARTWORK_DIMENSION);
-        limits.max_alloc = Some(MAX_ARTWORK_ALLOC);
-        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .context("failed to sniff source artwork format")?;
-        reader.limits(limits);
-        let (src_w, src_h) = reader
-            .into_dimensions()
-            .context("failed to decode source artwork")?;
-        if src_w == 0
-            || src_h == 0
-            || src_w > MAX_ARTWORK_DIMENSION
-            || src_h > MAX_ARTWORK_DIMENSION
-        {
-            return Err(anyhow!(
-                "source artwork dimensions out of bounds: {src_w}x{src_h}"
-            ));
-        }
+        source_dimensions(bytes)?;
         remember_cached(&path, (width, height));
         return Ok(CachedArtwork {
             variant,

@@ -305,6 +305,7 @@ async fn add(
         enabled,
         removable,
         sentinel,
+        nfo_precedence: Default::default(),
     };
     let snap = apply_offline_edit(&target, &protected, TomlOp::Add(entry))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -396,6 +397,7 @@ async fn update(
                 Some(validate_sentinel_raw(Some(raw)).map_err(|e| anyhow::anyhow!("{e}"))?)
             }
         },
+        nfo_precedence: None,
     };
     let target = config::client_config_path(cli)?;
     let protected = cfg.protected_paths(target.parent())?;

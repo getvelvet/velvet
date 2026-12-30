@@ -78,12 +78,53 @@ impl NativePlay {
     }
 }
 
+/// The episode a queued local file was picked for. An edited `.nfo` can give
+/// the same, unchanged file another number while it waits in the queue.
+struct LocalEpisode {
+    file_id: String,
+    show: Option<String>,
+    season: i64,
+    episode: i64,
+}
+
+impl LocalEpisode {
+    fn of(request: &Selection<'_>, file: &velvet_db::local::LocalFile) -> Option<Self> {
+        let media = request.media?;
+        if file.media_kind == "movie"
+            || velvet_db::is_native_media_id(media)
+            || local::file_id(media).is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            file_id: file.file_id.clone(),
+            show: velvet_db::local::parse_local_show_id(media).map(str::to_owned),
+            season: request.season?.into(),
+            episode: request.episode?.into(),
+        })
+    }
+
+    async fn current(&self, state: &BrainState) -> anyhow::Result<bool> {
+        if let Some(show) = &self.show {
+            let file = state.db.local_file(&self.file_id).await?;
+            if file.is_none_or(|f| f.local_show_id.as_ref() != Some(show)) {
+                return Ok(false);
+            }
+        }
+        let units = state.db.local_units(&self.file_id).await?;
+        Ok(units
+            .iter()
+            .any(|u| (u.season, u.episode) == (self.season, self.episode)))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Admission {
     pub(super) exact: Option<Arc<ExactOffer>>,
     ledger: Option<(i64, String)>,
     file: Option<(String, u64)>,
     native: Option<Box<NativePlay>>,
+    episode: Option<Box<LocalEpisode>>,
 }
 
 impl Admission {
@@ -149,6 +190,7 @@ impl Admission {
                 }
                 admission.ledger =
                     Self::ledger(state, request.media, file.work_id.or(work), &file.uid).await?;
+                admission.episode = LocalEpisode::of(request, file).map(Box::new);
                 admission.file = pins::normalize_path(local::filename(file))
                     .map(|name| (name, file.revision.size_bytes as u64));
                 (
@@ -255,6 +297,7 @@ impl Admission {
             ledger,
             file,
             native: None,
+            episode: None,
         };
         // A queued Play Next may already be known bad. Do not mint a
         // provider link just to reject that same file.
@@ -322,6 +365,11 @@ impl Admission {
         } else {
             None
         };
+        if let Some(episode) = &self.episode
+            && !episode.current(state).await.map_err(|_| changed())?
+        {
+            return Err(changed());
+        }
         self.check_file(state, false).await
     }
 
