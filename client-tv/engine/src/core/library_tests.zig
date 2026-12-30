@@ -408,3 +408,113 @@ test "Library OK opens episodes for matched series, direct-plays unmatched local
         try t.expectEqual(types.Section.movies, app.section);
     }
 }
+
+fn expectQueued(app: *AppState, needle: []const u8) !void {
+    var found = false;
+    while (app.popCommand()) |cmd| {
+        defer app.allocator.free(cmd);
+        if (std.mem.find(u8, cmd, needle) != null) found = true;
+    }
+    if (!found) std.debug.print("missing queued command containing {s}\n", .{needle});
+    try std.testing.expect(found);
+}
+
+fn landOnLibraryAll(app: *AppState) !void {
+    try app.setHomeJson(
+        \\{"rails":[{"id":"continue-movies","section":"movies","title":"Continue Watching","card_style":"landscape","items":[]}]}
+    );
+    try app.setDiscoveryJson(LIBRARY_ONLY_DISCOVERY_JSON);
+    try std.testing.expectEqual(AppState.LibraryTabKind.all, app.activeLibraryTabKind());
+}
+
+test "Library sort persists like Poster size: toggle asks the shell to store it, settings hydrate it, viewer switches keep it, reset restores Recent (#156)" {
+    const t = std.testing;
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+
+    // Boot: the shell hydrates the stored sort before Brain data arrives; unknown values are ignored.
+    try t.expectEqual(types.LibrarySort.recent, app.library_sort);
+    try app.setSettingsJson("{\"library_sort\":\"az\",\"poster_size\":\"compact\"}");
+    try t.expectEqual(types.LibrarySort.az, app.library_sort);
+    try app.setSettingsJson("{\"library_sort\":\"sideways\"}");
+    try t.expectEqual(types.LibrarySort.az, app.library_sort);
+
+    // The first Library feed already uses the stored order.
+    try landOnLibraryAll(&app);
+    {
+        const cmd = popLastFeedCommand(&app).?;
+        defer t.allocator.free(cmd);
+        try t.expect(std.mem.find(u8, cmd, "\"feed\":\"library:all:az\"") != null);
+    }
+    try app.setFeedJson(
+        \\{"feed":"library:all:az","title":"My Library","section":"library","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:438631","kind":"movie","title":"Dune","year":2021}
+        \\]}
+    , false);
+
+    // Toggling emits the persistence command alongside the refetch.
+    drainAll(&app);
+    app.toggleLibrarySort();
+    try t.expectEqual(types.LibrarySort.recent, app.library_sort);
+    try expectQueued(&app, "{\"cmd\":\"set_library_sort\",\"sort\":\"recent\"}");
+    app.toggleLibrarySort();
+    try t.expectEqual(types.LibrarySort.az, app.library_sort);
+    try expectQueued(&app, "{\"cmd\":\"set_library_sort\",\"sort\":\"az\"}");
+
+    // A settings payload that changes the sort while the wall is on screen refetches it.
+    try app.setSettingsJson("{\"library_sort\":\"recent\"}");
+    {
+        const cmd = popLastFeedCommand(&app).?;
+        defer t.allocator.free(cmd);
+        try t.expect(std.mem.find(u8, cmd, "\"feed\":\"library:all\"") != null);
+    }
+    // Re-sending the same stored value (every settings sync does) is a no-op.
+    drainAll(&app);
+    try app.setSettingsJson("{\"library_sort\":\"recent\"}");
+    try t.expectEqual(@as(?[:0]u8, null), popLastFeedCommand(&app));
+    app.toggleLibrarySort();
+    drainAll(&app);
+
+    // Switching viewers keeps this TV's sort, exactly like Poster size.
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[{"id":"household","name":"Everyone"},{"id":"person:1","name":"Alex"}]}
+    );
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"person:1","profiles":[{"id":"household","name":"Everyone"},{"id":"person:1","name":"Alex"}]}
+    );
+    try t.expectEqual(types.LibrarySort.az, app.library_sort);
+    try t.expectEqual(types.PosterSize.compact, app.poster_size);
+
+    // Reset settings restores Recent alongside Poster size; the shell clears both on `reset_settings`.
+    drainAll(&app);
+    app.resetAllSettings();
+    try t.expectEqual(types.LibrarySort.recent, app.library_sort);
+    try t.expectEqual(types.PosterSize.regular, app.poster_size);
+    try expectQueued(&app, "{\"cmd\":\"reset_settings\"}");
+}
+
+test "Browse OK hint names what OK does: unmatched local and adapter series cards say Play, matched series say Episodes (#141)" {
+    const t = std.testing;
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try landOnLibraryAll(&app);
+    try app.setFeedJson(
+        \\{"feed":"library:all","title":"My Library","section":"library","page":1,"has_more":false,"items":[
+        \\  {"id":"series:95396","kind":"series","title":"Severance","year":2022},
+        \\  {"id":"local:f-ep1","kind":"series","title":"Home Clips S01E01"},
+        \\  {"id":"adapter:jf:9","kind":"series","title":"Unmatched Show"},
+        \\  {"id":"local:w-7","kind":"series","title":"Matched Local","work_id":7},
+        \\  {"id":"movie:438631","kind":"movie","title":"Dune","year":2021}
+        \\]}
+    , false);
+    const expected = [_][]const u8{ "Episodes", "Play", "Play", "Episodes", "Play" };
+    const items = app.activeRail().?.items;
+    try t.expectEqual(expected.len, items.len);
+    for (items, expected) |*it, want| {
+        try t.expectEqualStrings(want, AppState.browseOkLabel(it, false));
+        // The hint and OK share one rule.
+        try t.expectEqual(std.mem.eql(u8, want, "Play"), AppState.selectPlaysDirectly(it, false));
+    }
+    // Continue Watching always resumes or plays, whatever the card kind.
+    try t.expectEqualStrings("Resume", AppState.browseOkLabel(&items[0], true));
+}

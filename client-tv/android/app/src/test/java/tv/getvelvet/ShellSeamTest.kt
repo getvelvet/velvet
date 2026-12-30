@@ -1846,6 +1846,50 @@ class ShellSeamTest {
     }
 
     @Test
+    fun librarySortPersistsAcrossRestartsHydratesTheEngineAndResetsToRecent() {
+        assertEquals(LibrarySort.RECENT, activity.currentLibrarySort)
+        engine.settingsJsons.clear()
+        activity.onEngineRecreated()
+        assertEquals("recent", engine.settingsJsons.last().getString("library_sort"))
+
+        command("""{"cmd":"set_library_sort","sort":"az"}""")
+        assertEquals(LibrarySort.AZ, activity.currentLibrarySort)
+        // An unknown sort never overwrites the stored one.
+        command("""{"cmd":"set_library_sort","sort":"sideways"}""")
+        assertEquals(LibrarySort.AZ, activity.currentLibrarySort)
+
+        // EGL recreate replays the stored sort to the engine.
+        engine.settingsJsons.clear()
+        activity.onEngineRecreated()
+        assertEquals("az", engine.settingsJsons.last().getString("library_sort"))
+
+        // A cold start restores it (issue #156: it used to fall back to Recent on every launch).
+        val rebooted = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            assertEquals(LibrarySort.AZ, rebooted.get().currentLibrarySort)
+        } finally {
+            runCatching { rebooted.pause().stop().destroy() }
+        }
+
+        // Reset settings clears the stored sort back to Recent.
+        command("""{"cmd":"reset_settings"}""")
+        assertEquals(LibrarySort.RECENT, activity.currentLibrarySort)
+        assertEquals(
+            false,
+            RuntimeEnvironment.getApplication()
+                .getSharedPreferences(MainActivity.PREFS, android.content.Context.MODE_PRIVATE)
+                .contains("library_sort"),
+        )
+        engine.settingsJsons.clear()
+        activity.onEngineRecreated()
+        assertEquals("recent", engine.settingsJsons.last().getString("library_sort"))
+    }
+
+    @Test
     fun navSoundDefaultsToVelvetFeltPersistsAcrossRebuildsAndForwardsCues() {
         assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
 

@@ -1963,6 +1963,11 @@
         }
         break;
 
+      case "set_library_sort":
+        // The core already shows the new order; boot feeds it back with the other TV prefs.
+        saveLocalTvPrefs({ library_sort: cmd.sort === "az" ? "az" : "recent" });
+        break;
+
       case "set_playback_settings":
         handlePlaybackSettingsCmd(cmd);
         break;

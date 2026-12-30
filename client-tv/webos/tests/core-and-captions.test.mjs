@@ -945,6 +945,33 @@ test("Wasm32 core exports POSTER_SIZES table, updates browse cols for compact, a
   assert.equal(host.u32("grid_cols"), 8);
 });
 
+test("Wasm32 core hydrates the stored Library sort from settings and asks the shell to store a toggle (#156)", async () => {
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(readWasm("velvet_core.wasm"), 0);
+  // Boot order: the shell feeds stored TV prefs before Brain data arrives.
+  assert.equal(host.feed(ABI.FeedKind.settings, JSON.stringify({ library_sort: "az" }), 0), 0);
+  host.feed(ABI.FeedKind.home, JSON.stringify({ rails: [] }), 0);
+  host.feed(ABI.FeedKind.discovery, JSON.stringify({
+    categories: [{ id: "library:movies", label: "My Library", group: "list", section: "movies" }],
+    library: { enabled: true, library_only: true, sections: ["movies"] },
+  }), 0);
+  host.tick(0.016);
+  const load = host.drainCommands().filter((c) => c.cmd === "load_feed").at(-1);
+  assert.equal(load && load.feed, "library:all:az", "the first Library feed uses the stored sort");
+  host.feed(ABI.FeedKind.feed, JSON.stringify({ feed: load.feed, title: "My Library", section: "library", page: 1,
+    has_more: false, items: [{ id: "movie:1", kind: "movie", title: "Alpha" }] }), 0);
+  host.tick(0.016);
+  assert.equal(host.readSnapshot(1 << ABI.Region.browse).browse.library_sort, "az");
+
+  const tabs = host.readSnapshot(1 << ABI.Region.browse).browse.tabs.length;
+  host.pointer(ABI.PointerKind.click, ABI.FocusZone.top_tabs, tabs);
+  host.tick(0.016);
+  const cmds = host.drainCommands();
+  assert.deepEqual(cmds.find((c) => c.cmd === "set_library_sort"), { cmd: "set_library_sort", sort: "recent" });
+  assert.equal(cmds.filter((c) => c.cmd === "load_feed").at(-1).feed, "library:all");
+  assert.equal(host.readSnapshot(1 << ABI.Region.browse).browse.library_sort, "recent");
+});
+
 test("service status renders a bounded System inspector and clears account warnings", async () => {
   const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
   await host.loadFromBytes(readWasm("velvet_core.wasm"), 0);

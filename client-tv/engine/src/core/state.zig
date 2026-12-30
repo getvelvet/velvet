@@ -1437,6 +1437,7 @@ pub const AppState = struct {
         if (patch.default_felt) |v| self.setDefaultFeltDye(v, true);
         if (patch.adaptive_color) |v| self.setAdaptiveColor(v, true);
         if (patch.poster_size) |v| self.setPosterSize(v);
+        if (patch.library_sort) |v| self.setLibrarySort(v);
         if (patch.hide_watched) |v| self.setHideWatched(v);
         if (patch.blur_unwatched_episodes) |v| self.blur_unwatched_episodes = v;
         if (patch.lights_out) |v| self.setLightsOut(v, false);
@@ -1485,6 +1486,18 @@ pub const AppState = struct {
         if (self.nav_sound != .off) {
             self.pending_nav_sound = self.nav_sound;
         }
+    }
+
+    /// Library sort is a device-level browse preference like Poster size: the shell stores it and
+    /// hydrates it back through `library_sort` in the settings payload (#156).
+    fn emitLibrarySort(self: *AppState) void {
+        var buf: [64]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "{{\"cmd\":\"set_library_sort\",\"sort\":\"{s}\"}}",
+            .{self.library_sort.wire()},
+        ) catch return;
+        self.pushCommand(msg);
     }
 
     fn emitPlaybackSettings(self: *AppState) void {
@@ -2988,7 +3001,7 @@ pub const AppState = struct {
         self.library_has_tv = false;
         self.library_has_anime = false;
         self.library_tab_idx = 0;
-        self.library_sort = .recent;
+        // `library_sort` is this TV's preference (like `poster_size`), so it survives a viewer switch.
         self.library_sort_focused = false;
         self.library_landing_applied = false;
         self.user_navigated = false;
@@ -4741,6 +4754,23 @@ pub const AppState = struct {
         return self.section.isBrowsable() and self.tab == .history;
     }
 
+    /// Whether OK on a browse card plays it rather than opening its episode list. Continue
+    /// Watching resumes, movies play, and unmatched `local:` / `adapter:` files play directly
+    /// even when the scanner typed them as a series (they have no episode list to open).
+    pub fn selectPlaysDirectly(item: *const types.MediaItem, from_cw: bool) bool {
+        const direct_file_card = (std.mem.startsWith(u8, item.id, "local:") or
+            std.mem.startsWith(u8, item.id, "adapter:")) and
+            (item.work_id orelse 0) <= 0 and
+            (item.ids.tmdb orelse 0) == 0;
+        return from_cw or !item.isEpisodic() or direct_file_card;
+    }
+
+    /// The OK hint for a focused browse card; always names what `.select` does.
+    pub fn browseOkLabel(item: *const types.MediaItem, from_cw: bool) []const u8 {
+        if (from_cw) return if (item.up_next != null) "Play" else "Resume";
+        return if (selectPlaysDirectly(item, false)) "Play" else "Episodes";
+    }
+
     pub fn hasLibrarySortControl(self: *const AppState) bool {
         return self.section == .library and self.activeLibraryTabKind() != .continue_watching;
     }
@@ -4749,6 +4779,28 @@ pub const AppState = struct {
         if (!self.hasLibrarySortControl()) return;
         self.stopTrailerIfActive();
         self.library_sort = if (self.library_sort == .recent) .az else .recent;
+        self.emitLibrarySort();
+        self.reloadSortedLibrary();
+    }
+
+    /// Hydrates the stored Library sort (settings payload or reset); refetches only when a sorted
+    /// Library wall is on screen so a late payload never leaves it in the old order.
+    pub fn setLibrarySort(self: *AppState, sort: types.LibrarySort) void {
+        if (self.library_sort == sort) return;
+        self.library_sort = sort;
+        const f = &(self.feed orelse return);
+        if (!std.mem.startsWith(u8, f.id, "library:")) return;
+        if (self.screen_mode == .browse and self.hasLibrarySortControl()) {
+            self.reloadSortedLibrary();
+        } else {
+            // Same as Hide watched: drop the cached wall so the way back fetches the new order.
+            self.clearFeed();
+            self.feed_has_more = false;
+            self.browse_feed_stale = true;
+        }
+    }
+
+    fn reloadSortedLibrary(self: *AppState) void {
         self.focused_item_idx = 0;
         self.requestFeed(1, false);
         self.syncFocusTargets(false);
@@ -6223,11 +6275,7 @@ pub const AppState = struct {
                 if (self.focusedItem()) |item| {
                     self.stopTrailerIfActive();
                     const from_cw = !in_search and self.isContinueWatchingTab();
-                    const direct_file_card = (std.mem.startsWith(u8, item.id, "local:") or
-                        std.mem.startsWith(u8, item.id, "adapter:")) and
-                        (item.work_id orelse 0) <= 0 and
-                        (item.ids.tmdb orelse 0) == 0;
-                    if (from_cw or !item.isEpisodic() or direct_file_card) {
+                    if (selectPlaysDirectly(item, from_cw)) {
                         self.requestPlayMedia(item);
                     } else {
                         self.openSeries(item, .browse);
@@ -6912,6 +6960,7 @@ pub const AppState = struct {
         self.setDefaultFeltDye(.oxblood, false);
         self.setAdaptiveColor(false, false);
         self.setPosterSize(.regular);
+        self.setLibrarySort(.recent);
         self.setHideWatched(false);
         self.blur_unwatched_episodes = false;
         self.setLightsOut(.default, false);

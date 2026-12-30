@@ -434,6 +434,15 @@ class ProtocolV2Test {
             parse("""{"cmd":"set_nav_sound","sound":"off"}"""),
         )
         assertEquals(
+            EngineCommand.SetLibrarySort(LibrarySort.AZ),
+            parse("""{"cmd":"set_library_sort","sort":"az"}"""),
+        )
+        assertEquals(
+            EngineCommand.SetLibrarySort(LibrarySort.RECENT),
+            parse("""{"cmd":"set_library_sort","sort":"recent"}"""),
+        )
+        assertNull(parse("""{"cmd":"set_library_sort","sort":"sideways"}"""))
+        assertEquals(
             EngineCommand.SetSubtitleSettings(
                 CaptionStyle.GLASS,
                 CaptionSize.LARGE,
