@@ -837,6 +837,137 @@ async fn local_only_resolve_play_watch_and_sidecars_share_pinned_bytes() {
     server.abort();
 }
 
+async fn relay_fixture() -> (TempDir, Arc<stream::LocalSource>, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    let mut video = mp4::local_fixture();
+    // Distinguish repeated, skipped and prematurely recycled frames.
+    for marker in 1..=5 {
+        video.extend(std::iter::repeat_n(marker, 1024 * 1024));
+    }
+    fs::write(cfg.path.join("Feature.mp4"), &video).unwrap();
+    let brain = state(&dir, cfg, false).await;
+    let file = brain.db.local_inventory().await.unwrap().pop().unwrap();
+    let source = brain
+        .local_source(Some(&file.file_id), None)
+        .await
+        .unwrap()
+        .unwrap();
+    (dir, source, video)
+}
+
+#[tokio::test]
+async fn local_relay_keeps_retained_frames_intact_and_counts_the_short_tail() {
+    use crate::watch::proxy::ByteRange;
+    use futures::TryStreamExt;
+    use std::sync::atomic::AtomicU64;
+
+    let (_dir, source, video) = relay_fixture().await;
+    let sent = Arc::new(AtomicU64::new(0));
+    let counter = sent.clone();
+    let reply = stream::relay(
+        source,
+        ByteRange::Span(17, 5_000_023),
+        false,
+        None,
+        move |n| {
+            counter.fetch_add(n, Ordering::Relaxed);
+        },
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(reply.headers()[header::CONTENT_LENGTH], "5000007");
+    assert_eq!(sent.load(Ordering::Relaxed), 0);
+    // Keep the first frame alive, release the second, then collect the
+    // rest without releasing anything. Never wait for a retained slice.
+    let mut body = reply.into_body().into_data_stream();
+    let first = body.try_next().await.unwrap().unwrap();
+    let second = body.try_next().await.unwrap().unwrap();
+    let recycled = second.as_ptr();
+    let mut offset = 17 + first.len();
+    assert_eq!(&second[..], &video[offset..offset + second.len()]);
+    offset += second.len();
+    drop(second);
+    let rest: Vec<_> = tokio::time::timeout(Duration::from_secs(5), body.try_collect())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rest[0].as_ptr(), recycled);
+    assert_eq!(&first[..], &video[17..17 + first.len()]);
+    assert_eq!(rest.concat(), &video[offset..=5_000_023]);
+    assert_eq!(sent.load(Ordering::Relaxed), 5_000_007);
+}
+
+#[tokio::test]
+async fn local_relay_rechecks_revision_and_stop_signals_after_backpressure() {
+    use crate::watch::proxy::{ByteRange, RelayCtx};
+    use futures::StreamExt;
+    use std::sync::atomic::AtomicU64;
+
+    let (_dir, source, _) = relay_fixture().await;
+    let client = reqwest::Client::new();
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let (cancel, cancel_rx) = watch::channel(false);
+    let (_active, active_rx) = watch::channel(false);
+    let context = |session_cancel| RelayCtx {
+        client: &client,
+        allow_private: false,
+        shutdown: shutdown_rx.clone(),
+        session_cancel,
+        lease_hold: None,
+        source_stop: None,
+        supervised_reader: false,
+    };
+    // Hold four responses at precisely the same boundary, then resume each
+    // after a different stop event. No read may have run ahead of demand.
+    let sent = Arc::new(AtomicU64::new(0));
+    let mut bodies = Vec::new();
+    let mut total = 0;
+    for ctx in [
+        Some(context(cancel_rx)),
+        Some(context(active_rx)),
+        None,
+        None,
+    ] {
+        let counter = sent.clone();
+        let mut body = stream::relay(source.clone(), ByteRange::Full, false, ctx, move |n| {
+            counter.fetch_add(n, Ordering::Relaxed);
+        })
+        .await
+        .into_body()
+        .into_data_stream();
+        total += body.next().await.unwrap().unwrap().len() as u64;
+        bodies.push(body);
+    }
+    cancel.send(true).unwrap();
+    assert!(bodies[0].next().await.is_none());
+    shutdown.send(true).unwrap();
+    assert!(bodies[1].next().await.is_none());
+
+    let path = source.cfg.path.join(&source.file.rel_path);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(1)
+        .unwrap();
+    let error = bodies[2].next().await.unwrap().unwrap_err();
+    assert_eq!(
+        anyhow::Error::new(error)
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert!(bodies[2].next().await.is_none());
+    source.lease.revoke();
+    assert!(bodies[3].next().await.is_none());
+    assert_eq!(sent.load(Ordering::Relaxed), total);
+}
+
 #[tokio::test]
 async fn local_controls_are_authenticated_while_byte_routes_require_the_capability() {
     let dir = tempfile::tempdir().unwrap();
