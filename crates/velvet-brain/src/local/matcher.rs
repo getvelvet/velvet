@@ -518,6 +518,7 @@ pub(crate) fn apply_metadata(
             aired: movie.premiered.clone(),
             runtime_mins: movie.runtime_mins,
             set_name: movie.set_name.clone(),
+            year: movie.year,
         };
         return;
     }
@@ -566,6 +567,7 @@ pub(crate) fn apply_metadata(
         unit.title.clone_from(&block.title);
         unit.overview.clone_from(&block.overview);
         unit.aired.clone_from(&block.aired);
+        unit.runtime_mins = block.runtime_mins;
         unit.locked = block.locked;
         unit.airs_before_season = block.airs_before_season.map(i64::from);
         unit.airs_before_episode = block.airs_before_episode.map(i64::from);
@@ -580,6 +582,7 @@ pub(crate) fn apply_metadata(
         aired: first.aired.clone(),
         runtime_mins: first.runtime_mins,
         set_name: None,
+        year: None,
     };
 }
 

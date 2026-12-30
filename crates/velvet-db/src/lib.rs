@@ -679,9 +679,24 @@ impl VelvetDb {
         context: &'static str,
         write: impl AsyncFnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
+        self.bulk_write_tx_then(context, write, |value| value).await
+    }
+
+    /// [`Self::bulk_write_tx`], then run `publish` on what was written before the
+    /// next writer gets the gate, so memory always follows commit order.
+    ///
+    /// The `publishing` flag stays out of this. Readers use another connection
+    /// and would take it for a cancelled commit, and there is no `.await` between
+    /// a successful COMMIT and `publish` that a caller could be cancelled at.
+    pub(crate) async fn bulk_write_tx_then<T, U>(
+        &self,
+        context: &'static str,
+        write: impl AsyncFnOnce(&Connection) -> Result<T>,
+        publish: impl FnOnce(T) -> U,
+    ) -> Result<U> {
         let Some(lease) = &self.lease else {
             let conn = self.lock_write_conn().await?;
-            return run_write_tx(&conn, context, write).await;
+            return run_write_tx(&conn, context, write).await.map(publish);
         };
         // The connection first: the checkpoint after the last publish can still
         // have it, and foreground writers must not wait for that at the gate.
@@ -698,7 +713,7 @@ impl VelvetDb {
             *guard = Some(connect_bulk(lease).await?);
         }
         let mut tx = BulkTxGuard(Some((guard, gate)));
-        let result = run_write_tx(tx.conn(), context, write).await;
+        let result = run_write_tx(tx.conn(), context, write).await.map(publish);
         if let Some((mut guard, gate)) = tx.0.take() {
             if result.is_err() && guard.as_ref().is_some_and(|c| !c.is_autocommit()) {
                 tracing::warn!("evicting bulk connection after failed rollback");

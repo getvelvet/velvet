@@ -1665,7 +1665,7 @@ limit it to `ready` or `found`. See [Release Radar](PROFILES-AND-RADAR.md#follow
   ```
 
 - **Errors:**
-  - `400` Inconsistent title or coordinates.
+  - `400` Inconsistent title or coordinates, or a local-only show (`lshow_…`), which has no release to follow.
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title. Also returned for Guest night and
     temporary viewers.
   - `409` The arrival changed, or too many titles are followed. Or `profile_changed`.

@@ -1844,18 +1844,23 @@ pub(crate) async fn fetch_show_season(
     show: &ShowId,
     season: u16,
 ) -> Result<SeasonEpisodesResponse> {
+    let mut media_id = show.media_id();
     let listed = match show {
         ShowId::Tmdb(id) => return fetch_season_episodes(state, *id, season).await,
         ShowId::Imdb(imdb) => imdb_seasons(state, imdb).await?.map(|(seasons, _)| seasons),
         ShowId::Local(id) => adapter_series(state, OwnedShow::Local(id), Some(season))
             .await?
-            .map(|series| series.seasons),
+            .map(|series| {
+                // The card's own spelling: `anime:lshow_…` in an anime library.
+                media_id = series.item.id;
+                series.seasons
+            }),
     };
     let episodes = listed
         .and_then(|mut seasons| seasons.remove(&season))
         .ok_or(NoEpisodeList)?;
     Ok(SeasonEpisodesResponse {
-        media_id: show.media_id(),
+        media_id,
         tmdb_id: 0,
         season,
         name: season_name(season),
@@ -2186,6 +2191,78 @@ async fn tmdb_series_detail(state: &Arc<BrainState>, tmdb_id: u64) -> Result<Ser
         episodes: season_resp.episodes,
         next_up,
     })
+}
+
+/// Episodes of one season that can have been watched: those that aired, and the
+/// ones without a date the household has a copy of. The same list a viewer sees,
+/// without fetching its stills.
+pub(crate) async fn aired_season_episodes(
+    state: &Arc<BrainState>,
+    tmdb_id: u64,
+    season: u16,
+    today: NaiveDate,
+) -> Result<Vec<u16>> {
+    let profile = state
+        .content_profile()
+        .await
+        .map_err(|_| anyhow!("content profile unavailable"))?;
+    let wrestling = crate::wrestling::weekly_show_by_tmdb(tmdb_id).is_some();
+    let key = LocalShowKey::Tmdb(i64::try_from(tmdb_id)?);
+    let rows = if wrestling {
+        Vec::new()
+    } else {
+        permitted_local_units(state, &profile, key, Some(season)).await?
+    };
+    let listed = if state.has_secret("tmdb") {
+        load_season_detail(state, tmdb_id, season)
+            .await
+            .map(|mut detail| {
+                detail
+                    .episodes
+                    .retain(|ep| ep.season_number.unwrap_or(season) == season);
+                bare_episodes(detail, season, &[])
+            })
+    } else {
+        Err(anyhow!("TMDb API key is required to resolve a season"))
+    };
+    let mut owned: HashSet<u16> = rows
+        .iter()
+        .filter_map(|(_, unit)| u16::try_from(unit.episode).ok())
+        .collect();
+    let mut episodes = match listed {
+        Ok(mut episodes) => {
+            let adds = |unit: &LocalUnit| unit.abs_episode.is_none() && unit.has_nfo();
+            merge_episodes(
+                state,
+                &mut episodes,
+                &rows,
+                season,
+                &mut HashMap::new(),
+                adds,
+            );
+            episodes
+        }
+        // TMDb can't tell, or doesn't have this season. The household's copies can.
+        Err(err) => {
+            let series = adapter_series(state, OwnedShow::Tmdb(tmdb_id), Some(season)).await?;
+            let Some(episodes) = series.and_then(|mut s| s.seasons.remove(&season)) else {
+                return Err(err);
+            };
+            owned.extend(episodes.iter().map(|ep| ep.episode));
+            episodes
+        }
+    };
+    episodes.retain(|ep| {
+        let date = ep.air_date.as_deref().map(str::trim);
+        match date.filter(|raw| !raw.is_empty()) {
+            Some(raw) => NaiveDate::parse_from_str(raw, "%Y-%m-%d").is_ok_and(|day| day <= today),
+            None => owned.contains(&ep.episode),
+        }
+    });
+    let mut episodes: Vec<_> = episodes.into_iter().map(|ep| ep.episode).collect();
+    episodes.sort_unstable();
+    episodes.dedup();
+    Ok(episodes)
 }
 
 pub async fn fetch_season_episodes(

@@ -147,6 +147,33 @@ class ProtocolV2Test {
     }
 
     @Test
+    fun aLocalOnlyShowKeepsABookmarkForEachEpisode() {
+        val id = "lshow_0123456789abcdef"
+        fun episodes(season: Int, at: Int) = JSONArray().put(
+            JSONObject().put("season", season).put("episode", 2).put(
+                "progress",
+                JSONObject("""{"season":$season,"episode":2,"position_secs":$at,"last_played":"2026-11-01T10:00:00Z"}"""),
+            ),
+        )
+        val cache = EpisodeProgress()
+        fun resume(mediaId: String, season: Int) = cache.apply(PlayContext.of(mediaId, null, season, 2)).resumeSecs()
+        // The detail answers for one season, the season request for another, in either spelling.
+        cache.rememberAll(null, episodes(1930, 120), "anime:$id")
+        cache.rememberAll(null, episodes(1932, 240), "series:$id")
+        assertEquals(120.0, resume("series:$id", 1930), 0.0)
+        assertEquals(240.0, resume("anime:$id", 1932), 0.0)
+        assertEquals(0.0, resume("series:lshow_fedcba9876543210", 1930), 0.0)
+
+        val played = PlayContext.of("anime:$id", null, 1930, 2)
+        cache.remember(played, JSONObject("""{"season":1930,"episode":2,"position_secs":300,"last_played":"2026-11-02T10:00:00Z"}"""))
+        assertEquals(300.0, resume("series:$id", 1930), 0.0)
+        cache.forget(null, "series:$id")
+        assertEquals(0.0, resume("anime:$id", 1930), 0.0)
+        cache.restore("anime:$id", null, null, episodes(1932, 60).getJSONObject(0).getJSONObject("progress"))
+        assertEquals(60.0, resume("series:$id", 1932), 0.0)
+    }
+
+    @Test
     fun arrivalClearSupersedesAPreparedBookmarkButRespectsNewerWrites() {
         val cache = EpisodeProgress()
         val writes = ProgressRemovalGate()

@@ -1036,6 +1036,22 @@ pub fn source_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
     Ok((src_w, src_h))
 }
 
+/// The bytes the cache stores for one image, and their size.
+fn frame_image(bytes: &[u8], variant: ArtworkVariant) -> Result<(Vec<u8>, (u32, u32))> {
+    if let Some(jpeg) = jpeg_stream::passthrough(bytes, variant) {
+        return Ok((jpeg.into(), variant.target_size()));
+    }
+    let resized = decode_and_pre_size(bytes, variant)?;
+    let encoded = encode_artwork(&resized, variant)?;
+    Ok((encoded, (resized.width(), resized.height())))
+}
+
+/// Whether [`cache_image_bytes`] can work with this image at all. Tells a broken
+/// file from a full or unwritable disk after it failed.
+pub fn is_usable_image(bytes: &[u8], variant: ArtworkVariant) -> bool {
+    frame_image(bytes, variant).is_ok()
+}
+
 pub fn cache_image_bytes(
     data_dir: &Path,
     variant: ArtworkVariant,
@@ -1064,15 +1080,8 @@ pub fn cache_image_bytes(
             parent.display()
         )
     })?;
-    let (width, height) = if let Some(jpeg) = jpeg_stream::passthrough(bytes, variant) {
-        write_artwork_source_atomic(&path, &jpeg)?;
-        variant.target_size()
-    } else {
-        let resized = decode_and_pre_size(bytes, variant)?;
-        let encoded = encode_artwork(&resized, variant)?;
-        write_artwork_source_atomic(&path, &encoded)?;
-        (resized.width(), resized.height())
-    };
+    let (framed, (width, height)) = frame_image(bytes, variant)?;
+    write_artwork_source_atomic(&path, &framed)?;
     remember_cached(&path, (width, height));
     Ok(CachedArtwork {
         variant,

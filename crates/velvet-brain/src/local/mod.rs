@@ -637,6 +637,12 @@ impl BrainState {
         (guard.generation, guard.configs.clone())
     }
 
+    /// Changes with every edit of the library configuration.
+    pub(crate) fn local_generation(&self) -> u64 {
+        let libraries = self.local.libraries.read();
+        libraries.unwrap_or_else(|e| e.into_inner()).generation
+    }
+
     pub(crate) fn allow_preflight_test(&self) -> bool {
         let now = Instant::now();
         let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
@@ -1108,8 +1114,14 @@ impl BrainState {
                 cache.remove(id);
             }
         }
-        for id in &plan.removed_ids {
+        for id in &plan.clear_cache {
             self.forget_art_index(id).await;
+        }
+        // No scan may follow that would notice what is no longer used.
+        if !plan.clear_cache.is_empty()
+            && let Err(error) = self.reclaim_local_art().await
+        {
+            tracing::warn!(%error, "could not reclaim local artwork");
         }
 
         let setup_completed = if !plan.to_scan.is_empty() {

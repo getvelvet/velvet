@@ -1816,7 +1816,7 @@ paths:
         "200":
           description: "Updated list. `outcome: \"already_available\"` means the title was saved, not followed."
           content: {application/json: {schema: {$ref: "#/components/schemas/Radar"}}}
-        "400": {$ref: "#/components/responses/BadRequest", description: Inconsistent title or coordinates.}
+        "400": {$ref: "#/components/responses/BadRequest", description: "Inconsistent title or coordinates, or a local-only show, which has no release to follow."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403":
           $ref: "#/components/responses/Error"

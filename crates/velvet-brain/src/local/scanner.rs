@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
+use velvet_artwork::ArtworkVariant;
 use velvet_db::VelvetDb;
 use velvet_db::local::{
-    FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalShow, LocalShowChanges,
+    FileRevision, LocalArt, LocalFile, LocalFileUpdate, LocalLibrary, LocalShow, LocalShowChanges,
     LocalSidecar, LocalUnit,
 };
 
@@ -57,7 +58,7 @@ struct Seen {
     nfo: nfo::FileNfoCandidates,
     /// Images named after this video, or for the only film of a folder.
     art: Sidecars,
-    /// Something that describes this video could not be read this time.
+    /// An `.nfo` that describes this video could not be read this time.
     unreliable: bool,
 }
 
@@ -88,7 +89,7 @@ struct Walk<'a> {
     network_fs: bool,
     video_entries: bool,
     seen: Vec<Seen>,
-    /// Folders whose `tvshow.nfo` or artwork could not be read this time.
+    /// Folders whose `tvshow.nfo` could not be read this time.
     unreadable_shows: HashSet<String>,
 }
 
@@ -250,22 +251,15 @@ impl Walk<'_> {
         } else if blocked {
             nfo::ShowNfo::Blocked { unreadable: false }
         } else if let Some(found) = nfos.pop() {
-            match self.show_art(dir, relative, &names) {
-                Ok(art) => nfo::ShowNfo::Valid(Arc::new(nfo::ShowFolder {
-                    tagged: relative
-                        .file_name()
-                        .and_then(OsStr::to_str)
-                        .is_some_and(matcher::has_provider_tag),
-                    nfo: Arc::unwrap_or_clone(found),
-                    rel_dir: rel_dir.clone(),
-                    art,
-                })),
-                Err(error) => {
-                    self.skip(&relative.join("tvshow.nfo"), &error);
-                    complete = false;
-                    nfo::ShowNfo::Blocked { unreadable: true }
-                }
-            }
+            nfo::ShowNfo::Valid(Arc::new(nfo::ShowFolder {
+                tagged: relative
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(matcher::has_provider_tag),
+                nfo: Arc::unwrap_or_clone(found),
+                rel_dir: rel_dir.clone(),
+                art: self.show_art(dir, relative, &names),
+            }))
         } else {
             nfo::ShowNfo::Absent
         };
@@ -391,23 +385,17 @@ impl Walk<'_> {
             video.unreliable = show_unreadable
                 || failed_nfos.contains(vstem)
                 || (video_candidates == 1 && failed_nfos.contains("movie"));
-            let mut art = || -> io::Result<Sidecars> {
-                // Only a folder of its own says whose poster it is.
-                let mut art = if video_candidates == 1 && show.valid().is_none() {
-                    self.show_art(dir, relative, &names)?
-                } else {
-                    Sidecars::default()
-                };
-                if let Some(name) = stills.get(vstem) {
-                    art.still = self.inspect_image(dir, name, relative)?;
-                }
-                Ok(art)
-            };
-            match art() {
-                Ok(art) => video.art = art,
-                Err(error) => {
-                    tracing::warn!(library = %self.library_id, path = %video.path, %error, "could not read local artwork");
-                    video.unreliable = true;
+            // Only a folder of its own says whose poster it is.
+            if video_candidates == 1 && show.valid().is_none() {
+                video.art = self.show_art(dir, relative, &names);
+            }
+            if let Some(name) = stills.get(vstem) {
+                match self.inspect_image(dir, name, relative) {
+                    Ok(still) => video.art.still = still,
+                    Err(error) => {
+                        self.unreadable_image(&relative.join(name), &error);
+                        video.art.unreadable.push(ArtworkVariant::Landscape);
+                    }
                 }
             }
         }
@@ -474,28 +462,40 @@ impl Walk<'_> {
         Ok(parsed)
     }
 
-    /// Poster, backdrop and logo of the title a folder is about.
-    fn show_art(
-        &mut self,
-        dir: &File,
-        relative: &Path,
-        names: &[OsString],
-    ) -> io::Result<Sidecars> {
+    /// Poster, backdrop and logo of the title a folder is about. Artwork that
+    /// can't be read never keeps the folder itself from being understood.
+    fn show_art(&mut self, dir: &File, relative: &Path, names: &[OsString]) -> Sidecars {
         let names: Vec<&str> = names
             .iter()
             .filter_map(|name| name.to_str())
             .filter(|name| !fs_safe::skip_entry(name))
             .collect();
-        let mut find = |stems: &[&str]| match sidecar_art::pick(&names, stems) {
-            Some(name) => self.inspect_image(dir, name, relative),
-            None => Ok(None),
-        };
-        Ok(Sidecars {
-            poster: find(&["poster", "folder"])?,
-            backdrop: find(&["fanart", "backdrop"])?,
-            clearlogo: find(&["clearlogo", "logo"])?,
-            still: None,
-        })
+        let mut art = Sidecars::default();
+        for (variant, stems) in [
+            (ArtworkVariant::Poster, ["poster", "folder"]),
+            (ArtworkVariant::Backdrop, ["fanart", "backdrop"]),
+            (ArtworkVariant::Clearlogo, ["clearlogo", "logo"]),
+        ] {
+            let Some(name) = sidecar_art::pick(&names, &stems) else {
+                continue;
+            };
+            match self.inspect_image(dir, name, relative) {
+                Ok(file) => match variant {
+                    ArtworkVariant::Poster => art.poster = file,
+                    ArtworkVariant::Backdrop => art.backdrop = file,
+                    _ => art.clearlogo = file,
+                },
+                Err(error) => {
+                    self.unreadable_image(&relative.join(name), &error);
+                    art.unreadable.push(variant);
+                }
+            }
+        }
+        art
+    }
+
+    fn unreadable_image(&self, path: &Path, error: &io::Error) {
+        tracing::warn!(library = %self.library_id, path = %path.display(), %error, "could not read local artwork");
     }
 
     /// The still of each video stem in a directory: `<stem>-thumb.*`, else
@@ -733,15 +733,16 @@ impl Walk<'_> {
     }
 }
 
-// Keep the original fingerprint for videos without effective NFO tags.
-// Persist inputs separately from the resolved IDs, which may include aliases,
-// title matches or a manual override. Removal survives a cold scanner cache.
-// Artwork counts by content, so a remount of the same files changes nothing.
+// What decides which title a file is: its revision, the provider IDs its `.nfo`
+// gives, and the rating. Keep the original fingerprint for videos without
+// effective NFO tags. Persist inputs separately from the resolved IDs, which may
+// include aliases, title matches or a manual override. Removal survives a cold
+// scanner cache. Display metadata, episode placement and artwork are compared on
+// their own: a new poster must never send a matched file back to TMDb.
 fn inventory_fingerprint(
     revision: FileRevision,
-    applied: &matcher::AppliedNfo<'_>,
-    units: &[LocalUnit],
-    art: &Sidecars,
+    ids: Option<&nfo::Nfo>,
+    certification: Option<&str>,
 ) -> i64 {
     use sha2::{Digest, Sha256};
 
@@ -755,7 +756,7 @@ fn inventory_fingerprint(
     ] {
         digest.update(field.to_le_bytes());
     }
-    if let Some(ids) = applied.ids {
+    if let Some(ids) = ids {
         digest.update(b"nfo");
         digest.update(ids.tmdb.unwrap_or_default().to_le_bytes());
         digest.update(ids.imdb.as_deref().unwrap_or_default().as_bytes());
@@ -764,19 +765,15 @@ fn inventory_fingerprint(
             digest.update(tvdb.to_le_bytes());
         }
     }
-    if let Some(cert) = applied.certification {
+    if let Some(cert) = certification {
         digest.update(b"cert");
         digest.update(cert.as_bytes());
     }
-    if units.iter().any(LocalUnit::has_nfo) {
-        digest.update(b"units");
-        digest.update(format!("{units:?}").as_bytes());
-    }
-    for (variant, file) in art.files() {
-        digest.update(variant.as_str().as_bytes());
-        digest.update(file.sha256.as_bytes());
-    }
     i64::from_le_bytes(digest.finalize()[..8].try_into().expect("sha256 prefix"))
+}
+
+fn same_units(a: &[LocalUnit], b: &[LocalUnit]) -> bool {
+    a.len() == b.len() && a.iter().all(|unit| b.contains(unit))
 }
 
 struct RootStamp {
@@ -1059,7 +1056,20 @@ pub async fn prepare_scoped_scan(
         .map(|f| ((f.library_id.clone(), f.rel_path.clone()), f))
         .collect();
     let unitless_matches = db.local_unitless_episode_matches().await?;
+    let described = db.local_described_files().await?;
     let stored_shows = db.local_shows().await?;
+    // The title of a file below one may have come from its `tvshow.nfo`.
+    let show_dirs: HashSet<(String, String)> = stored_shows
+        .iter()
+        .map(|s| (s.library_id.clone(), s.rel_dir.clone()))
+        .collect();
+    let in_stored_show = |library_id: &str, rel_path: &str| {
+        !show_dirs.is_empty()
+            && Path::new(rel_path).ancestors().skip(1).any(|dir| {
+                let dir = dir.to_str().filter(|dir| !dir.is_empty()).unwrap_or(".");
+                show_dirs.contains(&(library_id.to_owned(), dir.to_owned()))
+            })
+    };
     let art_keys = state.local_art_keys().await?;
     let saved: HashMap<_, _> = db
         .local_libraries()
@@ -1224,13 +1234,9 @@ pub async fn prepare_scoped_scan(
                         && f.nfo == Default::default()
                         && f.art == Default::default()
                         && !unitless_matches.contains(&f.file_id)
-                        && f.probed_fp
-                            == inventory_fingerprint(
-                                f.revision,
-                                &Default::default(),
-                                &[],
-                                &seen.art,
-                            )
+                        && !described.contains(&f.file_id)
+                        && !in_stored_show(&f.library_id, &f.rel_path)
+                        && f.probed_fp == inventory_fingerprint(f.revision, None, None)
                 });
             if !settled {
                 found_files.push(FoundFile::new(cfg, scan, seen, exact, old));
@@ -1241,7 +1247,18 @@ pub async fn prepare_scoped_scan(
     let mut show_matches: HashMap<&str, ShowMatch> = HashMap::new();
     let mut updates = Vec::new();
     let mut to_match = Vec::new();
+    let mut keep_unresolved: HashMap<usize, &LocalFile> = HashMap::new();
     let mut rematch_old: HashMap<usize, &LocalFile> = HashMap::new();
+    let earlier_ids: Vec<&str> = found_files
+        .iter()
+        .filter_map(|found| Some(found.old?.file_id.as_str()))
+        .collect();
+    let persisted_units = db.local_units_for_files(&earlier_ids).await?;
+    let units_of = |file: &LocalFile| {
+        persisted_units
+            .get(&file.file_id)
+            .map_or(&[][..], Vec::as_slice)
+    };
     for found in found_files {
         let FoundFile {
             cfg,
@@ -1284,32 +1301,33 @@ pub async fn prepare_scoped_scan(
             let local_show = (standing == Standing::Local)
                 .then(|| folder.as_deref().zip(show_id))
                 .flatten();
-            if let Some((folder, _)) = local_show {
-                // One card, one title, however the files are called.
-                parsed.title = folder.nfo.title.clone().unwrap_or(parsed.title);
-                parsed.year = folder.nfo.year;
-            }
-            let art = if parsed.kind == velvet_proto::MediaKind::Movie {
-                Sidecars {
-                    still: None,
-                    ..seen.art.clone()
-                }
-            } else {
-                Sidecars {
-                    still: seen.art.still.clone(),
-                    ..Sidecars::default()
-                }
+            // One show, one title, however its files are called. Until a provider
+            // describes the show, its folder knows better than a filename. Matching
+            // still goes by the name (`parsed.title`).
+            let named = folder
+                .as_deref()
+                .filter(|_| !parsed.units.is_empty())
+                .and_then(|folder| Some((folder.nfo.title.clone()?, folder.nfo.year)));
+            let (title, year) = match named {
+                Some((title, year)) if local_show.is_some() => (title, year),
+                Some((title, year)) => (title, year.or(parsed.year)),
+                None => (parsed.title.clone(), parsed.year),
             };
-            let art_paths = art_keys.paths(&art);
-            let fingerprint = inventory_fingerprint(seen.revision, &applied, &parsed.units, &art);
-            let same_file = old.filter(|f| {
+            let film = parsed.kind == velvet_proto::MediaKind::Movie;
+            let earlier_art = old.map(|f| f.art.clone()).unwrap_or_default();
+            let art_paths = art_keys.paths(&seen.art.of_file(film), &earlier_art);
+            let fingerprint =
+                inventory_fingerprint(seen.revision, applied.ids, applied.certification);
+            let same_video = old.filter(|f| {
                 f.library_id == cfg.id
                     && f.rel_path == seen.path
                     && f.revision == seen.revision
                     && f.missing_since.is_none()
                     && seen.report.is_none()
-                    && old_sidecars.get(&f.file_id).map_or(&[][..], Vec::as_slice) == seen.sidecars
                     && f.media_kind == parsed.kind.as_str()
+            });
+            let same_file = same_video.filter(|f| {
+                old_sidecars.get(&f.file_id).map_or(&[][..], Vec::as_slice) == seen.sidecars
             });
             let unchanged = same_file.is_some_and(|f| {
                 f.probed_fp == fingerprint
@@ -1318,9 +1336,11 @@ pub async fn prepare_scoped_scan(
                     && !unitless_matches.contains(&f.file_id)
                     && f.nfo == parsed.nfo
                     && f.art == art_paths
+                    && same_units(units_of(f), &parsed.units)
                     && (f.match_state == MATCH_STATE_MANUAL
                         || f.local_show_id.as_deref() == local_show.map(|(_, id)| id))
-                    && local_show.is_none_or(|_| f.title == parsed.title && f.year == parsed.year)
+                    && f.title == title
+                    && f.year == year
             });
             if unchanged && !force {
                 if let Some(id) = show_id
@@ -1352,8 +1372,8 @@ pub async fn prepare_scoped_scan(
                 os_hash: seen.os_hash.clone(),
                 probed_fp: fingerprint,
                 media_kind: parsed.kind.as_str().into(),
-                title: parsed.title.clone(),
-                year: parsed.year,
+                title,
+                year,
                 tmdb_id: None,
                 imdb_id: None,
                 work_id: None,
@@ -1370,16 +1390,25 @@ pub async fn prepare_scoped_scan(
             // units, so a file without one stays its own playable `local:` card.
             let unitless_episode =
                 parsed.kind != velvet_proto::MediaKind::Movie && parsed.units.is_empty();
-            let preserve_remount = exact.filter(|old| {
-                !unitless_episode
-                    && scan.remounted
-                    && old.probed_fp
-                        == inventory_fingerprint(old.revision, &applied, &parsed.units, &art)
-                    && old.local_show_id.is_none()
-                    && same_hash(old, seen)
-                    && old.match_state != 0
-                    && old.media_kind == parsed.kind.as_str()
-            });
+            // The same video with the same provider IDs is still the same title,
+            // whatever else its `.nfo`, rating, artwork or subtitles say now. Only a
+            // full rescan asks again.
+            let preserved = same_video
+                .filter(|_| !force)
+                .or_else(|| exact.filter(|old| scan.remounted && same_hash(old, seen)))
+                .filter(|old| {
+                    !unitless_episode
+                        && !unitless_matches.contains(&old.file_id)
+                        && old.local_show_id.is_none()
+                        && old.match_state != 0
+                        && old.media_kind == parsed.kind.as_str()
+                        && old.probed_fp
+                            == inventory_fingerprint(
+                                old.revision,
+                                applied.ids,
+                                old.certification.as_deref(),
+                            )
+                });
             if preserve_manual {
                 // Leave match fields cleared in `LocalFileUpdate` and skip `to_match`:
                 // `UPSERT_FILE` atomically preserves the live DB manual match (`match_state=2`)
@@ -1396,10 +1425,14 @@ pub async fn prepare_scoped_scan(
                 file.imdb_id.clone_from(&kept.imdb_id);
                 file.work_id = kept.work_id;
                 file.match_state = 1;
-            } else if seen.unreliable && old.is_none() {
+            } else if seen.unreliable
+                && old.is_none()
+                && parsed.tmdb.is_none()
+                && parsed.imdb.is_none()
+            {
                 // New next to an unreadable `.nfo`: leave it for the next scan
                 // instead of guessing a title that the file may contradict.
-            } else if let Some(preserved) = preserve_remount {
+            } else if let Some(preserved) = preserved {
                 file.tmdb_id = preserved.tmdb_id;
                 file.imdb_id.clone_from(&preserved.imdb_id);
                 file.work_id = preserved.work_id;
@@ -1408,6 +1441,29 @@ pub async fn prepare_scoped_scan(
                 let mut query = matcher::identity_query(&parsed);
                 if let Standing::Follows(tmdb) = standing {
                     query.tmdb = query.tmdb.or(Some(tmdb));
+                }
+                if let Some(kept) = same_video.filter(|f| {
+                    let without_tvdb = applied
+                        .ids
+                        .map(|ids| nfo::Nfo {
+                            tvdb: None,
+                            ..ids.clone()
+                        })
+                        .filter(nfo::Nfo::has_ids);
+                    f.match_state == 1
+                        && f.local_show_id.is_none()
+                        && !unitless_matches.contains(&f.file_id)
+                        // Older versions didn't read TVDb ids.
+                        && [applied.ids, without_tvdb.as_ref()].into_iter().any(|ids| {
+                            f.probed_fp
+                                == inventory_fingerprint(
+                                    f.revision,
+                                    ids,
+                                    f.certification.as_deref(),
+                                )
+                        })
+                }) {
+                    keep_unresolved.insert(updates.len(), kept);
                 }
                 to_match.push((updates.len(), query));
             }
@@ -1498,12 +1554,23 @@ pub async fn prepare_scoped_scan(
             }
         }
     }
+    // TMDb may be out of reach, or past its budget for this scan. Finding nothing
+    // then says nothing against the match an unchanged file already has.
+    for ((index, query), resolved) in to_match.iter().zip(&found) {
+        let file = &mut updates[*index].file;
+        if file.match_state == 0
+            && !resolved.conflict
+            && query.tmdb.is_none()
+            && query.imdb.is_none()
+            && let Some(kept) = keep_unresolved.get(index)
+        {
+            file.tmdb_id = kept.tmdb_id;
+            file.imdb_id.clone_from(&kept.imdb_id);
+            file.work_id = kept.work_id;
+            file.match_state = kept.match_state;
+        }
+    }
     // Drop re-matched rows whose stored identity and persisted units did not change.
-    let rematch_unit_ids: Vec<&str> = rematch_old
-        .values()
-        .map(|old| old.file_id.as_str())
-        .collect();
-    let persisted_units = db.local_units_for_files(&rematch_unit_ids).await?;
     let unit_key = |u: &LocalUnit| (u.season, u.episode, u.abs_episode, u.from_nfo);
     let show_changes = shows.changes(&show_matches, &updates, &stored_shows, &art_keys, |show| {
         scans.iter().any(|(cfg, scan)| {
@@ -1548,9 +1615,7 @@ pub async fn prepare_scoped_scan(
         let keep = match rematch_old.get(&index) {
             Some(old) => {
                 let f = &update.file;
-                let stored_units = persisted_units
-                    .get(&old.file_id)
-                    .map_or(&[][..], Vec::as_slice);
+                let stored_units = units_of(old);
                 let units_same = {
                     let mut incoming: Vec<_> = update.units.iter().map(unit_key).collect();
                     incoming.sort_unstable();
@@ -1570,7 +1635,7 @@ pub async fn prepare_scoped_scan(
                     || f.certification != old.certification
                     || f.nfo != old.nfo
                     || f.art != old.art
-                    || stored_units != update.units;
+                    || !same_units(stored_units, &update.units);
                 if same_evidence && rewrite {
                     metadata_only.insert(f.file_id.clone());
                 }
@@ -2021,7 +2086,15 @@ impl ShowFolders {
                 continue;
             };
             live.insert(&entry.id);
-            let art = art_keys.paths(&entry.folder.art);
+            let earlier_art = old
+                .map(|s| LocalArt {
+                    poster: s.poster_path.clone(),
+                    backdrop: s.backdrop_path.clone(),
+                    clearlogo: s.clearlogo_path.clone(),
+                    still: None,
+                })
+                .unwrap_or_default();
+            let art = art_keys.paths(&entry.folder.art, &earlier_art);
             let mut show = LocalShow {
                 show_id: entry.id.clone(),
                 library_id: library_id.clone(),

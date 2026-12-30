@@ -1072,6 +1072,8 @@ pub(crate) struct HomeCacheKey {
     name: String,
     /// The opt-in wrestling section adds / hides `continue-wrestling`.
     wrestling_enabled: bool,
+    /// `nfo_precedence` decides what a card says without any database write.
+    local_generation: u64,
 }
 
 // Lens pages have their own shared, compressed response cache. Filter a
@@ -1114,7 +1116,8 @@ async fn filter_discovery(
 }
 
 impl BrainState {
-    pub(super) async fn filter_home(
+    /// Leave what this viewer may see, as their own libraries describe it.
+    pub(super) async fn personalize_home(
         &self,
         profile: &velvet_proto::profiles::Profile,
         snapshot: &mut velvet_proto::HomeSnapshot,
@@ -1127,6 +1130,11 @@ impl BrainState {
             .await?;
             snapshot.rails.retain(|r| !r.items.is_empty());
         }
+        self.overlay_local_nfo(
+            profile,
+            snapshot.rails.iter_mut().flat_map(|r| &mut r.items),
+        )
+        .await;
         Ok(())
     }
 }
@@ -1162,6 +1170,7 @@ async fn home(
             date,
             name: state.config.name.clone(),
             wrestling_enabled: state.wrestling_enabled(),
+            local_generation: state.local_generation(),
         });
     if let Some((_, payload)) = state
         .home_payload
@@ -1173,7 +1182,7 @@ async fn home(
         return Ok(payload.json_response(&headers));
     }
     let (mut snapshot, cacheable) = state.build_home_snapshot(date).await.map_err(error)?;
-    state.filter_home(&profile, &mut snapshot).await?;
+    state.personalize_home(&profile, &mut snapshot).await?;
     let Some(key) = key.filter(|_| cacheable) else {
         return Ok(Json(snapshot).into_response());
     };
@@ -1182,6 +1191,7 @@ async fn home(
     if payload.size() <= payload::CACHE_BYTES
         && state.db.committed_revision().await.ok().flatten() == Some(key.revision)
         && air_revision() == key.air_revision
+        && state.local_generation() == key.local_generation
         && state.radar.home_epoch(chrono::Utc::now().timestamp()) == Some(key.radar_epoch)
     {
         *state.home_payload.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, payload));
@@ -1282,6 +1292,14 @@ async fn recall(
     if profile.is_restricted() {
         body.entities.clear();
     }
+    // Works don't know a local-only show until somebody watches it, and then the
+    // show's own card stands for the work that keeps the history.
+    retain_live_local_shows(&state, &mut body.works);
+    let mut shows = matching_local_shows(&state, &profile, &params.q);
+    shows.retain(|show| body.works.iter().all(|known| known.id != show.id));
+    let _ = state.db.attach_latest_progress(&mut shows).await;
+    crate::series::stamp_title_watched(&state, &mut shows);
+    body.works.append(&mut shows);
     if !crate::parental::catalog_search_allowed(&profile) {
         profile.source_policy.allow_external_sources = false;
         if let Err(err) =
@@ -1724,13 +1742,19 @@ async fn requested_show(
     Ok((asked, show))
 }
 
-fn series_error(err: anyhow::Error) -> ApiError {
+fn series_error(show: &crate::series::ShowId, err: anyhow::Error) -> ApiError {
     if err.is::<crate::series::NoEpisodeList>() {
+        let hint = match show {
+            crate::series::ShowId::Local(_) => {
+                "This show’s folder isn’t available right now. Check that its library is connected."
+            }
+            _ => "Add a TMDb key in Setup, then try again.",
+        };
         return coded_error(
             StatusCode::NOT_FOUND,
             "NO_EPISODE_LIST",
             err.to_string(),
-            Some("Add a TMDb key in Setup, then try again."),
+            Some(hint),
         );
     }
     api_error(StatusCode::BAD_GATEWAY, err)
@@ -1760,7 +1784,7 @@ async fn series_detail(
             state.prefetch.record_prefetch_failure();
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        Err(err) => Err(series_error(err)),
+        Err(err) => Err(series_error(&show, err)),
     }
 }
 
@@ -1772,7 +1796,7 @@ async fn season_episodes(
     crate::series::fetch_show_season(&state, &show, season)
         .await
         .map(Json)
-        .map_err(series_error)
+        .map_err(|err| series_error(&show, err))
 }
 
 type EpisodePath = Result<AxumPath<(u64, u16, u16)>, axum::extract::rejection::PathRejection>;
@@ -1839,8 +1863,9 @@ pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem>
         .unwrap_or_else(|| format!("local:{}", file.file_id));
     // Nothing else describes a file no provider matched. What an `.nfo` adds to
     // a matched title depends on the library and is applied by the overlay. Only
-    // a film's title is used at once: it beats a guess from the filename until
-    // the provider's own card replaces both.
+    // a film's title and year are used at once: they beat a guess from the
+    // filename until the provider's own card replaces both.
+    let year = file.nfo.year.or(file.year);
     let film = (file.media_kind == "movie")
         .then(|| file.nfo.title.clone())
         .flatten();
@@ -1863,7 +1888,7 @@ pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem>
             trakt: None,
         },
         title: nfo.title.or(film).unwrap_or(file.title),
-        year: file.year.and_then(|y| u16::try_from(y).ok()),
+        year: year.and_then(|y| u16::try_from(y).ok()),
         work_id: file.work_id,
         certification: file.certification,
         overview: nfo.overview.unwrap_or_default(),
@@ -1905,6 +1930,40 @@ impl BrainState {
     }
 }
 
+/// A stored card outlives an unplugged drive and a disabled library. Its show
+/// can't be opened then.
+fn retain_live_local_shows(state: &BrainState, items: &mut Vec<MediaItem>) {
+    items.retain(|c| {
+        velvet_db::local::parse_local_show_id(&c.id).is_none() || state.local_show(&c.id).is_some()
+    });
+}
+
+/// Local-only shows this viewer may open whose title matches, from memory.
+fn matching_local_shows(
+    state: &BrainState,
+    profile: &velvet_proto::profiles::Profile,
+    q: &str,
+) -> Vec<MediaItem> {
+    let needle = q.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut cards: Vec<_> = state
+        .db
+        .local_show_views()
+        .into_iter()
+        .filter(|view| {
+            crate::parental::local_library_allowed(profile, &view.show.library_id)
+                && state.local_config(&view.show.library_id).is_some()
+                && view.show.title.to_lowercase().contains(&needle)
+        })
+        .map(|view| view.show.media_item())
+        .collect();
+    cards.sort_by(|a, b| (&a.title, &a.id).cmp(&(&b.title, &b.id)));
+    cards.truncate(32);
+    cards
+}
+
 async fn merge_local_matches(
     state: &BrainState,
     profile: &velvet_proto::profiles::Profile,
@@ -1912,13 +1971,10 @@ async fn merge_local_matches(
     q: &str,
     kind: Option<MediaKind>,
 ) -> Result<(), ApiError> {
+    retain_live_local_shows(state, items);
     if !state.has_local_libraries() {
         return Ok(());
     }
-    // A stored card outlives an unplugged drive; its show can't be opened then.
-    items.retain(|c| {
-        velvet_db::local::parse_local_show_id(&c.id).is_none() || state.local_show(&c.id).is_some()
-    });
     let needle = q.trim().to_lowercase();
     let files = state.db.local_browse_rows().await.map_err(|_| {
         api_error(

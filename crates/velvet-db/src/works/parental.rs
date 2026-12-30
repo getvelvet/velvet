@@ -145,21 +145,17 @@ pub(super) fn read_backing_sql(row_count: usize, only: Option<&str>) -> String {
             WHERE a.state='confirmed' AND a.span_json IS NULL",
         );
     }
-    // The folder's own rating. Only a live file is evidence of access.
-    if only.is_none_or(|filter| filter == "local_files") {
-        sql.push_str(
-            " UNION ALL SELECT q.n,3,NULL,NULL,s.certification,NULL
-            FROM q JOIN local_shows s ON s.show_id=q.lshow
-            JOIN local_libraries l ON l.library_id=s.library_id AND l.status='online'",
-        );
-    }
-    for (table, units, fk, source, columns, matches) in [
+    // A file of a local-only show is as mature as its folder says, whichever id
+    // asks for it. Such a file has no work, whose rating would stand there.
+    for (table, units, fk, source, columns, shared, matches) in [
         (
             "local_files",
             "local_file_units",
             "file_id",
             "JOIN local_libraries l ON l.library_id=i.library_id AND l.status='online'",
             "1,i.library_id,NULL",
+            "COALESCE((SELECT s.certification FROM local_shows s
+                WHERE s.show_id=i.local_show_id),w.certification)",
             &[
                 "i.file_id=q.file",
                 "i.uid=q.uid",
@@ -177,6 +173,7 @@ pub(super) fn read_backing_sql(row_count: usize, only: Option<&str>) -> String {
             "CASE WHEN q.s IS NOT NULL AND i.parent_upstream_id IS NULL AND NOT EXISTS
                 (SELECT 1 FROM adapter_item_units u WHERE u.item_uid=i.item_uid)
                 THEN 3 ELSE 2 END,i.adapter_id,i.library_keys_json",
+            "w.certification",
             &[
                 "i.item_uid=q.item",
                 "i.work_id=q.wid",
@@ -198,7 +195,7 @@ pub(super) fn read_backing_sql(row_count: usize, only: Option<&str>) -> String {
         };
         for condition in matches {
             sql.push_str(&format!(" UNION ALL
-                SELECT q.n,{columns},i.certification,w.certification
+                SELECT q.n,{columns},i.certification,{shared}
                 FROM q JOIN {table} i ON {condition} {source}
                 LEFT JOIN works w ON w.work_id=i.work_id
                 WHERE i.missing_since IS NULL AND (q.s IS NULL OR EXISTS (

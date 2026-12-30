@@ -38,19 +38,19 @@ fn offer<T: Clone>(slot: &mut Value<T>, value: Option<&T>, wins: bool) {
     }
 }
 
-fn settle<T>(slot: &mut Option<T>, value: Value<T>) {
+fn settle<T: Clone>(slot: &mut Option<T>, value: &Value<T>) {
     if let Some((value, wins)) = value
-        && (wins || slot.is_none())
+        && (*wins || slot.is_none())
     {
-        *slot = Some(value);
+        *slot = Some(value.clone());
     }
 }
 
-fn settle_text(slot: &mut String, value: Value<String>) {
+fn settle_text(slot: &mut String, value: &Value<String>) {
     if let Some((value, wins)) = value
-        && (wins || slot.trim().is_empty())
+        && (*wins || slot.trim().is_empty())
     {
-        *slot = value;
+        slot.clone_from(value);
     }
 }
 
@@ -64,7 +64,11 @@ impl Overlay {
         offer(&mut self.title, nfo.title.as_ref(), wins);
         offer(&mut self.overview, nfo.overview.as_ref(), wins);
         offer(&mut self.premiered, nfo.aired.as_ref(), wins);
-        offer(&mut self.year, year_of(nfo.aired.as_ref()).as_ref(), wins);
+        let year = nfo
+            .year
+            .and_then(|y| u16::try_from(y).ok())
+            .or_else(|| year_of(nfo.aired.as_ref()));
+        offer(&mut self.year, year.as_ref(), wins);
         let runtime = nfo.runtime_mins.and_then(|m| u16::try_from(m).ok());
         offer(&mut self.runtime_mins, runtime.as_ref(), wins);
         offer(&mut self.poster, file.art.poster.as_ref(), wins);
@@ -83,15 +87,15 @@ impl Overlay {
         offer(&mut self.clearlogo, show.clearlogo_path.as_ref(), wins);
     }
 
-    fn apply(self, item: &mut MediaItem) {
-        settle_text(&mut item.title, self.title);
-        settle_text(&mut item.overview, self.overview);
-        settle(&mut item.year, self.year);
-        settle(&mut item.premiered, self.premiered);
-        settle(&mut item.runtime_mins, self.runtime_mins);
-        settle(&mut item.poster_path, self.poster);
-        settle(&mut item.backdrop_path, self.backdrop);
-        settle(&mut item.clearlogo_path, self.clearlogo);
+    fn apply(&self, item: &mut MediaItem) {
+        settle_text(&mut item.title, &self.title);
+        settle_text(&mut item.overview, &self.overview);
+        settle(&mut item.year, &self.year);
+        settle(&mut item.premiered, &self.premiered);
+        settle(&mut item.runtime_mins, &self.runtime_mins);
+        settle(&mut item.poster_path, &self.poster);
+        settle(&mut item.backdrop_path, &self.backdrop);
+        settle(&mut item.clearlogo_path, &self.clearlogo);
     }
 }
 
@@ -121,13 +125,13 @@ fn overlay_episode(ep: &mut EpisodeItem, file: &LocalFile, unit: &LocalUnit, win
     {
         ep.title.clone_from(title);
     }
-    settle_text(&mut ep.overview, unit.overview.clone().map(|v| (v, wins)));
-    settle(&mut ep.air_date, unit.aired.clone().map(|v| (v, wins)));
-    let runtime = file.nfo.runtime_mins.and_then(|m| u16::try_from(m).ok());
-    settle(&mut ep.runtime_mins, runtime.map(|v| (v, wins)));
+    settle_text(&mut ep.overview, &unit.overview.clone().map(|v| (v, wins)));
+    settle(&mut ep.air_date, &unit.aired.clone().map(|v| (v, wins)));
+    let runtime = unit.runtime_mins.and_then(|m| u16::try_from(m).ok());
+    settle(&mut ep.runtime_mins, &runtime.map(|v| (v, wins)));
     settle(
         &mut ep.still_path,
-        file.art.still.clone().map(|v| (v, wins)),
+        &file.art.still.clone().map(|v| (v, wins)),
     );
 }
 
@@ -279,7 +283,8 @@ impl BrainState {
             return;
         }
         for (key, item) in items {
-            if let Some(overlay) = found.remove(&key) {
+            // One title can be on several cards.
+            if let Some(overlay) = found.get(&key) {
                 overlay.apply(item);
             }
         }

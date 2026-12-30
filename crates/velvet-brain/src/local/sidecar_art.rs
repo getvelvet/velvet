@@ -40,9 +40,26 @@ pub(crate) struct Sidecars {
     pub backdrop: Option<ArtFile>,
     pub clearlogo: Option<ArtFile>,
     pub still: Option<ArtFile>,
+    /// Images that are there but could not be read this time. What an earlier
+    /// scan found of these stays.
+    pub unreadable: Vec<ArtworkVariant>,
 }
 
 impl Sidecars {
+    /// The images one file can carry itself: a film its poster, backdrop and
+    /// logo, an episode only its still.
+    pub(crate) fn of_file(&self, film: bool) -> Self {
+        let mut own = self.clone();
+        own.unreadable
+            .retain(|&v| film != (v == ArtworkVariant::Landscape));
+        if film {
+            own.still = None;
+        } else {
+            (own.poster, own.backdrop, own.clearlogo) = (None, None, None);
+        }
+        own
+    }
+
     pub(crate) fn files(&self) -> impl Iterator<Item = (ArtworkVariant, &ArtFile)> {
         [
             (ArtworkVariant::Poster, &self.poster),
@@ -107,12 +124,24 @@ impl ArtKeys {
         (!unusable.contains(&hash)).then(|| brain_artwork_path(variant, &hash))
     }
 
-    pub(crate) fn paths(&self, art: &Sidecars) -> LocalArt {
+    /// `earlier` is what the last scan stored in the same place.
+    pub(crate) fn paths(&self, art: &Sidecars, earlier: &LocalArt) -> LocalArt {
+        let path = |variant, file: &Option<ArtFile>, earlier: &Option<String>| {
+            if art.unreadable.contains(&variant) {
+                earlier.clone()
+            } else {
+                self.path(variant, file.as_ref())
+            }
+        };
         LocalArt {
-            poster: self.path(ArtworkVariant::Poster, art.poster.as_ref()),
-            backdrop: self.path(ArtworkVariant::Backdrop, art.backdrop.as_ref()),
-            still: self.path(ArtworkVariant::Landscape, art.still.as_ref()),
-            clearlogo: self.path(ArtworkVariant::Clearlogo, art.clearlogo.as_ref()),
+            poster: path(ArtworkVariant::Poster, &art.poster, &earlier.poster),
+            backdrop: path(ArtworkVariant::Backdrop, &art.backdrop, &earlier.backdrop),
+            still: path(ArtworkVariant::Landscape, &art.still, &earlier.still),
+            clearlogo: path(
+                ArtworkVariant::Clearlogo,
+                &art.clearlogo,
+                &earlier.clearlogo,
+            ),
         }
     }
 }
@@ -133,11 +162,16 @@ struct Job {
     hash: String,
 }
 
+fn blob_name(variant: ArtworkVariant, hash: &str) -> String {
+    format!("{}/{hash}", variant.as_str())
+}
+
 enum Outcome {
     Stored,
     /// Not an image Velvet can show, whatever the library does.
     Unusable,
-    /// Gone or changed since the walk. The next scan looks again.
+    /// Gone or changed since the walk, or the cache can't be written. The next
+    /// scan tries again.
     Skipped,
 }
 
@@ -156,6 +190,10 @@ fn store(data_dir: &Path, library: &ArtRoot, job: &Job) -> Outcome {
             let key = job.key.as_bytes();
             match velvet_artwork::cache_image_bytes(data_dir, job.variant, key, &bytes) {
                 Ok(_) => Outcome::Stored,
+                Err(error) if velvet_artwork::is_usable_image(&bytes, job.variant) => {
+                    tracing::warn!(library = %library.cfg.id, path = %job.file.rel_path, %error, "could not store local artwork");
+                    Outcome::Skipped
+                }
                 Err(error) => {
                     tracing::warn!(library = %library.cfg.id, path = %job.file.rel_path, %error, "skipping unusable local artwork");
                     Outcome::Unusable
@@ -251,6 +289,8 @@ impl BrainState {
         let keys = self.local_art_keys().await?;
         let data_dir = self.config.data_dir.clone();
         let libraries = Arc::new(libraries);
+        // A sidecar may belong to nothing that shows it, like the still of a film.
+        let used = self.used_artwork().await?;
         let jobs = {
             let (keys, data_dir, libraries) = (keys.clone(), data_dir.clone(), libraries.clone());
             tokio::task::spawn_blocking(move || {
@@ -260,6 +300,7 @@ impl BrainState {
                     for (variant, file) in &root.files {
                         let hash = keys.hash(*variant, &file.sha256);
                         if keys.path(*variant, Some(file)).is_some()
+                            && used.contains(&blob_name(*variant, &hash))
                             && seen.insert(hash.clone())
                             && !velvet_artwork::artwork_cache_path(&data_dir, *variant, &hash)
                                 .is_file()
@@ -282,7 +323,7 @@ impl BrainState {
         let blobs: Vec<_> = jobs
             .iter()
             .map(|job| {
-                let key = format!("{BLOB_PREFIX}{}/{}", job.variant.as_str(), job.hash);
+                let key = format!("{BLOB_PREFIX}{}", blob_name(job.variant, &job.hash));
                 (key, "1".to_owned())
             })
             .collect();
@@ -345,18 +386,22 @@ impl BrainState {
         self.reclaim_local_art().await
     }
 
-    async fn reclaim_local_art(&self) -> Result<()> {
+    /// Every artwork file some title refers to, as [`blob_name`] spells it.
+    async fn used_artwork(&self) -> Result<HashSet<String>> {
+        let paths = self.db.active_artwork_paths().await?;
+        Ok(paths
+            .iter()
+            .filter_map(|path| artwork_rel_key_from_path(path))
+            .collect())
+    }
+
+    /// Drop the cached files of local images that no title uses any more.
+    pub(crate) async fn reclaim_local_art(&self) -> Result<()> {
         let stored = self.db.kv_keys_with_prefix(BLOB_PREFIX).await?;
         if stored.is_empty() {
             return Ok(());
         }
-        let used: HashSet<String> = self
-            .db
-            .active_artwork_paths()
-            .await?
-            .iter()
-            .filter_map(|path| artwork_rel_key_from_path(path))
-            .collect();
+        let used = self.used_artwork().await?;
         for key in stored {
             let Some(rel) = key.strip_prefix(BLOB_PREFIX).filter(|k| !used.contains(*k)) else {
                 continue;

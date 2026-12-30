@@ -3487,7 +3487,7 @@ class MainActivity :
                 val workId = event.workId ?: MediaIds.lookup(mediaIndex, event.mediaId)?.longOrNull("work_id")
                 episodeProgress.forgetWork(event.mediaId, workId)
             } else {
-                episodeProgress.forget(tmdbId)
+                episodeProgress.forget(tmdbId, event.mediaId)
             }
         }
         val snapshot = playback.snapshot()
@@ -3895,6 +3895,7 @@ class MainActivity :
                     indexSeries(tmdbId, command.mediaId, payload.json)
                 } else {
                     item?.let(::indexBrowsed)
+                    episodeProgress.rememberAll(null, payload.json.optJSONArray("episodes"), command.mediaId)
                 }
                 shownSeries = ShownSeries(
                     tmdbId ?: 0L,
@@ -3925,6 +3926,7 @@ class MainActivity :
         brain.fetchSeason(command.showId, command.season) { result ->
             if (generation != seasonGeneration) return@fetchSeason
             result.onSuccess { payload ->
+                episodeProgress.rememberAll(null, payload.json.optJSONArray("episodes"), "series:${command.showId}")
                 engine?.setSeriesJson(payload.raw)
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
@@ -4264,6 +4266,7 @@ class MainActivity :
             val payload = result.getOrNull() ?: return@fetchSeries
             val detail = payload.json
             if (tmdbId != null) indexSeries(tmdbId, shown.mediaId, detail)
+            else episodeProgress.rememberAll(null, detail.optJSONArray("episodes"), shown.mediaId)
             val onScreen = shownSeries?.season
             if (onScreen == null || onScreen == detail.intOrNull("active_season")) {
                 engine?.setSeriesJson(payload.raw)
@@ -4273,7 +4276,7 @@ class MainActivity :
             brain.fetchSeason(showId, onScreen) { seasonResult ->
                 if (!isCurrent()) return@fetchSeason
                 val response = seasonResult.getOrNull()?.json ?: return@fetchSeason
-                if (tmdbId != null) episodeProgress.rememberAll(tmdbId, response.optJSONArray("episodes"))
+                episodeProgress.rememberAll(tmdbId, response.optJSONArray("episodes"), shown.mediaId)
                 engine?.setSeriesJson(EnginePayloads.detailShowingSeason(detail, onScreen, response))
             }
         }
@@ -4516,7 +4519,7 @@ class MainActivity :
             "title" -> if (command.watched) restoreLocalProgress(command.mediaId, echo) else clearLocalProgress(command.mediaId)
             "episode" -> {
                 echo.put("season", command.season).put("episode", command.episode)
-                episodeProgress.remember(tmdbId, command.season, command.episode, echo)
+                episodeProgress.remember(tmdbId, command.season, command.episode, echo, command.mediaId)
                 if (MediaIds.isNativeWork(command.mediaId) && command.season != null) {
                     if (wire.episode != null) {
                         val report = JSONObject(echo.toString()).put("season", 1)
@@ -4530,7 +4533,7 @@ class MainActivity :
             }
             // The Brain just rewrote the whole season; its next answer is the truth.
             else -> if (MediaIds.isNativeWork(wire.mediaId)) episodeProgress.forgetWork(wire.mediaId, wire.workId)
-                else episodeProgress.forget(tmdbId)
+                else episodeProgress.forget(tmdbId, command.mediaId)
         }
         responses.invalidate(ResponseCache.titleTag(command.kind, tmdbId, command.mediaId))
     }
@@ -6059,6 +6062,7 @@ class MainActivity :
             if (generation != playbackQueueGeneration || playbackQueue !== queue || detail == null) {
                 return@fetchSeries
             }
+            episodeProgress.rememberAll(null, detail.optJSONArray("episodes"), "series:$showId")
             queue.mergeSeries(detail)
             pushPlaybackQueueJson(queue)
             sendDeviceStateIfActive()
@@ -6073,6 +6077,7 @@ class MainActivity :
             if (generation != playbackQueueGeneration || playbackQueue !== queue || episodes == null) {
                 return@fetchSeason
             }
+            episodeProgress.rememberAll(null, episodes.optJSONArray("episodes"), "series:$showId")
             queue.mergeSeason(season, episodes, selectLoadedSeason = true)
             pushPlaybackQueueJson(queue)
             sendDeviceStateIfActive()

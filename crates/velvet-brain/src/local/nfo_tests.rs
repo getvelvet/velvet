@@ -1,7 +1,7 @@
 //! Shows, metadata and artwork that only local `.nfo` files know, from the scan
 //! to every surface that lists or plays them.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -392,49 +392,74 @@ async fn an_archive_without_provider_ids_is_one_show_on_every_surface() {
     assert_eq!(show_id(&brain).await, id);
 }
 
-/// A TMDb that knows every show it is asked for, and counts how often it is.
-async fn eager_tmdb(lib: &Library) -> (Arc<BrainState>, Arc<AtomicUsize>) {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = hits.clone();
-    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
-        counter.fetch_add(1, Ordering::SeqCst);
-        async move {
-            let query = uri.query().unwrap_or_default();
-            let title = query
-                .split('&')
-                .find_map(|pair| pair.strip_prefix("query="))
-                .unwrap_or_default()
-                .replace(['+', '%'], " ")
-                .replace(" 20", " ");
-            axum::Json(json!({"results": [
-                {"id": 4584, "name": title, "title": title, "first_air_date": "1930-01-01"}
-            ]}))
-        }
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    let config = BrainConfig {
-        bind_addr: "127.0.0.1:0".into(),
-        data_dir: lib.dir.path().join("data"),
-        plugins_dir: lib.dir.path().join("plugins"),
-        secrets_path: lib.dir.path().join("secrets.toml"),
-        builtin_scrapers: false,
-        require_auth: false,
-        tmdb_api_base: Some(format!("http://{addr}")),
-        local_libraries: vec![lib.cfg.clone()],
-        ..Default::default()
-    };
-    let brain = BrainState::new(config, SecretConfig::default())
-        .await
-        .unwrap();
-    brain.initialize().await.unwrap();
-    brain
-        .update_secret_slot("tmdb", Some("test-tmdb-v3-key".into()), false)
-        .unwrap();
-    (Arc::new(brain), hits)
+/// A TMDb that knows every title it is asked for, until it is `down`.
+#[derive(Clone, Default)]
+struct Tmdb {
+    asked: Arc<Mutex<Vec<String>>>,
+    down: Arc<AtomicBool>,
+    base: String,
+}
+
+impl Tmdb {
+    async fn start() -> Self {
+        let mut tmdb = Self::default();
+        let (asked, down) = (tmdb.asked.clone(), tmdb.down.clone());
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            asked.lock().unwrap().push(uri.path().to_owned());
+            let down = down.load(Ordering::SeqCst);
+            async move {
+                if down {
+                    return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                let title = uri
+                    .query()
+                    .unwrap_or_default()
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("query="))
+                    .unwrap_or("Provider Title")
+                    .replace("%20", " ")
+                    .replace('+', " ");
+                let hit = json!({"id": 4584, "name": title, "title": title, "overview": "",
+                                 "first_air_date": "1930-01-01", "release_date": "1930-01-01"});
+                let mut body = hit.clone();
+                body["results"] = json!([hit]);
+                Ok(axum::Json(body))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tmdb.base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        tmdb
+    }
+
+    fn hits(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+
+    /// A Brain on this library's database, as after a (re)start.
+    async fn open(&self, lib: &Library) -> Arc<BrainState> {
+        let config = BrainConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            data_dir: lib.dir.path().join("data"),
+            plugins_dir: lib.dir.path().join("plugins"),
+            secrets_path: lib.dir.path().join("secrets.toml"),
+            builtin_scrapers: false,
+            require_auth: false,
+            tmdb_api_base: Some(self.base.clone()),
+            local_libraries: vec![lib.cfg.clone()],
+            ..Default::default()
+        };
+        let brain = BrainState::new(config, SecretConfig::default())
+            .await
+            .unwrap();
+        brain.initialize().await.unwrap();
+        brain
+            .update_secret_slot("tmdb", Some("test-tmdb-v3-key".into()), false)
+            .unwrap();
+        Arc::new(brain)
+    }
 }
 
 #[tokio::test]
@@ -457,7 +482,8 @@ async fn only_a_folder_without_any_provider_id_is_kept_from_tmdb() {
         "<tvshow><title>Tagged</title></tvshow>",
     );
     lib.video("Tagged {tmdb-77}/Season 01/Tagged S01E01.mp4");
-    let (brain, hits) = eager_tmdb(&lib).await;
+    let tmdb = Tmdb::start().await;
+    let brain = tmdb.open(&lib).await;
     // The catalog already knows Sonarr's show by its TVDb id.
     let work: velvet_proto::works::WorkRecord = serde_json::from_value(json!({
         "entity_kind": "series", "domain": "tv", "canonical_title": "Another Name"
@@ -472,7 +498,7 @@ async fn only_a_folder_without_any_provider_id_is_kept_from_tmdb() {
             .unwrap();
     }
     brain.scan_local_libraries().await.unwrap();
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "Kodi and Anime by title");
+    assert_eq!(tmdb.hits(), 2, "Kodi and Anime by title");
     let at = async |name: &str| {
         let file = file_at(&brain, name).await;
         (file.tmdb_id, file.local_show_id.is_some(), file.match_state)
@@ -596,13 +622,14 @@ async fn an_upgrade_never_takes_a_tmdb_match_away_unless_the_nfo_is_deliberate()
     // Before the `.nfo` counted, TMDb was asked for the title.
     lib.video(one);
     lib.video(two);
-    let (brain, hits) = eager_tmdb(&lib).await;
+    let tmdb = Tmdb::start().await;
+    let brain = tmdb.open(&lib).await;
     brain.scan_local_libraries().await.unwrap();
     assert_eq!(file_at(&brain, one).await.tmdb_id, Some(4584));
     lib.write("Reels/tvshow.nfo", nfo);
     // A new episode goes where the ones next to it are, without asking again.
     lib.video(three);
-    let before = hits.load(Ordering::SeqCst);
+    let before = tmdb.hits();
     for _ in 0..2 {
         brain.request_local_rescan().await.unwrap();
         for path in [one, two, three] {
@@ -614,7 +641,7 @@ async fn an_upgrade_never_takes_a_tmdb_match_away_unless_the_nfo_is_deliberate()
             );
         }
     }
-    assert_eq!(hits.load(Ordering::SeqCst), before);
+    assert_eq!(tmdb.hits(), before);
 
     lib.write(
         "Reels/tvshow.nfo",
@@ -1204,4 +1231,531 @@ fn the_default_precedence_is_never_written_to_velvet_toml() {
     assert!(text().contains("nfo_precedence = \"prefer_nfo\""));
     set(NfoPrecedence::Fallback);
     assert!(!text().contains("nfo_precedence"));
+}
+
+/// A card as TMDb describes it.
+fn provider_card(id: &str, title: &str) -> MediaItem {
+    let (kind, tmdb) = id.split_once(':').unwrap();
+    let mut card: MediaItem = serde_json::from_value(json!({
+        "id": id, "kind": kind, "title": title, "overview": "", "genres": [],
+        "palette": velvet_proto::AdaptivePalette::default(),
+        "ids": {"tmdb": tmdb.parse::<u64>().unwrap()}
+    }))
+    .unwrap();
+    card.poster_path = Some(format!("/api/v1/artwork/poster/{}.webp", "a".repeat(64)));
+    card
+}
+
+async fn deny(path: &Path, denied: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if denied { 0 } else { 0o644 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    fs::read(path).is_err() == denied
+}
+
+#[tokio::test]
+async fn details_and_artwork_never_cost_a_file_its_match() {
+    let lib = Library::new(LocalLibraryKind::Mixed);
+    let film = "Heat (1930)/Heat (1930).mp4";
+    let episode = "Reels/Season 01/Reels S01E01.mp4";
+    lib.video(film);
+    lib.episode(
+        episode,
+        "<title>One</title><season>1</season><episode>1</episode>\
+         <airsbefore_season>2</airsbefore_season>",
+    );
+    let tmdb = Tmdb::start().await;
+    let brain = tmdb.open(&lib).await;
+    brain.scan_local_libraries().await.unwrap();
+    let matched = async |brain: &BrainState| {
+        for path in [film, episode] {
+            let file = file_at(brain, path).await;
+            assert_eq!((file.tmdb_id, file.match_state), (Some(4584), 1), "{path}");
+        }
+    };
+    matched(&brain).await;
+    drop(brain);
+
+    // After a restart, without TMDb and without anything it said before.
+    tmdb.down.store(true, Ordering::SeqCst);
+    let brain = tmdb.open(&lib).await;
+    let before = tmdb.hits();
+    lib.write("Heat (1930)/poster.png", png(7));
+    lib.write("Heat (1930)/Heat (1930).en.srt", "text");
+    lib.write(
+        "Heat (1930)/movie.nfo",
+        "<movie><title>Heat</title><plot>Two men.</plot><lockdata>true</lockdata>\
+         <mpaa>R</mpaa></movie>",
+    );
+    let details = |extra: &str| {
+        let body = format!(
+            "<episodedetails><title>One</title><season>1</season><episode>1</episode>{extra}\
+             </episodedetails>"
+        );
+        lib.write("Reels/Season 01/Reels S01E01.nfo", body);
+    };
+    details("<lockdata>true</lockdata><airsafter_season>1</airsafter_season>");
+    brain.scan_local_libraries().await.unwrap();
+    matched(&brain).await;
+    let heat = file_at(&brain, film).await;
+    assert!(heat.art.poster.is_some());
+    assert_eq!(heat.certification.as_deref(), Some("R"));
+    assert!(heat.nfo.locked);
+    let unit = async || {
+        let id = file_at(&brain, episode).await.file_id;
+        let unit = brain.db.local_units(&id).await.unwrap().remove(0);
+        (unit.locked, unit.airs_before_season, unit.airs_after_season)
+    };
+    assert_eq!(unit().await, (true, None, Some(1)));
+    // Only the special's place changes, then only what says so is left.
+    details("<lockdata>true</lockdata><airsafter_season>2</airsafter_season>");
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(unit().await, (true, None, Some(2)));
+    details("");
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(unit().await, (false, None, None));
+    lib.write(
+        "Reels/Season 01/Reels S01E01.nfo",
+        "<episodedetails><season>1</season><episode>1</episode>\
+         <airsafter_season>3</airsafter_season></episodedetails>",
+    );
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(unit().await, (false, None, Some(3)));
+    // The last trace of the `.nfo` goes with the file.
+    fs::remove_file(lib.cfg.path.join("Reels/Season 01/Reels S01E01.nfo")).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(unit().await, (false, None, None));
+    matched(&brain).await;
+    assert_eq!(tmdb.hits(), before, "nothing had to be looked up");
+
+    // A TVDb id nobody can resolve, and a full rescan, do ask. No answer is no
+    // reason to forget the title.
+    lib.write(
+        "Reels/tvshow.nfo",
+        "<tvshow><title>Reels</title><tvdbid>5</tvdbid></tvshow>",
+    );
+    brain.scan_local_libraries().await.unwrap();
+    matched(&brain).await;
+    brain.request_local_rescan().await.unwrap();
+    matched(&brain).await;
+    assert!(tmdb.hits() > before);
+}
+
+#[tokio::test]
+async fn unreadable_artwork_holds_nothing_else_back() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    let nfo = |cert: &str| {
+        let nfo = format!("<tvshow><title>Reels</title><mpaa>{cert}</mpaa></tvshow>");
+        lib.write("Reels/tvshow.nfo", nfo);
+    };
+    nfo("TV-G");
+    lib.write("Reels/poster.png", png(1));
+    lib.video("Reels/Season 01/Reels S01E01.mp4");
+    lib.write("Reels/Season 01/Reels S01E01-thumb.png", png(2));
+    let brain = lib.open().await;
+    let before = brain.db.local_shows().await.unwrap().remove(0);
+    let still = file_at(&brain, "Reels/Season 01/Reels S01E01.mp4")
+        .await
+        .art;
+    assert!(before.poster_path.is_some() && still.still.is_some());
+
+    let poster = lib.cfg.path.join("Reels/poster.png");
+    let thumb = lib.cfg.path.join("Reels/Season 01/Reels S01E01-thumb.png");
+    lib.write("Reels/poster.png", png(3));
+    lib.write("Reels/Season 01/Reels S01E01-thumb.png", png(4));
+    if !deny(&poster, true).await || !deny(&thumb, true).await {
+        return; // Running as root: nothing is unreadable.
+    }
+    nfo("TV-MA");
+    lib.video("Reels/Season 01/Reels S01E02.mp4");
+    brain.scan_local_libraries().await.unwrap();
+    let show = brain.db.local_shows().await.unwrap().remove(0);
+    assert_eq!(show.certification.as_deref(), Some("TV-MA"));
+    assert_eq!(show.poster_path, before.poster_path);
+    for (name, art) in [("S01E01", still), ("S01E02", Default::default())] {
+        let file = file_at(&brain, &format!("Reels/Season 01/Reels {name}.mp4")).await;
+        assert_eq!(file.local_show_id.as_ref(), Some(&show.show_id), "{name}");
+        assert_eq!(file.art, art, "{name}");
+    }
+    deny(&poster, false).await;
+    brain.scan_local_libraries().await.unwrap();
+    let show = brain.db.local_shows().await.unwrap().remove(0);
+    assert_ne!(show.poster_path, before.poster_path);
+
+    // An id in the folder's name needs no `.nfo` to be right.
+    lib.write("Tagged {tmdb-77}/tvshow.nfo", "<tvshow></tvshow>");
+    deny(&lib.cfg.path.join("Tagged {tmdb-77}/tvshow.nfo"), true).await;
+    lib.video("Tagged {tmdb-77}/Season 01/Tagged S01E01.mp4");
+    brain.scan_local_libraries().await.unwrap();
+    let tagged = file_at(&brain, "Tagged {tmdb-77}/Season 01/Tagged S01E01.mp4").await;
+    assert_eq!((tagged.tmdb_id, tagged.match_state), (Some(77), 1));
+}
+
+#[tokio::test]
+async fn a_folder_rating_guards_its_files_under_their_own_ids_too() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write(
+        "Reels/tvshow.nfo",
+        "<tvshow><title>Reels</title><mpaa>TV-MA</mpaa></tvshow>",
+    );
+    lib.episode(
+        "Reels/Reels S01E01.mp4",
+        "<title>Mild</title><season>1</season><episode>1</episode><mpaa>TV-G</mpaa>",
+    );
+    let brain = lib.open().await;
+    let file = file_at(&brain, "Reels/Reels S01E01.mp4").await;
+    let ids = [
+        format!("series:{}:1:1", show_id(&brain).await),
+        format!("local:{}", file.file_id),
+        format!("local:{}", file.uid),
+    ];
+    for (ceiling, open) in [(MaturityCeiling::Pg, false), (MaturityCeiling::R, true)] {
+        let here = Some(vec![lib.cfg.id.clone()]);
+        brain
+            .db
+            .store_profile(&kid(here, Some(ceiling)))
+            .await
+            .unwrap();
+        for id in &ids {
+            let check = viewer::scope("profile:kid".into(), brain.check_media(id)).await;
+            assert_eq!(check.is_ok(), open, "{id}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_local_poster_does_not_stand_in_for_asking_tmdb() {
+    let lib = Library::new(LocalLibraryKind::Movies);
+    lib.video("Film (2000) {tmdb-1}/Film (2000).mp4");
+    lib.write("Film (2000) {tmdb-1}/poster.png", png(5));
+    let brain = lib.open().await;
+    // TMDb's card came without a poster. Asking for its details again also
+    // drops artwork whose cached file is gone, which shows that it happened.
+    let mut card = provider_card("movie:1", "Film");
+    card.poster_path = None;
+    card.landscape_path = Some(format!("/api/v1/artwork/landscape/{}.webp", "c".repeat(64)));
+    brain.db.upsert_catalog_item(&card).await.unwrap();
+    let tv = Client::new(&brain).await;
+    let shown = tv.cards("feed/library:all?page=1").await.remove(0);
+    assert!(shown.poster_path.is_some(), "the local one");
+    assert_eq!(shown.landscape_path, None);
+}
+
+#[tokio::test]
+async fn home_describes_every_card_as_the_library_says_now() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write(
+        "Series/tvshow.nfo",
+        "<tvshow><title>Local Name</title><tmdbid>9</tmdbid></tvshow>",
+    );
+    lib.video("Series/Season 01/Series S01E01.mp4");
+    let brain = lib.open().await;
+    for id in ["series:9", "anime:9"] {
+        let card = provider_card(id, "TMDb Name");
+        brain.db.upsert_catalog_item(&card).await.unwrap();
+    }
+    let progress = WatchProgress {
+        media_id: "series:9".into(),
+        kind: MediaKind::Series,
+        title: "Series".into(),
+        season: Some(1),
+        episode: Some(1),
+        position_secs: 60.0,
+        duration_secs: Some(480.0),
+        percent: 12.5,
+        watched: false,
+        last_played: chrono::Utc::now(),
+    };
+    brain.db.upsert_watch_progress(&progress).await.unwrap();
+    let tv = Client::new(&brain).await;
+    let continuing = async || {
+        let home = tv.get("home").await;
+        let rails = home["rails"].as_array().unwrap().clone();
+        let cards: Vec<_> = rails
+            .iter()
+            .flat_map(|rail| rail["items"].as_array().unwrap())
+            .filter(|card| card["ids"]["tmdb"] == 9)
+            .map(|card| card["title"].clone())
+            .collect();
+        assert!(!cards.is_empty(), "{home}");
+        cards
+    };
+    assert!(continuing().await.iter().all(|title| title == "TMDb Name"));
+    // Only the configuration changes, nothing in the database. The cached page
+    // goes with it all the same.
+    assert!(brain.home_payload.lock().unwrap().is_some());
+    {
+        let mut live = brain.local.libraries.write().unwrap();
+        live.configs[0].nfo_precedence = NfoPrecedence::PreferNfo;
+        live.generation += 1;
+    }
+    assert!(continuing().await.iter().all(|title| title == "Local Name"));
+
+    let mut cards = ["series:9", "anime:9", "series:9"].map(|id| provider_card(id, "TMDb Name"));
+    brain.overlay_local_nfo_for_viewer(&mut cards).await;
+    assert!(cards.iter().all(|card| card.title == "Local Name"));
+}
+
+#[tokio::test]
+async fn a_disabled_library_takes_its_shows_out_of_search_and_recall() {
+    let lib = looney_tunes();
+    let brain = lib.open().await;
+    let media = format!("series:{}", show_id(&brain).await);
+    let tv = Client::new(&brain).await;
+    let recalled = async || {
+        let body = tv.get("recall?q=looney").await;
+        let works: Vec<MediaItem> = serde_json::from_value(body["works"].clone()).unwrap();
+        works
+            .into_iter()
+            .map(|c| (c.id, c.watched))
+            .collect::<Vec<_>>()
+    };
+    // The same single card before and after its history gets a work of its own.
+    assert_eq!(recalled().await, [(media.clone(), false)]);
+    let mark = json!({"media_id": media, "kind": "series", "title": "Looney Tunes",
+                      "watched": true, "scope": "season", "season": 1930});
+    tv.post("watched", mark).await;
+    let receipt = brain.db.resolve_legacy_media_id(&media).await.unwrap();
+    assert!(receipt.is_some());
+    assert_eq!(recalled().await, [(media.clone(), false)]);
+    assert_eq!(ids(&tv.cards("search?q=looney").await), [media.as_str()]);
+
+    let mut disabled = lib.cfg.clone();
+    disabled.enabled = false;
+    brain
+        .commit_live_library_transition(vec![disabled], None)
+        .await
+        .unwrap();
+    assert!(!brain.has_local_libraries());
+    assert!(recalled().await.is_empty());
+    assert!(tv.cards("search?q=looney").await.is_empty());
+    let (status, body) = tv
+        .call(Method::GET, &format!("series/{}", &media[7..]), None)
+        .await;
+    assert_eq!(status, 404);
+    assert!(!body["hint"].as_str().unwrap().contains("TMDb"), "{body}");
+}
+
+#[tokio::test]
+async fn a_queued_play_is_refused_once_the_file_is_another_show() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    let nfo = |tmdb: u8| format!("<tvshow><title>Reels</title><tmdbid>{tmdb}</tmdbid></tvshow>");
+    lib.write("Reels/tvshow.nfo", nfo(9));
+    lib.video("Reels/Reels S01E01.mp4");
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let ask = |media: &str| {
+        json!({"media_id": media, "kind": "series", "title": "Reels",
+                                   "season": 1, "episode": 1, "ids": {}})
+    };
+    let found = tv.post("streams/resolve", ask("series:9")).await;
+    let queued = found["auto_play"].clone();
+    assert!(queued.is_object(), "{found}");
+    let play = async |media: &str| {
+        let mut body = ask(media);
+        body["stream_id"] = queued["id"].clone();
+        body["info_hash"] = queued["info_hash"].clone();
+        body["candidate"] = queued.clone();
+        tv.call(Method::POST, "streams/play", Some(body)).await.0
+    };
+    assert_eq!(play("series:9").await, 200);
+    lib.write("Reels/tvshow.nfo", nfo(10));
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(play("series:9").await, 409);
+    assert_eq!(play("series:10").await, 200);
+}
+
+#[tokio::test]
+async fn every_episode_an_nfo_lists_plays_whatever_the_file_is_called() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write("Reels/tvshow.nfo", "<tvshow><title>Reels</title></tvshow>");
+    lib.video("Reels/Reels S01E01.mp4");
+    let block = |n: u8, mins: u8| {
+        format!(
+            "<episodedetails><title>Part {n}</title><season>1</season><episode>{n}</episode>\
+             <runtime>{mins}</runtime></episodedetails>"
+        )
+    };
+    lib.write("Reels/Reels S01E01.nfo", block(1, 7) + &block(2, 22));
+    let brain = lib.open().await;
+    let id = show_id(&brain).await;
+    let tv = Client::new(&brain).await;
+    let season = tv.get(&format!("series/{id}/season/1")).await;
+    let runtimes: Vec<_> = season["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ep| ep["runtime_mins"].as_u64().unwrap())
+        .collect();
+    assert_eq!(runtimes, [7, 22]);
+    for (episode, found) in [(1, 1), (2, 1), (3, 0)] {
+        let ask = json!({"media_id": format!("series:{id}"), "kind": "series", "title": "Reels",
+                         "season": 1, "episode": episode, "ids": {}});
+        let play = tv.post("streams/resolve", ask).await;
+        let candidates = play["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), found, "episode {episode}");
+    }
+}
+
+#[tokio::test]
+async fn a_season_is_marked_as_it_is_listed() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write(
+        "Series/tvshow.nfo",
+        "<tvshow><title>Series</title><tmdbid>9</tmdbid></tvshow>",
+    );
+    for (s, e, aired) in [
+        (1, 3, ""),
+        (1, 4, "<aired>2999-01-01</aired>"),
+        (4, 1, ""),
+        (4, 2, "<aired>2999-01-01</aired>"),
+    ] {
+        lib.episode(
+            &format!("Series/Season 0{s}/Series S0{s}E0{e}.mp4"),
+            &format!("<title>Own</title><season>{s}</season><episode>{e}</episode>{aired}"),
+        );
+    }
+    let brain = lib.open().await;
+    let page = json!({"name": "Season 1", "episodes": [
+        {"season_number": 1, "episode_number": 1, "name": "Pilot", "air_date": "2001-01-01"},
+        {"season_number": 1, "episode_number": 2, "name": "Later", "air_date": "2999-01-08"},
+        {"season_number": 1, "episode_number": 5, "name": "Undated"},
+    ]});
+    brain
+        .db
+        .kv_set("tmdb:tv:9:s:1", &page.to_string())
+        .await
+        .unwrap();
+    let tv = Client::new(&brain).await;
+    let mark = async |season: u8| {
+        let mark = json!({"media_id": "series:9", "kind": "series", "title": "Series",
+                          "watched": true, "scope": "season", "season": season});
+        tv.post("watched", mark).await;
+        let mut marked: Vec<_> = brain
+            .db
+            .series_watch_progress(9)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.season == Some(season.into()) && p.watched)
+            .filter_map(|p| p.episode)
+            .collect();
+        marked.sort_unstable();
+        marked
+    };
+    // Without a key only the household's own copies are listed.
+    assert_eq!(mark(4).await, [1]);
+    brain
+        .update_secret_slot("tmdb", Some("test-tmdb-v3-key".into()), false)
+        .unwrap();
+    assert_eq!(mark(1).await, [1, 3]);
+}
+
+#[tokio::test]
+async fn only_artwork_somebody_shows_is_kept_and_a_full_disk_is_not_a_bad_image() {
+    let lib = Library::new(LocalLibraryKind::Mixed);
+    lib.video("Film (2000)/Film (2000).mp4");
+    let mut broken = png(1);
+    broken.truncate(broken.len() / 2);
+    lib.write("Film (2000)/Film (2000)-thumb.png", broken);
+    // The cache can't be written: a file is where its directory belongs.
+    let cache = lib.dir.path().join("data/artwork");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    let brain = lib.open().await;
+    let blobs = async || {
+        let prefix = "artwork:local:";
+        brain.db.kv_keys_with_prefix(prefix).await.unwrap()
+    };
+    // A film shows no still, so nobody even looks whether it decodes.
+    assert!(blobs().await.is_empty());
+    assert!(brain.local.unusable_art.lock().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&cache);
+    fs::write(&cache, "").unwrap();
+    lib.write("Film (2000)/poster.png", png(2));
+    brain.scan_local_libraries().await.unwrap();
+    let poster = file_at(&brain, "Film (2000)/Film (2000).mp4")
+        .await
+        .art
+        .poster;
+    let poster = poster.expect("the image is fine");
+    assert!(!art_file(&brain, &poster).exists());
+    fs::remove_file(&cache).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    assert!(art_file(&brain, &poster).is_file());
+    assert_eq!(blobs().await.len(), 1);
+    let index = format!("local-art-index:{}", lib.cfg.id);
+    assert!(brain.db.kv_get(&index).await.unwrap().is_some());
+
+    // Removing the library is enough. No later scan has to clean up.
+    brain
+        .commit_live_library_transition(vec![], None)
+        .await
+        .unwrap();
+    assert!(!art_file(&brain, &poster).exists());
+    assert!(blobs().await.is_empty());
+    assert_eq!(brain.db.kv_get(&index).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_show_tmdb_has_not_described_yet_is_called_what_its_folder_says() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    let nfo = "<tvshow><title>The Real Name</title><year>1987</year></tvshow>";
+    lib.write("rls-x264 {tmdb-9}/tvshow.nfo", nfo);
+    lib.video("rls-x264 {tmdb-9}/Season 01/rls S01E01.mp4");
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    for path in ["feed/library:tv?page=1", "search?q=real%20name"] {
+        let cards = tv.cards(path).await;
+        assert_eq!(ids(&cards), ["series:9"], "{path}");
+        assert_eq!(
+            (cards[0].title.as_str(), cards[0].year),
+            ("The Real Name", Some(1987)),
+            "{path}"
+        );
+    }
+    let name = async || {
+        file_at(&brain, "rls-x264 {tmdb-9}/Season 01/rls S01E01.mp4")
+            .await
+            .title
+    };
+    assert_eq!(name().await, "The Real Name");
+    fs::remove_file(lib.cfg.path.join("rls-x264 {tmdb-9}/tvshow.nfo")).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    assert_ne!(name().await, "The Real Name");
+}
+
+#[tokio::test]
+async fn a_film_s_own_year_beats_the_one_in_its_name() {
+    let lib = Library::new(LocalLibraryKind::Movies);
+    lib.video("Film (2000)/Film (2000).mp4");
+    lib.write(
+        "Film (2000)/movie.nfo",
+        "<movie><tmdbid>1</tmdbid><year>1999</year><lockdata>true</lockdata></movie>",
+    );
+    let brain = lib.open().await;
+    let mut card = provider_card("movie:1", "Film");
+    card.year = Some(2001);
+    brain
+        .overlay_local_nfo_for_viewer(std::slice::from_mut(&mut card))
+        .await;
+    assert_eq!(card.year, Some(1999));
+}
+
+#[tokio::test]
+async fn anime_shows_answer_under_their_own_id_and_have_no_release_to_follow() {
+    let lib = Library::new(LocalLibraryKind::Anime);
+    lib.write("Reels/tvshow.nfo", "<tvshow><title>Reels</title></tvshow>");
+    lib.video("Reels/Season 01/Reels S01E01.mp4");
+    let brain = lib.open().await;
+    let id = show_id(&brain).await;
+    let media = format!("anime:{id}");
+    let tv = Client::new(&brain).await;
+    assert_eq!(tv.get(&format!("series/{id}")).await["item"]["id"], media);
+    let season = tv.get(&format!("series/{id}/season/1")).await;
+    assert_eq!(season["media_id"], media);
+    let follow = json!({"mode": "copy", "kind": "anime", "media_id": media, "title": "Reels"});
+    let (status, body) = tv.call(Method::POST, "radar", Some(follow)).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(!brain.db.is_saved(&media, None));
 }

@@ -611,6 +611,12 @@ pub(crate) async fn fetch_library_feed_page(
         }
     }
 
+    // A local poster must not hide that TMDb was never asked for its own.
+    let unposted: std::collections::HashSet<String> = all
+        .iter()
+        .filter(|entry| entry.card.poster_path.is_none())
+        .map(|entry| entry.card.id.clone())
+        .collect();
     state
         .overlay_local_nfo(&profile, all.iter_mut().map(|entry| &mut entry.card))
         .await;
@@ -666,7 +672,7 @@ pub(crate) async fn fetch_library_feed_page(
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
-            if item.poster_path.is_some() {
+            if !unposted.contains(&item.id) {
                 return None;
             }
             if velvet_db::is_native_media_id(&item.id) {

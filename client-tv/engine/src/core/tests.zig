@@ -5963,6 +5963,40 @@ test "a local-only show loads by its own id, anime included, never through works
     drainCmds(&app);
     app.onDpad(.select);
     try expectCmd(&app, "{\"cmd\":\"load_series\",\"show_id\":\"lshow_fedcba9876543210\",\"media_id\":\"anime:lshow_fedcba9876543210\"}");
+
+    try app.setSeriesJson(
+        \\{"item":{"id":"anime:lshow_fedcba9876543210","ids":{},"kind":"anime","title":"Shorts","overview":""},
+        \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":1},{"season_number":2,"name":"Season 2","episode_count":1}],
+        \\ "active_season":1,
+        \\ "episodes":[{"season":1,"episode":1,"title":"One","overview":""}],
+        \\ "next_up":null}
+    );
+    drainCmds(&app);
+    // Both spellings of a season's answer end the wait for it.
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_season\",\"show_id\":\"lshow_fedcba9876543210\",\"season\":2}");
+    try std.testing.expect(app.series.loading);
+    try app.setSeriesJson(
+        \\{"media_id":"anime:lshow_fedcba9876543210","tmdb_id":0,"season":2,"name":"Season 2","episodes":[{"season":2,"episode":1,"title":"Two","overview":""}]}
+    );
+    try std.testing.expect(!app.series.loading);
+    try std.testing.expectEqualStrings("Two", app.series.episodes[0].title);
+    app.onDpad(.left);
+    app.onDpad(.up);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_season\",\"show_id\":\"lshow_fedcba9876543210\",\"season\":1}");
+    // Another show's late answer doesn't.
+    try app.setSeriesJson(
+        \\{"media_id":"anime:lshow_0123456789abcdef","tmdb_id":0,"season":1,"name":"Season 1","episodes":[]}
+    );
+    try std.testing.expect(app.series.loading);
+    try app.setSeriesJson(
+        \\{"media_id":"series:lshow_fedcba9876543210","tmdb_id":0,"season":1,"name":"Season 1","episodes":[{"season":1,"episode":1,"title":"One","overview":""}]}
+    );
+    try std.testing.expect(!app.series.loading);
+    try std.testing.expectEqualStrings("One", app.series.episodes[0].title);
 }
 
 /// A Brain with TMDb: Movies Studios + Series Networks alongside their Lists (Popular kept there).

@@ -72,7 +72,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             certification TEXT, local_show_id TEXT,
             nfo_locked INTEGER NOT NULL DEFAULT 0, nfo_title TEXT, nfo_sort_title TEXT,
             nfo_overview TEXT, nfo_aired TEXT, nfo_runtime_mins INTEGER, nfo_set_name TEXT,
-            poster_path TEXT, backdrop_path TEXT, still_path TEXT, clearlogo_path TEXT,
+            nfo_year INTEGER, poster_path TEXT, backdrop_path TEXT, still_path TEXT, clearlogo_path TEXT,
             UNIQUE(library_id, rel_path)
         );
         CREATE TABLE IF NOT EXISTS local_shows (
@@ -94,7 +94,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             file_id TEXT NOT NULL REFERENCES local_files(file_id),
             season INTEGER NOT NULL, episode INTEGER NOT NULL, abs_episode INTEGER,
             airs_before_season INTEGER, airs_before_episode INTEGER, airs_after_season INTEGER,
-            unit_title TEXT, unit_overview TEXT, unit_aired TEXT,
+            unit_title TEXT, unit_overview TEXT, unit_aired TEXT, unit_runtime_mins INTEGER,
             from_nfo INTEGER NOT NULL DEFAULT 0, unit_locked INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(file_id, season, episode)
         );
@@ -119,6 +119,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         ("local_files", "nfo_aired", "TEXT"),
         ("local_files", "nfo_runtime_mins", "INTEGER"),
         ("local_files", "nfo_set_name", "TEXT"),
+        ("local_files", "nfo_year", "INTEGER"),
         ("local_files", "poster_path", "TEXT"),
         ("local_files", "backdrop_path", "TEXT"),
         ("local_files", "still_path", "TEXT"),
@@ -129,6 +130,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         ("local_file_units", "unit_title", "TEXT"),
         ("local_file_units", "unit_overview", "TEXT"),
         ("local_file_units", "unit_aired", "TEXT"),
+        ("local_file_units", "unit_runtime_mins", "INTEGER"),
         ("local_file_units", "from_nfo", "INTEGER NOT NULL DEFAULT 0"),
         (
             "local_file_units",
@@ -228,6 +230,8 @@ pub struct LocalNfo {
     pub aired: Option<String>,
     pub runtime_mins: Option<i64>,
     pub set_name: Option<String>,
+    /// A film's own `<year>`, apart from the one in its filename.
+    pub year: Option<i64>,
 }
 
 /// Brain artwork paths of images found next to a file.
@@ -347,12 +351,6 @@ pub struct LocalShowChanges {
     pub removed: Vec<String>,
 }
 
-impl LocalShowChanges {
-    pub fn is_empty(&self) -> bool {
-        self.upserts.is_empty() && self.removed.is_empty()
-    }
-}
-
 /// A local-only show whose library is online, with its playable episodes in
 /// order. Mirrored in memory for Continue Watching and watched badges.
 #[derive(Clone, Debug, PartialEq)]
@@ -395,6 +393,7 @@ pub struct LocalUnit {
     pub title: Option<String>,
     pub overview: Option<String>,
     pub aired: Option<String>,
+    pub runtime_mins: Option<i64>,
     /// The coordinates come from an `.nfo`, not from the filename.
     pub from_nfo: bool,
     pub locked: bool,
@@ -442,12 +441,12 @@ const COLS: &str = "f.file_id, f.uid, f.library_id, f.rel_path, f.dev, f.ino, f.
     f.mtime_ns, f.os_hash, f.probed_fp, f.media_kind, f.title, f.year, f.tmdb_id, f.imdb_id,
     f.work_id, f.match_state, f.missing_since, f.certification, f.local_show_id, f.nfo_locked,
     f.nfo_title, f.nfo_sort_title, f.nfo_overview, f.nfo_aired, f.nfo_runtime_mins, f.nfo_set_name,
-    f.poster_path, f.backdrop_path, f.still_path, f.clearlogo_path";
+    f.poster_path, f.backdrop_path, f.still_path, f.clearlogo_path, f.nfo_year";
 /// Number of columns in [`COLS`]: where a joined query's own columns start.
-const COL_COUNT: usize = 31;
+const COL_COUNT: usize = 32;
 const UNIT_COLS: &str = "u.season, u.episode, u.abs_episode, u.airs_before_season,
     u.airs_before_episode, u.airs_after_season, u.unit_title, u.unit_overview, u.unit_aired,
-    u.from_nfo, u.unit_locked";
+    u.from_nfo, u.unit_locked, u.unit_runtime_mins";
 const SHOW_COLS: &str = "s.show_id, s.library_id, s.rel_dir, s.media_kind, s.title, s.sort_title,
     s.year, s.overview, s.premiered, s.certification, s.tmdb_id, s.imdb_id, s.nfo_locked,
     s.poster_path, s.backdrop_path, s.clearlogo_path, s.palette_json, s.nfo_fp";
@@ -486,6 +485,7 @@ fn file_row(r: &Row) -> Result<LocalFile> {
             aired: r.get(24)?,
             runtime_mins: r.get(25)?,
             set_name: r.get(26)?,
+            year: r.get(31)?,
         },
         art: LocalArt {
             poster: r.get(27)?,
@@ -510,6 +510,7 @@ fn unit_row(r: &Row, at: usize) -> Result<LocalUnit> {
         aired: r.get(at + 8)?,
         from_nfo: r.get::<i64>(at + 9)? != 0,
         locked: r.get::<i64>(at + 10)? != 0,
+        runtime_mins: r.get(at + 11)?,
     })
 }
 
@@ -924,7 +925,7 @@ impl VelvetDb {
             for chunk in values.chunks(500) {
                 let sql = format!(
                     "SELECT {COLS} {LIVE} AND f.media_kind='movie' AND f.{column} IN ({})
-                       AND COALESCE(f.nfo_title,f.nfo_overview,f.nfo_aired,f.nfo_runtime_mins,
+                       AND COALESCE(f.nfo_title,f.nfo_overview,f.nfo_aired,f.nfo_runtime_mins,f.nfo_year,
                            f.poster_path,f.backdrop_path,f.clearlogo_path) IS NOT NULL
                      ORDER BY f.nfo_locked DESC, f.file_id",
                     placeholders(chunk.len())
@@ -1108,6 +1109,46 @@ impl VelvetDb {
             units.push(unit_row(&r, 0)?);
         }
         Ok(units)
+    }
+
+    /// The live file, while it still holds this episode. Its identity and its
+    /// episode numbers come from one snapshot, never from two sides of a scan.
+    pub async fn local_episode_file(
+        &self,
+        file_id: &str,
+        season: i64,
+        episode: i64,
+    ) -> Result<Option<LocalFile>> {
+        let mut files = self
+            .query_local(
+                &format!(
+                    "SELECT {COLS} {LIVE} AND f.file_id=?1 AND EXISTS (
+                         SELECT 1 FROM local_file_units u
+                         WHERE u.file_id=f.file_id AND u.season=?2 AND u.episode=?3)"
+                ),
+                (file_id, season, episode),
+            )
+            .await?;
+        Ok(files.pop())
+    }
+
+    /// Files with an episode that an `.nfo` described when they were scanned.
+    pub async fn local_described_files(&self) -> Result<HashSet<String>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT DISTINCT file_id FROM local_file_units
+                 WHERE from_nfo != 0 OR unit_locked != 0
+                    OR COALESCE(airs_before_season, airs_before_episode, airs_after_season,
+                        unit_title, unit_overview, unit_aired, unit_runtime_mins) IS NOT NULL",
+                (),
+            )
+            .await?;
+        let mut out = HashSet::new();
+        while let Some(r) = rows.next().await? {
+            out.insert(r.get(0)?);
+        }
+        Ok(out)
     }
 
     /// Matched series/anime rows without an episode unit. No show card can reach
@@ -1510,34 +1551,43 @@ impl VelvetDb {
         shows: &LocalShowChanges,
     ) -> Result<()> {
         let fail_after = self.local_scan_fail_limit();
-        let views = self
-            .bulk_write_tx(
-                "failed to commit local inventory",
-                async |conn: &Connection| {
-                    write_scan(conn, fail_after, libraries, updates, missing, shows).await?;
-                    load_show_views(conn).await
-                },
-            )
-            .await?;
-        *crate::write(&self.cache.local_shows) = views;
-        Ok(())
+        self.bulk_write_tx_then(
+            "failed to commit local inventory",
+            async |conn: &Connection| {
+                write_scan(conn, fail_after, libraries, updates, missing, shows).await?;
+                load_show_views(conn).await
+            },
+            |views| *crate::write(&self.cache.local_shows) = views,
+        )
+        .await
     }
 
     /// [`VelvetDb::write_tx`] for a change to the local inventory: the in-memory
-    /// shows follow the commit.
+    /// shows follow the commit before another writer can start.
     async fn local_write_tx<T>(
         &self,
         context: &'static str,
         write: impl AsyncFnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        let (out, views) = self
-            .write_tx(context, async move |conn: &Connection| {
-                let out = write(conn).await?;
-                Ok((out, load_show_views(conn).await?))
-            })
-            .await?;
-        *crate::write(&self.cache.local_shows) = views;
-        Ok(out)
+        let conn = self.lock_write_conn().await?;
+        conn.execute("BEGIN IMMEDIATE", ()).await?;
+        let written = async {
+            let out = write(&conn).await?;
+            anyhow::Ok((out, load_show_views(&conn).await?))
+        };
+        match written.await {
+            Ok((out, views)) => {
+                self.commit_and_publish(&conn, context, || {
+                    *crate::write(&self.cache.local_shows) = views;
+                })
+                .await?;
+                Ok(out)
+            }
+            Err(err) => {
+                let _ = conn.rollback_sync();
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1592,9 +1642,9 @@ const UPSERT_FILE: &str = "INSERT INTO local_files
     (file_id, uid, library_id, rel_path, dev, ino, size_bytes, mtime_ns, os_hash, probed_fp,
     media_kind, title, year, tmdb_id, imdb_id, work_id, match_state, missing_since, indexed_at, certification,
     local_show_id, nfo_locked, nfo_title, nfo_sort_title, nfo_overview, nfo_aired, nfo_runtime_mins,
-    nfo_set_name, poster_path, backdrop_path, still_path, clearlogo_path)
+    nfo_set_name, poster_path, backdrop_path, still_path, clearlogo_path, nfo_year)
     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?19,
-        ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)
+        ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)
      ON CONFLICT(file_id) DO UPDATE SET library_id=excluded.library_id, rel_path=excluded.rel_path,
      dev=excluded.dev, ino=excluded.ino, size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns,
      os_hash=excluded.os_hash, probed_fp=excluded.probed_fp, media_kind=excluded.media_kind, title=excluded.title,
@@ -1607,13 +1657,13 @@ const UPSERT_FILE: &str = "INSERT INTO local_files
      nfo_locked=excluded.nfo_locked, nfo_title=excluded.nfo_title, nfo_sort_title=excluded.nfo_sort_title,
      nfo_overview=excluded.nfo_overview, nfo_aired=excluded.nfo_aired, nfo_runtime_mins=excluded.nfo_runtime_mins,
      nfo_set_name=excluded.nfo_set_name, poster_path=excluded.poster_path, backdrop_path=excluded.backdrop_path,
-     still_path=excluded.still_path, clearlogo_path=excluded.clearlogo_path,
+     still_path=excluded.still_path, clearlogo_path=excluded.clearlogo_path, nfo_year=excluded.nfo_year,
      missing_since=NULL, indexed_at=excluded.indexed_at";
 const DELETE_FILE_UNITS: &str = "DELETE FROM local_file_units WHERE file_id=?1";
 const INSERT_FILE_UNIT: &str = "INSERT INTO local_file_units
     (file_id, season, episode, abs_episode, airs_before_season, airs_before_episode, airs_after_season,
-     unit_title, unit_overview, unit_aired, from_nfo, unit_locked)
-    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)";
+     unit_title, unit_overview, unit_aired, from_nfo, unit_locked, unit_runtime_mins)
+    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)";
 const DELETE_FILE_SIDECARS: &str = "DELETE FROM local_sidecars WHERE file_id=?1";
 const INSERT_FILE_SIDECAR: &str = "INSERT INTO local_sidecars VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)";
 /// Ids per `IN (...)` statement when marking files missing.
@@ -1716,7 +1766,8 @@ async fn write_scan(
                 f.art.poster.as_deref(),
                 f.art.backdrop.as_deref(),
                 f.art.still.as_deref(),
-                f.art.clearlogo.as_deref()
+                f.art.clearlogo.as_deref(),
+                f.nfo.year
             ])
             .await?;
         delete_file_units.execute((f.file_id.as_str(),)).await?;
@@ -1734,7 +1785,8 @@ async fn write_scan(
                     u.overview.as_deref(),
                     u.aired.as_deref(),
                     i64::from(u.from_nfo),
-                    i64::from(u.locked)
+                    i64::from(u.locked),
+                    u.runtime_mins
                 ])
                 .await?;
         }
@@ -2278,5 +2330,54 @@ mod tests {
         let card = db.get_catalog_item(&id).await.unwrap().unwrap();
         assert_eq!(card.poster_path, None);
         assert_eq!(card.palette.focus_rgb, [1, 2, 3]);
+    }
+    #[tokio::test]
+    async fn what_a_scan_publishes_is_in_memory_before_the_next_write() {
+        let (db, _dir) = test_db("local-publish-order").await;
+        let gate = db.write_gate.clone();
+        let held = db
+            .bulk_write_tx_then("test", async |_| Ok(()), |()| gate.try_lock().is_err())
+            .await
+            .unwrap();
+        assert!(held, "the writer gate is still held");
+        // Scans and single edits race. Memory ends up as the database does.
+        let files = [episode(1, SHOW), episode(2, SHOW)];
+        for _ in 0..20 {
+            scan(&db, &files, vec![show(SHOW, "Show")]).await;
+            let gone = [String::from("f002")];
+            let libraries = [library()];
+            let (a, b) = tokio::join!(
+                db.local_set_match("f001", None, None, None, 0),
+                db.apply_local_scan(&libraries, &[], &gone),
+            );
+            a.unwrap();
+            b.unwrap();
+            assert!(db.local_shows().await.unwrap().is_empty());
+            assert!(db.local_show_view(SHOW).is_none());
+        }
+        assert!(
+            !db.cache
+                .publishing
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_episode_file_answers_only_while_it_is_live_and_holds_the_episode() {
+        let (db, _dir) = test_db("local-episode-file").await;
+        scan(&db, &[episode(1, SHOW)], vec![show(SHOW, "Show")]).await;
+        let at = async |season, episode| {
+            let file = db
+                .local_episode_file("f001", season, episode)
+                .await
+                .unwrap();
+            file.map(|f| f.local_show_id)
+        };
+        assert_eq!(at(1, 1).await, Some(Some(SHOW.to_owned())));
+        assert_eq!(at(1, 2).await, None);
+        db.apply_local_scan(&[library()], &[], &["f001".into()])
+            .await
+            .unwrap();
+        assert_eq!(at(1, 1).await, None);
     }
 }

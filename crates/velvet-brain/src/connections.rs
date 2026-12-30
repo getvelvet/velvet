@@ -1481,6 +1481,18 @@ fn media_ids_for(
             })
             .find_map(|a| a.external_id.parse::<u64>().ok())
     };
+    // The work that keeps the history of a local-only show goes by the show's id.
+    if let Some(show) = aliases
+        .iter()
+        .filter(|a| a.namespace == "legacy")
+        .find_map(|a| a.external_id.strip_prefix("show:"))
+        .filter(|id| velvet_db::local::valid_local_show_id(id))
+    {
+        return vec![
+            (format!("series:{show}"), MediaKind::Series, None),
+            (format!("anime:{show}"), MediaKind::Anime, None),
+        ];
+    }
     let mut out = Vec::new();
     if work.domain == WorkDomain::Anime {
         if let Some(t) = confirmed("tmdb", "tv") {

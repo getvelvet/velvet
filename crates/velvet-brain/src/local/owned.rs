@@ -30,15 +30,15 @@ fn agrees<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
     !matches!((a, b), (Some(x), Some(y)) if x != y)
 }
 
-/// The one unit of a file that an `.nfo` numbered is this episode. A file with
-/// several units still has to prove by name which one it holds.
+/// An `.nfo` says the file holds this episode, so its name doesn't have to.
 pub(crate) fn nfo_numbered(
     units: &[velvet_db::local::LocalUnit],
     season: Option<i64>,
     episode: Option<i64>,
 ) -> bool {
-    matches!(units, [unit] if unit.from_nfo
-        && Some(unit.season) == season && Some(unit.episode) == episode)
+    units
+        .iter()
+        .any(|unit| unit.from_nfo && Some(unit.season) == season && Some(unit.episode) == episode)
 }
 
 impl OwnedLookup {

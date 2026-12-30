@@ -2539,7 +2539,12 @@ pub const AppState = struct {
                 self.syncSeriesTargets(true);
             },
             .season => |*s| {
-                const matches = (s.tmdb_id != 0 and s.tmdb_id == self.series.tmdb_id) or
+                // A local-only show is the same one under `series:` and `anime:`.
+                const same_local_show = if (parseLocalShowId(s.media_id)) |id|
+                    std.mem.eql(u8, id, parseLocalShowId(self.series.mediaId()) orelse "")
+                else
+                    false;
+                const matches = (s.tmdb_id != 0 and s.tmdb_id == self.series.tmdb_id) or same_local_show or
                     (s.media_id.len > 0 and std.mem.eql(u8, s.media_id, self.series.mediaId()));
                 const awaiting_detail = self.series.arrival == null and self.series.arrivalCard() != null;
                 if (awaiting_detail or !matches or s.season != self.series.active_season) {

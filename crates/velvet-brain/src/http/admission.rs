@@ -79,10 +79,10 @@ impl NativePlay {
 }
 
 /// The episode a queued local file was picked for. An edited `.nfo` can give
-/// the same, unchanged file another number while it waits in the queue.
+/// the same, unchanged file another show or number while it waits in the queue.
 struct LocalEpisode {
     file_id: String,
-    show: Option<String>,
+    media: String,
     season: i64,
     episode: i64,
 }
@@ -98,23 +98,46 @@ impl LocalEpisode {
         }
         Some(Self {
             file_id: file.file_id.clone(),
-            show: velvet_db::local::parse_local_show_id(media).map(str::to_owned),
+            media: media.to_owned(),
             season: request.season?.into(),
             episode: request.episode?.into(),
         })
     }
 
     async fn current(&self, state: &BrainState) -> anyhow::Result<bool> {
-        if let Some(show) = &self.show {
-            let file = state.db.local_file(&self.file_id).await?;
-            if file.is_none_or(|f| f.local_show_id.as_ref() != Some(show)) {
-                return Ok(false);
-            }
+        let Some(file) = state
+            .db
+            .local_episode_file(&self.file_id, self.season, self.episode)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let local = velvet_db::local::parse_local_show_id(&self.media);
+        if local.is_some() || file.local_show_id.is_some() {
+            return Ok(file.local_show_id.as_deref() == local);
         }
-        let units = state.db.local_units(&self.file_id).await?;
-        Ok(units
-            .iter()
-            .any(|u| (u.season, u.episode) == (self.season, self.episode)))
+        if file.match_state == 0 {
+            return Ok(false);
+        }
+        if let Some(asked) = crate::parse_tmdb_id(&self.media) {
+            let asked = i64::try_from(asked)?;
+            if let Some(tmdb) = file.tmdb_id {
+                return Ok(tmdb == asked);
+            }
+            // A file matched by IMDb id alone.
+            let kind = velvet_db::imdb::ImdbKind::Show;
+            if let Some(imdb) = file.imdb_id.as_deref()
+                && let Some(Some(tmdb)) = state.db.tmdb_ids_for_imdb(&[(kind, imdb)]).await?.first()
+            {
+                return Ok(i64::try_from(*tmdb) == Ok(asked));
+            }
+        } else if let Some((_, asked)) = crate::imdb::parse_media_id(&self.media)
+            && let Some(imdb) = file.imdb_id.as_deref()
+        {
+            return Ok(imdb == asked);
+        }
+        let work = state.db.resolve_legacy_media_id(&self.media).await?;
+        Ok(!matches!((work, file.work_id), (Some(a), Some(b)) if a != b))
     }
 }
 

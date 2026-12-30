@@ -680,9 +680,11 @@
   }
 
   // The Brain has the show but no source that lists its episodes.
-  function notifyNoEpisodes(err) {
+  function notifyNoEpisodes(err, showId) {
     if (err && err.code === "NO_EPISODE_LIST") {
-      showToast("No episode list for this show. A TMDb key in Setup can add it.");
+      showToast(/^lshow_/.test(showId)
+        ? "This show’s folder isn’t available right now."
+        : "No episode list for this show. A TMDb key in Setup can add it.");
     }
   }
 
@@ -1663,7 +1665,7 @@
             })
             .catch(function (err) {
               if (gen !== state.seriesGen) return;
-              if (!notifyBlocked(err)) notifyNoEpisodes(err);
+              if (!notifyBlocked(err)) notifyNoEpisodes(err, tid);
               core.feedFailed(FK.series);
               requestFrame();
             });

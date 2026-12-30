@@ -2672,7 +2672,7 @@ impl BrainState {
             .content_profile()
             .await
             .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
-        self.filter_home(&profile, &mut snapshot)
+        self.personalize_home(&profile, &mut snapshot)
             .await
             .map_err(|_| anyhow::anyhow!("home unavailable"))?;
         Ok(snapshot)

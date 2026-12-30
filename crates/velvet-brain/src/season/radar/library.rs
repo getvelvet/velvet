@@ -137,7 +137,10 @@ pub(super) async fn gather(
             for f in files.iter().take(PER_ORIGIN) {
                 let numbered = units
                     .get(&f.file_id)
-                    .is_some_and(|rows| local::nfo_numbered(rows, season, episode));
+                    // An exact offer is one episode, never a file with several.
+                    .is_some_and(|rows| {
+                        rows.len() == 1 && local::nfo_numbered(rows, season, episode)
+                    });
                 let name = local::filename(f);
                 let bytes = u64::try_from(f.revision.size_bytes).unwrap_or_default();
                 if !local::valid_id(&f.file_id)
