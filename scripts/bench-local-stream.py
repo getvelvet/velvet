@@ -3,6 +3,7 @@
 
     python3 scripts/bench-local-stream.py --sendfile target/before target/after
     python3 scripts/bench-local-stream.py --files 1 --mib 64 --mbps 80 target/before target/after
+    python3 scripts/bench-local-stream.py --cold --runs 1 target/before target/after
 
 Requires FFmpeg, systemd user scopes and cgroup v2. Default workload uses
 just over 8 GiB of temporary disk space. JSON lines contain one fresh process
@@ -11,6 +12,9 @@ The optional sendfile reference omits Velvet's revision and access checks.
 cpu = cgroup CPU seconds per decimal GB. mem = /proc snapshots before GET,
 after each range, then after 200 ms idle (sizes in KiB except read_bytes).
 client = client CPU seconds per wall second.
+cg_* = cgroup memory.stat in KiB, at the same points as mem. cg_file_peak is the
+highest page cache sampled during the run. Only --cold makes it meaningful: a
+page belongs to the cgroup that first read it, and a warm cache is the client's.
 """
 
 import argparse
@@ -22,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -129,6 +134,12 @@ def snapshot(pid):
     return values
 
 
+def charged(scope):
+    """Anonymous memory and page cache charged to the whole scope, in KiB."""
+    stat = dict(line.split() for line in (scope / "memory.stat").read_text().splitlines())
+    return int(stat["anon"]) // 1024, int(stat["file"]) // 1024
+
+
 def cpu(scope):
     return {k: int(v) for k, v in (line.split() for line in scope.read_text().splitlines())}
 
@@ -157,7 +168,19 @@ def transfer(address, path, template, length, mbps):
         conn.close()
 
 
-def sample(home, binary, templates, length, mbps):
+def set_cache(library, cold):
+    """Cache every file, or none. Indexing has touched them by now."""
+    buf = bytearray(MIB)
+    for path in sorted(library.glob("*.mkv")):
+        with path.open("rb") as f:
+            if cold:
+                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                continue
+            while f.readinto(buf):
+                pass
+
+
+def sample(home, binary, templates, length, mbps, cold):
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "RUST_LOG": "error",
            "VELVET_NO_MDNS": "1", "VELVET_NO_UPDATE_CHECK": "1"}
     if binary:
@@ -201,23 +224,42 @@ path={json.dumps(str(home.parent / "library"))}
                         break
                 else:
                     raise RuntimeError("server did not settle")
-            memory = [snapshot(p.pid)]
+            # Check read_bytes in the output to detect eviction under
+            # memory pressure.
+            set_cache(home.parent / "library", cold)
+            memory, cgroup, peak = [snapshot(p.pid)], [charged(scope.parent)], [0]
+            done = threading.Event()
+
+            def watch():
+                while not done.wait(0.05):
+                    peak[0] = max(peak[0], charged(scope.parent)[1])
+
+            watcher = threading.Thread(target=watch)
+            watcher.start()
             before = cpu(scope)
             client = time.process_time()
             start = time.monotonic()
-            for path, template in zip(paths, templates, strict=True):
-                transfer(address, path, template, length, mbps)
-                memory.append(snapshot(p.pid))
+            try:
+                for path, template in zip(paths, templates, strict=True):
+                    transfer(address, path, template, length, mbps)
+                    memory.append(snapshot(p.pid))
+                    cgroup.append(charged(scope.parent))
+            finally:
+                done.set()
+                watcher.join()
             elapsed = time.monotonic() - start
             client = time.process_time() - client
             after = cpu(scope)
             time.sleep(0.2)
             memory.append(snapshot(p.pid))
+            cgroup.append(charged(scope.parent))
             usage = {k: after[k] - before[k] for k in ("usage_usec", "user_usec", "system_usec")}
             gb = length * len(paths) / 1e9
             print(json.dumps(dict(name=str(binary or "sendfile"), rate=mbps, gb=gb, sec=elapsed,
                                   mbps=gb * 8000 / elapsed, cpu=usage["usage_usec"] / 1e6 / gb,
-                                  cg=usage, client=client / elapsed, mem=memory)), flush=True)
+                                  cg=usage, client=client / elapsed, mem=memory,
+                                  cg_anon=[c[0] for c in cgroup],
+                                  cg_file=[c[1] for c in cgroup], cg_file_peak=max(peak[0], *(c[1] for c in cgroup)))), flush=True)
         finally:
             p.terminate()
             try:
@@ -234,6 +276,7 @@ def main():
     parser.add_argument("--files", type=int, choices=range(1, 11), default=4)
     parser.add_argument("--mib", type=int, default=2048, help="range per file")
     parser.add_argument("--mbps", type=int, default=0, help="client pacing, 0 for unlimited")
+    parser.add_argument("--cold", action="store_true", help="start with no file cached")
     parser.add_argument("--sendfile", action="store_true")
     args = parser.parse_args()
     if args.runs <= 0 or args.mib <= 0 or args.mbps < 0:
@@ -245,15 +288,8 @@ def main():
         templates = fixtures(Path(root) / "library", args.files, length)
         for _ in range(args.runs):
             for binary in args.binaries + ([None] if args.sendfile else []):
-                # Give each server a warm page cache. Check read_bytes in
-                # the output to detect eviction under memory pressure.
-                buf = bytearray(MIB)
-                for path in sorted((Path(root) / "library").glob("*.mkv")):
-                    with path.open("rb") as f:
-                        while f.readinto(buf):
-                            pass
                 with tempfile.TemporaryDirectory(dir=root) as home:
-                    sample(Path(home), binary, templates, length, args.mbps)
+                    sample(Path(home), binary, templates, length, args.mbps, args.cold)
 
 
 if __name__ == "__main__":
