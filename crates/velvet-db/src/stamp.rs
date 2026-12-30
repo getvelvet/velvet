@@ -56,6 +56,13 @@ pub(crate) struct OpenLease {
     /// Always `Some` until dropped.
     lock: Option<File>,
     closed: watch::Sender<bool>,
+    /// Keeps the inode number of the WAL from being given to another file.
+    /// SQLite deletes the WAL before the lease ends, and a new database that
+    /// got its number would pass for this one. SQLite never locks the WAL, so
+    /// closing this descriptor unlocks nothing. Being a field, it is closed
+    /// after `closed` is set. NTFS does not reuse a file index like that.
+    #[cfg(unix)]
+    wal: std::sync::Mutex<Option<File>>,
 }
 
 impl OpenLease {
@@ -84,12 +91,38 @@ impl OpenLease {
             path: path.to_path_buf(),
             lock: Some(lock),
             closed: watch::Sender::new(false),
+            #[cfg(unix)]
+            wal: std::sync::Mutex::default(),
         }))
     }
 
     /// The one name that every connection opens the database by.
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The WAL in use, which this holds on to. One that was renamed still is
+    /// in use; one that was deleted gives way to its successor, if any.
+    fn hold_wal(&self) -> Option<FileId> {
+        let path = crate::append_os_suffix(&self.path, "-wal");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let linked = |file: &File| {
+                let meta = file.metadata().ok()?;
+                (meta.nlink() > 0).then(|| (meta.dev(), meta.ino()))
+            };
+            let mut held = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = held.as_ref().and_then(linked) {
+                return Some(id);
+            }
+            *held = file_id(&path).and_then(|_| File::open(&path).ok());
+            if let Some(id) = held.as_ref().and_then(linked) {
+                return Some(id);
+            }
+        }
+        file_id(&path)
     }
 }
 
@@ -193,7 +226,8 @@ pub(crate) fn refuse_hard_links(path: &Path) -> Result<()> {
 ///
 /// There is one, behind a mutex that [`crate::VelvetDb::open`] holds from the
 /// probe until the schema is migrated. Two opens of the same file can then
-/// not interleave, not even when neither has created it yet.
+/// not interleave, not even when neither has created it yet. Nothing waits for
+/// a database to close while it holds the mutex: see [`open_databases_for`].
 pub(crate) struct OpenDatabases(Vec<OpenDatabase>);
 
 struct OpenDatabase {
@@ -211,6 +245,48 @@ struct OpenDatabase {
 pub(crate) async fn open_databases() -> MutexGuard<'static, OpenDatabases> {
     static OPEN: Mutex<OpenDatabases> = Mutex::const_new(OpenDatabases(Vec::new()));
     OPEN.lock().await
+}
+
+/// Lock the process-wide [`OpenDatabases`] to open the database at `path`, and
+/// get the lease to share if this process already has it open. `None` means
+/// that it does not, and that both files are safe to open.
+///
+/// In between, while the last connection closes, this waits for it to finish.
+/// It lets go of the mutex to do so: the close can depend on a task that needs
+/// it, and other databases have no part in this. What was true before the wait
+/// may not be after it, so every round starts over.
+pub(crate) async fn open_databases_for(
+    path: &Path,
+) -> Result<(MutexGuard<'static, OpenDatabases>, Option<Arc<OpenLease>>)> {
+    let mut deadline = None;
+    loop {
+        let open = open_databases().await;
+        let mut closed = match open.usage(path)? {
+            Usage::Unused => return Ok((open, None)),
+            Usage::Open(lease) => return Ok((open, Some(lease))),
+            Usage::Closing(closed) => closed,
+        };
+        drop(open);
+        let deadline = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + CLOSE_TIMEOUT);
+        tokio::time::timeout_at(deadline, closed.wait_for(|closed| *closed))
+            .await
+            .map(drop)
+            .with_context(|| {
+                format!(
+                    "database {} was closed but is still in use by this process",
+                    path.display()
+                )
+            })?;
+    }
+}
+
+/// What this process does with the files that opening a path would open.
+enum Usage {
+    Unused,
+    /// The database is open, and this lease is there to share.
+    Open(Arc<OpenLease>),
+    /// Its last connection is closing. This turns `true` when that is done.
+    Closing(watch::Receiver<bool>),
 }
 
 /// The main file and the WAL that opening `path` would open, without doing so.
@@ -244,55 +320,41 @@ impl OpenDatabases {
         self.users(path).next().is_some()
     }
 
-    /// The lease to share when this process has the database at `path` open.
-    /// `None` means that it does not, and that both files are safe to open. In
-    /// between, while the last connection closes, this waits for it to finish.
+    /// Whether this process uses the database at `path`.
     ///
     /// It is an error when one of the files belongs to another open database,
     /// as after renaming a database without its WAL, or when the database is
     /// open under another name. SQLite would pair one file with two WALs.
-    pub(crate) async fn get(&self, path: &Path) -> Result<Option<Arc<OpenLease>>> {
-        let deadline = tokio::time::Instant::now() + CLOSE_TIMEOUT;
-        loop {
-            let (main, _) = files_at(path);
-            let is_other = |db: &&OpenDatabase| Some(db.main) != main;
-            let Some(db) = self.users(path).max_by_key(is_other) else {
-                return Ok(None);
-            };
-            if let Some(lease) = db.lease.upgrade() {
-                anyhow::ensure!(
-                    !is_other(&db),
-                    "database {} shares a file with another database that is open in this process",
-                    path.display()
-                );
-                anyhow::ensure!(
-                    same_name(path, lease.path()),
-                    "database {} is already open in this process as {}",
-                    path.display(),
-                    lease.path().display()
-                );
-                return Ok(Some(lease));
-            }
-            let mut closed = db.closed.clone();
-            tokio::time::timeout_at(deadline, closed.wait_for(|closed| *closed))
-                .await
-                .map(drop)
-                .with_context(|| {
-                    format!(
-                        "database {} was closed but is still in use by this process",
-                        path.display()
-                    )
-                })?;
-        }
+    fn usage(&self, path: &Path) -> Result<Usage> {
+        let (main, _) = files_at(path);
+        let is_other = |db: &&OpenDatabase| Some(db.main) != main;
+        let Some(db) = self.users(path).max_by_key(is_other) else {
+            return Ok(Usage::Unused);
+        };
+        let Some(lease) = db.lease.upgrade() else {
+            return Ok(Usage::Closing(db.closed.clone()));
+        };
+        anyhow::ensure!(
+            !is_other(&db),
+            "database {} shares a file with another database that is open in this process",
+            path.display()
+        );
+        anyhow::ensure!(
+            same_name(path, lease.path()),
+            "database {} is already open in this process as {}",
+            path.display(),
+            lease.path().display()
+        );
+        Ok(Usage::Open(lease))
     }
 
     /// Remember the database just opened under `lease`.
     pub(crate) fn insert(&mut self, lease: &Arc<OpenLease>) {
         self.0.retain(OpenDatabase::is_open);
-        if let (Some(main), wal) = files_at(lease.path()) {
+        if let Some(main) = file_id(lease.path()) {
             self.0.push(OpenDatabase {
                 main,
-                wal,
+                wal: lease.hold_wal(),
                 lease: Arc::downgrade(lease),
                 closed: lease.closed.subscribe(),
             });
@@ -301,14 +363,14 @@ impl OpenDatabases {
 
     /// Remember the WAL that SQLite created, or created anew, after
     /// [`Self::insert`]. From then on it stays until the last connection closes.
-    pub(crate) fn record_wal(&mut self, lease: &OpenLease) {
-        let (main, wal) = files_at(lease.path());
+    /// A lease can outlive that and be shared again, with yet another WAL.
+    pub(crate) fn record_wal(&mut self, lease: &Arc<OpenLease>) {
         if let Some(db) = self
             .0
             .iter_mut()
-            .find(|db| db.is_open() && Some(db.main) == main)
+            .find(|db| std::ptr::eq(db.lease.as_ptr(), Arc::as_ptr(lease)))
         {
-            db.wal = wal;
+            db.wal = lease.hold_wal();
         }
     }
 
@@ -629,27 +691,24 @@ mod tests {
         assert_locked(&path, "closing all but one");
     }
 
-    /// No reference is left to count while a lease is being dropped, but the
-    /// lock file is still locked. The next open has to wait for that too.
-    #[tokio::test]
-    async fn an_open_waits_until_the_lease_has_ended() {
-        let dir = TempDir::new("slow-close");
-        let path = dir.0.join("velvet.db");
-        let db = VelvetDb::open(&path).await.unwrap();
+    /// Close `db`, but leave its lease as if in the middle of its drop:
+    /// unreachable, and not yet ended.
+    fn close_up_to_the_lease(db: VelvetDb) -> OpenLease {
         let lease = db.lease.clone().unwrap();
         drop(db);
-        // As if in the middle of its drop: unreachable, and not yet ended.
-        let lease = Arc::into_inner(lease).expect("a connection outlived its handle");
-        assert!(open_databases().await.contains(&path));
-        // As in a child process that was forked, but has not called exec yet.
-        let _inherited = lease.lock.as_ref().unwrap().try_clone().unwrap();
+        Arc::into_inner(lease).expect("a connection outlived its handle")
+    }
 
-        // An open that waits for the lease has a receiver of its own. Being
-        // pending is not enough: another test may hold the process-wide lock.
+    /// Poll `open` until it waits for `lease`, for which it has a receiver of
+    /// its own. Being pending is not enough: another test may hold the
+    /// process-wide lock.
+    async fn wait_for_lease(
+        lease: &OpenLease,
+        mut open: std::pin::Pin<&mut impl Future<Output = Result<VelvetDb>>>,
+    ) {
         let before = lease.closed.receiver_count();
-        let mut reopen = std::pin::pin!(VelvetDb::open(&path));
         std::future::poll_fn(|cx| {
-            assert!(reopen.as_mut().poll(cx).is_pending(), "did not wait");
+            assert!(open.as_mut().poll(cx).is_pending(), "did not wait");
             if lease.closed.receiver_count() > before {
                 Poll::Ready(())
             } else {
@@ -657,9 +716,114 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// No reference is left to count while a lease is being dropped, but the
+    /// lock file is still locked. The next open has to wait for that too.
+    #[tokio::test]
+    async fn an_open_waits_until_the_lease_has_ended() {
+        let dir = TempDir::new("slow-close");
+        let path = dir.0.join("velvet.db");
+        let db = VelvetDb::open(&path).await.unwrap();
+        let lease = close_up_to_the_lease(db);
+        assert!(open_databases().await.contains(&path));
+        // As in a child process that was forked, but has not called exec yet.
+        let _inherited = lease.lock.as_ref().unwrap().try_clone().unwrap();
+
+        let mut reopen = std::pin::pin!(VelvetDb::open(&path));
+        wait_for_lease(&lease, reopen.as_mut()).await;
         drop(lease);
         let _reopened = reopen.await.unwrap();
         assert_locked(&path, "reopening");
+    }
+
+    /// Whoever waits for a database to close leaves the others alone. That
+    /// includes the task that has yet to finish the close.
+    #[tokio::test]
+    async fn a_closing_database_does_not_hold_up_another() {
+        let dir = TempDir::new("closing-neighbor");
+        let path = dir.0.join("velvet.db");
+        let other = dir.0.join("other.db");
+        let lease = close_up_to_the_lease(VelvetDb::open(&path).await.unwrap());
+        let mut reopen = std::pin::pin!(VelvetDb::open(&path));
+        wait_for_lease(&lease, reopen.as_mut()).await;
+
+        // `reopen` is not polled here, so it could not let go of anything. The
+        // limit only ends a deadlock; other tests take the lock as well.
+        let opens = async {
+            tokio::try_join!(
+                VelvetDb::open(&other),
+                VelvetDb::open(&other),
+                VelvetDb::open(&other)
+            )
+        };
+        let opened = tokio::time::timeout(Duration::from_secs(60), opens).await;
+        let _others = opened.expect("another database was held up").unwrap();
+        assert_locked(&other, "opening it next to a closing database");
+        assert!(open_databases().await.contains(&path));
+
+        drop(lease);
+        let _reopened = reopen.await.unwrap();
+        assert_locked(&path, "reopening");
+    }
+
+    /// SQLite deletes the WAL before the lease ends. File systems like ext4
+    /// give its inode number to the next new file, which is not the WAL.
+    #[tokio::test]
+    async fn a_new_file_never_passes_for_a_deleted_wal() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TempDir::new("deleted-wal");
+        let path = dir.0.join("velvet.db");
+        let wal = crate::append_os_suffix(&path, "-wal");
+        let recorded = async || {
+            let open = open_databases().await;
+            let id = open.users(&path).next().unwrap().wal;
+            id.expect("no WAL on record")
+        };
+        let db = VelvetDb::open(&path).await.unwrap();
+        assert_eq!(Some(recorded().await), file_id(&wal));
+
+        // The lease outlives the files, and the next open shares it. That one
+        // has a new WAL, and the deleted one is let go.
+        let lease = db.lease.clone().unwrap();
+        drop(db);
+        assert!(!wal.exists());
+        let db = VelvetDb::open(&path).await.unwrap();
+        assert!(Arc::ptr_eq(&lease, db.lease.as_ref().unwrap()));
+        assert_eq!(Some(recorded().await), file_id(&wal));
+        drop(lease);
+
+        let lease = close_up_to_the_lease(db);
+        assert!(!wal.exists());
+        // Where numbers are never reused, only this shows that it is held.
+        let held = lease.wal.lock().unwrap().as_ref().unwrap().metadata();
+        let held = held.unwrap();
+        assert_eq!((held.dev(), held.ino()), recorded().await);
+        assert_eq!(held.nlink(), 0);
+        for n in 0..32 {
+            let new = dir.0.join(format!("new-{n}.db"));
+            std::fs::write(&new, b"").unwrap();
+            assert!(!open_databases().await.contains(&new), "file {n}");
+        }
+    }
+
+    /// A WAL that is in use stays so under any name, even though there is
+    /// nothing left where its own database expects it.
+    #[tokio::test]
+    async fn a_live_wal_is_not_shared_under_another_name() {
+        let dir = TempDir::new("renamed-wal");
+        let path = dir.0.join("velvet.db");
+        let other = dir.0.join("other.db");
+        drop(VelvetDb::open(&other).await.unwrap());
+        let _first = VelvetDb::open(&path).await.unwrap();
+        let wal = crate::append_os_suffix(&path, "-wal");
+        let moved = crate::append_os_suffix(&other, "-wal");
+        std::fs::rename(&wal, &moved).unwrap();
+        assert_eq!(open_databases().await.user_version(&other), None);
+        let err = VelvetDb::open(&other).await.err().unwrap().to_string();
+        assert!(err.contains("shares a file"), "{err}");
+        std::fs::rename(&moved, &wal).unwrap();
     }
 
     /// Reopening races with the end of every kind of connection: the shared

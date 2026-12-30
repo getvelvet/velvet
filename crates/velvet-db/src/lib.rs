@@ -528,8 +528,7 @@ impl VelvetDb {
         let supplied = path;
         let path = &stamp::resolve(supplied)?;
         stamp::refuse_stray_sidecars(supplied, path)?;
-        let mut open_databases = stamp::open_databases().await;
-        let shared = open_databases.get(path).await?;
+        let (mut open_databases, shared) = stamp::open_databases_for(path).await?;
         // Also when the lease is shared: the link can be newer than that.
         stamp::refuse_hard_links(path)?;
         let is_shared = shared.is_some();
@@ -605,9 +604,7 @@ impl VelvetDb {
                 }
             }
         }
-        if !is_shared {
-            open_databases.record_wal(&lease);
-        }
+        open_databases.record_wal(&lease);
         drop(open_databases);
         this.load_caches().await?;
         this.reconcile_works().await?;
