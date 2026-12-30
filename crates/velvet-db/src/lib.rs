@@ -28,6 +28,7 @@ pub mod radar;
 pub mod reception;
 mod releases;
 pub mod saved;
+pub mod speech;
 mod stamp;
 pub mod viewer;
 use viewer::ByViewer;
@@ -127,7 +128,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// going back to an older build stays possible.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x560B;
+const SCHEMA_EPOCH: i64 = 0x560C;
 const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 
 /// Number of pre-migration database snapshots (`<db>.pre-<epoch>`) retained
@@ -580,7 +581,7 @@ impl VelvetDb {
         if from_turso {
             // Dirty page 1 and checkpoint so header offset 96 updates from
             // Turso's `3047000` to bundled SQLite's version; subsequent
-            // restarts then leave the pristine pre-upgrade `.pre-560b` copy
+            // restarts then leave the pristine pre-upgrade `.pre-<epoch>` copy
             // untouched instead of overwriting it.
             let conn = this.lock_conn().await?;
             let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
@@ -1062,6 +1063,7 @@ impl VelvetDb {
         profiles::migrate(conn).await?;
         radar::migrate(conn).await?;
         reception::migrate(conn).await?;
+        speech::migrate(conn).await?;
         conn.execute_batch(plans::SCHEMA)
             .await
             .context("failed to migrate the plan schema")?;
@@ -9674,7 +9676,7 @@ mod tests {
         drop(check);
 
         // Simulate a current-epoch Turso-created header (version 3047000 at
-        // offset 96): first open takes a pre-560b snapshot and updates header
+        // offset 96): first open takes a pre-<epoch> snapshot and updates header
         // offset 96 via checkpoint; second restart leaves the original backup
         // bytes untouched.
         let mut raw = std::fs::read(&path).unwrap();
@@ -9686,7 +9688,7 @@ mod tests {
         drop(upgraded);
 
         let snap_path = dir.join(format!("velvet.db.pre-{SCHEMA_EPOCH:04x}"));
-        assert!(snap_path.is_file(), "expected Turso pre-560b snapshot");
+        assert!(snap_path.is_file(), "expected a pre-upgrade Turso snapshot");
         let original_snap = std::fs::read(&snap_path).unwrap();
         assert_eq!(original_snap, raw);
 
