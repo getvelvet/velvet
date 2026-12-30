@@ -29,7 +29,9 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.audio.AudioBecomingNoisyManager
 import androidx.media3.common.text.Cue
+import androidx.media3.common.util.Clock
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -58,6 +60,7 @@ import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
@@ -243,6 +246,9 @@ class VelvetPlaybackController(
         get() = connectionHold != null
 
     private var player: ExoPlayer? = null
+    private var noisyManager: AudioBecomingNoisyManager? = null
+    private var ignoreNoisyUntilMs = 0L
+    private var frameRateProbe: VideoFrameMetadataListener? = null
     private var trailerTitle = ""
     private var fallbackTitle = ""
     private var fallbackBadge = ""
@@ -447,11 +453,12 @@ class VelvetPlaybackController(
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-            if (isHoldingMediaForFallback) return
-            if (mode == Mode.MEDIA && mediaReady) {
+            if (!playWhenReady) ignoreNoisyUntilMs = 0L
+            if (mode == Mode.MEDIA) {
                 val posSec = ((player?.currentPosition ?: 0L) / 1000L).coerceAtLeast(0L)
-                Log.i(TAG, "Media playWhenReady=$playWhenReady reason=$reason at ${posSec}s")
+                Log.i(TAG, "Media playWhenReady=$playWhenReady reason=$reason ready=$mediaReady at ${posSec}s")
             }
+            if (isHoldingMediaForFallback) return
             listener.onPlaybackChanged()
         }
 
@@ -540,6 +547,8 @@ class VelvetPlaybackController(
             newPosition: Player.PositionInfo,
             reason: Int,
         ) {
+            // A seek or period boundary needn't produce a new input format.
+            if (frameRateProbe != null) startFrameRateProbe()
             if (mode == Mode.MEDIA && isExpectedItem() && videoVisible &&
                 (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
             ) {
@@ -655,12 +664,11 @@ class VelvetPlaybackController(
         ) {
             if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
             if (eventTime.mediaPeriodId != eventTime.currentMediaPeriodId) return
+            if (frameMediaId(eventTime) != expectedMediaId) return
             telemetry.onVideoFormat(format.sampleMimeType, format.width, format.height)
             val fps = format.frameRate.takeIf { it.isFinite() && it > 0f } ?: 0f
-            if (mediaFrameRate != fps) {
-                mediaFrameRate = fps
-                listener.onPlaybackChanged()
-            }
+            if (fps == 0f) startFrameRateProbe() else stopFrameRateProbe()
+            publishFrameRate(fps)
         }
 
         override fun onAudioInputFormatChanged(
@@ -1092,6 +1100,20 @@ class VelvetPlaybackController(
         subtitles.setVideoFill(fill)
     }
 
+    /** Called just before an actual window mode change, including restoring the UI mode. */
+    fun onDisplayModeSwitchRequested() {
+        if (isMeantToPlay) ignoreNoisyUntilMs = SystemClock.elapsedRealtime() + 5_000L
+    }
+
+    private fun onAudioBecomingNoisy() {
+        if (SystemClock.elapsedRealtime() < ignoreNoisyUntilMs) {
+            Log.i(TAG, "Ignoring noisy audio route during display mode switch")
+            return
+        }
+        Log.i(TAG, "Pausing for noisy audio route")
+        if (mode == Mode.MEDIA) pause() else player?.pause()
+    }
+
     fun play() {
         if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         if (isHoldingForRecovery) {
@@ -1102,6 +1124,7 @@ class VelvetPlaybackController(
     }
 
     fun pause() {
+        ignoreNoisyUntilMs = 0L
         if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         if (isHoldingForRecovery) {
             setRecoveryPlayWhenReady(false)
@@ -1111,6 +1134,7 @@ class VelvetPlaybackController(
     }
 
     fun toggle() {
+        ignoreNoisyUntilMs = 0L
         if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         if (isHoldingForRecovery) {
             setRecoveryPlayWhenReady(!recoveryPlayWhenReady())
@@ -1359,6 +1383,8 @@ class VelvetPlaybackController(
 
     /** Frees decoders and buffers. The next play call builds a new player. */
     fun release() {
+        noisyManager?.setEnabled(false)
+        noisyManager = null
         clearTimedCaptions()
         stop()
         cueBridge?.dispose()
@@ -1578,6 +1604,46 @@ class VelvetPlaybackController(
         listener.onPlaybackChanged()
     }
 
+    private fun publishFrameRate(fps: Float) {
+        if (mediaFrameRate == fps) return
+        mediaFrameRate = fps
+        listener.onPlaybackChanged()
+    }
+
+    private fun startFrameRateProbe() {
+        val p = player ?: return
+        // Only the playback thread touches the estimator. Replacing the listener invalidates
+        // a result already queued on the main looper before a seek, format change or close.
+        val probe = object : VideoFrameMetadataListener {
+            private val estimator = PresentationFrameRate()
+
+            override fun onVideoFrameAboutToBeRendered(
+                presentationTimeUs: Long,
+                releaseTimeNs: Long,
+                format: Format,
+                mediaFormat: android.media.MediaFormat?,
+            ) {
+                val fps = estimator.sample(presentationTimeUs) ?: return
+                mainHandler.post {
+                    if (frameRateProbe === this && isExpectedItem()) publishFrameRate(fps)
+                }
+            }
+        }
+        frameRateProbe = probe
+        p.setVideoFrameMetadataListener(probe)
+    }
+
+    private fun stopFrameRateProbe() {
+        frameRateProbe?.let { player?.clearVideoFrameMetadataListener(it) }
+        frameRateProbe = null
+    }
+
+    private fun resetCadence() {
+        ignoreNoisyUntilMs = 0L
+        stopFrameRateProbe()
+        mediaFrameRate = 0f
+    }
+
     /** Per-item track, subtitle and frame state, shared by [prepare] and [adoptNext]. */
     private fun resetItemTracking(url: String, mimeType: String?, isTrailer: Boolean) {
         clearTimedCaptions()
@@ -1593,7 +1659,7 @@ class VelvetPlaybackController(
         trackOverrideWrites = 0
         videoUnsupportedReportedForItem = false
         videoVisible = false
-        mediaFrameRate = 0f
+        resetCadence()
         tracksLoaded = false
         manualAudioOverride = false
         manualAudioSignature = null
@@ -2596,9 +2662,14 @@ class VelvetPlaybackController(
             .setTrackSelector(selector)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
-            .setHandleAudioBecomingNoisy(true)
+            .setHandleAudioBecomingNoisy(false)
             .build()
             .also {
+                // Own Media3's receiver so HDMI renegotiation never pauses the decoder.
+                // Audio focus and lifecycle pauses remain independent.
+                noisyManager = AudioBecomingNoisyManager(
+                    context, it.playbackLooper, it.applicationLooper, ::onAudioBecomingNoisy, Clock.DEFAULT,
+                ).apply { setEnabled(true) }
                 // Velvet owns display-mode requests. Media3's automatic surface vote on API
                 // 30+ would let previews and opt-out playback influence the refresh rate.
                 it.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
@@ -2641,7 +2712,7 @@ class VelvetPlaybackController(
         expectedMediaId = null
         originalSubtitleTiming = false
         videoVisible = false
-        mediaFrameRate = 0f
+        resetCadence()
         tracksLoaded = false
         currentMediaUrl = null
         currentMediaMimeType = null

@@ -1531,6 +1531,7 @@ class MainActivity :
             if (target.id != active.modeId || originalDisplayModeId != null) {
                 if (target.id != attrs.preferredDisplayModeId) {
                     if (originalDisplayModeId == null) originalDisplayModeId = attrs.preferredDisplayModeId
+                    playback.onDisplayModeSwitchRequested()
                     attrs.preferredDisplayModeId = target.id
                     window.attributes = attrs
                 }
@@ -1545,6 +1546,7 @@ class MainActivity :
         originalDisplayModeId = null
         val attrs = window.attributes
         if (attrs.preferredDisplayModeId == previous) return
+        playback.onDisplayModeSwitchRequested()
         attrs.preferredDisplayModeId = previous
         window.attributes = attrs
     }
