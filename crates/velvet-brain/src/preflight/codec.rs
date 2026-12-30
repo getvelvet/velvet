@@ -316,6 +316,77 @@ fn hevc_nal(nal: &[u8], cfg: &mut VideoConfig, sps_seen: &mut bool) {
     }
 }
 
+/// HEVC SPS fields required to synthesize an `HEVCDecoderConfigurationRecord` (`hvcC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HevcSpsHvccFields {
+    pub ptl: [u8; 12],
+    pub max_sub_layers_minus1: u8,
+    pub temporal_id_nesting: bool,
+    pub chroma_format_idc: u8,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+}
+
+/// Parse the base-layer (`nuh_layer_id == 0`) HEVC SPS fields needed to build an `hvcC`
+/// decoder configuration record (2-byte NAL header included, emulation prevention bytes
+/// still in place). Returns `None` on truncated, malformed, or multi-layer SPS NAL units.
+pub fn parse_hevc_sps_hvcc_fields(nal: &[u8]) -> Option<HevcSpsHvccFields> {
+    if nal.len() < 15 {
+        return None;
+    }
+    let nal_type = (nal[0] >> 1) & 0x3F;
+    let layer_id = ((nal[0] & 1) << 5) | (nal[1] >> 3);
+    if nal_type != 33 || layer_id != 0 {
+        return None;
+    }
+    let mut r = Bits::rbsp(&nal[2..]);
+    r.skip(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = r.u(3)? as u8;
+    if max_sub_layers_minus1 > 6 {
+        return None; // H.265 §7.4.3.2.1: 0..=6
+    }
+    let temporal_id_nesting = r.flag()?;
+    let mut ptl = [0u8; 12];
+    for byte in &mut ptl {
+        *byte = r.u8()?;
+    }
+    hevc_sub_layer_ptl(&mut r, usize::from(max_sub_layers_minus1))?;
+    if r.ue()? > 15 {
+        return None; // sps_seq_parameter_set_id
+    }
+    let chroma_format_idc = r.ue()?;
+    if chroma_format_idc > 3 {
+        return None;
+    }
+    if chroma_format_idc == 3 {
+        r.skip(1)?; // separate_colour_plane_flag
+    }
+    r.ue()?; // pic_width_in_luma_samples
+    r.ue()?; // pic_height_in_luma_samples
+    if r.flag()? {
+        // conformance_window_flag
+        for _ in 0..4 {
+            r.ue()?;
+        }
+    }
+    let bit_depth_luma_minus8 = r.ue()?;
+    if bit_depth_luma_minus8 > 7 {
+        return None;
+    }
+    let bit_depth_chroma_minus8 = r.ue()?;
+    if bit_depth_chroma_minus8 > 7 {
+        return None;
+    }
+    Some(HevcSpsHvccFields {
+        ptl,
+        max_sub_layers_minus1,
+        temporal_id_nesting,
+        chroma_format_idc: chroma_format_idc as u8,
+        bit_depth_luma_minus8: bit_depth_luma_minus8 as u8,
+        bit_depth_chroma_minus8: bit_depth_chroma_minus8 as u8,
+    })
+}
+
 /// Parse an H.265 SPS NAL unit (2-byte NAL header included, emulation prevention bytes
 /// still in place) through the VUI colour description. Truncated or out-of-range input
 /// returns the fields decoded before the problem.
@@ -432,7 +503,15 @@ fn hevc_profile_tier_level(r: &mut Bits<'_>, max_sub_layers_minus1: usize) -> Op
     // profile_space(2) tier(1) profile_idc(5) compatibility(32) progressive, interlaced,
     // non-packed, frame-only (4) + 43 constraint bits + 1 = 88, then level_idc(8).
     r.skip(96)?;
-    let mut present = [(false, false); 8];
+    hevc_sub_layer_ptl(r, max_sub_layers_minus1)
+}
+
+/// Sub-layer flags and optional profile/level payloads following the 96-bit general PTL.
+fn hevc_sub_layer_ptl(r: &mut Bits<'_>, max_sub_layers_minus1: usize) -> Option<()> {
+    if max_sub_layers_minus1 > 6 {
+        return None;
+    }
+    let mut present = [(false, false); 6];
     for slot in present.iter_mut().take(max_sub_layers_minus1) {
         *slot = (r.flag()?, r.flag()?);
     }

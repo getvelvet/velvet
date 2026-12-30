@@ -31,6 +31,7 @@
 mod addon_tests;
 pub(crate) mod direct_subs;
 pub mod hls;
+pub(crate) mod hvcc;
 pub mod lanes;
 pub mod proxy;
 pub(crate) mod routes;
@@ -932,6 +933,9 @@ pub struct Session {
     loopback_seq: tokio::sync::watch::Sender<u64>,
     /// Ensures deferred embedded subtitle prewarm fires at most once after first media delivery.
     pub(crate) sub_prewarmed: AtomicBool,
+    /// Rebuilt `hvcC` box cached once extracted from a video fragment, so subsequent seeks
+    /// and HLS/stream handoffs repair empty `hvcC` init segments immediately.
+    cached_hvcc: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -979,6 +983,21 @@ impl Session {
 
     pub fn segments(&self) -> Option<&[hls::Segment]> {
         self.segments.as_deref()
+    }
+
+    pub(crate) fn cached_hvcc_slot(&self) -> Arc<Mutex<Option<Vec<u8>>>> {
+        self.cached_hvcc.clone()
+    }
+
+    pub(crate) fn cached_hvcc_bytes(&self) -> Option<Vec<u8>> {
+        self.cached_hvcc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn store_cached_hvcc(&self, hvcc_box: Vec<u8>) {
+        *self.cached_hvcc.lock().unwrap_or_else(|e| e.into_inner()) = Some(hvcc_box);
     }
 
     pub fn offset_secs(&self) -> f64 {
@@ -2551,6 +2570,7 @@ impl WatchService {
             read_cache,
             loopback_seq: tokio::sync::watch::channel(0).0,
             sub_prewarmed: AtomicBool::new(false),
+            cached_hvcc: Arc::new(Mutex::new(None)),
         });
         self.speech.begin(&session.playback_id);
         if session.meta.audience.viewer_id().is_none() {
@@ -3565,6 +3585,7 @@ impl WatchService {
             start_key,
             child,
             stdout,
+            session.cached_hvcc_slot(),
             move |paced| pace_session.set_paced(paced),
             self.shutdown_rx(),
             session.cancel_rx(),
@@ -3933,6 +3954,83 @@ fn scratch_stats(dir: &Path) -> Option<(usize, u64)> {
 
 fn highest_segment(dir: &Path) -> Option<usize> {
     scratch_stats(dir).map(|(h, _)| h)
+}
+
+fn segment_numbers_asc(dir: &Path) -> std::io::Result<Vec<usize>> {
+    let mut nums: Vec<usize> = std::fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|s| s.strip_suffix(".m4s"))
+                .and_then(|s| s.parse::<usize>().ok())
+        })
+        .collect();
+    nums.sort_unstable();
+    Ok(nums)
+}
+
+/// Read an HLS `init.mp4` scratch file, repairing an empty HEVC `hvcC` from the session's
+/// cached record or the first finished `.m4s` segment in the same generation directory.
+/// Valid `hvcC` (and non-HEVC) init segments are returned byte-for-byte unchanged.
+/// Returns `Err` if the generation directory or segment disappears mid-read (e.g. concurrent
+/// seek) or if no finished segment exists to repair an empty `hvcC`, so HTTP 200 is never
+/// served with unusable empty-`hvcC` bytes on a vanished or incomplete generation.
+pub(crate) async fn read_init_segment(
+    session: &Session,
+    path: PathBuf,
+) -> std::io::Result<Vec<u8>> {
+    let init = read_scratch(path.clone()).await?;
+    if !hvcc::hevc_config_is_empty(&init) {
+        return Ok(init);
+    }
+    if let Some(cached) = session.cached_hvcc_bytes()
+        && let Some(repaired) = hvcc::splice_hvcc_box(&init, &cached)
+    {
+        return Ok(repaired);
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing generation dir"))?
+        .to_path_buf();
+    let dir_for_scan = dir.clone();
+    let seg_nums = tokio::task::spawn_blocking(move || segment_numbers_asc(&dir_for_scan))
+        .await
+        .map_err(std::io::Error::other)??;
+    if seg_nums.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no media segment available to repair empty hvcC",
+        ));
+    }
+    let mut read_any = false;
+    for n in seg_nums.into_iter().take(4) {
+        let seg_path = dir.join(format!("{n}.m4s"));
+        let seg = match read_scratch(seg_path).await {
+            Ok(seg) => {
+                read_any = true;
+                seg
+            }
+            Err(_) if !dir.exists() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "generation removed during hvcC repair",
+                ));
+            }
+            Err(_) => continue,
+        };
+        if let Some((repaired, hvcc_box)) = hvcc::repair_empty_hevc_init(&init, &seg) {
+            session.store_cached_hvcc(hvcc_box);
+            return Ok(repaired);
+        }
+    }
+    if !read_any {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "failed to read media segment for hvcC repair",
+        ));
+    }
+    Ok(init)
 }
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
