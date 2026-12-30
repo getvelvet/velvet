@@ -12,8 +12,8 @@ use velvet_db::local::{
 };
 
 use super::{
-    InventoryChanges, LocalLibraryConfig, LocalLibraryKind, MATCH_STATE_MANUAL, RootIssue, fs_safe,
-    matcher, nfo, probe, tmdb_lookup,
+    InventoryChanges, LocalLibraryConfig, LocalLibraryKind, MATCH_STATE_MANUAL, RootIssue, fadvise,
+    fs_safe, matcher, nfo, probe, tmdb_lookup,
 };
 use crate::BrainState;
 use crate::preflight::{ProbeReport, facts_row};
@@ -458,7 +458,9 @@ impl Walk<'_> {
                 return Ok(None);
             }
             let file = fs_safe::read_regular(pin)?;
-            let report = probe::probe(&file, rev.size_bytes as u64)?;
+            let report = probe::probe(&file, rev.size_bytes as u64);
+            fadvise::drop_scanned(&file, rev);
+            let report = report?;
             if fs_safe::stat(&file)?.revision() != rev {
                 return Err(io::Error::other("file changed during library scan"));
             }

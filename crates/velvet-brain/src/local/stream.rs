@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as RoutePath, Query, RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -18,7 +19,9 @@ use serde_json::{Value, json};
 use velvet_db::local::{FileRevision, LocalFile, LocalSidecar};
 use velvet_proto::ExternalSubtitle;
 
-use super::{LibraryLease, LocalLibraryConfig, filename, fs_safe, preflight, probe, valid_id};
+use super::{
+    LibraryLease, LocalLibraryConfig, fadvise, filename, fs_safe, preflight, probe, valid_id,
+};
 use crate::BrainState;
 use crate::preflight::{ProbeReport, sniff};
 use crate::watch::proxy::{self, ByteRange, RelayCtx};
@@ -26,7 +29,7 @@ use crate::watch::proxy::{self, ByteRange, RelayCtx};
 pub(crate) const TICKET_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const PAYLOAD: usize = 8 + 8 + 4 * 8 + 32 + 16;
 const VIDEO_SCOPE: [u8; 32] = [0; 32];
-const CHUNK: u64 = 256 * 1024;
+const CHUNK: u64 = 1024 * 1024;
 
 /// A server-owned origin. Neither host paths nor an HTTP URL supplied by the
 /// client can create one. The root and file revisions travel with a session.
@@ -658,6 +661,111 @@ async fn load_sidecar(
     .unwrap_or(Err(StatusCode::GONE))
 }
 
+/// Each response owns its file cursor. Only read on demand: a paused body
+/// must check the revision again before it can give Hyper any more bytes.
+struct Reader {
+    file: Arc<File>,
+    residency: fadvise::Residency,
+    revision: FileRevision,
+    lease: Arc<LibraryLease>,
+    at: u64,
+    end: u64,
+    buffers: [Bytes; 2],
+}
+
+impl Reader {
+    fn check(&self) -> io::Result<()> {
+        if self.lease.is_revoked() {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "local library lease revoked",
+            ));
+        }
+        if fs_safe::stat(&self.file)?.revision() != self.revision {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "local file revision changed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read(mut self) -> io::Result<(Self, Bytes)> {
+        let count = (self.end - self.at).min(CHUNK) as usize;
+        // Hyper may retain a slice, or a consumer may collect the whole
+        // body. Never wait for it or overwrite a buffer it still owns.
+        let slot = self.buffers.iter().position(Bytes::is_unique);
+        let mut buf = match slot {
+            Some(i) => Vec::from(std::mem::take(&mut self.buffers[i])),
+            None => vec![0; count],
+        };
+        buf.truncate(count);
+        self.check()?;
+        self.file.as_ref().read_exact(&mut buf)?;
+        self.check()?;
+        self.at += count as u64;
+        self.residency.advance(self.at);
+        let bytes = Bytes::from(buf);
+        // Prefer an unused slot. If both are still held, release our
+        // first reference and let its consumer own the allocation.
+        let i = slot
+            .or_else(|| self.buffers.iter().position(Bytes::is_empty))
+            .unwrap_or(0);
+        self.buffers[i] = bytes.clone();
+        Ok((self, bytes))
+    }
+}
+
+struct ReadJob {
+    reader: Reader,
+    reply: tokio::sync::oneshot::Sender<io::Result<(Reader, Bytes)>>,
+}
+
+/// Reuse a blocking worker while the client keeps asking for bytes.
+/// The reader moves with the single outstanding request. An idle worker
+/// holds no file or buffer, and exits on body drop or a pause.
+#[derive(Default)]
+struct Worker(Option<SyncSender<ReadJob>>);
+
+impl Worker {
+    async fn read(&mut self, reader: Reader) -> io::Result<(Reader, Bytes)> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let job = ReadJob { reader, reply };
+        let pending = match &self.0 {
+            // A rendezvous cannot strand a job behind a timed-out reader.
+            Some(tx) => tx.try_send(job).err().map(|err| match err {
+                TrySendError::Full(job) | TrySendError::Disconnected(job) => job,
+            }),
+            None => Some(job),
+        };
+        if let Some(mut job) = pending {
+            // Never tie up the blocking pool with slow clients. Beyond
+            // this limit each job simply exits after its own read.
+            static KEEP_ALIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+            let next = KEEP_ALIVE.try_acquire().ok().map(|permit| {
+                let (tx, rx) = mpsc::sync_channel(0);
+                self.0 = Some(tx);
+                (permit, rx)
+            });
+            tokio::task::spawn_blocking(move || {
+                loop {
+                    if job.reply.is_closed() || job.reply.send(job.reader.read()).is_err() {
+                        break;
+                    }
+                    let Some((_, rx)) = &next else { break };
+                    let Ok(request) = rx.recv_timeout(Duration::from_millis(500)) else {
+                        break;
+                    };
+                    job = request;
+                }
+            });
+        }
+        result
+            .await
+            .map_err(|_| io::Error::other("local read failed"))?
+    }
+}
+
 pub(crate) async fn relay(
     source: Arc<LocalSource>,
     range: ByteRange,
@@ -676,6 +784,8 @@ pub(crate) async fn relay(
     if start >= end {
         return proxy::unsatisfiable(Some(size));
     }
+    // The subtitle sampler asks for single chunks, players for what follows.
+    let sample = ctx.as_ref().is_some_and(|ctx| ctx.supervised_reader) && end - start <= CHUNK;
     let control = ctx.map(|ctx| (ctx.shutdown, ctx.session_cancel, ctx.lease_hold));
     if control
         .as_ref()
@@ -685,18 +795,23 @@ pub(crate) async fn relay(
     }
     let lease = source.lease.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        let file = source.open()?;
-        let head = probe::read_at(&file, 0, 384).map_err(|_| StatusCode::GONE)?;
+        let mut file = source.open()?;
+        let signature = probe::read_at(&file, 0, 384).map_err(|_| StatusCode::GONE)?;
         if fs_safe::stat(&file).map(|s| s.revision()).ok() != Some(revision) {
             return Err(StatusCode::CONFLICT);
         }
-        let mime = match sniff(&head) {
+        let mime = match sniff(&signature) {
             crate::preflight::model::Container::Mkv => "video/x-matroska",
             crate::preflight::model::Container::Mp4 => "video/mp4",
             crate::preflight::model::Container::Avi => "video/x-msvideo",
             crate::preflight::model::Container::Ts => "video/mp2t",
             _ => return Err(StatusCode::GONE),
         };
+        if !head {
+            // Windows seek_read advances the cursor during sniffing.
+            file.seek(SeekFrom::Start(start))
+                .map_err(|_| StatusCode::GONE)?;
+        }
         Ok((file, mime))
     })
     .await;
@@ -709,70 +824,52 @@ pub(crate) async fn relay(
         Body::empty()
     } else {
         let lease_rx = lease.subscribe();
-        let chunks = futures::stream::unfold(
-            (Arc::new(file), start, on_bytes, control, lease, lease_rx),
-            move |(file, at, on_bytes, mut control, lease, mut lease_rx)| async move {
-                if at == end || lease.is_revoked() || *lease_rx.borrow() {
-                    return None;
-                }
-                let reader = file.clone();
-                let lease_for_read = lease.clone();
-                let count = (end - at).min(CHUNK) as usize;
-                let read = tokio::task::spawn_blocking(move || {
-                    if lease_for_read.is_revoked() {
-                        return Err(io::Error::new(
-                            ErrorKind::BrokenPipe,
-                            "local library lease revoked",
-                        ));
+        let file = Arc::new(file);
+        let reader = Reader {
+            residency: fadvise::Residency::new(&file, revision, &lease, start, sample),
+            file,
+            revision,
+            lease: lease.clone(),
+            at: start,
+            end,
+            buffers: Default::default(),
+        };
+        let chunks = futures::stream::try_unfold(
+            (reader, Worker::default(), on_bytes, control, lease_rx),
+            move |(reader, mut worker, on_bytes, mut control, mut lease_rx)| {
+                let lease = lease.clone();
+                async move {
+                    if reader.at == end || lease.is_revoked() || *lease_rx.borrow() {
+                        return Ok::<_, io::Error>(None);
                     }
-                    if fs_safe::stat(&reader)?.revision() != revision {
-                        return Err(io::Error::new(
-                            ErrorKind::InvalidData,
-                            "local file revision changed",
-                        ));
+                    let cancelled = async {
+                        let Some((shutdown, cancel, _)) = &mut control else {
+                            return std::future::pending::<()>().await;
+                        };
+                        if !*shutdown.borrow() && !*cancel.borrow() {
+                            tokio::select! {
+                                _ = shutdown.changed() => {},
+                                _ = cancel.changed() => {},
+                            }
+                        }
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = lease_rx.changed() => return Ok(None),
+                        _ = cancelled => return Ok(None),
+                        result = worker.read(reader) => result,
+                    };
+                    if lease.is_revoked()
+                        || control.as_ref().is_some_and(|(shutdown, cancel, _)| {
+                            *shutdown.borrow() || *cancel.borrow()
+                        })
+                    {
+                        return Ok(None);
                     }
-                    let bytes = probe::read_at(&reader, at, count)?;
-                    if lease_for_read.is_revoked() {
-                        return Err(io::Error::new(
-                            ErrorKind::BrokenPipe,
-                            "local library lease revoked",
-                        ));
-                    }
-                    if fs_safe::stat(&reader)?.revision() != revision {
-                        return Err(io::Error::new(
-                            ErrorKind::InvalidData,
-                            "local file revision changed",
-                        ));
-                    }
-                    Ok(bytes)
-                });
-                let result = if let Some((shutdown, cancel, _)) = &mut control {
-                    if *shutdown.borrow() || *cancel.borrow() || lease.is_revoked() {
-                        return None;
-                    }
-                    tokio::select! {
-                        _ = shutdown.changed() => return None,
-                        _ = cancel.changed() => return None,
-                        _ = lease_rx.changed() => return None,
-                        result = read => result,
-                    }
-                } else {
-                    tokio::select! {
-                        _ = lease_rx.changed() => return None,
-                        result = read => result,
-                    }
-                };
-                if lease.is_revoked() {
-                    return None;
-                }
-                let result = result.unwrap_or_else(|_| Err(io::Error::other("local read failed")));
-                let next = if let Ok(bytes) = &result {
+                    let (reader, bytes) = result?;
                     on_bytes(bytes.len() as u64);
-                    at + bytes.len() as u64
-                } else {
-                    end
-                };
-                Some((result, (file, next, on_bytes, control, lease, lease_rx)))
+                    Ok(Some((bytes, (reader, worker, on_bytes, control, lease_rx))))
+                }
             },
         );
         Body::from_stream(chunks)

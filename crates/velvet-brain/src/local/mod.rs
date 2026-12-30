@@ -4,6 +4,7 @@ mod changes;
 #[cfg(test)]
 pub(crate) use changes::tests as inventory_tests;
 pub(crate) mod config_edit;
+mod fadvise;
 #[cfg(unix)]
 mod fs_safe;
 #[cfg(windows)]
@@ -348,7 +349,8 @@ impl LibraryLease {
 
     pub(crate) fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
-        let _ = self.cancel.send(true);
+        // Unlike `send`, this also reaches whoever subscribes from now on.
+        self.cancel.send_replace(true);
     }
 
     pub(crate) fn is_revoked(&self) -> bool {

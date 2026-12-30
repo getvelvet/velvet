@@ -414,9 +414,12 @@ fn cue_times(
         .map(|(entry, mut events)| {
             events.sort_unstable_by_key(|e| (e.start_ms, e.cluster_pos, e.rel_pos, e.dur_ms));
             events.dedup();
+            // Plays keep their index for hours.
+            events.shrink_to_fit();
             let mut cues: Vec<(i64, Option<i64>)> =
                 events.iter().map(|e| (e.start_ms, e.dur_ms)).collect();
             cues.dedup_by_key(|(start, _)| *start);
+            cues.shrink_to_fit();
             let is_text = matches!(
                 entry.sub.codec,
                 SubCodec::Ass | SubCodec::Srt | SubCodec::Webvtt

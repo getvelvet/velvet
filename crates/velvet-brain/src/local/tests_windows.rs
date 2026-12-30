@@ -201,4 +201,18 @@ async fn windows_full_scan_stores_forward_slash_rel_paths_and_verifies_sentinel(
         sidecars[0].rel_path,
         "Movies/Dune (2021)/Dune.2021.2160p.en.srt"
     );
+
+    // Windows seek_read moves the file cursor when sniffing. The relay
+    // must reposition this same anchored handle before sequential reads.
+    let source = state
+        .local_source(Some(&files[0].file_id), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let range = crate::watch::proxy::ByteRange::From(3);
+    let response = super::stream::relay(source, range, false, None, |_| {}).await;
+    let bytes = axum::body::to_bytes(response.into_body(), mkv_bytes.len())
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], &mkv_bytes[3..]);
 }

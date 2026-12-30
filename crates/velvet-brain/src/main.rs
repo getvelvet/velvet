@@ -4,7 +4,31 @@ use anyhow::Result;
 use velvet_brain::{BrainState, http};
 use velvet_brain::{cli, config};
 
+/// Return freed memory to the system instead of keeping it for later.
+///
+/// By default glibc gives busy threads up to eight arenas per core, and once
+/// a large buffer has been freed it serves the next ones from those arenas.
+/// Artwork, probe and subtitle buffers come and go on the blocking pool, so
+/// each arena keeps the high-water mark of whatever ran there: a browse and
+/// four films left 45 MiB behind. Two arenas are plenty for the brain, and
+/// buffers of a MiB or more always go back at once.
+/// `scripts/bench-nas-memory.py` compares settings and other allocators.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn bound_heap() {
+    for (name, option, value) in [
+        ("MALLOC_ARENA_MAX", libc::M_ARENA_MAX, 2),
+        ("MALLOC_MMAP_THRESHOLD_", libc::M_MMAP_THRESHOLD, 1 << 20),
+    ] {
+        if std::env::var_os(name).is_none() && std::env::var_os("GLIBC_TUNABLES").is_none() {
+            // SAFETY: takes no pointers, and no other thread exists yet.
+            unsafe { libc::mallopt(option, value) };
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    bound_heap();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let wants_json = args
         .iter()
