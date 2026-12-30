@@ -1008,6 +1008,61 @@ async fn local_controls_are_authenticated_while_byte_routes_require_the_capabili
 }
 
 #[tokio::test]
+async fn a_scan_ends_with_its_job_its_lease_or_its_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    let video = cfg.path.join("Local.mp4");
+    fs::write(&video, mp4::local_fixture()).unwrap();
+    let brain = state(&dir, cfg, false).await;
+    let file = brain.db.local_inventory().await.unwrap().pop().unwrap();
+    let source = async || {
+        let found = brain.local_source(Some(&file.file_id), None).await;
+        found.unwrap().unwrap()
+    };
+    // Every step after the first read happens in the middle of a scan.
+    let scan = async |source: Arc<super::stream::LocalSource>, then: Box<dyn FnOnce() + Send>| {
+        let (_job, cancelled) = tokio::sync::watch::channel(false);
+        let read = source.scan(cancelled, move |read| {
+            let first = read(4, 4).ok()?;
+            then();
+            Some((first, read(4, 4).ok()))
+        });
+        read.await
+    };
+    let ftyp = || b"ftyp".to_vec();
+    let whole = scan(source().await, Box::new(|| {})).await;
+    assert_eq!(whole, Some((ftyp(), Some(ftyp()))));
+
+    let (job, cancelled) = tokio::sync::watch::channel(false);
+    let held = source().await;
+    let read = held.scan(cancelled, move |read| {
+        job.send_replace(true);
+        read(4, 4).ok()
+    });
+    assert_eq!(read.await, None);
+
+    let was = fs::metadata(&video).unwrap().modified().unwrap();
+    let touch = {
+        let video = video.clone();
+        move |to| {
+            let file = fs::File::options().write(true).open(&video).unwrap();
+            file.set_modified(to).unwrap();
+        }
+    };
+    let (edit, later) = (touch.clone(), was + std::time::Duration::from_secs(1));
+    let after = scan(held.clone(), Box::new(move || edit(later))).await;
+    assert_eq!(after, Some((ftyp(), None)));
+    touch(was);
+
+    let lease = held.lease.clone();
+    let after = scan(held.clone(), Box::new(move || lease.revoke())).await;
+    assert_eq!(after, Some((ftyp(), None)));
+    assert_eq!(scan(held, Box::new(|| {})).await, None);
+}
+
+#[tokio::test]
 async fn empty_library_adopts_new_root_when_media_mounts() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&dir);

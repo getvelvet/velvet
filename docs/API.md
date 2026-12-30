@@ -1428,7 +1428,7 @@ the device the `sync_id` was issued to can read it. Replies are `Cache-Control: 
 
 | `state` | Meaning |
 | --- | --- |
-| `pending` | Not decided yet. The decoder or the play may be busy, so ask again, less often as time goes on. |
+| `pending` | Not decided yet. The play may have only just started, or the decoder may be busy, so ask again, less often as time goes on. |
 | `timed` | A correction is ready. Load the subtitle URL again with `variant`. |
 | `unchanged` | The published timing is already right. |
 | `unavailable` | Nothing could be trusted to correct it. Keep the published timing. |

@@ -979,6 +979,7 @@ async fn speech_clock_real_ffmpeg_mp4_tx3g_and_cueless_matroska() {
     use crate::watch::{SourceRecord, SubSource};
     let root = tempfile::tempdir().unwrap();
     let state = brain(root.path()).await;
+    state.watch.speech.never_hold();
     let mut starts: Vec<_> = dialogue(7941, 110)
         .into_iter()
         .map(|t| t - 28000)
@@ -1088,18 +1089,21 @@ async fn speech_clock_real_ffmpeg_mp4_tx3g_and_cueless_matroska() {
             probe.facts.duration_ms = Some(320000);
         }
         let spans = timing::cue_spans(&lines, SubFormat::Srt);
-        let windows = sample::sample(
+        let heard = sample::sample(
             &state,
             &src,
             &probe,
             0,
             &spans,
+            None,
             state.watch.speech.stop_signal(),
             state.watch.speech.slot().await,
             &sample::Reading::default(),
         )
-        .await
-        .expect("bounded samples");
+        .await;
+        let Some(sample::Verdict::Heard(windows)) = heard else {
+            panic!("bounded samples");
+        };
         let fitted = correlate::fit(&windows, 320000, &spans, true).expect("shifted speech");
         assert!(
             (fitted.model.offset_ms + 12800.).abs() <= 120.,
@@ -1322,6 +1326,239 @@ async fn speech_clock_real_ffmpeg_mp4_tx3g_and_cueless_matroska() {
     }
 }
 
+/// A remux as mkvmerge would lay it out: video, dialogue in the centre channel, `subs` indexed.
+#[cfg(target_os = "linux")]
+fn remux(dir: &std::path::Path, codec: &str, spoken: &[i64], subs: &[i64]) -> Vec<u8> {
+    let lines = dir.join("lines.srt");
+    std::fs::write(&lines, srt(subs)).unwrap();
+    let voice = dir.join("voice.raw");
+    let mut pcm = vec![0_i16; 600 * 8_000];
+    for &line in spoken {
+        for i in line * 8..(line + 1_700) * 8 {
+            pcm[i as usize] = (9_000. * (i as f64 * 0.44).sin()) as i16;
+        }
+    }
+    let pcm: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+    std::fs::write(&voice, pcm).unwrap();
+    let film = dir.join("film.mkv");
+    let status = std::process::Command::new("ffmpeg")
+        .env_clear()
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "color=size=64x64:rate=2:duration=600"])
+        .args(["-f", "s16le", "-ar", "8000", "-ac", "1", "-i"])
+        .arg(&voice)
+        .args(["-f", "lavfi", "-i"])
+        .arg("sine=frequency=220:sample_rate=48000:duration=600")
+        .arg("-i")
+        .arg(&lines)
+        .args([
+            "-filter_complex",
+            "[1:a]aresample=48000,aformat=s16:48000:mono[v];[2:a]aformat=s16:48000:mono[m];\
+             [v][m]amerge=inputs=2,pan=5.1|FC=c0|FL=0.5*c1|FR=0.5*c1[mix]",
+        ])
+        .args(["-map", "0:v", "-map", "[mix]", "-map", "3:s"])
+        .args(["-c:v", "mpeg4", "-g", "4", "-c:s", "srt"])
+        .args(["-strict", "-2", "-c:a", codec, "-threads", "1"])
+        .arg(&film)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::read(film).unwrap()
+}
+
+/// One play of a release in a new process over `root`: the lease of its embedded subtitle.
+#[cfg(target_os = "linux")]
+async fn release(root: &std::path::Path, url: &str, size: u64) -> (Arc<crate::BrainState>, String) {
+    let state = brain(root).await;
+    state.watch.speech.never_hold();
+    let mut src = crate::watch::SourceRecord::new(
+        "film.mkv".into(),
+        format!("{url}?token=fixture-secret"),
+        vec![],
+        Some("film.mkv".into()),
+        Some(size),
+        Some("ab".repeat(20)),
+        Some(3),
+        (None, None, None),
+    );
+    src.sync_lan = PEER;
+    state.watch.remember_source(src.clone());
+    let probe = crate::plans::probe_source(&state, &src).await.unwrap();
+    let index = probe.cue_index.clone().expect("cues");
+    let entry = crate::watch::SessionSubEntry {
+        id: 0,
+        label: "English".into(),
+        lang: Some("en".into()),
+        forced: false,
+        origin: velvet_proto::SubtitleOrigin::Embedded,
+        role: velvet_proto::SubtitleRole::Full,
+        detail: None,
+        progressive: true,
+        hash_match: false,
+        kind: crate::watch::SessionSubKind::Embedded {
+            track_slot: 0,
+            is_default: true,
+        },
+    };
+    let shown = serde_json::json!({"id": 0, "label": "", "vtt_url": "", "playlist_url": ""});
+    let mut out = [serde_json::from_value(shown).unwrap()];
+    let svc = &state.watch.speech;
+    svc.inventory(&src, None, PEER, Some(0), Some(&index), &[entry], &mut out);
+    let id = out[0].sync_id.clone().expect("a lease");
+    (state, id)
+}
+
+/// In place, one FFmpeg and a part of the soundtrack settle it. Off, one FFmpeg hears it all and
+/// says by how much. Either way nobody listens to that file again, whatever its URL is by then.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_decoder_settles_a_remux_for_good() {
+    let spoken: Vec<_> = dialogue(7, 300)
+        .into_iter()
+        .take_while(|&t| t < 590_000)
+        .collect();
+    let at = |ratio: f64, offset: f64| -> Vec<i64> {
+        let place = |&t: &i64| (t as f64 * ratio + offset).round() as i64;
+        spoken.iter().map(place).filter(|t| *t >= 0).collect()
+    };
+    let cases = [
+        ("eac3", at(1., 60.), None),
+        ("truehd", at(1., -4_000.), Some((1., 4_000.))),
+        ("aac", at(24. / 25., 0.), Some((25. / 24., 0.))),
+    ];
+    for (codec, subs, off) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let film = remux(root.path(), codec, &spoken, &subs);
+        let size = film.len() as u64;
+        let (url, server) = cdn(film, false).await;
+        let (state, id) = release(root.path(), &url, size).await;
+        let (probe, svc) = (server.hits.load(Ordering::SeqCst), &state.watch.speech);
+        svc.status(&state, &id, PEER).unwrap();
+        svc.ready(&id).await;
+        let said = svc.status(&state, &id, PEER).unwrap();
+        let read = server.hits.load(Ordering::SeqCst) - probe;
+        assert!(read > 0);
+        match off {
+            None => assert_eq!(said["state"], "unchanged", "{codec}: {said}"),
+            Some((ratio, offset)) => {
+                assert_eq!(said["state"], "timed", "{codec}: {said}");
+                let ms = said["offset_ms"].as_f64().unwrap();
+                let ppm = said["ratio_ppm"].as_f64().unwrap();
+                assert!((ms - offset).abs() <= 120., "{codec}: {said}");
+                assert!((ppm - (ratio - 1.) * 1e6).abs() < 100., "{codec}: {said}");
+            }
+        }
+        drop(state);
+
+        // Another process, and the debrid service has minted another URL.
+        let (state, id) = release(root.path(), &format!("{url}?again="), size).await;
+        let (before, svc) = (server.hits.load(Ordering::SeqCst), &state.watch.speech);
+        svc.hold_again();
+        svc.status(&state, &id, PEER).unwrap();
+        svc.ready(&id).await;
+        let again = svc.status(&state, &id, PEER).unwrap();
+        for key in ["state", "offset_ms", "ratio_ppm", "source"] {
+            assert_eq!(again[key], said[key], "{codec}");
+        }
+        assert_eq!(
+            server.hits.load(Ordering::SeqCst),
+            before,
+            "nothing was read"
+        );
+        drop(state);
+        for file in std::fs::read_dir(root.path().join("db")).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap_or_default();
+            let holds = |text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+            assert!(!holds("fixture-secret") && !holds(&"ab".repeat(20)));
+        }
+    }
+}
+
+/// A pipe that ends, at once or halfway, leaves the rest of the soundtrack to the loopback.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn windows_the_pipe_does_not_deliver_are_still_heard() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let spoken: Vec<_> = dialogue(7, 300)
+        .into_iter()
+        .take_while(|&t| t < 590_000)
+        .collect();
+    let film = remux(root.path(), "eac3", &spoken, &spoken);
+    let size = film.len() as u64;
+    let (url, _server) = cdn(film, false).await;
+    let (state, _) = release(root.path(), &url, size).await;
+    let src = state.watch.source("film.mkv").unwrap();
+    let probe = state.watch.probed("film.mkv").unwrap();
+    let svc = &state.watch.speech;
+    // Two whole windows of three channels, with everything around them.
+    let two = (25_000 * 2 + 5 * 300 + 1_000) * 48;
+    let (script, log) = (root.path().join("ffmpeg"), root.path().join("log"));
+    let body = format!(
+        "#!/bin/bash\necho run >> '{}'\n\
+         case \"$*\" in *pipe:0*) cat <&0 > /dev/null & head -c $(cat '{}') /dev/zero; exit;; esac\n\
+         exec head -c 1200000 /dev/zero\n",
+        log.display(),
+        root.path().join("piped").display()
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    state
+        .watch
+        .set_ffmpeg_for_test(crate::watch::supervisor::FfmpegInfo {
+            path: script,
+            version: String::new(),
+            supports_readrate_initial_burst: false,
+        });
+    for (piped, runs) in [(0, 7), (two, 5)] {
+        std::fs::write(root.path().join("piped"), piped.to_string()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let reading = sample::Reading::default();
+        let (stop, slot) = (svc.stop_signal(), svc.slot().await);
+        let heard = sample::sample(&state, &src, &probe, 0, &[], None, stop, slot, &reading);
+        let Some(sample::Verdict::Heard(windows)) = heard.await else {
+            panic!("gave up with {piped} bytes");
+        };
+        assert_eq!(windows.len(), 6);
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(log.lines().count(), runs, "{piped}");
+    }
+}
+
+/// Over seven minutes a rate that is 0.1% off never strays half a second. That is still not in
+/// sync, and nothing may say so for good.
+#[test]
+fn a_short_film_at_the_wrong_rate_is_not_proof() {
+    let duration = 440_000;
+    let spoken = dialogue(7, 109);
+    let place = |ratio: f64, t: i64| (t as f64 * ratio).round() as i64;
+    let cues = |ratio: f64| -> Vec<_> {
+        let line = |&t: &i64| (place(ratio, t), place(ratio, t + 1_300));
+        spoken.iter().map(line).collect()
+    };
+    let len = 25_000;
+    let (starts, _) = sample::plan(duration, 100 << 20, &cues(0.999)).unwrap();
+    let windows = heard(&spoken, 1_300, &starts);
+    assert_eq!(windows[0].frames.len() as i64 * vad::FRAME, len);
+    let proven = |ratio: f64| {
+        let mut proof = correlate::Proof::new(&cues(ratio), duration);
+        windows.iter().position(|w| proof.hear(w))
+    };
+    assert_eq!(proven(1.), Some(1));
+    assert_eq!(proven(0.999), None);
+
+    // Early at one end and late at the other, by less than a line each.
+    let spoken = dialogue(3, 96);
+    let cues: Vec<_> = spoken
+        .iter()
+        .map(|&t| (place(0.999, t) + 160, place(0.999, t + 600) + 160))
+        .collect();
+    let (starts, _) = sample::plan(400_000, 100 << 20, &cues).unwrap();
+    let mut proof = correlate::Proof::new(&cues, 400_000);
+    let windows = heard(&spoken, 600, &starts);
+    assert!(!windows.iter().any(|w| proof.hear(w)));
+}
+
 const HOUR: i64 = 3_600_000;
 
 /// What the decoder hears of a film whose lines start at `lines` and last `len` ms.
@@ -1402,6 +1639,7 @@ impl Film {
             cue_index: index.map(Arc::new),
         };
         state.watch.remember_probe("film", probe);
+        state.watch.speech.never_hold();
         let film = Self { root, state, src };
         film.publish(published);
         film
@@ -1804,6 +2042,35 @@ fn only_the_play_on_a_screen_or_one_given_back_to_it_may_be_sampled() {
     active(&["b", "den"]);
 }
 
+#[tokio::test]
+async fn a_play_that_has_just_started_is_left_alone() {
+    let speech = dialogue(83, 900);
+    let published: Vec<_> = speech.iter().map(|t| t + 12_800).collect();
+    let film = Film::unreadable(None, &published).await;
+    let svc = film.speech();
+    let id = film.lease(0);
+    // From here on, as a TV would find it.
+    svc.hold_again();
+    tokio::time::pause();
+    svc.begin_on("film", "tv", None);
+    assert_eq!(film.settle(&id).await["state"], "pending");
+    // That answer also said when to come back, so polling every second starts nothing.
+    for _ in 0..11 {
+        assert_eq!(film.poll(&id)["state"], "pending");
+        let ready = tokio::time::timeout(Duration::from_secs(1), svc.ready(&id));
+        assert!(ready.await.is_err(), "too early");
+        assert!(!svc.known(&film.src, 0), "not even in line for a decoder");
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    film.settle(&id).await;
+    assert!(svc.known(&film.src, 0), "its turn has come");
+
+    // What was heard before costs nothing, so it has nothing to wait for.
+    svc.seed_timeline(&film.src, 1, heard(&speech, 1_700, &SAMPLED));
+    svc.begin_on("film", "tv", None);
+    assert_eq!(film.settle(&film.lease(1)).await["state"], "timed");
+}
+
 /// Stop, and a switch to another soundtrack, both end a decoder that is already reading.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -2034,7 +2301,13 @@ async fn an_interrupted_reading_keeps_the_windows_it_finished() {
     let reading = sample::Reading::default();
     let attempt = async |cues: &[(i64, i64)]| {
         let (stop, slot) = (svc.stop_signal(), svc.slot().await);
-        sample::sample(state, &film.src, &probe, 0, cues, stop, slot, &reading).await
+        let heard = sample::sample(
+            state, &film.src, &probe, 0, cues, None, stop, slot, &reading,
+        );
+        match heard.await? {
+            sample::Verdict::Heard(windows) => Some(windows),
+            sample::Verdict::InSync => panic!("nobody asked for proof"),
+        }
     };
     let interrupt = async {
         while runs().len() < 3 {

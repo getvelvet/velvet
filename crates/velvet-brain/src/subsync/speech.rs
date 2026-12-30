@@ -2,7 +2,13 @@
 //! selected track can start a job. A bare file URL always remains original.
 use super::{
     Fifo, LEASE_IO_WINDOW, LEASE_TTL, LeasedSubtitle, Peer, SOURCE_AUDIO_VAD, SOURCE_MKV_CUES,
-    SubFormat, align::Model, canonical, correlate, lease_id, sample, timing, vad::Window, without,
+    SubFormat,
+    align::Model,
+    canonical, correlate, lease_id,
+    sample::{self, Verdict},
+    timing,
+    vad::Window,
+    without,
 };
 use crate::{
     BrainState,
@@ -26,7 +32,7 @@ use tokio::{
     sync::{Notify, OnceCell, Semaphore, watch},
     time::{Instant, timeout, timeout_at},
 };
-use velvet_db::PlayheadKey;
+use velvet_db::{PlayheadKey, speech::SpeechVerdict};
 use velvet_proto::{ExternalSubtitle, WatchSubtitle};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -54,6 +60,8 @@ struct Job {
     /// says which soundtrack it is on.
     order: AtomicU64,
     flight: Mutex<Flight>,
+    /// Only the soundtrack can settle this, so there is no point in asking before it may be read.
+    listens: AtomicBool,
     /// This attempt spent its time queueing, so running out of it says nothing about the file.
     waited: AtomicBool,
     #[cfg(test)]
@@ -78,6 +86,8 @@ struct Outcome {
 enum Fail {
     /// The decoder, the play or the network was busy. Ask again.
     Busy,
+    /// The picture has only just started, and comes first. Ask again then.
+    Held(Instant),
     /// This file or subtitle cannot be timed with confidence.
     Declined,
 }
@@ -92,6 +102,8 @@ enum Authority {
 }
 struct Standing {
     authority: Authority,
+    /// When it last started from nothing, with an empty buffer.
+    since: Instant,
     /// The TV it plays on. Plays in a browser have none.
     screen: Option<String>,
 }
@@ -102,6 +114,15 @@ struct Showing {
     /// Dropped before it started, with nothing known to have come back. It stays on record, so
     /// that only the play it replaced can return, and nothing older.
     dropped: bool,
+}
+impl Standing {
+    fn new(authority: Authority, screen: Option<&str>) -> Self {
+        Self {
+            authority,
+            since: Instant::now(),
+            screen: screen.map(str::to_owned),
+        }
+    }
 }
 #[derive(Default)]
 struct Plays {
@@ -132,9 +153,20 @@ impl Timeline {
 type Cache = Fifo<(String, usize), Arc<Timeline>>;
 
 /// One attempt, and how much of it may go to a decoder another play is using.
-const ATTEMPT: Duration = Duration::from_secs(18);
+const ATTEMPT: Duration = Duration::from_secs(35);
 const SLOT_WAIT: Duration = Duration::from_secs(6);
 const MAX_RETRY: Duration = Duration::from_secs(8);
+/// A play that has just started has the disk, the network and the CPU to itself for this long.
+const HOLD: Duration = Duration::from_secs(12);
+/// ...and for longer while its screen says it is still filling up, but not for ever.
+const LONGEST_HOLD: Duration = Duration::from_secs(45);
+const ASK_SCREEN_AGAIN: Duration = Duration::from_secs(2);
+/// Media ahead of the playhead that a player can live off while something else reads.
+const AHEAD_MS: u64 = 10_000;
+
+/// Part of every stored verdict's key. Raise it when listening gets better at its job, and
+/// everything is heard afresh.
+const LISTENER: u32 = 1;
 
 pub struct Service {
     jobs: Mutex<Fifo<String, Arc<Job>>>,
@@ -151,6 +183,8 @@ pub struct Service {
     /// Something a running decoder depends on changed: check again now.
     changed: Notify,
     starting: AtomicUsize,
+    #[cfg(test)]
+    unheld: AtomicBool,
 }
 impl Default for Service {
     fn default() -> Self {
@@ -166,6 +200,8 @@ impl Default for Service {
             stop: watch::channel(0).0,
             changed: Notify::new(),
             starting: AtomicUsize::new(0),
+            #[cfg(test)]
+            unheld: AtomicBool::new(false),
         }
     }
 }
@@ -184,9 +220,8 @@ impl Plays {
         if let Some(standing) = self.known.get_mut(&play.to_owned()) {
             standing.authority = authority;
         } else {
-            let screen = None;
-            let standing = Standing { authority, screen };
-            self.known.insert(play.to_owned(), standing, 256);
+            self.known
+                .insert(play.to_owned(), Standing::new(authority, None), 256);
         }
     }
     fn show(&mut self, screen: &str, play: &str, unit: Option<PlayheadKey>) {
@@ -222,6 +257,31 @@ fn identity(s: &SourceRecord) -> String {
         SourceOrigin::Addon { relay, .. } => format!("relay:{}", relay.id().to_hex()),
     };
     velvet_artwork::sha256_hex(key.as_bytes())
+}
+/// The same for a file's content, wherever it was found: what a verdict that outlives this
+/// process is filed under. `None` where nothing names the content for good, as a bare URL does
+/// not. Whatever goes in here only ever leaves as part of a digest.
+fn content(s: &SourceRecord, size: Option<u64>) -> Option<String> {
+    Some(match s.origin() {
+        SourceOrigin::Local(local) => {
+            // Not the device: Btrfs and Docker number those afresh at every mount.
+            let r = &local.file.revision;
+            format!("local:{}:{}:{}", r.ino, r.size_bytes, r.mtime_ns)
+        }
+        SourceOrigin::Adapter { source, .. } => format!(
+            "adapter:{}:{}:{}:{}",
+            source.adapter_id, source.variant_uid, source.revision, source.size_bytes
+        ),
+        SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => {
+            let hash = s.info_hash.as_deref().filter(|h| !h.is_empty())?;
+            format!(
+                "release:{}:{}:{}",
+                hash.to_ascii_lowercase(),
+                s.file_key?,
+                size?
+            )
+        }
+    })
 }
 pub fn eligible(source: &SourceRecord, peer: Peer, watch: bool) -> bool {
     peer.is_some()
@@ -264,6 +324,15 @@ impl Service {
     pub(super) async fn slot(&self) -> sample::Slot {
         Arc::new(self.slots.clone().acquire_owned().await.unwrap())
     }
+    /// As if every play had been running for a while.
+    #[cfg(test)]
+    pub(super) fn never_hold(&self) {
+        self.unheld.store(true, Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    pub(super) fn hold_again(&self) {
+        self.unheld.store(false, Ordering::SeqCst);
+    }
     /// A viewer is waiting on a remux, so nothing may be sampled.
     #[cfg(test)]
     pub(crate) fn held_back(&self) -> bool {
@@ -291,6 +360,11 @@ impl Service {
         let timeline = cache.get(&(identity(source), audio)).unwrap();
         timeline.reading.bytes_left()
     }
+    /// Whether anyone has tried to hear this soundtrack yet.
+    #[cfg(test)]
+    pub(super) fn known(&self, source: &SourceRecord, audio: usize) -> bool {
+        lock(&self.cache).get(&(identity(source), audio)).is_some()
+    }
     /// How many attempts are reading this soundtrack or waiting for the one that is.
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn attempts(&self, source: &SourceRecord, audio: usize) -> usize {
@@ -308,7 +382,11 @@ impl Service {
     }
     /// A play just started, or came back by the viewer's own hand: it may be sampled.
     pub fn begin(&self, play: &str) {
-        lock(&self.plays).set(play, Authority::Active);
+        let mut plays = lock(&self.plays);
+        plays.set(play, Authority::Active);
+        if let Some(standing) = plays.known.get_mut(&play.to_owned()) {
+            standing.since = Instant::now();
+        }
     }
     /// ...on this TV, so whatever else it was playing is over.
     pub fn begin_on(&self, play: &str, screen: &str, unit: Option<PlayheadKey>) {
@@ -325,10 +403,7 @@ impl Service {
                 other.authority = Authority::Superseded(play.to_owned());
             }
         }
-        let standing = Standing {
-            authority: Authority::Active,
-            screen: Some(screen.to_owned()),
-        };
+        let standing = Standing::new(Authority::Active, Some(screen));
         plays.known.insert(play.to_owned(), standing, 256);
         plays.show(screen, play, unit);
         drop(plays);
@@ -338,10 +413,7 @@ impl Service {
     pub fn registered(&self, play: &str, screen: Option<&str>) {
         let mut plays = lock(&self.plays);
         if plays.known.get(&play.to_owned()).is_none() {
-            let standing = Standing {
-                authority: Authority::Active,
-                screen: screen.map(str::to_owned),
-            };
+            let standing = Standing::new(Authority::Active, screen);
             plays.known.insert(play.to_owned(), standing, 256);
         }
     }
@@ -445,6 +517,16 @@ impl Service {
         standing.is_some_and(|s| s.authority == Authority::Active)
     }
 
+    /// How long this play has been running.
+    fn age(&self, play: &str) -> Option<Duration> {
+        #[cfg(test)]
+        if self.unheld.load(Ordering::SeqCst) {
+            return None;
+        }
+        let plays = lock(&self.plays);
+        Some(plays.known.get(&play.to_owned())?.since.elapsed())
+    }
+
     /// The soundtrack proved an embedded track wrong. Whatever was timed against it, here or
     /// by a legacy Cue-Clock lease, is decided again without it.
     fn reject(&self, state: &BrainState, source: &SourceRecord, origin: &str, track: u32) {
@@ -545,6 +627,7 @@ impl Service {
                 issued: Instant::now(),
                 order: order.into(),
                 flight: Mutex::default(),
+                listens: false.into(),
                 waited: false.into(),
                 #[cfg(test)]
                 ready: Notify::new(),
@@ -793,22 +876,35 @@ impl Job {
     }
     /// ...and is still being watched, so its soundtrack may be read and its answer used.
     fn live(&self, state: &BrainState) -> bool {
-        let playing = match &self.session {
-            Some(sid) => state
-                .watch
-                .session(sid)
-                .is_some_and(|s| state.watch.speech.authorized(&s.playback_id)),
-            None => state.watch.speech.authorized(&self.source.source_id),
-        };
-        playing && self.bound(state)
+        let play = self.playback_id(state);
+        play.is_some_and(|id| state.watch.speech.authorized(&id)) && self.bound(state)
+    }
+    fn playback_id(&self, state: &BrainState) -> Option<String> {
+        match &self.session {
+            Some(sid) => Some(state.watch.session(sid)?.playback_id.clone()),
+            None => Some(self.source.source_id.clone()),
+        }
+    }
+    /// What the TV last said of its player, where it says so.
+    fn buffer(&self, state: &BrainState) -> Option<velvet_proto::PlaybackBuffer> {
+        let device = self.source.owner_device.as_deref()?;
+        let sample = state.hub.playback_sample(device, &self.source.source_id)?;
+        sample.buffer
     }
     fn rebuffering(&self, state: &BrainState) -> bool {
-        self.source
-            .owner_device
-            .as_deref()
-            .and_then(|dev| state.hub.playback_sample(dev, &self.source.source_id))
-            .and_then(|s| s.buffer)
-            .is_some_and(|b| b.rebuffering)
+        self.buffer(state).is_some_and(|b| b.rebuffering)
+    }
+    /// When this may start reading, if the play still needs everything for itself.
+    fn held(&self, state: &BrainState) -> Option<Instant> {
+        let age = state.watch.speech.age(&self.playback_id(state)?)?;
+        if age < HOLD {
+            return Some(Instant::now() + (HOLD - age));
+        }
+        let filling = |b: velvet_proto::PlaybackBuffer| {
+            !b.started || b.loading && b.buffered_ms.is_some_and(|ms| ms < AHEAD_MS)
+        };
+        (age < LONGEST_HOLD && self.buffer(state).is_some_and(filling))
+            .then(|| Instant::now() + ASK_SCREEN_AGAIN)
     }
     /// Resolves once this job may no longer read the soundtrack.
     async fn halted(&self, state: &BrainState, audio: usize) {
@@ -844,13 +940,14 @@ impl Job {
             }
             Ok((out, _)) => Ok(Some(Arc::new(out))),
             Err(Fail::Declined) => Ok(None),
-            Err(Fail::Busy) if self.issued.elapsed() >= LEASE_IO_WINDOW => Ok(None),
-            Err(Fail::Busy) => Err(Fail::Busy),
+            Err(_) if self.issued.elapsed() >= LEASE_IO_WINDOW => Ok(None),
+            Err(fail) => Err(fail),
         };
         let mut flight = lock(&self.flight);
         flight.running = false;
         match done {
             Ok(result) => flight.result = Some(result),
+            Err(Fail::Held(until)) => flight.retry_at = Some(until),
             Err(_) => {
                 let wait = Duration::from_secs(1 << flight.attempts.min(4)).min(MAX_RETRY);
                 flight.attempts += 1;
@@ -885,19 +982,26 @@ impl Job {
         let (at, windows) = timeline.speech.get()?;
         (at.elapsed() < super::STREAM_TTL).then(|| windows.clone())
     }
+    /// Listen to the soundtrack, or remember it. With a `proof`, only until that holds: `None`
+    /// then says that `cues` are in sync.
     async fn timeline(
         &self,
         state: &BrainState,
         p: &ProbedSource,
         cues: &[(i64, i64)],
+        proof: Option<correlate::Proof>,
         began: Instant,
-    ) -> Result<Arc<Vec<Window>>, Fail> {
+    ) -> Result<Option<Arc<Vec<Window>>>, Fail> {
         let audio = self.soundtrack(p).ok_or(Fail::Declined)?;
         let svc = &state.watch.speech;
         let _ = self.against.set(audio);
         svc.hear(self, audio);
         if let Some(windows) = self.heard(svc, p) {
-            return Ok(windows);
+            return Ok(Some(windows));
+        }
+        if let Some(until) = self.held(state) {
+            self.listens.store(true, Ordering::SeqCst);
+            return Err(Fail::Held(until));
         }
         // One for every attempt at this soundtrack, whichever subtitle asks.
         let timeline = {
@@ -918,18 +1022,20 @@ impl Job {
         // Until the decoder is ours, time spent here is another job's.
         self.waited.store(true, Ordering::SeqCst);
         let entered = Instant::now();
+        // `Err(None)` is proof. It answers for these cues only, so the soundtrack stays open.
         let read = timeline.speech.get_or_try_init(|| async {
             // It may have been given up on while this one waited for its turn.
             if reading.given_up() {
-                return Err(Fail::Declined);
+                return Err(Some(Fail::Declined));
             }
             let halted = self.halted(state, audio);
             tokio::pin!(halted);
             let slot = tokio::select! {
                 biased;
-                _ = &mut halted => return Err(Fail::Busy),
-                slot = timeout(SLOT_WAIT, svc.slots.clone().acquire_owned()) => {
-                    Arc::new(slot.map_err(|_| Fail::Busy)?.map_err(|_| Fail::Busy)?)
+                _ = &mut halted => return Err(Some(Fail::Busy)),
+                slot = timeout(SLOT_WAIT, svc.slots.clone().acquire_owned()) => match slot {
+                    Ok(Ok(slot)) => Arc::new(slot),
+                    _ => return Err(Some(Fail::Busy)),
                 }
             };
             if entered.elapsed() < Duration::from_secs(1) {
@@ -937,24 +1043,29 @@ impl Job {
             }
             let stop = svc.stop.subscribe();
             if svc.starting.load(Ordering::SeqCst) != 0 {
-                return Err(Fail::Busy);
+                return Err(Some(Fail::Busy));
             }
             let preempted = stop.clone();
             let windows = tokio::select! {
                 biased;
                 // Dropping the decoder kills it. The slot stays taken until it is reaped.
-                _ = &mut halted => return Err(Fail::Busy),
-                w = sample::sample(state, &self.source, p, audio, cues, stop, slot, reading) => w,
+                _ = &mut halted => return Err(Some(Fail::Busy)),
+                w = sample::sample(
+                    state, &self.source, p, audio, cues, proof, stop, slot, reading,
+                ) => w,
             };
             match windows {
-                Some(w) => Ok((Instant::now(), Arc::new(w))),
-                None if preempted.has_changed().unwrap_or(true) => Err(Fail::Busy),
-                None => Err(Fail::Declined),
+                Some(Verdict::Heard(w)) => Ok((Instant::now(), Arc::new(w))),
+                Some(Verdict::InSync) => Err(None),
+                None if preempted.has_changed().unwrap_or(true) => Err(Some(Fail::Busy)),
+                None => Err(Some(Fail::Declined)),
             }
         });
         // Leave room to settle for what is already known.
         let read = match timeout_at(began + ATTEMPT - Duration::from_secs(1), read).await {
-            Ok(read) => read.map(|(_, windows)| windows.clone()),
+            Ok(Ok((_, windows))) => Ok(Some(windows.clone())),
+            Ok(Err(None)) => Ok(None),
+            Ok(Err(Some(fail))) => Err(fail),
             Err(_) if self.waited.load(Ordering::SeqCst) => Err(Fail::Busy),
             Err(_) => Err(Fail::Declined),
         };
@@ -966,6 +1077,55 @@ impl Job {
                 fail
             }
         })
+    }
+
+    /// What the verdict on this subtitle is kept under: the file's content, the soundtrack, and
+    /// `timing`, which stands for every time in the subtitle.
+    fn fingerprint(&self, p: &ProbedSource, timing: &str) -> Option<String> {
+        let f = &p.facts;
+        let audio = self.soundtrack(p)?;
+        let track = f
+            .audio_tracks
+            .iter()
+            .find(|a| a.stream_index == Some(audio))?;
+        let key = format!(
+            "speech:{LISTENER}|{}|{:?}|{audio}:{}:{:?}|{timing}",
+            content(&self.source, f.size_bytes.or(self.source.size_bytes))?,
+            f.duration_ms,
+            track.codec.as_str(),
+            track.channels,
+        );
+        Some(velvet_artwork::sha256_hex(key.as_bytes()))
+    }
+    async fn recall(&self, state: &BrainState, key: Option<&str>) -> Option<Option<Model>> {
+        let now = chrono::Utc::now().timestamp();
+        match state.db.speech_verdict(key?, now).await {
+            Ok(Some(SpeechVerdict::Timed { ratio, offset_ms })) => {
+                let model = Model { ratio, offset_ms };
+                // Nothing this could have come up with is any further off.
+                let sane =
+                    (ratio - 1.).abs() < 0.1 && offset_ms.abs() <= super::align::WINDOW_MS as f64;
+                sane.then_some(Some(model))
+            }
+            Ok(Some(SpeechVerdict::Refused)) => Some(None),
+            Ok(None) => None,
+            Err(err) => {
+                tracing::debug!(error = %err, "could not look up a speech verdict");
+                None
+            }
+        }
+    }
+    /// Only for an answer the soundtrack itself gave. Being too busy to listen is not one.
+    async fn keep(&self, state: &BrainState, key: Option<&str>, model: Option<Model>) {
+        let Some(key) = key else { return };
+        let verdict = match model {
+            Some(Model { ratio, offset_ms }) => SpeechVerdict::Timed { ratio, offset_ms },
+            None => SpeechVerdict::Refused,
+        };
+        let now = chrono::Utc::now().timestamp();
+        if let Err(err) = state.db.put_speech_verdict(key, verdict, now).await {
+            tracing::debug!(error = %err, "could not keep a speech verdict");
+        }
     }
 
     /// The outcome, and the embedded tracks it refused to use as a clock.
@@ -981,12 +1141,24 @@ impl Job {
         if !self.live(state) {
             return Err(Fail::Busy);
         }
+        // What is known already may settle this at once. Finding out what is not has to wait.
+        let probed = match self.source.origin() {
+            SourceOrigin::Addon { relay, addons } => addons.is_probed(relay),
+            _ => state.watch.probed(&self.source.source_id).is_some(),
+        };
+        if (self.listens.load(Ordering::SeqCst) || !probed)
+            && let Some(until) = self.held(state)
+        {
+            return Err(Fail::Held(until));
+        }
         // Bound provider I/O and CPU work separately from the single decoder.
         let svc = &state.watch.speech;
         let _worker = svc.workers.try_acquire().map_err(|_| Fail::Busy)?;
         let mut p = crate::plans::probe_source(state, &self.source)
             .await
             .ok_or(NO)?;
+        // Before a duration is borrowed from the player, which may put it differently next time.
+        let known = p.clone();
         if p.facts.duration_ms.is_none() {
             // Live-muxed Matroska can omit both Duration and Cues.
             let secs = self
@@ -1017,22 +1189,42 @@ impl Job {
                 if spans.len() < super::align::MIN_CUES {
                     return Err(NO);
                 }
-                let windows = self.timeline(state, &p, &spans, began).await?;
-                let fit = tokio::task::spawn_blocking(move || {
-                    correlate::fit(&windows, duration, &spans, true)
-                })
-                .await
-                .ok()
-                .flatten()
-                .ok_or(NO)?;
+                let times: Vec<u8> = spans
+                    .iter()
+                    .flat_map(|(a, b)| [a.to_le_bytes(), b.to_le_bytes()].concat())
+                    .collect();
+                let timing = format!(
+                    "embedded:{}:{}",
+                    track.sub.track_idx,
+                    velvet_artwork::sha256_hex(&times)
+                );
+                let key = self.fingerprint(&known, &timing);
+                let model = match self.recall(state, key.as_deref()).await {
+                    Some(model) => model.ok_or(NO)?,
+                    None => {
+                        let proof = correlate::Proof::new(&spans, duration);
+                        let windows = self.timeline(state, &p, &spans, Some(proof), began).await?;
+                        let model = match windows {
+                            None => Some(Model::IDENTITY),
+                            Some(windows) => tokio::task::spawn_blocking(move || {
+                                correlate::fit(&windows, duration, &spans, true)
+                            })
+                            .await
+                            .map_err(|_| NO)?
+                            .map(|fit| fit.model),
+                        };
+                        self.keep(state, key.as_deref(), model).await;
+                        model.ok_or(NO)?
+                    }
+                };
                 if !self.live(state) {
                     return Err(Fail::Busy);
                 }
-                if fit.model != Model::IDENTITY {
+                if model != Model::IDENTITY {
                     svc.reject(state, &self.source, &self.origin, track.sub.track_idx);
                 }
                 let out = Outcome {
-                    model: fit.model,
+                    model,
                     source: SOURCE_AUDIO_VAD,
                     winner: None,
                     digest: None,
@@ -1080,6 +1272,14 @@ impl Job {
                         cue = Some(d.model.unwrap_or(Model::IDENTITY));
                     }
                 }
+                // The same question about the same file has one answer. A refusal also depends on
+                // what else there was to recommend.
+                let asked = cue.map_or("none".into(), |m| format!("{}:{}", m.ratio, m.offset_ms));
+                let digests: Vec<_> = sets.iter().map(|s| s.2.as_str()).collect();
+                let own = first.then(|| format!("online:{asked}:{digest}"));
+                let own = own.and_then(|timing| self.fingerprint(&known, &timing));
+                let all = format!("choice:{first}:{asked}:{}", digests.join(":"));
+                let all = self.fingerprint(&known, &all);
                 let mut out = Outcome {
                     model: cue.unwrap_or(Model::IDENTITY),
                     source: if cue.is_some() {
@@ -1093,19 +1293,38 @@ impl Job {
                 // The file's own subtitles can be the ones that are off. Moving a subtitle on
                 // their word alone is checked against the soundtrack where it can be heard;
                 // agreeing with it as published only uses speech that is already there.
+                let model = match self.recall(state, own.as_deref()).await {
+                    None => self.recall(state, all.as_deref()).await,
+                    known => known,
+                };
+                if let Some(model) = model {
+                    out.model = model.ok_or(NO)?;
+                    if cue != Some(out.model) {
+                        out.source = SOURCE_AUDIO_VAD;
+                    }
+                    return Ok((out, excluded));
+                }
                 let windows = if cue.is_none_or(|m| m != Model::IDENTITY) || sets.len() > 1 {
-                    match self.timeline(state, &p, &spans, began).await {
-                        Ok(windows) => Some(windows),
-                        Err(fail) if cue.is_none() => return Err(fail),
+                    // Proof settles it only where nothing else says the subtitle is off.
+                    let proof = (first && cue.is_none_or(|m| m == Model::IDENTITY))
+                        .then(|| correlate::Proof::new(&spans, duration));
+                    match self.timeline(state, &p, &spans, proof, began).await {
+                        Ok(Some(windows)) => Some(windows),
+                        Ok(None) => {
+                            self.keep(state, own.as_deref(), Some(Model::IDENTITY))
+                                .await;
+                            return Ok((out, excluded));
+                        }
                         // Not heard yet is not the same as cannot be heard.
-                        Err(Fail::Busy) => return Err(Fail::Busy),
-                        Err(Fail::Declined) => None,
+                        Err(Fail::Declined) if cue.is_some() => None,
+                        Err(fail) => return Err(fail),
                     }
                 } else {
                     self.heard(svc, &p)
                 };
+                let listened = windows.is_some();
                 if let Some(windows) = windows {
-                    let (own, winner) = tokio::task::spawn_blocking(move || {
+                    let (heard, winner) = tokio::task::spawn_blocking(move || {
                         let mut own = None;
                         let mut best = None;
                         let mut score = 0.;
@@ -1129,7 +1348,7 @@ impl Job {
                     .await
                     .map_err(|_| NO)?;
                     out.winner = winner;
-                    match own {
+                    match heard {
                         Some((heard, true)) => {
                             out.model = heard;
                             out.source = SOURCE_AUDIO_VAD;
@@ -1137,12 +1356,19 @@ impl Job {
                         Some((heard, _)) if cue.is_none() && (!animated || heard.ratio == 1.) => {
                             out.model = heard;
                         }
-                        _ if cue.is_none() && out.winner.is_none() => return Err(NO),
+                        _ if cue.is_none() && out.winner.is_none() => {
+                            self.keep(state, all.as_deref(), None).await;
+                            return Err(NO);
+                        }
                         _ => {}
                     }
                 }
                 if animated && out.model.ratio != 1. {
                     return Err(NO);
+                }
+                // A better subtitle is only known by its place in this search.
+                if listened && out.winner.is_none() {
+                    self.keep(state, own.as_deref(), Some(out.model)).await;
                 }
                 Ok((out, excluded))
             }
