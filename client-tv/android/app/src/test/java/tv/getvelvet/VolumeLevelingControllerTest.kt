@@ -854,6 +854,7 @@ class VolumeLevelingControllerTest {
                 "getPlaybackSuppressionReason" -> if (suppressed) Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
                     else Player.PLAYBACK_SUPPRESSION_REASON_NONE
                 "getPlayWhenReady" -> playWhenReady
+                "getVideoDecoderCounters" -> null
                 "getTrackSelectionParameters" -> parameters
                 "getRendererCount" -> 2
                 "getRendererType" -> if (args[0] == 0) C.TRACK_TYPE_VIDEO else C.TRACK_TYPE_AUDIO

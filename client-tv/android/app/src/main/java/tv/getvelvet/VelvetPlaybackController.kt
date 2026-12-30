@@ -136,6 +136,9 @@ class VelvetPlaybackController(
 
         /** Belongs to this play, including its closing report after the player detaches. */
         internal val watch = OutcomeWatch()
+
+        /** Steady-state dropped-frame rate tracker for `ok` playback outcomes. */
+        internal val dropRate = SteadyDropRateTracker()
     }
 
     data class Snapshot(
@@ -363,6 +366,8 @@ class VelvetPlaybackController(
     /** The feature's last displayed aspect, 0 until known. */
     var videoAspect = 0f
         private set
+    private var lastVideoWidth = 0
+    private var lastVideoHeight = 0
 
     // Every request the player sends (the stream, HLS playlists and segments, each redirect
     // hop) goes through PlaybackHttp, which checks the destination and every address its name
@@ -449,7 +454,10 @@ class VelvetPlaybackController(
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (!isPlaying) session?.watch?.interrupt()
+            if (!isPlaying) {
+                session?.watch?.interrupt()
+                player?.let(::observePlayback)
+            }
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -478,6 +486,13 @@ class VelvetPlaybackController(
             subtitles.setVideoAspectRatio(ratio)
             if (mode == Mode.MEDIA) {
                 telemetry.onVideoSize(videoSize.width, videoSize.height)
+                if (videoVisible && lastVideoWidth > 0 && lastVideoHeight > 0 &&
+                    (videoSize.width != lastVideoWidth || videoSize.height != lastVideoHeight)
+                ) {
+                    notifyDropDiscontinuity()
+                }
+                lastVideoWidth = videoSize.width
+                lastVideoHeight = videoSize.height
                 if (ratio.isFinite() && kotlin.math.abs(ratio - videoAspect) > 0.001f) {
                     videoAspect = ratio
                     listener.onVideoAspect(ratio)
@@ -549,15 +564,15 @@ class VelvetPlaybackController(
         ) {
             // A seek or period boundary needn't produce a new input format.
             if (frameRateProbe != null) startFrameRateProbe()
-            if (mode == Mode.MEDIA && isExpectedItem() && videoVisible &&
-                (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
-            ) {
-                bufferTracker.seek(SystemClock.elapsedRealtime())
+            val isSeek = reason == Player.DISCONTINUITY_REASON_SEEK ||
+                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+            if (mode == Mode.MEDIA && isExpectedItem() && videoVisible && isSeek) {
+                val nowMs = SystemClock.elapsedRealtime()
+                bufferTracker.seek(nowMs)
+                val counters = player?.videoDecoderCounters
+                session?.dropRate?.onSeek(nowMs, snapshotDroppedCount(counters), counters)
             }
-            if (reason == Player.DISCONTINUITY_REASON_SEEK ||
-                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT ||
-                reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
-            ) {
+            if (isSeek || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
                 overlayMerger.reset()
                 speechWindows?.onSeek()
                 speechRepaint = true
@@ -666,6 +681,7 @@ class VelvetPlaybackController(
             if (eventTime.mediaPeriodId != eventTime.currentMediaPeriodId) return
             if (frameMediaId(eventTime) != expectedMediaId) return
             telemetry.onVideoFormat(format.sampleMimeType, format.width, format.height)
+            if (videoVisible) notifyDropDiscontinuity()
             val fps = format.frameRate.takeIf { it.isFinite() && it > 0f } ?: 0f
             if (fps == 0f) startFrameRateProbe() else stopFrameRateProbe()
             publishFrameRate(fps)
@@ -676,11 +692,19 @@ class VelvetPlaybackController(
             format: Format,
             decoderReuseEvaluation: DecoderReuseEvaluation?,
         ) {
-            if (mode == Mode.MEDIA) telemetry.onAudioFormat(format.sampleMimeType)
+            if (mode == Mode.MEDIA) {
+                telemetry.onAudioFormat(format.sampleMimeType)
+                if (videoVisible && !isHoldingMediaForFallback) notifyDropDiscontinuity()
+            }
         }
 
         override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
-            if (mode == Mode.MEDIA) telemetry.onDroppedFrames(droppedFrames)
+            if (mode == Mode.MEDIA) {
+                telemetry.onDroppedFrames(droppedFrames)
+                if (!isHoldingMediaForFallback && isExpectedItem()) {
+                    session?.dropRate?.onDroppedFrames(SystemClock.elapsedRealtime(), droppedFrames, elapsedMs)
+                }
+            }
         }
 
         override fun onLoadError(
@@ -799,6 +823,7 @@ class VelvetPlaybackController(
         val wantPlay = existing?.playWhenReady ?: (p?.playWhenReady ?: true)
         connectionHold = ConnectionHold(posMs, durMs, wantPlay)
         session?.watch?.interrupt()
+        notifyDropDiscontinuity()
         listener.onPlaybackChanged()
         return true
     }
@@ -845,6 +870,7 @@ class VelvetPlaybackController(
             return false
         }
         connectionHold = null
+        notifyDropDiscontinuity()
         if (hold.positionMs > 0L) {
             p.setSeekParameters(SeekParameters.PREVIOUS_SYNC)
             p.seekTo(hold.positionMs)
@@ -1103,6 +1129,7 @@ class VelvetPlaybackController(
     /** Called just before an actual window mode change, including restoring the UI mode. */
     fun onDisplayModeSwitchRequested() {
         if (isMeantToPlay) ignoreNoisyUntilMs = SystemClock.elapsedRealtime() + 5_000L
+        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) notifyDropDiscontinuity()
     }
 
     private fun onAudioBecomingNoisy() {
@@ -1155,6 +1182,8 @@ class VelvetPlaybackController(
         p.setSeekParameters(params)
         var target = (positionSecs * 1000).toLong().coerceAtLeast(0)
         if (p.duration != C.TIME_UNSET) target = target.coerceAtMost(p.duration)
+        val counters = p.videoDecoderCounters
+        session?.dropRate?.onSeek(SystemClock.elapsedRealtime(), snapshotDroppedCount(counters), counters)
         p.seekTo(target)
         listener.onPlaybackChanged()
     }
@@ -1313,13 +1342,34 @@ class VelvetPlaybackController(
 
     private fun observePlayback(p: Player) {
         if (mode != Mode.MEDIA || session == null || !isExpectedItem()) return
+        val nowMs = SystemClock.elapsedRealtime()
+        val playingVideo = videoVisible && p.isPlaying && !isHoldingMediaForFallback && !isHoldingForRecovery
         bufferTracker.observe(
-            SystemClock.elapsedRealtime(),
+            nowMs,
             ready = p.playbackState == Player.STATE_READY,
-            playingVideo = videoVisible && p.isPlaying,
+            playingVideo = playingVideo,
             waitingToPlay = p.playbackState == Player.STATE_BUFFERING && p.playWhenReady &&
                 p.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE,
         )
+        val counters = (p as? ExoPlayer)?.videoDecoderCounters
+        session?.dropRate?.sample(
+            nowMs = nowMs,
+            playing = playingVideo,
+            expected = expectedMediaId != null && isExpectedItem(),
+            cumulativeDrops = snapshotDroppedCount(counters),
+            counterToken = counters,
+        )
+    }
+
+    private fun notifyDropDiscontinuity() {
+        val counters = player?.videoDecoderCounters
+        session?.dropRate?.onDiscontinuity(SystemClock.elapsedRealtime(), snapshotDroppedCount(counters), counters)
+    }
+
+    private fun snapshotDroppedCount(counters: androidx.media3.exoplayer.DecoderCounters?): Long? {
+        if (counters == null) return null
+        counters.ensureUpdated()
+        return counters.droppedBufferCount.toLong()
     }
 
     fun currentBuffer(): PlaybackBuffer? {
@@ -1338,11 +1388,28 @@ class VelvetPlaybackController(
     internal fun watchedForOutcome(nowMs: Long, current: Session?): Double? {
         if (current == null || current !== session || current.viewer?.guest == true) return null
         val p = player
+        val playing = p?.isPlaying == true && mode == Mode.MEDIA && videoVisible &&
+            !isHoldingMediaForFallback && !isHoldingForRecovery
+        val expected = expectedMediaId != null && isExpectedItem()
+        val counters = p?.videoDecoderCounters
+        current.dropRate.sample(
+            nowMs = nowMs,
+            playing = playing,
+            expected = expected,
+            cumulativeDrops = snapshotDroppedCount(counters),
+            counterToken = counters,
+        )
         return current.watch.sample(
             nowMs, p?.currentPosition ?: 0L,
-            playing = p?.isPlaying == true && mode == Mode.MEDIA && videoVisible && !isHoldingMediaForFallback && !isHoldingForRecovery,
-            expected = expectedMediaId != null && isExpectedItem(),
+            playing = playing,
+            expected = expected,
         )
+    }
+
+    /** Steady-state `drops_per_min` for [current], or null below the steady-state sample floor. */
+    internal fun steadyDropsPerMin(current: Session?): Double? {
+        if (current == null || current !== session || current.viewer?.guest == true) return null
+        return current.dropRate.dropsPerMinute()
     }
 
     fun snapshot(): Snapshot {
@@ -1506,6 +1573,7 @@ class VelvetPlaybackController(
         val wasPlaying = p.playWhenReady
         // Release the old renderer configuration even if the new track has the same format.
         bufferTracker.reprepare(SystemClock.elapsedRealtime())
+        notifyDropDiscontinuity()
         p.stop()
         p.setMediaItem(item, resumePosMs)
         p.prepare()
@@ -1576,6 +1644,10 @@ class VelvetPlaybackController(
         val wanted = expectedMediaId
         if (wanted != null && frameMediaId != wanted) return
         videoVisible = true
+        if (mode == Mode.MEDIA) {
+            val counters = player?.videoDecoderCounters
+            session?.dropRate?.onFirstFrame(SystemClock.elapsedRealtime(), snapshotDroppedCount(counters), counters)
+        }
         player?.let(::observePlayback)
         // An adopted successor can go READY -> READY with no state callback (Sol B5).
         if (player?.playbackState == Player.STATE_READY) markMediaReadyIfCurrent()
@@ -1651,6 +1723,7 @@ class VelvetPlaybackController(
         itemStartedAtMs = SystemClock.elapsedRealtime()
         mediaReadyAtMs = 0L
         session?.watch?.reset()
+        session?.dropRate?.reset()
         firstFrameNotifiedForItem = false
         firstLoadStartAtMs = 0L
         tracksReadyAtMs = 0L
@@ -1660,6 +1733,8 @@ class VelvetPlaybackController(
         videoUnsupportedReportedForItem = false
         videoVisible = false
         resetCadence()
+        lastVideoWidth = 0
+        lastVideoHeight = 0
         tracksLoaded = false
         manualAudioOverride = false
         manualAudioSignature = null
@@ -1739,6 +1814,7 @@ class VelvetPlaybackController(
         // stale pre-merge onTracksChanged that would consume reapplyManualAudioAfterMerge or
         // pendingSelectSubtitleId against the outgoing TrackGroups.
         bufferTracker.reprepare(SystemClock.elapsedRealtime())
+        notifyDropDiscontinuity()
         p.stop()
         // MergingMediaPeriod prefixes primary audio TrackGroup IDs with "0:", invalidating any
         // prior TrackSelectionOverride keyed to the unmerged group; re-apply it once merged tracks load.
@@ -2713,6 +2789,8 @@ class VelvetPlaybackController(
         originalSubtitleTiming = false
         videoVisible = false
         resetCadence()
+        lastVideoWidth = 0
+        lastVideoHeight = 0
         tracksLoaded = false
         currentMediaUrl = null
         currentMediaMimeType = null

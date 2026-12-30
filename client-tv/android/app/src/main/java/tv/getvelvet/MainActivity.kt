@@ -7175,6 +7175,7 @@ class MainActivity :
         session: VelvetPlaybackController.Session?,
         result: String,
         ttffMs: Long? = null,
+        dropsPerMin: Double? = null,
         errorCode: String? = null,
         watchedSecs: Double? = null,
         durationSecs: Double? = null,
@@ -7199,6 +7200,9 @@ class MainActivity :
             if (ctx.episode != null) body.put("episode", ctx.episode)
         }
         if (ttffMs != null && ttffMs >= 0L) body.put("ttff_ms", ttffMs)
+        if (result == "ok" && dropsPerMin != null && dropsPerMin.isFinite() && dropsPerMin >= 0.0) {
+            body.put("drops_per_min", dropsPerMin)
+        }
         if (!errorCode.isNullOrBlank()) body.put("error_code", errorCode)
         if (watchedSecs != null && watchedSecs.isFinite() && watchedSecs >= 0.0) body.put("watched_secs", watchedSecs)
         if (durationSecs != null && durationSecs.isFinite() && durationSecs > 0.0) body.put("duration_secs", durationSecs)
@@ -7739,6 +7743,7 @@ class MainActivity :
                     snapshot.session,
                     result = "ok",
                     ttffMs = playbackFirstFrameTtffMs,
+                    dropsPerMin = playback.steadyDropsPerMin(snapshot.session),
                     watchedSecs = watchedSecs,
                     durationSecs = snapshot.durationSecs.takeIf { it > 0.0 },
                 )

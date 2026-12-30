@@ -9,6 +9,136 @@
 
   var VIDEO_FIT_KEY = "velvet_video_fit_v1";
   var BOOKMARK_PROTECT_SECS = 120;
+  var DROP_STARTUP_GRACE_MS = 5000;
+  var DROP_SETTLE_GRACE_MS = 5000;
+  var DROP_MIN_STEADY_MS = 30000;
+  var DROP_MAX_TICK_DELTA_MS = 5000;
+
+  function readDroppedFrames(video) {
+    if (!video || typeof video.getVideoPlaybackQuality !== "function") return null;
+    try {
+      var q = video.getVideoPlaybackQuality();
+      if (!q || typeof q.droppedVideoFrames !== "number") return null;
+      if (!isFinite(q.droppedVideoFrames) || q.droppedVideoFrames < 0) return null;
+      return q.droppedVideoFrames;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function SteadyDropRateTracker(opts) {
+    opts = opts || {};
+    this.startupGraceMs = typeof opts.startupGraceMs === "number" ? opts.startupGraceMs : DROP_STARTUP_GRACE_MS;
+    this.settleGraceMs = typeof opts.settleGraceMs === "number" ? opts.settleGraceMs : DROP_SETTLE_GRACE_MS;
+    this.minSteadyMs = typeof opts.minSteadyMs === "number" ? opts.minSteadyMs : DROP_MIN_STEADY_MS;
+    this.maxTickDeltaMs = typeof opts.maxTickDeltaMs === "number" ? opts.maxTickDeltaMs : DROP_MAX_TICK_DELTA_MS;
+    this.reset();
+  }
+
+  SteadyDropRateTracker.prototype.reset = function () {
+    this._firstFrameAtMs = null;
+    this._settleUntilMs = 0;
+    this._seeking = false;
+    this._needsResumeSettle = false;
+    this._wasSteadyPlaying = false;
+    this._lastSampleNowMs = null;
+    this._lastDrops = null;
+    this.steadyPlayingMs = 0;
+    this.steadyDroppedFrames = 0;
+  };
+
+  SteadyDropRateTracker.prototype._extendSettle = function (untilMs) {
+    if (untilMs > this._settleUntilMs) this._settleUntilMs = untilMs;
+  };
+
+  SteadyDropRateTracker.prototype._snap = function (drops) {
+    if (drops !== null) this._lastDrops = drops;
+  };
+
+  SteadyDropRateTracker.prototype.onFirstFrame = function (nowMs, drops) {
+    if (this._firstFrameAtMs === null) {
+      this._firstFrameAtMs = nowMs;
+      this._extendSettle(nowMs + this.startupGraceMs);
+      this._wasSteadyPlaying = false;
+      this._lastSampleNowMs = null;
+    }
+    this._snap(drops);
+  };
+
+  SteadyDropRateTracker.prototype.onSeekStart = function (nowMs, drops) {
+    this._seeking = true;
+    this._wasSteadyPlaying = false;
+    this._lastSampleNowMs = null;
+    this._extendSettle(nowMs + this.settleGraceMs);
+    this._snap(drops);
+  };
+
+  SteadyDropRateTracker.prototype.onSeekSettled = function (nowMs, drops, isPlaying) {
+    this._seeking = false;
+    this._needsResumeSettle = !isPlaying;
+    this._wasSteadyPlaying = false;
+    this._lastSampleNowMs = null;
+    this._extendSettle(nowMs + this.settleGraceMs);
+    this._snap(drops);
+  };
+
+  SteadyDropRateTracker.prototype.onDiscontinuity = function (nowMs, drops) {
+    this._wasSteadyPlaying = false;
+    this._lastSampleNowMs = null;
+    this._extendSettle(nowMs + this.settleGraceMs);
+    this._snap(drops);
+  };
+
+  SteadyDropRateTracker.prototype.sample = function (nowMs, playing, drops) {
+    if (typeof nowMs !== "number" || !isFinite(nowMs)) return;
+    if (drops !== null && (typeof drops !== "number" || !isFinite(drops) || drops < 0)) {
+      drops = null;
+    }
+    if (!playing || this._seeking) {
+      if (this._firstFrameAtMs !== null) this._needsResumeSettle = true;
+      this._wasSteadyPlaying = false;
+      this._lastSampleNowMs = null;
+      this._snap(drops);
+      return;
+    }
+    if (this._firstFrameAtMs === null) {
+      this._firstFrameAtMs = nowMs;
+      this._extendSettle(nowMs + this.startupGraceMs);
+    }
+    if (this._needsResumeSettle) {
+      this._needsResumeSettle = false;
+      this._extendSettle(nowMs + this.settleGraceMs);
+    }
+    if (nowMs < this._settleUntilMs || drops === null) {
+      this._wasSteadyPlaying = false;
+      this._lastSampleNowMs = null;
+      this._snap(drops);
+      return;
+    }
+    if (!this._wasSteadyPlaying) {
+      this._wasSteadyPlaying = true;
+      this._lastSampleNowMs = nowMs;
+      this._lastDrops = drops;
+      return;
+    }
+    var deltaMs = nowMs - this._lastSampleNowMs;
+    if (deltaMs < 0) deltaMs = 0;
+    if (deltaMs > this.maxTickDeltaMs) deltaMs = this.maxTickDeltaMs;
+    this.steadyPlayingMs += deltaMs;
+    this._lastSampleNowMs = nowMs;
+    if (this._lastDrops !== null && drops >= this._lastDrops) {
+      this.steadyDroppedFrames += (drops - this._lastDrops);
+    }
+    this._lastDrops = drops;
+  };
+
+  SteadyDropRateTracker.prototype.dropsPerMinute = function () {
+    if (this.steadyPlayingMs < this.minSteadyMs) return null;
+    var rate = (this.steadyDroppedFrames * 60000) / this.steadyPlayingMs;
+    if (!isFinite(rate) || rate < 0) return null;
+    var rounded = Math.round(rate * 100) / 100;
+    return rounded === 0 ? 0 : rounded;
+  };
 
   function loadFitMemory() {
     try {
@@ -135,6 +265,8 @@
     this._lastTickPos = 0;
     this._outcomeSent = false;
     this._protectBookmarkUntil = 0;
+    this._now = typeof opts.now === "function" ? opts.now : function () { return Date.now(); };
+    this._dropTracker = new SteadyDropRateTracker();
 
     this._bindVideoEvents();
   }
@@ -165,13 +297,20 @@
       self._metadataReady = true;
       self._applyPreferredAudio();
       self._reportVideoGeometry();
+      var nowMs = self._now();
       if (!self._firstFrameMs && self._startMs) {
-        self._firstFrameMs = Math.max(1, Date.now() - self._startMs);
+        self._firstFrameMs = Math.max(1, nowMs - self._startMs);
       }
       if (self.buffering) {
         self.buffering = false;
         self.onStateChange({ buffering: false });
       }
+      var drops = readDroppedFrames(v);
+      if (!v.seeking && self._dropTracker._seeking) {
+        self._dropTracker.onSeekSettled(nowMs, drops, !v.paused && !self.buffering);
+      }
+      self._dropTracker.onFirstFrame(nowMs, drops);
+      self._dropTracker.sample(nowMs, !v.paused && !v.seeking && !self.buffering, drops);
       self._syncCoreClock();
     });
 
@@ -195,10 +334,21 @@
 
     v.addEventListener("waiting", function () {
       if (!self._live()) return;
+      self._dropTracker.sample(self._now(), false, readDroppedFrames(v));
       if (!self.buffering) {
         self.buffering = true;
         self.onStateChange({ buffering: true });
       }
+    });
+
+    v.addEventListener("seeking", function () {
+      if (!self._live()) return;
+      self._dropTracker.onSeekStart(self._now(), readDroppedFrames(v));
+    });
+
+    v.addEventListener("resize", function () {
+      if (!self._live()) return;
+      self._reportVideoGeometry();
     });
 
     v.addEventListener("stalled", function () {
@@ -211,8 +361,19 @@
       var t = isFinite(v.currentTime) ? v.currentTime : 0;
       var dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
       if (t > 0 && !v.seeking) self.lastGoodPos = t;
+      var delta = t - self._lastTickPos;
       self._samplePlaybackTime(t);
-      if (!v.paused && !v.seeking && !self.buffering) self._maybeReportOkOutcome(dur);
+      var activePlaying = !v.paused && !v.seeking && !self.buffering;
+      var nowMs = self._now();
+      var drops = readDroppedFrames(v);
+      if (!activePlaying) {
+        self._dropTracker.sample(nowMs, false, drops);
+      } else if (delta < 0 || delta > 5) {
+        self._dropTracker.onDiscontinuity(nowMs, drops);
+      } else if (delta > 0) {
+        self._dropTracker.sample(nowMs, true, drops);
+      }
+      if (activePlaying) self._maybeReportOkOutcome(dur);
       self._syncCoreClock();
       if (self.captions) {
         self.captions.renderAt(t);
@@ -224,6 +385,7 @@
       if (!self._live()) return;
       var t = isFinite(v.currentTime) ? v.currentTime : 0;
       self._lastTickPos = t;
+      self._dropTracker.onSeekSettled(self._now(), readDroppedFrames(v), !v.paused && !self.buffering);
       self._syncCoreClock();
       if (self.captions) {
         self.captions.renderAt(t);
@@ -242,6 +404,7 @@
       if (!self._live()) return;
       // Late from the source before this one, an error or the end, it is nobody's wish.
       if (v.paused && !v.error && !v.ended) self.playWhenReady = false;
+      self._dropTracker.sample(self._now(), false, readDroppedFrames(v));
       self._syncCoreClock();
       self.onStateChange({ paused: true });
       self._reportProgress(false, false);
@@ -328,17 +491,29 @@
       watched_secs: this._sustainedSecs > 0 ? this._sustainedSecs : undefined,
       duration_secs: dur
     };
+    if (result === "ok") {
+      var dropsPerMin = this._dropTracker.dropsPerMinute();
+      if (dropsPerMin !== null && isFinite(dropsPerMin) && dropsPerMin >= 0) {
+        payload.drops_per_min = dropsPerMin;
+      }
+    }
     if (this.season != null) payload.season = this.season;
     if (this.episode != null) payload.episode = this.episode;
     this.brain.postPlaybackOutcome(payload, this.viewer);
   };
 
   StarfishPlayer.prototype._reportVideoGeometry = function () {
-    if (!this.core || !this.video) return;
+    if (!this.video) return;
     var w = this.video.videoWidth || 0;
     var h = this.video.videoHeight || 0;
-    if (w <= 0 || h <= 0 || this._geometry === w + "x" + h) return;
-    this._geometry = w + "x" + h;
+    var nextGeo = w + "x" + h;
+    if (w <= 0 || h <= 0 || this._geometry === nextGeo) return;
+    var changedMidPlayback = !!this._geometry;
+    this._geometry = nextGeo;
+    if (changedMidPlayback) {
+      this._dropTracker.onDiscontinuity(this._now(), readDroppedFrames(this.video));
+    }
+    if (!this.core) return;
     var savedFit = getFitMemory(fitKey(this)) || "fit";
     this.setVideoFit(savedFit, false);
     var aspect = Math.round((w / h) * 1000) / 1000;
@@ -410,12 +585,13 @@
     this._checkedSyncId = "";
     this.externalStatus = "idle";
     this.externalMessage = "";
-    this._startMs = Date.now();
+    this._startMs = this._now();
     this._firstFrameMs = 0;
     this._sustainedSecs = 0;
     this._lastTickPos = opts.startSecs || 0;
     this._outcomeSent = false;
-    this._protectBookmarkUntil = opts.protectBookmark ? (Date.now() + BOOKMARK_PROTECT_SECS * 1000) : 0;
+    this._protectBookmarkUntil = opts.protectBookmark ? (this._now() + BOOKMARK_PROTECT_SECS * 1000) : 0;
+    this._dropTracker.reset();
 
     if (this.captions) this.captions.resetForPlayback();
     var savedFit = getFitMemory(fitKey(this)) || "fit";
@@ -772,6 +948,9 @@
     this._audioIndex = idx;
     var refresh = previous != null ? previous !== idx :
       (this.manifest ? this.manifest.audio_index !== idx : !before[idx]);
+    if (refresh && this._firstFrameMs > 0) {
+      this._dropTracker.onDiscontinuity(this._now(), readDroppedFrames(this.video));
+    }
     if (refresh && this.playbackId && this.captions) {
       // A pinned subtitle stays, but its timing was worked out for the other soundtrack.
       this._syncSeq = (this._syncSeq || 0) + 1;
@@ -828,6 +1007,12 @@
     try {
       this.video.currentTime = target;
     } catch (_) {}
+    var seekDrops = readDroppedFrames(this.video);
+    if (this.video.seeking) {
+      this._dropTracker.onSeekStart(this._now(), seekDrops);
+    } else {
+      this._dropTracker.onSeekSettled(this._now(), seekDrops, !this.video.paused && !this.buffering);
+    }
     this._lastTickPos = target;
     this._syncCoreClock();
     if (this.captions) {
@@ -933,6 +1118,7 @@
   // place and playWhenReady stay until start() or stop().
   StarfishPlayer.prototype.holdStalled = function () {
     if (!this._live() || !this.video) return;
+    this._dropTracker.sample(this._now(), false, null);
     this.stalled = { pos: this.position(), duration: this._duration() };
     this._emptyVideo();
   };
@@ -942,6 +1128,7 @@
   // provider that allows one stream at a time can take the next.
   StarfishPlayer.prototype.detachForRevert = function () {
     this._endSession();
+    this._dropTracker.reset();
     this.detached = true;
     this.stalled = null;
     this.buffering = false;
@@ -957,6 +1144,7 @@
     if (this.active && !alreadyReported) {
       this._reportProgress(true, false, !!keepalive);
     }
+    this._dropTracker.reset();
     this.leaseId = null;
     this.active = false;
     this.detached = false;
@@ -977,8 +1165,9 @@
   };
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { StarfishPlayer: StarfishPlayer };
+    module.exports = { StarfishPlayer: StarfishPlayer, SteadyDropRateTracker: SteadyDropRateTracker };
   } else {
     root.VelvetStarfishPlayer = StarfishPlayer;
+    root.VelvetSteadyDropRateTracker = SteadyDropRateTracker;
   }
 })(typeof globalThis !== "undefined" ? globalThis : this);
