@@ -66,7 +66,7 @@ async fn a_corrected_gather_cannot_publish_before_old_browser_writers_retire() {
 /// 90 s of 24 fps H.264 (a keyframe every 2 s), with commentary before the main 5.1 AC-3.
 /// Longer than `ffmpeg`'s 36 s read burst, so generations really run at real time.
 async fn fixture(dir: &Path) -> Option<PathBuf> {
-    let info = supervisor::probe_ffmpeg().await?;
+    let info = supervisor::probe_ffmpeg().await.ok()?;
     let out = dir.join("fixture.mkv");
     let status = tokio::process::Command::new(&info.path)
         .args([
@@ -243,7 +243,7 @@ async fn rig(name: &str) -> Option<Rig> {
     let url = serve_file(file.clone()).await;
     let service = Arc::new(WatchService::new(&data).unwrap());
     service.set_allow_private(true);
-    assert!(service.probe().await.is_some());
+    assert!(service.probe().await.is_ok());
     let prober = crate::preflight::Prober::for_local_testing();
     let report = prober.probe(&url, &[]).await.unwrap();
     let facts = lanes::SourceFacts::from_container(&report.facts, None);
@@ -2936,7 +2936,7 @@ async fn event_remux_paces_lead_prunes_behind_and_bounds_scratch() {
 
 #[tokio::test]
 async fn real_ffmpeg_remux_without_readrate_burst_matches_bookworm_5_1_argv() {
-    let Some(mut info) = supervisor::probe_ffmpeg().await else {
+    let Ok(mut info) = supervisor::probe_ffmpeg().await else {
         eprintln!("skipping: no usable ffmpeg on this machine");
         return;
     };
@@ -3077,7 +3077,7 @@ async fn issue_25_mkv_without_ffmpeg_reports_ffmpeg_missing_in_plan_and_session(
         WatchLane,
     };
 
-    let Some(info) = supervisor::probe_ffmpeg().await else {
+    let Ok(info) = supervisor::probe_ffmpeg().await else {
         eprintln!("skipping: no usable ffmpeg on this machine");
         return;
     };
@@ -3302,7 +3302,7 @@ async fn issue_25_mkv_without_ffmpeg_reports_ffmpeg_missing_in_plan_and_session(
 
 #[tokio::test]
 async fn real_ffmpeg_empty_hvcc_is_repaired_on_both_stream_and_hls_init() {
-    let Some(info) = supervisor::probe_ffmpeg().await else {
+    let Ok(info) = supervisor::probe_ffmpeg().await else {
         eprintln!("skipping: no usable ffmpeg on this machine");
         return;
     };

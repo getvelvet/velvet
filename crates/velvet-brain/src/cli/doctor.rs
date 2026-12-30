@@ -562,6 +562,7 @@ async fn inspect_host(
         let ver = if !external_brain && ffmpeg_path.is_some() {
             crate::watch::supervisor::probe_ffmpeg()
                 .await
+                .ok()
                 .map(|info| info.version)
         } else {
             None
@@ -975,6 +976,7 @@ async fn offline(
     let ffmpeg = async {
         crate::watch::supervisor::probe_ffmpeg()
             .await
+            .ok()
             .map(|info| info.version)
     };
     let (slots, plugins, addons, ffmpeg) = tokio::join!(slots, plugins, addons, ffmpeg);

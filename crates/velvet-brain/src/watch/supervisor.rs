@@ -1,6 +1,6 @@
 //! `ffmpeg` discovery, the fixed remux argv, and child supervision.
 //!
-//! * Probed once at boot (`ffmpeg -version`); its presence only ever shows in diagnostics.
+//! * Probed at boot (`ffmpeg -version`) and retried on demand after transient failures.
 //! * Fixed argv: a forced demuxer, `http,tcp` only, a read timeout, real-time read rate
 //!   after a 24 s burst, a loopback-only input URL (never the upstream), and a private
 //!   output directory. Nothing a client sends reaches the command line except numbers the
@@ -64,21 +64,38 @@ fn probe_command(path: &Path) -> tokio::process::Command {
     cmd
 }
 
-/// Find and probe `ffmpeg` (`VELVET_FFMPEG`, `PATH`, and macOS Homebrew fallbacks). `None` when absent.
-pub async fn probe_ffmpeg() -> Option<FfmpegInfo> {
-    let path = crate::tools::find_ffmpeg()?;
+/// Allow for cold disks and shared libraries on a NAS, per invocation.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfmpegProbeError {
+    NotFound,
+    TimedOut,
+    Failed,
+}
+
+/// Find and probe `ffmpeg` (`VELVET_FFMPEG`, `PATH`, and macOS Homebrew fallbacks).
+pub async fn probe_ffmpeg() -> Result<FfmpegInfo, FfmpegProbeError> {
+    probe_ffmpeg_with(crate::tools::find_ffmpeg(), tokio::process::Command::output).await
+}
+
+async fn probe_ffmpeg_with<F>(
+    path: Option<PathBuf>,
+    mut run: impl FnMut(&mut tokio::process::Command) -> F,
+) -> Result<FfmpegInfo, FfmpegProbeError>
+where
+    F: Future<Output = std::io::Result<std::process::Output>>,
+{
+    let path = path.ok_or(FfmpegProbeError::NotFound)?;
     let output = tokio::time::timeout(
-        Duration::from_secs(3),
-        probe_command(&path)
-            .arg("-hide_banner")
-            .arg("-version")
-            .output(),
+        PROBE_TIMEOUT,
+        run(probe_command(&path).args(["-hide_banner", "-version"])),
     )
     .await
-    .ok()?
-    .ok()?;
+    .map_err(|_| FfmpegProbeError::TimedOut)?
+    .map_err(|_| FfmpegProbeError::Failed)?;
     if !output.status.success() {
-        return None;
+        return Err(FfmpegProbeError::Failed);
     }
     let version = String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -87,20 +104,17 @@ pub async fn probe_ffmpeg() -> Option<FfmpegInfo> {
         .chars()
         .take(120)
         .collect();
+    // Help is optional. If it stalls, use the same pacing as older ffmpeg builds.
     let supports_readrate_initial_burst = tokio::time::timeout(
-        Duration::from_secs(3),
-        probe_command(&path)
-            .arg("-hide_banner")
-            .arg("-h")
-            .arg("long")
-            .output(),
+        PROBE_TIMEOUT,
+        run(probe_command(&path).args(["-hide_banner", "-h", "long"])),
     )
     .await
     .ok()
     .and_then(Result::ok)
     .filter(|out| out.status.success())
     .is_some_and(|out| parse_readrate_initial_burst_support(&String::from_utf8_lossy(&out.stdout)));
-    Some(FfmpegInfo {
+    Ok(FfmpegInfo {
         path,
         version,
         supports_readrate_initial_burst,
@@ -559,6 +573,86 @@ pub(crate) fn sample_child(info: &FfmpegInfo, argv: &[String]) -> Option<tokio::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watch::WatchService;
+
+    #[tokio::test(start_paused = true)]
+    async fn ffmpeg_timeout_is_shared_then_a_cold_retry_succeeds_despite_stalled_help() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = WatchService::new(dir.path()).unwrap();
+        let path = PathBuf::from("ffmpeg");
+        let mut first =
+            std::pin::pin!(service.probe_with(|| {
+                probe_ffmpeg_with(Some(path.clone()), |_| std::future::pending())
+            }));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert_eq!(service.ffmpeg_version(), None);
+        let (leader, waiter) = tokio::join!(
+            first,
+            service.probe_with(|| async { panic!("waiter launched another probe") }),
+        );
+        assert_eq!(leader, Err(FfmpegProbeError::TimedOut));
+        assert_eq!(waiter, leader);
+        assert_eq!(service.ffmpeg_version(), None);
+
+        let retry = service.probe_with(|| {
+            probe_ffmpeg_with(Some(path.clone()), |cmd| {
+                let version = cmd.as_std().get_args().any(|arg| arg == "-version");
+                async move {
+                    if !version {
+                        return std::future::pending().await;
+                    }
+                    // A cold start that exceeded the old three-second limit.
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::default(),
+                        stdout: b"ffmpeg version test\nconfiguration\n".to_vec(),
+                        stderr: vec![],
+                    })
+                }
+            })
+        });
+        let (result, concurrent) = tokio::join!(biased; retry, service.ffmpeg());
+        let info = result.unwrap();
+        assert_eq!(info.version, "ffmpeg version test");
+        assert!(!info.supports_readrate_initial_burst);
+        assert_eq!(concurrent, Some(info));
+        assert_eq!(
+            service.ffmpeg_version().as_deref(),
+            Some("ffmpeg version test")
+        );
+        assert_eq!(service.ffmpeg().await, Some(info));
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_failed_launch_is_retryable_and_missing_binary_is_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = WatchService::new(dir.path()).unwrap();
+        let failed = service
+            .probe_with(|| {
+                probe_ffmpeg_with(Some("ffmpeg".into()), |_| async {
+                    Err(std::io::ErrorKind::Interrupted.into())
+                })
+            })
+            .await;
+        assert_eq!(failed, Err(FfmpegProbeError::Failed));
+        let missing = service
+            .probe_with(|| probe_ffmpeg_with(None, |_| async { panic!("no executable to run") }))
+            .await;
+        assert_eq!(missing, Err(FfmpegProbeError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_test_override_pins_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = WatchService::new(dir.path()).unwrap();
+        service.set_ffmpeg_for_tests(None);
+        let pinned = service
+            .probe_with(|| async { panic!("pinned absence must skip discovery") })
+            .await;
+        assert_eq!(pinned, Err(FfmpegProbeError::NotFound));
+        assert_eq!(service.ffmpeg().await, None);
+        assert_eq!(service.ffmpeg_version(), None);
+    }
 
     fn args() -> RemuxArgs {
         RemuxArgs {
