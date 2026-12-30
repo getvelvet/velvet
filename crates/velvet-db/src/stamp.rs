@@ -107,12 +107,6 @@ impl OpenLease {
         let path = crate::append_os_suffix(&self.path, "-wal");
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-
-            let linked = |file: &File| {
-                let meta = file.metadata().ok()?;
-                (meta.nlink() > 0).then(|| (meta.dev(), meta.ino()))
-            };
             let mut held = self.wal.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(id) = held.as_ref().and_then(linked) {
                 return Some(id);
@@ -124,6 +118,32 @@ impl OpenLease {
         }
         file_id(&path)
     }
+
+    /// Whether the WAL in use is no longer where the next connection looks for
+    /// it. SQLite would create another there, and use both for one database.
+    /// Windows does not let a file be renamed that SQLite has open.
+    fn wal_was_moved(&self) -> bool {
+        #[cfg(unix)]
+        {
+            // The name first: a connection that is closing may delete the WAL
+            // in between, and one that has no name left was not moved.
+            let named = file_id(crate::append_os_suffix(&self.path, "-wal"));
+            let held = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+            let held = held.as_ref().and_then(linked);
+            held.is_some() && held != named
+        }
+        #[cfg(not(unix))]
+        false
+    }
+}
+
+/// The file behind a descriptor, unless it was deleted.
+#[cfg(unix)]
+fn linked(file: &File) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = file.metadata().ok()?;
+    (meta.nlink() > 0).then(|| (meta.dev(), meta.ino()))
 }
 
 impl Drop for OpenLease {
@@ -324,7 +344,8 @@ impl OpenDatabases {
     ///
     /// It is an error when one of the files belongs to another open database,
     /// as after renaming a database without its WAL, or when the database is
-    /// open under another name. SQLite would pair one file with two WALs.
+    /// open under another name or its WAL was moved. SQLite would pair one
+    /// file with two WALs.
     fn usage(&self, path: &Path) -> Result<Usage> {
         let (main, _) = files_at(path);
         let is_other = |db: &&OpenDatabase| Some(db.main) != main;
@@ -344,6 +365,12 @@ impl OpenDatabases {
             "database {} is already open in this process as {}",
             path.display(),
             lease.path().display()
+        );
+        anyhow::ensure!(
+            !lease.wal_was_moved(),
+            "database {path} is open in this process, but its write-ahead log was moved away \
+             from {path}-wal. Move it back, or stop Velvet before changing its files",
+            path = lease.path().display()
         );
         Ok(Usage::Open(lease))
     }
@@ -823,7 +850,31 @@ mod tests {
         assert_eq!(open_databases().await.user_version(&other), None);
         let err = VelvetDb::open(&other).await.err().unwrap().to_string();
         assert!(err.contains("shares a file"), "{err}");
+
+        // Its own database must not get a second WAL either: that one would be
+        // in use as well, but not on record, and free for `other` to take.
+        let aside = dir.0.join("aside");
+        std::fs::rename(&moved, &aside).unwrap();
+        let assert_refused = async |case: &str| {
+            let err = VelvetDb::open(&path).await.err().expect(case).to_string();
+            assert!(err.contains("was moved away"), "{case}: {err}");
+            assert_locked(&path, case);
+        };
+        assert_refused("a reopen without the WAL").await;
+        assert!(!wal.exists(), "a refused open created another WAL");
+        std::fs::copy(&aside, &wal).unwrap();
+        assert_refused("a reopen with another WAL").await;
+        std::fs::remove_file(&wal).unwrap();
+
+        // The one WAL there is stays on record, so `other` cannot share it.
+        std::fs::rename(&aside, &moved).unwrap();
+        let err = VelvetDb::open(&other).await.err().unwrap().to_string();
+        assert!(err.contains("shares a file"), "{err}");
+
+        // Back in place, it can be shared again.
         std::fs::rename(&moved, &wal).unwrap();
+        drop(VelvetDb::open(&path).await.unwrap());
+        assert_locked(&path, "a reopen with the WAL back in place");
     }
 
     /// Reopening races with the end of every kind of connection: the shared
