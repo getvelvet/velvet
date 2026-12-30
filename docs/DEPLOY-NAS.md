@@ -81,6 +81,12 @@ docker exec velvet-brain velvet-brain library test /media
 docker exec velvet-brain velvet-brain library add /media --name Media --kind mixed
 ```
 
+For series and anime folders, Velvet recognizes `S01E01` filenames, `Season 01` / `S1` / `S01` season folders (including `Show.E01` and `01` files inside them), and `Show - 01` numbering in `series` or `anime` libraries.
+
 For the [phone remote](REMOTE-AND-PAIRING.md), open `http://<nas-ip>:7420/remote`. If it shows **Pairing needed**, run `docker exec velvet-brain velvet-brain pair-url` and open the single-use link on your phone within five minutes.
 
 Automated checks cover both templates. [Issue #95](https://github.com/getvelvet/velvet/issues/95) tracks the remaining work to verify installs on physical Unraid and TrueNAS SCALE systems and submit the template to Unraid Community Applications.
+
+## Memory reporting
+
+Docker monitors such as Beszel and Portainer often include kernel-reclaimable Linux page cache in a container's memory graph. After playing large local 4K files, reported memory can climb past 600 MiB even while Velvet's actual anonymous RSS (`total_rss` / `anon` in cgroup stats) stays around 70–150 MiB. That difference is normal OS read-ahead caching that Linux reclaims automatically under memory pressure, not a Velvet memory leak.

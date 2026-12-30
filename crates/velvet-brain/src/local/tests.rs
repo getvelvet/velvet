@@ -1380,12 +1380,15 @@ async fn nfo_adversarial_isolation_symlinks_oversized_xxe_utf16_and_tvshow_inher
     )
     .unwrap();
 
-    // 7. Series tvshow.nfo inheritance into Season 01 + ignoring <episodedetails> IDs,
-    //    while NOT leaking tvshow.nfo into non-season sibling subdirectories.
+    // 7. Series tvshow.nfo inheritance into Season 01 and short S1/S02 folders +
+    //    ignoring <episodedetails> IDs, while NOT leaking tvshow.nfo into
+    //    non-season sibling subdirectories.
     let show = cfg.path.join("Severance");
     let s1 = show.join("Season 01");
+    let s2 = show.join("S2");
     let unrelated = show.join("Other Show");
     fs::create_dir_all(&s1).unwrap();
+    fs::create_dir_all(&s2).unwrap();
     fs::create_dir_all(&unrelated).unwrap();
     fs::write(
         show.join("tvshow.nfo"),
@@ -1398,6 +1401,7 @@ async fn nfo_adversarial_isolation_symlinks_oversized_xxe_utf16_and_tvshow_inher
         "<episodedetails><tmdbid>888888</tmdbid><imdbid>tt11484208</imdbid></episodedetails>",
     )
     .unwrap();
+    fs::write(s2.join("Severance.E01.mp4"), mp4::local_fixture()).unwrap();
     fs::write(
         unrelated.join("Other Show S01E01.mp4"),
         mp4::local_fixture(),
@@ -1430,6 +1434,19 @@ async fn nfo_adversarial_isolation_symlinks_oversized_xxe_utf16_and_tvshow_inher
     let ep = by_path("Severance/Season 01/Severance S01E01.mp4");
     assert_eq!(ep.tmdb_id, Some(95396));
     assert_eq!(ep.imdb_id.as_deref(), Some("tt11280740"));
+
+    let ep_short = by_path("Severance/S2/Severance.E01.mp4");
+    assert_eq!(ep_short.tmdb_id, Some(95396));
+    assert_eq!(ep_short.imdb_id.as_deref(), Some("tt11280740"));
+    assert_eq!(ep_short.media_kind, "series");
+    let short_units = brain.db.local_units(&ep_short.file_id).await.unwrap();
+    assert_eq!(
+        short_units
+            .iter()
+            .map(|u| (u.season, u.episode, u.abs_episode))
+            .collect::<Vec<_>>(),
+        vec![(2, 1, None)]
+    );
 
     assert_eq!(
         by_path("Severance/Other Show/Other Show S01E01.mp4").match_state,
