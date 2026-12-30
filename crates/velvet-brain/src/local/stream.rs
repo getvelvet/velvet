@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 use velvet_db::local::{FileRevision, LocalFile, LocalSidecar};
 use velvet_proto::ExternalSubtitle;
 
-use super::{LibraryLease, LocalLibraryConfig, filename, fs_safe, preflight, probe, valid_id};
+use super::{
+    LibraryLease, LocalLibraryConfig, fadvise, filename, fs_safe, preflight, probe, valid_id,
+};
 use crate::BrainState;
 use crate::preflight::{ProbeReport, sniff};
 use crate::watch::proxy::{self, ByteRange, RelayCtx};
@@ -662,7 +664,8 @@ async fn load_sidecar(
 /// Each response owns its file cursor. Only read on demand: a paused body
 /// must check the revision again before it can give Hyper any more bytes.
 struct Reader {
-    file: File,
+    file: Arc<File>,
+    residency: fadvise::Residency,
     revision: FileRevision,
     lease: Arc<LibraryLease>,
     at: u64,
@@ -698,10 +701,10 @@ impl Reader {
         };
         buf.truncate(count);
         self.check()?;
-        self.file.read_exact(&mut buf)?;
+        self.file.as_ref().read_exact(&mut buf)?;
         self.check()?;
-        // The verified cursor is the frontier for any trailing cache advice.
         self.at += count as u64;
+        self.residency.advance(self.at);
         let bytes = Bytes::from(buf);
         // Prefer an unused slot. If both are still held, release our
         // first reference and let its consumer own the allocation.
@@ -781,6 +784,8 @@ pub(crate) async fn relay(
     if start >= end {
         return proxy::unsatisfiable(Some(size));
     }
+    // The subtitle sampler asks for single chunks, players for what follows.
+    let sample = ctx.as_ref().is_some_and(|ctx| ctx.supervised_reader) && end - start <= CHUNK;
     let control = ctx.map(|ctx| (ctx.shutdown, ctx.session_cancel, ctx.lease_hold));
     if control
         .as_ref()
@@ -819,7 +824,9 @@ pub(crate) async fn relay(
         Body::empty()
     } else {
         let lease_rx = lease.subscribe();
+        let file = Arc::new(file);
         let reader = Reader {
+            residency: fadvise::Residency::new(&file, revision, &lease, start, sample),
             file,
             revision,
             lease: lease.clone(),

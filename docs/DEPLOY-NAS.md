@@ -89,4 +89,8 @@ Automated checks cover both templates. [Issue #95](https://github.com/getvelvet/
 
 ## Memory reporting
 
-Docker monitors such as Beszel and Portainer often include kernel-reclaimable Linux page cache in a container's memory graph. After playing large local 4K files, reported memory can climb past 600 MiB even while Velvet's actual anonymous RSS (`total_rss` / `anon` in cgroup stats) stays around 70–150 MiB. That difference is normal OS read-ahead caching that Linux reclaims automatically under memory pressure, not a Velvet memory leak.
+Docker monitors such as Beszel and Portainer usually add the Linux page cache to a container's memory graph: files the kernel keeps in RAM in case they are read again. It isn't memory Velvet holds, and Linux takes it back when something else needs it. For Velvet's own use, look at `anon` in the container's cgroup stats (`total_rss` on older NAS kernels).
+
+While it streams a local file, Velvet drops the parts you have already watched from that cache. It keeps the last 32 to 40 MiB it read for short skips back, plus the start and end of the file. Fifteen seconds after playback stops, only the start and end remain. Two cases use more: while two screens play the same file, what they have read stays cached until one of them stops or has been paused for five minutes, and ZFS keeps its own cache (ARC), which Velvet can't influence.
+
+`ffmpeg` runs inside the container too. When it checks subtitle timing at the start of a film, its memory is counted for those few seconds.
