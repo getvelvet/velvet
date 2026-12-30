@@ -5917,6 +5917,54 @@ test "IMDb-only addon shows load by IMDb id and continue under the TMDb id the B
     try expectCmd(&app, "{\"cmd\":\"load_work\",\"media_id\":\"anime:tt0388629\",\"imdb_id\":\"tt0388629\"}");
 }
 
+test "a local-only show loads by its own id, anime included, never through works" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "series:lshow_0123456789abcdef", "lshow_0123456789abcdef" },
+        .{ "anime:lshow_0123456789abcdef", "lshow_0123456789abcdef" },
+        .{ "series:lshow_0123456789ABCDEF", null },
+        .{ "series:lshow_0123", null },
+        .{ "movie:lshow_0123456789abcdef", null },
+        .{ "lshow_0123456789abcdef", null },
+        .{ "series:1399", null },
+    }) |case| {
+        const got = state.parseLocalShowId(case[0]);
+        if (case[1]) |want| try std.testing.expectEqualStrings(want, got.?) else try std.testing.expect(got == null);
+    }
+    app.section = .tv_shows;
+    app.tab = .trending;
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"trending","section":"tv","title":"TV","items":[
+        \\  {"id":"series:lshow_0123456789abcdef","ids":{},"kind":"series","title":"Looney Tunes","overview":""},
+        \\  {"id":"anime:lshow_fedcba9876543210","ids":{},"kind":"anime","title":"Shorts","overview":""}
+        \\]}]}
+    );
+    if (app.focus_zone != .content_grid) app.onDpad(.down);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_series\",\"show_id\":\"lshow_0123456789abcdef\",\"media_id\":\"series:lshow_0123456789abcdef\"}");
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:lshow_0123456789abcdef","ids":{},"kind":"series","title":"Looney Tunes","overview":""},
+        \\ "active_season":1930,
+        \\ "seasons":[{"season_number":1930,"name":"1930","overview":"","episode_count":1},
+        \\            {"season_number":1932,"name":"1932","overview":"","episode_count":1}],
+        \\ "episodes":[{"season":1930,"episode":1,"title":"Sinkin' in the Bathtub","overview":""}]}
+    );
+    try std.testing.expect(!app.series.loading);
+    drainCmds(&app);
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_season\",\"show_id\":\"lshow_0123456789abcdef\",\"season\":1932}");
+    app.onDpad(.back);
+
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_series\",\"show_id\":\"lshow_fedcba9876543210\",\"media_id\":\"anime:lshow_fedcba9876543210\"}");
+}
+
 /// A Brain with TMDb: Movies Studios + Series Networks alongside their Lists (Popular kept there).
 const STUDIOS_NETWORKS_DISCOVERY =
     \\{"categories":[

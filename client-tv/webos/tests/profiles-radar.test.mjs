@@ -3793,3 +3793,28 @@ test("an IMDb-only show loads by that id, its seasons and its episode tray too",
   assert.equal(shown().at(-1).failed, true);
   assert.match(tv.el("toast").textContent, /TMDb key/);
 });
+
+test("a local-only show loads its details, seasons and episode tray by its own id", async () => {
+  const tv = shell();
+  await tv.start();
+  const id = "lshow_0123456789abcdef";
+  const asked = [];
+  tv.server.route = req => {
+    asked.push(req.path);
+    if (req.path === `series/${id}`) return response({
+      item: { id: `series:${id}`, kind: "series", ids: {}, title: "Looney Tunes" }, active_season: 1930,
+      seasons: [{ season_number: 1930, name: "1930" }, { season_number: 1932, name: "1932" }],
+      episodes: [{ season: 1930, episode: 1 }],
+    });
+    if (req.path === `series/${id}/season/1932`) return response({ season: 1932, episodes: [{ season: 1932, episode: 1 }] });
+  };
+  const shown = () => tv.feeds.filter(f => f.kind === ABI.FeedKind.series);
+  const settle = async () => { for (let i = 0; i < 5; i++) await flush(); };
+  tv.executeCommand({ cmd: "load_series", show_id: id, media_id: `series:${id}` });
+  await settle();
+  assert.equal(shown().at(-1).data.item.id, `series:${id}`);
+  tv.executeCommand({ cmd: "load_season", show_id: id, season: 1932 });
+  await settle();
+  assert.equal(shown().at(-1).data.season, 1932);
+  assert.equal(asked.some(path => path.startsWith("works/")), false);
+});

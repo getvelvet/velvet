@@ -177,8 +177,9 @@ sealed interface EngineCommand {
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
 
     /** The same for a show an addon lists by IMDb id only; the Brain finds out which show it is. */
-    data class LoadImdbSeries(val imdbId: String, val mediaId: String) : EngineCommand
-    data class LoadImdbSeason(val imdbId: String, val season: Int) : EngineCommand
+    /** A show without a TMDb id: [showId] is an IMDb id or a local-only `lshow_…`. */
+    data class LoadSeriesByShowId(val showId: String, val mediaId: String) : EngineCommand
+    data class LoadSeasonByShowId(val showId: String, val season: Int) : EngineCommand
     /**
      * Work-native detail (AniList Franchise Spine). [fallbackTmdbId] is set for legacy
      * `anime:<tmdb>` cards: the shell loads the legacy TMDb series view only when the Brain
@@ -542,22 +543,22 @@ sealed interface EngineCommand {
                 }
                 "load_series" -> {
                     val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
-                    val imdbId = o.str("imdb_id")?.takeIf(MediaIds::isImdbId)
+                    val showId = MediaIds.commandShowId(o)
                     val mediaId = o.str("media_id")
                     when {
                         tmdbId != null -> LoadSeries(tmdbId, mediaId)
-                        imdbId != null && mediaId != null -> LoadImdbSeries(imdbId, mediaId)
+                        showId != null && mediaId != null -> LoadSeriesByShowId(showId, mediaId)
                         else -> null
                     }
                 }
                 "load_season" -> {
                     val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
-                    val imdbId = o.str("imdb_id")?.takeIf(MediaIds::isImdbId)
+                    val showId = MediaIds.commandShowId(o)
                     when {
                         // Season 0 is the specials.
                         season == null || season < 0 -> null
                         tmdbId != null -> LoadSeason(tmdbId, season)
-                        imdbId != null -> LoadImdbSeason(imdbId, season)
+                        showId != null -> LoadSeasonByShowId(showId, season)
                         else -> null
                     }
                 }
@@ -1270,11 +1271,21 @@ object MediaIds {
     private val SERIES_PREFIXES = listOf("series:", "anime:", "tv:")
     private val IMDB_ID = Regex("tt[0-9]{1,12}")
 
+    /** A show that only a `tvshow.nfo` on the Brain describes. */
+    private val LOCAL_SHOW_ID = Regex("lshow_[0-9a-f]{16}")
+
     fun isImdbId(id: String): Boolean = IMDB_ID.matches(id)
 
-    /** The `tt…` of a show known only by its IMDb id (`series:tt0944947`). */
-    fun imdbShow(mediaId: String): String? =
-        SERIES_PREFIXES.firstOrNull(mediaId::startsWith)?.let(mediaId::removePrefix)?.takeIf(::isImdbId)
+    fun isLocalShowId(id: String): Boolean = LOCAL_SHOW_ID.matches(id)
+
+    /** The show a `load_series` / `load_season` names when it has no TMDb id. */
+    fun commandShowId(o: JSONObject): String? =
+        o.str("show_id")?.takeIf(::isLocalShowId) ?: o.str("imdb_id")?.takeIf(::isImdbId)
+
+    /** The id of a show without a TMDb one (`series:tt0944947`, `series:lshow_…`). */
+    fun showWithoutTmdb(mediaId: String): String? =
+        SERIES_PREFIXES.firstOrNull(mediaId::startsWith)?.let(mediaId::removePrefix)
+            ?.takeIf { isImdbId(it) || isLocalShowId(it) }
 
     /** Work-graph ids (`al:<anilist>` / `work:<velvet work>`) open the AniList Franchise Spine. */
     fun isNativeWork(mediaId: String): Boolean {

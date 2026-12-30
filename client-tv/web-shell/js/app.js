@@ -442,9 +442,9 @@
     if (!tmdbId && mediaId) {
       var m = /^(?:series|tv|anime):(\d+)$/.exec(mediaId);
       if (m) tmdbId = parseInt(m[1], 10);
-      // A show known only by its IMDb id is asked for by that.
-      var imdb = /^(?:series|tv|anime):(tt\d+)$/.exec(mediaId);
-      if (imdb) return { kind: "tmdb", tmdbId: imdb[1], season: sn, mediaId: mediaId };
+      // A show without a TMDb id is asked for by the id it has.
+      var other = /^(?:series|tv|anime):(tt\d+|lshow_[0-9a-f]{16})$/.exec(mediaId);
+      if (other) return { kind: "tmdb", tmdbId: other[1], season: sn, mediaId: mediaId };
     }
     if (tmdbId > 0) {
       return { kind: "tmdb", tmdbId: tmdbId, season: sn, mediaId: mediaId };
@@ -1112,7 +1112,7 @@
 
   function loadPlaybackQueueForEpisode(mediaId, season, episode, playbackId, partId) {
     state.playbackQueueCtx = null;
-    var m = /^(?:series|tv|anime):(\d+|tt\d+)$/.exec(mediaId);
+    var m = /^(?:series|tv|anime):(\d+|tt\d+|lshow_[0-9a-f]{16})$/.exec(mediaId);
     var nativeWork = /^(?:al|work):\d+$/.test(mediaId);
     if ((!m && !nativeWork) || season == null || episode == null) return;
     var brain = state.brain;
@@ -1648,7 +1648,7 @@
         break;
 
       case "load_series":
-        var showId = cmd.tmdb_id || cmd.imdb_id;
+        var showId = cmd.tmdb_id || cmd.imdb_id || cmd.show_id;
         if (!brain.connected || !showId) return;
         syncRadar();
         state.activeSeriesTmdb = showId;
@@ -1672,7 +1672,7 @@
 
       case "load_season":
         if (!brain.connected) return;
-        var tid = cmd.tmdb_id || cmd.imdb_id || state.activeSeriesTmdb;
+        var tid = cmd.tmdb_id || cmd.imdb_id || cmd.show_id || state.activeSeriesTmdb;
         if (!tid) return;
         state.seriesGen += 1;
         (function (gen, id, sn) {
