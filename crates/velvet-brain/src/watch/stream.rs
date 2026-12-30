@@ -15,6 +15,7 @@ use axum::body::Bytes;
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
+use super::hvcc;
 use super::supervisor::Supervised;
 
 /// Maximum unread fragment bytes retained in memory before engaging closed-loop loopback pacing.
@@ -23,6 +24,8 @@ const PACE_HIGH_BYTES: usize = 16 * 1024 * 1024;
 const PACE_LOW_BYTES: usize = 8 * 1024 * 1024;
 /// Hard cap on ring memory if a client stops reading completely (until idle teardown reaps it).
 const MAX_RING_BYTES: usize = 32 * 1024 * 1024;
+/// Hard cap on leading fragments buffered while waiting to repair an empty HEVC `hvcC`.
+const MAX_HVCC_REPAIR_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StreamProgress {
@@ -64,10 +67,34 @@ impl StreamPipe {
         start_key: u64,
         child: Supervised,
         stdout: tokio::process::ChildStdout,
+        cached_hvcc: Arc<Mutex<Option<Vec<u8>>>>,
         pace_cb: impl Fn(bool) + Send + Sync + 'static,
         shutdown: watch::Receiver<bool>,
         session_cancel: watch::Receiver<bool>,
     ) -> Arc<Self> {
+        Self::start_reader(
+            start_key,
+            Some(child),
+            stdout,
+            cached_hvcc,
+            pace_cb,
+            shutdown,
+            session_cancel,
+        )
+    }
+
+    fn start_reader<R>(
+        start_key: u64,
+        child: Option<Supervised>,
+        reader: R,
+        cached_hvcc: Arc<Mutex<Option<Vec<u8>>>>,
+        pace_cb: impl Fn(bool) + Send + Sync + 'static,
+        shutdown: watch::Receiver<bool>,
+        session_cancel: watch::Receiver<bool>,
+    ) -> Arc<Self>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
         let initial = StreamProgress {
             next_seq: 0,
             done: false,
@@ -88,13 +115,13 @@ impl StreamPipe {
             cancel_tx: watch::channel(false).0,
             reader_seq: AtomicUsize::new(0),
             reader_attached: AtomicBool::new(false),
-            child: tokio::sync::Mutex::new(Some(child)),
+            child: tokio::sync::Mutex::new(child),
             reader_task: Mutex::new(None),
         });
 
         let p = pipe.clone();
         let handle = tokio::spawn(async move {
-            p.pump_stdout(stdout, pace_cb, shutdown, session_cancel)
+            p.pump_stdout(reader, cached_hvcc, pace_cb, shutdown, session_cancel)
                 .await;
         });
         *pipe.reader_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -202,21 +229,67 @@ impl StreamPipe {
         self.progress_tx.send_replace(snap);
     }
 
-    async fn pump_stdout(
+    async fn pump_stdout<R>(
         self: Arc<Self>,
-        mut stdout: tokio::process::ChildStdout,
+        mut stdout: R,
+        cached_hvcc: Arc<Mutex<Option<Vec<u8>>>>,
         pace_cb: impl Fn(bool) + Send + Sync + 'static,
         mut shutdown: watch::Receiver<bool>,
         mut session_cancel: watch::Receiver<bool>,
-    ) {
+    ) where
+        R: tokio::io::AsyncRead + Unpin,
+    {
         let mut cancel_rx = self.cancel_tx.subscribe();
         let mut buf = Vec::<u8>::with_capacity(256 * 1024);
         let mut read_tmp = vec![0u8; 64 * 1024];
         let mut pending_init = Vec::<u8>::new();
+        let mut init_seen = false;
         let mut init_emitted = false;
+        struct HeldInit {
+            init: Vec<u8>,
+            frags: Vec<Bytes>,
+            frag_bytes: usize,
+        }
+        let mut held_init: Option<HeldInit> = None;
         let mut frags_emitted: usize = 0;
         let mut pending_frag = Vec::<u8>::new();
         let mut saw_moof = false;
+
+        let flush_held =
+            |held: HeldInit, init: Vec<u8>, init_emitted: &mut bool, frags_emitted: &mut usize| {
+                let count = held.frags.len();
+                self.push_init_and_fragments(Bytes::from(init), held.frags, &pace_cb);
+                *init_emitted = true;
+                *frags_emitted += count;
+            };
+
+        let emit_or_buffer_fragment =
+            |frag: Bytes,
+             held_init: &mut Option<HeldInit>,
+             init_emitted: &mut bool,
+             frags_emitted: &mut usize| {
+                let Some(mut held) = held_init.take() else {
+                    self.push_fragment(frag, &pace_cb);
+                    *frags_emitted += 1;
+                    return;
+                };
+                if let Some((repaired_init, hvcc_box)) =
+                    hvcc::repair_empty_hevc_init(&held.init, &frag)
+                {
+                    *cached_hvcc.lock().unwrap_or_else(|e| e.into_inner()) = Some(hvcc_box);
+                    held.frags.push(frag);
+                    flush_held(held, repaired_init, init_emitted, frags_emitted);
+                    return;
+                }
+                held.frag_bytes = held.frag_bytes.saturating_add(frag.len());
+                held.frags.push(frag);
+                if held.frag_bytes >= MAX_HVCC_REPAIR_BUFFER_BYTES {
+                    let raw_init = std::mem::take(&mut held.init);
+                    flush_held(held, raw_init, init_emitted, frags_emitted);
+                } else {
+                    *held_init = Some(held);
+                }
+            };
 
         loop {
             if *shutdown.borrow() || *session_cancel.borrow() || *cancel_rx.borrow() {
@@ -252,14 +325,6 @@ impl StreamPipe {
 
             let n = match read_res {
                 Ok(0) => {
-                    // EOF from ffmpeg: flush any remaining complete fragment bytes.
-                    if !pending_frag.is_empty() && saw_moof {
-                        self.push_fragment(
-                            Bytes::from(std::mem::take(&mut pending_frag)),
-                            &pace_cb,
-                        );
-                        frags_emitted += 1;
-                    }
                     // Reap the exiting child promptly so its global MAX_FFMPEG permit is
                     // released and mid-stream failures (non-zero exit) are never masked as
                     // clean EOF.
@@ -267,6 +332,23 @@ impl StreamPipe {
                         Some(child) => child.wait_exit_ok(Duration::from_millis(500)).await,
                         None => true,
                     };
+                    // If EOF arrived while still holding an empty-hvcC init (e.g. truncated
+                    // lone `moof`, audio-only fragment, or early ffmpeg exit), never publish
+                    // the unrepaired init: fail startup cleanly so `open_stream` can retry
+                    // without fast-probe or fall back to HLS.
+                    if held_init.is_some() {
+                        pace_cb(false);
+                        self.finish(true);
+                        break;
+                    }
+                    // EOF from ffmpeg: flush any remaining trailing fragment bytes.
+                    if !pending_frag.is_empty() && saw_moof {
+                        self.push_fragment(
+                            Bytes::from(std::mem::take(&mut pending_frag)),
+                            &pace_cb,
+                        );
+                        frags_emitted += 1;
+                    }
                     pace_cb(false);
                     self.finish(!init_emitted || frags_emitted == 0 || !child_ok);
                     break;
@@ -300,21 +382,44 @@ impl StreamPipe {
                         let box_slice = &buf[offset..offset + box_len];
                         offset += box_len;
 
-                        if !init_emitted {
+                        if !init_seen {
                             pending_init.extend_from_slice(box_slice);
                             if &box_type == b"moov" {
-                                self.push_init(Bytes::from(std::mem::take(&mut pending_init)));
-                                init_emitted = true;
+                                init_seen = true;
+                                if hvcc::hevc_config_is_empty(&pending_init) {
+                                    let cached = cached_hvcc
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    if let Some(repaired) = cached
+                                        .as_deref()
+                                        .and_then(|b| hvcc::splice_hvcc_box(&pending_init, b))
+                                    {
+                                        pending_init.clear();
+                                        self.push_init(Bytes::from(repaired));
+                                        init_emitted = true;
+                                    } else {
+                                        held_init = Some(HeldInit {
+                                            init: std::mem::take(&mut pending_init),
+                                            frags: Vec::new(),
+                                            frag_bytes: 0,
+                                        });
+                                    }
+                                } else {
+                                    self.push_init(Bytes::from(std::mem::take(&mut pending_init)));
+                                    init_emitted = true;
+                                }
                             }
                         } else {
                             match &box_type {
                                 b"moof" => {
                                     if saw_moof && !pending_frag.is_empty() {
-                                        self.push_fragment(
+                                        emit_or_buffer_fragment(
                                             Bytes::from(std::mem::take(&mut pending_frag)),
-                                            &pace_cb,
+                                            &mut held_init,
+                                            &mut init_emitted,
+                                            &mut frags_emitted,
                                         );
-                                        frags_emitted += 1;
                                     }
                                     pending_frag.extend_from_slice(box_slice);
                                     saw_moof = true;
@@ -322,11 +427,12 @@ impl StreamPipe {
                                 b"mdat" => {
                                     pending_frag.extend_from_slice(box_slice);
                                     if saw_moof {
-                                        self.push_fragment(
+                                        emit_or_buffer_fragment(
                                             Bytes::from(std::mem::take(&mut pending_frag)),
-                                            &pace_cb,
+                                            &mut held_init,
+                                            &mut init_emitted,
+                                            &mut frags_emitted,
                                         );
-                                        frags_emitted += 1;
                                         saw_moof = false;
                                     }
                                 }
@@ -370,6 +476,31 @@ impl StreamPipe {
                 failed: g.failed,
             }
         };
+        self.progress_tx.send_replace(snap);
+    }
+
+    fn push_init_and_fragments(&self, init: Bytes, frags: Vec<Bytes>, pace_cb: &impl Fn(bool)) {
+        let (snap, should_pace) = {
+            let mut g = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+            g.init = Some(init);
+            for frag in frags {
+                g.buffered_bytes = g.buffered_bytes.saturating_add(frag.len());
+                g.fragments.push_back(frag);
+            }
+            let next_seq = g.base_seq + g.fragments.len();
+            let should_pace = g.buffered_bytes >= PACE_HIGH_BYTES;
+            (
+                StreamProgress {
+                    next_seq,
+                    done: g.done,
+                    failed: g.failed,
+                },
+                should_pace,
+            )
+        };
+        if should_pace {
+            pace_cb(true);
+        }
         self.progress_tx.send_replace(snap);
     }
 
@@ -489,5 +620,134 @@ mod tests {
         tiny_box.extend_from_slice(&4u32.to_be_bytes());
         tiny_box.extend_from_slice(b"free");
         assert_eq!(peek_bmff_box_checked(&tiny_box), BmffPeek::Malformed);
+    }
+
+    fn make_audio_only_fragment() -> Vec<u8> {
+        let audio_sample = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        let make_traf = |off: u32| {
+            let tfhd =
+                hvcc::tests::mp4_box(b"tfhd", &[&[0, 0x02, 0x00, 0x00], &2u32.to_be_bytes()]);
+            let trun = hvcc::tests::mp4_box(
+                b"trun",
+                &[
+                    &[0, 0x00, 0x02, 0x01],
+                    &1u32.to_be_bytes(),
+                    &off.to_be_bytes(),
+                    &(audio_sample.len() as u32).to_be_bytes(),
+                ],
+            );
+            hvcc::tests::mp4_box(b"traf", &[&tfhd, &trun])
+        };
+        let moof_size = hvcc::tests::mp4_box(b"moof", &[&make_traf(0)]).len() as u32;
+        let moof = hvcc::tests::mp4_box(b"moof", &[&make_traf(moof_size + 8)]);
+        let mdat = hvcc::tests::mp4_box(b"mdat", &[&audio_sample]);
+        [moof, mdat].concat()
+    }
+
+    #[tokio::test]
+    async fn stream_pipe_holds_empty_hvcc_across_audio_first_fragment_and_caches_for_seeks() {
+        use tokio::io::AsyncWriteExt;
+
+        let init = hvcc::tests::make_hevc_init(&[], 1, false, false);
+        let audio_frag = make_audio_only_fragment();
+        let vps = [0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF];
+        let sps = hvcc::tests::make_hevc_sps(153, 2, 1, 0);
+        let pps = [0x44, 0x01, 0xC1, 0x72, 0xB4, 0x62];
+        let video_frag = hvcc::tests::make_hevc_fragment(1, &[&vps, &sps, &pps], false);
+
+        let cached_hvcc = Arc::new(Mutex::new(None));
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let (_cn_tx, cn_rx) = watch::channel(false);
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let pipe = StreamPipe::start_reader(
+            0,
+            None,
+            reader,
+            cached_hvcc.clone(),
+            |_| {},
+            sd_rx.clone(),
+            cn_rx.clone(),
+        );
+
+        // Write empty-hvcC init + audio-only fragment first: init must stay held.
+        writer.write_all(&init).await.unwrap();
+        writer.write_all(&audio_frag).await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            pipe.get_chunk(0, &|_| {}).is_none(),
+            "init held while audio-only"
+        );
+
+        // Now write video keyframe fragment: init repairs and flushes [init, audio, video].
+        writer.write_all(&video_frag).await.unwrap();
+        drop(writer);
+        pipe.wait_init(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let emitted_init = pipe.get_chunk(0, &|_| {}).unwrap();
+        assert!(!hvcc::hevc_config_is_empty(&emitted_init));
+        assert_eq!(
+            pipe.get_chunk(1, &|_| {}).unwrap().as_ref(),
+            audio_frag.as_slice()
+        );
+        assert_eq!(
+            pipe.get_chunk(2, &|_| {}).unwrap().as_ref(),
+            video_frag.as_slice()
+        );
+        assert!(
+            cached_hvcc.lock().unwrap().is_some(),
+            "rebuilt hvcC cached on session"
+        );
+
+        // Subsequent seek: empty-hvcC init is repaired immediately from cached_hvcc even
+        // when the first fragment has no video parameter sets.
+        let (mut w2, r2) = tokio::io::duplex(64 * 1024);
+        let pipe2 = StreamPipe::start_reader(10, None, r2, cached_hvcc, |_| {}, sd_rx, cn_rx);
+        w2.write_all(&init).await.unwrap();
+        w2.write_all(&audio_frag).await.unwrap();
+        drop(w2);
+        pipe2
+            .wait_init(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        let seek_init = pipe2.get_chunk(0, &|_| {}).unwrap();
+        assert_eq!(seek_init, emitted_init);
+    }
+
+    #[tokio::test]
+    async fn stream_pipe_fails_cleanly_on_early_eof_without_repairable_video() {
+        use tokio::io::AsyncWriteExt;
+
+        let init = hvcc::tests::make_hevc_init(&[], 1, false, false);
+        let lone_moof = hvcc::tests::mp4_box(b"moof", &[&[0u8; 16]]);
+        let audio_frag = make_audio_only_fragment();
+
+        for (label, trailing) in [
+            ("init only", Vec::new()),
+            ("init + lone moof", lone_moof),
+            ("init + audio-only fragment", audio_frag),
+        ] {
+            let cached_hvcc = Arc::new(Mutex::new(None));
+            let (_sd_tx, sd_rx) = watch::channel(false);
+            let (_cn_tx, cn_rx) = watch::channel(false);
+            let (mut writer, reader) = tokio::io::duplex(16 * 1024);
+            let pipe = StreamPipe::start_reader(0, None, reader, cached_hvcc, |_| {}, sd_rx, cn_rx);
+
+            writer.write_all(&init).await.unwrap();
+            if !trailing.is_empty() {
+                writer.write_all(&trailing).await.unwrap();
+            }
+            drop(writer);
+            let res = pipe
+                .wait_init(Instant::now() + Duration::from_secs(2))
+                .await;
+            assert_eq!(res, Err(false), "{label}: early EOF must fail startup");
+            assert!(
+                pipe.get_chunk(0, &|_| {}).is_none(),
+                "{label}: empty-hvcC init must never be served"
+            );
+        }
     }
 }

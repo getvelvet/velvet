@@ -321,6 +321,22 @@ async fn serve_scratch(
     (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
+/// Serve an HLS `init.mp4` scratch file, repairing an empty HEVC `hvcC` when present.
+async fn serve_init_scratch(
+    session: &Session,
+    path: std::path::PathBuf,
+    revision: u32,
+) -> Response {
+    let Ok(body) = super::read_init_segment(session, path).await else {
+        return not_found();
+    };
+    if revision != session.revision() {
+        return not_found();
+    }
+    session.touch_media(body.len() as u64);
+    (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp4")], body).into_response()
+}
+
 /// `{n}.m4s` → `n`; nothing else parses.
 fn segment_number(file: &str) -> Option<usize> {
     let n = file.strip_suffix(".m4s")?;
@@ -343,7 +359,7 @@ async fn vod_init(
         .vod_file_at_revision(&session, None, revision)
         .await
     {
-        Ok(path) => serve_scratch(&session, path, "video/mp4", revision).await,
+        Ok(path) => serve_init_scratch(&session, path, revision).await,
         Err(err) => error_reply(err),
     }
 }
@@ -402,12 +418,11 @@ async fn event_segment(
     };
     match state.watch.event_file(&session, generation, segment).await {
         Ok(path) => {
-            let kind = if segment.is_some() {
-                "video/iso.segment"
+            let reply = if segment.is_some() {
+                serve_scratch(&session, path, "video/iso.segment", revision).await
             } else {
-                "video/mp4"
+                serve_init_scratch(&session, path, revision).await
             };
-            let reply = serve_scratch(&session, path, kind, revision).await;
             if segment.is_some() {
                 state.watch.maybe_prewarm_auto_embedded_subtitle(&session);
             }

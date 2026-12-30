@@ -20,7 +20,7 @@
 
 pub mod accounts;
 pub mod budget;
-mod codec;
+pub(crate) mod codec;
 pub(crate) mod mkv;
 pub mod model;
 pub(crate) mod mp4;

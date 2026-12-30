@@ -3299,3 +3299,249 @@ async fn issue_25_mkv_without_ffmpeg_reports_ffmpeg_missing_in_plan_and_session(
     brain_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn real_ffmpeg_empty_hvcc_is_repaired_on_both_stream_and_hls_init() {
+    let Some(info) = supervisor::probe_ffmpeg().await else {
+        eprintln!("skipping: no usable ffmpeg on this machine");
+        return;
+    };
+    let dir = scratch("empty-hvcc-repair");
+    let with_hdr = dir.join("hevc-with-hdr.mkv");
+    let status = tokio::process::Command::new(&info.path)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=3",
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "repeat-headers=1:keyint=24:min-keyint=24:log-level=error",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-cluster_time_limit",
+            "1000",
+        ])
+        .arg(&with_hdr)
+        .status()
+        .await;
+    if !matches!(status, Ok(s) if s.success()) {
+        eprintln!("skipping: ffmpeg/libx265 unavailable");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    // Strip Matroska CodecPrivate (EBML ID 0x63A2) by replacing it with an EBML Void (0xEC)
+    // of identical byte length so Cues/offsets stay valid while the container has no hvcC.
+    let mut raw = std::fs::read(&with_hdr).unwrap();
+    let cp_idx = raw
+        .windows(2)
+        .position(|w| w == [0x63, 0xA2])
+        .expect("libx265 MKV must contain CodecPrivate");
+    let b0 = raw[cp_idx + 2];
+    let (vlen, sz) = if (b0 & 0x80) != 0 {
+        (1usize, usize::from(b0 & 0x7F))
+    } else if (b0 & 0x40) != 0 {
+        (
+            2usize,
+            (usize::from(b0 & 0x3F) << 8) | usize::from(raw[cp_idx + 3]),
+        )
+    } else {
+        panic!("unexpected CodecPrivate VINT size header: {b0:#x}");
+    };
+    let total = 2 + vlen + sz;
+    let void_el = if total - 2 <= 126 {
+        let mut v = vec![0xEC, 0x80 | ((total - 2) as u8)];
+        v.resize(total, 0);
+        v
+    } else {
+        let rem = total - 3;
+        let mut v = vec![0xEC, 0x40 | ((rem >> 8) as u8), (rem & 0xFF) as u8];
+        v.resize(total, 0);
+        v
+    };
+    raw[cp_idx..cp_idx + total].copy_from_slice(&void_el);
+    let no_hdr = dir.join("hevc-no-hdr.mkv");
+    std::fs::write(&no_hdr, &raw).unwrap();
+
+    let size_bytes = std::fs::metadata(&no_hdr).unwrap().len();
+    let url = serve_file(no_hdr.clone()).await;
+    let prober = crate::preflight::Prober::for_local_testing();
+    let report = prober.probe(&url, &[]).await.unwrap();
+    let facts = lanes::SourceFacts::from_container(&report.facts, None);
+    let read = prober
+        .read_cue_index(&url, &[], Duration::from_secs(5))
+        .await;
+    let keyframes_ms = read
+        .ok()
+        .map(|cue| cue.index.keyframes_ms)
+        .filter(|ks| ks.len() >= 2);
+    assert!(
+        keyframes_ms.is_some(),
+        "fixture MKV must carry >=2 Cues keyframes for VOD remux"
+    );
+
+    let service = Arc::new(WatchService::new(&dir.join("data")).unwrap());
+    service.set_allow_private(true);
+    service.set_ffmpeg_for_tests(Some(info.clone()));
+
+    let mut screen = chrome();
+    screen.hevc = true;
+    screen.hevc_10 = Some(true);
+    let plan = lanes::plan_lane(
+        &facts,
+        &screen,
+        &Env {
+            ffmpeg: true,
+            locality: Locality::Lan,
+        },
+        false,
+    );
+    assert!(
+        matches!(
+            plan.lane,
+            Lane::Remux {
+                video: lanes::VideoCopy { tag_hvc1: true, .. },
+                ..
+            }
+        ),
+        "expected hvc1 remux lane, got {:?}",
+        plan.lane
+    );
+
+    let duration_secs = facts.duration_ms.map(|ms| ms as f64 / 1000.0);
+    // 1) Streaming fMP4 path (/stream.mp4) repairs empty hvcC before serving chunk 0 and
+    //    produces a valid decodable HEVC stream.
+    let stream_session = service
+        .create_session(NewSession {
+            source: SourceRecord::new(
+                "pb-hvcc-stream".into(),
+                url.clone(),
+                vec![],
+                Some("hevc-no-hdr.mkv".into()),
+                Some(size_bytes),
+                None,
+                None,
+                (Some("movie:99".into()), None, None),
+            )
+            .with_facts(&facts),
+            plan: plan.clone(),
+            playback_id: "pb-hvcc-stream".into(),
+            meta: SessionMeta {
+                duration_secs,
+                ..Default::default()
+            },
+            owner_principal: "test".into(),
+            start_secs: 0.0,
+            keyframes_ms: keyframes_ms.clone(),
+            cue_index: None,
+            debrid_lease: None,
+            addon_hold: None,
+            audio_channels: Some(2),
+        })
+        .unwrap();
+    let pipe = service
+        .open_stream(&stream_session, Some(0.0), stream_session.revision())
+        .await
+        .unwrap();
+    let init_chunk = pipe.get_chunk(0, &|_| {}).expect("repaired init chunk");
+    assert!(
+        !hvcc::hevc_config_is_empty(&init_chunk),
+        "stream init chunk must carry rebuilt non-empty hvcC"
+    );
+    let frag1 = pipe.get_chunk(1, &|_| {}).expect("first media fragment");
+    let combined_mp4 = dir.join("repaired-stream.mp4");
+    std::fs::write(
+        &combined_mp4,
+        [init_chunk.as_ref(), frag1.as_ref()].concat(),
+    )
+    .unwrap();
+    let decode = tokio::process::Command::new(&info.path)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(&combined_mp4)
+        .args(["-frames:v", "1", "-f", "null", "-"])
+        .status()
+        .await
+        .unwrap();
+    assert!(decode.success(), "repaired stream.mp4 must decode cleanly");
+
+    // 2) HLS init.mp4 path (covers MSE HLS AND Safari native HLS) repairs empty hvcC on serve
+    //    even on a fresh session without a pre-warmed stream cache.
+    let hls_session = service
+        .create_session(NewSession {
+            source: SourceRecord::new(
+                "pb-hvcc-hls".into(),
+                url,
+                vec![],
+                Some("hevc-no-hdr.mkv".into()),
+                Some(size_bytes),
+                None,
+                None,
+                (Some("movie:100".into()), None, None),
+            )
+            .with_facts(&facts),
+            plan,
+            playback_id: "pb-hvcc-hls".into(),
+            meta: SessionMeta {
+                duration_secs,
+                ..Default::default()
+            },
+            owner_principal: "test".into(),
+            start_secs: 0.0,
+            keyframes_ms,
+            cue_index: None,
+            debrid_lease: None,
+            addon_hold: None,
+            audio_channels: Some(2),
+        })
+        .unwrap();
+    let init_path = service.vod_file(&hls_session, None).await.unwrap();
+    let raw_disk_init = read_scratch(init_path.clone()).await.unwrap();
+    assert!(
+        hvcc::hevc_config_is_empty(&raw_disk_init),
+        "raw ffmpeg HLS init.mp4 reproduces empty hvcC"
+    );
+    let served_init = read_init_segment(&hls_session, init_path).await.unwrap();
+    assert!(
+        !hvcc::hevc_config_is_empty(&served_init),
+        "served HLS init.mp4 must carry rebuilt non-empty hvcC"
+    );
+    assert!(
+        hls_session.cached_hvcc_bytes().is_some(),
+        "rebuilt hvcC should be cached on the session"
+    );
+    let seg0_path = service.vod_file(&hls_session, Some(0)).await.unwrap();
+    let seg0_bytes = read_scratch(seg0_path).await.unwrap();
+    let combined_hls = dir.join("repaired-hls.mp4");
+    std::fs::write(
+        &combined_hls,
+        [served_init.as_slice(), seg0_bytes.as_slice()].concat(),
+    )
+    .unwrap();
+    let decode_hls = tokio::process::Command::new(&info.path)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(&combined_hls)
+        .args(["-frames:v", "1", "-f", "null", "-"])
+        .status()
+        .await
+        .unwrap();
+    assert!(
+        decode_hls.success(),
+        "repaired HLS init.mp4 + 0.m4s must decode cleanly"
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
