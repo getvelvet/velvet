@@ -131,6 +131,7 @@ test("D4-02: StarfishPlayer._reportProgress sends RFC 3339 last_played string (n
   const fakeVideo = {
     currentTime: 325.5,
     duration: 1800,
+    videoWidth: 1920, videoHeight: 1080,
     paused: false,
     style: {},
     addEventListener(name, cb) { listeners[name] = cb; },
@@ -143,6 +144,8 @@ test("D4-02: StarfishPlayer._reportProgress sends RFC 3339 last_played string (n
   player.kind = "movie";
   player.title = "Dune";
   player.active = true;
+  player.languages = {};
+  listeners.playing();
 
   player._reportProgress(false, false, false);
   assert.equal(posted.length, 1);
@@ -159,10 +162,12 @@ test("Radar sees actual LG playback time rather than the resumed position or a p
   const reports = [];
   const handlers = {};
   const video = { currentTime: 700, duration: 1800, paused: false, style: {},
+    videoWidth: 1920, videoHeight: 1080,
     addEventListener(name, cb) { handlers[name] = cb; } };
   const player = new StarfishPlayer({ video,
     brain: { postProgress: body => reports.push(body) } });
-  Object.assign(player, { mediaId: "movie:42", active: true, buffering: false, _lastTickPos: 700 });
+  Object.assign(player, { mediaId: "movie:42", active: true, buffering: false, _lastTickPos: 700, languages: {} });
+  handlers.playing();
   const advance = seconds => {
     for (let i = 0; i < seconds; i++) { video.currentTime++; handlers.timeupdate(); }
   };

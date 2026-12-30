@@ -2,6 +2,7 @@
 
 package tv.getvelvet
 
+import android.net.Uri
 import android.util.Log
 import android.util.SparseArray
 import androidx.media3.common.C
@@ -796,18 +797,19 @@ internal class BoundedDtsMatroskaExtractor(
         fun createDefaultExtractors(
             subtitleParserFactory: SubtitleParser.Factory,
             allowDolbyVision: () -> Boolean = { true },
-        ): Array<Extractor> =
-            DefaultExtractorsFactory()
-                .setSubtitleParserFactory(subtitleParserFactory)
-                .createExtractors()
-                .map {
-                    if (it is MatroskaExtractor) {
-                        BoundedDtsMatroskaExtractor(subtitleParserFactory, allowDolbyVision = allowDolbyVision)
-                    } else {
-                        it
-                    }
+            uri: Uri? = null,
+            responseHeaders: Map<String, List<String>> = emptyMap(),
+        ): Array<Extractor> {
+            val factory = DefaultExtractorsFactory().setSubtitleParserFactory(subtitleParserFactory)
+            val extractors = if (uri == null) factory.createExtractors() else factory.createExtractors(uri, responseHeaders)
+            return extractors.map {
+                if (it is MatroskaExtractor) {
+                    BoundedDtsMatroskaExtractor(subtitleParserFactory, allowDolbyVision = allowDolbyVision)
+                } else {
+                    it
                 }
-                .toTypedArray()
+            }.toTypedArray()
+        }
     }
 }
 

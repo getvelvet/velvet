@@ -298,7 +298,7 @@
       self._applyPreferredAudio();
       self._reportVideoGeometry();
       var nowMs = self._now();
-      if (!self._firstFrameMs && self._startMs) {
+      if (!self._firstFrameMs) {
         self._firstFrameMs = Math.max(1, nowMs - self._startMs);
       }
       if (self.buffering) {
@@ -407,11 +407,13 @@
       self._dropTracker.sample(self._now(), false, readDroppedFrames(v));
       self._syncCoreClock();
       self.onStateChange({ paused: true });
-      self._reportProgress(false, false);
+      // AVPlay sends pause at the final position just before ended.
+      if (!v.ended) self._reportProgress(false, false);
     });
 
     v.addEventListener("ended", function () {
       if (!self._live() || self.yielded) return;
+      if (!self._hasVideoFrame()) return self.stop(false);
       self._reportProgress(true, true);
       if (typeof self.onEnded === "function" && self.onEnded()) {
         // Caller kept playback/post-episode slate alive.
@@ -1047,15 +1049,21 @@
     return isFinite(this.video.duration) && this.video.duration > 0 ? this.video.duration : null;
   };
 
+  StarfishPlayer.prototype._hasVideoFrame = function () {
+    // An audio-only element can fire playing. Require video dimensions for this source too.
+    return this._firstFrameMs > 0 && !!this._geometry;
+  };
+
   StarfishPlayer.prototype._reportProgress = function (stopped, force, keepalive) {
     if (!this.mediaId || !this.video || this.yielded || this.detached) return;
+    var guest = this.viewer && this.viewer.id === "guest";
+    if (!guest && !this._hasVideoFrame()) return;
     // A stalled source has nothing new to say until it stops.
     if (this.stalled && !stopped) return;
     var pos = this.position();
     var dur = this.stalled ? this.stalled.duration : this._duration();
     this._samplePlaybackTime(pos);
     // Never clobber an existing bookmark with 0s on error or immediate exit
-    var guest = this.viewer && this.viewer.id === "guest";
     if (!guest && !force && pos < 5.0) return;
     // Start Fresh 120s bookmark protection
     if (!guest && !force && this._protectBookmarkUntil && Date.now() < this._protectBookmarkUntil && pos < BOOKMARK_PROTECT_SECS) {
@@ -1075,8 +1083,8 @@
       episode: this.episode,
       position_secs: pos,
       duration_secs: dur,
-      percent: pct,
-      watched: force ? true : (pct >= watchedThreshold),
+      percent: guest ? 0 : pct,
+      watched: !guest && (force || pct >= watchedThreshold),
       last_played: new Date().toISOString(),
       event_seq: this._eventSeq,
       playback_id: this.playbackId || undefined,

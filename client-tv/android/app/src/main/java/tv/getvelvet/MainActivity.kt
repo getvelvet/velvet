@@ -6853,14 +6853,16 @@ class MainActivity :
         resetPlaybackInfo()
         val wasForcedWatched = session === forcedWatchedSession
         forcedWatchedSession = null
-        if (session.viewer?.guest == true || ended || firstFrameRendered || wasForcedWatched) {
+        // An audio-only misprobe can reach EOF without ever showing the episode.
+        val completed = ended && (firstFrameRendered || wasForcedWatched)
+        if (session.viewer?.guest == true || firstFrameRendered || wasForcedWatched) {
             reportProgress(
-                session, positionSecs, durationSecs, ended, refreshAfter = true,
-                forceWatched = ended || wasForcedWatched, playbackStopped = true,
+                session, positionSecs, durationSecs, ended = completed, refreshAfter = true,
+                forceWatched = completed || wasForcedWatched, playbackStopped = true,
             )
         }
         val queue = playbackQueue
-        if (ended && queue != null) {
+        if (completed && queue != null) {
             queue.ended = true
             if (session.viewer?.guest != true) queue.markEpisodeWatchedLocal(queue.currentSeason, queue.currentEpisode)
             playbackOverlayPostEpisode = true
@@ -6868,7 +6870,7 @@ class MainActivity :
             artwork.setPaused(false)
             pushPlaybackQueueJson(queue, durationSecs)
             requestQueueOverlayArt(queue)
-        } else if (!ended && !replacingEpisodePlayback) {
+        } else if (!completed && !replacingEpisodePlayback) {
             clearPlaybackQueueOverlay()
         }
     }
