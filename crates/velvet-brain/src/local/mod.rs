@@ -1115,7 +1115,7 @@ impl BrainState {
             }
         }
         for id in &plan.clear_cache {
-            self.forget_art_index(id).await;
+            sidecar_art::forget_index(&self.db, id).await;
         }
         // No scan may follow that would notice what is no longer used.
         if !plan.clear_cache.is_empty()
@@ -1512,7 +1512,18 @@ pub(crate) async fn reconcile_local_libraries_on_startup(
             _ => {}
         }
     }
-    db.apply_local_library_reconcile(&ops).await
+    db.apply_local_library_reconcile(&ops).await?;
+    // As after a live edit. `BrainState::initialize` then drops the images.
+    for op in &ops {
+        let (LocalLibraryReconcileOp::Delete { library_id }
+        | LocalLibraryReconcileOp::ResetInventory { library_id, .. }
+        | LocalLibraryReconcileOp::SetDisabled { library_id, .. }) = op
+        else {
+            continue;
+        };
+        sidecar_art::forget_index(db, library_id).await;
+    }
+    Ok(())
 }
 
 fn scope_covered_by(wanted: &ScanScope, existing: &ScanScope) -> bool {

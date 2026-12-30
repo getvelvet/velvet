@@ -2193,9 +2193,16 @@ async fn tmdb_series_detail(state: &Arc<BrainState>, tmdb_id: u64) -> Result<Ser
     })
 }
 
+/// Whether a local copy adds an episode the provider doesn't list. In a season it
+/// has nothing on (`whole`) every copy does. Elsewhere only one an `.nfo`
+/// describes: a stray number in a filename is no episode.
+fn adds_to_season(unit: &LocalUnit, whole: bool) -> bool {
+    whole || (unit.abs_episode.is_none() && unit.has_nfo())
+}
+
 /// Episodes of one season that can have been watched: those that aired, and the
-/// ones without a date the household has a copy of. The same list a viewer sees,
-/// without fetching its stills.
+/// ones without a date the household has a copy of. The same list as
+/// [`fetch_season_episodes`] shows, without fetching its stills.
 pub(crate) async fn aired_season_episodes(
     state: &Arc<BrainState>,
     tmdb_id: u64,
@@ -2206,51 +2213,44 @@ pub(crate) async fn aired_season_episodes(
         .content_profile()
         .await
         .map_err(|_| anyhow!("content profile unavailable"))?;
-    let wrestling = crate::wrestling::weekly_show_by_tmdb(tmdb_id).is_some();
-    let key = LocalShowKey::Tmdb(i64::try_from(tmdb_id)?);
-    let rows = if wrestling {
-        Vec::new()
-    } else {
-        permitted_local_units(state, &profile, key, Some(season)).await?
-    };
-    let listed = if state.has_secret("tmdb") {
-        load_season_detail(state, tmdb_id, season)
-            .await
-            .map(|mut detail| {
+    let owned: HashSet<u16>;
+    let mut episodes = if state.has_secret("tmdb") {
+        let rows = if crate::wrestling::weekly_show_by_tmdb(tmdb_id).is_some() {
+            Vec::new()
+        } else {
+            let key = LocalShowKey::Tmdb(i64::try_from(tmdb_id)?);
+            permitted_local_units(state, &profile, key, Some(season)).await?
+        };
+        let (mut episodes, whole) = match load_season_detail(state, tmdb_id, season).await {
+            Ok(mut detail) => {
                 detail
                     .episodes
                     .retain(|ep| ep.season_number.unwrap_or(season) == season);
-                bare_episodes(detail, season, &[])
-            })
+                (bare_episodes(detail, season, &[]), false)
+            }
+            Err(err) if rows.is_empty() => return Err(err),
+            Err(_) => (Vec::new(), true),
+        };
+        merge_episodes(
+            state,
+            &mut episodes,
+            &rows,
+            season,
+            &mut HashMap::new(),
+            |unit| adds_to_season(unit, whole),
+        );
+        owned = rows
+            .iter()
+            .filter_map(|(_, unit)| u16::try_from(unit.episode).ok())
+            .collect();
+        episodes
     } else {
-        Err(anyhow!("TMDb API key is required to resolve a season"))
-    };
-    let mut owned: HashSet<u16> = rows
-        .iter()
-        .filter_map(|(_, unit)| u16::try_from(unit.episode).ok())
-        .collect();
-    let mut episodes = match listed {
-        Ok(mut episodes) => {
-            let adds = |unit: &LocalUnit| unit.abs_episode.is_none() && unit.has_nfo();
-            merge_episodes(
-                state,
-                &mut episodes,
-                &rows,
-                season,
-                &mut HashMap::new(),
-                adds,
-            );
-            episodes
-        }
-        // TMDb can't tell, or doesn't have this season. The household's copies can.
-        Err(err) => {
-            let series = adapter_series(state, OwnedShow::Tmdb(tmdb_id), Some(season)).await?;
-            let Some(episodes) = series.and_then(|mut s| s.seasons.remove(&season)) else {
-                return Err(err);
-            };
-            owned.extend(episodes.iter().map(|ep| ep.episode));
-            episodes
-        }
+        let episodes = adapter_series(state, OwnedShow::Tmdb(tmdb_id), Some(season))
+            .await?
+            .and_then(|mut series| series.seasons.remove(&season))
+            .ok_or_else(|| anyhow!("TMDb API key is required to resolve a season"))?;
+        owned = episodes.iter().map(|ep| ep.episode).collect();
+        episodes
     };
     episodes.retain(|ep| {
         let date = ep.air_date.as_deref().map(str::trim);
@@ -2317,7 +2317,7 @@ pub async fn fetch_season_episodes(
         &rows,
         season,
         &mut progress,
-        |unit| whole || (unit.abs_episode.is_none() && unit.has_nfo()),
+        |unit| adds_to_season(unit, whole),
     );
     Ok(response)
 }

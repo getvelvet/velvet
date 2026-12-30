@@ -119,25 +119,38 @@ impl LocalEpisode {
         if file.match_state == 0 {
             return Ok(false);
         }
+        // Something has to say that the file is this very show. That nothing
+        // contradicts it is not enough: both may have been matched anew.
+        let known = async |imdb: &str| -> anyhow::Result<Option<i64>> {
+            let kind = velvet_db::imdb::ImdbKind::Show;
+            let found = state.db.tmdb_ids_for_imdb(&[(kind, imdb)]).await?;
+            Ok(found
+                .first()
+                .copied()
+                .flatten()
+                .and_then(|id| i64::try_from(id).ok()))
+        };
+        let asked_imdb = crate::imdb::parse_media_id(&self.media)
+            .map(|(_, imdb)| imdb)
+            .or_else(|| velvet_db::imdb::valid_imdb_id(&self.media).then_some(self.media.as_str()));
         if let Some(asked) = crate::parse_tmdb_id(&self.media) {
-            let asked = i64::try_from(asked)?;
-            if let Some(tmdb) = file.tmdb_id {
+            let tmdb = match (file.tmdb_id, file.imdb_id.as_deref()) {
+                (None, Some(imdb)) => known(imdb).await?,
+                (tmdb, _) => tmdb,
+            };
+            if let Some(tmdb) = tmdb {
+                return Ok(i64::try_from(asked) == Ok(tmdb));
+            }
+        } else if let Some(asked) = asked_imdb {
+            if let Some(imdb) = file.imdb_id.as_deref() {
+                return Ok(imdb == asked);
+            }
+            if let (Some(tmdb), Some(asked)) = (file.tmdb_id, known(asked).await?) {
                 return Ok(tmdb == asked);
             }
-            // A file matched by IMDb id alone.
-            let kind = velvet_db::imdb::ImdbKind::Show;
-            if let Some(imdb) = file.imdb_id.as_deref()
-                && let Some(Some(tmdb)) = state.db.tmdb_ids_for_imdb(&[(kind, imdb)]).await?.first()
-            {
-                return Ok(i64::try_from(*tmdb) == Ok(asked));
-            }
-        } else if let Some((_, asked)) = crate::imdb::parse_media_id(&self.media)
-            && let Some(imdb) = file.imdb_id.as_deref()
-        {
-            return Ok(imdb == asked);
         }
         let work = state.db.resolve_legacy_media_id(&self.media).await?;
-        Ok(!matches!((work, file.work_id), (Some(a), Some(b)) if a != b))
+        Ok(work.is_some() && work == file.work_id)
     }
 }
 

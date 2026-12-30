@@ -91,6 +91,31 @@ impl Library {
     async fn open(&self) -> Arc<BrainState> {
         state(&self.dir, self.cfg.clone(), false).await
     }
+
+    /// A Brain on the same database, configured with these libraries. It has
+    /// not scanned anything yet.
+    async fn restart(
+        &self,
+        libraries: Vec<LocalLibraryConfig>,
+        tmdb: Option<&str>,
+    ) -> Arc<BrainState> {
+        let config = BrainConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            data_dir: self.dir.path().join("data"),
+            plugins_dir: self.dir.path().join("plugins"),
+            secrets_path: self.dir.path().join("secrets.toml"),
+            builtin_scrapers: false,
+            require_auth: false,
+            tmdb_api_base: tmdb.map(str::to_owned),
+            local_libraries: libraries,
+            ..Default::default()
+        };
+        let brain = BrainState::new(config, SecretConfig::default())
+            .await
+            .unwrap();
+        brain.initialize().await.unwrap();
+        Arc::new(brain)
+    }
 }
 
 /// 1930 and 1932, a short in `Shorts`, a special, and a clip without a number.
@@ -440,25 +465,11 @@ impl Tmdb {
 
     /// A Brain on this library's database, as after a (re)start.
     async fn open(&self, lib: &Library) -> Arc<BrainState> {
-        let config = BrainConfig {
-            bind_addr: "127.0.0.1:0".into(),
-            data_dir: lib.dir.path().join("data"),
-            plugins_dir: lib.dir.path().join("plugins"),
-            secrets_path: lib.dir.path().join("secrets.toml"),
-            builtin_scrapers: false,
-            require_auth: false,
-            tmdb_api_base: Some(self.base.clone()),
-            local_libraries: vec![lib.cfg.clone()],
-            ..Default::default()
-        };
-        let brain = BrainState::new(config, SecretConfig::default())
-            .await
-            .unwrap();
-        brain.initialize().await.unwrap();
+        let brain = lib.restart(vec![lib.cfg.clone()], Some(&self.base)).await;
         brain
             .update_secret_slot("tmdb", Some("test-tmdb-v3-key".into()), false)
             .unwrap();
-        Arc::new(brain)
+        brain
     }
 }
 
@@ -1563,6 +1574,23 @@ async fn a_queued_play_is_refused_once_the_file_is_another_show() {
     brain.scan_local_libraries().await.unwrap();
     assert_eq!(play("series:9").await, 409);
     assert_eq!(play("series:10").await, 200);
+
+    // Matched by the other catalog's id now. Nothing says it is the same show...
+    let imdb = "<tvshow><title>Reels</title><imdbid>tt0000077</imdbid></tvshow>";
+    lib.write("Reels/tvshow.nfo", imdb);
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(play("series:10").await, 409);
+    lib.write("Reels/tvshow.nfo", nfo(10));
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(play("series:tt0000077").await, 409);
+    // ...until something does.
+    let show = velvet_db::imdb::ImdbKind::Show;
+    let known = brain.db.remember_imdb_title(show, "tt0000077", 10);
+    known.await.unwrap();
+    assert_eq!(play("series:tt0000077").await, 200);
+    lib.write("Reels/tvshow.nfo", imdb);
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(play("series:10").await, 200);
 }
 
 #[tokio::test]
@@ -1758,4 +1786,162 @@ async fn anime_shows_answer_under_their_own_id_and_have_no_release_to_follow() {
     let (status, body) = tv.call(Method::POST, "radar", Some(follow)).await;
     assert_eq!(status, 400, "{body}");
     assert!(!brain.db.is_saved(&media, None));
+}
+
+#[tokio::test]
+async fn an_outage_marks_no_more_than_the_season_shows() {
+    use velvet_db::adapters::{AdapterItem, AdapterItemUpdate, AdapterScope, AdapterUnit};
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.video("Series {tmdb-9}/Season 04/Series S04E01.mp4");
+    // Nobody answers at this address.
+    let brain = lib
+        .restart(vec![lib.cfg.clone()], Some("http://127.0.0.1:9"))
+        .await;
+    brain.scan_local_libraries().await.unwrap();
+    brain
+        .update_secret_slot("tmdb", Some("test-tmdb-v3-key".into()), false)
+        .unwrap();
+    // A media server has another episode of it.
+    let secret = velvet_plugins::AdapterSecret {
+        url: "https://fixture.invalid".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let scope = AdapterScope {
+        adapter_id: "den".into(),
+        kind: secret.kind.as_str().into(),
+        server_id: None,
+        server_name: None,
+        server_version: None,
+        status: "ok".into(),
+        last_sync_at: None,
+        sync_ms: None,
+        item_count: 0,
+        matched_count: 0,
+        unmatched_count: 0,
+        libraries: vec![],
+        library_entries: vec![],
+        last_error: None,
+        scope_key: String::new(),
+    };
+    let update = AdapterItemUpdate {
+        item: AdapterItem {
+            item_uid: "adp:den:1".into(),
+            adapter_id: "den".into(),
+            upstream_id: "1".into(),
+            parent_upstream_id: None,
+            media_kind: "series".into(),
+            title: "Series".into(),
+            norm_title: "series".into(),
+            year: None,
+            overview: String::new(),
+            genres: vec![],
+            runtime_mins: None,
+            tmdb_id: Some(9),
+            imdb_id: None,
+            tvdb_id: None,
+            work_id: None,
+            match_state: 1,
+            poster_path: None,
+            backdrop_path: None,
+            landscape_path: None,
+            clearlogo_path: None,
+            poster_has_title: true,
+            art_tag: None,
+            date_added: None,
+            missing_since: None,
+            certification: None,
+            library_keys: vec![],
+        },
+        units: vec![AdapterUnit {
+            season: 4,
+            episode: 7,
+            abs_episode: None,
+        }],
+        variants: vec![],
+    };
+    let configs = [("den".to_owned(), secret)].into();
+    brain.adapters.replace_configs(&configs);
+    let seen = ["adp:den:1".to_owned()].into();
+    brain
+        .db
+        .publish_adapter_sync(&scope, &[update], &seen, &Default::default(), true)
+        .await
+        .unwrap();
+    let today = chrono::Utc::now().date_naive();
+    let listed = async || {
+        let shown = crate::series::fetch_season_episodes(&brain, 9, 4).await;
+        let shown: Vec<_> = shown.unwrap().episodes.iter().map(|e| e.episode).collect();
+        let marked = crate::series::aired_season_episodes(&brain, 9, 4, today).await;
+        (shown, marked.unwrap())
+    };
+    assert_eq!(listed().await, (vec![1], vec![1]));
+    // Without a key the media server's episodes are on the list, and marked.
+    brain.update_secret_slot("tmdb", None, false).unwrap();
+    brain.adapters.replace_configs(&configs);
+    assert_eq!(listed().await, (vec![1, 7], vec![1, 7]));
+}
+
+#[tokio::test]
+async fn a_renumbered_episode_moves_to_the_cour_it_is_in_now() {
+    use velvet_proto::works::{AliasSpan, EntityAlias, EntityKind, WorkDomain, WorkRecord};
+    let lib = Library::new(LocalLibraryKind::Anime);
+    let path = "Story {tmdb-4321}/Season 01/Story S01E02.mp4";
+    lib.video(path);
+    let brain = lib.open().await;
+    let mut cours = Vec::new();
+    for start in [1, 13] {
+        let cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+        let work = brain.db.create_work(&cour).await.unwrap();
+        let mut alias = EntityAlias::new("tmdb", "tv", "4321", work);
+        alias.span = Some(AliasSpan {
+            season: Some(1),
+            ep_start: Some(start),
+            ep_end: Some(start + 11),
+            work_ep_start: Some(1),
+        });
+        brain.db.upsert_alias(&alias).await.unwrap();
+        cours.push(work);
+    }
+    brain.request_local_rescan().await.unwrap();
+    assert_eq!(file_at(&brain, path).await.work_id, Some(cours[0]));
+    lib.write(
+        &path.replace(".mp4", ".nfo"),
+        "<episodedetails><title>Late</title><season>1</season><episode>14</episode>\
+         <lockdata>true</lockdata></episodedetails>",
+    );
+    brain.scan_local_libraries().await.unwrap();
+    let file = file_at(&brain, path).await;
+    assert_eq!((file.tmdb_id, file.work_id), (Some(4321), Some(cours[1])));
+}
+
+#[tokio::test]
+async fn a_library_deleted_from_velvet_toml_leaves_nothing_behind() {
+    let lib = Library::new(LocalLibraryKind::Anime);
+    lib.write("Reels/tvshow.nfo", "<tvshow><title>Reels</title></tvshow>");
+    lib.write("Reels/poster.png", png(3));
+    lib.video("Reels/Season 01/Reels S01E01.mp4");
+    let brain = lib.open().await;
+    let show = brain.db.local_shows().await.unwrap().remove(0);
+    let poster = art_file(&brain, show.poster_path.as_deref().unwrap());
+    assert!(poster.is_file());
+    let mark = json!({"media_id": show.media_id(), "kind": "anime", "title": "Reels",
+                      "watched": true, "scope": "season", "season": 1});
+    Client::new(&brain).await.post("watched", mark).await;
+    let media = show.media_id();
+    let receipt = brain.db.resolve_legacy_media_id(&media).await.unwrap();
+    assert!(receipt.is_some());
+
+    // What a start does once the library is gone from the file.
+    let index = format!("local-art-index:{}", lib.cfg.id);
+    assert!(brain.db.kv_get(&index).await.unwrap().is_some());
+    reconcile_local_libraries_on_startup(&brain.db, &[])
+        .await
+        .unwrap();
+    brain.initialize().await.unwrap();
+    assert!(!poster.exists());
+    assert_eq!(brain.db.kv_get(&index).await.unwrap(), None);
+    // Its history stays, but no card can open it any more.
+    let recalled = crate::connections::recall(&brain, "reels", None).await;
+    assert!(recalled.works.is_empty(), "{:?}", ids(&recalled.works));
 }

@@ -606,6 +606,9 @@ impl Walk<'_> {
         let pin = match fs_safe::inspect(dir, name) {
             Ok(pin) => pin,
             Err(error) if error.kind() == ErrorKind::Unsupported => return Ok(()),
+            // Artwork is read on its own and says nothing about the rest of the
+            // folder: a `movie.nfo` next to it still counts.
+            Err(_) if sidecar_art::image_name(name_str).is_some() => return Ok(()),
             Err(error) => return Err(error),
         };
         let st = fs_safe::stat(&pin)?;
@@ -774,6 +777,13 @@ fn inventory_fingerprint(
 
 fn same_units(a: &[LocalUnit], b: &[LocalUnit]) -> bool {
     a.len() == b.len() && a.iter().all(|unit| b.contains(unit))
+}
+
+fn same_coordinates(a: &[LocalUnit], b: &[LocalUnit]) -> bool {
+    let at = |unit: &LocalUnit| (unit.season, unit.episode);
+    a.len() == b.len()
+        && a.iter()
+            .all(|unit| b.iter().any(|other| at(unit) == at(other)))
 }
 
 struct RootStamp {
@@ -1247,6 +1257,8 @@ pub async fn prepare_scoped_scan(
     let mut show_matches: HashMap<&str, ShowMatch> = HashMap::new();
     let mut updates = Vec::new();
     let mut to_match = Vec::new();
+    // Files that keep their title but now hold another episode of it.
+    let mut renumbered = Vec::new();
     let mut keep_unresolved: HashMap<usize, &LocalFile> = HashMap::new();
     let mut rematch_old: HashMap<usize, &LocalFile> = HashMap::new();
     let earlier_ids: Vec<&str> = found_files
@@ -1467,6 +1479,20 @@ pub async fn prepare_scoped_scan(
                 }
                 to_match.push((updates.len(), query));
             }
+            if file.match_state == 1
+                && (file.tmdb_id.is_some() || file.imdb_id.is_some())
+                && let Some(old) = old
+                && !same_coordinates(units_of(old), &parsed.units)
+            {
+                renumbered.push((
+                    updates.len(),
+                    velvet_db::IdentityQuery {
+                        tmdb: file.tmdb_id,
+                        imdb: file.imdb_id.clone(),
+                        ..matcher::identity_query(&parsed)
+                    },
+                ));
+            }
             if let Some(id) = show_id {
                 show_matches
                     .entry(id)
@@ -1568,7 +1594,25 @@ pub async fn prepare_scoped_scan(
             file.imdb_id.clone_from(&kept.imdb_id);
             file.work_id = kept.work_id;
             file.match_state = kept.match_state;
+            let query = velvet_db::IdentityQuery {
+                tmdb: kept.tmdb_id,
+                imdb: kept.imdb_id.clone(),
+                ..query.clone()
+            };
+            if (query.tmdb.is_some() || query.imdb.is_some())
+                && !same_coordinates(units_of(kept), &updates[*index].units)
+            {
+                renumbered.push((*index, query));
+            }
         }
+    }
+    // An anime show can be a work per cour, and the episode decides which.
+    let queries: Vec<_> = renumbered.iter().map(|(_, q)| q.clone()).collect();
+    for ((index, _), found) in renumbered
+        .iter()
+        .zip(db.resolve_identities(&queries).await?)
+    {
+        updates[*index].file.work_id = found.work_id;
     }
     // Drop re-matched rows whose stored identity and persisted units did not change.
     let unit_key = |u: &LocalUnit| (u.season, u.episode, u.abs_episode, u.from_nfo);
@@ -2269,6 +2313,35 @@ mod tests {
                 .iter()
                 .any(|f| f.rel_path == "Vanished.mp4" && f.missing_since.is_some())
         );
+    }
+
+    #[tokio::test]
+    async fn a_poster_that_cannot_be_opened_does_not_hide_the_movie_nfo() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(&dir);
+        let folder = cfg.path.join("Film");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(cfg.path.join(".mounted"), "").unwrap();
+        fs::write(folder.join("Film.mp4"), mp4::local_fixture()).unwrap();
+        let brain = state(&dir, cfg.clone(), false).await;
+        let nfo = "<movie><tmdbid>7</tmdbid><mpaa>R</mpaa></movie>";
+        fs::write(folder.join("movie.nfo"), nfo).unwrap();
+
+        // Model readdir returning the poster just before it disappeared.
+        let mut cached = brain.local.scan.lock().await;
+        let stamp = directory_revision(&File::open(&folder).unwrap()).unwrap();
+        let names = ["Film.mp4", "movie.nfo", "poster.png"].map(OsString::from);
+        cached
+            .get_mut(&cfg.id)
+            .unwrap()
+            .directories
+            .insert("Film".into(), (stamp, names.to_vec()));
+        drop(cached);
+        brain.scan_local_libraries().await.unwrap();
+
+        let film = brain.db.local_inventory().await.unwrap().remove(0);
+        assert_eq!(film.tmdb_id, Some(7));
+        assert_eq!(film.certification.as_deref(), Some("R"));
     }
 
     #[tokio::test]

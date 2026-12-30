@@ -1568,6 +1568,13 @@ pub async fn works_to_media_items(state: &Arc<BrainState>, works: &[WorkRecord])
             out.push(item);
             continue;
         }
+        // Only its folder can show a local-only show, and that is gone.
+        if ids
+            .iter()
+            .any(|(id, _, _)| velvet_db::local::parse_local_show_id(id).is_some())
+        {
+            continue;
+        }
         if work.domain == WorkDomain::Anime {
             out.push(crate::anime::work_to_media_item(state, work, None).await);
             continue;

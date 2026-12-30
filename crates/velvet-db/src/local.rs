@@ -402,7 +402,11 @@ pub struct LocalUnit {
 impl LocalUnit {
     /// An `.nfo` describes this episode.
     pub fn has_nfo(&self) -> bool {
-        self.from_nfo || self.title.is_some() || self.overview.is_some() || self.aired.is_some()
+        self.from_nfo
+            || self.title.is_some()
+            || self.overview.is_some()
+            || self.aired.is_some()
+            || self.runtime_mins.is_some()
     }
 }
 

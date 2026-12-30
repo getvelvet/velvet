@@ -1507,6 +1507,10 @@ impl BrainState {
             self.hub.register_disconnected_device(profile);
         }
         profiles::restore_defaults(self).await?;
+        // `velvet.toml` may have lost a library while the Brain was off.
+        if let Err(err) = self.reclaim_local_art().await {
+            tracing::warn!(error = %err, "could not reclaim local artwork");
+        }
         Ok(())
     }
 

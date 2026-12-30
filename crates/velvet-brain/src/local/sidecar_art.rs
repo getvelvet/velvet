@@ -210,6 +210,10 @@ fn store(data_dir: &Path, library: &ArtRoot, job: &Job) -> Outcome {
 
 pub(crate) type ImageIndex = HashMap<std::path::PathBuf, (FileRevision, Option<String>)>;
 
+pub(crate) async fn forget_index(db: &velvet_db::VelvetDb, library_id: &str) {
+    let _ = db.kv_delete(&format!("{INDEX_PREFIX}{library_id}")).await;
+}
+
 impl BrainState {
     pub(crate) async fn local_art_keys(&self) -> Result<ArtKeys> {
         let salt = self
@@ -273,13 +277,6 @@ impl BrainState {
         if let Err(error) = saved {
             tracing::debug!(library = %library_id, %error, "could not remember local artwork hashes");
         }
-    }
-
-    pub(crate) async fn forget_art_index(&self, library_id: &str) {
-        let _ = self
-            .db
-            .kv_delete(&format!("{INDEX_PREFIX}{library_id}"))
-            .await;
     }
 
     /// Bring the artwork cache in line with a committed scan: frame images it
@@ -346,7 +343,7 @@ impl BrainState {
                 }
             })
             .buffer_unordered(ENCODERS)
-            .filter_map(async |bad| bad)
+            .filter_map(futures::future::ready)
             .map(|(variant, hash)| {
                 let path = brain_artwork_path(variant, &hash);
                 keys.unusable
