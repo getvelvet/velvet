@@ -4043,7 +4043,7 @@ paths:
         "404": {$ref: "#/components/responses/Error", description: "`FILE_NOT_FOUND`."}
         "422":
           $ref: "#/components/responses/Error"
-          description: "`INVALID_MATCH`, or `MATCH_CONFLICT`: the TMDb and IMDb IDs name different titles."
+          description: "`INVALID_MATCH`; `MATCH_CONFLICT`: the TMDb and IMDb IDs name different titles; or `EPISODE_REQUIRED`: a series or anime file has no episode number, so it stays its own `local:` card."
 
   /api/v1/setup/plugins:
     get:

@@ -1,6 +1,6 @@
 //! Inventory and identity for host-configured media. Missing and offline rows retain their IDs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::sqlite::{Connection, Row, params};
 use anyhow::Result;
@@ -489,6 +489,26 @@ impl VelvetDb {
             });
         }
         Ok(units)
+    }
+
+    /// Matched series/anime rows without an episode unit. No show card can reach
+    /// them, so the scanner re-evaluates them instead of skipping them as
+    /// unchanged (#142).
+    pub async fn local_unitless_episode_matches(&self) -> Result<HashSet<String>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT f.file_id FROM local_files f
+                 WHERE f.media_kind IN ('series','anime') AND f.match_state != 0
+                   AND NOT EXISTS (SELECT 1 FROM local_file_units u WHERE u.file_id = f.file_id)",
+                (),
+            )
+            .await?;
+        let mut out = HashSet::new();
+        while let Some(r) = rows.next().await? {
+            out.insert(r.get(0)?);
+        }
+        Ok(out)
     }
 
     pub async fn local_units_for_files(

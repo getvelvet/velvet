@@ -1841,6 +1841,159 @@ async fn manual_match_api_auth_boundaries_persistence_across_force_rescan_and_cl
     server.abort();
 }
 
+#[tokio::test]
+async fn unitless_series_files_stay_playable_and_black_holed_matches_recover_on_rescan() {
+    use velvet_db::local::LocalFileUpdate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.kind = LocalLibraryKind::Series;
+    let show = cfg.path.join("Show Name {tmdb-4242}");
+    fs::create_dir_all(&show).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    fs::write(show.join("Show.Name.-.01.-tag.mp4"), mp4::local_fixture()).unwrap();
+    fs::write(show.join("Show Name Bonus.mp4"), mp4::local_fixture()).unwrap();
+    let brain = state(&dir, cfg.clone(), false).await;
+    let row = |inventory: &[LocalFile], name: &str| {
+        inventory
+            .iter()
+            .find(|f| f.rel_path.ends_with(name))
+            .cloned()
+            .unwrap()
+    };
+    let episode_one = || LocalLookup {
+        media_kind: "series",
+        tmdb_id: Some(4242),
+        season: Some(1),
+        episode: Some(1),
+        abs_episode: Some(1),
+        ..Default::default()
+    };
+
+    // The dot-delimited absolute episode reaches the show card.
+    let inventory = brain.db.local_inventory().await.unwrap();
+    let episode = row(&inventory, "Show.Name.-.01.-tag.mp4");
+    assert_eq!((episode.match_state, episode.tmdb_id), (1, Some(4242)));
+    assert_eq!(episode.title, "Show Name");
+    let found = brain.db.local_lookup(episode_one()).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].file_id, episode.file_id);
+
+    // A unitless file in the same tagged show folder is never attached to it.
+    let bonus = row(&inventory, "Show Name Bonus.mp4");
+    assert_eq!(bonus.media_kind, "series");
+    assert_eq!(
+        (
+            bonus.match_state,
+            bonus.tmdb_id,
+            &bonus.imdb_id,
+            bonus.work_id
+        ),
+        (0, None, &None, None)
+    );
+    let check_reachable = async |brain: &BrainState, bonus: &LocalFile| {
+        let unmatched = brain.db.local_unmatched("", 100, None).await.unwrap();
+        assert_eq!(
+            unmatched.iter().map(|f| &f.file_id).collect::<Vec<_>>(),
+            [&bonus.file_id]
+        );
+        let card = crate::http::local_card(bonus.clone()).unwrap();
+        assert_eq!(card.id, format!("local:{}", bonus.file_id));
+        let request: velvet_proto::StreamResolveRequest = serde_json::from_value(
+            json!({"media_id": card.id, "kind": "series", "title": card.title, "ids": {}}),
+        )
+        .unwrap();
+        let candidates = brain.local_candidates(&request).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, card.id);
+    };
+    check_reachable(&brain, &bonus).await;
+
+    // A manual show match would hide the file the same way, so it is refused.
+    let (base, server) = serve(brain.clone()).await;
+    let token = brain.mint_setup_token().unwrap().token;
+    let refused = reqwest::Client::new()
+        .post(format!(
+            "{base}/api/v1/setup/local-libraries/files/{}/match",
+            bonus.file_id
+        ))
+        .header("X-Velvet-Setup-Token", &token)
+        .json(&json!({ "tmdb_id": 4242 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["code"], "EPISODE_REQUIRED");
+    server.abort();
+    let still = brain.db.local_file(&bonus.file_id).await.unwrap().unwrap();
+    assert_eq!((still.match_state, still.tmdb_id), (0, None));
+
+    // Rows written by older builds: matched to the show with no episode units
+    // (an unparsed `.-.01.` name, and a unitless file). A normal, unforced scan
+    // must re-evaluate both rather than skip them as unchanged.
+    let library = brain.db.local_libraries().await.unwrap().pop().unwrap();
+    let legacy: Vec<_> = [&episode, &bonus]
+        .into_iter()
+        .map(|f| LocalFileUpdate {
+            file: LocalFile {
+                tmdb_id: Some(4242),
+                match_state: 1,
+                ..f.clone()
+            },
+            units: vec![],
+            sidecars: vec![],
+            facts: None,
+        })
+        .collect();
+    brain
+        .db
+        .apply_local_scan(&[library], &legacy, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        brain
+            .db
+            .local_unitless_episode_matches()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        brain
+            .db
+            .local_lookup(episode_one())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        brain
+            .db
+            .local_unmatched("", 100, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    brain.scan_local_libraries().await.unwrap();
+    assert!(
+        brain
+            .db
+            .local_unitless_episode_matches()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let found = brain.db.local_lookup(episode_one()).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].file_id, episode.file_id);
+    let bonus = brain.db.local_file(&bonus.file_id).await.unwrap().unwrap();
+    assert_eq!((bonus.match_state, bonus.tmdb_id), (0, None));
+    check_reachable(&brain, &bonus).await;
+}
+
 fn write_movie_nfo(path: &Path, id: i64) {
     fs::write(path, format!("<movie><tmdbid>{id}</tmdbid></movie>")).unwrap();
 }
