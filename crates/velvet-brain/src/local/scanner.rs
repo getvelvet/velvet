@@ -12,8 +12,8 @@ use velvet_db::local::{
 };
 
 use super::{
-    InventoryChanges, LocalLibraryConfig, MATCH_STATE_MANUAL, RootIssue, fs_safe, matcher, nfo,
-    probe, tmdb_lookup,
+    InventoryChanges, LocalLibraryConfig, LocalLibraryKind, MATCH_STATE_MANUAL, RootIssue, fs_safe,
+    matcher, nfo, probe, tmdb_lookup,
 };
 use crate::BrainState;
 use crate::preflight::{ProbeReport, facts_row};
@@ -43,6 +43,7 @@ struct Seen {
 
 struct Walk<'a> {
     library_id: &'a str,
+    library_kind: LocalLibraryKind,
     previous: &'a HashMap<(String, String), LocalFile>,
     fast: LibraryCache,
     scanned: LibraryCache,
@@ -376,7 +377,7 @@ impl Walk<'_> {
             if fs_safe::stat(&child)?.identity() != st.identity() {
                 return Err(io::Error::other("directory changed during library scan"));
             }
-            let inherited = matcher::is_season_folder(name_str)
+            let inherited = matcher::is_season_folder(name_str, self.library_kind)
                 .then_some(dir_tvshow_nfo)
                 .flatten();
             self.visit(&child, path, depth + 1, inherited)?;
@@ -668,6 +669,7 @@ fn scan_root(
     };
     let mut walk = Walk {
         library_id: &cfg.id,
+        library_kind: cfg.kind,
         previous,
         fast,
         scanned: LibraryCache::default(),

@@ -17,8 +17,17 @@ static EPISODES: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SEASON: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^season[ ._-]*(\d{1,3})$").unwrap());
+static SHORT_SEASON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^s(\d{1,2})$").unwrap());
 static SEASON_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:E(?:p(?:isode)?)?[ ._-]*)?(\d{1,4})(?:[ ._-]|$)").unwrap()
+    Regex::new(r"(?i)^(?:E(?:p(?:isode)?)?[ ._-]*)?(\d{1,4})(?:[ ._\[\(-]|$)").unwrap()
+});
+/// Explicit episode marker inside a season folder (`Show.E01.1080p`,
+/// `Show - Ep02`, `Show.Episode.03`, `Show.E01E02`, `Show.E01-E02`, `E01`).
+/// Bare `E` requires digits immediately after so titles like `WALL-E 2` or
+/// `Dolby E 5.1` cannot false-match; `Ep`/`Episode` allow separators.
+static SEASON_E_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[ ._(\[-])(?:E(\d{1,4}(?:-?[Ee]\d{1,4})*)|Ep(?:isode)?[ ._-]*(\d{1,4}))(?:v\d+)?")
+        .unwrap()
 });
 /// ` - 01`, `.-.01`, `_-_01v2`: a dash set off by separators, then a bare number.
 /// [`absolute`] checks what follows, so a rejected candidate never consumes the
@@ -57,6 +66,59 @@ fn positive(raw: &str) -> Option<i64> {
 
 fn year_shaped(digits: &str) -> bool {
     digits.len() == 4 && ["18", "19", "20"].iter().any(|p| digits.starts_with(p))
+}
+
+fn is_episode_boundary(ch: char) -> bool {
+    matches!(ch, ' ' | '.' | '_' | '-' | '[' | '(' | ')' | ']')
+}
+
+/// Explicit episode marker inside a season folder (`Show.E01.1080p`,
+/// `Show - Ep02`, `Show.Episode.03`, `Show.E01E02`), returning
+/// `(byte offset of the match start, episodes)`.
+/// Rejects year-shaped numbers (`E2020`) and unbounded tokens (`E1080p`, `E01x264`).
+fn season_e_marker(raw: &str) -> Option<(usize, Vec<i64>)> {
+    SEASON_E_MARKER.captures_iter(raw).find_map(|c| {
+        let whole = c.get(0)?;
+        let bounded = raw[whole.end()..]
+            .chars()
+            .next()
+            .is_none_or(is_episode_boundary);
+        if !bounded {
+            return None;
+        }
+        let eps: Vec<i64> = if let Some(m) = c.get(1) {
+            m.as_str()
+                .split(['E', 'e', '-'])
+                .filter(|part| !part.is_empty() && !year_shaped(part))
+                .filter_map(positive)
+                .collect()
+        } else if let Some(m) = c.get(2) {
+            (!year_shaped(m.as_str()))
+                .then(|| positive(m.as_str()))
+                .flatten()
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (!eps.is_empty()).then_some((whole.start(), eps))
+    })
+}
+
+fn season_leading_episode(raw: &str, allow_bare_with_year: bool) -> Option<i64> {
+    let caps = SEASON_EPISODE.captures(raw)?;
+    let digits = caps.get(1)?.as_str();
+    if year_shaped(digits) {
+        return None;
+    }
+    // Inside a bare `S1` folder in a `Mixed` library, a leading number on a
+    // filename that also has a movie release year (`12 Angry Men (1957)`,
+    // `300 (2006)`) is a movie title, not an episode number.
+    let has_explicit_prefix = caps.get(0)?.as_str().starts_with(['E', 'e']);
+    if !has_explicit_prefix && !allow_bare_with_year && year(raw).is_some() {
+        return None;
+    }
+    positive(digits)
 }
 
 /// The first absolute episode number (` - 01`, `.-.01.-tag`, `_-_01_v2`) as
@@ -98,11 +160,18 @@ fn year(raw: &str) -> Option<(usize, i64)> {
 }
 
 fn title(raw: &str) -> (String, Option<i64>) {
+    title_with_season(raw, false)
+}
+
+fn title_with_season(raw: &str, strip_season_e: bool) -> (String, Option<i64>) {
     let raw = TMDB.replace_all(raw, "");
     let raw = IMDB.replace_all(&raw, "");
     let raw = GROUP.replace(&raw, "");
     let boundary = [
         EPISODES.find(&raw).map(|m| m.start()),
+        strip_season_e
+            .then(|| season_e_marker(&raw).map(|(start, _)| start))
+            .flatten(),
         absolute(&raw).map(|(start, _)| start),
         TECH.find(&raw).map(|m| m.start()),
     ]
@@ -128,15 +197,73 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
         .unwrap_or_default();
     let stem_owned = fs_safe::normalize_display_text(raw_stem);
     let stem = stem_owned.as_str();
+    let ungrouped = GROUP.replace(stem, "");
+    let clean_stem = if ungrouped.is_empty() {
+        stem
+    } else {
+        ungrouped.as_ref()
+    };
     let parent_owned = path
         .parent()
         .and_then(Path::file_name)
         .and_then(|s| s.to_str())
         .map(fs_safe::normalize_display_text);
     let parent = parent_owned.as_deref();
-    let season_folder = parent
+    let explicit_season = parent
         .and_then(|p| SEASON.captures(p))
         .and_then(|c| c[1].parse::<i64>().ok());
+    let short_season = (configured != LocalLibraryKind::Movies)
+        .then(|| {
+            parent
+                .and_then(|p| SHORT_SEASON.captures(p))
+                .and_then(|c| c[1].parse::<i64>().ok())
+        })
+        .flatten();
+    let mut units = Vec::new();
+    for caps in EPISODES.captures_iter(stem) {
+        let Ok(season) = caps[1].parse() else {
+            continue;
+        };
+        for episode in caps[2].split(['E', 'e']).filter_map(positive) {
+            units.push(LocalUnit {
+                season,
+                episode,
+                abs_episode: None,
+            });
+        }
+    }
+    // In `Series` and `Anime`, bare `S1`/`S01` always names a season folder.
+    // In `Mixed`, only treat bare `S1`/`S01` as a season folder when the
+    // filename itself carries an episode signal so movies in an unrelated
+    // `S1` directory never flip to `MediaKind::Series`.
+    let candidate_season = explicit_season.or(short_season);
+    let is_mixed_short = configured == LocalLibraryKind::Mixed
+        && explicit_season.is_none()
+        && short_season.is_some();
+    if units.is_empty()
+        && let Some(season) = candidate_season
+    {
+        if let Some((_, episodes)) = season_e_marker(clean_stem) {
+            for episode in episodes {
+                units.push(LocalUnit {
+                    season,
+                    episode,
+                    abs_episode: None,
+                });
+            }
+        } else if let Some(episode) = season_leading_episode(clean_stem, !is_mixed_short) {
+            units.push(LocalUnit {
+                season,
+                episode,
+                abs_episode: None,
+            });
+        }
+    }
+    let season_folder = if is_mixed_short && units.is_empty() {
+        None
+    } else {
+        candidate_season
+    };
     let grandparent_owned = if season_folder.is_some() {
         path.parent()
             .and_then(Path::parent)
@@ -151,29 +278,6 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
     } else {
         parent
     };
-    let mut units = Vec::new();
-    for caps in EPISODES.captures_iter(stem) {
-        let Ok(season) = caps[1].parse() else {
-            continue;
-        };
-        for episode in caps[2].split(['E', 'e']).filter_map(positive) {
-            units.push(LocalUnit {
-                season,
-                episode,
-                abs_episode: None,
-            });
-        }
-    }
-    if units.is_empty()
-        && let Some(season) = season_folder
-        && let Some(episode) = SEASON_EPISODE.captures(stem).and_then(|c| positive(&c[1]))
-    {
-        units.push(LocalUnit {
-            season,
-            episode,
-            abs_episode: None,
-        });
-    }
     // Mixed libraries hold movies (`Movie - 2`), so only series/anime libraries
     // read a bare ` - 01` as an episode. A season folder pins a series episode.
     if units.is_empty()
@@ -181,7 +285,7 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
             configured,
             LocalLibraryKind::Anime | LocalLibraryKind::Series
         )
-        && let Some((_, episode)) = absolute(&GROUP.replace(stem, ""))
+        && let Some((_, episode)) = absolute(clean_stem)
     {
         units.push(match season_folder {
             Some(season) if configured == LocalLibraryKind::Series => LocalUnit {
@@ -206,7 +310,7 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
         }
         _ => MediaKind::Movie,
     };
-    let (mut name, mut year) = title(stem);
+    let (mut name, mut year) = title_with_season(stem, season_folder.is_some());
     if let Some(parent) = parent_title {
         let (folder, folder_year) = title(parent);
         if !folder.is_empty()
@@ -232,9 +336,10 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
     }
 }
 
-pub(crate) fn is_season_folder(name: &str) -> bool {
+pub(crate) fn is_season_folder(name: &str, configured: LocalLibraryKind) -> bool {
     let normalized = fs_safe::normalize_display_text(name);
     SEASON.is_match(&normalized)
+        || (configured != LocalLibraryKind::Movies && SHORT_SEASON.is_match(&normalized))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -490,5 +595,153 @@ mod tests {
             assert!(p.units.is_empty() && p.kind == MediaKind::Movie, "{path}");
         }
         assert!(units("Movie - 2.mkv", LocalLibraryKind::Movies).is_empty());
+    }
+
+    #[test]
+    fn short_season_folders_and_prefixed_e_markers_parse_in_series_and_anime() {
+        for (kind, want_kind) in [
+            (LocalLibraryKind::Series, MediaKind::Series),
+            (LocalLibraryKind::Anime, MediaKind::Anime),
+        ] {
+            let p = parsed("Show/S1/Show.E01.1080p.mkv", kind);
+            assert_eq!(
+                (p.kind, p.title.as_str(), p.year),
+                (want_kind, "Show", None),
+                "{kind:?}"
+            );
+            assert_eq!(
+                units("Show/S1/Show.E01.1080p.mkv", kind),
+                [(1, 1, None)],
+                "{kind:?}"
+            );
+
+            for (path, want_title, want_units) in [
+                ("Show/S1/Show.E01.mkv", "Show", vec![(1, 1, None)]),
+                ("Show/S02/05.mkv", "Show", vec![(2, 5, None)]),
+                ("Show/s2/Show - E03.mkv", "Show", vec![(2, 3, None)]),
+                ("Show/S12/Show.Ep04.720p.mkv", "Show", vec![(12, 4, None)]),
+                ("Show/S01/Show.Episode.07.mkv", "Show", vec![(1, 7, None)]),
+                (
+                    "Show/S1/Show.E01E02.1080p.mkv",
+                    "Show",
+                    vec![(1, 1, None), (1, 2, None)],
+                ),
+                (
+                    "Show/S1/Show.E01-E02.1080p.mkv",
+                    "Show",
+                    vec![(1, 1, None), (1, 2, None)],
+                ),
+                (
+                    "Show/Season 01/Show.E09.1080p.mkv",
+                    "Show",
+                    vec![(1, 9, None)],
+                ),
+                (
+                    "Show/S01/[Group] Show.E06 [1080p].mkv",
+                    "Show",
+                    vec![(1, 6, None)],
+                ),
+                ("S1/Show.E01.1080p.mkv", "Show", vec![(1, 1, None)]),
+                ("Show/S00/Show.E01.mkv", "Show", vec![(0, 1, None)]),
+            ] {
+                let p = parsed(path, kind);
+                assert_eq!(
+                    (p.kind, p.title.as_str()),
+                    (want_kind, want_title),
+                    "{kind:?} {path}"
+                );
+                assert_eq!(units(path, kind), want_units, "{kind:?} {path}");
+            }
+
+            // Years, resolutions, and 3-digit S-folders are rejected.
+            for path in [
+                "Show/S1/Show.E1080p.mkv",
+                "Show/S1/Show.E2024.1080p.mkv",
+                "Show/S1/Show.E00.mkv",
+                "Show/S1/Show.E01x264.mkv",
+                "Show/S1/Show.TypeE01.mkv",
+                "Show/S1/1917.mkv",
+                "Show/S100/Show.E01.mkv",
+            ] {
+                assert!(units(path, kind).is_empty(), "{kind:?} {path}");
+            }
+        }
+
+        // Dash-separated numbers inside S02 follow the same series vs anime rule as `Season 02`.
+        assert_eq!(
+            units("Show/S02/Show - 05.mkv", LocalLibraryKind::Series),
+            [(2, 5, None)]
+        );
+        assert_eq!(
+            units("Show/S02/Show - 05.mkv", LocalLibraryKind::Anime),
+            [(1, 5, Some(5))]
+        );
+    }
+
+    #[test]
+    fn short_season_folders_stay_guarded_in_movies_and_mixed_libraries() {
+        // Movies libraries never treat bare `S\d{1,2}` as a season folder.
+        for (path, want_title, want_year) in [
+            ("Movies/S1/Movie (2020).mkv", "Movie", Some(2020)),
+            ("Movies/S02/05.mkv", "05", None),
+            ("Movies/S1/Show.E01.mkv", "Show E01", None),
+        ] {
+            let p = parsed(path, LocalLibraryKind::Movies);
+            assert_eq!(
+                (p.kind, p.title.as_str(), p.year),
+                (MediaKind::Movie, want_title, want_year),
+                "{path}"
+            );
+            assert!(p.units.is_empty(), "{path}");
+        }
+        assert!(!is_season_folder("S1", LocalLibraryKind::Movies));
+        assert!(is_season_folder("S1", LocalLibraryKind::Series));
+        assert!(is_season_folder("s02", LocalLibraryKind::Anime));
+        assert!(is_season_folder("S12", LocalLibraryKind::Mixed));
+        assert!(!is_season_folder("S100", LocalLibraryKind::Series));
+
+        // Mixed libraries keep movies in an unrelated `S1` folder as movies.
+        for (path, want_title, want_year) in [
+            ("Mixed/S1/Movie (2020).mkv", "Movie", Some(2020)),
+            ("Mixed/S1/1917 (2019).mkv", "1917", Some(2019)),
+            ("Mixed/S1/300 (2006).mkv", "300", Some(2006)),
+            (
+                "Mixed/S1/12 Angry Men (1957).mkv",
+                "12 Angry Men",
+                Some(1957),
+            ),
+            ("Mixed/S1/Movie - 2.mkv", "Movie", None),
+        ] {
+            let p = parsed(path, LocalLibraryKind::Mixed);
+            assert_eq!(
+                (p.kind, p.title.as_str(), p.year),
+                (MediaKind::Movie, want_title, want_year),
+                "{path}"
+            );
+            assert!(p.units.is_empty(), "{path}");
+        }
+
+        // Mixed libraries DO treat `S1`/`S02` as a season folder when the filename carries an episode signal.
+        let p = parsed("Mixed/S1/Show.E01.mkv", LocalLibraryKind::Mixed);
+        assert_eq!(p.kind, MediaKind::Series);
+        assert_eq!(
+            units("Mixed/S1/Show.E01.mkv", LocalLibraryKind::Mixed),
+            [(1, 1, None)]
+        );
+
+        for (path, want_title, want_units) in [
+            ("Show/S1/Show.E01.1080p.mkv", "Show", vec![(1, 1, None)]),
+            ("Show/S02/05.mkv", "Show", vec![(2, 5, None)]),
+            ("Show/S1/Show.S01E04.mkv", "Show", vec![(1, 4, None)]),
+            ("Show/S1/Show (2020) - E01.mkv", "Show", vec![(1, 1, None)]),
+        ] {
+            let p = parsed(path, LocalLibraryKind::Mixed);
+            assert_eq!(
+                (p.kind, p.title.as_str()),
+                (MediaKind::Series, want_title),
+                "{path}"
+            );
+            assert_eq!(units(path, LocalLibraryKind::Mixed), want_units, "{path}");
+        }
     }
 }
