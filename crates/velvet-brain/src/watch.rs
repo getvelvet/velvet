@@ -1575,7 +1575,7 @@ pub struct WatchService {
     stopping: tokio::sync::watch::Sender<bool>,
     sources: Mutex<HashMap<String, SourceRecord>>,
     recent_plays: Mutex<HashMap<String, RecentPlay>>,
-    probed: Mutex<HashMap<String, Arc<ProbedSource>>>,
+    probed: Mutex<HashMap<String, (Instant, Arc<ProbedSource>)>>,
     probed_bytes: Mutex<HashMap<String, (Instant, Arc<SparseBytes>)>>,
     probed_spans: Mutex<HashMap<String, Arc<proxy::WatchSpan>>>,
     probed_by_content: Mutex<HashMap<String, ContentProbeEntry>>,
@@ -2071,7 +2071,8 @@ impl WatchService {
     }
 
     pub fn probed(&self, source_id: &str) -> Option<Arc<ProbedSource>> {
-        self.probed.lock().unwrap().get(source_id).cloned()
+        let probed = self.probed.lock().unwrap();
+        probed.get(source_id).map(|(_, probe)| probe.clone())
     }
 
     pub fn remember_probe(&self, source_id: &str, probe: ProbedSource) -> Arc<ProbedSource> {
@@ -2082,7 +2083,7 @@ impl WatchService {
                 self.sources.lock().unwrap().keys().cloned().collect();
             probed.retain(|k, _| live.contains(k));
         }
-        probed.insert(source_id.to_string(), probe.clone());
+        probed.insert(source_id.to_string(), (Instant::now(), probe.clone()));
         probe
     }
 
@@ -2849,6 +2850,21 @@ impl WatchService {
 
     /// One reaper pass (tests drive it directly).
     pub async fn reap_once(&self) {
+        // Each of these holds a film's cue index, a MiB or more.
+        self.probed
+            .lock()
+            .unwrap()
+            .retain(|_, (at, _)| at.elapsed() < SOURCE_TTL);
+        self.probed_by_content
+            .lock()
+            .unwrap()
+            .retain(|_, (at, _, _)| at.elapsed() < SOURCE_TTL);
+        self.probed_bytes
+            .lock()
+            .unwrap()
+            .retain(|_, (at, _)| at.elapsed() < SOURCE_TTL);
+        self.direct_subs.lock().unwrap().expire(SOURCE_TTL);
+        self.speech.expire();
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         for session in sessions {
             // A session whose addon relay is over (its addon was removed or

@@ -81,6 +81,12 @@ impl DirectSubCache {
         self.entries.insert(pid, entry);
     }
 
+    pub(crate) fn expire(&mut self, ttl: Duration) {
+        self.entries
+            .retain(|_, entry| entry.source.registered.elapsed() < ttl);
+        self.order.retain(|pid| self.entries.contains_key(pid));
+    }
+
     pub(crate) fn remove(&mut self, pid: &str) {
         self.entries.remove(pid);
         self.order.retain(|k| k != pid);
@@ -357,6 +363,8 @@ async fn init_entry(
         return Ok(winner);
     }
     cache.insert(pid.to_owned(), entry.clone());
+    drop(cache);
+    state.watch.spawn_reaper();
     Ok(entry)
 }
 

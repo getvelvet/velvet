@@ -644,6 +644,10 @@ impl Service {
             sub.sync_id = self.issue(source, session, peer, audio, sub.id.to_string(), subject);
         }
     }
+    /// Forget jobs whose lease is over.
+    pub fn expire(&self) {
+        lock(&self.jobs).retain(|job| job.issued.elapsed() < LEASE_TTL);
+    }
     fn job(&self, id: &str) -> Option<Arc<Job>> {
         if !super::valid_lease_id(id) {
             return None;

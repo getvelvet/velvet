@@ -301,6 +301,11 @@ impl<K: std::hash::Hash + Eq + Clone, V> Fifo<K, V> {
         self.map.get_mut(key)
     }
 
+    fn retain(&mut self, keep: impl Fn(&V) -> bool) {
+        self.map.retain(|_, value| keep(value));
+        self.order.retain(|key| self.map.contains_key(key));
+    }
+
     fn remove(&mut self, key: &K) -> Option<V> {
         let value = self.map.remove(key)?;
         self.order.retain(|k| k != key);
