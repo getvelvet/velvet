@@ -5,6 +5,7 @@ package tv.getvelvet
 import android.util.Log
 import android.util.SparseArray
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -651,6 +652,7 @@ internal class BoundedDtsMatroskaExtractor(
 
         // Media3 keeps the current track's BlockAddIDType private, so mirror it.
         private var blockAddIdType = 0L
+        private var defaultDurationNs = 0L
         private var hasTruncatedDoviRecord = false
 
         fun isWaitingForDts(): Boolean =
@@ -676,6 +678,7 @@ internal class BoundedDtsMatroskaExtractor(
             super.startMasterElement(id, contentPosition, contentSize)
             if (id == ID_TRACK_ENTRY) {
                 blockAddIdType = 0L
+                defaultDurationNs = 0L
                 hasTruncatedDoviRecord = false
             }
             if (id == ID_CLUSTER && firstClusterPosition == C.INDEX_UNSET.toLong()) {
@@ -688,6 +691,7 @@ internal class BoundedDtsMatroskaExtractor(
             when (id) {
                 ID_TIMECODE_SCALE -> timecodeScaleNs = value
                 ID_BLOCK_ADD_ID_TYPE -> blockAddIdType = value
+                ID_DEFAULT_DURATION -> defaultDurationNs = value
                 ID_CLUSTER_TIMECODE -> {
                     if (firstClusterTimecode == C.TIME_UNSET) firstClusterTimecode = value
                     latestClusterTimecode = value
@@ -730,6 +734,11 @@ internal class BoundedDtsMatroskaExtractor(
                 }
             }
             super.endMasterElement(id)
+            // Media3 1.9.5 initializes the Format here but sends it only at Tracks or Cues.
+            // Use the original Long before Media3's int narrowing can wrap an invalid duration.
+            if (track != null) {
+                track.format?.let { track.format = withDefaultFrameRate(it, defaultDurationNs) }
+            }
             if (track != null && hasTruncatedDoviRecord && track.dolbyVisionConfigBytes == null) {
                 // The file says Dolby Vision but not which profile, so an HEVC base layer cannot be
                 // assumed: keep the DV MIME type, which is unsupported whenever DV is off.
@@ -768,12 +777,20 @@ internal class BoundedDtsMatroskaExtractor(
         private const val ID_CLUSTER = 0x1F43B675
         private const val ID_CLUSTER_TIMECODE = 0xE7
         private const val ID_TRACK_ENTRY = 0xAE
+        private const val ID_DEFAULT_DURATION = 0x23E383
         private const val ID_BLOCK_ADD_ID_TYPE = 0x41E7
         private const val BLOCK_ADD_ID_TYPE_DVCC = 0x64766343L
         private const val BLOCK_ADD_ID_TYPE_DVVC = 0x64767643L
         private const val MIN_DOVI_RECORD_BYTES = 4
         private const val CODEC_ID_DTS_EXPRESS = "A_DTS/EXPRESS"
         private val SUPPRESSED_DOVI_BYTES = ByteArray(4)
+
+        fun withDefaultFrameRate(format: Format, durationNs: Long): Format {
+            if (durationNs !in 4_000_000L..100_000_000L || !MimeTypes.isVideo(format.sampleMimeType) ||
+                format.frameRate > 0f
+            ) return format
+            return format.buildUpon().setFrameRate(1_000_000_000f / durationNs).build()
+        }
 
         /** Media3's default extractors, with the Matroska one bounded. */
         fun createDefaultExtractors(

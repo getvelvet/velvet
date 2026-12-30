@@ -296,6 +296,7 @@ class MkvDtsHdDetectionTest {
         val codecId: String,
         val channels: Int = 0,
         val language: String = "eng",
+        val defaultDurationNs: Long? = null,
     ) {
         val isAudio get() = channels > 0
     }
@@ -327,7 +328,9 @@ class MkvDtsHdDetectionTest {
                 elem(byteArrayOf(0x83.toByte()), uintBytes(if (track.isAudio) 2L else 1L)) + // TrackType
                 elem(byteArrayOf(0x86.toByte()), track.codecId.toByteArray(StandardCharsets.US_ASCII)) + // CodecID
                 elem(byteArrayOf(0x22, 0xB5.toByte(), 0x9C.toByte()), track.language.toByteArray(StandardCharsets.US_ASCII)) +
-                settings,
+                settings + (track.defaultDurationNs?.let {
+                    elem(byteArrayOf(0x23, 0xE3.toByte(), 0x83.toByte()), uintBytes(it))
+                } ?: byteArrayOf()),
         )
     }
 
@@ -432,6 +435,49 @@ class MkvDtsHdDetectionTest {
             }
         }
         return input.position
+    }
+
+    @Test
+    fun bothPathsSendVideoCadenceAtEndTracksWithAndWithoutDeferredCues() {
+        val rates = listOf(
+            41_708_333L to 24_000f / 1001f, 41_666_667L to 24f,
+            33_366_667L to 30_000f / 1001f, 16_683_333L to 60_000f / 1001f,
+        )
+        val tracks = rates.mapIndexed { index, (duration, _) ->
+            TestTrack(index + 1, "V_VP9", defaultDurationNs = duration)
+        }
+        for ((path, extractor) in extractorPaths) for (cues in listOf(false, true)) {
+            val output = CapturingExtractorOutput()
+            extract(buildMkv(tracks, listOf(TestCluster(0)), withCuesAtEnd = cues), extractor(), output)
+            rates.forEachIndexed { index, (_, fps) ->
+                assertEquals("$path cues=$cues", fps, output.formatsAtEndTracks.getValue(index + 1).frameRate, 0.0001f)
+            }
+        }
+    }
+
+    @Test
+    fun durationIsPerTrackAndMustBePlausibleVideoBeforeNarrowing() {
+        val tracks = listOf(
+            TestTrack(1, "A_AC3", channels = 2, defaultDurationNs = 32_000_000),
+            TestTrack(2, "V_VP9"),
+            TestTrack(3, "V_VP9", defaultDurationNs = 0),
+            TestTrack(4, "V_VP9", defaultDurationNs = 3_999_999),
+            TestTrack(5, "V_VP9", defaultDurationNs = 100_000_001),
+            TestTrack(6, "V_VP9", defaultDurationNs = (1L shl 32) + 40_000_000),
+        )
+        for ((path, extractor) in extractorPaths) {
+            val output = CapturingExtractorOutput()
+            extract(buildMkv(tracks, listOf(TestCluster(0))), extractor(), output)
+            for (track in tracks) {
+                assertEquals(path, Format.NO_VALUE.toFloat(), output.formatsAtEndTracks.getValue(track.number).frameRate, 0f)
+            }
+        }
+    }
+
+    @Test
+    fun defaultDurationCannotOverrideAnExplicitRate() {
+        val video = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_VP9).setFrameRate(24f).build()
+        assertSame(video, BoundedDtsMatroskaExtractor.withDefaultFrameRate(video, 40_000_000L))
     }
 
     private fun extractSingleAudioTrack(mkvBytes: SparseBytes, extractor: Extractor): Format {

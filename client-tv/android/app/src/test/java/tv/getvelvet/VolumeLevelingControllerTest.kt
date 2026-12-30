@@ -25,6 +25,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.SinglePeriodTimeline
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.ui.AspectRatioFrameLayout
 import android.net.Uri
 import android.os.SystemClock
@@ -547,6 +548,45 @@ class VolumeLevelingControllerTest {
         assertEquals(0.0, tick(1_000))
     }
 
+    @Test
+    fun onlyCurrentRenderedTimestampsCanPublishAnUnknownFrameRate() {
+        val playback = PlaybackFixture()
+        playback.load()
+        val event = frameOf(playback.item!!.mediaId)
+        val unknown = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_VP9).build()
+        fun render() {
+            val probe = checkNotNull(playback.frameListener)
+            repeat(25) { probe.onVideoFrameAboutToBeRendered(it * 40_000L, 0L, unknown, null) }
+        }
+        val controller = playback.controller
+        playback.analytics.onVideoInputFormatChanged(event, unknown, null)
+        val before = playback.changes
+        render()
+        val pos = Player.PositionInfo(null, 0, playback.item, null, 0, 0, 0, C.INDEX_UNSET, C.INDEX_UNSET)
+        playback.callbacks.onPositionDiscontinuity(pos, pos, Player.DISCONTINUITY_REASON_SEEK)
+        idle(0)
+        assertEquals(0f, controller.mediaFrameRate, 0f)
+        render()
+        idle(0)
+        assertEquals(25f, controller.mediaFrameRate, 0f)
+        assertEquals(before + 1, playback.changes)
+
+        playback.callbacks.onPositionDiscontinuity(pos, pos, Player.DISCONTINUITY_REASON_AUTO_TRANSITION)
+        render()
+        playback.analytics.onVideoInputFormatChanged(event, unknown.buildUpon().setFrameRate(24f).build(), null)
+        idle(0)
+        assertNull(playback.frameListener)
+        assertEquals(24f, controller.mediaFrameRate, 0f)
+
+        playback.analytics.onVideoInputFormatChanged(event, unknown, null)
+        render()
+        playback.load("next")
+        playback.analytics.onVideoInputFormatChanged(event, unknown, null)
+        idle(0)
+        assertNull(playback.frameListener)
+        assertEquals(0f, controller.mediaFrameRate, 0f)
+    }
+
     private fun frameOf(mediaId: String?): AnalyticsListener.EventTime {
         val timeline = mediaId?.let {
             SinglePeriodTimeline(C.TIME_UNSET, false, false, false, null, MediaItem.Builder().setMediaId(it).build())
@@ -796,6 +836,8 @@ class VolumeLevelingControllerTest {
         var suppressed = false
         var parameters = TrackSelectionParameters.DEFAULT
         var prepares = 0
+        var changes = 0
+        var frameListener: VideoFrameMetadataListener? = null
         val errors = mutableListOf<String>()
         private var tracks = Tracks.EMPTY
 
@@ -817,6 +859,8 @@ class VolumeLevelingControllerTest {
                 "getRendererType" -> if (args[0] == 0) C.TRACK_TYPE_VIDEO else C.TRACK_TYPE_AUDIO
                 "setTrackSelectionParameters" -> { parameters = args[0] as TrackSelectionParameters }
                 "setPlayWhenReady" -> { playWhenReady = args[0] as Boolean }
+                "setVideoFrameMetadataListener" -> { frameListener = args[0] as VideoFrameMetadataListener }
+                "clearVideoFrameMetadataListener" -> { if (args[0] === frameListener) frameListener = null }
                 "setMediaItem" -> {
                     item = args[0] as MediaItem
                     positionMs = args[1] as Long
@@ -844,7 +888,7 @@ class VolumeLevelingControllerTest {
                 AspectRatioFrameLayout(context),
                 VelvetSubtitleView(context),
                 object : VelvetPlaybackController.Listener {
-                    override fun onPlaybackChanged() = Unit
+                    override fun onPlaybackChanged() { changes++ }
                     override fun onMediaClosing(
                         session: VelvetPlaybackController.Session,
                         positionSecs: Double,
