@@ -153,7 +153,7 @@ impl Timeline {
 type Cache = Fifo<(String, usize), Arc<Timeline>>;
 
 /// One attempt, and how much of it may go to a decoder another play is using.
-const ATTEMPT: Duration = Duration::from_secs(18);
+const ATTEMPT: Duration = Duration::from_secs(35);
 const SLOT_WAIT: Duration = Duration::from_secs(6);
 const MAX_RETRY: Duration = Duration::from_secs(8);
 /// A play that has just started has the disk, the network and the CPU to itself for this long.

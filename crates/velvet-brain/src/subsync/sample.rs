@@ -359,7 +359,7 @@ const MARGIN: i64 = 300;
 /// which puts every window exactly in its place. The rest is room for the longest audio frames.
 const JUMP: i64 = 1_000;
 /// Reading and decoding one window. The first also starts the decoder.
-const PER_WINDOW: Duration = Duration::from_secs(6);
+const PER_WINDOW: Duration = Duration::from_secs(12);
 /// Windows at least twice this long are listened to in halves, the second halves last.
 const ENOUGH: i64 = 10_000;
 
