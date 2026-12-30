@@ -671,6 +671,7 @@ pub const SettingsPatch = struct {
     default_felt: ?dye.DyeId = null,
     adaptive_color: ?bool = null,
     poster_size: ?types.PosterSize = null,
+    library_sort: ?types.LibrarySort = null,
     hide_watched: ?bool = null,
     blur_unwatched_episodes: ?bool = null,
     lights_out: ?types.LightsOut = null,
@@ -715,6 +716,7 @@ pub fn parseSettingsPatch(a: Allocator, bytes: []const u8) !SettingsPatch {
         default_felt,
         adaptive_color,
         poster_size,
+        library_sort,
         hide_watched,
         blur_unwatched_episodes,
         lights_out_mins,
@@ -764,6 +766,7 @@ pub fn parseSettingsPatch(a: Allocator, bytes: []const u8) !SettingsPatch {
         .default_felt => patch.default_felt = try optTag(&r, dye.DyeId, dye.DyeId.fromWire),
         .adaptive_color => patch.adaptive_color = try r.boolean(),
         .poster_size => patch.poster_size = try optTag(&r, types.PosterSize, types.PosterSize.fromWire),
+        .library_sort => patch.library_sort = try optTag(&r, types.LibrarySort, types.LibrarySort.fromWire),
         .hide_watched => patch.hide_watched = try r.boolean(),
         .blur_unwatched_episodes => patch.blur_unwatched_episodes = try r.boolean(),
         .lights_out_mins => if (r.rest.len != 0 and r.rest[0] == 'n') {

@@ -1500,6 +1500,27 @@ test("playback and caption edits follow the viewer, coalesce repeats and retain 
   assert.equal(player.preferredSubLang, "device_default");
 });
 
+test("Library sort is stored in this TV's prefs, kept across viewers, and cleared by reset_settings (#156)", async () => {
+  const { start, storage, executeCommand } = shell(sam);
+  await start();
+  const stored = () => JSON.parse(storage.get("velvet_tv_prefs_v1") || "{}");
+  await executeCommand({ cmd: "set_playback_settings", poster_size: "compact" });
+  await executeCommand({ cmd: "set_library_sort", sort: "az" });
+  assert.equal(stored().library_sort, "az");
+  assert.equal(stored().poster_size, "compact", "storing the sort keeps the other TV prefs");
+  await executeCommand({ cmd: "set_library_sort", sort: "sideways" });
+  assert.equal(stored().library_sort, "recent", "an unknown sort falls back to the default, never junk");
+  await executeCommand({ cmd: "set_library_sort", sort: "az" });
+
+  // Switching viewers keeps this TV's sort, like Poster size.
+  await executeCommand(select("household", sam));
+  assert.equal(stored().library_sort, "az");
+
+  await executeCommand({ cmd: "reset_settings" });
+  assert.equal(stored().library_sort, undefined);
+  assert.equal(stored().poster_size, undefined);
+});
+
 test("failed preference writes roll back, late replies and temporary viewers cannot write into the next profile", async () => {
   const { start, server, requests, state, player, executeCommand } = shell(sam);
   await start();

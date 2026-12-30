@@ -99,6 +99,8 @@ class MainActivity :
     internal var navSounds: NavSoundSink? = null
 
     internal val currentNavSound: NavSound get() = loadNavSound()
+    internal val currentLibrarySort: LibrarySort
+        get() = LibrarySort.fromWire(preferences().getString(PREF_LIBRARY_SORT, null)) ?: LibrarySort.DEFAULT
 
     internal val currentPlaybackSettings: PlaybackSettings get() = loadPlaybackSettings()
 
@@ -1191,6 +1193,7 @@ class MainActivity :
             .put("default_felt", pb.defaultFelt.wire)
             .put("adaptive_color", pb.adaptiveColor)
             .put("poster_size", pb.posterSize.wire)
+            .put("library_sort", currentLibrarySort.wire)
             .put("hide_watched", pb.hideWatched)
             .put("blur_unwatched_episodes", pb.blurUnwatchedEpisodes)
             .put("reduced_motion", pb.reducedMotion)
@@ -2736,6 +2739,8 @@ class MainActivity :
                 navSounds?.preload(command.sound)
                 syncSettingsToEngine()
             }
+            // The engine already shows the new order; only persist it for the next launch.
+            is EngineCommand.SetLibrarySort -> preferences().edit().putString(PREF_LIBRARY_SORT, command.sort.wire).apply()
             EngineCommand.ReconnectBrain -> {
                 showNotice("Reconnecting to Velvet Brain…")
                 connect()
@@ -2835,6 +2840,7 @@ class MainActivity :
         preferences().edit()
             .remove(PREF_LIGHTS_OUT)
             .remove(PREF_LIGHTS_OUT_PENDING)
+            .remove(PREF_LIBRARY_SORT)
             .remove(PREF_CODEC_CACHE_FP)
             .remove(PREF_CODEC_CACHE_MASK)
             .apply()
@@ -8067,6 +8073,7 @@ class MainActivity :
         private const val PREF_DEFAULT_FELT = "default_felt"
         private const val PREF_ADAPTIVE_COLOR = "adaptive_color"
         private const val PREF_POSTER_SIZE = "poster_size"
+        private const val PREF_LIBRARY_SORT = "library_sort"
         private const val PREF_HIDE_WATCHED = "hide_watched"
         private const val PREF_BLUR_UNWATCHED_EPISODES = "blur_unwatched_episodes"
         internal const val PREF_ADAPTIVE_COLOR_DEFAULT_V2 = "adaptive_color_default_v2"

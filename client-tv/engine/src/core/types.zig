@@ -724,6 +724,12 @@ pub const LibrarySort = enum(u8) {
             .az => "az",
         };
     }
+
+    pub fn fromWire(raw: []const u8) ?LibrarySort {
+        if (std.mem.eql(u8, raw, "recent")) return .recent;
+        if (std.mem.eql(u8, raw, "az")) return .az;
+        return null;
+    }
 };
 
 pub const LibraryDiscovery = struct {

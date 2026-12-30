@@ -145,6 +145,22 @@ enum class PosterSize(val wire: String, val columns: Int) {
     }
 }
 
+/**
+ * Library tab-bar sort on this TV (device-level, like [PosterSize]; survives viewer switches).
+ * Wire values match `client-tv/engine/src/core/types.zig::LibrarySort`.
+ */
+enum class LibrarySort(val wire: String) {
+    RECENT("recent"),
+    AZ("az");
+
+    companion object {
+        val DEFAULT: LibrarySort = RECENT
+
+        fun fromWire(raw: String?): LibrarySort? =
+            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
 data class PlaybackSettings(
     val audioOutput: AudioOutputSetting = AudioOutputSetting.AUTO,
     val volumeLeveling: Boolean = false,

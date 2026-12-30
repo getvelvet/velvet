@@ -992,7 +992,7 @@ pub const VelvetUi = struct {
                         },
                         else => {
                             const ok_label: []const u8 = if (focused) |it|
-                                (if (from_cw) (if (it.up_next != null) "Play" else "Resume") else if (it.isEpisodic()) "Episodes" else "Play")
+                                core.AppState.browseOkLabel(it, from_cw)
                             else
                                 "";
                             const hold_label: []const u8 = if (focused != null)

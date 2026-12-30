@@ -289,6 +289,7 @@ sealed interface EngineCommand {
         val playbackId: String? = null,
     ) : EngineCommand
     data class SetNavSound(val sound: NavSound) : EngineCommand
+    data class SetLibrarySort(val sort: LibrarySort) : EngineCommand
     data object ReconnectBrain : EngineCommand
 
     /** Settings › Remote & Brain › Brain address: open the manual address dialog. */
@@ -661,6 +662,7 @@ sealed interface EngineCommand {
                 "set_nav_sound" -> SetNavSound(
                     sound = NavSound.fromWire(o.str("sound")) ?: NavSound.DEFAULT,
                 )
+                "set_library_sort" -> LibrarySort.fromWire(o.str("sort"))?.let { SetLibrarySort(it) }
                 "reconnect_brain" -> ReconnectBrain
                 "edit_brain_url" -> EditBrainUrl
                 "fetch_service_status" -> FetchServiceStatus
