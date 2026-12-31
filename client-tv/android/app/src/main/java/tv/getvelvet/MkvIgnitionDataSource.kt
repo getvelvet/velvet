@@ -221,6 +221,9 @@ internal class MkvIgnitionController(
             }
         }
 
+        /** Whether [claim] may still succeed. Never waits. */
+        fun isClaimable(): Boolean = synchronized(lock) { state == State.OPENING || state == State.READY }
+
         fun awaitReady(): Boolean = try {
             ready.await(awaitTimeoutMs, TimeUnit.MILLISECONDS) && synchronized(lock) { state == State.READY }
         } catch (_: InterruptedException) {
@@ -1370,8 +1373,13 @@ internal class MkvIgnitionDataSource(
     @Throws(IOException::class)
     private fun continueHeader(spec: DataSpec, buffer: ByteArray, offset: Int, length: Int): Int {
         val session = currentSession ?: return C.RESULT_NOTHING_READ
-        val target = session.preopenedRange?.takeIf { it.awaitReady() }?.position ?: return C.RESULT_NOTHING_READ
-        if (currentPos >= target || headerContinuations >= MkvIgnitionController.MAX_HEADER_CONTINUATIONS) {
+        val preopened = session.preopenedRange ?: return C.RESULT_NOTHING_READ
+        val target = preopened.position
+        // Don't wait for the pre-open here. Media3 interrupts this thread to end the header load, and an
+        // interrupted wait would cancel the very range the next open is about to claim.
+        if (currentPos >= target || headerContinuations >= MkvIgnitionController.MAX_HEADER_CONTINUATIONS ||
+            !preopened.isClaimable()
+        ) {
             return C.RESULT_NOTHING_READ
         }
         headerContinuations++
