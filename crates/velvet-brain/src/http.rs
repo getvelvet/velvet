@@ -6741,7 +6741,7 @@ mod tests {
         let hash = "e".repeat(64);
         let path = seed_poster(&dir, &hash);
         let permits = state.etc2_semaphore.available_permits();
-        assert!((2..=4).contains(&permits), "{permits}");
+        assert!((1..=4).contains(&permits), "{permits}");
 
         // Hold every encode slot so all the requests overlap in the queue.
         let held = state

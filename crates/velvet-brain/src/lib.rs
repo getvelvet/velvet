@@ -598,11 +598,18 @@ pub(crate) fn plugin_cache_dir(data_dir: &std::path::Path) -> PathBuf {
 }
 
 /// How many lazy ETC2 transcodes may run at once: half the cores, so the rest
-/// stay free for playback and remuxing, but never fewer than 2. Capped at 4:
-/// past that, a wall of posters finishes only milliseconds sooner on a SIMD
-/// host (`etc2_bench`, `burst20`).
+/// stay free for playback and remuxing. Hosts with 1-3 cores (or an unknown
+/// count) run one at a time. Capped at 4: past that, a wall of posters finishes
+/// only milliseconds sooner on a SIMD host (`etc2_bench`, `burst20`).
+///
+/// This bounds jobs, not threads: `velvet_artwork` spreads each encode over its
+/// own per-core pool.
 fn etc2_permits() -> usize {
-    std::thread::available_parallelism().map_or(2, |cores| (cores.get() / 2).clamp(2, 4))
+    etc2_permits_for(std::thread::available_parallelism().map_or(1, |cores| cores.get()))
+}
+
+fn etc2_permits_for(cores: usize) -> usize {
+    (cores / 2).clamp(1, 4)
 }
 
 impl BrainState {
@@ -6868,6 +6875,13 @@ fn pairing_entropy() -> u32 {
 mod tests {
     use super::*;
     use velvet_proto::{ExternalIds, OpticalAudioBadge, ParsedRelease};
+
+    #[test]
+    fn etc2_permits_are_half_the_cores_between_one_and_four() {
+        for (cores, permits) in [(1, 1), (2, 1), (3, 1), (4, 2), (6, 3), (8, 4), (16, 4)] {
+            assert_eq!(etc2_permits_for(cores), permits, "{cores} cores");
+        }
+    }
 
     #[test]
     fn macos_lan_ranker_ignores_virtual_tunnels_and_prefers_en0_private_ipv4() {
