@@ -19,11 +19,14 @@ import androidx.media3.common.Tracks
 import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -268,6 +271,53 @@ class VolumeLevelingControllerTest {
                 .filter { player.getRendererType(it) == C.TRACK_TYPE_AUDIO }
                 .map { player.getRenderer(it) }
             assertTrue("Got $audio", audio.single() is VelvetAudioRenderer)
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun bitstreamRunwayNeedsBothTheHdmiEarcOutputAndABitstream() {
+        val controller = PlaybackFixture().controller
+        fun field(name: String) = VelvetPlaybackController::class.java.getDeclaredField(name).apply { isAccessible = true }
+        val player = VelvetPlaybackController::class.java.getDeclaredMethod("buildPlayer")
+            .apply { isAccessible = true }
+            .invoke(controller) as ExoPlayer
+        try {
+            val loadControl = field("ignitionLoadControl").get(controller) as IgnitionLoadControl
+            val sink = field("audioSinkWrapper").get(controller)
+            val sinkBitstream = PcmPreferringAudioSink::class.java.getDeclaredField("isBitstream")
+                .apply { isAccessible = true }
+            val timeline = SinglePeriodTimeline(60_000_000L, true, false, false, null, MediaItem.EMPTY)
+            val oneFrame = LoadControl.Parameters(
+                PlayerId.UNSET, timeline, MediaSource.MediaPeriodId(timeline.getUidOfPeriod(0)), 0L, 42_000L, 1f,
+                true, false, C.TIME_UNSET, C.TIME_UNSET,
+            )
+            for (output in AudioOutput.entries) {
+                // Applies to the player that already exists, as when the HDMI route changes.
+                controller.updateTrackPreferences(audioOutput = output)
+                for (bitstream in listOf(false, true)) {
+                    sinkBitstream.setBoolean(sink, bitstream)
+                    loadControl.onPrepared(PlayerId.UNSET)
+                    assertEquals(
+                        "$output, bitstream=$bitstream",
+                        !(output == AudioOutput.HDMI_EARC && bitstream),
+                        loadControl.shouldStartPlayback(oneFrame),
+                    )
+                }
+            }
+
+            // The audio renderer reports every start, including those the load control wasn't asked about.
+            controller.updateTrackPreferences(audioOutput = AudioOutput.HDMI_EARC)
+            sinkBitstream.setBoolean(sink, true)
+            loadControl.onPrepared(PlayerId.UNSET)
+            val renderer = (0 until player.rendererCount).map(player::getRenderer).single { it is VelvetAudioRenderer }
+            VelvetAudioRenderer::class.java.getDeclaredMethod("onStarted").apply { isAccessible = true }.invoke(renderer)
+            val runway = LoadControl.Parameters(
+                PlayerId.UNSET, timeline, oneFrame.mediaPeriodId, 0L, IgnitionLoadControl.INITIAL_BITSTREAM_BUFFER_US,
+                1f, true, false, C.TIME_UNSET, C.TIME_UNSET,
+            )
+            assertFalse("The runway is only for the first start", loadControl.shouldStartPlayback(runway))
         } finally {
             player.release()
         }

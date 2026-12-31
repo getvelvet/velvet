@@ -240,6 +240,86 @@ class MkvFastStartTest {
     }
 
     @Test
+    fun bitstreamRunwayAppliesOnlyToTheFirstStartOfABitstreamTrack() {
+        var bitstream = true
+        val ctrl = IgnitionLoadControl(
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15_000, 50_000, 350, 3_000)
+                .setPrioritizeTimeOverSizeThresholds(false)
+                .build(),
+            isHdmiBitstream = { bitstream },
+        )
+        val timeline = SinglePeriodTimeline(60_000_000L, true, false, false, null, MediaItem.EMPTY)
+        val period = MediaSource.MediaPeriodId(timeline.getUidOfPeriod(0))
+        fun starts(bufferedMs: Long, rebuffering: Boolean = false) = ctrl.shouldStartPlayback(
+            LoadControl.Parameters(
+                PlayerId.UNSET, timeline, period, 0L, bufferedMs * 1_000L, 1f, true, rebuffering,
+                C.TIME_UNSET, C.TIME_UNSET,
+            ),
+        )
+
+        ctrl.onPrepared(PlayerId.UNSET)
+        assertFalse("One video frame can't prime a bitstream", starts(42))
+        ctrl.onFirstFrameRendered()
+        assertFalse(starts(249))
+        assertTrue("Frame 0 showing during the wait must not extend it to 350 ms", starts(250))
+
+        // Once started: the usual 350 ms after a seek or track switch, and 3 s after a rebuffer.
+        assertFalse("Seek", starts(349))
+        assertTrue("Seek", starts(350))
+        assertFalse("Rebuffer", starts(2_999, rebuffering = true))
+        assertTrue("Rebuffer", starts(3_000, rebuffering = true))
+        bitstream = false
+        assertFalse("Bitstream to PCM", starts(349))
+        assertTrue("Bitstream to PCM", starts(350))
+
+        // Re-preparing starts over, with whichever kind of audio the new item plays.
+        ctrl.onStopped(PlayerId.UNSET)
+        ctrl.resetForNewItem()
+        ctrl.onPrepared(PlayerId.UNSET)
+        assertFalse(starts(41))
+        assertTrue("PCM keeps the 42 ms start", starts(42))
+        bitstream = true
+        assertFalse("PCM to bitstream", starts(349))
+        assertTrue("PCM to bitstream", starts(350))
+        ctrl.onPrepared(PlayerId.UNSET)
+        bitstream = false
+        assertFalse(starts(41))
+        bitstream = true
+        assertFalse("Switching before the start takes effect at once", starts(249))
+        assertTrue(starts(250))
+
+        // Media3 starts without asking when nothing is left to load.
+        ctrl.onPrepared(PlayerId.UNSET)
+        ctrl.onPlaybackStarted()
+        assertFalse("Seek after a start that never asked", starts(349))
+        assertTrue("Seek after a start that never asked", starts(350))
+    }
+
+    @Test
+    fun bitstreamRunwayCannotDeadlockAtTheByteCap() {
+        val byteCap = 64 * 1024
+        val ctrl = IgnitionLoadControl(
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15_000, 50_000, 350, 3_000)
+                .setTargetBufferBytes(byteCap)
+                .setPrioritizeTimeOverSizeThresholds(false)
+                .build(),
+            isHdmiBitstream = { true },
+        )
+        ctrl.onPrepared(PlayerId.UNSET)
+        val timeline = SinglePeriodTimeline(60_000_000L, true, false, false, null, MediaItem.EMPTY)
+        val params = LoadControl.Parameters(
+            PlayerId.UNSET, timeline, MediaSource.MediaPeriodId(timeline.getUidOfPeriod(0)), 0L, 100_000L, 1f,
+            true, false, C.TIME_UNSET, C.TIME_UNSET,
+        )
+        assertFalse(ctrl.shouldStartPlayback(params))
+        val allocator = ctrl.getAllocator(PlayerId.UNSET)
+        while (allocator.totalBytesAllocated < byteCap) allocator.allocate()
+        assertTrue(ctrl.shouldStartPlayback(params))
+    }
+
+    @Test
     fun ignitionLoadControlNeverDeadlocksRebufferWhenByteCapIsReached() {
         val tinyByteCap = 64 * 1024
         val base = DefaultLoadControl.Builder()

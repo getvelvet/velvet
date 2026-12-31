@@ -12,6 +12,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
@@ -49,6 +50,7 @@ import androidx.media3.test.utils.robolectric.RobolectricUtil
 import androidx.media3.test.utils.robolectric.ShadowMediaCodecConfig
 import androidx.media3.test.utils.robolectric.TestPlayerRunHelper
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -64,8 +66,11 @@ import org.robolectric.shadows.ShadowAudioTrack
 import org.robolectric.shadows.ShadowMediaCodec
 import org.robolectric.shadows.ShadowMediaCodecList
 import java.io.ByteArrayOutputStream
+import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -158,6 +163,8 @@ class MkvDtsHdDetectionTest {
     private class SparseDataSource(
         private val data: SparseBytes,
         private val bytesRead: AtomicLong,
+        /** Reads block here until the load is canceled, like a stalled connection. */
+        private val stallAt: Int = Int.MAX_VALUE,
     ) : BaseDataSource(/* isNetwork = */ false) {
         private var uri: Uri? = null
         private var position = 0
@@ -183,7 +190,14 @@ class MkvDtsHdDetectionTest {
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (length == 0) return 0
             if (remaining == 0) return C.RESULT_END_OF_INPUT
-            val count = data.copyInto(buffer, offset, position, minOf(length, remaining))
+            if (position >= stallAt) {
+                try {
+                    CountDownLatch(1).await()
+                } catch (e: InterruptedException) {
+                    throw InterruptedIOException()
+                }
+            }
+            val count = data.copyInto(buffer, offset, position, minOf(length, remaining, stallAt - position))
             position += count
             remaining -= count
             bytesRead.addAndGet(count.toLong())
@@ -848,16 +862,9 @@ class MkvDtsHdDetectionTest {
     /** What the production audio renderer did with a track: the format it consumed and the sink's input. */
     private class RenderedAudio(val support: Int, val consumed: Format, val sinkInput: Format, val decoder: String?)
 
-    private fun renderAudio(
-        mkv: SparseBytes,
-        caps: AudioCapabilities,
-        leveling: Boolean = false,
-        hasPcmDecoder: (Format) -> Boolean = { false },
-    ): RenderedAudio {
-        val context = RuntimeEnvironment.getApplication()
-        val recording = RecordingSink(caps)
-        val sink = PcmPreferringAudioSink(recording, hasPcmDecoder).apply { preferPcmForLeveling = leveling }
-        val renderersFactory = object : DefaultRenderersFactory(context) {
+    /** The production audio renderer, playing to [sink]. */
+    private fun audioRenderersFactory(sink: PcmPreferringAudioSink, onPlaybackStarted: () -> Unit = {}) =
+        object : DefaultRenderersFactory(RuntimeEnvironment.getApplication()) {
             override fun buildAudioRenderers(
                 context: Context,
                 extensionRendererMode: Int,
@@ -871,14 +878,24 @@ class MkvDtsHdDetectionTest {
                 out.add(
                     VelvetAudioRenderer(
                         context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback,
-                        eventHandler, eventListener, sink,
+                        eventHandler, eventListener, sink, onPlaybackStarted,
                     ),
                 )
             }
         }
+
+    private fun renderAudio(
+        mkv: SparseBytes,
+        caps: AudioCapabilities,
+        leveling: Boolean = false,
+        hasPcmDecoder: (Format) -> Boolean = { false },
+    ): RenderedAudio {
+        val context = RuntimeEnvironment.getApplication()
+        val recording = RecordingSink(caps)
+        val sink = PcmPreferringAudioSink(recording, hasPcmDecoder).apply { preferPcmForLeveling = leveling }
         var consumed: Format? = null
         var decoder: String? = null
-        val player = ExoPlayer.Builder(context, renderersFactory).setClock(FakeClock(true)).build()
+        val player = ExoPlayer.Builder(context, audioRenderersFactory(sink)).setClock(FakeClock(true)).build()
         try {
             player.addAnalyticsListener(object : AnalyticsListener {
                 override fun onAudioInputFormatChanged(
@@ -966,6 +983,88 @@ class MkvDtsHdDetectionTest {
         }
     }
 
+    /**
+     * Plays DTS-HD through the production renderer and sink with the connection stalled after
+     * [bufferedMs], and returns whether playback became ready. With [afterShortItem], first plays an
+     * item too short to fill any runway, which starts only because nothing is left to load.
+     */
+    private fun startsWithBuffered(
+        bufferedMs: Int,
+        caps: AudioCapabilities,
+        hasPcmDecoder: (Format) -> Boolean = { false },
+        afterShortItem: Boolean = false,
+    ): Boolean {
+        val context = RuntimeEnvironment.getApplication()
+        val sink = PcmPreferringAudioSink(RecordingSink(caps), hasPcmDecoder)
+        val startChecks = AtomicInteger()
+        val loadControl = IgnitionLoadControl(
+            DefaultLoadControl.Builder().setBufferDurationsMs(15_000, 50_000, 350, 3_000).build(),
+            isHdmiBitstream = {
+                startChecks.incrementAndGet()
+                sink.isBitstream
+            },
+        )
+        val sample = buildDtsSample(coreSizeBytes = 1028, includeDtsHdExtension = true)
+        val tracks = listOf(TestTrack(1, "A_DTS", channels = 6))
+        val clusters = (0L..1_000L step 10L).map { TestCluster(it, TestBlock(1, sample)) }
+        val stallAt = buildMkv(tracks, clusters.filter { it.timecodeMs <= bufferedMs }).size
+        val player = ExoPlayer.Builder(context, audioRenderersFactory(sink, loadControl::onPlaybackStarted))
+            .setClock(FakeClock(true))
+            .setLoadControl(loadControl)
+            .build()
+        try {
+            val stalled = mkvSource(buildMkv(tracks, clusters), ::fastStartExtractor, stallAt = stallAt)
+            if (afterShortItem) {
+                player.setMediaSource(mkvSource(buildMkv(tracks, clusters.take(10)), ::fastStartExtractor))
+                player.prepare()
+                player.play()
+                RobolectricUtil.runMainLooperUntil {
+                    player.playerError?.let { throw AssertionError("Playback failed", it) }
+                    player.isPlaying || player.playbackState == Player.STATE_ENDED
+                }
+                player.pause()
+                player.addMediaSource(stalled)
+                player.seekTo(/* mediaItemIndex = */ 1, /* positionMs = */ 0L)
+            } else {
+                player.setMediaSource(stalled)
+                player.prepare()
+            }
+            // Paused from here on: Media3 fails a playing player that stays stuck.
+            var checksWhenBuffered = -1
+            RobolectricUtil.runMainLooperUntil {
+                player.playerError?.let { throw AssertionError("Playback failed", it) }
+                if (checksWhenBuffered < 0 && player.bufferedPosition >= bufferedMs - 10) {
+                    checksWhenBuffered = startChecks.get()
+                }
+                player.playbackState == Player.STATE_READY ||
+                    (checksWhenBuffered >= 0 && startChecks.get() >= checksWhenBuffered + 5)
+            }
+            return player.playbackState == Player.STATE_READY
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun bitstreamWaitsForItsRunwayWhileDecodedPcmStartsAtOnce() {
+        ShadowAudioTrack.addAllowedNonPcmEncoding(C.ENCODING_DTS_HD)
+        assertFalse("Passthrough, 150 ms buffered", startsWithBuffered(150, earcCaps))
+        assertTrue("Passthrough, 300 ms buffered", startsWithBuffered(300, earcCaps))
+
+        addCoreDtsDecoder()
+        val coreDecoderOnly = { format: Format ->
+            format.sampleMimeType == MimeTypes.AUDIO_DTS && format.channelCount <= 6
+        }
+        assertTrue("Decoded to PCM, 150 ms buffered", startsWithBuffered(150, pcmCaps, coreDecoderOnly))
+    }
+
+    @Test
+    fun seekAfterAFullyBufferedBitstreamStartWaitsForTheUsualBuffer() {
+        ShadowAudioTrack.addAllowedNonPcmEncoding(C.ENCODING_DTS_HD)
+        assertFalse("300 ms buffered", startsWithBuffered(300, earcCaps, afterShortItem = true))
+        assertTrue("400 ms buffered", startsWithBuffered(400, earcCaps, afterShortItem = true))
+    }
+
     @Test
     fun dtsHdStaysDtsHdWheneverItsOwnPassthroughOrDecoderIsUsable() {
         val dtsHd = Format.Builder()
@@ -998,8 +1097,9 @@ class MkvDtsHdDetectionTest {
         mkv: SparseBytes,
         extractor: () -> Extractor,
         bytesRead: AtomicLong = AtomicLong(),
+        stallAt: Int = Int.MAX_VALUE,
     ): MediaSource = ProgressiveMediaSource.Factory(
-        DataSource.Factory { SparseDataSource(mkv, bytesRead) },
+        DataSource.Factory { SparseDataSource(mkv, bytesRead, stallAt) },
         ExtractorsFactory { arrayOf(extractor()) },
     ).createMediaSource(
         MediaItem.Builder()
@@ -1031,7 +1131,7 @@ class MkvDtsHdDetectionTest {
         try {
             player.setMediaSource(mkvSource(mkv, extractor))
             player.prepare()
-            TestPlayerRunHelper.runUntilPlaybackState(player, androidx.media3.common.Player.STATE_READY)
+            TestPlayerRunHelper.runUntilPlaybackState(player, Player.STATE_READY)
             return player.currentTracks.groups
                 .filter { it.type == C.TRACK_TYPE_AUDIO }
                 .flatMap { group -> (0 until group.length).map { group.getTrackFormat(it) } }
