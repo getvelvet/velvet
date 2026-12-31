@@ -7,6 +7,7 @@ import android.util.Log
 import okhttp3.Cache
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -1064,6 +1065,18 @@ class VelvetBrainClient(
             socket?.send(
                 JSONObject().put("type", "register_device").put("profile", profile.toJson()).toString(),
             )
+        }
+    }
+
+    /**
+     * Closes idle keep-alive sockets for memory pressure; calls in flight keep theirs. Off the
+     * main thread, because closing a TLS socket writes to it. [also] is a second pool to drain.
+     */
+    fun evictIdleConnections(also: ConnectionPool? = null) {
+        if (disk.isShutdown) return
+        disk.execute {
+            runCatching { http.connectionPool.evictAll() }
+            runCatching { also?.evictAll() }
         }
     }
 

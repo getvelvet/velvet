@@ -178,6 +178,19 @@ interface EngineLink {
 
     /** Thread-safe. Returns the keys of pending uploads dropped to make room. */
     fun uploadTexture(key: String, art: DecodedArt, priority: Boolean): List<String>
+
+    /**
+     * Thread-safe. Drops decoded art still waiting for upload and returns its keys; GPU textures
+     * are not touched. [keepPriority] spares art for the screen.
+     */
+    fun dropStagedArt(keepPriority: Boolean): List<String> = emptyList()
+
+    /**
+     * Main thread, only while nothing is on screen. Frees every GPU texture until the next resume.
+     * [onReleased] runs on the main thread once they are gone: at once, later if the release has
+     * to wait, or never if a resume or teardown gets there first.
+     */
+    fun releaseGpu(onReleased: (() -> Unit)? = null) = Unit
 }
 
 /**
@@ -229,6 +242,13 @@ class VelvetEngineView(
     private var renderedPlaying = false
     @Volatile private var homeRevision = 0L
     @Volatile private var destroyed = false
+
+    // Where the GL lifecycle stands, for [releaseGpu]. Main thread only.
+    private var glPaused = false
+    private var gpuReleased = false
+    private var pendingGpuRelease = false
+    private var pendingOnReleased: (() -> Unit)? = null
+
     @Volatile private var failed = false
     @Volatile private var transparentIdle = false
     @Volatile internal var surfaceHidden = false
@@ -249,6 +269,12 @@ class VelvetEngineView(
         } else {
             false
         }
+    }
+
+    /** The pause cycle [releaseGpu] runs; unit tests observe it. */
+    internal var contextBouncer: () -> Unit = {
+        super@VelvetEngineView.onResume()
+        super@VelvetEngineView.onPause()
     }
 
     /** Overridable JNI hooks for unit tests covering initialization and frame ordering. */
@@ -414,6 +440,11 @@ class VelvetEngineView(
         surfaceAvailable = false
         resetSurfaceHideState()
         super.surfaceDestroyed(holder)
+        if (pendingGpuRelease) {
+            val onReleased = pendingOnReleased
+            cancelPendingGpuRelease()
+            releaseGpu(onReleased)
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -426,11 +457,20 @@ class VelvetEngineView(
         main.removeCallbacks(lowRateTick)
         ensureSurfaceVisible()
         super.onPause()
+        glPaused = true
     }
 
     override fun onResume() {
+        cancelPendingGpuRelease()
+        glPaused = false
+        gpuReleased = false
         super.onResume()
         scheduleRender()
+    }
+
+    private fun cancelPendingGpuRelease() {
+        pendingGpuRelease = false
+        pendingOnReleased = null
     }
 
     override fun sendDpad(action: DpadAction) = sendDpad(action, repeat = false)
@@ -666,10 +706,41 @@ class VelvetEngineView(
         return dropped
     }
 
+    override fun dropStagedArt(keepPriority: Boolean): List<String> = textures.drop(keepPriority)
+
+    /**
+     * [preserveEGLContextOnPause] keeps the textures across a stop, and the GL thread reads it only
+     * as it pauses, so this resumes and pauses again with it off. The next resume creates a context
+     * and takes the lost-context path: [onSurfaceCreated], `nativeInit`,
+     * [Listener.onEngineRecreated].
+     *
+     * A stopped view can still have its surface (API 25 destroys it later, or keeps it), and a
+     * resumed GL thread would draw on it, so the release waits for [surfaceDestroyed].
+     */
+    override fun releaseGpu(onReleased: (() -> Unit)?) {
+        if (destroyed || !glPaused) return
+        if (!gpuReleased) {
+            if (surfaceAvailable) {
+                pendingGpuRelease = true
+                pendingOnReleased = onReleased
+                return
+            }
+            try {
+                preserveEGLContextOnPause = false
+                contextBouncer()
+                gpuReleased = true
+            } finally {
+                preserveEGLContextOnPause = true
+            }
+        }
+        onReleased?.invoke()
+    }
+
     /** Releases the engine on its own thread. Call before the view goes away. */
     fun destroyEngine() {
         if (destroyed) return
         destroyed = true
+        cancelPendingGpuRelease()
         main.removeCallbacks(lowRateTick)
         ensureSurfaceVisible()
         val done = CountDownLatch(1)

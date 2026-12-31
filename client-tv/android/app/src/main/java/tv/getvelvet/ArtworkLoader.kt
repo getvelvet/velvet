@@ -48,6 +48,11 @@ class DecodedArt(
     fun release() {
         if (released.compareAndSet(false, true)) onRelease?.invoke(buffer)
     }
+
+    /** Drops the pixels without returning the buffer to its pool. */
+    fun discard() {
+        released.set(true)
+    }
 }
 
 /**
@@ -188,6 +193,9 @@ class ArtworkLoader(
     ) {
         /** The engine asked for it by name. */
         val demanded: Boolean get() = screen == null && !budgeted
+
+        /** Set by [trim], which also gives up this ticket's claim. */
+        @Volatile var cancelled = false
     }
 
     // What to load next lives in these two lanes, guarded by [lanes]. The executor's queue
@@ -212,6 +220,15 @@ class ArtworkLoader(
     private val claimed: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val queued = ConcurrentHashMap<String, Ticket>()
     private val activeCalls = ConcurrentHashMap<Ticket, Call>()
+
+    /** Claimed keys [sink] has been handed; a ticket that is cancelled or fails leaves them claimed. */
+    private val delivered: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Tickets a worker has taken on and not finished. */
+    private val loading: MutableSet<Ticket> = ConcurrentHashMap.newKeySet()
+
+    /** Orders delivery against cancellation, so nothing cancelled reaches [sink] afterwards. */
+    private val delivery = Any()
     private val prefetchedBytes = AtomicLong()
     private val failures = ArtworkFailures(clockMs = clockMs)
 
@@ -266,7 +283,7 @@ class ArtworkLoader(
             failures.clearTransient()
         }
         base = brainBase
-        generation++
+        synchronized(delivery) { generation++ }
         cancelActiveCalls { true }
         queue.clear()
         synchronized(lanes) {
@@ -275,6 +292,7 @@ class ArtworkLoader(
         }
         queued.clear()
         claimed.clear()
+        delivered.clear()
         prefetchedBytes.set(0)
     }
 
@@ -296,6 +314,7 @@ class ArtworkLoader(
 
     /** The engine never received this one, so it may be asked for again. */
     fun forget(key: String) {
+        delivered.remove(key)
         claimed.remove(key)
     }
 
@@ -352,8 +371,34 @@ class ArtworkLoader(
         enqueue(listOf(Ticket(known, generation, null, false, true)), demanded, front = false)
     }
 
+    /**
+     * Memory pressure while nothing is on screen: cancels loads that have not been delivered and
+     * forgets only those, so art already delivered is not fetched twice. [keepDemanded] spares
+     * what the engine asked for by name.
+     */
+    fun trim(keepDemanded: Boolean) {
+        synchronized(delivery) {
+            synchronized(lanes) {
+                planned.clear()
+                if (!keepDemanded) demanded.clear()
+            }
+            val doomed = (queued.values + loading).filterNot { keepDemanded && it.demanded }
+            for (ticket in doomed) {
+                ticket.cancelled = true
+                queued.remove(ticket.request.key, ticket)
+            }
+            for (ticket in doomed) releaseClaim(ticket.request.key)
+        }
+        cancelActiveCalls { it.cancelled }
+    }
+
+    /** Frees the idle decode buffers; the next decode allocates afresh. */
+    fun trimBufferPool() {
+        bufferPool.clear()
+    }
+
     fun shutdown() {
-        generation++
+        synchronized(delivery) { generation++ }
         cancelActiveCalls { true }
         workers.shutdownNow()
         bufferPool.clear()
@@ -384,13 +429,46 @@ class ArtworkLoader(
         if (paused) null else demanded.removeFirstOrNull() ?: planned.removeFirstOrNull()
     }
 
+    /** A cancelled or outdated ticket no longer owns its claim; a newer one may. */
+    private fun unclaim(ticket: Ticket) {
+        synchronized(delivery) {
+            // Out first, or two tickets failing together would each leave the claim to the other.
+            loading.remove(ticket)
+            if (!ticket.cancelled && ticket.generation == generation) releaseClaim(ticket.request.key)
+        }
+    }
+
+    /**
+     * Gives up the claim on [key], unless the art was delivered or a live ticket still wants it.
+     * Hold [delivery].
+     */
+    private fun releaseClaim(key: String) {
+        if (key in delivered || queued.containsKey(key)) return
+        val owned = loading.any { !it.cancelled && it.generation == generation && it.request.key == key }
+        if (!owned) claimed.remove(key)
+    }
+
     private fun load(ticket: Ticket) {
+        synchronized(delivery) {
+            if (ticket.generation != generation || !queued.remove(ticket.request.key, ticket)) return
+            loading.add(ticket)
+        }
+        try {
+            fetch(ticket)
+        } finally {
+            loading.remove(ticket)
+        }
+    }
+
+    private fun fetch(ticket: Ticket) {
         val key = ticket.request.key
-        if (ticket.generation != generation || !queued.remove(key, ticket)) return
-        if (failures.isBlocked(key)) return
+        if (failures.isBlocked(key)) {
+            unclaim(ticket) // another ticket may have left the claim to this one
+            return
+        }
         val stale = ticket.screen != null && ticket.screen != screenGeneration
         if (stale || (ticket.budgeted && prefetchedBytes.get() >= PREFETCH_BUDGET_BYTES)) {
-            claimed.remove(key)
+            unclaim(ticket)
             return
         }
         try {
@@ -408,6 +486,7 @@ class ArtworkLoader(
             val requestUrl = if (requestEtc2) "$url?fmt=etc2" else url
             val call = http.newCall(Request.Builder().url(requestUrl).build())
             activeCalls[ticket] = call
+            if (ticket.cancelled) call.cancel() // trimmed before the call was there to cancel
             val encoded = try {
                 call.execute().use { response ->
                     if (!response.isSuccessful) {
@@ -435,32 +514,36 @@ class ArtworkLoader(
                 throw IOException("undecodable image")
             }
             failures.succeeded(key)
-            if (ticket.generation != generation) {
-                art.release()
-                return
-            }
-            if (ticket.budgeted) {
-                val budgetBytes = if (art.isCompressed) {
-                    art.width.toLong() * art.height.toLong() * 4L
-                } else {
-                    art.byteCount.toLong()
+            synchronized(delivery) {
+                if (ticket.cancelled || ticket.generation != generation) {
+                    art.discard()
+                    return
                 }
-                prefetchedBytes.addAndGet(budgetBytes)
+                if (ticket.budgeted) {
+                    val budgetBytes = if (art.isCompressed) {
+                        art.width.toLong() * art.height.toLong() * 4L
+                    } else {
+                        art.byteCount.toLong()
+                    }
+                    prefetchedBytes.addAndGet(budgetBytes)
+                }
+                delivered.add(key) // first, so a sink that drops it can [forget] it
+                sink(key, art, ticket.priority)
+                loading.remove(ticket)
             }
-            sink(key, art, ticket.priority)
         } catch (e: ResponseTooLargeException) {
             failures.block(key) // it will not get smaller
-            claimed.remove(key)
+            unclaim(ticket)
             Log.w(TAG, "Artwork $key: ${e.message}")
         } catch (e: IOException) {
             // Network trouble retries freely; broken art stops once [failures] blocks it.
-            claimed.remove(key)
+            unclaim(ticket)
             Log.d(TAG, "Artwork $key: ${e.message}")
         } catch (e: IllegalArgumentException) {
             Log.w(TAG, "Artwork $key: ${e.message}")
         } catch (e: OutOfMemoryError) {
             failures.record(key)
-            claimed.remove(key)
+            unclaim(ticket)
             Log.w(TAG, "Out of memory decoding $key")
         }
     }

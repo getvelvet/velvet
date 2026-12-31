@@ -1484,6 +1484,14 @@ class VelvetPlaybackController(
         audioSinkWrapper = null
     }
 
+    /**
+     * Memory pressure: frees a prewarmed or finished player; the next Play builds another. Any
+     * open title (trailer or feature, playing, paused or held) is left alone.
+     */
+    fun releaseIdlePlayer() {
+        if (mode == Mode.IDLE) release()
+    }
+
     /** Permanent teardown on Activity destroy: releases the player and shuts down MKV executors. */
     fun shutdown() {
         release()

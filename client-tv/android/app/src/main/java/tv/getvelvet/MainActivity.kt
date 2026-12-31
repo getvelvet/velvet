@@ -21,6 +21,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.MessageQueue
 import android.os.SystemClock
 import android.text.InputFilter
 import android.text.InputType
@@ -430,6 +431,14 @@ class MainActivity :
     private var playClickAtMs = 0L
     private var brainPlayReplyAtMs = 0L
     private var postBootWarmScheduled = false
+    private var postBootWarmDone = false
+
+    /** Set by a memory-pressure release, so nothing rebuilds the player until the next resume. */
+    private var prewarmSuppressed = false
+    private val prewarmWhenIdle = MessageQueue.IdleHandler {
+        if (!isDestroyed && resumed) playback.prewarmPlayer()
+        false
+    }
     private var engineGlReady = false
     private var pendingInitialArtPlan: List<ArtRequest>? = null
     private var playbackOutcomeReported = false
@@ -768,6 +777,9 @@ class MainActivity :
         artwork.clearTransientFailures()
         engineView?.onResume()
         hideSystemBars()
+        // onStop frees the player, so a return earns the same warm start as boot.
+        prewarmSuppressed = false
+        if (postBootWarmDone) prewarmPlayerWhenIdle()
         deferredRevert?.let {
             deferredRevert = null
             it()
@@ -775,6 +787,7 @@ class MainActivity :
     }
 
     override fun onPause() {
+        cancelPrewarm()
         releasePins()
         resumed = false
         select.reset()
@@ -811,7 +824,51 @@ class MainActivity :
         super.onStop()
     }
 
+    /**
+     * Gives memory back in tiers ([MemoryTrim]) so Android has less reason to kill Velvet on a
+     * 2 GB box. `onStop` already frees the player, but the GPU textures outlive it
+     * (`preserveEGLContextOnPause`) until a [MemoryTrim.RELEASE] arrives while stopped.
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val trim = MemoryTrim.of(level)
+        if (trim == MemoryTrim.NONE) return
+        val release = trim == MemoryTrim.RELEASE
+        if (!started) trimHiddenArt(release)
+        artwork.trimBufferPool()
+        responses.clear()
+        recentFocusPrefetchAtMs.clear()
+        // An open title keeps its stream sockets for the next seek.
+        brain.evictIdleConnections(
+            PlaybackHttp.idleConnectionPoolIfInitialized()
+                .takeIf { playback.mode == VelvetPlaybackController.Mode.IDLE },
+        )
+        if (release) {
+            prewarmSuppressed = true
+            cancelPrewarm()
+            playback.releaseIdlePlayer()
+        }
+    }
+
+    private fun trimHiddenArt(release: Boolean) {
+        // While the textures survive, including a release still waiting on the surface, art for
+        // the screen is kept: the engine would not ask for a dropped tile again for seconds.
+        dropHiddenArt(keepScreenArt = true)
+        if (!release) return
+        engine?.releaseGpu {
+            if (started) return@releaseGpu
+            dropHiddenArt(keepScreenArt = false)
+            artwork.trimBufferPool()
+        }
+    }
+
+    private fun dropHiddenArt(keepScreenArt: Boolean) {
+        artwork.trim(keepDemanded = keepScreenArt)
+        engine?.dropStagedArt(keepPriority = keepScreenArt)?.forEach { artwork.forget(it) }
+    }
+
     override fun onDestroy() {
+        cancelPrewarm()
         stopNetworkMonitoring()
         cancelRollback()
         clearRecoveryHold()
@@ -2962,10 +3019,8 @@ class MainActivity :
                 if (isDestroyed) return@postDelayed
                 navSounds?.preload(loadNavSound())
                 VelvetPlaybackController.warmCodecCacheAsync()
-                Looper.myQueue().addIdleHandler {
-                    if (!isDestroyed && resumed) playback.prewarmPlayer()
-                    false
-                }
+                postBootWarmDone = true
+                prewarmPlayerWhenIdle()
             }, POST_BOOT_WARM_DELAY_MS)
         }
         updateFallback {
@@ -2973,6 +3028,16 @@ class MainActivity :
             fun count(n: Int, noun: String) = "$n $noun${if (n == 1) "" else "s"}"
             it.copy(library = "${count(rails.size, "rail")} · ${count(items.size, "title")}$source")
         }
+    }
+
+    private fun prewarmPlayerWhenIdle() {
+        if (prewarmSuppressed) return
+        cancelPrewarm() // one pending at most
+        Looper.myQueue().addIdleHandler(prewarmWhenIdle)
+    }
+
+    private fun cancelPrewarm() {
+        Looper.myQueue().removeIdleHandler(prewarmWhenIdle)
     }
 
     private fun publishHome(newSearch: Boolean = false) {
