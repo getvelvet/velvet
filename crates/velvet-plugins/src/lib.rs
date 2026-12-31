@@ -4765,9 +4765,12 @@ impl PluginHost {
             && sent.requests > 0
             && !sent.rate_limited
             && !sent.mutation_blocked
+            && !matches!(sent.failure, Some(FetchFailure::Http(401)))
             && !matches!(
                 failure,
-                DebridFailure::RateLimited { .. } | DebridFailure::NoMatchingFile
+                DebridFailure::RateLimited { .. }
+                    | DebridFailure::NoMatchingFile
+                    | DebridFailure::AuthFailed
             )
         {
             self.forget_account_ref(id, hash, generation);

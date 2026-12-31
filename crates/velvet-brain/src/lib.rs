@@ -137,10 +137,10 @@ struct GatheredResolve {
 }
 
 pub struct BrainState {
-    health: provider_health::ProviderHealthTracker,
+    health: Arc<provider_health::ProviderHealthTracker>,
     pub config: BrainConfig,
-    secrets: RwLock<SecretConfig>,
-    secret_updates: Mutex<()>,
+    secrets: Arc<RwLock<SecretConfig>>,
+    secret_updates: Arc<Mutex<()>>,
     resolve_traces: Mutex<VecDeque<ResolveTrace>>,
     setup_tokens: setup::SetupTokens,
     device_auth: setup::DeviceAuth,
@@ -288,12 +288,18 @@ pub struct BrainState {
     pub(crate) trakt_ratings: trakt_ratings::TraktRatings,
     /// Cached public Trakt account info (`username`, `name`, `vip`, etc.) bound
     /// to a non-secret SHA-256 fingerprint of `(client_id, access_token)`.
-    pub(crate) trakt_account: RwLock<Option<setup::CachedTraktAccount>>,
+    pub(crate) trakt_account: Arc<RwLock<Option<setup::CachedTraktAccount>>>,
     /// Serializes Trakt account cache writes/deletes against `brain_kv`.
     pub(crate) trakt_account_write: tokio::sync::Mutex<()>,
     /// Serializes Trakt OAuth refresh rotations so concurrent callers never
     /// double-spend a rotating refresh token or undo a concurrent sign-out.
     pub(crate) trakt_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes Real-Debrid OAuth refresh rotations so concurrent requests
+    /// coalesce onto a single token-endpoint exchange and atomic secret write.
+    pub(crate) realdebrid_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Per-credential-fingerprint cooldown after a failed or rejected
+    /// Real-Debrid OAuth refresh so revoked tokens fail closed without loops.
+    pub(crate) realdebrid_refresh_backoff: Arc<Mutex<Option<setup::RealDebridRefreshBackoff>>>,
     /// Backoff timestamp for background Trakt account warming so repeated
     /// status checks during upstream outages do not hammer Trakt.
     pub(crate) trakt_warm_last_attempt: Mutex<Option<Instant>>,
@@ -792,8 +798,8 @@ impl BrainState {
             plugin_install: plugin_install::PluginInstallService::default(),
             artwork_cache: ArtworkCache::new(&config.data_dir),
             config,
-            secrets: RwLock::new(secrets),
-            secret_updates: Mutex::new(()),
+            secrets: Arc::new(RwLock::new(secrets)),
+            secret_updates: Arc::new(Mutex::new(())),
             resolve_traces: Mutex::new(VecDeque::with_capacity(32)),
             prints: connections::PrintLedger::default(),
             pin_auth: pin_auth::PinAuthManager::new(),
@@ -807,9 +813,11 @@ impl BrainState {
             household_write: tokio::sync::Mutex::new(()),
             xwalk_forward_cooldown: Mutex::new(HashMap::new()),
             trakt_ratings: trakt_ratings::TraktRatings::default(),
-            trakt_account: RwLock::new(trakt_account),
+            trakt_account: Arc::new(RwLock::new(trakt_account)),
             trakt_account_write: tokio::sync::Mutex::new(()),
             trakt_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            realdebrid_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            realdebrid_refresh_backoff: Arc::new(Mutex::new(None)),
             trakt_warm_last_attempt: Mutex::new(None),
             setup_tokens: setup::SetupTokens::default(),
             device_auth: setup::DeviceAuth::default(),
@@ -910,15 +918,22 @@ impl BrainState {
         .abort_handle()
     }
 
-    /// Background best-effort refresher that keeps a signed-in Trakt OAuth
-    /// access token fresh ahead of expiry during normal Brain operation.
-    /// Checks expiry immediately on launch so a restarted Brain with an expired
-    /// token does not wait 30 minutes before rotating.
-    pub fn spawn_trakt_token_refresher(self: &Arc<Self>) -> tokio::task::AbortHandle {
+    /// Background best-effort refresher that keeps signed-in OAuth access
+    /// tokens (Trakt and Real-Debrid device-code sessions) fresh ahead of
+    /// expiry during normal Brain operation. Checks expiry immediately on
+    /// launch so a restarted Brain with an expired token does not wait 30
+    /// minutes before rotating. Permanent `/apitoken` Real-Debrid setups are
+    /// unaffected.
+    pub fn spawn_oauth_token_refresher(self: &Arc<Self>) -> tokio::task::AbortHandle {
         let state = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                let _ = state.refresh_trakt_token_if_needed(None).await;
+                let _ = tokio::join!(
+                    state.refresh_trakt_token_if_needed(None),
+                    state.refresh_realdebrid_token_if_needed(
+                        setup::RealDebridRefreshTrigger::Background
+                    ),
+                );
                 tokio::time::sleep(Duration::from_secs(30 * 60)).await;
             }
         })
@@ -1713,9 +1728,9 @@ impl BrainState {
 
     /// Serialized conditional secret update. Returns `Ok(false)` without disk
     /// writes or cache invalidation when `check` rejects a stale operation.
-    /// When `metadata_only` is true (e.g. OAuth-only Trakt token rotation),
-    /// active credentials and plugins update without flushing unrelated
-    /// playback memo, resolve, seasons, or Radar caches.
+    /// When `metadata_only` is true (OAuth-only Trakt or Real-Debrid token
+    /// rotation), active credentials and plugins update without flushing
+    /// unrelated playback memo, resolve, seasons, or Radar caches.
     pub(crate) fn try_change_secrets(
         &self,
         persist: bool,
@@ -1724,6 +1739,24 @@ impl BrainState {
         change: impl Fn(&mut SecretConfig) -> Result<()>,
         on_commit: impl FnOnce(),
     ) -> Result<bool> {
+        if metadata_only {
+            let committed = commit_oauth_secret_rotation(
+                &self.secret_updates,
+                &self.secrets,
+                &self.config.secrets_path,
+                &self.plugins,
+                &self.trakt_account,
+                &self.health,
+                persist,
+                check,
+                |_| true,
+                change,
+            )?;
+            if committed {
+                on_commit();
+            }
+            return Ok(committed);
+        }
         let _update = self
             .secret_updates
             .lock()
@@ -1744,33 +1777,9 @@ impl BrainState {
             change(&mut persisted)?;
             config::write_secrets_atomic(&self.config.secrets_path, &persisted)?;
         }
-        if metadata_only {
-            self.publish_trakt_token_rotation(effective);
-        } else {
-            self.publish_secrets(effective);
-        }
+        self.publish_secrets(effective);
         on_commit();
         Ok(true)
-    }
-
-    /// Publishes an OAuth-only Trakt access/refresh token rotation without
-    /// bumping plugin provider/account generations or flushing unrelated debrid
-    /// memo, resolve, seasons, or Radar caches.
-    fn publish_trakt_token_rotation(&self, secrets: SecretConfig) {
-        let mut current = self.secrets.write().unwrap_or_else(|e| e.into_inner());
-        self.plugins
-            .update_secrets_preserving_generation(secrets.clone());
-        if let Some(next_fp) = setup::trakt_fingerprint_from_secrets(&secrets) {
-            let mut cached = self
-                .trakt_account
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cached.as_mut() {
-                entry.fingerprint = next_fp;
-            }
-        }
-        self.health.changed(&current, &secrets);
-        *current = secrets;
     }
 
     /// The effective configuration of one custom addon (file + env).
@@ -2132,6 +2141,20 @@ impl BrainState {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = None;
             }
+        }
+        let rd_changed = [
+            "realdebrid",
+            "realdebrid_refresh_token",
+            "realdebrid_client_id",
+            "realdebrid_client_secret",
+        ]
+        .into_iter()
+        .any(|slot| secret_for_slot(slot, &current) != secret_for_slot(slot, &secrets));
+        if rd_changed {
+            *self
+                .realdebrid_refresh_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
         self.health.changed(&current, &secrets);
         *current = secrets;
@@ -5859,6 +5882,66 @@ impl BrainState {
         }
         Ok(Some(restored))
     }
+}
+
+/// Serialized conditional OAuth-only secret rotation (Trakt or Real-Debrid).
+/// Persists atomically under the secrets file lock and updates plugins and
+/// health without bumping provider/account generations or flushing unrelated
+/// playback memo, resolve, seasons, or Radar caches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_oauth_secret_rotation(
+    secret_updates: &Mutex<()>,
+    secrets: &RwLock<SecretConfig>,
+    secrets_path: &std::path::Path,
+    plugins: &PluginHost,
+    trakt_account: &RwLock<Option<setup::CachedTraktAccount>>,
+    health: &provider_health::ProviderHealthTracker,
+    persist: bool,
+    check_effective: impl FnOnce(&SecretConfig) -> bool,
+    check_persisted: impl FnOnce(&SecretConfig) -> bool,
+    change: impl Fn(&mut SecretConfig) -> Result<()>,
+) -> Result<bool> {
+    let _update = secret_updates.lock().unwrap_or_else(|e| e.into_inner());
+    let mut effective = secrets.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if !check_effective(&effective) {
+        return Ok(false);
+    }
+    change(&mut effective)?;
+    if persist {
+        // Keep unrelated volatile and environment credentials out of the file,
+        // and refuse to clobber credentials edited or cleared externally on disk.
+        let _file_lock = config::lock_for_update(secrets_path)?;
+        let mut persisted = config::read_secrets_file(secrets_path)?;
+        if !check_persisted(&persisted) {
+            return Ok(false);
+        }
+        change(&mut persisted)?;
+        config::write_secrets_atomic(secrets_path, &persisted)?;
+    }
+    publish_oauth_token_rotation(secrets, plugins, trakt_account, health, effective);
+    Ok(true)
+}
+
+fn publish_oauth_token_rotation(
+    secrets_lock: &RwLock<SecretConfig>,
+    plugins: &PluginHost,
+    trakt_account: &RwLock<Option<setup::CachedTraktAccount>>,
+    health: &provider_health::ProviderHealthTracker,
+    secrets: SecretConfig,
+) {
+    let mut current = secrets_lock.write().unwrap_or_else(|e| e.into_inner());
+    plugins.update_secrets_preserving_generation(secrets.clone());
+    let next_trakt_fp = setup::trakt_fingerprint_from_secrets(&secrets);
+    if setup::trakt_fingerprint_from_secrets(&current) != next_trakt_fp
+        && let Some(next_fp) = next_trakt_fp
+    {
+        let mut cached = trakt_account.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cached.as_mut() {
+            entry.fingerprint = next_fp;
+        }
+    }
+    health.changed(&current, &secrets);
+    *current = secrets;
 }
 
 fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange) -> Result<()> {

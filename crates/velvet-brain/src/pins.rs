@@ -1999,8 +1999,35 @@ pub(crate) async fn exact_playback(
             )
         })
     };
-    let mut permit =
-        acquire_permit(f64::from(plugins.resolve_allowance(provider)) + f64::from(inspect)).await?;
+    let generation = plugins.provider_generation();
+    let provider_changed = || {
+        coded_error(
+            StatusCode::CONFLICT,
+            "PROVIDER_CHANGED",
+            "Provider settings changed. Try again.",
+            None,
+        )
+    };
+    if provider == "realdebrid" {
+        let _ = state
+            .refresh_realdebrid_token_if_needed(crate::setup::RealDebridRefreshTrigger::OnDemand)
+            .await;
+        if plugins.provider_generation() != generation {
+            return Err(provider_changed());
+        }
+    }
+    let mut rd_token_before = (provider == "realdebrid")
+        .then(|| state.realdebrid_oauth_access_token())
+        .flatten();
+    let mut permit = Some(
+        acquire_permit(f64::from(plugins.resolve_allowance(provider)) + f64::from(inspect)).await?,
+    );
+    if provider == "realdebrid" && plugins.provider_generation() != generation {
+        if let Some(p) = permit.take() {
+            p.settle(0.);
+        }
+        return Err(provider_changed());
+    }
     let mut spent = 0.0;
     if inspect {
         let (inventory, meter) = plugins.inspect_debrid(provider, &identity.info_hash).await;
@@ -2019,7 +2046,9 @@ pub(crate) async fn exact_playback(
             );
         }
         if meter.monthly_limit {
-            permit.settle(spent);
+            if let Some(p) = permit.take() {
+                p.settle(spent);
+            }
             return Err(crate::http::torbox_monthly_limit());
         }
         if let Err(err) = &inventory
@@ -2027,7 +2056,9 @@ pub(crate) async fn exact_playback(
                 || typed.is_some()
                 || matches!(err, velvet_plugins::DebridFailure::AuthFailed))
         {
-            permit.settle(spent);
+            if let Some(p) = permit.take() {
+                p.settle(spent);
+            }
             return Err(crate::http::provider_error(state, provider, err, meter));
         }
         let verified = inventory.ok().is_some_and(|inventory| {
@@ -2042,7 +2073,9 @@ pub(crate) async fn exact_playback(
                 && files.next().is_none()
         });
         if !verified {
-            permit.settle(spent);
+            if let Some(p) = permit.take() {
+                p.settle(spent);
+            }
             return Err(upstream_error(
                 "TorBox inventory did not verify the selected file",
             ));
@@ -2113,6 +2146,76 @@ pub(crate) async fn exact_playback(
     let mut rate_limited = false;
     let mut outcome = resolve_exact(&selector).await;
     record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+    let mut try_rd_auth_retry = async |active_selector: &velvet_plugins::FileSelector,
+                                       outcome: &mut velvet_plugins::DebridResolveOutcome,
+                                       permit: &mut Option<
+        crate::preflight::budget::BudgetPermit,
+    >,
+                                       spent: &mut f64,
+                                       monthly_limit: &mut bool,
+                                       rate_limited: &mut bool|
+           -> Result<(), ApiError> {
+        if *monthly_limit || *rate_limited {
+            return Ok(());
+        }
+        if !crate::setup::is_realdebrid_auth_failure(
+            provider,
+            outcome.result.as_ref().err(),
+            &outcome.meter,
+        ) {
+            return Ok(());
+        }
+        let Some(failed_token) = rd_token_before.take() else {
+            return Ok(());
+        };
+        if outcome.generation != generation || plugins.provider_generation() != generation {
+            if let Some(p) = permit.take() {
+                p.settle(*spent);
+            }
+            return Err(provider_changed());
+        }
+        if let Some(p) = permit.take() {
+            p.settle(*spent);
+        }
+        *spent = 0.0;
+        let rotated = state
+            .refresh_realdebrid_token_if_needed(crate::setup::RealDebridRefreshTrigger::Forced(
+                &failed_token,
+            ))
+            .await;
+        if plugins.provider_generation() != generation {
+            return Err(provider_changed());
+        }
+        if let Some(new_token) = rotated
+            && new_token != failed_token
+        {
+            *permit = Some(acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?);
+            if plugins.provider_generation() != generation {
+                if let Some(p) = permit.take() {
+                    p.settle(0.);
+                }
+                return Err(provider_changed());
+            }
+            *outcome = resolve_exact(active_selector).await;
+            record_attempt(outcome, spent, monthly_limit, rate_limited);
+            if outcome.generation != generation || plugins.provider_generation() != generation {
+                if let Some(p) = permit.take() {
+                    p.settle(*spent);
+                }
+                return Err(provider_changed());
+            }
+        }
+        Ok(())
+    };
+    try_rd_auth_retry(
+        &selector,
+        &mut outcome,
+        &mut permit,
+        &mut spent,
+        &mut monthly_limit,
+        &mut rate_limited,
+    )
+    .await?;
     if !monthly_limit
         && !rate_limited
         && provider == "premiumize"
@@ -2126,9 +2229,11 @@ pub(crate) async fn exact_playback(
         // against the raw path, which may include a leading slash.
         // Settle the spent permit and acquire a fresh one so retries never
         // exceed their prepaid budget or bypass a provider cooldown.
-        permit.settle(spent);
+        if let Some(p) = permit.take() {
+            p.settle(spent);
+        }
         spent = 0.0;
-        permit = acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?;
+        permit = Some(acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?);
         let with_slash = velvet_plugins::FileSelector::Exact {
             file_idx: None,
             provider_file_id: Some(format!("/{file_path}")),
@@ -2166,8 +2271,23 @@ pub(crate) async fn exact_playback(
             file_path: file_path.clone(),
             byte_length,
         };
+        if plugins.provider_generation() != generation {
+            if let Some(p) = permit.take() {
+                p.settle(spent);
+            }
+            return Err(provider_changed());
+        }
         outcome = resolve_exact(&by_path).await;
         record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+        try_rd_auth_retry(
+            &by_path,
+            &mut outcome,
+            &mut permit,
+            &mut spent,
+            &mut monthly_limit,
+            &mut rate_limited,
+        )
+        .await?;
         let rd_legacy_miss = matches!(
             outcome.result,
             Err(velvet_plugins::DebridFailure::NoMatchingFile)
@@ -2182,9 +2302,20 @@ pub(crate) async fn exact_playback(
             // file_path + byte_length are supplied (and in credits_window mode the
             // blocked addMagnet fallback sets `mutation_blocked`); settle and
             // re-acquire so the retry stays within budget and respects cooldowns.
-            permit.settle(spent);
+            if let Some(p) = permit.take() {
+                p.settle(spent);
+            }
             spent = 0.0;
-            permit = acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?;
+            if plugins.provider_generation() != generation {
+                return Err(provider_changed());
+            }
+            permit = Some(acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?);
+            if plugins.provider_generation() != generation {
+                if let Some(p) = permit.take() {
+                    p.settle(0.);
+                }
+                return Err(provider_changed());
+            }
             let with_rd_id = velvet_plugins::FileSelector::Exact {
                 file_idx: None,
                 provider_file_id: Some(one_based.to_string()),
@@ -2193,9 +2324,28 @@ pub(crate) async fn exact_playback(
             };
             outcome = resolve_exact(&with_rd_id).await;
             record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+            try_rd_auth_retry(
+                &with_rd_id,
+                &mut outcome,
+                &mut permit,
+                &mut spent,
+                &mut monthly_limit,
+                &mut rate_limited,
+            )
+            .await?;
         }
     }
-    permit.settle(spent);
+    if provider == "realdebrid"
+        && (outcome.generation != generation || plugins.provider_generation() != generation)
+    {
+        if let Some(p) = permit.take() {
+            p.settle(spent);
+        }
+        return Err(provider_changed());
+    }
+    if let Some(p) = permit.take() {
+        p.settle(spent);
+    }
     if monthly_limit {
         return Err(crate::http::torbox_monthly_limit());
     }

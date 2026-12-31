@@ -123,10 +123,11 @@ impl Cache {
         let budget = state.preflight.budget.clone();
         let host = state.plugins.clone();
         let key = pack.clone();
+        let refresher = (pack.provider == "realdebrid").then(|| state.realdebrid_refresher());
         let interactive = matches!(caller, Caller::Interactive).then(|| Arc::downgrade(state));
         let (publish, read) = watch::channel(None);
         let task = tokio::spawn(async move {
-            let answer = timeout(DEADLINE, inspect(&host, &budget, &key))
+            let answer = timeout(DEADLINE, inspect(&host, &budget, &key, refresher.as_ref()))
                 .await
                 .ok()
                 .flatten();
@@ -183,8 +184,14 @@ async fn inspect(
     host: &PluginHost,
     budget: &DebridBudgetPool,
     pack: &Pack,
+    refresher: Option<&crate::setup::RealDebridRefresher>,
 ) -> Option<TorrentInventory> {
     let provider = pack.provider.as_str();
+    if let Some(r) = refresher {
+        let _ = r
+            .refresh_if_needed(crate::setup::RealDebridRefreshTrigger::OnDemand)
+            .await;
+    }
     let permit = budget
         .inspect(
             provider,
@@ -197,11 +204,40 @@ async fn inspect(
         permit.settle(0.);
         return None;
     }
+    let rd_token_before = refresher.and_then(|r| r.oauth_access_token());
     // The host also enforces ReadOnly mode and the per-call allowance.
-    let (result, meter) = host.inspect_debrid(provider, &pack.hash).await;
+    let (mut result, mut meter) = host.inspect_debrid(provider, &pack.hash).await;
     permit.settle(f64::from(meter.requests));
     if host.provider_generation() != pack.generation {
         return None;
+    }
+    if crate::setup::is_realdebrid_auth_failure(provider, result.as_ref().err(), &meter)
+        && let (Some(r), Some(failed_token)) = (refresher, rd_token_before)
+        && let Some(new_token) = r
+            .refresh_if_needed(crate::setup::RealDebridRefreshTrigger::Forced(
+                &failed_token,
+            ))
+            .await
+        && new_token != failed_token
+        && host.provider_generation() == pack.generation
+    {
+        let retry_permit = budget
+            .inspect(
+                provider,
+                host.resolve_allowance(provider),
+                Instant::now() + PERMIT_WAIT,
+            )
+            .await
+            .ok()?;
+        if host.provider_generation() != pack.generation {
+            retry_permit.settle(0.);
+            return None;
+        }
+        (result, meter) = host.inspect_debrid(provider, &pack.hash).await;
+        retry_permit.settle(f64::from(meter.requests));
+        if host.provider_generation() != pack.generation {
+            return None;
+        }
     }
     let limited = match result.as_ref() {
         Err(DebridFailure::RateLimited { retry_after }) => Some(*retry_after),

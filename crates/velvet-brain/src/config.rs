@@ -1331,6 +1331,18 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
     Ok(())
 }
 
+fn apply_realdebrid_env_key(secrets: &mut SecretConfig, key: String) {
+    for slot in [
+        "realdebrid_refresh_token",
+        "realdebrid_client_id",
+        "realdebrid_client_secret",
+        "realdebrid_expires_at",
+    ] {
+        secrets.extra_slots.remove(slot);
+    }
+    secrets.realdebrid_api_key = Some(key);
+}
+
 fn apply_secret_env(secrets: &mut SecretConfig) {
     if let Some(v) = env_string("VELVET_TMDB_API_KEY") {
         secrets.tmdb_api_key = Some(v);
@@ -1355,7 +1367,7 @@ fn apply_secret_env(secrets: &mut SecretConfig) {
         secrets.premiumize_api_key = Some(v);
     }
     if let Some(v) = env_string("VELVET_REALDEBRID_API_KEY") {
-        secrets.realdebrid_api_key = Some(v);
+        apply_realdebrid_env_key(secrets, v);
     }
     for (slot, env) in [
         ("torbox", "VELVET_TORBOX_API_KEY"),
@@ -2206,5 +2218,30 @@ url = "https://n.example.com/x"
         );
         assert!(rendered.contains("line 1"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn realdebrid_env_override_clears_stale_oauth_metadata() {
+        let mut secrets = SecretConfig {
+            realdebrid_api_key: Some("oauth-access".into()),
+            ..Default::default()
+        };
+        for (k, v) in [
+            ("realdebrid_refresh_token", "r1"),
+            ("realdebrid_client_id", "cid"),
+            ("realdebrid_client_secret", "csec"),
+            ("realdebrid_expires_at", "2099-01-01T00:00:00Z"),
+        ] {
+            secrets.extra_slots.insert(k.into(), v.into());
+        }
+        apply_realdebrid_env_key(&mut secrets, "env-static-key".into());
+        assert_eq!(
+            secrets.realdebrid_api_key.as_deref(),
+            Some("env-static-key")
+        );
+        assert!(!secrets.extra_slots.contains_key("realdebrid_refresh_token"));
+        assert!(!secrets.extra_slots.contains_key("realdebrid_client_id"));
+        assert!(!secrets.extra_slots.contains_key("realdebrid_client_secret"));
+        assert!(!secrets.extra_slots.contains_key("realdebrid_expires_at"));
     }
 }

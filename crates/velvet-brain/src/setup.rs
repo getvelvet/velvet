@@ -22,6 +22,401 @@ use crate::{BrainState, config, providers};
 pub(crate) const TRAKT_ACCOUNT_KV_KEY: &str = "trakt:account:v1";
 const TRAKT_WARM_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const TRAKT_REFRESH_REDIRECT_URI: &str = "urn:ietf:wg:oauth:2.0:oob";
+const RD_REFRESH_REVOKED_BACKOFF: Duration = Duration::from_secs(15 * 60);
+const RD_REFRESH_FORCED_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const RD_REFRESH_TRANSIENT_BACKOFF: Duration = Duration::from_secs(60);
+const RD_BACKGROUND_REFRESH_WINDOW_SECS: i64 = 2 * 3600;
+const RD_ONDEMAND_REFRESH_WINDOW_SECS: i64 = 5 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RealDebridRefreshTrigger<'a> {
+    /// Background refresher: rotates proactively within 2 hours of expiry.
+    Background,
+    /// On-demand call site: rotates proactively only if expired/malformed or
+    /// expiring within 5 minutes so hot paths never stall on a slow OAuth host
+    /// while the token is still valid for hours.
+    OnDemand,
+    /// Reactive rotation after a 401/AuthFailed with the exact token that failed.
+    Forced(&'a str),
+}
+
+impl RealDebridRefreshTrigger<'_> {
+    fn proactive_window_secs(self) -> i64 {
+        match self {
+            Self::Background => RD_BACKGROUND_REFRESH_WINDOW_SECS,
+            Self::OnDemand | Self::Forced(_) => RD_ONDEMAND_REFRESH_WINDOW_SECS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RealDebridRefreshBackoff {
+    pub fingerprint: [u8; 32],
+    pub until: Instant,
+    /// True for post-rotation cooldowns (suppresses repeated forced 401/403
+    /// rotations on account-level refusals while still allowing normal
+    /// pre-expiry refresh once the token nears expiry).
+    pub forced_only: bool,
+}
+
+fn realdebrid_oauth_fingerprint(
+    access_token: &str,
+    refresh_token: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"velvet:realdebrid-oauth:v1:");
+    for part in [access_token, refresh_token, client_id, client_secret] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn token_expires_within(expires_at: Option<&str>, window_secs: i64) -> bool {
+    match expires_at {
+        Some(ts) => match chrono::DateTime::parse_from_rfc3339(ts) {
+            Ok(exp) => exp <= chrono::Utc::now() + chrono::Duration::seconds(window_secs),
+            Err(_) => true,
+        },
+        None => false,
+    }
+}
+
+/// True when a Real-Debrid plugin operation failed with an authentication error
+/// (typed `AuthFailed` or an upstream HTTP 401 recorded by the host meter).
+/// Always requires an unsuccessful result (`err.is_some()`) so a multi-request
+/// call that recovered after an intermediate 401 is never retried or discarded.
+pub(crate) fn is_realdebrid_auth_failure(
+    provider: &str,
+    err: Option<&velvet_plugins::DebridFailure>,
+    meter: &velvet_plugins::MeterSnapshot,
+) -> bool {
+    provider == "realdebrid"
+        && err.is_some_and(|e| {
+            matches!(e, velvet_plugins::DebridFailure::AuthFailed)
+                || matches!(meter.failure, Some(velvet_plugins::FetchFailure::Http(401)))
+        })
+}
+
+/// Lightweight cloneable handle for single-flight Real-Debrid OAuth token
+/// refresh from `&BrainState` or detached background workers (e.g. account
+/// hash refresh and season inventory inspection).
+#[derive(Clone)]
+pub(crate) struct RealDebridRefresher {
+    provider_http: Client,
+    oauth_base: String,
+    secrets: Arc<std::sync::RwLock<velvet_plugins::SecretConfig>>,
+    secret_updates: Arc<Mutex<()>>,
+    secrets_path: PathBuf,
+    plugins: velvet_plugins::PluginHost,
+    health: Arc<crate::provider_health::ProviderHealthTracker>,
+    trakt_account: Arc<std::sync::RwLock<Option<CachedTraktAccount>>>,
+    lock: Arc<AsyncMutex<()>>,
+    backoff: Arc<Mutex<Option<RealDebridRefreshBackoff>>>,
+}
+
+impl RealDebridRefresher {
+    /// Returns the active Real-Debrid access token only when this session was
+    /// authorized via OAuth device-code (all refresh metadata present).
+    /// Permanent `/apitoken` setups always return `None`.
+    pub(crate) fn oauth_access_token(&self) -> Option<String> {
+        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+        let access_token = secret_for_slot("realdebrid", &secrets)?;
+        (secret_for_slot("realdebrid_refresh_token", &secrets).is_some()
+            && secret_for_slot("realdebrid_client_id", &secrets).is_some()
+            && secret_for_slot("realdebrid_client_secret", &secrets).is_some())
+        .then(|| access_token.to_owned())
+    }
+
+    /// Returns the active Real-Debrid access token, serially refreshing via the
+    /// stored OAuth device-code `realdebrid_refresh_token` according to
+    /// `trigger`. Permanent `/apitoken` users (no refresh metadata) return
+    /// immediately without touching the network or disk.
+    pub(crate) async fn refresh_if_needed(
+        &self,
+        trigger: RealDebridRefreshTrigger<'_>,
+    ) -> Option<String> {
+        let window_secs = trigger.proactive_window_secs();
+        // Fast path: skip the async lock completely for permanent `/apitoken`
+        // setups, already-rotated 401 tokens, and non-expiring OAuth tokens.
+        {
+            let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+            let access_token = secret_for_slot("realdebrid", &secrets)?.to_owned();
+            let has_oauth = secret_for_slot("realdebrid_refresh_token", &secrets).is_some()
+                && secret_for_slot("realdebrid_client_id", &secrets).is_some()
+                && secret_for_slot("realdebrid_client_secret", &secrets).is_some();
+            if !has_oauth {
+                return Some(access_token);
+            }
+            if let RealDebridRefreshTrigger::Forced(failed) = trigger {
+                if failed != access_token {
+                    return Some(access_token);
+                }
+            } else if !token_expires_within(
+                secret_for_slot("realdebrid_expires_at", &secrets),
+                window_secs,
+            ) {
+                return Some(access_token);
+            }
+        }
+
+        let refresh_guard = self.lock.clone().lock_owned().await;
+        let (access_token, refresh_token, client_id, client_secret, expires_at) = {
+            let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+            let access_token = secret_for_slot("realdebrid", &secrets)?.to_owned();
+            let refresh_token =
+                secret_for_slot("realdebrid_refresh_token", &secrets).map(str::to_owned);
+            let client_id = secret_for_slot("realdebrid_client_id", &secrets).map(str::to_owned);
+            let client_secret =
+                secret_for_slot("realdebrid_client_secret", &secrets).map(str::to_owned);
+            let expires_at = secret_for_slot("realdebrid_expires_at", &secrets).map(str::to_owned);
+            (
+                access_token,
+                refresh_token,
+                client_id,
+                client_secret,
+                expires_at,
+            )
+        };
+        let (Some(refresh_token), Some(client_id), Some(client_secret)) =
+            (refresh_token, client_id, client_secret)
+        else {
+            return Some(access_token);
+        };
+        // Only honor a forced 401 refresh if the active token is still the one
+        // that failed; a stale Forced(old) waiter must never rotate an already
+        // replaced token even if the new token has a short remaining TTL.
+        let force = match trigger {
+            RealDebridRefreshTrigger::Forced(failed) => {
+                if failed != access_token {
+                    return Some(access_token);
+                }
+                true
+            }
+            RealDebridRefreshTrigger::Background | RealDebridRefreshTrigger::OnDemand => false,
+        };
+        let proactive_due = !force && token_expires_within(expires_at.as_deref(), window_secs);
+        if !force && !proactive_due {
+            return Some(access_token);
+        }
+
+        let fingerprint =
+            realdebrid_oauth_fingerprint(&access_token, &refresh_token, &client_id, &client_secret);
+        let backed_off = {
+            let guard = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(
+                *guard,
+                Some(entry)
+                    if entry.fingerprint == fingerprint
+                        && Instant::now() < entry.until
+                        && (!entry.forced_only || !proactive_due)
+            )
+        };
+        if backed_off {
+            if force {
+                let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+                if secret_for_slot("realdebrid", &secrets) == Some(access_token.as_str()) {
+                    self.health
+                        .record("realdebrid", velvet_proto::HealthState::AuthFailed, None);
+                }
+            }
+            return Some(access_token);
+        }
+
+        let this = self.clone();
+        // Run the OAuth exchange + atomic commit in a detached task that owns
+        // `refresh_guard` through persistence: cancelling a waiter (e.g. doctor's
+        // 7s budget, inventory's 2s deadline, or a dropped HTTP request) never
+        // discards a rotated token mid-flight or releases the lock early.
+        let handle = tokio::spawn(async move {
+            let _refresh_guard = refresh_guard;
+            let set_backoff = |wait: Duration, fp: [u8; 32], forced_only: bool| {
+                *this.backoff.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(RealDebridRefreshBackoff {
+                        fingerprint: fp,
+                        until: Instant::now() + wait,
+                        forced_only,
+                    });
+            };
+            let record_forced_auth_failure = || {
+                if !force {
+                    return;
+                }
+                let secrets = this.secrets.read().unwrap_or_else(|e| e.into_inner());
+                if secret_for_slot("realdebrid", &secrets) == Some(access_token.as_str()) {
+                    this.health
+                        .record("realdebrid", velvet_proto::HealthState::AuthFailed, None);
+                }
+            };
+            let request = this
+                .provider_http
+                .post(format!("{}/token", this.oauth_base))
+                .form(&[
+                    ("client_id", client_id.as_str()),
+                    ("client_secret", client_secret.as_str()),
+                    ("code", refresh_token.as_str()),
+                    ("grant_type", RD_GRANT),
+                ]);
+            let Ok((status, retry_after, data)) =
+                request_json_with_retry_after::<AccessToken>(request).await
+            else {
+                set_backoff(RD_REFRESH_TRANSIENT_BACKOFF, fingerprint, false);
+                record_forced_auth_failure();
+                tracing::warn!("Real-Debrid OAuth token refresh failed: transport error");
+                return Some(access_token);
+            };
+            if !status.is_success() {
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    let wait = Duration::from_secs(retry_after.unwrap_or(60).clamp(1, 600));
+                    set_backoff(wait, fingerprint, false);
+                    tracing::warn!(
+                        status = status.as_u16(),
+                        retry_after_secs = wait.as_secs(),
+                        "Real-Debrid OAuth token refresh rate-limited"
+                    );
+                } else if matches!(
+                    status,
+                    StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) {
+                    set_backoff(RD_REFRESH_REVOKED_BACKOFF, fingerprint, false);
+                    tracing::warn!(
+                        status = status.as_u16(),
+                        "Real-Debrid OAuth token refresh rejected; re-authorization required"
+                    );
+                } else {
+                    set_backoff(RD_REFRESH_TRANSIENT_BACKOFF, fingerprint, false);
+                    tracing::warn!(
+                        status = status.as_u16(),
+                        "Real-Debrid OAuth token refresh failed"
+                    );
+                }
+                record_forced_auth_failure();
+                return Some(access_token);
+            }
+            let Ok(token) =
+                authorized_token(data, Some(client_id.clone()), Some(client_secret.clone()))
+            else {
+                set_backoff(RD_REFRESH_TRANSIENT_BACKOFF, fingerprint, false);
+                record_forced_auth_failure();
+                tracing::warn!("Real-Debrid OAuth token refresh returned a malformed response");
+                return Some(access_token);
+            };
+            let new_access = token.access_token.clone();
+            let new_refresh = token.refresh_token.clone();
+            let effective_refresh = new_refresh.clone().unwrap_or_else(|| refresh_token.clone());
+            let new_expires = token
+                .expires_at
+                .clone()
+                .unwrap_or_else(|| (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339());
+            let expected_access = access_token.clone();
+            let expected_refresh = refresh_token.clone();
+            let expected_cid = client_id.clone();
+            let expected_csec = client_secret.clone();
+            let new_access_for_write = new_access.clone();
+            let new_refresh_for_write = effective_refresh.clone();
+            let this_for_write = this.clone();
+            let matches_expected = {
+                let expected_access = expected_access.clone();
+                let expected_refresh = expected_refresh.clone();
+                let expected_cid = expected_cid.clone();
+                let expected_csec = expected_csec.clone();
+                move |secrets: &velvet_plugins::SecretConfig| {
+                    secret_for_slot("realdebrid", secrets) == Some(expected_access.as_str())
+                        && secret_for_slot("realdebrid_refresh_token", secrets)
+                            == Some(expected_refresh.as_str())
+                        && secret_for_slot("realdebrid_client_id", secrets)
+                            == Some(expected_cid.as_str())
+                        && secret_for_slot("realdebrid_client_secret", secrets)
+                            == Some(expected_csec.as_str())
+                }
+            };
+            let matches_persisted = matches_expected.clone();
+            let rotate_result = tokio::task::spawn_blocking(move || {
+                crate::commit_oauth_secret_rotation(
+                    &this_for_write.secret_updates,
+                    &this_for_write.secrets,
+                    &this_for_write.secrets_path,
+                    &this_for_write.plugins,
+                    &this_for_write.trakt_account,
+                    &this_for_write.health,
+                    true,
+                    matches_expected,
+                    matches_persisted,
+                    |secrets| {
+                        secrets.realdebrid_api_key = Some(new_access_for_write.clone());
+                        secrets.extra_slots.insert(
+                            "realdebrid_refresh_token".into(),
+                            new_refresh_for_write.clone(),
+                        );
+                        secrets
+                            .extra_slots
+                            .insert("realdebrid_client_id".into(), expected_cid.clone());
+                        secrets
+                            .extra_slots
+                            .insert("realdebrid_client_secret".into(), expected_csec.clone());
+                        secrets
+                            .extra_slots
+                            .insert("realdebrid_expires_at".into(), new_expires.clone());
+                        Ok(())
+                    },
+                )
+            })
+            .await;
+            match rotate_result {
+                Ok(Ok(true)) => {
+                    // Post-rotation cooldown on the freshly minted credential:
+                    // suppresses repeated forced 401/403 rotations if the
+                    // account itself is locked/free/denied, while still
+                    // allowing normal pre-expiry refresh when `expires_at` nears.
+                    let next_fp = realdebrid_oauth_fingerprint(
+                        &new_access,
+                        &effective_refresh,
+                        &client_id,
+                        &client_secret,
+                    );
+                    set_backoff(RD_REFRESH_FORCED_COOLDOWN, next_fp, true);
+                    Some(new_access)
+                }
+                Ok(Ok(false)) => {
+                    // Slot changed or cleared concurrently (in memory or on disk);
+                    // back off for 15m if in-memory still holds the stale token so
+                    // an external disk edit does not waste token exchanges every minute.
+                    let current = {
+                        let secrets = this.secrets.read().unwrap_or_else(|e| e.into_inner());
+                        secret_for_slot("realdebrid", &secrets).map(str::to_owned)
+                    };
+                    if current.as_deref() == Some(access_token.as_str()) {
+                        set_backoff(RD_REFRESH_REVOKED_BACKOFF, fingerprint, false);
+                        record_forced_auth_failure();
+                    }
+                    current
+                }
+                Ok(Err(err)) => {
+                    set_backoff(RD_REFRESH_TRANSIENT_BACKOFF, fingerprint, false);
+                    record_forced_auth_failure();
+                    tracing::warn!(error = %err, "could not persist rotated Real-Debrid token");
+                    Some(access_token)
+                }
+                Err(err) => {
+                    set_backoff(RD_REFRESH_TRANSIENT_BACKOFF, fingerprint, false);
+                    record_forced_auth_failure();
+                    tracing::warn!(error = %err, "Real-Debrid token rotation task failed");
+                    Some(access_token)
+                }
+            }
+        });
+        match handle.await {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::warn!(error = %err, "Real-Debrid token rotation join failed");
+                let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+                secret_for_slot("realdebrid", &secrets).map(str::to_owned)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CachedTraktAccount {
@@ -239,6 +634,65 @@ impl BrainState {
 
     pub(crate) fn trakt_api_base(&self) -> String {
         self.device_auth.trakt_api_base()
+    }
+
+    pub(crate) fn realdebrid_api_base(&self) -> String {
+        self.device_auth.realdebrid_api_base()
+    }
+
+    pub(crate) fn realdebrid_refresher(&self) -> RealDebridRefresher {
+        RealDebridRefresher {
+            provider_http: self.provider_http.clone(),
+            oauth_base: self.device_auth.realdebrid.clone(),
+            secrets: Arc::clone(&self.secrets),
+            secret_updates: Arc::clone(&self.secret_updates),
+            secrets_path: self.config.secrets_path.clone(),
+            plugins: self.plugins.clone(),
+            health: Arc::clone(&self.health),
+            trakt_account: Arc::clone(&self.trakt_account),
+            lock: Arc::clone(&self.realdebrid_refresh_lock),
+            backoff: Arc::clone(&self.realdebrid_refresh_backoff),
+        }
+    }
+
+    /// Active Real-Debrid access token when configured via OAuth device-code
+    /// (all refresh fields present), or `None` for permanent `/apitoken` setups.
+    pub(crate) fn realdebrid_oauth_access_token(&self) -> Option<String> {
+        self.realdebrid_refresher().oauth_access_token()
+    }
+
+    /// True when the active Real-Debrid credentials are an OAuth device-code
+    /// session whose forced 401 rotation is not currently suppressed by backoff
+    /// or post-rotation cooldown. Callers pass an already-held `secrets` read
+    /// guard so lock ordering stays `secrets -> realdebrid_refresh_backoff`.
+    pub(crate) fn can_attempt_realdebrid_forced_refresh(
+        &self,
+        secrets: &velvet_plugins::SecretConfig,
+    ) -> bool {
+        let (Some(access), Some(refresh), Some(cid), Some(csec)) = (
+            secret_for_slot("realdebrid", secrets),
+            secret_for_slot("realdebrid_refresh_token", secrets),
+            secret_for_slot("realdebrid_client_id", secrets),
+            secret_for_slot("realdebrid_client_secret", secrets),
+        ) else {
+            return false;
+        };
+        let fp = realdebrid_oauth_fingerprint(access, refresh, cid, csec);
+        let guard = self
+            .realdebrid_refresh_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        !matches!(*guard, Some(entry) if entry.fingerprint == fp && Instant::now() < entry.until)
+    }
+
+    /// Returns the active Real-Debrid access token, serially refreshing OAuth
+    /// device-code sessions ahead of expiry or on a matching 401 token failure.
+    /// Permanent `/apitoken` users return immediately with zero network/disk I/O.
+    pub(crate) async fn refresh_realdebrid_token_if_needed(
+        &self,
+        trigger: RealDebridRefreshTrigger<'_>,
+    ) -> Option<String> {
+        self.realdebrid_refresher().refresh_if_needed(trigger).await
     }
 
     /// Returns `(client_id, access_token)` for Trakt, serially refreshing via
@@ -766,9 +1220,22 @@ impl DeviceAuth {
         trimmed.strip_suffix("/oauth").unwrap_or(trimmed).to_owned()
     }
 
+    pub(crate) fn realdebrid_api_base(&self) -> String {
+        let trimmed = self.realdebrid.trim_end_matches('/');
+        trimmed
+            .strip_suffix("/oauth/v2")
+            .unwrap_or(trimmed)
+            .to_owned()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_trakt_base(&mut self, base: String) {
         self.trakt = base;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_realdebrid_base(&mut self, base: String) {
+        self.realdebrid = base;
     }
 
     pub(crate) fn trakt_generation(&self) -> u64 {
@@ -1262,18 +1729,29 @@ fn poll_status(
 async fn request_json<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> Result<(StatusCode, Option<T>), DeviceAuthError> {
+    let (status, _, data) = request_json_with_retry_after(request).await?;
+    Ok((status, data))
+}
+
+async fn request_json_with_retry_after<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<(StatusCode, Option<u64>, Option<T>), DeviceAuthError> {
     let response = request
         .timeout(providers::PROVIDER_TIMEOUT)
         .send()
         .await
         .map_err(|_| DeviceAuthError::Upstream)?;
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|h| h.to_str().ok()?.parse::<u64>().ok());
     let data = if status.is_success() {
         providers::bounded_json(response).await
     } else {
         None
     };
-    Ok((status, data))
+    Ok((status, retry_after, data))
 }
 
 #[cfg(test)]
@@ -2199,7 +2677,7 @@ mod tests {
         brain.device_auth.trakt = format!("{base}/oauth");
         let brain = Arc::new(brain);
 
-        let handle = brain.spawn_trakt_token_refresher();
+        let handle = brain.spawn_oauth_token_refresher();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let current = {
@@ -2331,5 +2809,650 @@ mod tests {
 
         server.abort();
         close(brain, &dir).await;
+    }
+
+    fn rd_oauth_secrets(
+        access: &str,
+        refresh: &str,
+        client_id: &str,
+        client_secret: &str,
+        expires_at: Option<String>,
+    ) -> SecretConfig {
+        let mut secrets = SecretConfig {
+            realdebrid_api_key: Some(access.into()),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("realdebrid_refresh_token".into(), refresh.into());
+        secrets
+            .extra_slots
+            .insert("realdebrid_client_id".into(), client_id.into());
+        secrets
+            .extra_slots
+            .insert("realdebrid_client_secret".into(), client_secret.into());
+        if let Some(exp) = expires_at {
+            secrets
+                .extra_slots
+                .insert("realdebrid_expires_at".into(), exp);
+        }
+        secrets
+    }
+
+    #[tokio::test]
+    async fn realdebrid_proactive_refresh_persists_atomically_and_preserves_generations() {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refreshes_srv = refreshes.clone();
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/v2/token",
+            post(move |Form(form): Form<HashMap<String, String>>| {
+                let refreshes_srv = refreshes_srv.clone();
+                async move {
+                    let n = refreshes_srv.fetch_add(1, Ordering::Relaxed) + 1;
+                    assert_eq!(form["client_id"], "rd-cid-1");
+                    assert_eq!(form["client_secret"], "rd-csec-1");
+                    assert_eq!(form["grant_type"], RD_GRANT);
+                    if n == 1 {
+                        assert_eq!(form["code"], "rd-refresh-1");
+                        // First refresh rotates refresh_token too.
+                        Json(json!({
+                            "access_token": "rd-access-2",
+                            "refresh_token": "rd-refresh-2",
+                            "expires_in": 60,
+                            "token_type": "Bearer"
+                        }))
+                    } else {
+                        assert_eq!(form["code"], "rd-refresh-2");
+                        // Second refresh omits refresh_token; existing one must be preserved.
+                        Json(json!({
+                            "access_token": "rd-access-3",
+                            "expires_in": 86400,
+                            "token_type": "Bearer"
+                        }))
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let dir =
+            std::env::temp_dir().join(format!("velvet-rd-proactive-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let secrets = rd_oauth_secrets(
+            "rd-access-1",
+            "rd-refresh-1",
+            "rd-cid-1",
+            "rd-csec-1",
+            Some((chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339()),
+        );
+        config::write_secrets_atomic(&cfg.secrets_path, &secrets).unwrap();
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain
+            .device_auth
+            .set_realdebrid_base(format!("{base}/oauth/v2"));
+        let brain = Arc::new(brain);
+
+        let prov_gen_before = brain.plugins.provider_generation();
+        let cred_gen_before = brain.plugins.credential_generation();
+
+        // 30 minutes left: OnDemand (5m window) skips refresh, Background (2h window) rotates.
+        assert_eq!(
+            brain
+                .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::OnDemand)
+                .await
+                .as_deref(),
+            Some("rd-access-1")
+        );
+        assert_eq!(refreshes.load(Ordering::Relaxed), 0);
+
+        let tok = brain
+            .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Background)
+            .await
+            .unwrap();
+        assert_eq!(tok, "rd-access-2");
+        assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+        assert_eq!(brain.plugins.provider_generation(), prov_gen_before);
+        assert_eq!(brain.plugins.credential_generation(), cred_gen_before);
+        assert_eq!(
+            brain
+                .plugins
+                .secrets_snapshot()
+                .realdebrid_api_key
+                .as_deref(),
+            Some("rd-access-2")
+        );
+        let on_disk = config::read_secrets_file(&brain.config.secrets_path).unwrap();
+        assert_eq!(on_disk.realdebrid_api_key.as_deref(), Some("rd-access-2"));
+        assert_eq!(
+            secret_for_slot("realdebrid_refresh_token", &on_disk),
+            Some("rd-refresh-2")
+        );
+        assert_eq!(
+            secret_for_slot("realdebrid_client_id", &on_disk),
+            Some("rd-cid-1")
+        );
+        assert_eq!(
+            secret_for_slot("realdebrid_client_secret", &on_disk),
+            Some("rd-csec-1")
+        );
+
+        // Stale Forced(old) waiter must NOT rotate rd-access-2 even though its TTL is 60s (< 5m).
+        assert_eq!(
+            brain
+                .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Forced("rd-access-1"))
+                .await
+                .as_deref(),
+            Some("rd-access-2")
+        );
+        assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+
+        // Second refresh (expires_in=60s < 5m OnDemand window): omits refresh_token, preserves rd-refresh-2.
+        let tok2 = brain
+            .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::OnDemand)
+            .await
+            .unwrap();
+        assert_eq!(tok2, "rd-access-3");
+        assert_eq!(refreshes.load(Ordering::Relaxed), 2);
+        let on_disk2 = config::read_secrets_file(&brain.config.secrets_path).unwrap();
+        assert_eq!(
+            secret_for_slot("realdebrid_refresh_token", &on_disk2),
+            Some("rd-refresh-2")
+        );
+
+        // Now expires_in was 86400s (>2h): subsequent proactive calls are no-ops.
+        let tok3 = brain
+            .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Background)
+            .await
+            .unwrap();
+        assert_eq!(tok3, "rd-access-3");
+        assert_eq!(refreshes.load(Ordering::Relaxed), 2);
+
+        // Forced 401 refresh for an already-rotated old token is also a no-op.
+        let tok4 = brain
+            .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Forced("rd-access-1"))
+            .await
+            .unwrap();
+        assert_eq!(tok4, "rd-access-3");
+        assert_eq!(refreshes.load(Ordering::Relaxed), 2);
+
+        // Post-rotation forced cooldown suppresses repeated forced 401/403 rotations
+        // on the freshly minted token (e.g. account-level refusal / locked account).
+        assert!(!brain.can_attempt_realdebrid_forced_refresh(&brain.secrets.read().unwrap()));
+        let tok5 = brain
+            .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Forced("rd-access-3"))
+            .await
+            .unwrap();
+        assert_eq!(tok5, "rd-access-3");
+        assert_eq!(refreshes.load(Ordering::Relaxed), 2);
+
+        server.abort();
+        close(brain, &dir).await;
+    }
+
+    #[tokio::test]
+    async fn realdebrid_refresh_coalesces_concurrent_callers_and_survives_waiter_drop() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let entered_srv = entered.clone();
+        let release_srv = release.clone();
+        let hits_srv = hits.clone();
+
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/v2/token",
+            post(move || {
+                let entered_srv = entered_srv.clone();
+                let release_srv = release_srv.clone();
+                let hits_srv = hits_srv.clone();
+                async move {
+                    hits_srv.fetch_add(1, Ordering::Relaxed);
+                    entered_srv.notify_one();
+                    release_srv.notified().await;
+                    Json(json!({
+                        "access_token": "rd-access-coalesced",
+                        "refresh_token": "rd-refresh-coalesced",
+                        "expires_in": 86400
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-rd-coalesce-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let secrets = rd_oauth_secrets(
+            "rd-access-init",
+            "rd-refresh-init",
+            "rd-cid-init",
+            "rd-csec-init",
+            Some((chrono::Utc::now() + chrono::Duration::hours(12)).to_rfc3339()),
+        );
+        config::write_secrets_atomic(&cfg.secrets_path, &secrets).unwrap();
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain
+            .device_auth
+            .set_realdebrid_base(format!("{base}/oauth/v2"));
+        let brain = Arc::new(brain);
+
+        // Waiter 1 initiates forced 401 rotation, then is aborted mid-POST.
+        let b1 = brain.clone();
+        let waiter1 = tokio::spawn(async move {
+            b1.refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Forced(
+                "rd-access-init",
+            ))
+            .await
+        });
+        entered.notified().await;
+        waiter1.abort();
+        let _ = waiter1.await;
+
+        // 5 concurrent callers pile up on the same failed token; all must coalesce onto the 1 in-flight refresh.
+        let mut waiters = Vec::new();
+        for _ in 0..5 {
+            let b = brain.clone();
+            waiters.push(tokio::spawn(async move {
+                b.refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Forced(
+                    "rd-access-init",
+                ))
+                .await
+            }));
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        release.notify_one();
+        for w in waiters {
+            let tok = tokio::time::timeout(Duration::from_secs(3), w)
+                .await
+                .expect("coalesced waiter must complete")
+                .unwrap()
+                .expect("rotated token must be returned");
+            assert_eq!(tok, "rd-access-coalesced");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        server.abort();
+        close(brain, &dir).await;
+    }
+
+    #[tokio::test]
+    async fn realdebrid_refresh_does_not_overwrite_concurrent_apitoken_or_signout() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_srv = entered.clone();
+        let release_srv = release.clone();
+
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/v2/token",
+            post(move || {
+                let entered_srv = entered_srv.clone();
+                let release_srv = release_srv.clone();
+                async move {
+                    entered_srv.notify_one();
+                    release_srv.notified().await;
+                    Json(json!({
+                        "access_token": "rd-stale-rotated",
+                        "refresh_token": "rd-stale-refresh",
+                        "expires_in": 86400
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-rd-race-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let secrets = rd_oauth_secrets(
+            "rd-access-old",
+            "rd-refresh-old",
+            "rd-cid-old",
+            "rd-csec-old",
+            Some((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339()),
+        );
+        config::write_secrets_atomic(&cfg.secrets_path, &secrets).unwrap();
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain
+            .device_auth
+            .set_realdebrid_base(format!("{base}/oauth/v2"));
+        let brain = Arc::new(brain);
+
+        let b1 = brain.clone();
+        let task = tokio::spawn(async move {
+            b1.refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::OnDemand)
+                .await
+        });
+        entered.notified().await;
+
+        // User switches to a permanent `/apitoken` while refresh is in flight.
+        brain
+            .update_secret_slot("realdebrid", Some("permanent-apitoken-key".into()), true)
+            .unwrap();
+        release.notify_one();
+
+        let result = task.await.unwrap();
+        assert_eq!(result.as_deref(), Some("permanent-apitoken-key"));
+        {
+            let s = brain.secrets.read().unwrap();
+            assert_eq!(
+                secret_for_slot("realdebrid", &s),
+                Some("permanent-apitoken-key")
+            );
+            assert!(secret_for_slot("realdebrid_refresh_token", &s).is_none());
+            assert!(secret_for_slot("realdebrid_client_id", &s).is_none());
+            assert!(secret_for_slot("realdebrid_client_secret", &s).is_none());
+        }
+        assert!(brain.realdebrid_oauth_access_token().is_none());
+
+        server.abort();
+        close(brain, &dir).await;
+    }
+
+    #[tokio::test]
+    async fn realdebrid_permanent_apitoken_never_triggers_oauth_refresh() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/v2/token",
+            post(move || {
+                let hits_srv = hits_srv.clone();
+                async move {
+                    hits_srv.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        ))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-rd-static-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let secrets = SecretConfig {
+            realdebrid_api_key: Some("permanent-rd-api-token".into()),
+            ..Default::default()
+        };
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain
+            .device_auth
+            .set_realdebrid_base(format!("{base}/oauth/v2"));
+        let brain = Arc::new(brain);
+
+        assert!(brain.realdebrid_oauth_access_token().is_none());
+        assert_eq!(
+            brain
+                .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Background)
+                .await
+                .as_deref(),
+            Some("permanent-rd-api-token")
+        );
+        assert_eq!(
+            brain
+                .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Forced(
+                    "permanent-rd-api-token"
+                ))
+                .await
+                .as_deref(),
+            Some("permanent-rd-api-token")
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        server.abort();
+        close(brain, &dir).await;
+    }
+
+    #[tokio::test]
+    async fn realdebrid_refresh_never_overwrites_external_disk_secret_edit() {
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/v2/token",
+            post(|| async {
+                Json(json!({
+                    "access_token": "rd-rotated-should-not-overwrite-disk",
+                    "refresh_token": "rd-refresh-2",
+                    "expires_in": 86400
+                }))
+            }),
+        ))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-rd-disk-cas-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let secrets = rd_oauth_secrets(
+            "rd-access-old",
+            "rd-refresh-old",
+            "rd-cid-old",
+            "rd-csec-old",
+            Some((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339()),
+        );
+        config::write_secrets_atomic(&cfg.secrets_path, &secrets).unwrap();
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain
+            .device_auth
+            .set_realdebrid_base(format!("{base}/oauth/v2"));
+        let brain = Arc::new(brain);
+
+        // User edits secrets.toml externally to a permanent `/apitoken` before SIGHUP/restart.
+        let external = SecretConfig {
+            realdebrid_api_key: Some("external-permanent-key".into()),
+            ..Default::default()
+        };
+        config::write_secrets_atomic(&brain.config.secrets_path, &external).unwrap();
+
+        let tok = brain
+            .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::OnDemand)
+            .await;
+        assert_eq!(tok.as_deref(), Some("rd-access-old"));
+        let on_disk = config::read_secrets_file(&brain.config.secrets_path).unwrap();
+        assert_eq!(
+            on_disk.realdebrid_api_key.as_deref(),
+            Some("external-permanent-key")
+        );
+        assert!(secret_for_slot("realdebrid_refresh_token", &on_disk).is_none());
+
+        server.abort();
+        close(brain, &dir).await;
+    }
+
+    #[tokio::test]
+    async fn realdebrid_revoked_token_fails_closed_with_backoff_and_scoped_reset() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/v2/token",
+            post(move || {
+                let hits_srv = hits_srv.clone();
+                async move {
+                    hits_srv.fetch_add(1, Ordering::Relaxed);
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "invalid_grant", "error_code": 8})),
+                    )
+                }
+            }),
+        ))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-rd-revoked-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let secrets = rd_oauth_secrets(
+            "RD_ACCESS_SECRET_991",
+            "RD_REFRESH_SECRET_992",
+            "RD_CLIENT_ID_993",
+            "RD_CLIENT_SECRET_994",
+            Some((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()),
+        );
+        config::write_secrets_atomic(&cfg.secrets_path, &secrets).unwrap();
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain
+            .device_auth
+            .set_realdebrid_base(format!("{base}/oauth/v2"));
+        let brain = Arc::new(brain);
+
+        // First attempt hits /oauth/v2/token once and returns unchanged token (fail-closed).
+        assert_eq!(
+            brain
+                .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::OnDemand)
+                .await
+                .as_deref(),
+            Some("RD_ACCESS_SECRET_991")
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Backoff prevents repeated hits for both proactive and forced-401 calls.
+        assert_eq!(
+            brain
+                .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Forced(
+                    "RD_ACCESS_SECRET_991"
+                ))
+                .await
+                .as_deref(),
+            Some("RD_ACCESS_SECRET_991")
+        );
+        assert_eq!(
+            brain
+                .refresh_realdebrid_token_if_needed(RealDebridRefreshTrigger::Background)
+                .await
+                .as_deref(),
+            Some("RD_ACCESS_SECRET_991")
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Editing an unrelated provider slot must NOT clear Real-Debrid backoff.
+        brain
+            .update_secret_slot("tmdb", Some("tmdb-key-123".into()), false)
+            .unwrap();
+        assert!(brain.realdebrid_refresh_backoff.lock().unwrap().is_some());
+
+        // Updating the Real-Debrid slot itself clears the backoff immediately.
+        brain
+            .update_secret_slot("realdebrid", Some("RD_NEW_STATIC".into()), false)
+            .unwrap();
+        assert!(brain.realdebrid_refresh_backoff.lock().unwrap().is_none());
+
+        server.abort();
+        close(brain, &dir).await;
+    }
+
+    #[tokio::test]
+    async fn oauth_startup_refresher_rotates_expired_realdebrid_token_immediately() {
+        let (base, server) = mock_server(Router::new().route(
+            "/oauth/v2/token",
+            post(|| async {
+                Json(json!({
+                    "access_token": "rd-startup-refreshed",
+                    "refresh_token": "rd-startup-refresh-2",
+                    "expires_in": 86400
+                }))
+            }),
+        ))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("velvet-rd-boot-{}", uuid::Uuid::new_v4()));
+        let cfg = config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let secrets = rd_oauth_secrets(
+            "rd-expired-on-boot",
+            "rd-refresh-boot",
+            "rd-cid-boot",
+            "rd-csec-boot",
+            Some((chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339()),
+        );
+        config::write_secrets_atomic(&cfg.secrets_path, &secrets).unwrap();
+        let mut brain = BrainState::new(cfg, secrets).await.unwrap();
+        brain
+            .device_auth
+            .set_realdebrid_base(format!("{base}/oauth/v2"));
+        let brain = Arc::new(brain);
+
+        let handle = brain.spawn_oauth_token_refresher();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let current = {
+                    let s = brain.secrets.read().unwrap();
+                    secret_for_slot("realdebrid", &s).map(str::to_string)
+                };
+                if current.as_deref() == Some("rd-startup-refreshed") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("startup OAuth refresher should rotate an expired Real-Debrid token immediately");
+
+        handle.abort();
+        server.abort();
+        close(brain, &dir).await;
+    }
+
+    #[test]
+    fn realdebrid_auth_failure_classifier_matches_only_realdebrid_auth_errors() {
+        use velvet_plugins::{DebridFailure, FetchFailure, MeterSnapshot};
+        let ok_meter = MeterSnapshot::default();
+        let http_401 = MeterSnapshot {
+            failure: Some(FetchFailure::Http(401)),
+            ..Default::default()
+        };
+        let http_500 = MeterSnapshot {
+            failure: Some(FetchFailure::Http(500)),
+            ..Default::default()
+        };
+        assert!(is_realdebrid_auth_failure(
+            "realdebrid",
+            Some(&DebridFailure::AuthFailed),
+            &ok_meter
+        ));
+        assert!(is_realdebrid_auth_failure(
+            "realdebrid",
+            Some(&DebridFailure::Upstream("bad token".into())),
+            &http_401
+        ));
+        assert!(!is_realdebrid_auth_failure("realdebrid", None, &http_401));
+        assert!(!is_realdebrid_auth_failure(
+            "realdebrid",
+            Some(&DebridFailure::NotCached),
+            &ok_meter
+        ));
+        assert!(!is_realdebrid_auth_failure(
+            "realdebrid",
+            Some(&DebridFailure::Upstream("boom".into())),
+            &http_500
+        ));
+        assert!(!is_realdebrid_auth_failure(
+            "torbox",
+            Some(&DebridFailure::AuthFailed),
+            &http_401
+        ));
     }
 }
