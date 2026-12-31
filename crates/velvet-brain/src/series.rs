@@ -3279,9 +3279,13 @@ pub(crate) fn continuation(
         {
             positions.entry(ep.episode).or_insert(pos);
         }
-        files
+        let (date, has_nfo) = files
             .entry((ep.season, ep.episode))
-            .or_insert_with(|| ep.aired.clone());
+            .or_insert((None, false));
+        if date.is_none() {
+            date.clone_from(&ep.aired);
+        }
+        *has_nfo |= ep.has_nfo;
     };
     let (local, ledger) = match show {
         velvet_db::ShowRef::Local(id) => {
@@ -3366,26 +3370,41 @@ pub(crate) fn continuation(
                     next,
                 };
             }
-            let through = if ledger.seasons.contains(&host) && !ledger.has_episodes(host) {
-                host
-            } else {
-                end
-            };
+            if ledger.seasons.contains(&host) && !ledger.has_episodes(host) {
+                return Continuation::default();
+            }
+            // Keep provider origin separate from local ownership. Only a
+            // provider episode can move a card up the shelf on its air date.
             for (season, list) in &ledger.loaded {
-                if (host..=through).contains(season) {
+                if (host..=end).contains(season) {
                     for (n, date) in list {
-                        episodes.insert((*season, *n), date.as_deref());
+                        episodes.insert((*season, *n), (date.as_deref(), true));
                     }
                 }
             }
-            for (&key, date) in &files {
-                if (host..=through).contains(&order(key).0) {
-                    episodes.entry(key).or_insert(date.as_deref());
+            for (&key, (date, has_nfo)) in &files {
+                let s = order(key).0;
+                let whole = !ledger.seasons.contains(&s);
+                if !(host..=end).contains(&s) || (!whole && !ledger.has_episodes(s)) {
+                    continue;
+                }
+                // As in adds_to_season, filename-only copies cannot extend
+                // a provider season. The local index excludes absolute numbers.
+                if let Some((aired, _)) = episodes.get_mut(&key) {
+                    if parse_air_date(*aired).is_none() {
+                        *aired = date.as_deref();
+                    }
+                } else if key.0 == 0 || whole || *has_nfo {
+                    episodes.insert(key, (date.as_deref(), false));
                 }
             }
             complete
         } else {
-            episodes.extend(files.iter().map(|(&key, date)| (key, date.as_deref())));
+            episodes.extend(
+                files
+                    .iter()
+                    .map(|(&key, (date, _))| (key, (date.as_deref(), false))),
+            );
             matches!(show, velvet_db::ShowRef::Local(_))
         };
         let mut later: Vec<_> = episodes
@@ -3406,7 +3425,7 @@ pub(crate) fn continuation(
             anchor = regular;
             continue;
         }
-        let next = candidate.and_then(|((season, episode), raw)| {
+        let next = candidate.and_then(|((season, episode), (raw, from_ledger))| {
             let date = parse_air_date(raw);
             let local = files.contains_key(&(season, episode));
             let aired = if local {
@@ -3414,7 +3433,7 @@ pub(crate) fn continuation(
             } else {
                 episode_aired(
                     date,
-                    later.filter_map(|(_, raw)| parse_air_date(raw)),
+                    later.filter_map(|(_, (raw, _))| parse_air_date(raw)),
                     today,
                 )
             };
@@ -3424,7 +3443,7 @@ pub(crate) fn continuation(
                 display_season: (season == 0).then(|| positions[&episode].season),
                 air_date: date.map(|d| d.to_string()),
                 air_timestamp: date
-                    .filter(|_| !local)
+                    .filter(|_| from_ledger)
                     .and_then(|d| d.and_hms_opt(0, 0, 0))
                     .map(|d| d.and_utc()),
             })

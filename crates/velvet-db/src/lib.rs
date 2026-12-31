@@ -3528,7 +3528,12 @@ impl VelvetDb {
         let Some((ShowRef::Tmdb(id), anchor)) = group.watched_anchor() else {
             return Ok(());
         };
-        if let Some(season) = anchor.season.filter(|s| *s > 0) {
+        if let Some(season) = anchor.season.filter(|s| *s > 0)
+            && !group
+                .rows
+                .iter()
+                .any(|p| p.watched && p.season == Some(0) && p.last_played >= anchor.last_played)
+        {
             candidates.push((id, season, anchor.last_played));
             return Ok(());
         }

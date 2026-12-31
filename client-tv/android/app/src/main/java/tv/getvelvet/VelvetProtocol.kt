@@ -1411,8 +1411,7 @@ object EnginePayloads {
             ?: context.item?.intOrNull("runtime_mins")?.takeIf { it > 0 }?.let { it * 60.0 }
         val pct = progress?.doubleOrNull("percent")
             ?: if (durSecs != null && durSecs > 1.0 && posSecs > 0.0) (posSecs / durSecs) * 100.0 else 0.0
-        val resolvedSubtitle = subtitle
-            ?: if (context.season != null && context.episode != null) "S${context.season} · E${context.episode}" else null
+        val resolvedSubtitle = subtitle ?: context.subtitle
         return JSONObject()
             .put("media_id", context.mediaId)
             .put("title", context.title)
@@ -1949,7 +1948,11 @@ data class PlayContext(
             .copy(resolvedLanguages = ResolvedLanguages.parse(response))
 
     val subtitle: String?
-        get() = if (season != null && episode != null) "S$season · E$episode" else null
+        get() = when {
+            season == null || episode == null -> null
+            season == 0 -> "Special · E$episode"
+            else -> "S$season · E$episode"
+        }
 
     /** True when the shell resolved a real display title from metadata rather than falling back to [mediaId]. */
     val hasKnownTitle: Boolean
@@ -1957,7 +1960,11 @@ data class PlayContext(
 
     /** Modal header label matching the Zig engine's episode format (`Show · S1 E59`). */
     val pickerTitle: String
-        get() = if (season != null && episode != null) "$title · S$season E$episode" else title
+        get() = when {
+            season == null || episode == null -> title
+            season == 0 -> "$title · SP$episode"
+            else -> "$title · S$season E$episode"
+        }
 
     /** Saved position to resume from, or 0 for a fresh start. */
     fun resumeSecs(): Double {

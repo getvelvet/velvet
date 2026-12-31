@@ -6357,7 +6357,7 @@ class MainActivity :
         val next = queue.nextEpisode(today) ?: return null
         val pre = queue.getPreResolved(queue.seriesId, next.season, next.episode) ?: return null
         val target = PinTarget.from(pre.context) ?: return null
-        if (target != PinTarget.from(queue.buildContextFor(next.season, next.episode))) return null
+        if (target != PinTarget.from(queue.buildContextFor(next.season, next.episode, next.displaySeason))) return null
         val primary = pre.resolved.json.optJSONObject("auto_play") ?: return null
         val expected = if (SeasonPlayback.bound(primary)) SeasonPlayback.remembered(pre.resolved.json) ?: return null else null
         return PinScope(playbackSessionId, playbackQueueGeneration, pre.resolveId, target,
@@ -6404,7 +6404,7 @@ class MainActivity :
         val printGen = queue.printGeneration
         queue.markPreResolveInFlight(nxt.season, nxt.episode)
         val requestedAtMs = SystemClock.elapsedRealtime()
-        val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode))
+        val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode, nxt.displaySeason))
         val resolveId = ++nextResolveId
         val engineMeta = StreamPayloads.EngineMeta(
             mediaId = ctx.mediaId,

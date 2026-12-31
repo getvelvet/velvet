@@ -483,9 +483,10 @@ fn writeHero(s: *const AppState, w: anytype) !void {
     } else "";
     try jopt(w, if (ends.len > 0) ends else null);
     try w.writeAll(",\"up_next_label\":");
+    var tag_buf: [32]u8 = undefined;
     var un_buf: [40]u8 = undefined;
     const un_str: ?[]const u8 = if (hero) |it| (if (it.up_next) |un|
-        std.fmt.bufPrint(&un_buf, "Up Next · S{d} · E{d}", .{ un.season, un.episode }) catch null
+        std.fmt.bufPrint(&un_buf, "Up Next · {s}", .{types.episodeTag(&tag_buf, un.season, un.episode)}) catch null
     else
         null) else null;
     try jopt(w, un_str);
@@ -575,7 +576,8 @@ fn detailActionLabel(s: *const AppState, act: types.DetailAction, focused: bool,
                 if (p.isResumable()) break :blk "Resume";
             }
             if (it.up_next) |un| {
-                break :blk std.fmt.bufPrint(buf, "Play S{d} · E{d}", .{ un.season, un.episode }) catch "Play";
+                var tag_buf: [32]u8 = undefined;
+                break :blk std.fmt.bufPrint(buf, "Play {s}", .{types.episodeTag(&tag_buf, un.season, un.episode)}) catch "Play";
             }
             break :blk "Play";
         } else "Play",

@@ -103,7 +103,7 @@ class PlaybackSeriesQueueTest {
         assertEquals("Special · E1 · Interlude", q.nextEpisodeLabel())
         val next = q.nextEpisode()!!
         assertEquals(2, next.displaySeason)
-        q.advanceTo(q.buildContextFor(next.season, next.episode))
+        q.advanceTo(q.buildContextFor(next.season, next.episode, next.displaySeason))
         assertEquals(0, q.currentSeason)
         assertEquals(2, q.containerSeason)
         assertEquals(2, q.loadedSeason)
@@ -127,13 +127,36 @@ class PlaybackSeriesQueueTest {
         assertNull(q.nextSeasonToPreload())
         assertNull(q.nextEpisode())
         q.mergeSeason(1, JSONObject("""{"episodes":[{"season":0,"episode":1,"display_season":1}]}"""))
-        q.advanceTo(showContext(season = 0, episode = 1).copy(displaySeason = 1))
+        assertEquals(0, q.containerSeason)
+        val canonical = showContext(season = 0, episode = 1)
+        assertEquals("Special · E1", canonical.subtitle)
+        assertTrue(canonical.pickerTitle.endsWith("SP1"))
+        assertEquals("Special · E1", JSONObject(EnginePayloads.resumePrompt(canonical)).getString("subtitle"))
+        q.advanceTo(canonical.copy(displaySeason = 1))
         q.mergeSeason(2, JSONObject("""{"episodes":[{"season":0,"episode":1},{"season":2,"episode":1}]}"""), false)
         assertEquals(2, q.nextEpisode()!!.season)
         val now = DeviceStates.nowPlaying(q.seriesId, "Bridge", null, 1.0, 10.0, false, "",
             season = 0, episode = 1, displaySeason = q.containerSeason)
         assertEquals(0, now.getInt("season"))
         assertEquals(1, now.getInt("display_season"))
+        q.advanceTo(canonical)
+        assertEquals(0, q.containerSeason)
+        assertNull(q.nextEpisode())
+    }
+
+    @Test
+    fun oldestFirstWrestlingKeepsPlaybackOrder() {
+        val q = PlaybackSeriesQueue(showContext(season = 1, episode = 1), 77001L)
+        q.mergeSeries(JSONObject("""{"item":{"genres":["Wrestling"]},"active_season":1,
+            "seasons":[{"season_number":1},{"season_number":2}],
+            "episodes":[{"season":1,"episode":1},{"season":1,"episode":2}]}"""))
+        assertEquals(2, q.nextEpisode()!!.episode)
+        assertNull(q.nextSeasonToPreload())
+        q.advanceTo(showContext(season = 1, episode = 2))
+        assertEquals(2, q.nextSeasonToPreload())
+        q.mergeSeason(2, JSONObject("""{"episodes":[{"season":0,"episode":9,"display_season":2},
+            {"season":2,"episode":2,"air_date":"2001-01-01"},{"season":2,"episode":1,"air_date":"2001-01-02"}]}"""), false)
+        assertEquals(9, q.nextEpisode()!!.episode)
     }
 
     @Test
@@ -157,7 +180,7 @@ class PlaybackSeriesQueueTest {
             q.mergeSeason(to, JSONObject("""{"episodes":[{"season":0,"episode":1,"display_season":$to},
                 {"season":$to,"episode":1}]}"""), false)
             assertEquals(0, q.nextEpisode()!!.season)
-            q.advanceTo(showContext(season = 0, episode = 1))
+            q.advanceTo(showContext(season = 0, episode = 1).copy(displaySeason = q.nextEpisode()!!.displaySeason))
             assertEquals(to, q.containerSeason)
             assertEquals(to, q.nextEpisode()!!.season)
             assertEquals(1, q.nextEpisode()!!.episode)

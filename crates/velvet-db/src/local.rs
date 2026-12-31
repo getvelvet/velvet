@@ -365,6 +365,7 @@ pub struct LocalShowEpisode {
     pub episode: u16,
     pub aired: Option<String>,
     pub placement: Option<SpecialPlacement>,
+    pub has_nfo: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -595,12 +596,18 @@ fn show_row(r: &Row) -> Result<LocalShow> {
     })
 }
 
+// The final expression mirrors LocalUnit::has_nfo, including metadata on
+// episodes whose coordinates came from the filename.
+const VIEW_EPISODE_COLS: &str = "u.season, u.episode, u.unit_aired, u.airs_before_season,
+    u.airs_before_episode, u.airs_after_season, (u.from_nfo OR u.unit_title IS NOT NULL
+    OR u.unit_overview IS NOT NULL OR u.unit_aired IS NOT NULL OR u.unit_runtime_mins IS NOT NULL)";
+
 /// Every local-only show of an online library with at least one live episode.
 pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews> {
     let mut rows = conn
         .query(
             &format!(
-                "SELECT {SHOW_COLS}, u.season, u.episode, u.unit_aired, u.airs_before_season, u.airs_before_episode, u.airs_after_season
+                "SELECT {SHOW_COLS}, {VIEW_EPISODE_COLS}
                  FROM local_shows s
                  JOIN local_libraries l ON l.library_id=s.library_id AND l.status='online'
                  JOIN local_files f ON f.local_show_id=s.show_id AND f.missing_since IS NULL
@@ -635,6 +642,7 @@ pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews>
                 season,
                 episode,
                 aired: r.get(20)?,
+                has_nfo: r.get::<i64>(24)? != 0,
                 placement: SpecialPlacement::new(r.get(21)?, r.get(22)?, r.get(23)?),
             });
         }
@@ -643,13 +651,14 @@ pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews>
     let mut imdb = HashMap::<String, Vec<_>>::new();
     let mut rows = conn
         .query(
-            "SELECT f.tmdb_id, f.library_id, u.season, u.episode, u.unit_aired,
-                u.airs_before_season, u.airs_before_episode, u.airs_after_season, f.imdb_id
-         FROM local_files f JOIN local_libraries l USING(library_id)
-         JOIN local_file_units u ON u.file_id=f.file_id
-         WHERE l.status='online' AND f.missing_since IS NULL AND f.media_kind != 'movie'
-           AND u.abs_episode IS NULL AND (f.tmdb_id IS NOT NULL OR f.imdb_id IS NOT NULL)
-         ORDER BY f.mtime_ns DESC, f.file_id",
+            &format!(
+                "SELECT f.tmdb_id, f.library_id, {VIEW_EPISODE_COLS}, f.imdb_id
+                 FROM local_files f JOIN local_libraries l USING(library_id)
+                 JOIN local_file_units u ON u.file_id=f.file_id
+                 WHERE l.status='online' AND f.missing_since IS NULL AND f.media_kind != 'movie'
+                   AND u.abs_episode IS NULL AND (f.tmdb_id IS NOT NULL OR f.imdb_id IS NOT NULL)
+                 ORDER BY f.mtime_ns DESC, f.file_id"
+            ),
             (),
         )
         .await?;
@@ -660,25 +669,25 @@ pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews>
         ) else {
             continue;
         };
-        let bucket = if let Some(id) = r
-            .get::<Option<i64>>(0)?
-            .and_then(|id| u64::try_from(id).ok())
-        {
-            tmdb.entry(id).or_default()
-        } else if let Some(id) = r.get::<Option<String>>(8)? {
-            imdb.entry(id).or_default()
-        } else {
-            continue;
-        };
-        bucket.push((
-            r.get(1)?,
+        let row = (
+            r.get::<String>(1)?,
             LocalShowEpisode {
                 season,
                 episode,
                 aired: r.get(4)?,
                 placement: SpecialPlacement::new(r.get(5)?, r.get(6)?, r.get(7)?),
+                has_nfo: r.get::<i64>(8)? != 0,
             },
-        ));
+        );
+        if let Some(id) = r.get::<Option<String>>(9)? {
+            imdb.entry(id).or_default().push(row.clone());
+        }
+        if let Some(id) = r
+            .get::<Option<i64>>(0)?
+            .and_then(|id| u64::try_from(id).ok())
+        {
+            tmdb.entry(id).or_default().push(row);
+        }
     }
     Ok(LocalShowViews {
         local: views.into_iter().map(|(id, v)| (id, Arc::new(v))).collect(),

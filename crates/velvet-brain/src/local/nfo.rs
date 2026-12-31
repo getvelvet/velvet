@@ -939,7 +939,6 @@ fn parse_runtime(raw: &str) -> Option<i64> {
         .filter(|mins| (1..=6000).contains(mins))
 }
 
-/// A season or episode number. Kodi writes `-1` for "not set".
 // Kodi uses large positive sentinels for positions past the last episode.
 fn parse_placement_episode(raw: &str) -> Option<u16> {
     raw.parse::<u64>()
@@ -947,6 +946,7 @@ fn parse_placement_episode(raw: &str) -> Option<u16> {
         .map(|n| u16::try_from(n).unwrap_or(u16::MAX))
 }
 
+/// A season or episode number. Kodi writes `-1` for "not set".
 fn parse_number(raw: &str) -> Option<u16> {
     raw.parse().ok()
 }

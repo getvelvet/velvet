@@ -704,12 +704,14 @@ test("a canonical special stops at the end", async () => {
   brain.requestRaw = async url => {
     calls.push(url);
     return JSON.stringify(url.includes("/season/") ? {
-      media_id: series, season: 2, episodes: [{ season: 0, episode: 5 }, { season: 2, episode: 1 }],
-    } : { media_id: series, active_season: 0, seasons: [{ season_number: 0 }, { season_number: 2 }],
-      episodes: [{ season: 0, episode: 5 }] });
+      media_id: series, season: 0, episodes: [{ season: 0, episode: 5 }],
+    } : { media_id: series, active_season: 2, seasons: [{ season_number: 0 }, { season_number: 2 }],
+      episodes: [{ season: 0, episode: 5, display_season: 2 }, { season: 2, episode: 1 }] });
   };
   loadPlaybackQueueForEpisode(series, 0, 5, "last");
   await flush();
+  assert.equal(state.playbackQueueCtx.container_season, 0);
   assert.equal(state.playbackQueueCtx.next_episode, null);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1], /\/season\/0\?inline_specials=1/);
 });

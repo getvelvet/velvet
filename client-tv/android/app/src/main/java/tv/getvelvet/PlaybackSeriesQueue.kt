@@ -138,8 +138,7 @@ class PlaybackSeriesQueue(
     private val seasons: MutableList<JSONObject> = mutableListOf()
     private val episodesBySeason: MutableMap<Int, List<JSONObject>> = HashMap()
     private var requestedSeason: Int? = null
-    private var displayHint = initialContext.displaySeason
-    var containerSeason: Int = displayHint ?: currentSeason
+    var containerSeason: Int = initialContext.displaySeason ?: currentSeason
         private set
     var loadedSeason: Int = containerSeason
         private set
@@ -174,8 +173,7 @@ class PlaybackSeriesQueue(
         }
         currentEpisode = context.episode ?: currentEpisode
         requestedSeason = null
-        displayHint = context.displaySeason
-        containerSeason = displayHint ?: containerFor(currentSeason, currentEpisode)
+        containerSeason = context.displaySeason ?: currentSeason
         loadedSeason = containerSeason
         ended = false
         resetSegments()
@@ -462,13 +460,6 @@ class PlaybackSeriesQueue(
     private fun JSONObject.matches(bucket: Int, season: Int, episode: Int) =
         optInt("season", bucket) == season && optInt("episode", -1) == episode
 
-    private fun containerFor(season: Int, episode: Int): Int {
-        if (season != 0) return season
-        return episodesBySeason.keys.filter { bucket ->
-            bucket > 0 && episodesFor(bucket).any { it.matches(bucket, season, episode) }
-        }.minOrNull() ?: season
-    }
-
     fun markEpisodeWatchedLocal(season: Int, episode: Int) {
         for ((bucket, list) in episodesBySeason) for (ep in list) {
             if (!ep.matches(bucket, season, episode)) continue
@@ -478,9 +469,7 @@ class PlaybackSeriesQueue(
     }
 
     private fun refreshCurrentEpisodeMetadata() {
-        val host = displayHint ?: containerFor(currentSeason, currentEpisode)
-        if (requestedSeason == null && loadedSeason == containerSeason) loadedSeason = host
-        containerSeason = host
+        val host = containerSeason
         val ep = episodesFor(host).firstOrNull { it.matches(host, currentSeason, currentEpisode) }
             ?: episodesBySeason.firstNotNullOfOrNull { (bucket, list) ->
                 list.firstOrNull { it.matches(bucket, currentSeason, currentEpisode) }
@@ -502,25 +491,39 @@ class PlaybackSeriesQueue(
         .filter { it > containerSeason }
         .minOrNull()
 
+    // Wrestling feeds can be newest-first. Documentaries and local lists
+    // can share that genre while already being in playback order.
+    private fun playbackOrder(season: Int): List<JSONObject> {
+        val list = episodesFor(season)
+        if (!isWrestling || season <= 0) return list
+        val first = list.firstOrNull { it.optInt("season", season) == season } ?: return list
+        val last = list.last { it.optInt("season", season) == season }
+        val start = first.str("air_date")
+        val end = last.str("air_date")
+        val descending = if (!start.isNullOrBlank() && !end.isNullOrBlank() && start != end) {
+            start > end
+        } else first.optInt("episode") > last.optInt("episode")
+        return if (descending) list.asReversed() else list
+    }
+
     private fun laterEpisode(list: List<JSONObject>, index: Int, todayIso: String): JSONObject? =
-        (if (isWrestling) list.subList(0, index).asReversed() else list.subList(index + 1, list.size))
+        list.subList(index + 1, list.size)
             .firstOrNull { isAired(it, todayIso) }
 
     fun nextSeasonToPreload(todayIso: String = LocalDate.now().toString()): Int? {
-        val list = episodesFor(containerSeason)
+        val list = playbackOrder(containerSeason)
         val index = currentIndex(list)
         if (index < 0 || laterEpisode(list, index, todayIso) != null) return null
         return followingSeason(todayIso)?.takeUnless { it in episodesBySeason }
     }
 
     fun nextEpisode(todayIso: String = LocalDate.now().toString()): NextEpisode? {
-        val list = episodesFor(containerSeason)
+        val list = playbackOrder(containerSeason)
         val index = currentIndex(list)
         if (index < 0) return null
         val later = laterEpisode(list, index, todayIso)
         val bucket = if (later != null) containerSeason else followingSeason(todayIso) ?: return null
-        val following = episodesFor(bucket)
-        val ep = later ?: (if (isWrestling) following.asReversed() else following).firstOrNull {
+        val ep = later ?: playbackOrder(bucket).firstOrNull {
             !it.matches(bucket, currentSeason, currentEpisode) && isAired(it, todayIso)
         } ?: return null
         val s = ep.optInt("season", bucket)
@@ -656,9 +659,9 @@ class PlaybackSeriesQueue(
         seasons.firstOrNull { it.optInt("season_number", -1) == season }
             ?.str("name")
 
-    fun buildContextFor(season: Int, episode: Int): PlayContext {
+    fun buildContextFor(season: Int, episode: Int, displaySeason: Int? = null): PlayContext {
         val base = PlayContext.of(seriesId, seriesItem, season, episode).withOriginalLanguage(originalLanguage)
-        if (!isNativeWorkSeries) return base.copy(displaySeason = containerFor(season, episode).takeIf { it != season })
+        if (!isNativeWorkSeries) return base.copy(displaySeason = displaySeason)
         val seasonObj = seasons.firstOrNull { it.optInt("season_number", -1) == season }
         return WorkDetailAdapter.bindSpinePart(
             base,

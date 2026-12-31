@@ -2774,7 +2774,7 @@ pub const AppState = struct {
             self.resume_prompt.setSubtitle(sub);
         } else if (payload.season != null and payload.episode != null) {
             var sbuf: [64]u8 = undefined;
-            const sub = std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ payload.season.?, payload.episode.? }) catch "";
+            const sub = types.episodeTag(&sbuf, payload.season.?, payload.episode.?);
             self.resume_prompt.setSubtitle(sub);
         }
         self.resume_prompt.season = payload.season;
@@ -9028,12 +9028,9 @@ pub const AppState = struct {
         const ep = self.focusedEpisode() orelse return;
         const show = if (self.series.item) |*it| it.title else "";
         var tbuf: [160]u8 = undefined;
-        const title = std.fmt.bufPrint(&tbuf, "{s} · S{d} E{d}", .{ show, ep.season, ep.episode }) catch show;
+        const title = formatPickerTitle(show, ep.season, ep.episode, &tbuf);
         var sbuf: [256]u8 = undefined;
-        const subtitle = if (ep.title.len > 0)
-            std.fmt.bufPrint(&sbuf, "S{d} E{d}  ·  {s}", .{ ep.season, ep.episode, ep.title }) catch ""
-        else
-            std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ ep.season, ep.episode }) catch "";
+        const subtitle = episodeSubtitle(&sbuf, ep, true);
         var prog = ep.progress;
         if (prog) |*p| {
             if (p.duration_secs == null) {
@@ -9659,10 +9656,7 @@ pub const AppState = struct {
                 const show = if (q.show_title.len > 0) q.show_title else ep.title;
                 const ep_title = formatPickerTitle(show, ep.season, ep.episode, &title_buf);
                 var sub_buf: [256]u8 = undefined;
-                const sub = if (ep.title.len > 0)
-                    std.fmt.bufPrint(&sub_buf, "S{d} E{d}  ·  {s}", .{ ep.season, ep.episode, ep.title }) catch ""
-                else
-                    std.fmt.bufPrint(&sub_buf, "S{d} E{d}", .{ ep.season, ep.episode }) catch "";
+                const sub = episodeSubtitle(&sub_buf, ep, true);
                 const is_current = self.playback.active and ep.season == q.current_season and ep.episode == q.current_episode;
                 var prog = ep.progress;
                 if (prog) |*p| {
@@ -10301,11 +10295,27 @@ pub const AppState = struct {
         return self.last_play_media_buf[0..self.last_play_media_len];
     }
 
+    fn pickerTag(buf: []u8, season: u16, episode: u16) []const u8 {
+        return if (season == 0)
+            std.fmt.bufPrint(buf, "SP{d}", .{episode}) catch ""
+        else
+            std.fmt.bufPrint(buf, "S{d} E{d}", .{ season, episode }) catch "";
+    }
+
+    fn episodeSubtitle(buf: []u8, ep: *const types.EpisodeItem, comptime compact: bool) []const u8 {
+        const formatTag = if (compact) pickerTag else types.episodeTag;
+        if (ep.title.len == 0) return formatTag(buf, ep.season, ep.episode);
+        var tag_buf: [32]u8 = undefined;
+        const tag = formatTag(&tag_buf, ep.season, ep.episode);
+        return std.fmt.bufPrint(buf, "{s}  ·  {s}", .{ tag, ep.title }) catch formatTag(buf, ep.season, ep.episode);
+    }
+
     fn formatPickerTitle(base: []const u8, season: ?u16, episode: ?u16, buf: *[160]u8) []const u8 {
         if (season) |s| {
             if (episode) |e| {
                 if (base.len > 0 and std.mem.find(u8, base, " · S") == null) {
-                    return std.fmt.bufPrint(buf, "{s} · S{d} E{d}", .{ base, s, e }) catch base[0..types.utf8FloorLen(base, buf.len)];
+                    var tag_buf: [32]u8 = undefined;
+                    return std.fmt.bufPrint(buf, "{s} · {s}", .{ base, pickerTag(&tag_buf, s, e) }) catch base[0..types.utf8FloorLen(base, buf.len)];
                 }
             }
         }
@@ -10374,7 +10384,7 @@ pub const AppState = struct {
         const title = formatPickerTitle(item.title, season, episode, &tbuf);
         var sbuf: [64]u8 = undefined;
         const subtitle = if (season != null and episode != null)
-            std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ season.?, episode.? }) catch ""
+            pickerTag(&sbuf, season.?, episode.?)
         else
             "";
         self.openSourcePickerEx(item.id, title, subtitle, season, episode, prog, false, if (item.up_next) |next| next.display_season else null);
@@ -11245,7 +11255,7 @@ pub const AppState = struct {
         self.resume_prompt.episode = prog.episode;
         if (prog.season != null and prog.episode != null) {
             var sbuf: [64]u8 = undefined;
-            const sub = std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ prog.season.?, prog.episode.? }) catch "";
+            const sub = types.episodeTag(&sbuf, prog.season.?, prog.episode.?);
             self.resume_prompt.setSubtitle(sub);
         }
         self.resume_prompt.position_secs = prog.position_secs;
@@ -11273,11 +11283,7 @@ pub const AppState = struct {
         const show_title = if (self.series.item) |*it| it.title else if (ep.title.len > 0) ep.title else "Episode";
         self.resume_prompt.setTitle(show_title);
         var sbuf: [256]u8 = undefined;
-        const sub = if (ep.title.len > 0)
-            std.fmt.bufPrint(&sbuf, "S{d} · E{d}  ·  {s}", .{ ep.season, ep.episode, ep.title }) catch ""
-        else
-            std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ ep.season, ep.episode }) catch "";
-        self.resume_prompt.setSubtitle(sub);
+        self.resume_prompt.setSubtitle(episodeSubtitle(&sbuf, ep, false));
         self.resume_prompt.season = ep.season;
         self.resume_prompt.display_season = ep.displaySeason(self.series.active_season);
         self.resume_prompt.episode = ep.episode;
@@ -11306,11 +11312,7 @@ pub const AppState = struct {
         const show_title = if (q.show_title.len > 0) q.show_title else if (ep.title.len > 0) ep.title else "Episode";
         self.resume_prompt.setTitle(show_title);
         var sbuf: [256]u8 = undefined;
-        const sub = if (ep.title.len > 0)
-            std.fmt.bufPrint(&sbuf, "S{d} · E{d}  ·  {s}", .{ ep.season, ep.episode, ep.title }) catch ""
-        else
-            std.fmt.bufPrint(&sbuf, "S{d} · E{d}", .{ ep.season, ep.episode }) catch "";
-        self.resume_prompt.setSubtitle(sub);
+        self.resume_prompt.setSubtitle(episodeSubtitle(&sbuf, ep, false));
         self.resume_prompt.season = ep.season;
         self.resume_prompt.display_season = ep.displaySeason(q.loaded_season);
         self.resume_prompt.episode = ep.episode;

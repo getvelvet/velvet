@@ -116,7 +116,8 @@ pub const VelvetUi = struct {
     }
 
     fn episodeTag(self: *VelvetUi, season: u16, episode: u16) []const u8 {
-        return if (season == 0) self.fmt("Special · E{d}", .{episode}) else self.fmt("S{d} · E{d}", .{ season, episode });
+        var buf: [32]u8 = undefined;
+        return self.dupeStr(core.types.episodeTag(&buf, season, episode));
     }
 
     fn fmt(self: *VelvetUi, comptime format: []const u8, args: anytype) []const u8 {

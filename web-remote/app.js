@@ -19736,9 +19736,10 @@
     cancelReturnToRemote();
     const sleep = continuation && typeof watch.sleep.step === "number" ? watch.sleep : null;
     if (watchActive()) await stopWatching({ keepGen: true, advancing: !!continuation });
-    if (watch.startGen !== startGen) return false;
-    if (profiles.epoch !== epoch) {
-      watch.busy = false;
+    if (watch.startGen !== startGen || profiles.epoch !== epoch) {
+      if (watch.startGen === startGen) watch.busy = false;
+      if (continuation && isFullscreen()) exitFullscreen();
+      render();
       return false;
     }
     haptic();

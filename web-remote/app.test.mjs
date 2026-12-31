@@ -13023,3 +13023,17 @@ test("caught special auto-advances in fullscreen with the original sleep deadlin
   assert.equal(api.watchState.sleep.bookmark, 0);
   assert.equal(exits, 0);
 });
+
+test("a superseded Watch Here advance releases fullscreen while preserving the newer start", async () => {
+  const { remote } = await caught(catchRoutes());
+  const { api } = remote;
+  let exits = 0;
+  remote.sandbox.document.fullscreenElement = remote.elementById("watch-stage");
+  remote.sandbox.document.exitFullscreen = async () => { exits++; };
+  const pending = api.watchHereTitle({ mediaId: GOT.id, season: 2, episode: 1 },
+    { continuation: api.watchState.session });
+  api.watchState.startGen++;
+  assert.equal(await pending, false);
+  assert.equal(exits, 1);
+  assert.equal(api.watchState.busy, true);
+});

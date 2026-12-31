@@ -1139,13 +1139,7 @@
           }
         }
       }
-      containerSeason = season;
-      if (!nativeWork && season === 0) {
-        if (displaySeason > 0) containerSeason = displaySeason;
-        else if (ser.active_season > 0 && Array.isArray(ser.episodes) && ser.episodes.some(function (ep) {
-          return ep.season === 0 && ep.episode === episode;
-        })) containerSeason = ser.active_season;
-      }
+      containerSeason = !nativeWork && season === 0 && displaySeason > 0 ? displaySeason : season;
       var target = resolvePlaybackSeasonTarget({ media_id: mediaId, season: containerSeason }, ser);
       if (!target) return;
       var episodes = ser.active_season === containerSeason && Array.isArray(ser.episodes)
@@ -1235,6 +1229,10 @@
     }
     state.core.feed(ABI.FeedKind.playback_queue, JSON.stringify(state.playbackQueueCtx), 0);
     requestFrame();
+  }
+
+  function episodeTag(season, episode) {
+    return (season === 0 ? "Special" : "S" + season) + " · E" + episode;
   }
 
   function isEpisodeAired(ep, todayIso) {
@@ -3702,7 +3700,7 @@
       scrim.appendChild(makeEl("div", "card-title", it.title));
       if (landscape && it.progress) {
         var sub = [];
-        if (it.progress.season && it.progress.episode) sub.push("S" + it.progress.season + " · E" + it.progress.episode);
+        if (it.progress.season != null && it.progress.episode) sub.push(episodeTag(it.progress.season, it.progress.episode));
         if (it.progress.dur && it.progress.pos) {
           var leftMins = Math.max(1, Math.round((it.progress.dur - it.progress.pos) / 60));
           sub.push(leftMins + "m left");
@@ -4435,7 +4433,7 @@
     unEl.dataset.i = "0";
     if (pb.up_next) {
       var un = pb.up_next;
-      $("up-next-ep").textContent = "S" + un.season + " · E" + un.episode + (un.runtime_mins ? (" · " + un.runtime_mins + "m") : "");
+      $("up-next-ep").textContent = episodeTag(un.season, un.episode) + (un.runtime_mins ? (" · " + un.runtime_mins + "m") : "");
       $("up-next-title").textContent = un.title || ("Episode " + un.episode);
       $("up-next-countdown").textContent = un.countdown_active
         ? ("Play Next · " + Math.max(0, un.countdown) + "s · Back Dismiss")
@@ -4606,8 +4604,8 @@
       }
       postBackdrop.classList.toggle("spoiler-blur", !!(resolvedUrl && blurPost && !pe.backdrop && pe.still));
       $("post-ep-eyebrow").textContent = pe.has_next ? "UP NEXT" : "EPISODE FINISHED";
-      $("post-ep-title").textContent = pe.has_next ? ("S" + pe.next_season + " · E" + pe.next_episode + " — " + pe.next_title) : pe.show_title;
-      $("post-ep-sub").textContent = pe.show_title + " · Finished S" + pe.completed_season + " · E" + pe.completed_episode;
+      $("post-ep-title").textContent = pe.has_next ? (episodeTag(pe.next_season, pe.next_episode) + " — " + pe.next_title) : pe.show_title;
+      $("post-ep-sub").textContent = pe.show_title + " · Finished " + episodeTag(pe.completed_season, pe.completed_episode);
       $("post-ep-overview").textContent = pe.next_overview || "";
       var pActs = $("post-ep-actions");
       clearEl(pActs);

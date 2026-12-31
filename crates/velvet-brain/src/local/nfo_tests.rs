@@ -2236,12 +2236,13 @@ async fn inline_specials_merge_local_seasons_and_resume_past_an_early_special() 
     let lib = Library::new(LocalLibraryKind::Series);
     lib.write(
         "Show/tvshow.nfo",
-        "<tvshow><title>Show</title><tmdbid>9</tmdbid></tvshow>",
+        "<tvshow><title>Show</title><tmdbid>9</tmdbid><imdbid>tt0000009</imdbid></tvshow>",
     );
     for (s, e, tag) in [
         (0, 1, "<airsafter_season>1</airsafter_season>"),
         (0, 2, "<airsbefore_season>4</airsbefore_season>"),
-        (3, 2, ""),
+        (3, 1, ""),
+        (3, 2, "<title>Bonus</title>"),
         (4, 1, ""),
     ] {
         lib.episode(
@@ -2249,7 +2250,12 @@ async fn inline_specials_merge_local_seasons_and_resume_past_an_early_special() 
             &format!("<season>{s}</season><episode>{e}</episode>{tag}"),
         );
     }
+    lib.video("Show/Show S03E40.mp4");
     let brain = lib.open().await;
+    assert_eq!(
+        brain.db.local_imdb_episodes("tt0000009").unwrap().len(),
+        brain.db.local_tmdb_episodes(9).unwrap().len()
+    );
     let now = chrono::Utc::now();
     let progress = |season, episode, seconds| WatchProgress {
         media_id: "series:9".into(),
@@ -2319,6 +2325,13 @@ async fn inline_specials_merge_local_seasons_and_resume_past_an_early_special() 
     }
     assert!(ensure_air_ledger_from_cache(&brain, 9, 1).await);
     record(2, 1, 30).await;
+    // Locally owned episodes still wait for the provider page.
+    assert_eq!(next().await, None);
+    viewer::scope("viewer:unloaded".into(), async {
+        record(3, 1, 1).await;
+        assert_eq!(next().await, None);
+    })
+    .await;
     record(0, 1, 20).await;
     assert_eq!(
         brain
@@ -2336,12 +2349,23 @@ async fn inline_specials_merge_local_seasons_and_resume_past_an_early_special() 
     assert!(!card.watched);
     assert!(ensure_air_ledger_from_cache(&brain, 9, 2).await);
     assert_eq!(next().await, Some((3, 1, None)));
+    let rows = [progress(2, 1, 30)];
+    let pick =
+        crate::series::continuation(&brain, velvet_db::ShowRef::Tmdb(9), &rows, now.date_naive())
+            .next
+            .unwrap();
+    assert_eq!(
+        pick.air_timestamp.unwrap().to_rfc3339(),
+        "2000-01-01T00:00:00+00:00"
+    );
     record(3, 1, 15).await;
     assert_eq!(next().await, Some((3, 2, None)));
     record(3, 2, 10).await;
     assert_eq!(next().await, Some((0, 2, Some(4))));
     record(0, 2, 10).await;
     assert_eq!(next().await, Some((4, 1, None)));
+    // The tied special is displayed after S03E02, so warm its host.
+    assert_eq!(brain.db.watched_series_candidates().await.unwrap()[0].1, 4);
 }
 
 #[tokio::test]
@@ -2422,4 +2446,58 @@ async fn inline_specials_use_the_anime_threshold_on_both_endpoints() {
             .await;
         assert_eq!(result["episodes"][0]["progress"]["watched"], true);
     }
+}
+
+#[tokio::test]
+async fn inline_specials_undated_provider_episode_uses_future_local_air_date() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write(
+        "Show/tvshow.nfo",
+        "<tvshow><title>Show</title><tmdbid>9</tmdbid></tvshow>",
+    );
+    lib.episode(
+        "Show/Show S01E02.mp4",
+        "<season>1</season><episode>2</episode><aired>2030-02-01</aired>",
+    );
+    let brain = lib.open().await;
+    brain
+        .db
+        .kv_set(
+            "tmdb:tv:9",
+            &json!({"id":9,"seasons":[{"season_number":1,"episode_count":2}]}).to_string(),
+        )
+        .await
+        .unwrap();
+    brain
+        .db
+        .kv_set(
+            "tmdb:tv:9:s:1",
+            &json!({"episodes":[{"episode_number":1},{"episode_number":2}]}).to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(crate::series::ensure_air_ledger_from_cache(&brain, 9, 1).await);
+    let rows = [WatchProgress {
+        media_id: "series:9".into(),
+        kind: MediaKind::Series,
+        title: "Show".into(),
+        season: Some(1),
+        episode: Some(1),
+        watched: true,
+        percent: 100.,
+        position_secs: 900.,
+        duration_secs: Some(900.),
+        last_played: chrono::Utc::now(),
+    }];
+    let pick = |day: &str| {
+        crate::series::continuation(
+            &brain,
+            velvet_db::ShowRef::Tmdb(9),
+            &rows,
+            day.parse().unwrap(),
+        )
+        .next
+    };
+    assert!(pick("2030-01-31").is_none());
+    assert_eq!(pick("2030-02-01").unwrap().episode, 2);
 }

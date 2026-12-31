@@ -8071,11 +8071,13 @@ test "tray distinguishes an inline special from the playing regular episode with
     }
     try std.testing.expect(fetched);
     try std.testing.expectEqual(@as(?u16, 0), app.source_picker.season);
+    try std.testing.expectEqualStrings("SP1  ·  Bridge", app.source_picker.subtitle());
     app.onDpad(.back);
     drainCmds(&app);
     app.onDpad(.select);
     try std.testing.expectEqual(@as(?u16, 0), app.resume_prompt.season);
     try std.testing.expectEqual(@as(?u16, 2), app.resume_prompt.display_season);
+    try std.testing.expect(std.mem.startsWith(u8, app.resume_prompt.subtitle(), "Special · E1"));
     var prepared = false;
     while (app.popCommand()) |cmd| {
         defer app.allocator.free(cmd);

@@ -86,6 +86,13 @@ pub const WatchProgress = struct {
     }
 };
 
+pub fn episodeTag(buf: []u8, season: u16, episode: u16) []const u8 {
+    return if (season == 0)
+        std.fmt.bufPrint(buf, "Special · E{d}", .{episode}) catch ""
+    else
+        std.fmt.bufPrint(buf, "S{d} · E{d}", .{ season, episode }) catch "";
+}
+
 pub const UpNextRef = struct { season: u16, episode: u16, display_season: ?u16 = null };
 
 pub const AnimeAiringInfo = struct {
