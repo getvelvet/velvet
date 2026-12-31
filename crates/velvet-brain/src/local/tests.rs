@@ -344,6 +344,7 @@ async fn playback_during_a_scan_strengthens_move_and_remount_checks() {
         // Pause on the first root after inventory capture, before the
         // second root is enumerated. No directory-order assumptions.
         fs::write(first.path.join("Other.mp4"), mp4::local_fixture()).unwrap();
+        fs::write(first.path.join("poster.png"), super::nfo_tests::png(12)).unwrap();
         let relay = brain.watch.relays.subscribe();
         let mut scan = std::pin::pin!(brain.scan_local_libraries());
         tokio::select! {
@@ -373,6 +374,11 @@ async fn playback_during_a_scan_strengthens_move_and_remount_checks() {
         }
         drop(relay);
         scan.await.unwrap();
+        let images = brain.load_art_index(&first.id).await;
+        assert!(
+            images[Path::new("poster.png")].1.is_some(),
+            "retry must save new image hashes"
+        );
         let live = brain.db.local_file(&file.file_id).await.unwrap();
         if operation == "remount" {
             assert!(
@@ -464,6 +470,18 @@ async fn copied_and_edited_mp4_files_need_their_own_extended_probe() {
         assert_ne!(full.evidence & EVIDENCE_TRACKS_COMPLETE, 0);
         assert_eq!(full.width, Some(1280));
     }
+    // Simulate a late old-revision write whose timestamp sorts after the
+    // scan. A revision reset must still clear that row's extended facts.
+    let original_key = (original.uid.clone(), 0);
+    let mut late = brain
+        .db
+        .release_facts(std::slice::from_ref(&original_key))
+        .await
+        .unwrap()
+        .remove(&original_key)
+        .unwrap();
+    late.probed_at = chrono::Utc::now() + chrono::Duration::minutes(1);
+    brain.db.upsert_release_facts(&late).await.unwrap();
     // Edit the middle, leaving both hash windows and the inode intact.
     bytes[128 * 1024] ^= 1;
     fs::write(&path, bytes).unwrap();
@@ -489,6 +507,22 @@ async fn copied_and_edited_mp4_files_need_their_own_extended_probe() {
         .unwrap();
     assert_eq!(rows[&key].evidence & EVIDENCE_TRACKS_COMPLETE, 0);
     assert_eq!(rows[&key].os_file_hash, None);
+
+    // The same edit followed by a rename must also invalidate the probe.
+    let copy_path = cfg.path.join("Copy.mp4");
+    fs::write(&copy_path, fs::read(&path).unwrap()).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&copy_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(10))
+        .unwrap();
+    fs::rename(copy_path, cfg.path.join("Renamed.mp4")).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    let renamed = brain.db.local_file(&copy.file_id).await.unwrap().unwrap();
+    assert_eq!(renamed.rel_path, "Renamed.mp4");
+    assert_eq!(renamed.os_hash, None);
+    assert_eq!(facts().await.evidence & EVIDENCE_TRACKS_COMPLETE, 0);
 }
 
 #[tokio::test]
@@ -543,6 +577,96 @@ async fn empty_sentinel_remount_checks_the_head_then_requires_the_saved_movie_ha
     let recovered = lookup().await.unwrap();
     assert_eq!(recovered.uid, file.uid);
     assert_eq!(recovered.os_hash, Some(hash));
+}
+
+#[tokio::test]
+async fn failed_final_check_keeps_the_committed_mount_and_sentinel() {
+    for remount in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = config(&dir);
+        first.removable = false; // an empty root needs no probe
+        let mut second = config(&dir);
+        second.id = "second".into();
+        second.path = dir.path().join("second");
+        for root in [&first.path, &second.path] {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join(".mounted"), "").unwrap();
+        }
+        let brain = unscanned_libraries(&dir, vec![first.clone(), second.clone()], false).await;
+        brain.scan_local_libraries().await.unwrap();
+        let saved = async || {
+            brain
+                .db
+                .local_libraries()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|l| l.library_id == first.id)
+                .unwrap()
+        };
+        let before = saved().await;
+        assert_eq!(before.status, "online");
+        if remount {
+            fs::rename(&first.path, dir.path().join("prior")).unwrap();
+            fs::create_dir(&first.path).unwrap();
+            fs::write(first.path.join(".mounted"), "").unwrap();
+        } else {
+            fs::write(first.path.join(".mounted"), "new label").unwrap();
+        }
+        // Pause in the second root after the first has passed its walk.
+        fs::write(second.path.join("Other.mp4"), mp4::local_fixture()).unwrap();
+        let relay = brain.watch.relays.subscribe();
+        let mut scan = std::pin::pin!(brain.scan_local_libraries());
+        tokio::select! {
+            result = &mut scan => panic!("scan did not pause: {result:?}"),
+            _ = brain.local.scan_paused.notified() => {}
+        }
+        fs::rename(&first.path, dir.path().join("gone")).unwrap();
+        drop(relay);
+        scan.await.unwrap();
+        let after = saved().await;
+        assert_eq!(after.status, "offline");
+        assert_eq!(after.root, before.root);
+        assert_eq!(after.sentinel_stamp, before.sentinel_stamp);
+        assert!(brain.db.local_inventory().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn library_edit_supersedes_a_paused_rescan_without_an_http_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    fs::write(cfg.path.join("Film.mp4"), mp4::local_fixture()).unwrap();
+    let brain = unscanned_state(&dir, cfg.clone(), false).await;
+    let (base, server) = serve(brain.clone()).await;
+    let _relay = brain.watch.relays.subscribe();
+    let mut request = std::pin::pin!(
+        reqwest::Client::new()
+            .post(format!("{base}/api/v1/local/rescan"))
+            .send()
+    );
+    tokio::select! {
+        result = &mut request => panic!("request did not pause: {result:?}"),
+        _ = brain.local.scan_paused.notified() => {}
+    }
+    let view = || brain.local_library_scan_view("test", None, None);
+    let job = view().job_id.unwrap();
+    cfg.name = "Updated".into();
+    brain
+        .commit_live_library_transition(vec![cfg], None)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(view().last_job_id, Some(job));
+    assert_eq!(view().last_result.as_deref(), Some("superseded"));
+    assert!(brain.db.local_inventory().await.unwrap().is_empty());
+    server.abort();
 }
 
 #[tokio::test]

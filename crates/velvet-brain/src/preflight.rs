@@ -1076,6 +1076,8 @@ impl From<&SubTrack> for SubTrackJson {
 pub const EVIDENCE_HDR: i64 = 1;
 pub const EVIDENCE_TRACKS_COMPLETE: i64 = 2;
 pub const EVIDENCE_STEREO_3D: i64 = 4;
+/// The bounded local playback probe ran, even if damaged media left gaps.
+pub(crate) const EVIDENCE_LOCAL_EXTENDED: i64 = 8;
 
 /// A `release_facts` row for one probe of `(info_hash, file_key)`.
 pub fn facts_row(info_hash: &str, file_key: i64, report: &ProbeReport) -> ReleaseFactsRow {

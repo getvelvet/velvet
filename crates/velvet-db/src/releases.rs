@@ -793,12 +793,13 @@ impl VelvetDb {
 /// An inventory update can retain a concurrently saved playback hash
 /// for the same revision. Retain its richer facts as well. A revision
 /// change clears the hash in local_files before writing new scan facts.
+/// In that case the old revision's timestamp no longer orders the probes.
 pub(crate) fn scan_facts_upsert(conn: &Connection) -> crate::InventoryWrite<'_> {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "{} AND (excluded.os_file_hash IS NOT NULL OR release_facts.os_file_hash IS NULL
-               OR NOT EXISTS (SELECT 1 FROM local_files
-                              WHERE uid=excluded.info_hash AND os_hash IS NOT NULL))",
+            "{} AND (excluded.os_file_hash IS NOT NULL OR release_facts.os_file_hash IS NULL)
+             OR NOT EXISTS (SELECT 1 FROM local_files
+                            WHERE uid=excluded.info_hash AND os_hash IS NOT NULL)",
             UPSERT_FACTS_SQL.as_str()
         )
     });

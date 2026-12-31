@@ -19,7 +19,7 @@ use crate::config::BrainConfig;
 use crate::preflight::mp4;
 
 /// A valid PNG of one color, so every `shade` is different content.
-fn png(shade: u8) -> Vec<u8> {
+pub(super) fn png(shade: u8) -> Vec<u8> {
     fn chunk(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
         out.extend((data.len() as u32).to_be_bytes());
         let mut body = name.to_vec();

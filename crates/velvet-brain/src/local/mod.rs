@@ -989,6 +989,17 @@ impl BrainState {
             let prepared = match result {
                 Ok(prepared) => prepared,
                 Err(error) => {
+                    let interrupted = error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::Interrupted);
+                    if interrupted
+                        && self.local_generation() != captured_gen
+                        && !*self.watch.shutdown_rx().borrow()
+                    {
+                        // Follow the same superseded-job path as an edit
+                        // arriving after preparation, while holding the gate.
+                        break scanner::PreparedScopedScan::default();
+                    }
                     gate.take();
                     return Err(error);
                 }
@@ -1028,10 +1039,11 @@ impl BrainState {
                 prepared.changes.refresh(self).await;
             }
             phases.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
-            for (id, entry) in prepared.scanned_caches {
+            for (id, mut entry) in prepared.scanned_caches {
                 if live_ids.contains(id.as_str()) {
                     if entry.images_changed {
                         self.save_art_index(&id, &entry.images).await;
+                        entry.images_changed = false;
                     }
                     cache.insert(id, entry);
                 }
@@ -1059,13 +1071,20 @@ impl BrainState {
         }
         if let Some(job_id) = job_id {
             let mut sched = self.local.scheduler.lock().expect("scan scheduler");
-            for (id, status) in prepared.statuses {
-                let outcome = if superseded {
-                    "superseded".into()
-                } else {
-                    status
-                };
-                sched.last_results.insert(id, (job_id.to_owned(), outcome));
+            if superseded {
+                for cfg in &configs {
+                    if live_ids.contains(cfg.id.as_str())
+                        && target_ids.as_ref().is_none_or(|set| set.contains(&cfg.id))
+                    {
+                        sched
+                            .last_results
+                            .insert(cfg.id.clone(), (job_id.to_owned(), "superseded".into()));
+                    }
+                }
+            } else {
+                for (id, status) in prepared.statuses {
+                    sched.last_results.insert(id, (job_id.to_owned(), status));
+                }
             }
         }
         // The inventory is live already: a slow or broken image never holds it up.

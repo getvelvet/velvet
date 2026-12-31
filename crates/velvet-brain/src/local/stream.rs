@@ -24,7 +24,8 @@ use super::{
 };
 use crate::BrainState;
 use crate::preflight::{
-    CuesState, EVIDENCE_TRACKS_COMPLETE, ProbeReport, cues::CueIndex, facts_row, sniff,
+    CuesState, EVIDENCE_LOCAL_EXTENDED, EVIDENCE_TRACKS_COMPLETE, ProbeReport, cues::CueIndex,
+    facts_row, sniff,
 };
 use crate::watch::proxy::{self, ByteRange, RelayCtx};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit};
@@ -150,10 +151,13 @@ impl LocalSource {
         let cues = current
             .has_cues
             .map_or(CuesState::Unknown, CuesState::from_db);
+        // Only facts joined to the pinned file's current hash carry this
+        // bit. Expiration or a revision reset makes a new attempt eligible.
+        let evidence = current.evidence.unwrap_or_default();
         let complete = cues != CuesState::Unknown
             && (matches!(current.container.as_deref(), Some("ts" | "avi"))
-                || current.evidence.unwrap_or_default() & EVIDENCE_TRACKS_COMPLETE != 0);
-        if complete && slot.is_some() {
+                || evidence & EVIDENCE_TRACKS_COMPLETE != 0);
+        if slot.is_some() && (complete || evidence & EVIDENCE_LOCAL_EXTENDED != 0) {
             // A direct range needs no in-memory report. Leave the cell
             // uninitialized for a concurrent Watch Here request.
             return None;
@@ -190,7 +194,8 @@ impl LocalSource {
             return None;
         }
         if !complete {
-            let facts = facts_row(&self.file.uid, 0, &report);
+            let mut facts = facts_row(&self.file.uid, 0, &report);
+            facts.evidence |= EVIDENCE_LOCAL_EXTENDED;
             // Serialize only publication with scan commit, never file I/O.
             let mut gate = state.local.publish_gate.lock().await;
             if needs_hash
@@ -1073,4 +1078,41 @@ pub(crate) async fn relay(
         *response.status_mut() = StatusCode::PARTIAL_CONTENT;
     }
     response
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn direct_ranges_probe_a_truncated_mkv_only_once() {
+    use super::tests::{config, state};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    std::fs::create_dir(&cfg.path).unwrap();
+    std::fs::write(cfg.path.join(".mounted"), "").unwrap();
+    let mut bytes = crate::preflight::mkv::local_fixture(true);
+    bytes.truncate(fs_safe::MIN_VIDEO as usize); // inside the first Cluster, before Cues
+    std::fs::write(cfg.path.join("Film.mkv"), bytes).unwrap();
+    let brain = state(&dir, cfg, false).await;
+    let file = brain.db.local_inventory().await.unwrap().pop().unwrap();
+    let source = brain
+        .local_source(None, Some(&file.uid))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let first = source.flight(&brain);
+    source.background_probe(&brain).await;
+    let report = first.report.get().unwrap();
+    assert_eq!(report.facts.cues, CuesState::Unknown);
+    assert!(report.os_file_hash.is_some());
+    drop(first);
+
+    // A new flight cannot reuse the in-memory report. The persisted
+    // attempt should make the range skip disk I/O and the facts write.
+    let next = source.flight(&brain);
+    source.background_probe(&brain).await;
+    assert!(next.background.initialized());
+    assert!(!next.report.initialized());
+    let status = brain.db.local_probe_status(&file).await.unwrap().unwrap();
+    assert_ne!(status.evidence.unwrap() & EVIDENCE_LOCAL_EXTENDED, 0);
 }

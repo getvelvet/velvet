@@ -1013,7 +1013,9 @@ fn scan_root(
         }
         library.scan_ms = i64::try_from(started.elapsed().as_millis()).ok();
     }
-    walk.scanned.images_changed |= walk.scanned.images.len() != known_images;
+    // A revalidation pass can reuse hashes that have not yet been saved.
+    walk.scanned.images_changed |=
+        walk.fast.images_changed || walk.scanned.images.len() != known_images;
     Ok(RootScan {
         library,
         remounted,
@@ -1028,6 +1030,7 @@ fn scan_root(
 
 /// A prepared scoped scan ready to be committed atomically once the caller
 /// verifies the library snapshot generation has not changed under `publish_gate`.
+#[derive(Default)]
 pub struct PreparedScopedScan {
     pub libraries: Vec<LocalLibrary>,
     pub updates: Vec<LocalFileUpdate>,
@@ -1065,21 +1068,6 @@ pub async fn prepare_scoped_scan(
         return Err(scan_cancelled().into());
     }
     let db = &state.db;
-    if configs.is_empty() {
-        return Ok(PreparedScopedScan {
-            libraries: Vec::new(),
-            updates: Vec::new(),
-            missing: Vec::new(),
-            head_matches: HashSet::new(),
-            scanned_caches: ScanCache::new(),
-            updated_issues: HashMap::new(),
-            statuses: HashMap::new(),
-            availability_changed: false,
-            changes: InventoryChanges::default(),
-            shows: LocalShowChanges::default(),
-            art: Vec::new(),
-        });
-    }
     let selected_configs: Vec<LocalLibraryConfig> = match &target_ids {
         Some(targets) => configs
             .iter()
@@ -1089,19 +1077,7 @@ pub async fn prepare_scoped_scan(
         None => configs.clone(),
     };
     if selected_configs.is_empty() {
-        return Ok(PreparedScopedScan {
-            libraries: Vec::new(),
-            updates: Vec::new(),
-            missing: Vec::new(),
-            head_matches: HashSet::new(),
-            scanned_caches: ScanCache::new(),
-            updated_issues: HashMap::new(),
-            statuses: HashMap::new(),
-            availability_changed: false,
-            changes: InventoryChanges::default(),
-            shows: LocalShowChanges::default(),
-            art: Vec::new(),
-        });
+        return Ok(PreparedScopedScan::default());
     }
     let selected_set: HashSet<String> = selected_configs.iter().map(|c| c.id.clone()).collect();
     let (inventory, old_sidecars) = db
@@ -1487,12 +1463,13 @@ pub async fn prepare_scoped_scan(
             // facts across verified moves, never across an in-place edit
             // (metadata between the two hash windows may have changed).
             let verified = old.filter(|f| {
+                let renamed = f.library_id != cfg.id || f.rel_path != seen.path;
+                let edited = scan.stable_inodes
+                    && identity(f.revision) == identity(seen.revision)
+                    && f.revision.mtime_ns != seen.revision.mtime_ns;
                 f.os_hash.is_some()
                     && same_hash(f, seen)
-                    && (seen.report.is_none()
-                        || scan.remounted
-                        || f.library_id != cfg.id
-                        || f.rel_path != seen.path)
+                    && (seen.report.is_none() || scan.remounted || (renamed && !edited))
             });
             let mut file = LocalFile {
                 certification: parsed.certification.clone(),
@@ -1830,7 +1807,7 @@ pub async fn prepare_scoped_scan(
                 .map(|root| (cfg.clone(), root, scan.library.clone()))
         })
         .collect();
-    let failed = tokio::task::spawn_blocking(move || {
+    let mut failed = tokio::task::spawn_blocking(move || {
         checks
             .into_iter()
             .filter_map(|(cfg, root, mut library)| {
@@ -1889,7 +1866,14 @@ pub async fn prepare_scoped_scan(
         // preserving unscanned libraries' caches untouched.
         let mut updated_issues = HashMap::new();
         let mut statuses = HashMap::new();
-        for lib in &failed {
+        for lib in &mut failed {
+            // The inventory still belongs to the last committed mount. A
+            // failed check cannot authorize this mount on the next scan.
+            let prior = saved
+                .get(&lib.library_id)
+                .filter(|old| old.root_path == lib.root_path);
+            lib.root = prior.and_then(|old| old.root);
+            lib.sentinel_stamp = prior.and_then(|old| old.sentinel_stamp.clone());
             updated_issues.insert(
                 lib.library_id.clone(),
                 Some(RootIssue {
