@@ -51,7 +51,8 @@ internal class RouteHoldingOutputProvider(
     private val delegateListener = AudioOutputProvider.Listener {
         if (released || refreshing) return@Listener
         recheckArmed = true
-        reportChanges(gainsOnly = true)
+        // The end of a hold reads the route anyway.
+        if (!isHeld) reportChanges(gainsOnly = true)
     }
     private var lastConfig: FormatConfig? = null
     private var refreshing = false
@@ -101,7 +102,6 @@ internal class RouteHoldingOutputProvider(
         recheckArmed = false
         playback.postDelayed(
             {
-                // The end of a hold reads the route anyway.
                 if (!released && !isHeld) {
                     refreshRoute()
                     reportChanges(gainsOnly = true)

@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -38,6 +39,7 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioOutput
 import androidx.media3.exoplayer.audio.ForwardingAudioOutputProvider
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.Extractor
@@ -48,12 +50,14 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.SeekPoint
 import androidx.media3.extractor.TrackOutput
+import androidx.media3.test.utils.robolectric.ShadowMediaCodecConfig
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -62,7 +66,10 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.AudioDeviceInfoBuilder
 import org.robolectric.shadows.AudioProfileBuilder
+import org.robolectric.shadows.MediaCodecInfoBuilder
 import org.robolectric.shadows.ShadowAudioTrack
+import org.robolectric.shadows.ShadowMediaCodec
+import org.robolectric.shadows.ShadowMediaCodecList
 import org.robolectric.shadows.ShadowSystemClock
 import java.nio.ByteBuffer
 import java.time.Duration
@@ -80,6 +87,10 @@ class DisplayModeSwitchAudioTest {
     private val context: Context = RuntimeEnvironment.getApplication()
     private val audioManager = shadowOf(context.getSystemService(AudioManager::class.java))
     private var current: Harness? = null
+
+    /** No decoders but those a test adds. */
+    @get:Rule
+    val codecs: ShadowMediaCodecConfig = ShadowMediaCodecConfig.withNoDefaultSupportedCodecs()
 
     /** Android 9's `AudioTrack.getMinBufferSize` rejects TrueHD, with or without Velvet. */
     private val lossless = listOf(MimeTypes.AUDIO_TRUEHD, MimeTypes.AUDIO_DTS_HD)
@@ -112,17 +123,20 @@ class DisplayModeSwitchAudioTest {
 
     /** The sticky broadcast that carries the capabilities before API 29. */
     @Suppress("DEPRECATION")
-    private fun broadcastHdmiPlug(encodings: List<Int>) = context.sendStickyBroadcast(
+    private fun broadcastHdmiPlug(encodings: List<Int>, maxChannels: Int = 8) = context.sendStickyBroadcast(
         Intent(AudioManager.ACTION_HDMI_AUDIO_PLUG)
             .putExtra(AudioManager.EXTRA_AUDIO_PLUG_STATE, if (encodings.isEmpty()) 0 else 1)
             .putExtra(AudioManager.EXTRA_ENCODINGS, encodings.toIntArray())
-            .putExtra(AudioManager.EXTRA_MAX_CHANNEL_COUNT, 8),
+            .putExtra(AudioManager.EXTRA_MAX_CHANNEL_COUNT, maxChannels),
     )
 
-    /** Plugs in an output for [encodings], in place of the current one. */
+    /**
+     * Plugs in an output for [encodings], in place of the current one. Like real ones, it takes 7.1 only
+     * as DTS-HD or Dolby. Media3 can't see such limits on API 30.
+     */
     private fun plugHdmi(encodings: List<Int> = ENCODINGS) {
         reviveAudioTracks(encodings)
-        broadcastHdmiPlug(encodings)
+        broadcastHdmiPlug(encodings, maxChannels = if (encodings == listOf(C.ENCODING_DTS)) 6 else 8)
         if (Build.VERSION.SDK_INT >= 29) for (encoding in encodings) {
             ShadowAudioTrack.addDirectPlaybackSupport(
                 AudioFormat.Builder().setEncoding(encoding).setSampleRate(48_000)
@@ -134,8 +148,9 @@ class DisplayModeSwitchAudioTest {
         if (Build.VERSION.SDK_INT >= 33) {
             builder.setProfiles(
                 encodings.map {
+                    val masks = listOf(AudioFormat.CHANNEL_OUT_5POINT1, AudioFormat.CHANNEL_OUT_7POINT1_SURROUND)
                     AudioProfileBuilder.newBuilder().setFormat(it).setSamplingRates(intArrayOf(48_000))
-                        .setChannelMasks(intArrayOf(AudioFormat.CHANNEL_OUT_7POINT1_SURROUND, AudioFormat.CHANNEL_OUT_5POINT1))
+                        .setChannelMasks(masks.take(if (it == C.ENCODING_DTS) 1 else 2).toIntArray())
                         .setChannelIndexMasks(intArrayOf())
                         .setEncapsulationType(android.media.AudioProfile.AUDIO_ENCAPSULATION_TYPE_NONE)
                         .build()
@@ -182,7 +197,12 @@ class DisplayModeSwitchAudioTest {
     private inner class PacedOutputs :
         ForwardingAudioOutputProvider(AudioTrackAudioOutputProvider.Builder(context).build()) {
         override fun getAudioOutput(config: AudioOutputProvider.OutputConfig): AudioOutput {
-            val sampleUs = if (config.encoding == C.ENCODING_DOLBY_TRUEHD) TRUEHD_SAMPLE_US else DTS_HD_SAMPLE_US
+            val sampleUs = when (config.encoding) {
+                C.ENCODING_DOLBY_TRUEHD -> TRUEHD_SAMPLE_US
+                C.ENCODING_DTS, C.ENCODING_DTS_HD -> DTS_HD_SAMPLE_US
+                // Also as PCM: the fake decoder passes samples through, and theirs are sized to match.
+                else -> EAC3_SAMPLE_US
+            }
             val output = super.getAudioOutput(config)
             val doomed = doomedTracks > 0
             var writesLeft = if (doomed) doomedTracks-- % 2 else Int.MAX_VALUE
@@ -580,6 +600,64 @@ class DisplayModeSwitchAudioTest {
         }
     }
 
+    /** Makes an E-AC-3 decoder, whose "PCM" is its input, available to Media3. */
+    private fun addEac3Decoder() {
+        ShadowMediaCodecList.addCodec(
+            MediaCodecInfoBuilder.newBuilder()
+                .setName(EAC3_DECODER)
+                .setCapabilities(
+                    MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
+                        .setMediaFormat(
+                            MediaFormat().apply {
+                                setString(MediaFormat.KEY_MIME, MimeTypes.AUDIO_E_AC3)
+                                setString("max-channel-count", "8")
+                                setString("sample-rate-ranges", "48000")
+                            },
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        ShadowMediaCodec.addDecoder(
+            EAC3_DECODER,
+            ShadowMediaCodec.CodecConfig(20_000, 20_000) { input, output -> output.put(input) },
+        )
+        MediaCodecUtil.clearDecoderInfoCache()
+    }
+
+    @Test
+    fun audioDecodedForLackOfAnOutputReturnsToPassthroughWithIt() {
+        addEac3Decoder()
+        val passthrough = mapOf(
+            MimeTypes.AUDIO_E_AC3 to C.ENCODING_E_AC3,
+            MimeTypes.AUDIO_E_AC3_JOC to C.ENCODING_E_AC3_JOC,
+        )
+        for ((mime, encoding) in passthrough) {
+            // The viewer picked this one over a DTS track.
+            val velvet = velvet(format(mime, channels = 6), format(MimeTypes.AUDIO_DTS, channels = 6))
+            val picked = velvet.player.currentTracks.groups.first().mediaTrackGroup
+            velvet.player.trackSelectionParameters = velvet.player.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(picked, 0)).build()
+            velvet.runUntil("passing through") { velvet.encoding == encoding && velvet.player.isPlaying }
+            velvet.switchDisplayMode()
+            dropHdmi()
+            velvet.runUntil("decoding") { velvet.encoding == C.ENCODING_PCM_16BIT && velvet.player.isPlaying }
+            velvet.assertPlaysOnWithoutEverLosingAudio()
+            val decoding = velvet.audioTracks
+
+            // An output for the other track only: a change to report, but no reason to interrupt this one.
+            plugHdmi(listOf(C.ENCODING_DTS))
+            velvet.runFor(500)
+            assertEquals(decoding, velvet.audioTracks)
+
+            plugHdmi()
+            velvet.runUntil("passing through") { velvet.encoding == encoding && velvet.player.isPlaying }
+            velvet.assertPlaysOnWithoutEverLosingAudio()
+            velvet.runFor(1_000)
+            assertEquals("Restarted once", decoding + 1, velvet.audioTracks)
+        }
+    }
+
     /** An HDR switch by the platform, say, that leaves the `AudioTrack` valid. */
     @Test
     fun capabilitiesFlappingUnderAHealthyTrackDoNotInterruptIt() {
@@ -610,9 +688,12 @@ class DisplayModeSwitchAudioTest {
     private class FakeRoute : AudioOutputProvider {
         var playable = true
         var refreshes = 0
+        var queries = 0
         var onRefresh = {}
+        var listener: AudioOutputProvider.Listener? = null
 
         override fun getFormatSupport(formatConfig: AudioOutputProvider.FormatConfig): AudioOutputProvider.FormatSupport {
+            queries++
             // RouteHoldingOutputProvider's detour through other attributes.
             if (formatConfig.audioAttributes == AudioAttributes.DEFAULT) {
                 refreshes++
@@ -627,7 +708,10 @@ class DisplayModeSwitchAudioTest {
             AudioOutputProvider.OutputConfig.Builder().setEncoding(C.ENCODING_DOLBY_TRUEHD).build()
 
         override fun getAudioOutput(config: AudioOutputProvider.OutputConfig) = throw UnsupportedOperationException()
-        override fun addListener(listener: AudioOutputProvider.Listener) = Unit
+        override fun addListener(listener: AudioOutputProvider.Listener) {
+            this.listener = listener
+        }
+
         override fun removeListener(listener: AudioOutputProvider.Listener) = Unit
         override fun setClock(clock: Clock) = Unit
         override fun release() = Unit
@@ -654,8 +738,10 @@ class DisplayModeSwitchAudioTest {
         advance(3_000)
         route.hold(main)
         route.onAudioTrackLost(main)
+        val queries = fake.queries
+        checkNotNull(fake.listener).onFormatSupportChanged()
         advance(4_900)
-        assertEquals("Nothing reads the route during a hold", 0, fake.refreshes)
+        assertEquals("Nothing reads the route during a hold", queries, fake.queries)
         assertTrue(route.isHeld)
         assertTrue("Still held", isPlayable())
 
@@ -743,9 +829,11 @@ class DisplayModeSwitchAudioTest {
 
         override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
             outputs.zip(formats) { track, format ->
-                val trueHd = format.sampleMimeType == MimeTypes.AUDIO_TRUEHD
-                val sample = if (trueHd) TRUEHD_SAMPLE else DTS_HD_SAMPLE
-                val sampleUs = if (trueHd) TRUEHD_SAMPLE_US else DTS_HD_SAMPLE_US
+                val (sample, sampleUs) = when (format.sampleMimeType) {
+                    MimeTypes.AUDIO_TRUEHD -> TRUEHD_SAMPLE to TRUEHD_SAMPLE_US
+                    MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC -> EAC3_SAMPLE to EAC3_SAMPLE_US
+                    else -> DTS_HD_SAMPLE to DTS_HD_SAMPLE_US
+                }
                 for (timeUs in startTimeUs / sampleUs * sampleUs until DURATION_US step sampleUs) {
                     track.sampleData(ParsableByteArray(sample.copyOf()), sample.size)
                     track.sampleMetadata(timeUs, C.BUFFER_FLAG_KEY_FRAME, sample.size, /* offset = */ 0, null)
@@ -764,10 +852,18 @@ class DisplayModeSwitchAudioTest {
     private companion object {
         const val STEP_MS = 10L
         const val DURATION_US = 60_000_000L
-        val ENCODINGS = listOf(C.ENCODING_DOLBY_TRUEHD, C.ENCODING_DTS_HD, C.ENCODING_DTS)
+        val ENCODINGS = listOf(C.ENCODING_DOLBY_TRUEHD, C.ENCODING_DTS_HD, C.ENCODING_DTS, C.ENCODING_E_AC3, C.ENCODING_E_AC3_JOC)
+        const val EAC3_DECODER = "OMX.test.eac3.decoder"
 
         const val TRUEHD_SAMPLE_US = 640 * 1_000_000L / 48_000
         const val DTS_HD_SAMPLE_US = 512 * 1_000_000L / 48_000
+
+        const val EAC3_SAMPLE_US = 1_536 * 1_000_000L / 48_000
+
+        /** An E-AC-3 header for six blocks, or 1,536 frames, in as many bytes as those take in 5.1 PCM. */
+        val EAC3_SAMPLE = ByteArray(1_536 * 12).apply {
+            byteArrayOf(0x0B, 0x77, 0, 0, 0x30, 0x80.toByte()).copyInto(this)
+        }
 
         /** Media3's 16 chunked access units (640 frames), found by the major sync word. */
         val TRUEHD_SAMPLE = ByteArray(640).apply {

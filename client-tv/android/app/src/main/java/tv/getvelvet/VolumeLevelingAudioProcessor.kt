@@ -610,8 +610,23 @@ internal class VelvetAudioRenderer(
     override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int =
         super.supportsFormat(mediaCodecSelector, sink.playableFormat(format))
 
-    /** Whether the route changed under what this renderer is playing. For the capabilities listener only. */
-    val isOutputStale: Boolean get() = sink.isConfiguredOutputStale
+    /** The playing track's own format, and what [PcmPreferringAudioSink.playableFormat] made of it. */
+    private var trackFormat: Format? = null
+    private var renderedFormat: Format? = null
+
+    /**
+     * Whether the route changed under what this renderer is playing, or can now take the track in a better
+     * form: as more than its DTS core, or as a bitstream instead of decoded. The sink only knows what it
+     * was given, so it can't tell that. Media3 asks neither while the same track stays selected.
+     *
+     * For the capabilities listener only, on the playback thread.
+     */
+    val isOutputStale: Boolean
+        get() {
+            if (sink.isConfiguredOutputStale) return true
+            val playable = sink.playableFormat(trackFormat ?: return false)
+            return playable != renderedFormat || (!sink.isBitstream && sink.supportsFormat(playable))
+        }
 
     override fun onStarted() {
         super.onStarted()
@@ -619,7 +634,15 @@ internal class VelvetAudioRenderer(
     }
 
     override fun onInputFormatChanged(formatHolder: FormatHolder): DecoderReuseEvaluation? {
-        formatHolder.format = formatHolder.format?.let(sink::playableFormat)
+        trackFormat = formatHolder.format
+        renderedFormat = trackFormat?.let(sink::playableFormat)
+        formatHolder.format = renderedFormat
         return super.onInputFormatChanged(formatHolder)
+    }
+
+    override fun onDisabled() {
+        trackFormat = null
+        renderedFormat = null
+        super.onDisabled()
     }
 }
