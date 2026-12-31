@@ -160,19 +160,19 @@ internal class DeferredCuesSeekMap(
     @Volatile
     private var resolved: SeekMap? = initialIndex?.toSeekMap(initialDurationUs)
 
-    @Volatile
-    private var resolvedDurationUs: Long = initialIndex?.durationUs?.takeIf { it > 0L && it != C.TIME_UNSET }
-        ?: initialDurationUs
-
     private val latch = CountDownLatch(if (initialIndex != null) 0 else 1)
 
+    @Synchronized
     fun install(index: MkvSeekIndex) {
-        if (index.size > 0) {
-            resolved = index.toSeekMap(initialDurationUs)
-            if (index.durationUs > 0L && index.durationUs != C.TIME_UNSET) {
-                resolvedDurationUs = index.durationUs
-            }
-        }
+        if (latch.count == 0L) return // A late fetch cannot restore an invalidated index.
+        if (index.size > 0) resolved = index.toSeekMap(initialDurationUs)
+        latch.countDown()
+    }
+
+    /** Media3 can retain the published map across a load retry. */
+    @Synchronized
+    fun invalidate() {
+        resolved = null
         latch.countDown()
     }
 
@@ -184,7 +184,7 @@ internal class DeferredCuesSeekMap(
 
     override fun isSeekable(): Boolean = true
 
-    override fun getDurationUs(): Long = resolvedDurationUs
+    override fun getDurationUs(): Long = resolved?.durationUs ?: initialDurationUs
 
     override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
         resolved?.let { return it.getSeekPoints(timeUs) }

@@ -2601,7 +2601,7 @@ class VelvetPlaybackController(
             override fun createExtractors(): Array<Extractor> = createExtractors(Uri.EMPTY, emptyMap())
 
             override fun createExtractors(uri: Uri, responseHeaders: Map<String, List<String>>): Array<Extractor> {
-                val seekMapFactory = if (hasMergedSubtitles) null else mkvIgnition.captureSeekMapFactory()
+                val seekMapFactory = if (hasMergedSubtitles) null else mkvIgnition.captureSeekMapFactory(uri)
                 if (seekMapFactory != null) {
                     return arrayOf(
                         FastStartMatroskaExtractor(

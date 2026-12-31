@@ -524,8 +524,8 @@ internal class MkvIgnitionController(
     }
 
     /** Capture the item at extractor creation. Cluster 1 can arrive after the next item arms. */
-    fun captureSeekMapFactory(): ((Long, Long) -> DeferredCuesSeekMap)? {
-        val session = activeSession?.takeIf { it.fastStartEnabled } ?: return null
+    fun captureSeekMapFactory(uri: Uri): ((Long, Long) -> DeferredCuesSeekMap)? {
+        val session = activeSession?.takeIf { it.fastStartEnabled && it.url == uri.toString() } ?: return null
         return { durationUs, firstClusterOffset -> createDeferredSeekMap(session, durationUs, firstClusterOffset) }
     }
 
@@ -1133,7 +1133,7 @@ internal class MkvIgnitionDataSource(
             session.fastStartEnabled = false
             session.capsuleInvalidated = true
             session.cachedCapsule = null
-            session.deferredSeekMap?.markUnavailable()
+            session.deferredSeekMap?.invalidate()
             session.deferredSeekMap = null
         }
         session.cancelPreopen()

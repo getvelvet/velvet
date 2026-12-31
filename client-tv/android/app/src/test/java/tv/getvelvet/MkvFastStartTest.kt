@@ -223,6 +223,11 @@ class MkvFastStartTest {
         assertTrue(map.isResolved())
         assertEquals(1_000_000L, map.getSeekPoints(15_000_000L).first.position)
         assertEquals(10_000_000L, map.getSeekPoints(15_000_000L).first.timeUs)
+
+        val pending = DeferredCuesSeekMap(60_000_000L, 4096L)
+        pending.invalidate()
+        pending.install(idx)
+        assertFalse(pending.isResolved())
     }
 
     @Test
@@ -465,7 +470,7 @@ class MkvFastStartTest {
             val controller = MkvIgnitionController(cacheDir)
             val wrapped = controller.wrapFactory(upstreamFactory)
             controller.armSession(url, capsuleKey = "hash1:0", isMkv = true, startPositionMs = 0L, enableFastStart = true)
-            assertNotNull(controller.captureSeekMapFactory())
+            assertNotNull(controller.captureSeekMapFactory(Uri.parse(url)))
 
             // Cold fast-start reads 700 KiB past HEAD_WINDOW_BYTES in ONE single continuous GET!
             val ds = wrapped.createDataSource()

@@ -157,7 +157,7 @@ class MkvIgnitionDataSourceTest {
             var extractors = 0
             fun source() = ProgressiveMediaSource.Factory(factory, ExtractorsFactory {
                 extractors++
-                val createMap = checkNotNull(controller.captureSeekMapFactory())
+                val createMap = checkNotNull(controller.captureSeekMapFactory(Uri.parse(url)))
                 arrayOf(FastStartMatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED) { duration, firstCluster ->
                     createMap(duration, firstCluster).also { map = it }
                 })
@@ -299,10 +299,11 @@ class MkvIgnitionDataSourceTest {
         val url = "https://cdn.example/movie.mkv"
         try {
             controller.armSession(url, null, true, enableFastStart = true)
-            val oldExtractor = checkNotNull(controller.captureSeekMapFactory())
+            assertNull(controller.captureSeekMapFactory(Uri.parse("https://cdn.example/previous.mkv")))
+            val oldExtractor = checkNotNull(controller.captureSeekMapFactory(Uri.parse(url)))
             controller.armSession(url, null, true, enableFastStart = true)
             oldExtractor(10_000_000L, 123L)
-            val current = checkNotNull(controller.captureSeekMapFactory())(20_000_000L, 456L)
+            val current = checkNotNull(controller.captureSeekMapFactory(Uri.parse(url)))(20_000_000L, 456L)
             assertEquals(20_000_000L, current.durationUs)
             assertEquals(456L, current.getSeekPoints(0L).first.position)
         } finally {
@@ -357,18 +358,18 @@ class MkvIgnitionDataSourceTest {
                 point.copy(timeMs = 6001), point.copy(totalLength = -1),
                 point.copy(clusterOffset = 100, totalLength = MkvIgnitionController.HEAD_WINDOW_BYTES))) {
                 assertEquals(6000L, controller.armSession(url, null, true, 6000, enableFastStart = true, brainResume = bad))
-                assertNull(controller.captureSeekMapFactory())
+                assertNull(controller.captureSeekMapFactory(Uri.parse(url)))
             }
             controller.armSession(url, null, false, 6000, enableFastStart = true, brainResume = point)
-            assertNull(controller.captureSeekMapFactory())
+            assertNull(controller.captureSeekMapFactory(Uri.parse(url)))
             controller.armSession(url, null, true, 0, enableFastStart = true, brainResume = point)
-            assertNotNull(controller.captureSeekMapFactory())
+            assertNotNull(controller.captureSeekMapFactory(Uri.parse(url)))
             assertTrue(requests.isEmpty())
             assertEquals(6000L, controller.armSession(url, null, true, 6000, enableFastStart = true, brainResume = point))
             val ds = factory.createDataSource()
             try {
                 assertEquals(bytes.size.toLong(), ds.open(DataSpec(Uri.parse(url))))
-                assertNull(controller.captureSeekMapFactory())
+                assertNull(controller.captureSeekMapFactory(Uri.parse(url)))
                 assertArrayEquals(bytes.copyOf(128), readFully(ds, 128))
             } finally {
                 ds.close()
@@ -652,8 +653,10 @@ class MkvIgnitionDataSourceTest {
                 ))
                 val controller = MkvIgnitionController(cacheDir)
                 controller.armSession(url, key, isMkv = true, enableFastStart = true)
-                val createMap = checkNotNull(controller.captureSeekMapFactory())
-                assertTrue(createMap(60_000_000L, 123L).isResolved())
+                val createMap = checkNotNull(controller.captureSeekMapFactory(Uri.parse(url)))
+                val retained = createMap(55_000_000L, 456L)
+                assertTrue(retained.isResolved())
+                assertEquals(123L, retained.getSeekPoints(10_000_000L).first.position)
                 val ds = controller.wrapFactory(MkvIgnitionController.HttpSources(client)).createDataSource()
                 try {
                     val error = assertThrows(IOException::class.java) {
@@ -661,7 +664,10 @@ class MkvIgnitionDataSourceTest {
                     }
                     assertTrue(error.message.orEmpty().contains("capsule size mismatch"))
                     assertTrue(controller.currentSummary().contains("capsule=invalidated"))
-                    assertNull(controller.captureSeekMapFactory())
+                    assertNull(controller.captureSeekMapFactory(Uri.parse(url)))
+                    assertFalse(retained.isResolved())
+                    assertEquals(456L, retained.getSeekPoints(10_000_000L).first.position)
+                    assertEquals(55_000_000L, retained.durationUs)
                     assertFalse(createMap(60_000_000L, 456L).isResolved())
                 } finally {
                     ds.close()
