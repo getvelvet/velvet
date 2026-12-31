@@ -432,18 +432,33 @@ object DeviceProfiles {
             .maxWithOrNull(compareBy<DisplayResolution> { it.height }.thenBy { it.width })
             ?: fallback
 
+    private const val CODEC_BIT_HEVC = 1
+    private const val CODEC_BIT_AV1 = 2
+    private const val CODEC_BIT_DOLBY_VISION = 4
+    private const val CODEC_BIT_HDR10 = 8
+    private const val CODEC_BIT_HI10P_HW = 16
+    private const val CODEC_BIT_MPEG4_KNOWN = 32
+    private const val CODEC_BIT_MPEG4_SUPPORTED = 64
+
     fun encodeCodecSupport(codecs: CodecSupport): Int =
-        (if (codecs.hevc) 1 else 0) or
-            (if (codecs.av1) 2 else 0) or
-            (if (codecs.dolbyVision) 4 else 0) or
-            (if (codecs.hdr10) 8 else 0) or
-            (if (codecs.hi10pHw) 16 else 0)
+        (if (codecs.hevc) CODEC_BIT_HEVC else 0) or
+            (if (codecs.av1) CODEC_BIT_AV1 else 0) or
+            (if (codecs.dolbyVision) CODEC_BIT_DOLBY_VISION else 0) or
+            (if (codecs.hdr10) CODEC_BIT_HDR10 else 0) or
+            (if (codecs.hi10pHw) CODEC_BIT_HI10P_HW else 0) or
+            (if (codecs.mpeg4 != null) CODEC_BIT_MPEG4_KNOWN else 0) or
+            (if (codecs.mpeg4 == true) CODEC_BIT_MPEG4_SUPPORTED else 0)
 
     fun decodeCodecSupport(mask: Int): CodecSupport = CodecSupport(
-        hevc = (mask and 1) != 0,
-        av1 = (mask and 2) != 0,
-        dolbyVision = (mask and 4) != 0,
-        hdr10 = (mask and 8) != 0,
-        hi10pHw = (mask and 16) != 0,
+        hevc = (mask and CODEC_BIT_HEVC) != 0,
+        av1 = (mask and CODEC_BIT_AV1) != 0,
+        dolbyVision = (mask and CODEC_BIT_DOLBY_VISION) != 0,
+        hdr10 = (mask and CODEC_BIT_HDR10) != 0,
+        hi10pHw = (mask and CODEC_BIT_HI10P_HW) != 0,
+        mpeg4 = if ((mask and CODEC_BIT_MPEG4_KNOWN) != 0) {
+            (mask and CODEC_BIT_MPEG4_SUPPORTED) != 0
+        } else {
+            null
+        },
     )
 }

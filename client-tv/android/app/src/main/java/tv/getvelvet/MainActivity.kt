@@ -1658,7 +1658,17 @@ class MainActivity :
         val fp = Build.FINGERPRINT.orEmpty()
         if (fp.isNotEmpty() && prefs.getString(PREF_CODEC_CACHE_FP, null) == fp) {
             val cachedMask = prefs.getInt(PREF_CODEC_CACHE_MASK, -1)
-            if (cachedMask >= 0) return DeviceProfiles.decodeCodecSupport(cachedMask)
+            if (cachedMask >= 0) {
+                val decoded = DeviceProfiles.decodeCodecSupport(cachedMask)
+                if (decoded.mpeg4 != null) return decoded
+                // Legacy 5-bit mask predates MPEG-4 probing: keep the cached decoder flags,
+                // probe MPEG-4 once, and rewrite the persisted mask so warm boots stay cache-only.
+                val upgraded = decoded.copy(mpeg4 = DeviceProfiles.probeMpeg4Decoder())
+                prefs.edit()
+                    .putInt(PREF_CODEC_CACHE_MASK, DeviceProfiles.encodeCodecSupport(upgraded))
+                    .apply()
+                return upgraded
+            }
         }
         val decoders = runCatching {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filterNot { it.isEncoder }
@@ -1697,6 +1707,7 @@ class MainActivity :
             dolbyVision = "video/dolby-vision" in types,
             hdr10 = false,
             hi10pHw = hi10pHw,
+            mpeg4 = "video/mp4v-es" in types,
         )
         if (fp.isNotEmpty()) {
             prefs.edit()

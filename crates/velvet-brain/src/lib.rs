@@ -6551,13 +6551,11 @@ fn static_lang_code(code: &str) -> Option<&'static str> {
 
 fn is_legacy_release(raw_title: &str, filename: Option<&str>) -> bool {
     let text = format!("{raw_title} {}", filename.unwrap_or_default()).to_ascii_lowercase();
-    let first_line_avi = raw_title
+    let title_line_avi = raw_title
         .lines()
-        .next()
-        .is_some_and(|l| l.trim().to_ascii_lowercase().ends_with(".avi"));
-    filename.is_some_and(|f| f.to_ascii_lowercase().ends_with(".avi"))
-        || first_line_avi
-        || text.contains(".avi\n")
+        .any(|l| l.trim().to_ascii_lowercase().ends_with(".avi"));
+    filename.is_some_and(|f| f.trim().to_ascii_lowercase().ends_with(".avi"))
+        || title_line_avi
         || release_tokens(&text).any(|t| t == "xvid" || t == "divx")
 }
 
@@ -6587,7 +6585,9 @@ pub(crate) fn is_avi_release(raw_title: &str, filename: Option<&str>) -> bool {
     }
 
     let first_line_ext = raw_title.lines().next().and_then(ext);
-    if first_line_ext.as_deref() == Some("avi") || raw_title.to_ascii_lowercase().contains(".avi\n")
+    if raw_title
+        .lines()
+        .any(|l| l.trim().to_ascii_lowercase().ends_with(".avi"))
     {
         return true;
     }
@@ -7976,6 +7976,42 @@ mod tests {
             );
             assert_eq!(c.score, i32::MIN);
         }
+
+        // Trailing whitespace in a `.avi ` filename stays classified consistently as legacy AVI:
+        // vetoed on non-AVI profiles and demoted below modern prints on AVI-capable Android TV.
+        let mut spaced_avi = v2_candidate("spaced-avi", "Show.S01E03", 'g', 350_000_000);
+        spaced_avi.filename = Some("Show.S01E03.avi ".into());
+        let mut modern_mkv = v2_candidate(
+            "modern-mkv",
+            "Show.S01E03.720p.WEB-DL.H264.AAC.mkv",
+            'h',
+            1_200_000_000,
+        );
+        modern_mkv.filename = Some("Show.S01E03.720p.WEB-DL.H264.AAC.mkv".into());
+        let spaced_webos = brain
+            .rank_with_goose_v2(
+                vec![spaced_avi.clone()],
+                &request,
+                &webos,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        assert_eq!(spaced_webos[0].veto, velvet_ranker::VETO_LEGACY_CONTAINER);
+        let spaced_android = brain
+            .rank_with_goose_v2(
+                vec![spaced_avi, modern_mkv],
+                &request,
+                &android,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        assert_eq!(spaced_android[0].id, "modern-mkv");
+        assert_eq!(spaced_android[1].id, "spaced-avi");
+        assert_eq!(spaced_android[1].veto, 0);
 
         let _ = std::fs::remove_dir_all(dir);
     }

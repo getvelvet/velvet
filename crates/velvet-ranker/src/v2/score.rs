@@ -316,7 +316,7 @@ pub(super) fn fields(
     let confirmed_non_avi = truth
         .is_some_and(|t| !matches!(t.container, TruthContainer::Avi | TruthContainer::Unknown));
     let is_avi = truth_avi || (!confirmed_non_avi && s.avi_container);
-    let is_legacy = s.legacy_container || truth_avi;
+    let is_legacy = s.legacy_container || is_avi;
     if let Some(t) = truth {
         why |= 1;
         pic.apply(t);

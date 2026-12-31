@@ -1653,14 +1653,16 @@ fn local_disk_keeps_the_device_link_cap_and_hardware_vetoes() {
         &local,
     );
     assert_eq!(prepared_score.veto & VETO_OVER_LINK, VETO_OVER_LINK);
-    assert_eq!(
-        ScoreResult {
-            key: (1 << 35) - 1,
-            ..Default::default()
-        }
-        .compat_score(),
-        1 << 30
-    );
+    // Realistic 36-bit maximum (bits 35..30 set, curation = 2 at bits 29..28, all lower bits set)
+    // stays strictly positive in i32 without overflowing i32::MAX.
+    let max_36bit_key = (0x3Fu64 << 30) | (2u64 << 28) | ((1u64 << 28) - 1);
+    let max_compat = ScoreResult {
+        key: max_36bit_key,
+        ..Default::default()
+    }
+    .compat_score();
+    assert_eq!(max_compat, 1 + (max_36bit_key >> 5) as i32);
+    assert!(max_compat > 0);
 
     let truth = ContainerTruth {
         height: 720,
@@ -2344,6 +2346,41 @@ fn avi_veto_is_capability_driven_and_never_outranks_modern_containers() {
         assert!(scored.compat_score() > 0, "android ({kind})");
         assert_eq!(veto_line(scored.veto), None, "android ({kind})");
     }
+
+    // Even if `avi_container` is set without `legacy_container`, `is_legacy` still applies:
+    // non-AVI profiles veto it and AVI-capable profiles demote it below modern containers.
+    let avi_only_hint = CandidateSignals {
+        legacy_container: false,
+        avi_container: true,
+        ..plain()
+    };
+    assert_eq!(
+        score(
+            "Film.2005.1080p.WEB-DL.AC3",
+            &DeviceCaps::from(&non_avi_tv),
+            &room,
+            &avi_only_hint
+        )
+        .veto,
+        VETO_LEGACY_CONTAINER
+    );
+    let avi_only_android = score(
+        "Film.2005.1080p.WEB-DL.AC3",
+        &android_caps,
+        &room,
+        &avi_only_hint,
+    );
+    let modern_720 = score(
+        "Film.2005.720p.WEBRip.x264.AAC",
+        &android_caps,
+        &room,
+        &plain(),
+    );
+    assert_eq!(avi_only_android.veto, 0);
+    assert!(
+        modern_720.key > avi_only_android.key,
+        "avi_container hint alone must still demote below modern containers"
+    );
 
     // Non-AVI legacy hints (e.g. `.divx` or `XviD.mkv`) and conflicting verified non-AVI
     // containers remain vetoed even when the TV advertises `"avi"`.

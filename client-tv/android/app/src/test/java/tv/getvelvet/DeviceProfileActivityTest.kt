@@ -154,6 +154,88 @@ class DeviceProfileActivityTest {
     }
 
     @Test
+    fun warmCodecCacheServesMpeg4WithoutReEnumeratingMediaCodecList() {
+        ShadowMediaCodecList.reset()
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        val warmMask = DeviceProfiles.encodeCodecSupport(
+            CodecSupport(hevc = true, av1 = false, dolbyVision = false, hdr10 = false, mpeg4 = true),
+        )
+        prefs.edit()
+            .putString("codec_cache_fingerprint", Build.FINGERPRINT)
+            .putInt("codec_cache_mask", warmMask)
+            .commit()
+
+        // ShadowMediaCodecList has no video/mp4v-es codec, so advertising "avi" proves the
+        // warm cache satisfied both probeDecoderSupport() and DeviceProfiles.resolve().
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        try {
+            val profile = controller.get().currentProfile
+            assertTrue(profile.supportsHevc)
+            assertEquals(listOf("mkv", "mp4", "hls_fmp4", "webm", "avi"), profile.containers)
+            assertEquals(warmMask, prefs.getInt("codec_cache_mask", -1))
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun legacyCodecCacheWithoutMpeg4BitReprobesOnceAndRewritesMask() {
+        ShadowMediaCodecList.reset()
+        ShadowMediaCodecList.addCodec(
+            MediaCodecInfoBuilder.newBuilder()
+                .setName("c2.android.mpeg4.decoder")
+                .setCapabilities(
+                    MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
+                        .setMediaFormat(
+                            MediaFormat().apply {
+                                setString(MediaFormat.KEY_MIME, "video/mp4v-es")
+                                setString("size-range", "64x64-1920x1080")
+                            },
+                        )
+                        .setColorFormats(intArrayOf(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible))
+                        .setProfileLevels(emptyArray())
+                        .build(),
+                )
+                .build(),
+        )
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        // Legacy 5-bit mask (hevc=true, no MPEG4_KNOWN bit).
+        prefs.edit()
+            .putString("codec_cache_fingerprint", Build.FINGERPRINT)
+            .putInt("codec_cache_mask", 1)
+            .commit()
+        try {
+            val first = Robolectric.buildActivity(MainActivity::class.java).create()
+            try {
+                val profile = first.get().currentProfile
+                assertTrue("legacy cached hevc bit must be preserved", profile.supportsHevc)
+                assertEquals(listOf("mkv", "mp4", "hls_fmp4", "webm", "avi"), profile.containers)
+                val rewritten = DeviceProfiles.decodeCodecSupport(prefs.getInt("codec_cache_mask", -1))
+                assertEquals(true, rewritten.mpeg4)
+                assertTrue(rewritten.hevc)
+            } finally {
+                first.destroy()
+            }
+
+            // Clearing ShadowMediaCodecList proves the next boot reads mpeg4=true from the rewritten cache.
+            ShadowMediaCodecList.reset()
+            val second = Robolectric.buildActivity(MainActivity::class.java).create()
+            try {
+                assertEquals(
+                    listOf("mkv", "mp4", "hls_fmp4", "webm", "avi"),
+                    second.get().currentProfile.containers,
+                )
+            } finally {
+                second.destroy()
+            }
+        } finally {
+            ShadowMediaCodecList.reset()
+        }
+    }
+
+    @Test
     fun startupProbesHdr10LiveEvenWhenCodecCacheMatchesBuildFingerprint() {
         val app = RuntimeEnvironment.getApplication()
         val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)

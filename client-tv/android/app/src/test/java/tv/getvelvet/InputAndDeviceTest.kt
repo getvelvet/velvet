@@ -147,6 +147,15 @@ class DeviceProfilesTest {
 
         val withoutContainers = presets.first().copy(containers = emptyList()).toJson()
         assertFalse(withoutContainers.has("containers"))
+
+        // CodecSupport bitmask round-trips unknown (legacy), false, and true MPEG-4 states.
+        for (mpeg4 in listOf(null, false, true)) {
+            val sample = CodecSupport(
+                hevc = true, av1 = false, dolbyVision = true, hdr10 = false, hi10pHw = true, mpeg4 = mpeg4,
+            )
+            assertEquals(sample, DeviceProfiles.decodeCodecSupport(DeviceProfiles.encodeCodecSupport(sample)))
+        }
+        assertNull(DeviceProfiles.decodeCodecSupport(1).mpeg4)
     }
 
     @Test
