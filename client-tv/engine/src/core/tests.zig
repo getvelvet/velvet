@@ -821,6 +821,57 @@ test "on-screen search keyboard edits the query, emits search, and hands focus t
     try std.testing.expect(app.drawerOpen());
 }
 
+test "card minutes prefer the playing episode or movie over catalog runtime" {
+    var item = types.MediaItem{
+        .id = @constCast("series:1"),
+        .kind = .series,
+        .title = @constCast("Series"),
+        .overview = @constCast(""),
+        .progress = .{ .position_secs = 30, .duration_secs = 1380, .percent = 2.2 },
+    };
+    try std.testing.expect(!item.hasResume()); // The card can show time before resume is offered.
+    try std.testing.expectEqual(@as(?u16, 23), item.remainingMins());
+
+    item.runtime_mins = 90;
+    item.progress = .{ .position_secs = 299, .duration_secs = 1380, .percent = 22 };
+    try std.testing.expectEqual(@as(?u16, 19), item.remainingMins());
+    item.kind = .movie;
+    try std.testing.expectEqual(@as(?u16, 19), item.remainingMins());
+    var ep = types.EpisodeItem{ .title = item.title, .overview = item.overview, .progress = item.progress };
+    try std.testing.expectEqual(@as(?u16, 19), ep.remainingMins());
+    ep.progress.?.duration_secs = null;
+    try std.testing.expectEqual(@as(?u16, null), ep.remainingMins());
+
+    item.progress.?.watched = true;
+    try std.testing.expectEqual(@as(?u16, 90), item.remainingMins());
+    item.progress = .{ .position_secs = 1355, .duration_secs = 1380, .percent = 98 };
+    try std.testing.expectEqual(@as(?u16, 90), item.remainingMins());
+    item.progress = .{ .percent = 22 };
+    try std.testing.expectEqual(@as(?u16, 70), item.remainingMins()); // Nearest minute, as before.
+}
+
+test "card minutes omit unknown times and bound malformed progress" {
+    var item = types.MediaItem{ .id = @constCast("movie:1"), .title = @constCast("Movie"), .overview = @constCast("") };
+    try std.testing.expectEqual(@as(?u16, null), item.remainingMins());
+    item.progress = .{ .position_secs = 60, .percent = 50 };
+    try std.testing.expectEqual(@as(?u16, null), item.remainingMins());
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -1, 60 }) |invalid| {
+        item.progress = .{ .position_secs = 60, .duration_secs = invalid, .percent = 50 };
+        try std.testing.expectEqual(@as(?u16, null), item.remainingMins());
+        item.progress = .{ .position_secs = invalid, .duration_secs = 60, .percent = 50 };
+        try std.testing.expectEqual(@as(?u16, null), item.remainingMins());
+    }
+    item.progress = .{ .position_secs = 60, .duration_secs = 1e308, .percent = 0 };
+    try std.testing.expectEqual(@as(?u16, 65535), item.remainingMins());
+    item.runtime_mins = 100;
+    item.progress = .{ .duration_secs = std.math.inf(f64), .position_secs = 60, .percent = 25 };
+    try std.testing.expectEqual(@as(?u16, 75), item.remainingMins());
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), 1e38 }) |invalid| {
+        item.progress = .{ .percent = invalid };
+        try std.testing.expectEqual(@as(?u16, 100), item.remainingMins());
+    }
+}
+
 test "feed, discovery and series JSON parsing" {
     const alloc = std.testing.allocator;
     const fj = try feedJson(alloc, "popular_tv", 3, true, 1, 2, "series");

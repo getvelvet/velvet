@@ -86,6 +86,23 @@ pub const WatchProgress = struct {
     }
 };
 
+/// A series card's catalog runtime need not describe the episode being resumed.
+fn cardRemainingMins(runtime_mins: ?u16, progress: ?WatchProgress) ?u16 {
+    const total = if (runtime_mins == 0) null else runtime_mins;
+    const p = progress orelse return total;
+    // Cards can already show progress before the 30-second resume threshold.
+    const by_percent = !p.watched and p.percent > 1.0 and p.percent < 98.0;
+    if (!by_percent and !p.isResumable()) return total;
+    if (p.duration_secs) |d| {
+        if (d > p.position_secs and p.position_secs > 0.0) {
+            if (floatToIntClamped(u16, @ceil((d - p.position_secs) / 60.0))) |mins| return @max(1, mins);
+        }
+    }
+    if (!by_percent) return total;
+    const rem = @as(f32, @floatFromInt(total orelse return null)) * (1.0 - p.percent / 100.0);
+    return @max(1, @as(u16, @intFromFloat(rem + 0.5)));
+}
+
 pub fn episodeTag(buf: []u8, season: u16, episode: u16) []const u8 {
     return if (season == 0)
         std.fmt.bufPrint(buf, "Special · E{d}", .{episode}) catch ""
@@ -421,15 +438,8 @@ pub const MediaItem = struct {
         return false;
     }
 
-    pub fn remainingMins(self: *const MediaItem) u16 {
-        const total = self.runtime_mins orelse 118;
-        if (self.progress) |p| {
-            if (!p.watched and p.percent > 1.0 and p.percent < 98.0) {
-                const rem = @as(f32, @floatFromInt(total)) * (1.0 - p.percent / 100.0);
-                return @max(1, @as(u16, @intFromFloat(rem + 0.5)));
-            }
-        }
-        return total;
+    pub fn remainingMins(self: *const MediaItem) ?u16 {
+        return cardRemainingMins(self.runtime_mins, self.progress);
     }
 
     pub fn hasTrailer(self: *const MediaItem) bool {
@@ -1344,15 +1354,8 @@ pub const EpisodeItem = struct {
         return false;
     }
 
-    pub fn remainingMins(self: *const EpisodeItem) u16 {
-        const total = self.runtime_mins orelse 24;
-        if (self.progress) |p| {
-            if (!p.watched and p.percent > 1.0 and p.percent < 98.0) {
-                const rem = @as(f32, @floatFromInt(total)) * (1.0 - p.percent / 100.0);
-                return @max(1, @as(u16, @intFromFloat(rem + 0.5)));
-            }
-        }
-        return total;
+    pub fn remainingMins(self: *const EpisodeItem) ?u16 {
+        return cardRemainingMins(self.runtime_mins, self.progress);
     }
 };
 
