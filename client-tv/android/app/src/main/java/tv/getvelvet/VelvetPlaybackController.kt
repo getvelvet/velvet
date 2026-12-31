@@ -563,7 +563,12 @@ class VelvetPlaybackController(
                 subtitles.setTrackIsForced(active.forced)
             }
             logTracksLoaded(tracks, catalog)
-            if (tracksLoaded && !videoUnsupportedReportedForItem && hasOnlyUnsupportedVideoTracks(tracks)) {
+            if (tracksLoaded && !videoUnsupportedReportedForItem &&
+                hasOnlyUnsupportedVideoTracks(
+                    tracks,
+                    isAvi = isAvi(currentMediaMimeType, session?.releaseFilename, currentMediaUrl),
+                )
+            ) {
                 videoUnsupportedReportedForItem = true
                 handleUnsupportedVideoTrack()
                 return
@@ -3008,15 +3013,23 @@ class VelvetPlaybackController(
          * True when the media carries at least one video group, no video track is selected, and
          * every track in every video group is unsupported by the active video renderer (e.g. a
          * DV Profile 5 stream when Dolby Vision decoding is disabled).
+         *
+         * Media3 leaves out AVI video whose FourCC it doesn't know (e.g. `DIV3`), so an AVI with audio
+         * and no video group counts as well.
          */
-        fun hasOnlyUnsupportedVideoTracks(tracks: Tracks): Boolean {
+        fun hasOnlyUnsupportedVideoTracks(tracks: Tracks, isAvi: Boolean = false): Boolean {
             val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO && it.length > 0 }
-            if (videoGroups.isEmpty()) return false
+            if (videoGroups.isEmpty()) return isAvi && tracks.containsType(C.TRACK_TYPE_AUDIO)
             if (videoGroups.any { it.isSelected }) return false
             return videoGroups.all { group ->
                 (0 until group.length).all { idx -> !group.isTrackSupported(idx, /* allowExceedsCapabilities = */ true) }
             }
         }
+
+        fun isAvi(mimeType: String?, filename: String?, url: String?): Boolean =
+            mimeType == MimeTypes.VIDEO_AVI ||
+                listOf(filename?.trim(), url?.substringBefore('?')?.substringBefore('#'))
+                    .any { it?.endsWith(".avi", ignoreCase = true) == true }
 
         /** A full (non-forced) Brain subtitle file: its sidecar URL asks for `?companion=auto`. */
         fun sidecarUrlFollowsOverlay(ext: TrackCatalog.ExternalTrack): Boolean =

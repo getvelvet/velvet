@@ -391,6 +391,23 @@ class DolbyVisionFallbackTest {
             ),
         )
         assertFalse(VelvetPlaybackController.hasOnlyUnsupportedVideoTracks(audioOnly))
+
+        // Media3 drops AVI video with an unknown FourCC, leaving sound over a black screen.
+        assertTrue(VelvetPlaybackController.hasOnlyUnsupportedVideoTracks(audioOnly, isAvi = true))
+        assertTrue(VelvetPlaybackController.hasOnlyUnsupportedVideoTracks(unsupportedVideoOnly, isAvi = true))
+        assertFalse(VelvetPlaybackController.hasOnlyUnsupportedVideoTracks(selectedVideo, isAvi = true))
+        assertFalse(VelvetPlaybackController.hasOnlyUnsupportedVideoTracks(Tracks.EMPTY, isAvi = true))
+    }
+
+    @Test
+    fun aviIsRecognizedByMimeTypeReleaseNameOrUrl() {
+        fun isAvi(mime: String? = null, filename: String? = null, url: String? = null) =
+            VelvetPlaybackController.isAvi(mime, filename, url)
+        assertTrue(isAvi(mime = MimeTypes.VIDEO_AVI))
+        assertTrue(isAvi(filename = "Movie.1999.DVDRip.AVI", url = "https://cdn.example/opaque"))
+        assertTrue(isAvi(url = "http://brain/movie.avi?token=x.mkv"))
+        assertFalse(isAvi(filename = "Movie.avi.mkv", url = "https://cdn.example/a?name=b.avi"))
+        assertFalse(isAvi())
     }
 
     // ---- Per-item policy snapshot ---------------------------------------------------------
