@@ -207,6 +207,18 @@ pub(crate) struct ByteTruthCache {
 }
 
 impl ByteTruthCache {
+    /// Play may reuse a revision-matched index but must never wait for a remote probe.
+    pub(crate) fn cached_cues(&self, source: &AdapterSource) -> Option<Arc<cues::CueIndex>> {
+        let state = self.state.lock().unwrap();
+        let truth = &state.entries.get(&Key::from(source))?.truth;
+        if truth.facts.container != Container::Mkv
+            || truth.facts.size_bytes != Some(source.size_bytes)
+        {
+            return None;
+        }
+        truth.cues.clone()
+    }
+
     pub(crate) fn purge_adapter(&self, id: &str) {
         self.state
             .lock()

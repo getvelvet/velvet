@@ -110,7 +110,7 @@ const ID_ATTACHED_FILE: u32 = 0x61A7;
 const ID_FILE_NAME: u32 = 0x466E;
 const ID_FILE_MIME_TYPE: u32 = 0x4660;
 const ID_CUES: u32 = 0x1C53_BB6B;
-const ID_CLUSTER: u32 = 0x1F43_B675;
+pub(crate) const ID_CLUSTER: u32 = 0x1F43_B675;
 const ID_VOID: u32 = 0xEC;
 const ID_CRC32: u32 = 0xBF;
 

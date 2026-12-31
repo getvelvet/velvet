@@ -1146,6 +1146,69 @@ fn private_headers(response: &reqwest::Response) {
 }
 
 #[tokio::test]
+async fn mkv_resume_play_returns_a_validated_absolute_cluster_only_on_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    let (bytes, offset) = mkv::cues::resume_fixture();
+    fs::write(cfg.path.join("Movie.mkv"), &bytes).unwrap();
+    let mut broken = bytes;
+    broken[offset] = 0;
+    fs::write(cfg.path.join("Broken.mkv"), broken).unwrap();
+    fs::write(cfg.path.join("Missing.mkv"), mkv::local_fixture(false)).unwrap();
+    fs::write(cfg.path.join("Other.mp4"), mp4::local_fixture()).unwrap();
+    let brain = state(&dir, cfg, false).await;
+    let files = brain.db.local_inventory().await.unwrap();
+    let (base, server) = serve(brain).await;
+    let client = reqwest::Client::new();
+    let play = |name: &str, mut body: Value| {
+        let file = files.iter().find(|f| f.rel_path == name).unwrap();
+        body["info_hash"] = json!(file.uid);
+        client
+            .post(format!("{base}/api/v1/streams/play"))
+            .json(&body)
+            .send()
+    };
+    for ms in [64_000, 65_500, i64::MAX] {
+        let reply: Value = play("Movie.mkv", json!({"start_position_ms":ms}))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            reply["mkv_resume"],
+            json!({"time_ms":64_000, "cluster_offset":offset})
+        );
+    }
+    for (name, body) in [
+        ("Movie.mkv", json!({"start_secs":65})),
+        ("Movie.mkv", json!({"start_position_ms":0})),
+        (
+            "Movie.mkv",
+            json!({"start_position_ms":65000, "resume_byte_offset":99}),
+        ),
+        ("Broken.mkv", json!({"start_position_ms":65000})),
+        ("Missing.mkv", json!({"start_position_ms":65000})),
+        ("Other.mp4", json!({"start_position_ms":65000})),
+    ] {
+        let reply: Value = play(name, body)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(reply.get("mkv_resume").is_none(), "{name}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn local_only_resolve_play_watch_and_sidecars_share_pinned_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&dir);

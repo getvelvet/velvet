@@ -133,6 +133,9 @@ class VelvetPlaybackController(
         // Outside the data-class constructor so credentials never enter diagnostics.
         internal var supplierHeaders: okhttp3.Headers? = null
 
+        // A new play or recovery URL needs its own hint. Session.copy must not inherit it.
+        internal var mkvResume: StreamPayloads.MkvResume? = null
+
         /** Captured before handing this item to Media3, including seamless Play Next. */
         internal var viewer: ViewerScope? = null
 
@@ -815,6 +818,7 @@ class VelvetPlaybackController(
             isMkv = inferredMime == MimeTypes.VIDEO_MATROSKA,
             startPositionMs = requestedStartMs,
             enableFastStart = true,
+            brainResume = next.mkvResume,
         )
         prepare(url, mimeType = inferredMime, effectiveStartMs, muted = false)
         listener.onPlaybackChanged()
@@ -916,6 +920,7 @@ class VelvetPlaybackController(
             isMkv = inferredMime == MimeTypes.VIDEO_MATROSKA,
             startPositionMs = requestedStartMs,
             enableFastStart = true,
+            brainResume = next.mkvResume,
         )
         prepare(url, mimeType = inferredMime, effectiveStartMs, muted = false)
         if (keepAudio && keepAudioSig != null) {

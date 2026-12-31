@@ -3,6 +3,18 @@
 package tv.getvelvet
 
 import android.net.Uri
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.text.SubtitleParser
+import androidx.media3.test.utils.FakeClock
+import androidx.media3.test.utils.FakeVideoRenderer
+import androidx.media3.test.utils.robolectric.TestPlayerRunHelper
+import org.robolectric.RuntimeEnvironment
 import androidx.media3.common.C
 import androidx.media3.common.MimeTypes
 import androidx.media3.datasource.DataSpec
@@ -17,6 +29,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -27,6 +40,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -86,6 +100,112 @@ class MkvIgnitionDataSourceTest {
             got += n
         }
         return out.copyOf(got)
+    }
+
+    @Test
+    fun coldResumeUsesTheTargetRangeAndTheOriginalHeaderWithRealMedia3() {
+        // Two VP9 Clusters separated by a large Void. The target near EOF must
+        // not be mistaken for a Cues probe.
+        fun bytes(vararg values: Int) = ByteArray(values.size) { values[it].toByte() }
+        fun element(id: Int, data: ByteArray): ByteArray {
+            val tag = ByteBuffer.allocate(4).putInt(id).array()
+            return tag.copyOfRange(tag.indexOfFirst { it != 0.toByte() }, 4) +
+                bytes(0x10, data.size shr 16, data.size shr 8, data.size) + data
+        }
+        fun cluster(ms: Int) = element(0x1f43b675,
+            element(0xe7, bytes(ms shr 8, ms)) + element(0xa3, bytes(0x81, 0, 0, 0x80, 42)))
+        val ebml = element(0x1a45dfa3, element(0x4282, "matroska".toByteArray()))
+        val info = element(0x1549a966, element(0x4489, ByteBuffer.allocate(8).putDouble(61000.0).array()))
+        val track = element(0xd7, bytes(1)) + element(0x83, bytes(1)) + element(0x86, "V_VP9".toByteArray()) +
+            element(0xe0, element(0xb0, bytes(64)) + element(0xba, bytes(64)))
+        val tracks = element(0x1654ae6b, element(0xae, track))
+        fun uint(value: Int) = ByteBuffer.allocate(4).putInt(value).array()
+        fun seekHead(position: Int) = element(0x114d9b74, element(0x4dbb,
+            element(0x53ab, uint(0x1c53bb6b)) + element(0x53ac, uint(position))))
+        fun cue(ms: Int, position: Int) = element(0xbb, element(0xb3, uint(ms)) +
+            element(0xb7, element(0xf7, bytes(1)) + element(0xf1, uint(position))))
+        val first = seekHead(0).size + info.size + tracks.size
+        val video = cluster(0) + element(0xec, ByteArray(2_000_000))
+        val target = cluster(60000)
+        val cues = element(0x1c53bb6b, cue(0, first) + cue(60000, first + video.size))
+        val header = seekHead(first + video.size + target.size) + info + tracks
+        val file = ebml + element(0x18538067, header + video + target + cues)
+        val cuesOffset = file.size.toLong() - cues.size
+        val offset = cuesOffset - target.size
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val server = rangeServer(file, requests)
+        val controller = MkvIgnitionController(tempFolder.newFolder())
+        val url = server.url("/api/v1/streams/lan/movie.mkv").toString()
+        val clock = FakeClock(true)
+        val renderers = RenderersFactory { handler, video, _, _, _ ->
+            arrayOf(FakeVideoRenderer(clock.createHandler(handler.looper, null), video))
+        }
+        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(), renderers).setClock(clock).build()
+        try {
+            val start = controller.armSession(url, null, true, 60500, enableFastStart = true,
+                brainResume = StreamPayloads.MkvResume(60000, offset, file.size.toLong()))
+            assertEquals(60500L, start)
+            val factory = controller.wrapFactory(OkHttpDataSource.Factory(OkHttpClient()))
+            lateinit var map: DeferredCuesSeekMap
+            val source = ProgressiveMediaSource.Factory(factory, ExtractorsFactory {
+                check(controller.shouldUseFastStart())
+                arrayOf(FastStartMatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED) { duration, firstCluster ->
+                    controller.createDeferredSeekMap(duration, firstCluster).also { map = it }
+                })
+            }).setContinueLoadingCheckIntervalBytes(128 * 1024).createMediaSource(MediaItem.fromUri(url))
+            player.setSeekParameters(SeekParameters.PREVIOUS_SYNC)
+            player.setMediaSource(source, start)
+            player.prepare()
+            TestPlayerRunHelper.runUntilPlaybackState(player, Player.STATE_READY)
+            assertEquals(start, player.currentPosition)
+            assertTrue(controller.currentSummary(), controller.currentSummary().contains("preopen=1"))
+            assertEquals(listOf("bytes=$offset-", "bytes=0-524287"), requests.map { it.getHeader("Range") })
+            assertFalse(map.isResolved())
+            controller.onFirstFrameRendered()
+            // A later scrub must use the complete table, never the single launch point.
+            assertEquals(offset - video.size, map.getSeekPoints(10_000_000L).first.position)
+            assertTrue(map.isResolved())
+            assertEquals("bytes=$cuesOffset-${file.lastIndex}", requests.last().getHeader("Range"))
+        } finally {
+            player.release()
+            controller.release()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun missingInvalidAndStaleBrainResumePointsKeepStockCuesSeeking() {
+        val bytes = syntheticFile(800_000)
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val server = rangeServer(bytes, requests)
+        val url = server.url("/movie.mkv").toString()
+        val controller = MkvIgnitionController(tempFolder.newFolder())
+        val factory = controller.wrapFactory(OkHttpDataSource.Factory(OkHttpClient()))
+        val point = StreamPayloads.MkvResume(5000, 700_000, bytes.size.toLong())
+        try {
+            for (bad in listOf(null, point.copy(clusterOffset = 0), point.copy(clusterOffset = bytes.size.toLong()),
+                point.copy(timeMs = 6001), point.copy(totalLength = -1))) {
+                assertEquals(6000L, controller.armSession(url, null, true, 6000, enableFastStart = true, brainResume = bad))
+                assertFalse(controller.shouldUseFastStart())
+            }
+            controller.armSession(url, null, false, 6000, enableFastStart = true, brainResume = point)
+            assertFalse(controller.shouldUseFastStart())
+            controller.armSession(url, null, true, 0, enableFastStart = true, brainResume = point)
+            assertTrue(controller.shouldUseFastStart())
+            assertTrue(requests.isEmpty())
+            assertEquals(6000L, controller.armSession(url, null, true, 6000, enableFastStart = true, brainResume = point))
+            val ds = factory.createDataSource()
+            try {
+                assertEquals(bytes.size.toLong(), ds.open(DataSpec(Uri.parse(url))))
+                assertFalse(controller.shouldUseFastStart())
+                assertArrayEquals(bytes.copyOf(128), readFully(ds, 128))
+            } finally {
+                ds.close()
+            }
+        } finally {
+            controller.release()
+            server.shutdown()
+        }
     }
 
     @Test

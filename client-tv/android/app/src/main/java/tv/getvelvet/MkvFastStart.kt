@@ -153,6 +153,8 @@ internal class DeferredCuesSeekMap(
     private val initialDurationUs: Long,
     private val firstClusterOffset: Long,
     initialIndex: MkvSeekIndex? = null,
+    private val resumePoint: SeekPoint? = null,
+    private val resumeTargetUs: Long = 0L,
 ) : SeekMap {
     @Volatile
     private var resolved: SeekMap? = initialIndex?.toSeekMap(initialDurationUs)
@@ -185,6 +187,11 @@ internal class DeferredCuesSeekMap(
 
     override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
         resolved?.let { return it.getSeekPoints(timeUs) }
+        // Both the requested time and Media3's PREVIOUS_SYNC adjustment use the launch
+        // keyframe. Other seeks still wait for the full index, which supersedes this hint.
+        if (resumePoint != null && (timeUs == resumeTargetUs || timeUs == resumePoint.timeUs)) {
+            return SeekMap.SeekPoints(resumePoint)
+        }
         if (timeUs <= 0L) {
             return SeekMap.SeekPoints(SeekPoint(0L, firstClusterOffset.coerceAtLeast(0L)))
         }

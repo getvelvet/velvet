@@ -1578,6 +1578,24 @@ data class MarkWatchedReply(val ok: Boolean, val watched: Boolean, val updated: 
 }
 
 object StreamPayloads {
+    /** One video seek point scoped to this play, never a complete index for the disk cache. */
+    internal data class MkvResume(val timeMs: Long, val clusterOffset: Long, val totalLength: Long)
+
+    internal fun mkvResume(response: JSONObject?): MkvResume? {
+        val point = response?.optJSONObject("mkv_resume") ?: return null
+        // Avoid optLong's coercion of malformed strings and fractional JSON numbers.
+        fun integer(value: Any?): Long? = when (value) {
+            is Int -> value.toLong()
+            is Long -> value
+            else -> null
+        }
+        return MkvResume(
+            integer(point.opt("time_ms")) ?: return null,
+            integer(point.opt("cluster_offset")) ?: return null,
+            integer(response.opt("size_bytes")) ?: return null,
+        )
+    }
+
     private const val PLACEHOLDER = "velvet-stream:"
 
     private const val MAX_ENGINE_CANDIDATES = 36
@@ -1737,6 +1755,9 @@ object StreamPayloads {
         }
         if (startSecs != null && startSecs.isFinite() && startSecs >= 0.0) {
             body.put("start_secs", startSecs)
+            // Older Brains still use seconds for LAN ignition.
+            val startMs = (startSecs * 1000).toLong()
+            if (startMs > 0L && resumeByteOffset == null) body.put("start_position_ms", startMs)
         }
         if (manualChoice) body.put("manual_choice", true)
         if (!expectedPlaybackId.isNullOrBlank()) {
