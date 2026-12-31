@@ -1133,6 +1133,9 @@ pub enum PlaybackAction {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NowPlayingState {
+    /// Regular season containing this Season 0 episode in playback order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_season: Option<u16>,
     pub media_id: String,
     pub title: String,
     pub subtitle: Option<String>,

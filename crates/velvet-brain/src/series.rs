@@ -1752,7 +1752,7 @@ async fn listed_series_detail(
                 && (p.watched || velvet_db::has_resume_point(p))
                 && specials.host(p).is_some_and(|s| available.contains_key(&s))
         }))
-        .max_by_key(|p| (p.last_played, p.season))
+        .max_by_key(|p| (p.last_played, specials.host(p)))
         .and_then(|p| specials.host(p))
         .unwrap_or(seasons[0].season_number);
     let mut episodes = available.remove(&active_season).unwrap_or_default();
@@ -1826,12 +1826,11 @@ impl ShowId {
 async fn imdb_seasons(
     state: &Arc<BrainState>,
     imdb: &str,
-    specials: &Specials,
 ) -> Result<Option<(BTreeMap<u16, Vec<EpisodeItem>>, Vec<WatchProgress>)>> {
     let listed = crate::episode_map::cinemeta_episodes(state, imdb)
         .await
         .unwrap_or_default();
-    if listed.is_empty() && specials.positions.is_empty() {
+    if listed.is_empty() && !state.has_local_libraries() {
         return Ok(None);
     }
     let progress = state.db.show_watch_progress(imdb).await?;
@@ -1860,7 +1859,7 @@ async fn imdb_seasons(
     }
     // Cinemeta may omit Specials entirely. Keep their canonical copies
     // accessible, including when local files are the only episode list.
-    if !specials.positions.is_empty() {
+    if state.has_local_libraries() {
         let profile = state
             .content_profile()
             .await
@@ -1923,7 +1922,7 @@ async fn imdb_series_detail(
         }
     }
     if let Some(item) = card
-        && let Some((seasons, progress)) = imdb_seasons(state, imdb, specials).await?
+        && let Some((seasons, progress)) = imdb_seasons(state, imdb).await?
     {
         return listed_series_detail(
             state,
@@ -1966,14 +1965,19 @@ pub(crate) async fn fetch_show_season(
     inline: bool,
 ) -> Result<SeasonEpisodesResponse> {
     let specials = Specials::load(state, show, inline).await?;
-    let mut response = canonical_season(state, show, season, &specials).await?;
+    let mut response = canonical_season(state, show, season).await?;
     if season > 0 && !specials.positions.is_empty() {
-        let progress = match show {
+        let mut progress = match show {
             ShowId::Tmdb(id) => {
                 series_progress(state, *id, show_kind_hint(state, *id).await).await?
             }
             ShowId::Local(id) | ShowId::Imdb(id) => state.db.show_watch_progress(id).await?,
         };
+        if response.media_id.starts_with("anime:") {
+            for row in &mut progress {
+                state.db.normalize_watched(row, Some(MediaKind::Anime));
+            }
+        }
         specials.place(season, &mut response.episodes, &progress);
     }
     Ok(response)
@@ -1983,14 +1987,11 @@ async fn canonical_season(
     state: &Arc<BrainState>,
     show: &ShowId,
     season: u16,
-    specials: &Specials,
 ) -> Result<SeasonEpisodesResponse> {
     let mut media_id = show.media_id();
     let listed = match show {
         ShowId::Tmdb(id) => return fetch_season_episodes(state, *id, season).await,
-        ShowId::Imdb(imdb) => imdb_seasons(state, imdb, specials)
-            .await?
-            .map(|(seasons, _)| seasons),
+        ShowId::Imdb(imdb) => imdb_seasons(state, imdb).await?.map(|(seasons, _)| seasons),
         ShowId::Local(id) => adapter_series(state, OwnedShow::Local(id), Some(season))
             .await?
             .map(|series| {
@@ -2184,7 +2185,7 @@ async fn tmdb_series_detail(
                     .host(p)
                     .is_some_and(|s| raw_seasons.iter().any(|x| x.season_number == i32::from(s)))
             })
-            .max_by_key(|p| (p.last_played, p.season))
+            .max_by_key(|p| (p.last_played, specials.host(p)))
             .and_then(|p| specials.host(p))
     };
     let active_season = last_season
@@ -3282,7 +3283,7 @@ pub(crate) fn continuation(
             .entry((ep.season, ep.episode))
             .or_insert_with(|| ep.aired.clone());
     };
-    let ledger = match show {
+    let (local, ledger) = match show {
         velvet_db::ShowRef::Local(id) => {
             let Some(view) = state.db.local_show_view(id) else {
                 return Continuation::default();
@@ -3293,119 +3294,145 @@ pub(crate) fn continuation(
             {
                 return Continuation::default();
             }
-            view.episodes.iter().for_each(add);
-            None
+            view.episodes.iter().for_each(&mut add);
+            (None, None)
         }
+        velvet_db::ShowRef::Imdb(id) => (state.db.local_imdb_episodes(id), None),
         velvet_db::ShowRef::Tmdb(id) => {
-            if let Some(local) = state.db.local_tmdb_episodes(id)
-                && let Some(profile) = state.cached_content_profile()
-                && crate::wrestling::weekly_show_by_tmdb(id).is_none()
-            {
-                for (library, ep) in local.iter() {
-                    if crate::parental::local_library_allowed(&profile, library) {
-                        add(ep);
-                    }
-                }
-            }
-            state.air_ledgers.read().unwrap().get(&id).cloned()
+            let local = if crate::wrestling::weekly_show_by_tmdb(id).is_none() {
+                state.db.local_tmdb_episodes(id)
+            } else {
+                None
+            };
+            (local, state.air_ledgers.read().unwrap().get(&id).cloned())
         }
     };
-    positions.retain(|_, pos| {
-        ledger.as_ref().map_or_else(
-            || {
-                files
-                    .range((pos.season, 0)..=(pos.season, u16::MAX))
-                    .next()
-                    .is_some()
-            },
-            |l| l.seasons.contains(&pos.season),
-        )
-    });
+    if let Some(local) = local
+        && let Some(profile) = state.cached_content_profile()
+    {
+        for (library, ep) in local.iter() {
+            if crate::parental::local_library_allowed(&profile, library) {
+                add(ep);
+            }
+        }
+    }
+    let mut seasons: BTreeSet<_> = files.keys().map(|&(s, _)| s).filter(|&s| s > 0).collect();
+    if let Some(ledger) = &ledger {
+        seasons.extend(&ledger.seasons);
+    }
+    positions.retain(|_, pos| seasons.contains(&pos.season));
     let order = |(s, e)| velvet_db::local::display_order(s, e, &positions);
     let watched: HashSet<_> = rows
         .iter()
         .filter(|p| p.watched)
         .filter_map(|p| p.season.zip(p.episode))
         .collect();
-    let Some(anchor) = rows
-        .iter()
-        .filter(|p| p.watched)
-        .filter_map(|p| Some((p, p.season.zip(p.episode)?)))
-        .filter(|(_, key)| order(*key).0 > 0)
-        .max_by_key(|(p, key)| (p.last_played, *key))
-        .map(|(_, key)| key)
-    else {
+    let newest = |regular_only: bool| {
+        rows.iter()
+            .filter(|p| p.watched)
+            .filter_map(|p| Some((p, p.season.zip(p.episode)?)))
+            .filter(|(_, key)| key.0 > 0 || (!regular_only && positions.contains_key(&key.1)))
+            .max_by_key(|(p, key)| (p.last_played, order(*key)))
+            .map(|(_, key)| key)
+    };
+    let Some(mut anchor) = newest(false) else {
         return Continuation::default();
     };
-    let host = order(anchor).0;
-    let mut episodes = Vec::new();
-    let covered = if let Some(ledger) = &ledger {
-        if !ledger.has_episodes(host) {
-            return Continuation::default();
-        }
-        if positions.is_empty() {
-            let next = pick_up_next(ledger, host, anchor.1, &watched, today);
-            return Continuation {
-                caught_up: next.is_none() && ledger_covers(ledger, host),
-                next,
-            };
-        }
-        let window = ledger.seasons_to_load(host);
-        for (season, list) in &ledger.loaded {
-            if window.contains(&Some(*season)) {
-                episodes.extend(
-                    list.iter()
-                        .map(|(n, date)| ((*season, *n), date.as_deref())),
-                );
-            }
-        }
-        for (&n, pos) in &positions {
-            if window.contains(&Some(pos.season)) && ledger.has_episodes(pos.season) {
-                episodes.push(((0, n), files[&(0, n)].as_deref()));
-            }
-        }
-        ledger_covers(ledger, host)
-    } else {
-        if files.is_empty() || (matches!(show, velvet_db::ShowRef::Tmdb(_)) && positions.is_empty())
-        {
-            return Continuation::default();
-        }
-        episodes.extend(files.iter().map(|(&key, date)| (key, date.as_deref())));
-        true
-    };
-    episodes.sort_by_key(|&(key, _)| order(key));
-    let mut later = episodes
-        .into_iter()
-        .filter(|&(key, _)| order(key) > order(anchor));
-    let next =
-        later
-            .find(|(key, _)| !watched.contains(key))
-            .and_then(|((season, episode), raw)| {
-                let date = parse_air_date(raw);
-                let local = ledger.is_none() || season == 0;
-                let aired = if local {
-                    date.is_none_or(|d| d <= today)
-                } else {
-                    episode_aired(
-                        date,
-                        later.filter_map(|(_, raw)| parse_air_date(raw)),
-                        today,
-                    )
+    loop {
+        let host = order(anchor).0;
+        let mut episodes = BTreeMap::new();
+        let covered = if let Some(ledger) = &ledger {
+            // Keep the same two-season window as the provider, including
+            // intervening local seasons. Never bridge an unloaded provider page.
+            let end = seasons
+                .range(host..)
+                .copied()
+                .find(|&s| s > host)
+                .unwrap_or(host);
+            let complete = seasons.last().is_none_or(|&s| s <= end)
+                && ledger_covers(ledger, host)
+                && ledger
+                    .seasons
+                    .iter()
+                    .filter(|&&s| (host..=end).contains(&s))
+                    .all(|&s| ledger.has_episodes(s));
+            if files.is_empty() {
+                if !ledger.has_episodes(host) {
+                    return Continuation::default();
+                }
+                let next = pick_up_next(ledger, host, anchor.1, &watched, today);
+                return Continuation {
+                    caught_up: complete && next.is_none(),
+                    next,
                 };
-                aired.then(|| UpNextPick {
-                    season,
-                    episode,
-                    display_season: (season == 0).then(|| positions[&episode].season),
-                    air_date: date.map(|d| d.to_string()),
-                    air_timestamp: date
-                        .filter(|_| !local)
-                        .and_then(|d| d.and_hms_opt(0, 0, 0))
-                        .map(|d| d.and_utc()),
-                })
-            });
-    Continuation {
-        caught_up: covered && next.is_none(),
-        next,
+            }
+            let through = if ledger.seasons.contains(&host) && !ledger.has_episodes(host) {
+                host
+            } else {
+                end
+            };
+            for (season, list) in &ledger.loaded {
+                if (host..=through).contains(season) {
+                    for (n, date) in list {
+                        episodes.insert((*season, *n), date.as_deref());
+                    }
+                }
+            }
+            for (&key, date) in &files {
+                if (host..=through).contains(&order(key).0) {
+                    episodes.entry(key).or_insert(date.as_deref());
+                }
+            }
+            complete
+        } else {
+            episodes.extend(files.iter().map(|(&key, date)| (key, date.as_deref())));
+            matches!(show, velvet_db::ShowRef::Local(_))
+        };
+        let mut later: Vec<_> = episodes
+            .into_iter()
+            .filter(|(key, _)| order(*key) > order(anchor))
+            .collect();
+        later.sort_by_key(|(key, _)| order(*key));
+        let mut later = later.into_iter();
+        let candidate = later.find(|(key, _)| !watched.contains(key));
+        // A recently finished early special can trail a much later regular
+        // bookmark. Retry from that bookmark once if this window is exhausted.
+        if candidate.is_none()
+            && anchor.0 == 0
+            && ledger.is_some()
+            && let Some(regular) = newest(true)
+            && order(regular) > order(anchor)
+        {
+            anchor = regular;
+            continue;
+        }
+        let next = candidate.and_then(|((season, episode), raw)| {
+            let date = parse_air_date(raw);
+            let local = files.contains_key(&(season, episode));
+            let aired = if local {
+                date.is_none_or(|d| d <= today)
+            } else {
+                episode_aired(
+                    date,
+                    later.filter_map(|(_, raw)| parse_air_date(raw)),
+                    today,
+                )
+            };
+            aired.then(|| UpNextPick {
+                season,
+                episode,
+                display_season: (season == 0).then(|| positions[&episode].season),
+                air_date: date.map(|d| d.to_string()),
+                air_timestamp: date
+                    .filter(|_| !local)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                    .map(|d| d.and_utc()),
+            })
+        });
+        return Continuation {
+            caught_up: covered && next.is_none(),
+            next,
+        };
     }
 }
 
@@ -3435,6 +3462,10 @@ fn title_watched(state: &BrainState, item: &MediaItem, today: NaiveDate) -> bool
         velvet_db::ShowRef::Local(id)
     } else if let Some(id) = velvet_db::parse_tmdb_media_id(&item.id) {
         velvet_db::ShowRef::Tmdb(id)
+    } else if let Some((_, id)) = item.id.split_once(':')
+        && velvet_db::imdb::valid_imdb_id(id)
+    {
+        velvet_db::ShowRef::Imdb(id)
     } else {
         return false;
     };

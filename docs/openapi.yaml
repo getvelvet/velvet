@@ -5509,6 +5509,7 @@ components:
       type: object
       required: [media_id, title, position_secs, duration_secs, paused, stream_badge]
       properties:
+        display_season: {type: integer, format: uint16, minimum: 1, description: Host season of the playing special.}
         media_id: {type: string}
         title: {type: string}
         subtitle: {type: [string, "null"]}
@@ -7518,6 +7519,7 @@ components:
       type: object
       required: [sid, playback_id, lane, start_secs, title, truth, auto_subtitle, audience, media_id, idle_secs]
       properties:
+        display_season: {type: integer, format: uint16, minimum: 1, description: Host season of the playing special.}
         sid: {type: string}
         playback_id: {type: string, description: "Send with progress reports after `claim`."}
         lane: {$ref: "#/components/schemas/WatchLane"}

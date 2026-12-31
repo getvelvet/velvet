@@ -406,8 +406,8 @@ pub fn display_order(
 #[derive(Default)]
 pub(crate) struct LocalShowViews {
     local: HashMap<String, Arc<LocalShowView>>,
-    // Only TMDb shows with placement metadata need a local playback index.
     tmdb: HashMap<u64, Arc<Vec<(String, LocalShowEpisode)>>>,
+    imdb: HashMap<String, Arc<Vec<(String, LocalShowEpisode)>>>,
 }
 
 /// The show whose local episodes are wanted.
@@ -639,30 +639,38 @@ pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews>
             });
         }
     }
-    let mut tmdb = HashMap::<u64, Vec<(String, LocalShowEpisode)>>::new();
+    let mut tmdb = HashMap::<u64, Vec<_>>::new();
+    let mut imdb = HashMap::<String, Vec<_>>::new();
     let mut rows = conn
         .query(
             "SELECT f.tmdb_id, f.library_id, u.season, u.episode, u.unit_aired,
-                u.airs_before_season, u.airs_before_episode, u.airs_after_season
+                u.airs_before_season, u.airs_before_episode, u.airs_after_season, f.imdb_id
          FROM local_files f JOIN local_libraries l USING(library_id)
          JOIN local_file_units u ON u.file_id=f.file_id
          WHERE l.status='online' AND f.missing_since IS NULL AND f.media_kind != 'movie'
-           AND u.abs_episode IS NULL AND f.tmdb_id IN (
-             SELECT sf.tmdb_id FROM local_file_units su JOIN local_files sf USING(file_id)
-             WHERE su.season=0 AND (su.airs_before_season > 0 OR su.airs_after_season > 0))
+           AND u.abs_episode IS NULL AND (f.tmdb_id IS NOT NULL OR f.imdb_id IS NOT NULL)
          ORDER BY f.mtime_ns DESC, f.file_id",
             (),
         )
         .await?;
     while let Some(r) = rows.next().await? {
-        let (Ok(id), Ok(season), Ok(episode)) = (
-            u64::try_from(r.get::<i64>(0)?),
+        let (Ok(season), Ok(episode)) = (
             u16::try_from(r.get::<i64>(2)?),
             u16::try_from(r.get::<i64>(3)?),
         ) else {
             continue;
         };
-        tmdb.entry(id).or_default().push((
+        let bucket = if let Some(id) = r
+            .get::<Option<i64>>(0)?
+            .and_then(|id| u64::try_from(id).ok())
+        {
+            tmdb.entry(id).or_default()
+        } else if let Some(id) = r.get::<Option<String>>(8)? {
+            imdb.entry(id).or_default()
+        } else {
+            continue;
+        };
+        bucket.push((
             r.get(1)?,
             LocalShowEpisode {
                 season,
@@ -674,6 +682,7 @@ pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews>
     }
     Ok(LocalShowViews {
         local: views.into_iter().map(|(id, v)| (id, Arc::new(v))).collect(),
+        imdb: imdb.into_iter().map(|(id, v)| (id, Arc::new(v))).collect(),
         tmdb: tmdb.into_iter().map(|(id, v)| (id, Arc::new(v))).collect(),
     })
 }
@@ -892,6 +901,10 @@ impl VelvetDb {
             out.push(show_row(&r)?);
         }
         Ok(out)
+    }
+
+    pub fn local_imdb_episodes(&self, id: &str) -> Option<Arc<Vec<(String, LocalShowEpisode)>>> {
+        crate::read(&self.cache.local_shows).imdb.get(id).cloned()
     }
 
     pub fn local_tmdb_episodes(&self, id: u64) -> Option<Arc<Vec<(String, LocalShowEpisode)>>> {

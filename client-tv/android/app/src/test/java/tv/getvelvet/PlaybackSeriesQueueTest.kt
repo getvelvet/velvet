@@ -120,6 +120,33 @@ class PlaybackSeriesQueueTest {
     }
 
     @Test
+    fun canonicalSpecialStopsAndInlineSpecialNeverReplaysAcrossSeasons() {
+        val q = PlaybackSeriesQueue(showContext(season = 0, episode = 1), 77001L)
+        q.mergeSeries(JSONObject("""{"active_season":0,"seasons":[{"season_number":0},{"season_number":1},{"season_number":2}],
+            "episodes":[{"season":0,"episode":1}]}"""))
+        assertNull(q.nextSeasonToPreload())
+        assertNull(q.nextEpisode())
+        q.mergeSeason(1, JSONObject("""{"episodes":[{"season":0,"episode":1,"display_season":1}]}"""))
+        q.advanceTo(showContext(season = 0, episode = 1).copy(displaySeason = 1))
+        q.mergeSeason(2, JSONObject("""{"episodes":[{"season":0,"episode":1},{"season":2,"episode":1}]}"""), false)
+        assertEquals(2, q.nextEpisode()!!.season)
+        val now = DeviceStates.nowPlaying(q.seriesId, "Bridge", null, 1.0, 10.0, false, "",
+            season = 0, episode = 1, displaySeason = q.containerSeason)
+        assertEquals(0, now.getInt("season"))
+        assertEquals(1, now.getInt("display_season"))
+    }
+
+    @Test
+    fun newestFirstWrestlingPlaysChronologically() {
+        val q = PlaybackSeriesQueue(showContext(season = 1, episode = 2), 77001L)
+        q.mergeSeries(JSONObject("""{"item":{"genres":["Wrestling"]},"active_season":1,
+            "episodes":[{"season":1,"episode":3},{"season":1,"episode":2},{"season":1,"episode":1}]}"""))
+        assertEquals(3, q.nextEpisode()!!.episode)
+        q.advanceTo(showContext(season = 1, episode = 3))
+        assertNull(q.nextEpisode())
+    }
+
+    @Test
     fun rollsIntoAnOpeningSpecialAcrossSeasonGaps() {
         for ((from, to) in listOf(1 to 2, 1950 to 1953)) {
             val q = PlaybackSeriesQueue(showContext(season = from, episode = 13), 77001L)

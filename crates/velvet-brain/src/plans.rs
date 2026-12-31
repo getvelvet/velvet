@@ -61,6 +61,8 @@ pub(crate) fn routes() -> Router<Arc<BrainState>> {
 struct PlanRecord {
     response: PlanResponse,
     request: PlanRequest,
+    #[serde(default)]
+    display_season: Option<u16>,
     /// The device the commit acts on (`catch`: the TV it comes from).
     device: Option<String>,
     device_name: Option<String>,
@@ -1041,6 +1043,7 @@ async fn build_plan(
                     },
                 ),
                 request: request.clone(),
+                display_season: np.display_season.filter(|&s| season == Some(0) && s > 0),
                 device: Some(from.to_string()),
                 device_name: Some(tv_name),
                 media_id: Some(media_id),
@@ -1184,6 +1187,10 @@ async fn build_plan(
                     },
                 ),
                 request: request.clone(),
+                display_season: session
+                    .as_ref()
+                    .and_then(|s| s.meta.display_season)
+                    .or(request.display_season),
                 device: Some(to.to_string()),
                 device_name: Some(tv_name),
                 media_id: Some(media_id),
@@ -1229,6 +1236,7 @@ async fn build_plan(
                     PlanPreview::default(),
                 ),
                 request: request.clone(),
+                display_season: None,
                 device: Some(to.to_string()),
                 device_name: Some(tv_name),
                 media_id: None,
@@ -1557,7 +1565,6 @@ async fn dispatch(
                 &to,
                 &RemoteEvent::PlayMedia {
                     display_season: record
-                        .request
                         .display_season
                         .filter(|&s| play_season == Some(0) && s > 0),
                     target_device_id: to.clone(),
@@ -1770,6 +1777,7 @@ async fn start_catch(
             start_secs: live_start_secs
                 .unwrap_or_else(|| record.response.preview.start_secs.unwrap_or(0.0)),
             meta: SessionMeta {
+                display_season: record.display_season,
                 title: record.title.clone().unwrap_or_default(),
                 subtitle: record.subtitle.clone(),
                 artwork: None,
@@ -1923,6 +1931,7 @@ mod tests {
             title: None,
         });
         let now = |media_id: &str, season, episode, paused| velvet_proto::NowPlayingState {
+            display_season: None,
             media_id: media_id.into(),
             title: String::new(),
             subtitle: None,
@@ -1989,6 +1998,7 @@ mod tests {
                 preview: PlanPreview::default(),
             },
             request: request.clone(),
+            display_season: None,
             device: Some("lr".into()),
             device_name: None,
             media_id: None,
@@ -2185,6 +2195,7 @@ mod tests {
             device_name: "Living Room".into(),
             screen: "player".into(),
             now_playing: Some(velvet_proto::NowPlayingState {
+                display_season: None,
                 season: Some(season),
                 episode: Some(episode),
                 media_id: "series:77001".into(),

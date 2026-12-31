@@ -12979,3 +12979,47 @@ test("Watch Here and TV handoff keep the host season and the special's own progr
   assert.equal(plays(remote).at(-1).display_season, 2);
   assert.equal(plays(remote).at(-1).season, 0);
 });
+
+test("Watch Here stops at the end of Specials and leaves weekly wrestling alone", async () => {
+  const special = { season: 0, episode: 5 };
+  const session = { media_id: GOT.id, ...special };
+  const series = { ...GOT_DETAIL, active_season: 0, episodes: [special], seasons: [{ season_number: 2 }] };
+  const { api } = await titleRemote({
+    "/api/v1/series/1399?inline_specials=1": series,
+    "/api/v1/series/1399/season/2?inline_specials=1": { episodes: [special, { season: 2, episode: 1 }] },
+  });
+  assert.equal(api.formatEpisodeTag(0, 5), "Special · E5");
+  assert.equal(await api.nextWatchEpisode(session), null);
+  series.active_season = 1;
+  const next = await api.nextWatchEpisode({ ...session, containerSeason: 1 });
+  assert.deepEqual([next.season, next.episode], [2, 1]);
+  series.item = { genres: ["Wrestling"] };
+  assert.equal(await api.nextWatchEpisode({ ...session, containerSeason: 1 }), null);
+});
+
+test("caught special auto-advances in fullscreen with the original sleep deadline", async () => {
+  const special = { ...SESSION, media_id: GOT.id, season: 0, episode: 1, display_season: 2 };
+  const { remote, video } = await caught(catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { state: "confirmed", watch: special }],
+    "GET /api/v1/watch/s1": () => [200, special],
+    "GET /api/v1/series/1399": () => [200, {
+      active_season: 2, episodes: [{ season: 0, episode: 1 }, { season: 2, episode: 1 }],
+    }],
+    "POST /api/v1/watch": () => [200, { ...SESSION, media_id: GOT.id, sid: "s2", season: 2, episode: 1, start_secs: 0 }],
+  }));
+  const { api } = remote;
+  assert.equal(api.watchState.session.containerSeason, 2);
+  let exits = 0;
+  remote.sandbox.document.fullscreenElement = remote.elementById("watch-stage");
+  remote.sandbox.document.exitFullscreen = async () => { exits++; };
+  video.currentTime = 1800;
+  api.setSleep(15);
+  const until = api.watchState.sleep.until;
+  video.ended = true;
+  video.dispatch("ended");
+  await w3aSettle(40);
+  assert.equal(api.watchState.session?.sid, "s2");
+  assert.equal(api.watchState.sleep.until, until);
+  assert.equal(api.watchState.sleep.bookmark, 0);
+  assert.equal(exits, 0);
+});

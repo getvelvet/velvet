@@ -115,6 +115,10 @@ pub const VelvetUi = struct {
         return self.ctx.allocCustom(elem);
     }
 
+    fn episodeTag(self: *VelvetUi, season: u16, episode: u16) []const u8 {
+        return if (season == 0) self.fmt("Special · E{d}", .{episode}) else self.fmt("S{d} · E{d}", .{ season, episode });
+    }
+
     fn fmt(self: *VelvetUi, comptime format: []const u8, args: anytype) []const u8 {
         return self.ctx.fmt(format, args);
     }
@@ -794,12 +798,12 @@ pub const VelvetUi = struct {
             const up_next = if (with_ends and (app.isContinueWatchingTab() or app.screen_mode == .detail)) item.up_next else null;
             if (up_next) |next| {
                 if (!first) dot(theme.COLOR_PEWTER, size);
-                text(self.fmt("Up Next · S{d} · E{d}", .{ next.season, next.episode }), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+                text(self.fmt("Up Next · {s}", .{self.episodeTag(next.season, next.episode)}), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
             } else if (item.progress) |p| {
                 if (with_ends) {
                     if (p.season != null and p.episode != null) {
                         if (!first) dot(theme.COLOR_PEWTER, size);
-                        text(self.fmt("S{d} · E{d}", .{ p.season.?, p.episode.? }), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+                        text(self.episodeTag(p.season.?, p.episode.?), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
                         first = false;
                     }
                     if (is_history_browse) {
@@ -1458,12 +1462,12 @@ pub const VelvetUi = struct {
                 var sub: []const u8 = "";
                 var lb: [24]u8 = undefined;
                 if (item.up_next) |next| {
-                    sub = self.fmt("Up Next · S{d} · E{d}", .{ next.season, next.episode });
+                    sub = self.fmt("Up Next · {s}", .{self.episodeTag(next.season, next.episode)});
                 } else if (item.progress) |p| {
                     prog = std.math.clamp(p.percent / 100.0, 0.0, 1.0);
                     const left = self.dupeStr(core.clock.formatLeft(item.remainingMins(), &lb));
                     sub = if (p.season != null and p.episode != null)
-                        self.fmt("S{d} · E{d} · {s}", .{ p.season.?, p.episode.?, left })
+                        self.fmt("{s} · {s}", .{ self.episodeTag(p.season.?, p.episode.?), left })
                     else
                         left;
                 }
@@ -4059,9 +4063,9 @@ pub const VelvetUi = struct {
             const rel = if (p.last_played_epoch) |ep| app.clock.formatRelativeDate(ep, &db) else "";
             const watched_msg: []const u8 = if (item.isEpisodic() and p.season != null and p.episode != null)
                 (if (rel.len > 0)
-                    self.fmt("Last watched S{d} · E{d} · {s}", .{ p.season.?, p.episode.?, rel })
+                    self.fmt("Last watched {s} · {s}", .{ self.episodeTag(p.season.?, p.episode.?), rel })
                 else
-                    self.fmt("Last watched S{d} · E{d}", .{ p.season.?, p.episode.? }))
+                    self.fmt("Last watched {s}", .{self.episodeTag(p.season.?, p.episode.?)}))
             else if (rel.len > 0)
                 self.fmt("Watched {s}", .{rel})
             else
@@ -4534,7 +4538,7 @@ pub const VelvetUi = struct {
 
     fn detailButton(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, act: core.types.DetailAction, focused: bool, width: f32) void {
         const label: []const u8 = switch (act) {
-            .play => if (item.resumesOnPlay()) "Resume" else if (item.up_next) |next| self.fmt("Play S{d} · E{d}", .{ next.season, next.episode }) else "Play",
+            .play => if (item.resumesOnPlay()) "Resume" else if (item.up_next) |next| self.fmt("Play {s}", .{self.episodeTag(next.season, next.episode)}) else "Play",
             .choose_source => "Choose Source",
             .play_from_beginning => "From Beginning",
             .episodes => "Episodes",
@@ -5683,7 +5687,7 @@ pub const VelvetUi = struct {
             const fit_show = self.fitText(show_name, theme.FONT_SERIF, theme.SIZE_OSD_TITLE, 28, 1320.0);
             text(fit_show.s, theme.FONT_SERIF, fit_show.size, theme.fade(theme.COLOR_INK, a), 58);
 
-            const code_str = self.fmt("S{d} · E{d}", .{ q.current_season, q.current_episode });
+            const code_str = self.episodeTag(q.current_season, q.current_episode);
             const badge = app.playback.badge();
             const code_w = self.measure(code_str, theme.FONT_BOLD, theme.SIZE_HINT + 2);
             const badge_w = if (badge.len > 0) self.measure(badge, theme.FONT_REGULAR, theme.SIZE_BODY) + 32.0 else 0.0;
@@ -5975,9 +5979,9 @@ pub const VelvetUi = struct {
         if (queue_opt) |q| {
             space(1, 6); // keeps title descenders clear of the episode line's caps
             const ep_line = if (q.episode_title.len > 0)
-                self.fmt("S{d} · E{d} · {s}", .{ q.current_season, q.current_episode, q.episode_title })
+                self.fmt("{s} · {s}", .{ self.episodeTag(q.current_season, q.current_episode), q.episode_title })
             else
-                self.fmt("S{d} · E{d}", .{ q.current_season, q.current_episode });
+                self.episodeTag(q.current_season, q.current_episode);
             const ep_fit = self.fitText(ep_line, theme.FONT_REGULAR, 25, 25, block_w);
             text(ep_fit.s, theme.FONT_REGULAR, 25, theme.fade(theme.COLOR_BODY, ta), 34);
         }
@@ -6088,9 +6092,9 @@ pub const VelvetUi = struct {
             .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
         } });
         const kicker = if (nxt.runtime_mins) |m|
-            self.fmt("UP NEXT · S{d} · E{d} · {d} MIN", .{ nxt.season, nxt.episode, m })
+            self.fmt("UP NEXT · {s} · {d} MIN", .{ self.episodeTag(nxt.season, nxt.episode), m })
         else
-            self.fmt("UP NEXT · S{d} · E{d}", .{ nxt.season, nxt.episode });
+            self.fmt("UP NEXT · {s}", .{self.episodeTag(nxt.season, nxt.episode)});
         microCaps(kicker, self.dyeMuted(a));
         space(1, 6);
         const clamped_title = self.clampLines(nxt.title, theme.FONT_SERIF, 30, 374.0, 2);
@@ -6381,7 +6385,7 @@ pub const VelvetUi = struct {
         } else {
             const fit_show = self.fitText(q.show_title, theme.FONT_SERIF, 28, 22, 680.0);
             text(fit_show.s, theme.FONT_SERIF, fit_show.size, theme.fade(theme.COLOR_INK, a), 36);
-            text(self.fmt("S{d}  ·  {d} episodes", .{ q.loaded_season, q.episodes.len }), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+            text(if (q.loaded_season == 0) self.fmt("Specials  ·  {d} episodes", .{q.episodes.len}) else self.fmt("S{d}  ·  {d} episodes", .{ q.loaded_season, q.episodes.len }), theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
         }
         growX();
         open(.{ .layout = .{
@@ -6635,7 +6639,7 @@ pub const VelvetUi = struct {
             .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
         } });
         if (pe.has_next) {
-            const kicker = self.fmt("UP NEXT  ·  S{d} · E{d}", .{ pe.next_season, pe.next_episode });
+            const kicker = self.fmt("UP NEXT  ·  {s}", .{self.episodeTag(pe.next_season, pe.next_episode)});
             microCaps(kicker, self.dyeMuted(content_a));
             space(1, 16);
             const headline = self.clampLines(pe.nextTitle(), theme.FONT_SERIF, 54, 956.0, 2);
@@ -6657,7 +6661,7 @@ pub const VelvetUi = struct {
                 textWrap(self.clampLines(pe.nextOverview(), theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, 880.0, 3), theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.fade(theme.COLOR_BODY, content_a), 34);
             }
         } else {
-            microCaps(self.fmt("EPISODE COMPLETE  ·  S{d} · E{d}", .{ pe.completed_season, pe.completed_episode }), self.dyeMuted(content_a));
+            microCaps(self.fmt("EPISODE COMPLETE  ·  {s}", .{self.episodeTag(pe.completed_season, pe.completed_episode)}), self.dyeMuted(content_a));
             space(1, 16);
             const headline_raw = if (pe.showTitle().len > 0)
                 self.fmt("All caught up on {s}", .{pe.showTitle()})
@@ -6666,9 +6670,9 @@ pub const VelvetUi = struct {
             textWrap(self.clampLines(headline_raw, theme.FONT_SERIF, 54, 956.0, 2), theme.FONT_SERIF, 54, theme.fade(theme.COLOR_INK, content_a), 62);
             space(1, 14);
             const sub = if (pe.completedTitle().len > 0)
-                self.fmt("S{d} · E{d}  ·  {s} complete", .{ pe.completed_season, pe.completed_episode, pe.completedTitle() })
+                self.fmt("{s}  ·  {s} complete", .{ self.episodeTag(pe.completed_season, pe.completed_episode), pe.completedTitle() })
             else
-                self.fmt("S{d} · E{d} complete", .{ pe.completed_season, pe.completed_episode });
+                self.fmt("{s} complete", .{self.episodeTag(pe.completed_season, pe.completed_episode)});
             text(self.fitText(sub, theme.FONT_REGULAR, theme.SIZE_METADATA, 20, 956.0).s, theme.FONT_REGULAR, theme.SIZE_METADATA, theme.fade(theme.COLOR_STONE, content_a), 34);
         }
         growY();
@@ -6685,9 +6689,9 @@ pub const VelvetUi = struct {
             const focused = actions_focused and pe.action == .play_next;
             const counting = pe.countdown_active;
             const lbl = if (counting)
-                self.fmt("Play S{d} · E{d}  ·  {d}s", .{ pe.next_season, pe.next_episode, @as(u32, @intFromFloat(@ceil(pe.countdown_secs))) })
+                self.fmt("Play {s}  ·  {d}s", .{ self.episodeTag(pe.next_season, pe.next_episode), @as(u32, @intFromFloat(@ceil(pe.countdown_secs))) })
             else
-                self.fmt("Play S{d} · E{d}", .{ pe.next_season, pe.next_episode });
+                self.fmt("Play {s}", .{self.episodeTag(pe.next_season, pe.next_episode)});
             const fill_up: f32 = if (counting)
                 std.math.clamp(1.0 - (pe.countdown_secs / core.state.POST_EPISODE_COUNTDOWN_SECS), 0.0, 1.0)
             else

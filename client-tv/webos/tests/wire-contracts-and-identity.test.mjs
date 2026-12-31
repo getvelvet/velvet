@@ -208,6 +208,13 @@ test("D4-04: buildDeviceStatePayload matches velvet_proto::RemoteEvent::DeviceSt
   const search = buildDeviceStatePayload({ deviceProfile: profile, player: { active: false }, isSearch: true });
   assert.equal(search.screen, "search");
 
+  const special = buildDeviceStatePayload({
+    deviceProfile: profile, containerSeason: 2,
+    player: { active: true, mediaId: "series:1399", season: 0, episode: 1 },
+  });
+  assert.equal(special.now_playing.season, 0);
+  assert.equal(special.now_playing.display_season, 2);
+
   const playing = buildDeviceStatePayload({
     deviceProfile: profile,
     player: {

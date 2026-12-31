@@ -684,3 +684,32 @@ test("inline specials follow display order across gaps with canonical progress",
   assert.equal(state.playbackQueueCtx.next_episode.season, 1953);
   assert.equal(computeResumeSecs(series, 0, 5, false).startSecs, bookmark.position_secs);
 });
+
+test("a special cannot replay itself on season rollover", async () => {
+  const { state, brain, loadPlaybackQueueForEpisode } = shell();
+  brain.getSegments = async () => null;
+  brain.requestRaw = async url => JSON.stringify(url.includes("/season/") ? {
+    media_id: series, season: 2, episodes: [{ season: 0, episode: 5 }, { season: 2, episode: 1 }],
+  } : { media_id: series, active_season: 1, seasons: [{ season_number: 1 }, { season_number: 2 }],
+    episodes: [{ season: 0, episode: 5 }] });
+  loadPlaybackQueueForEpisode(series, 0, 5, "last", null, 1);
+  await flush();
+  assert.equal(state.playbackQueueCtx.next_episode.season, 2);
+});
+
+test("a canonical special stops at the end", async () => {
+  const { state, brain, loadPlaybackQueueForEpisode } = shell();
+  brain.getSegments = async () => null;
+  const calls = [];
+  brain.requestRaw = async url => {
+    calls.push(url);
+    return JSON.stringify(url.includes("/season/") ? {
+      media_id: series, season: 2, episodes: [{ season: 0, episode: 5 }, { season: 2, episode: 1 }],
+    } : { media_id: series, active_season: 0, seasons: [{ season_number: 0 }, { season_number: 2 }],
+      episodes: [{ season: 0, episode: 5 }] });
+  };
+  loadPlaybackQueueForEpisode(series, 0, 5, "last");
+  await flush();
+  assert.equal(state.playbackQueueCtx.next_episode, null);
+  assert.equal(calls.length, 1);
+});

@@ -2196,6 +2196,7 @@ mod tests {
                 device_name: "Living Room".into(),
                 screen: "player".into(),
                 now_playing: Some(velvet_proto::NowPlayingState {
+                    display_season: None,
                     season: None,
                     episode: None,
                     media_id: "series:77001".into(),
@@ -2225,6 +2226,7 @@ mod tests {
                 device_name: "Living Room".into(),
                 screen: "player".into(),
                 now_playing: Some(velvet_proto::NowPlayingState {
+                    display_season: None,
                     season: None,
                     episode: None,
                     media_id: "movie:9001".into(),

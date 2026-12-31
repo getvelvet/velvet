@@ -370,6 +370,7 @@
       };
       if (p.playbackId) nowPlaying.playback_id = p.playbackId;
       if (p.season != null) nowPlaying.season = p.season;
+      if (p.season === 0 && opts.containerSeason > 0) nowPlaying.display_season = opts.containerSeason;
       if (p.episode != null) nowPlaying.episode = p.episode;
     }
     var payload = {
@@ -527,6 +528,7 @@
     var payload = buildDeviceStatePayload({
       deviceProfile: state.deviceProfile,
       player: state.player,
+      containerSeason: state.playbackQueueCtx ? state.playbackQueueCtx.container_season : state.lastLaunchOpts && state.lastLaunchOpts.displaySeason,
       isSearch: isSearch
     });
     state.brain.sendWsEvent(payload);
@@ -1164,7 +1166,7 @@
         }
         if (eps[i].season === season && eps[i].episode === episode) curEp = eps[i];
       }
-      if (!nativeWork && curEp && !nextEp && Array.isArray(ser.seasons)) {
+      if (!nativeWork && containerSeason > 0 && curEp && !nextEp && Array.isArray(ser.seasons)) {
         var following = ser.seasons.filter(function (s) {
           return s.season_number > containerSeason && s.episode_count !== 0 && isEpisodeAired(s);
         }).sort(function (a, b) { return a.season_number - b.season_number; })[0];
@@ -1172,6 +1174,7 @@
           var nextTarget = resolvePlaybackSeasonTarget({ media_id: mediaId, season: following.season_number }, ser);
           return fetchPlaybackSeason(brain, nextTarget).then(function (rows) {
             for (var j = 0; j < rows.length; j++) {
+              if (rows[j].season === season && rows[j].episode === episode) continue;
               if (isEpisodeAired(rows[j])) { nextEp = rows[j]; break; }
             }
           }, function () { /* Keep the current tray if the next season is offline. */ }).then(publish);

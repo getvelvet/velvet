@@ -3073,6 +3073,7 @@ object DeviceStates {
         playbackId: String? = null,
         season: Int? = null,
         episode: Int? = null,
+        displaySeason: Int? = null,
     ): JSONObject = JSONObject()
         .put("media_id", mediaId)
         .put("title", title)
@@ -3085,6 +3086,7 @@ object DeviceStates {
             if (!playbackId.isNullOrBlank()) put("playback_id", playbackId)
             if (season != null) put("season", season)
             if (episode != null) put("episode", episode)
+            if (season == 0 && displaySeason != null && displaySeason > 0) put("display_season", displaySeason)
             if (!nextEpisode.isNullOrBlank()) put("next_episode", nextEpisode)
             if (!audioTrack.isNullOrBlank()) put("audio_track", audioTrack)
             if (!subtitleTrack.isNullOrBlank()) put("subtitle_track", subtitleTrack)

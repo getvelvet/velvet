@@ -124,6 +124,7 @@ fn tv(state: &BrainState, id: &str, name: &str) -> Tv {
 
 fn now_playing(position: f64, playback_id: Option<&str>, paused: bool) -> NowPlayingState {
     NowPlayingState {
+        display_season: None,
         media_id: MOVIE.into(),
         title: "The Matrix".into(),
         subtitle: None,
@@ -4437,6 +4438,66 @@ async fn watch_here_follows_the_addon_failure_policy_for_automatic_and_picked_so
         "{body}"
     );
     assert_eq!(asked_of(&asked), ["b"], "the pick, and nothing after it");
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_specials_keep_their_host_when_caught_and_thrown_back() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    let (status,play)=post(&client,format!("{base}/api/v1/streams/play"),
+        json!({"media_id":"series:9","season":0,"episode":4,"direct_url":"https://cdn.example/special.mkv","device_id":"tv-lr"})).await;
+    assert_eq!(status, StatusCode::OK, "{play}");
+    let pid = play["playback_id"].as_str().unwrap();
+    state.watch.remember_source(SourceRecord::new(
+        pid.to_owned(),
+        print,
+        Vec::new(),
+        Some("special.mkv".into()),
+        None,
+        None,
+        None,
+        (Some("series:9".into()), Some(0), Some(4)),
+    ));
+    let special = |pid: &str| NowPlayingState {
+        display_season: Some(2),
+        ..playing("series:9", Some(0), Some(4), Some(pid))
+    };
+    report(&state, &lr, "tv-lr", Some(special(pid)), "player");
+    let commit = async |body| {
+        let (status, plan) = post(&client, format!("{base}/api/v1/plans"), body).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let (status, result) = post(
+            &client,
+            format!(
+                "{base}/api/v1/plans/{}/commit",
+                plan["plan_id"].as_str().unwrap()
+            ),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        result
+    };
+    let caught = commit(json!({"intent":"catch","from":"tv-lr"})).await;
+    let session = &caught["watch"];
+    assert_eq!(session["season"], 0);
+    assert_eq!(session["display_season"], 2);
+    let (result, sent) = tokio::join!(
+        commit(json!({"intent":"throw","session":session["sid"],"to":"tv-lr"})),
+        async {
+            let sent = next_of(&mut lr.rx, "play_media").await;
+            report(&state, &lr, "tv-lr", Some(special("new")), "player");
+            sent
+        }
+    );
+    assert_eq!(result["state"], "confirmed");
+    assert_eq!(sent["season"], 0);
+    assert_eq!(sent["episode"], 4);
+    assert_eq!(sent["display_season"], 2);
     state.watch.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }

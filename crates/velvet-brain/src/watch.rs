@@ -325,6 +325,7 @@ impl SourceRecord {
 /// Everything about a session the viewer sees.
 #[derive(Debug, Clone, Default)]
 pub struct SessionMeta {
+    pub display_season: Option<u16>,
     pub title: String,
     pub subtitle: Option<String>,
     pub artwork: Option<String>,
@@ -1258,6 +1259,7 @@ impl Session {
             (list, auto)
         };
         let watch = WatchSession {
+            display_season: self.meta.display_season,
             sid: self.sid.clone(),
             playback_id: self.playback_id.clone(),
             lane: plan.lane.wire(),

@@ -7998,6 +7998,9 @@ class MainActivity :
                 nextEpisode = nextEpLabel, audioTrack = audioTrack, subtitleTrack = subtitleTrack,
                 skipOffer = skipOffer, playbackId = activePlaybackId,
                 season = unit?.first, episode = unit?.second,
+                displaySeason = context?.displaySeason ?: playbackQueue?.takeIf {
+                    it.seriesId == context?.mediaId && it.currentSeason == unit?.first && it.currentEpisode == unit.second
+                }?.containerSeason,
             )
         } else {
             null

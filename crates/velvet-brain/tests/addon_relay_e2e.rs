@@ -3430,6 +3430,7 @@ fn tv_playing(
             device_name: "Living Room".into(),
             screen: "player".into(),
             now_playing: Some(NowPlayingState {
+                display_season: None,
                 media_id: title.media_id.clone(),
                 title: "Fake Film".into(),
                 subtitle: None,

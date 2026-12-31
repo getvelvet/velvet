@@ -3465,6 +3465,7 @@
 
   function formatEpisodeTag(season, episode) {
     const pad = (n) => String(n).padStart(2, "0");
+    if (season === 0 && Number.isInteger(episode)) return "Special · E" + episode;
     if (Number.isInteger(season) && Number.isInteger(episode)) return `S${pad(season)} · E${pad(episode)}`;
     if (Number.isInteger(season)) return season === 0 ? "Specials" : `Season ${season}`;
     return "";
@@ -19705,6 +19706,7 @@
     if (!showId || !Number.isInteger(session.season) || !positiveInt(session.episode)) return null;
     const path = `/api/v1/series/${showId}`;
     const series = await getJson(`${path}?inline_specials=1`);
+    if (series.item?.genres?.includes("Wrestling")) return null;
     const current = (ep) => ep.season === session.season && ep.episode === session.episode;
     const host = session.containerSeason ?? (series.episodes?.some(current) ? series.active_season : session.season);
     const rows = async (season) => season === series.active_season ? series.episodes || []
@@ -19715,10 +19717,10 @@
     const today = new Date().toISOString().slice(0, 10);
     const aired = (ep) => !ep.air_date || ep.air_date <= today;
     let next = episodes.slice(index + 1).find(aired);
-    if (!next) {
+    if (!next && host > 0) {
       const following = (series.seasons || []).filter((s) => s.season_number > host && s.episode_count !== 0 && aired(s))
         .sort((a, b) => a.season_number - b.season_number)[0];
-      if (following) next = (await rows(following.season_number)).find(aired);
+      if (following) next = (await rows(following.season_number)).find((ep) => !current(ep) && aired(ep));
     }
     if (!next) return null;
     return { ...episodeFromSeries(next, session.media_id).target, title: session.title, startSecs: 0 };
@@ -19732,7 +19734,8 @@
     const startGen = ++watch.startGen;
     const epoch = profiles.epoch;
     cancelReturnToRemote();
-    if (watchActive()) await stopWatching({ keepGen: true });
+    const sleep = continuation && typeof watch.sleep.step === "number" ? watch.sleep : null;
+    if (watchActive()) await stopWatching({ keepGen: true, advancing: !!continuation });
     if (watch.startGen !== startGen) return false;
     if (profiles.epoch !== epoch) {
       watch.busy = false;
@@ -19796,7 +19799,12 @@
       if (!session?.sid) throw new Error("no session");
       recordWatchDiag("session", { lane: session.lane });
       if (button) flashSent(button, "Playing");
-      startWatch({ ...session, containerSeason: fields.display_season ?? fields.season }, watch.opening);
+      if (sleep && sleep.until <= Date.now()) {
+        releaseOrphanSession(session);
+        endWatch();
+        return false;
+      }
+      startWatch({ ...session, containerSeason: fields.display_season ?? fields.season }, watch.opening, sleep);
       return true;
     } catch (err) {
       if (watch.startGen !== startGen) return false;
@@ -19804,6 +19812,7 @@
       watch.busy = false;
       detachMedia();
       setHold("");
+      if (continuation && isFullscreen()) exitFullscreen();
       if (err?.status === 409 && err.code === "PLAYING_ELSEWHERE") {
         const owner = err.body?.owner_name || "your TV";
         const ownerDevice = cleanString(err.body?.owner_device);
@@ -19825,8 +19834,9 @@
     }
   }
 
-  function startWatch(session, opening) {
-    watch.session = { ...session, artwork: session.artwork || opening?.art || null };
+  function startWatch(session, opening, sleep = null) {
+    watch.session = { ...session, artwork: session.artwork || opening?.art || null,
+      containerSeason: session.display_season ?? session.containerSeason ?? session.season };
     watch.opening = null;
     watch.claimed = false;
     watch.movedWhileClaiming = null;
@@ -19853,6 +19863,10 @@
     resetScriptSubState();
     watch.audioBusy = false;
     watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
+    if (sleep) {
+      watch.sleep = { step: sleep.step, until: sleep.until, bookmark: 0,
+        timer: setTimeout(() => checkSleep(false), Math.max(0, sleep.until - Date.now())) };
+    }
     watch.pausedAt = 0;
     // The phone keeps the audience it inherited, even past 4 AM and after the TV sleeps.
     watch.audience = normalizeAudience(session.audience ?? opening?.audience);
@@ -20023,7 +20037,7 @@
     ownershipMoved(event.owner_name);
   }
 
-  async function stopWatching({ keepGen = false } = {}) {
+  async function stopWatching({ keepGen = false, advancing = false } = {}) {
     if (!keepGen) {
       watch.startGen += 1;
       watch.busy = false;
@@ -20031,7 +20045,7 @@
     const startGen = watch.startGen;
     const session = watch.session;
     if (!session) {
-      endWatch({ keepGen });
+      endWatch({ keepGen, advancing });
       return;
     }
     const position = titleTime();
@@ -20046,16 +20060,16 @@
       includeSetupToken: false,
       timeoutMs: 8000,
     }).catch(() => {});
-    endWatch({ keepGen });
+    endWatch({ keepGen, advancing });
   }
 
-  function endWatch({ keepGen = false } = {}) {
+  function endWatch({ keepGen = false, advancing = false } = {}) {
     if (!keepGen) {
       watch.startGen += 1;
       watch.busy = false;
     }
     // Leaving the player leaves full screen with it, never a full-screen empty stage.
-    if (isFullscreen()) exitFullscreen();
+    if (!advancing && isFullscreen()) exitFullscreen();
     clearInterval(watch.reportTimer);
     clearTimeout(watch.sleep.timer);
     clearTimeout(watch.holdTimer);
@@ -20093,7 +20107,7 @@
     setHud(false);
     setHold("");
     $("watch").dataset.rotate = "0";
-    render();
+    if (!advancing) render();
   }
 
   /* Send to the TV: pos − 5 s, and the phone keeps playing until the TV's first frame. */

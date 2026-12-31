@@ -445,6 +445,9 @@ pub struct WatchAudioTrack {
 /// A catching screen's media session (`/api/v1/watch/{sid}/...`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WatchSession {
+    /// Regular season containing this Season 0 episode in playback order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_season: Option<u16>,
     pub sid: String,
     /// The playhead lease id this screen reports progress under once it claims.
     pub playback_id: String,
