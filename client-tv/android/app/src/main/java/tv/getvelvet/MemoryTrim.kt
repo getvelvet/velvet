@@ -17,7 +17,7 @@ internal enum class MemoryTrim {
     /** Copies that are cheap to rebuild. GPU textures and the prewarmed player stay. */
     STAGING,
 
-    /** [STAGING], plus the idle player. */
+    /** [STAGING], plus the idle player and, while nothing is on screen, the GPU textures. */
     RELEASE,
     ;
 

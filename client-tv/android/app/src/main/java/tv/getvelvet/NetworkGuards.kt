@@ -1,6 +1,7 @@
 package tv.getvelvet
 
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -185,7 +186,12 @@ object PlaybackHttp {
      * OkHttp connection pool, dispatcher, and warmed TLS trust context instead of running
      * duplicate TLS handshakes against the same debrid CDN at Play start.
      */
-    val sharedBaseClient: OkHttpClient by lazy { baseClient() }
+    private val lazySharedBaseClient = lazy { baseClient() }
+    val sharedBaseClient: OkHttpClient by lazySharedBaseClient
+
+    /** The shared pool for a memory trim to drain, without building a client just to do so. */
+    internal fun idleConnectionPoolIfInitialized(): ConnectionPool? =
+        if (lazySharedBaseClient.isInitialized()) sharedBaseClient.connectionPool else null
 
     /**
      * Warms OkHttp's TLS trust store / SSLContext off the main thread so the first HTTPS

@@ -21,6 +21,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.MessageQueue
 import android.os.SystemClock
 import android.text.InputFilter
 import android.text.InputType
@@ -431,6 +432,13 @@ class MainActivity :
     private var brainPlayReplyAtMs = 0L
     private var postBootWarmScheduled = false
     private var postBootWarmDone = false
+
+    /** Set by a memory-pressure release, so nothing rebuilds the player until the next resume. */
+    private var prewarmSuppressed = false
+    private val prewarmWhenIdle = MessageQueue.IdleHandler {
+        if (!isDestroyed && resumed) playback.prewarmPlayer()
+        false
+    }
     private var engineGlReady = false
     private var pendingInitialArtPlan: List<ArtRequest>? = null
     private var playbackOutcomeReported = false
@@ -770,6 +778,7 @@ class MainActivity :
         engineView?.onResume()
         hideSystemBars()
         // onStop frees the player, so a return earns the same warm start as boot.
+        prewarmSuppressed = false
         if (postBootWarmDone) prewarmPlayerWhenIdle()
         deferredRevert?.let {
             deferredRevert = null
@@ -778,6 +787,7 @@ class MainActivity :
     }
 
     override fun onPause() {
+        cancelPrewarm()
         releasePins()
         resumed = false
         select.reset()
@@ -816,37 +826,40 @@ class MainActivity :
 
     /**
      * Gives memory back in tiers ([MemoryTrim]) so Android has less reason to kill Velvet on a
-     * 2 GB box. `onStop` already frees the player and `GLSurfaceView.onPause` the textures; this
-     * covers what outlives them, and pressure that arrives while Velvet is on screen.
+     * 2 GB box. `onStop` already frees the player, but the GPU textures outlive it
+     * (`preserveEGLContextOnPause`) until a [MemoryTrim.RELEASE] arrives while stopped.
      */
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         val trim = MemoryTrim.of(level)
         if (trim == MemoryTrim.NONE) return
-        trimStagingCaches()
-        if (trim == MemoryTrim.RELEASE) playback.releaseIdlePlayer()
-    }
-
-    private fun trimStagingCaches() {
-        if (!started) {
-            // Nothing is on screen, and the engine asks again for what it draws on return.
-            artwork.cancelPending()
-            engine?.dropStagedArt()
-        }
+        val release = trim == MemoryTrim.RELEASE
+        if (!started) trimHiddenArt(release)
         artwork.trimBufferPool()
         responses.clear()
         recentFocusPrefetchAtMs.clear()
         // An open title keeps its stream sockets for the next seek.
         brain.evictIdleConnections(
-            if (playback.mode == VelvetPlaybackController.Mode.IDLE) {
-                { PlaybackHttp.sharedBaseClient.connectionPool }
-            } else {
-                null
-            },
+            PlaybackHttp.idleConnectionPoolIfInitialized()
+                .takeIf { playback.mode == VelvetPlaybackController.Mode.IDLE },
         )
+        if (release) {
+            prewarmSuppressed = true
+            cancelPrewarm()
+            playback.releaseIdlePlayer()
+        }
+    }
+
+    private fun trimHiddenArt(release: Boolean) {
+        // While the textures survive, art for the screen is kept: the engine would not ask for a
+        // dropped tile again for seconds.
+        artwork.trim(keepDemanded = !release)
+        engine?.dropStagedArt(keepPriority = !release)?.forEach { artwork.forget(it) }
+        if (release) engine?.releaseGpu()
     }
 
     override fun onDestroy() {
+        cancelPrewarm()
         stopNetworkMonitoring()
         cancelRollback()
         clearRecoveryHold()
@@ -3009,10 +3022,13 @@ class MainActivity :
     }
 
     private fun prewarmPlayerWhenIdle() {
-        Looper.myQueue().addIdleHandler {
-            if (!isDestroyed && resumed) playback.prewarmPlayer()
-            false
-        }
+        if (prewarmSuppressed) return
+        cancelPrewarm() // one pending at most
+        Looper.myQueue().addIdleHandler(prewarmWhenIdle)
+    }
+
+    private fun cancelPrewarm() {
+        Looper.myQueue().removeIdleHandler(prewarmWhenIdle)
     }
 
     private fun publishHome(newSearch: Boolean = false) {

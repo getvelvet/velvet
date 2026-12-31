@@ -212,11 +212,20 @@ class PendingTextureQueue(
 
     @Synchronized
     fun clear() {
-        urgent.forEach { it.release() }
-        normal.forEach { it.release() }
-        urgent.clear()
+        drop(keepPriority = false)
+    }
+
+    /** Releases waiting art and returns its keys; [keepPriority] spares the priority line. */
+    @Synchronized
+    fun drop(keepPriority: Boolean): List<String> {
+        val victims = if (keepPriority) normal.toList() else urgent + normal
         normal.clear()
-        bytes = 0
+        if (!keepPriority) urgent.clear()
+        for (victim in victims) {
+            bytes -= victim.byteCount
+            victim.release()
+        }
+        return victims.map { it.key }
     }
 
     val size: Int

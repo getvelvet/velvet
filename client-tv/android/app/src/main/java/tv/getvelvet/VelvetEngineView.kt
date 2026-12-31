@@ -179,8 +179,14 @@ interface EngineLink {
     /** Thread-safe. Returns the keys of pending uploads dropped to make room. */
     fun uploadTexture(key: String, art: DecodedArt, priority: Boolean): List<String>
 
-    /** Thread-safe. Drops decoded art still waiting for upload; GPU textures are not touched. */
-    fun dropStagedArt() = Unit
+    /**
+     * Thread-safe. Drops decoded art still waiting for upload and returns its keys; GPU textures
+     * are not touched. [keepPriority] spares art for the screen.
+     */
+    fun dropStagedArt(keepPriority: Boolean): List<String> = emptyList()
+
+    /** Main thread, only while nothing is on screen. Frees every GPU texture until the next resume. */
+    fun releaseGpu() = Unit
 }
 
 /**
@@ -669,8 +675,20 @@ class VelvetEngineView(
         return dropped
     }
 
-    override fun dropStagedArt() {
-        textures.clear()
+    override fun dropStagedArt(keepPriority: Boolean): List<String> = textures.drop(keepPriority)
+
+    /**
+     * [preserveEGLContextOnPause] keeps the textures across a stop, and the GL thread reads it only
+     * as it pauses, so this resumes and pauses again with it off. There is no surface while stopped,
+     * so nothing draws in between. The next resume creates a context and takes the lost-context
+     * path: [onSurfaceCreated], `nativeInit`, [Listener.onEngineRecreated].
+     */
+    override fun releaseGpu() {
+        if (destroyed) return
+        preserveEGLContextOnPause = false
+        super.onResume()
+        super.onPause()
+        preserveEGLContextOnPause = true
     }
 
     /** Releases the engine on its own thread. Call before the view goes away. */

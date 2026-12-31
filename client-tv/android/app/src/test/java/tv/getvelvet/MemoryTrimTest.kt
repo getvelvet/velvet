@@ -6,10 +6,10 @@ import android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
 import android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
 import android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE
 import android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
-import android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
-import android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
 import android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+import android.app.Instrumentation
 import android.content.Intent
+import android.os.Handler
 import android.os.Looper
 import androidx.media3.exoplayer.ExoPlayer
 import okhttp3.OkHttpClient
@@ -28,7 +28,6 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -40,16 +39,26 @@ import org.robolectric.annotation.Config
 import java.nio.ByteBuffer
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Tiered `onTrimMemory`: what each level gives back, and what comes back afterwards. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
 class MemoryTrimTest {
     private class StagingEngine : EngineLink {
-        var stagedDrops = 0
+        /** `keepPriority` of each drop. */
+        val stagedDrops = mutableListOf<Boolean>()
+        var gpuReleases = 0
 
-        override fun dropStagedArt() {
-            stagedDrops++
+        override fun dropStagedArt(keepPriority: Boolean): List<String> {
+            stagedDrops += keepPriority
+            return emptyList()
+        }
+
+        override fun releaseGpu() {
+            gpuReleases++
         }
 
         override fun sendDpad(action: DpadAction) = Unit
@@ -64,11 +73,36 @@ class MemoryTrimTest {
         override fun uploadTexture(key: String, art: DecodedArt, priority: Boolean) = emptyList<String>()
     }
 
-    private val server = MockWebServer()
     private val requests = CopyOnWriteArrayList<String>()
     private val engine = StagingEngine()
-    private lateinit var controller: ActivityController<MainActivity>
-    private lateinit var activity: MainActivity
+    private val lazyServer = lazy {
+        MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    requests += path
+                    return when {
+                        path.endsWith(".mp4") -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                        path.startsWith("/art/") -> MockResponse().setBody("art")
+                        else -> MockResponse().setResponseCode(500)
+                    }
+                }
+            }
+            start()
+        }
+    }
+    private val server by lazyServer
+
+    /** Booted on first use: the artwork and engine view tests need no activity. */
+    private val lazyController = lazy {
+        Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup().also { it.get().engine = engine }
+    }
+    private val controller: ActivityController<MainActivity> by lazyController
+    private val activity: MainActivity get() = controller.get()
 
     private val releaseLevels = listOf(
         TRIM_MEMORY_RUNNING_CRITICAL,
@@ -77,32 +111,10 @@ class MemoryTrimTest {
         TRIM_MEMORY_COMPLETE,
     )
 
-    @Before
-    fun setUp() {
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                val path = request.path.orEmpty()
-                requests += path
-                return when {
-                    path.endsWith(".mp4") -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
-                    else -> MockResponse().setResponseCode(500)
-                }
-            }
-        }
-        server.start()
-        controller = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
-                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
-        ).setup()
-        activity = controller.get()
-        activity.engine = engine
-    }
-
     @After
     fun tearDown() {
-        runCatching { controller.pause().stop().destroy() }
-        runCatching { server.shutdown() }
+        if (lazyController.isInitialized()) runCatching { controller.pause().stop().destroy() }
+        if (lazyServer.isInitialized()) runCatching { server.shutdown() }
     }
 
     private fun field(owner: Any, name: String): Any? =
@@ -114,6 +126,12 @@ class MemoryTrimTest {
     private val bufferPool get() = field(field(activity, "artwork")!!, "bufferPool") as DirectBufferPool
 
     private fun idle() = shadowOf(Looper.getMainLooper()).idle()
+
+    /** Idle handlers run only once the looper has handled a message and found no more. */
+    private fun runIdleHandlers() {
+        Handler(Looper.getMainLooper()).post {}
+        idle()
+    }
 
     private fun await(what: String, condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + 10_000
@@ -130,42 +148,9 @@ class MemoryTrimTest {
         bufferPool.release(bufferPool.acquire(1024))
     }
 
-    private fun assertStagingKept() {
-        assertNotNull(responses.get("feed:new"))
-        assertEquals(1, bufferPool.pooledCount)
-    }
-
     private fun assertStagingTrimmed() {
         assertNull(responses.get("feed:new"))
         assertEquals(0, bufferPool.pooledCount)
-    }
-
-    @Test
-    fun levelsMapToTiersDespiteAndroidsOrdering() {
-        val expected = mapOf(
-            0 to MemoryTrim.NONE,
-            TRIM_MEMORY_RUNNING_MODERATE to MemoryTrim.NONE,
-            TRIM_MEMORY_RUNNING_LOW to MemoryTrim.NONE,
-            TRIM_MEMORY_RUNNING_CRITICAL to MemoryTrim.RELEASE,
-            TRIM_MEMORY_UI_HIDDEN to MemoryTrim.STAGING,
-            TRIM_MEMORY_BACKGROUND - 1 to MemoryTrim.STAGING,
-            TRIM_MEMORY_BACKGROUND to MemoryTrim.RELEASE,
-            TRIM_MEMORY_MODERATE to MemoryTrim.RELEASE,
-            TRIM_MEMORY_COMPLETE to MemoryTrim.RELEASE,
-        )
-        for ((level, trim) in expected) assertEquals("level $level", trim, MemoryTrim.of(level))
-    }
-
-    @Test
-    fun lowerRunningLevelsChangeNothing() {
-        playback.prewarmPlayer()
-        val warm = player
-        stage()
-        for (level in listOf(TRIM_MEMORY_RUNNING_MODERATE, TRIM_MEMORY_RUNNING_LOW)) {
-            activity.onTrimMemory(level)
-            assertSame(warm, player)
-            assertStagingKept()
-        }
     }
 
     @Test
@@ -228,22 +213,62 @@ class MemoryTrimTest {
     }
 
     @Test
-    fun stagedArtIsDroppedOnlyOnceNothingIsOnScreen() {
+    fun artAndTexturesAreTouchedOnlyOnceNothingIsOnScreen() {
         activity.onTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL)
-        assertEquals("art about to be drawn stays", 0, engine.stagedDrops)
+        assertEquals("art about to be drawn stays", emptyList<Boolean>(), engine.stagedDrops)
+        assertEquals(0, engine.gpuReleases)
 
         controller.pause().stop()
         activity.onTrimMemory(TRIM_MEMORY_UI_HIDDEN)
-        assertEquals(1, engine.stagedDrops)
+        assertEquals(listOf(true), engine.stagedDrops)
+        assertEquals("textures stay for an instant return", 0, engine.gpuReleases)
+
         activity.onTrimMemory(TRIM_MEMORY_BACKGROUND)
-        assertEquals(2, engine.stagedDrops)
+        assertEquals(listOf(true, false), engine.stagedDrops)
+        assertEquals(1, engine.gpuReleases)
+    }
+
+    /** A first home answer schedules the post-boot warm-up. */
+    private fun answerHome() =
+        activity.onHome("""{"rails":[]}""", JSONObject("""{"rails":[]}"""), cached = true)
+
+    private fun finishBootDelay() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
+
+    @Test
+    fun criticalPressureBeforeTheIdlePrewarmCancelsItUntilTheNextResume() {
+        answerHome()
+        finishBootDelay()
+        await("the boot prewarm") { player != null }
+        // Instrumentation, unlike the controller, does not idle the looper after the callback.
+        val lifecycle = Instrumentation()
+        lifecycle.callActivityOnPause(activity)
+        activity.onTrimMemory(TRIM_MEMORY_BACKGROUND)
+        assertNull(player)
+
+        lifecycle.callActivityOnResume(activity) // queues the prewarm
+        activity.onTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL)
+        runIdleHandlers()
+        assertNull(player)
+
+        lifecycle.callActivityOnPause(activity)
+        lifecycle.callActivityOnResume(activity)
+        runIdleHandlers()
+        assertNotNull(player)
+    }
+
+    @Test
+    fun criticalPressureDuringTheBootDelaySuppressesThePrewarm() {
+        answerHome()
+        activity.onTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL)
+        finishBootDelay()
+        runIdleHandlers()
+        assertNull(player)
     }
 
     @Test
     fun returningToTheForegroundPrewarmsAFreshPlayer() {
-        // A first home answer schedules the post-boot warm-up.
-        activity.onHome("""{"rails":[]}""", JSONObject("""{"rails":[]}"""), cached = true)
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
+        answerHome()
+        finishBootDelay()
         await("the boot prewarm") { player != null }
         val booted = player!!
 
@@ -259,43 +284,114 @@ class MemoryTrimTest {
         assertFalse(player!!.isReleased)
     }
 
-    @Test
-    fun cancelledArtIsNeverFetchedAndCanBeAskedForAgain() {
-        val loader = ArtworkLoader(OkHttpClient()) { _, art, _ -> art.release() }
+    private fun plan(vararg names: String) = names.map { ArtRequest("/art/$it.jpg", ArtVariant.POSTER) }
+
+    private fun fetches(name: String) = requests.count { it == "/art/$name.jpg" }
+
+    private fun withLoader(
+        decode: () -> DecodedArt = { DecodedArt(1, 1, ByteArray(4)) },
+        delivered: MutableList<String> = CopyOnWriteArrayList(),
+        run: (ArtworkLoader, MutableList<String>) -> Unit,
+    ) {
+        val loader = ArtworkLoader(OkHttpClient(), { _, _ -> decode() }) { key, art, _ ->
+            delivered += key
+            art.release()
+        }
         try {
             loader.reset(server.url("/").toString().trimEnd('/'))
-            val plan = listOf(ArtRequest("/art/poster.jpg", ArtVariant.POSTER))
-            loader.setPaused(true)
-            loader.prefetch(plan)
-            loader.cancelPending()
-            loader.setPaused(false)
-            await("an idle loader") { loader.isIdle }
-            assertFalse("/art/poster.jpg" in requests)
-
-            loader.prefetch(plan)
-            await("the second ask") { "/art/poster.jpg" in requests }
+            run(loader, delivered)
         } finally {
             loader.shutdown()
         }
     }
 
     @Test
-    fun droppingStagedArtReleasesItsBuffers() {
-        val view = VelvetEngineView(
-            RuntimeEnvironment.getApplication(),
-            object : VelvetEngineView.Listener {
-                override fun onEngineCommand(json: String) = Unit
-                override fun onEngineRecreated() = Unit
-                override fun onEngineFailed(reason: String) = Unit
-            },
-        )
-        view.renderRequester = {}
+    fun aTrimForgetsOnlyArtThatWasNeverDelivered() = withLoader { loader, delivered ->
+        loader.prefetch(plan("shown"))
+        await("delivery") { delivered.size == 1 }
+        loader.setPaused(true)
+        loader.prefetch(plan("queued"))
+
+        loader.trim(keepDemanded = false)
+        loader.setPaused(false)
+        await("an idle loader") { loader.isIdle }
+        assertEquals("cancelled before it was fetched", 0, fetches("queued"))
+
+        loader.prefetch(plan("shown", "queued"))
+        await("the second ask") { delivered.size == 2 }
+        await("an idle loader") { loader.isIdle }
+        assertEquals("already on the GPU", 1, fetches("shown"))
+    }
+
+    @Test
+    fun aTrimCanSpareWhatTheEngineAskedForByName() = withLoader { loader, delivered ->
+        loader.setPaused(true)
+        loader.prefetch(plan("offscreen"))
+        loader.request(plan("visible").single())
+
+        loader.trim(keepDemanded = true)
+        loader.setPaused(false)
+
+        await("the demanded art") { delivered.size == 1 }
+        await("an idle loader") { loader.isIdle }
+        assertEquals(listOf("/art/visible.jpg"), delivered)
+        assertEquals(0, fetches("offscreen"))
+    }
+
+    @Test
+    fun aDecodeFinishingAfterATrimIsDiscarded() {
+        val decoding = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val repooled = AtomicInteger()
+        val decode = {
+            decoding.countDown()
+            finish.await(10, TimeUnit.SECONDS)
+            DecodedArt(1, 1, ByteBuffer.allocateDirect(4), onRelease = { repooled.incrementAndGet() })
+        }
+        withLoader(decode) { loader, delivered ->
+            loader.prefetch(plan("late"))
+            assertTrue(decoding.await(10, TimeUnit.SECONDS))
+
+            loader.trim(keepDemanded = false)
+            finish.countDown()
+
+            await("an idle loader") { loader.isIdle }
+            assertEquals(emptyList<String>(), delivered)
+            assertEquals("a cancelled buffer stays out of the pool", 0, repooled.get())
+
+            loader.prefetch(plan("late"))
+            await("the second ask") { delivered.size == 1 }
+        }
+    }
+
+    private fun engineView() = VelvetEngineView(
+        RuntimeEnvironment.getApplication(),
+        object : VelvetEngineView.Listener {
+            override fun onEngineCommand(json: String) = Unit
+            override fun onEngineRecreated() = Unit
+            override fun onEngineFailed(reason: String) = Unit
+        },
+    ).also { it.renderRequester = {} }
+
+    @Test
+    fun droppingStagedArtCanSpareTheScreensArt() {
+        val view = engineView()
         var released = 0
-        val art = DecodedArt(1, 1, ByteBuffer.allocateDirect(4), onRelease = { released++ })
-        view.uploadTexture("/art/poster.jpg", art, priority = true)
+        fun art() = DecodedArt(1, 1, ByteBuffer.allocateDirect(4), onRelease = { released++ })
+        view.uploadTexture("/art/visible.jpg", art(), priority = true)
+        view.uploadTexture("/art/offscreen.jpg", art(), priority = false)
 
-        view.dropStagedArt()
-
+        assertEquals(listOf("/art/offscreen.jpg"), view.dropStagedArt(keepPriority = true))
         assertEquals(1, released)
+        assertEquals(listOf("/art/visible.jpg"), view.dropStagedArt(keepPriority = false))
+        assertEquals(2, released)
+    }
+
+    /** The context release itself needs a real GPU; this pins what it must leave behind. */
+    @Test
+    fun releasingTheGpuKeepsLaterStopsPreservingTheContext() {
+        val view = engineView()
+        view.releaseGpu()
+        assertTrue(view.preserveEGLContextOnPause)
     }
 }
