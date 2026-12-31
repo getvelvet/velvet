@@ -873,17 +873,27 @@ internal class FastStartMatroskaExtractor(
  * On initial playback start (`!firstFrameRendered && !rebuffering`), allows ExoPlayer to enter
  * `STATE_READY` and decode/render Frame 0 as soon as [initialPlaybackUs] (~1 frame = 42 ms) is
  * buffered instead of stalling for 350–600 ms (~3.5–5.5 MiB) of 4K Dolby Vision bitstream.
+ * When the audio is itself an HDMI bitstream, the start waits for [initialBitstreamPlaybackUs].
  * Once Frame 0 renders — or on any rebuffer — delegates strictly to [DefaultLoadControl]
  * (`BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 3_000`, `MIN_BUFFER_MS = 15_000`, 40 MiB cap).
  */
 internal class IgnitionLoadControl(
     private val delegate: DefaultLoadControl,
     private val initialPlaybackUs: Long = INITIAL_FIRST_FRAME_BUFFER_US,
+    private val initialBitstreamPlaybackUs: Long = INITIAL_BITSTREAM_BUFFER_US,
+    /**
+     * Whether the playing audio track goes to an HDMI receiver as a bitstream. Asked on the playback
+     * thread for each start decision, so it needs no reset on track switches, seeks or new items.
+     */
+    private val isHdmiBitstream: () -> Boolean = { false },
     private val minRecoveryBufferUs: Long = MIN_RECOVERY_BUFFER_US,
     private val maxRecoveryBufferBytes: Int = MAX_RECOVERY_BUFFER_BYTES,
 ) : LoadControl {
     @Volatile
     private var firstFrameRendered: Boolean = false
+
+    /** Whether playback was allowed to start since the last prepare. Playback thread only. */
+    private var startAllowed: Boolean = false
 
     /** The last period to finish preparing. Playback thread only. */
     private var preparedPeriodId: MediaSource.MediaPeriodId? = null
@@ -898,6 +908,7 @@ internal class IgnitionLoadControl(
 
     override fun onPrepared(playerId: PlayerId) {
         firstFrameRendered = false
+        startAllowed = false
         preparedPeriodId = null
         delegate.onPrepared(playerId)
     }
@@ -953,15 +964,33 @@ internal class IgnitionLoadControl(
     ): Boolean = delegate.shouldContinuePreloading(playerId, timeline, mediaPeriodId, bufferedDurationUs)
 
     override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
-        if (!firstFrameRendered && !parameters.rebuffering && parameters.bufferedDurationUs >= initialPlaybackUs) {
-            return true
+        // The delegate also starts early for live streams and at its byte cap, so always ask it too.
+        val start = hasInitialRunway(parameters) || delegate.shouldStartPlayback(parameters)
+        if (start) startAllowed = true
+        return start
+    }
+
+    private fun hasInitialRunway(parameters: LoadControl.Parameters): Boolean {
+        if (parameters.rebuffering) return false
+        if (isHdmiBitstream()) {
+            // Media3 shows frame 0 while still buffering, so [firstFrameRendered] usually flips during
+            // this longer wait. Ending the runway there would make it the delegate's 350 ms.
+            return !startAllowed && parameters.bufferedDurationUs >= initialBitstreamPlaybackUs
         }
-        return delegate.shouldStartPlayback(parameters)
+        return !firstFrameRendered && parameters.bufferedDurationUs >= initialPlaybackUs
     }
 
     companion object {
         /** ~1 video frame at 24 fps (42 ms) for fast initial frame-0 release. */
         const val INITIAL_FIRST_FRAME_BUFFER_US: Long = 42_000L
+
+        /**
+         * Initial buffer for bitstream audio over HDMI, whose `AudioTrack` underruns when started on
+         * a single video frame's worth of data. It equals the duration Media3 sizes passthrough
+         * `AudioTrack` buffers from (`DefaultAudioTrackBufferSizeProvider`), and stays below the
+         * 350 ms used after seeks.
+         */
+        const val INITIAL_BITSTREAM_BUFFER_US: Long = 250_000L
 
         /**
          * Minimum buffered duration that may load past the byte cap (e.g. 40 MiB on 32-bit Fire TV),

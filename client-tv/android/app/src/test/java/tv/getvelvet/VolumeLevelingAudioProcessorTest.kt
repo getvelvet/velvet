@@ -298,6 +298,24 @@ class VolumeLevelingAudioProcessorTest {
         assertTrue("PCM audio/raw must always stay supported", sink.supportsFormat(pcm))
     }
 
+    @Test
+    fun sinkReportsABitstreamOnlyWhileConfiguredWithAnEncodedFormat() {
+        val sink = PcmPreferringAudioSink(FakePassthroughAudioSink(emptySet())) { false }
+        val pcm = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_RAW).setPcmEncoding(C.ENCODING_PCM_16BIT).build()
+        assertFalse(sink.isBitstream)
+        for (mime in AudioOutput.HDMI_EARC.preferredAudioMimeTypes) {
+            sink.configure(Format.Builder().setSampleMimeType(mime).build(), 0, null)
+            assertTrue(mime, sink.isBitstream)
+            sink.flush()
+            assertTrue("A seek keeps the configuration of $mime", sink.isBitstream)
+            sink.configure(pcm, 0, null)
+            assertFalse("$mime to PCM", sink.isBitstream)
+        }
+        sink.configure(Format.Builder().setSampleMimeType(MimeTypes.AUDIO_TRUEHD).build(), 0, null)
+        sink.reset()
+        assertFalse("An item without audio has no bitstream", sink.isBitstream)
+    }
+
     private fun configuredProcessor(channels: Int, downmix: Boolean = true): VolumeLevelingAudioProcessor =
         VolumeLevelingAudioProcessor().apply {
             enabled = true

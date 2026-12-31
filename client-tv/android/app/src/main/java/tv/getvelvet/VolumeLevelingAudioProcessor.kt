@@ -400,6 +400,25 @@ internal class PcmPreferringAudioSink(
     @Volatile
     var preferPcmForLeveling: Boolean = false
 
+    /**
+     * Whether this sink was last configured with an encoded format, which it passes through, rather
+     * than PCM. Playback thread only. [MediaCodecAudioRenderer] is ready only once the sink holds
+     * audio, so this is current whenever Media3 decides whether to start playback.
+     */
+    var isBitstream: Boolean = false
+        private set
+
+    override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        super.configure(inputFormat, specifiedBufferSize, outputChannels)
+        isBitstream = inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW
+    }
+
+    // Media3 resets the audio renderer, and so this sink, when an item has no audio to play.
+    override fun reset() {
+        super.reset()
+        isBitstream = false
+    }
+
     private fun shouldDecodeToPcm(format: Format): Boolean {
         if (!preferPcmForLeveling) return false
         val mime = format.sampleMimeType ?: return false

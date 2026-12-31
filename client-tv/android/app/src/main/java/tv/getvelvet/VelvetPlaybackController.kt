@@ -80,7 +80,8 @@ class VelvetPlaybackController(
     private val context: Context,
     /** The configured brain, whose exact origin is the one local destination the player may open. */
     private val brainUrl: () -> String,
-    private var audioOutput: AudioOutput,
+    /** Written on the main thread; the playback thread reads it in [IgnitionLoadControl]. */
+    @Volatile private var audioOutput: AudioOutput,
     private val videoSurface: SurfaceView,
     private val videoFrame: AspectRatioFrameLayout,
     private val subtitles: VelvetSubtitleView,
@@ -2583,7 +2584,12 @@ class VelvetPlaybackController(
             .setTargetBufferBytes(maxBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
-        val loadControl = IgnitionLoadControl(baseLoadControl).also {
+        // Assigned by buildAudioSink during ExoPlayer.Builder.build(), before playback can start.
+        lateinit var playerAudioSink: PcmPreferringAudioSink
+        val loadControl = IgnitionLoadControl(
+            baseLoadControl,
+            isHdmiBitstream = { audioOutput == AudioOutput.HDMI_EARC && playerAudioSink.isBitstream },
+        ).also {
             ignitionLoadControl = it
         }
 
@@ -2675,6 +2681,7 @@ class VelvetPlaybackController(
                     .setAudioProcessors(arrayOf(levelingProcessor))
                     .build()
                 return PcmPreferringAudioSink(context, baseSink).also {
+                    playerAudioSink = it
                     audioSinkWrapper = it
                     syncAudioPipelineState()
                 }
