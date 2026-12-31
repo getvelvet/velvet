@@ -5,6 +5,7 @@ package tv.getvelvet
 import android.net.Uri
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.exoplayer.SeekParameters
@@ -107,9 +108,15 @@ class MkvIgnitionDataSourceTest {
         return out.copyOf(got)
     }
 
-    @Test
-    fun coldResumeUsesTheTargetRangeAndTheOriginalHeaderWithRealMedia3() {
-        // Three VP9 Clusters separated by Voids so seeks require real network reads.
+    private data class SyntheticSeekableMkv(
+        val bytes: ByteArray,
+        val middleOffset: Long,
+        val targetOffset: Long,
+        val cuesOffset: Long,
+    )
+
+    // Three VP9 Clusters (0s, 30s, 60s) separated by 1 MiB Voids so seeks require real Range reads.
+    private fun buildSyntheticSeekableMkv(): SyntheticSeekableMkv {
         fun bytes(vararg values: Int) = ByteArray(values.size) { values[it].toByte() }
         fun element(id: Int, data: ByteArray): ByteArray {
             val tag = ByteBuffer.allocate(4).putInt(id).array()
@@ -138,7 +145,18 @@ class MkvIgnitionDataSourceTest {
         val header = seekHead(first + video.size + target.size) + info + tracks
         val file = ebml + element(0x18538067, header + video + target + cues)
         val cuesOffset = file.size.toLong() - cues.size
-        val offset = cuesOffset - target.size
+        val targetOffset = cuesOffset - target.size
+        val middleOffset = targetOffset - video.size + beginning.size
+        return SyntheticSeekableMkv(file, middleOffset, targetOffset, cuesOffset)
+    }
+
+    @Test
+    fun coldResumeUsesTheTargetRangeAndTheOriginalHeaderWithRealMedia3() {
+        val mkv = buildSyntheticSeekableMkv()
+        val file = mkv.bytes
+        val cuesOffset = mkv.cuesOffset
+        val offset = mkv.targetOffset
+        val middle = mkv.middleOffset
         val requests = CopyOnWriteArrayList<RecordedRequest>()
         val server = rangeServer(file, requests)
         val controller = MkvIgnitionController(tempFolder.newFolder())
@@ -188,7 +206,6 @@ class MkvIgnitionDataSourceTest {
             assertEquals(offset, map.getSeekPoints(60_250_000L).first.position)
             assertFalse(map.isResolved())
             val original = map
-            val middle = offset - video.size + beginning.size
             fun seekToMiddle() {
                 player.seekTo(30_500)
                 TestPlayerRunHelper.runUntilPlaybackState(player, Player.STATE_READY)
@@ -214,6 +231,324 @@ class MkvIgnitionDataSourceTest {
             controller.release()
             server.shutdown()
         }
+    }
+
+    @Test
+    fun coldFastStartWithNullCapsuleKeyHydratesCuesForOutOfBufferSeeksWithoutWritingDiskCapsule() {
+        val mkv = buildSyntheticSeekableMkv()
+        val guestViewer = ViewerScope("http://127.0.0.1:7420", "fp", "tv", "guest")
+        assertNull(MkvIgnitionController.buildCapsuleKey("0123456789abcdef0123456789abcdef01234567", 0, guestViewer))
+
+        fun runCase(triggerFirstFrameBeforeSeek: Boolean) {
+            val requests = CopyOnWriteArrayList<RecordedRequest>()
+            val server = rangeServer(mkv.bytes, requests)
+            val cacheDir = tempFolder.newFolder()
+            val controller = MkvIgnitionController(cacheDir)
+            val url = server.url("/direct/episode.mkv").toString()
+            val clock = FakeClock(true)
+            val renderers = RenderersFactory { handler, video, _, _, _ ->
+                arrayOf(FakeVideoRenderer(clock.createHandler(handler.looper, null), video))
+            }
+            // Cap forward buffer at 20s so initial playback stops after the 30s Cluster and
+            // leaves the 60s Cluster strictly outside Media3's in-memory SampleQueue buffer.
+            val loadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(5_000, 20_000, 250, 1_000)
+                .build()
+            val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(), renderers)
+                .setLoadControl(loadControl)
+                .setClock(clock)
+                .build()
+            try {
+                val start = controller.armSession(
+                    url = url,
+                    capsuleKey = null,
+                    isMkv = true,
+                    startPositionMs = 0L,
+                    enableFastStart = true,
+                )
+                assertEquals(0L, start)
+                val factory = controller.wrapFactory(MkvIgnitionController.HttpSources(OkHttpClient()))
+                lateinit var map: DeferredCuesSeekMap
+                val source = ProgressiveMediaSource.Factory(factory, ExtractorsFactory {
+                    val createMap = checkNotNull(controller.captureSeekMapFactory(Uri.parse(url)))
+                    arrayOf(FastStartMatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED) { duration, firstCluster ->
+                        createMap(duration, firstCluster).also { map = it }
+                    })
+                }).setContinueLoadingCheckIntervalBytes(128 * 1024).createMediaSource(MediaItem.fromUri(url))
+
+                player.setSeekParameters(SeekParameters.PREVIOUS_SYNC)
+                player.setMediaSource(source, 0L)
+                player.prepare()
+                TestPlayerRunHelper.runUntilPlaybackState(player, Player.STATE_READY)
+
+                // Cold 0:00 fast-start must stay on a single continuous GET with no EOF Cues detour before Frame 0.
+                assertEquals("Expected single cold GET before first frame", 1, requests.size)
+                assertTrue(controller.currentSummary(), controller.currentSummary().contains("capsule=nokey faststart=1"))
+
+                if (triggerFirstFrameBeforeSeek) {
+                    controller.onFirstFrameRendered()
+                    val hydrateDeadline = System.currentTimeMillis() + 3_000L
+                    while (System.currentTimeMillis() < hydrateDeadline &&
+                        (!map.isResolved() || controller.hasRetainedHeadBuffer())
+                    ) {
+                        Thread.sleep(20)
+                    }
+                    assertTrue("Post-first-frame Cues hydration should resolve DeferredCuesSeekMap", map.isResolved())
+                    assertFalse("Null-key head buffer must be released after hydration", controller.hasRetainedHeadBuffer())
+                }
+
+                // Skip Intro / out-of-buffer forward seek to 60s Cluster must land at 60s, never snap back to 0:00.
+                player.seekTo(60_500L)
+                TestPlayerRunHelper.runUntilPlaybackState(player, Player.STATE_READY)
+
+                assertTrue("DeferredCuesSeekMap must resolve for null-key fast-start", map.isResolved())
+                assertEquals(60_000L, player.currentPosition)
+                assertEquals("bytes=${mkv.targetOffset}-", requests.last().getHeader("Range"))
+
+                val releaseDeadline = System.currentTimeMillis() + 2_000L
+                while (System.currentTimeMillis() < releaseDeadline && controller.hasRetainedHeadBuffer()) {
+                    Thread.sleep(20)
+                }
+                assertFalse("Null-key head buffer must not be retained after hydration", controller.hasRetainedHeadBuffer())
+
+                // Never persist any disk capsule when capsuleKey == null (direct URL or Guest profile).
+                val capsuleFiles = cacheDir.resolve("mkv-capsules").listFiles { f -> f.name.endsWith(".cap") }.orEmpty()
+                assertEquals("Null-key / Guest session must not write disk capsules", 0, capsuleFiles.size)
+            } finally {
+                player.release()
+                controller.release()
+                server.shutdown()
+            }
+        }
+
+        runCase(triggerFirstFrameBeforeSeek = true)
+        runCase(triggerFirstFrameBeforeSeek = false)
+    }
+
+    @Test
+    fun nullCapsuleKeyHeadTeeBoundsCleanupAndFailurePathsNeverStallOrLeak() {
+        val mkv = buildSyntheticSeekableMkv()
+        val client = OkHttpClient.Builder().build()
+        val upstreamFactory = MkvIgnitionController.HttpSources(client)
+
+        // 1. Head tee is strictly capped at HEAD_WINDOW_BYTES and released by clearSession().
+        run {
+            val server = rangeServer(mkv.bytes, CopyOnWriteArrayList())
+            val controller = MkvIgnitionController(tempFolder.newFolder())
+            val ds = controller.wrapFactory(upstreamFactory).createDataSource()
+            try {
+                val url = server.url("/capped.mkv").toString()
+                controller.armSession(url, capsuleKey = null, isMkv = true, startPositionMs = 0L, enableFastStart = true)
+                ds.open(DataSpec(Uri.parse(url)))
+                val got = readFully(ds, 700 * 1024)
+                assertEquals(700 * 1024, got.size)
+                assertEquals(MkvIgnitionController.HEAD_WINDOW_BYTES.toInt(), controller.retainedHeadBytes())
+                ds.close()
+                controller.clearSession()
+                assertFalse(controller.hasRetainedHeadBuffer())
+            } finally {
+                ds.close()
+                controller.release()
+                server.shutdown()
+            }
+        }
+
+        // 1b. Early seek before 512 KiB finishes hydrates from pendingHead, then releases buffers
+        // and stops teeing on subsequent reads without writing any disk capsule.
+        run {
+            val server = rangeServer(mkv.bytes, CopyOnWriteArrayList())
+            val cacheDir = tempFolder.newFolder()
+            val controller = MkvIgnitionController(cacheDir)
+            val ds = controller.wrapFactory(upstreamFactory).createDataSource()
+            try {
+                val url = server.url("/pending-head.mkv").toString()
+                controller.armSession(url, capsuleKey = null, isMkv = true, startPositionMs = 0L, enableFastStart = true)
+                ds.open(DataSpec(Uri.parse(url)))
+                // Read only 64 KiB (< HEAD_WINDOW_BYTES) so only pendingHead is populated.
+                assertEquals(64 * 1024, readFully(ds, 64 * 1024).size)
+                assertEquals(64 * 1024, controller.retainedHeadBytes())
+                val map = checkNotNull(controller.captureSeekMapFactory(Uri.parse(url)))(61_000_000L, 128L)
+                val point = map.getSeekPoints(60_500_000L).first
+                assertTrue(map.isResolved())
+                assertEquals(mkv.targetOffset, point.position)
+
+                val deadline = System.currentTimeMillis() + 2_000L
+                while (System.currentTimeMillis() < deadline && controller.hasRetainedHeadBuffer()) {
+                    Thread.sleep(20)
+                }
+                assertFalse(controller.hasRetainedHeadBuffer())
+
+                // Reading past 512 KiB afterwards must not re-retain head bytes.
+                assertEquals(600 * 1024, readFully(ds, 600 * 1024).size)
+                assertFalse(controller.hasRetainedHeadBuffer())
+                assertEquals(0, cacheDir.resolve("mkv-capsules").listFiles { f -> f.name.endsWith(".cap") }.orEmpty().size)
+            } finally {
+                ds.close()
+                controller.release()
+                server.shutdown()
+            }
+        }
+
+        // 2. Zero-byte close after successful open releases pendingHead immediately.
+        run {
+            val server = rangeServer(mkv.bytes, CopyOnWriteArrayList())
+            val controller = MkvIgnitionController(tempFolder.newFolder())
+            val ds = controller.wrapFactory(upstreamFactory).createDataSource()
+            try {
+                val url = server.url("/zero-byte-close.mkv").toString()
+                controller.armSession(url, capsuleKey = null, isMkv = true, startPositionMs = 0L, enableFastStart = true)
+                assertEquals(mkv.bytes.size.toLong(), ds.open(DataSpec(Uri.parse(url))))
+                assertTrue("open(0) must attach pendingHead before any read", controller.hasRetainedHeadBuffer())
+                ds.close()
+                assertFalse("Zero-byte close must release pendingHead", controller.hasRetainedHeadBuffer())
+            } finally {
+                ds.close()
+                controller.release()
+                server.shutdown()
+            }
+        }
+
+        // 2b. Partial first read + close followed by retry prefers the active fuller pendingHead
+        // instead of failing hydration on the truncated first prefix.
+        run {
+            val server = rangeServer(mkv.bytes, CopyOnWriteArrayList())
+            val controller = MkvIgnitionController(tempFolder.newFolder())
+            val ds = controller.wrapFactory(upstreamFactory).createDataSource()
+            try {
+                val url = server.url("/retry-after-partial.mkv").toString()
+                controller.armSession(url, capsuleKey = null, isMkv = true, startPositionMs = 0L, enableFastStart = true)
+                // Attempt 1 reads a truncated 20-byte prefix (before SeekHead/Tracks) then closes.
+                ds.open(DataSpec(Uri.parse(url)))
+                assertEquals(20, readFully(ds, 20).size)
+                ds.close()
+                assertEquals(20, controller.retainedHeadBytes())
+
+                // Attempt 2 reopens byte 0 and reads 64 KiB (< HEAD_WINDOW_BYTES) into pendingHead.
+                ds.open(DataSpec(Uri.parse(url)))
+                assertEquals(64 * 1024, readFully(ds, 64 * 1024).size)
+                val map = checkNotNull(controller.captureSeekMapFactory(Uri.parse(url)))(61_000_000L, 128L)
+                // Post-first-frame callback must wait while Attempt 2 is still capturing, not fail on 20 bytes.
+                controller.onFirstFrameRendered()
+                // Early seek must use Attempt 2's 64 KiB pendingHead and resolve Cues accurately.
+                assertEquals(mkv.targetOffset, map.getSeekPoints(60_500_000L).first.position)
+                assertTrue(map.isResolved())
+            } finally {
+                ds.close()
+                controller.release()
+                server.shutdown()
+            }
+        }
+
+        // 2c. clearSession() cancels an in-flight stalled Cues hydration HTTP call immediately.
+        run {
+            val cuesRequestArrived = CountDownLatch(1)
+            val server = MockWebServer().apply {
+                dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.getHeader("Range") != null) {
+                            cuesRequestArrived.countDown()
+                            return MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                        }
+                        return MockResponse()
+                            .setResponseCode(200)
+                            .setHeader("Content-Length", mkv.bytes.size.toString())
+                            .setBody(Buffer().write(mkv.bytes))
+                    }
+                }
+                start()
+            }
+            val hydrationCalls = CopyOnWriteArrayList<Call>()
+            val trackingFactory = MkvIgnitionController.HttpSources(Call.Factory { req ->
+                client.newCall(req).also { call ->
+                    if (req.header("Range") != null) hydrationCalls += call
+                }
+            })
+            val controller = MkvIgnitionController(tempFolder.newFolder())
+            val ds = controller.wrapFactory(trackingFactory).createDataSource()
+            try {
+                val url = server.url("/stalled-cues.mkv").toString()
+                controller.armSession(url, capsuleKey = null, isMkv = true, startPositionMs = 0L, enableFastStart = true)
+                ds.open(DataSpec(Uri.parse(url)))
+                readFully(ds, MkvIgnitionController.HEAD_WINDOW_BYTES.toInt())
+                checkNotNull(controller.captureSeekMapFactory(Uri.parse(url)))(61_000_000L, 128L)
+                controller.onFirstFrameRendered()
+                assertTrue("Expected stalled Cues Range request to start", cuesRequestArrived.await(3, TimeUnit.SECONDS))
+                controller.clearSession()
+                assertTrue("clearSession() must cancel in-flight Cues hydration call", hydrationCalls.any { it.isCanceled() })
+                assertFalse(controller.hasRetainedHeadBuffer())
+            } finally {
+                ds.close()
+                controller.release()
+                server.shutdown()
+            }
+        }
+
+        // 3. Early seek with head == null marks DeferredCuesSeekMap unavailable immediately (no 2s stall).
+        run {
+            val controller = MkvIgnitionController(tempFolder.newFolder())
+            controller.wrapFactory(upstreamFactory)
+            try {
+                val url = "https://cdn.example/no-head.mkv"
+                controller.armSession(url, capsuleKey = null, isMkv = true, startPositionMs = 0L, enableFastStart = true)
+                val map = checkNotNull(controller.captureSeekMapFactory(Uri.parse(url)))(60_000_000L, 4096L)
+                val startNs = System.nanoTime()
+                val seekPoints = map.getSeekPoints(30_000_000L)
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                assertEquals(4096L, seekPoints.first.position)
+                assertTrue("Early seek without teed head must not stall for 2s (took ${elapsedMs}ms)", elapsedMs < 500L)
+            } finally {
+                controller.release()
+            }
+        }
+
+        // 4. Failed Cues Range fetch (HTTP 500) marks map unavailable, releases head buffers, and writes no capsule.
+        run {
+            val server = MockWebServer().apply {
+                dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val range = request.getHeader("Range")
+                        if (range != null) return MockResponse().setResponseCode(500)
+                        return MockResponse()
+                            .setResponseCode(200)
+                            .setHeader("Content-Length", mkv.bytes.size.toString())
+                            .setBody(Buffer().write(mkv.bytes))
+                    }
+                }
+                start()
+            }
+            val cacheDir = tempFolder.newFolder()
+            val controller = MkvIgnitionController(cacheDir)
+            val ds = controller.wrapFactory(upstreamFactory).createDataSource()
+            try {
+                val url = server.url("/cues-500.mkv").toString()
+                controller.armSession(url, capsuleKey = null, isMkv = true, startPositionMs = 0L, enableFastStart = true)
+                ds.open(DataSpec(Uri.parse(url)))
+                readFully(ds, MkvIgnitionController.HEAD_WINDOW_BYTES.toInt())
+                assertTrue(controller.hasRetainedHeadBuffer())
+                val map = checkNotNull(controller.captureSeekMapFactory(Uri.parse(url)))(60_000_000L, 4096L)
+                controller.onFirstFrameRendered()
+
+                val deadline = System.currentTimeMillis() + 3_000L
+                while (System.currentTimeMillis() < deadline && controller.hasRetainedHeadBuffer()) {
+                    Thread.sleep(20)
+                }
+                assertFalse("Failed hydration must still release null-key head buffers", controller.hasRetainedHeadBuffer())
+                assertFalse(map.isResolved())
+
+                val startNs = System.nanoTime()
+                assertEquals(4096L, map.getSeekPoints(30_000_000L).first.position)
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                assertTrue("Seek after failed hydration must not stall (took ${elapsedMs}ms)", elapsedMs < 500L)
+                assertEquals(0, cacheDir.resolve("mkv-capsules").listFiles { f -> f.name.endsWith(".cap") }.orEmpty().size)
+            } finally {
+                ds.close()
+                controller.release()
+                server.shutdown()
+            }
+        }
+
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
     }
 
     @Test
