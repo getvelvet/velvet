@@ -1027,6 +1027,26 @@ async fn validate_secret(
                         configured_trakt_token(&request.slot, &secrets),
                     )
                 }
+            } else if request.slot == "realdebrid" {
+                let prev_tok = {
+                    let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
+                    secret_for_slot("realdebrid", &secrets).map(str::to_owned)
+                };
+                if let Some(access_token) = state
+                    .refresh_realdebrid_token_if_needed(
+                        crate::setup::RealDebridRefreshTrigger::OnDemand,
+                    )
+                    .await
+                {
+                    already_rotated = prev_tok.as_deref() != Some(access_token.as_str());
+                    (Some(access_token), None)
+                } else {
+                    let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
+                    (
+                        secret_for_slot(&request.slot, &secrets).map(str::to_owned),
+                        None,
+                    )
+                }
             } else {
                 let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
                 (
@@ -1036,7 +1056,11 @@ async fn validate_secret(
             }
         }
     };
-    let trakt_base = (request.slot == "trakt").then(|| state.trakt_api_base());
+    let base_override = match request.slot.as_str() {
+        "trakt" => Some(state.trakt_api_base()),
+        "realdebrid" => Some(state.realdebrid_api_base()),
+        _ => None,
+    };
     let (mut status, mut account) = match value.as_deref().map(str::trim) {
         Some(value) if value.len() <= 8192 && !value.chars().any(char::is_control) => {
             providers::validate_with_account(
@@ -1044,7 +1068,7 @@ async fn validate_secret(
                 &request.slot,
                 value,
                 token.as_deref(),
-                trakt_base.as_deref(),
+                base_override.as_deref(),
             )
             .await
         }
@@ -1066,7 +1090,30 @@ async fn validate_secret(
             "trakt",
             value.as_deref().unwrap_or(""),
             token.as_deref(),
-            trakt_base.as_deref(),
+            base_override.as_deref(),
+        )
+        .await;
+        status = retry.0;
+        account = retry.1;
+    } else if using_stored
+        && !already_rotated
+        && request.slot == "realdebrid"
+        && status == ProviderStatus::Invalid
+        && let Some(ref prev_tok) = value
+        && let Some(tok2) = state
+            .refresh_realdebrid_token_if_needed(crate::setup::RealDebridRefreshTrigger::Forced(
+                prev_tok,
+            ))
+            .await
+        && &tok2 != prev_tok
+    {
+        value = Some(tok2);
+        let retry = providers::validate_with_account(
+            &state.provider_http,
+            "realdebrid",
+            value.as_deref().unwrap_or(""),
+            None,
+            base_override.as_deref(),
         )
         .await;
         status = retry.0;
@@ -2325,5 +2372,135 @@ mod tests {
         assert!(open_report.slots.iter().all(|s| s.account.is_none()));
 
         trakt_server.abort();
+    }
+
+    #[tokio::test]
+    async fn validate_secret_rotates_realdebrid_oauth_on_401_and_skips_candidate_values() {
+        use axum::{
+            Json as AxumJson, Router,
+            extract::Request,
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let user_hits = Arc::new(AtomicUsize::new(0));
+        let th = token_hits.clone();
+        let uh = user_hits.clone();
+        let app = Router::new()
+            .route(
+                "/rest/1.0/user",
+                get(move |req: Request| {
+                    let uh = uh.clone();
+                    async move {
+                        uh.fetch_add(1, Ordering::Relaxed);
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok());
+                        if auth == Some("Bearer RD_ROTATED_OK_77") {
+                            (StatusCode::OK, AxumJson(serde_json::json!({"id": 7})))
+                        } else {
+                            (
+                                StatusCode::UNAUTHORIZED,
+                                AxumJson(serde_json::json!({"error": "bad_token"})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/oauth/v2/token",
+                post(move || {
+                    let th = th.clone();
+                    async move {
+                        th.fetch_add(1, Ordering::Relaxed);
+                        AxumJson(serde_json::json!({
+                            "access_token": "RD_ROTATED_OK_77",
+                            "refresh_token": "RD_REFRESH_SECRET_77",
+                            "expires_in": 86400
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::config::BrainConfig {
+            data_dir: root.path().join("data"),
+            plugins_dir: root.path().join("plugins"),
+            secrets_path: root.path().join("secrets.toml"),
+            ..Default::default()
+        };
+        std::fs::create_dir(&config.plugins_dir).unwrap();
+        let mut secrets = velvet_plugins::SecretConfig {
+            realdebrid_api_key: Some("RD_EXPIRED_OLD_77".into()),
+            ..Default::default()
+        };
+        secrets.extra_slots.insert(
+            "realdebrid_refresh_token".into(),
+            "RD_REFRESH_OLD_77".into(),
+        );
+        secrets
+            .extra_slots
+            .insert("realdebrid_client_id".into(), "RD_CID_77".into());
+        secrets
+            .extra_slots
+            .insert("realdebrid_client_secret".into(), "RD_CSEC_77".into());
+        secrets.extra_slots.insert(
+            "realdebrid_expires_at".into(),
+            (chrono::Utc::now() + chrono::Duration::hours(12)).to_rfc3339(),
+        );
+        crate::config::write_secrets_atomic(&config.secrets_path, &secrets).unwrap();
+        let mut state = BrainState::new(config, secrets).await.unwrap();
+        state
+            .device_auth
+            .set_realdebrid_base(format!("{base}/oauth/v2"));
+        let state = Arc::new(state);
+
+        // Candidate value validation must never trigger OAuth refresh.
+        let Json(candidate_res) = validate_secret(
+            State(state.clone()),
+            Ok(Json(SetupValidateRequest {
+                slot: "realdebrid".into(),
+                value: Some("candidate-bad-key".into()),
+            })),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        assert_eq!(candidate_res.status, ProviderStatus::Invalid);
+        assert_eq!(token_hits.load(Ordering::Relaxed), 0);
+
+        // Stored credential validation gets 401 -> rotates once -> succeeds without leaking secrets.
+        let Json(stored_res) = validate_secret(
+            State(state.clone()),
+            Ok(Json(SetupValidateRequest {
+                slot: "realdebrid".into(),
+                value: None,
+            })),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        assert!(stored_res.valid);
+        assert_eq!(stored_res.status, ProviderStatus::Ok);
+        assert_eq!(token_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(user_hits.load(Ordering::Relaxed), 3);
+        let rendered = serde_json::to_string(&stored_res).unwrap();
+        for needle in [
+            "RD_ROTATED_OK_77",
+            "RD_REFRESH_SECRET_77",
+            "RD_CID_77",
+            "RD_CSEC_77",
+        ] {
+            assert!(!rendered.contains(needle), "leaked {needle} in {rendered}");
+        }
+
+        server.abort();
     }
 }

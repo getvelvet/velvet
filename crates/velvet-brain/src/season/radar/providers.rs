@@ -104,6 +104,11 @@ async fn cache(
     hashes: &[String],
     generation: u64,
 ) -> Option<Vec<CacheAnswer>> {
+    if provider == "realdebrid" {
+        let _ = state
+            .refresh_realdebrid_token_if_needed(crate::setup::RealDebridRefreshTrigger::OnDemand)
+            .await;
+    }
     let budget = &state.preflight.budget;
     let permit = budget
         .acquire(
@@ -124,12 +129,57 @@ async fn cache(
         return None;
     }
     let scope = [provider.to_owned()];
-    let check = timeout(
+    let rd_token_before = (provider == "realdebrid")
+        .then(|| state.realdebrid_oauth_access_token())
+        .flatten();
+    let mut check = timeout(
         CACHE_WAIT,
         state.plugins.check_debrid_cache_with(Some(&scope), hashes),
     )
     .await
     .ok()?;
+    let mut permit = Some(permit);
+    if state.plugins.provider_generation() == generation
+        && let [(id, meter)] = check.meters.as_slice()
+        && let [(supplier, outcome)] = check.outcomes.as_slice()
+        && id == provider
+        && supplier == provider
+        && crate::setup::is_realdebrid_auth_failure(provider, outcome.as_ref().err(), meter)
+        && let Some(failed_token) = rd_token_before
+    {
+        if let Some(p) = permit.take() {
+            p.settle(f64::from(meter.requests));
+        }
+        if let Some(new_token) = state
+            .refresh_realdebrid_token_if_needed(crate::setup::RealDebridRefreshTrigger::Forced(
+                &failed_token,
+            ))
+            .await
+            && new_token != failed_token
+            && state.plugins.provider_generation() == generation
+        {
+            let retry_permit = budget
+                .acquire(
+                    &[provider],
+                    Priority::Background,
+                    oracle::check_cost(hashes.len()),
+                    Instant::now(),
+                )
+                .await
+                .ok()?;
+            if state.plugins.provider_generation() != generation {
+                retry_permit.settle(0.);
+                return None;
+            }
+            permit = Some(retry_permit);
+            check = timeout(
+                CACHE_WAIT,
+                state.plugins.check_debrid_cache_with(Some(&scope), hashes),
+            )
+            .await
+            .ok()?;
+        }
+    }
     let [(id, meter)] = check.meters.as_slice() else {
         return None;
     };
@@ -137,7 +187,9 @@ async fn cache(
         return None;
     };
     if state.plugins.provider_generation() != generation {
-        permit.settle(f64::from(meter.requests));
+        if let Some(p) = permit.take() {
+            p.settle(f64::from(meter.requests));
+        }
         return None;
     }
     let limited = match outcome {
@@ -153,7 +205,9 @@ async fn cache(
                 .unwrap_or(Duration::from_secs(30)),
         );
     }
-    permit.settle(f64::from(meter.requests));
+    if let Some(p) = permit.take() {
+        p.settle(f64::from(meter.requests));
+    }
     if id != provider
         || supplier != provider
         || meter.rate_limited

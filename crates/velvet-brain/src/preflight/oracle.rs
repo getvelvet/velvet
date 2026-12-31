@@ -540,6 +540,7 @@ fn refresh_accounts(state: &BrainState, providers: &[String], generation: u64, n
         let Some(tick) = state.preflight.accounts.claim(provider, generation, now) else {
             continue;
         };
+        let refresher = (provider == "realdebrid").then(|| state.realdebrid_refresher());
         tokio::spawn(super::accounts::refresh(
             state.plugins.clone(),
             state.preflight.budget.clone(),
@@ -547,6 +548,7 @@ fn refresh_accounts(state: &BrainState, providers: &[String], generation: u64, n
             provider.clone(),
             generation,
             tick,
+            refresher,
         ));
     }
 }
@@ -580,6 +582,16 @@ async fn check_provider(
     use tokio::time::Instant;
     let mut result = BatchResult::default();
     let scope = [provider.to_owned()];
+    if provider == "realdebrid" {
+        let _ = tokio::time::timeout_at(
+            deadline,
+            state.refresh_realdebrid_token_if_needed(
+                crate::setup::RealDebridRefreshTrigger::OnDemand,
+            ),
+        )
+        .await;
+    }
+    let mut auth_retried = false;
     let mut batches = hashes.chunks(batch_size(provider)).peekable();
     while let Some(batch) = batches.next() {
         let now = Instant::now();
@@ -601,20 +613,105 @@ async fn check_provider(
             result.failure = Some("check_incomplete");
             break;
         };
+        let mut permit = Some(permit);
         let started = Instant::now();
         if generation != state.plugins.provider_generation() || started >= deadline {
-            permit.settle(0.);
+            if let Some(p) = permit.take() {
+                p.settle(0.);
+            }
             result.failure = Some("check_incomplete");
             break;
         }
-        let check = state
+        let rd_token_before = (provider == "realdebrid" && !auth_retried)
+            .then(|| state.realdebrid_oauth_access_token())
+            .flatten();
+        let mut check = state
             .plugins
             .check_debrid_cache_until(Some(&scope), batch, deadline)
             .await;
-        let used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
+        let mut used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
         if generation != state.plugins.provider_generation() {
-            permit.settle(f64::from(used));
+            if let Some(p) = permit.take() {
+                p.settle(f64::from(used));
+            }
             break;
+        }
+        let rd_auth_failed = provider == "realdebrid"
+            && check.outcomes.iter().any(|(id, outcome)| {
+                let meter = check
+                    .meters
+                    .iter()
+                    .find(|(m, _)| m == id)
+                    .map(|(_, m)| *m)
+                    .unwrap_or_default();
+                crate::setup::is_realdebrid_auth_failure(id, outcome.as_ref().err(), &meter)
+            });
+        if rd_auth_failed && let Some(failed_token) = rd_token_before {
+            auth_retried = true;
+            if let Some(p) = permit.take() {
+                p.settle(f64::from(used));
+            }
+            let refreshed = tokio::time::timeout_at(
+                deadline,
+                state.refresh_realdebrid_token_if_needed(
+                    crate::setup::RealDebridRefreshTrigger::Forced(&failed_token),
+                ),
+            )
+            .await;
+            if generation != state.plugins.provider_generation() {
+                break;
+            }
+            match refreshed {
+                Err(_) => {
+                    // Waiter timed out while the detached rotation continues;
+                    // do not report the stale pre-rotation 401 as auth_failed.
+                    result.failure = Some("check_incomplete");
+                    break;
+                }
+                Ok(Some(new_token)) if new_token != failed_token => {
+                    let retry_now = Instant::now();
+                    if deadline.saturating_duration_since(retry_now) < Duration::from_millis(500) {
+                        result.failure = Some("check_incomplete");
+                        break;
+                    }
+                    let retry_by = match priority {
+                        Priority::Interactive => (retry_now + CHECK_BUDGET_WAIT).min(deadline),
+                        Priority::Background => retry_now,
+                    };
+                    let Ok(retry_permit) = state
+                        .preflight
+                        .budget
+                        .acquire(&[provider], priority, check_cost(batch.len()), retry_by)
+                        .await
+                    else {
+                        result.denied = priority == Priority::Background;
+                        result.failure = Some("check_incomplete");
+                        break;
+                    };
+                    permit = Some(retry_permit);
+                    if generation != state.plugins.provider_generation()
+                        || Instant::now() >= deadline
+                    {
+                        if let Some(p) = permit.take() {
+                            p.settle(0.);
+                        }
+                        result.failure = Some("check_incomplete");
+                        break;
+                    }
+                    check = state
+                        .plugins
+                        .check_debrid_cache_until(Some(&scope), batch, deadline)
+                        .await;
+                    used = check.meters.iter().map(|(_, m)| m.requests).sum::<u32>();
+                    if generation != state.plugins.provider_generation() {
+                        if let Some(p) = permit.take() {
+                            p.settle(f64::from(used));
+                        }
+                        break;
+                    }
+                }
+                Ok(_) => {}
+            }
         }
         // One cooldown per provider, installed before the permit refunds and
         // wakes waiters: the upstream's own Retry-After (a 429, or a 503 with
@@ -677,7 +774,9 @@ async fn check_provider(
             }
         }
         // Unused prepaid requests go back to this provider's bucket.
-        permit.settle(f64::from(used));
+        if let Some(p) = permit.take() {
+            p.settle(f64::from(used));
+        }
         if check.outcomes.is_empty() {
             result.failure = Some("check_incomplete");
         }

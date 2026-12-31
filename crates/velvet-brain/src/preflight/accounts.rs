@@ -237,16 +237,23 @@ fn age(now: DateTime<Utc>, at: DateTime<Utc>) -> Duration {
 /// One refresh tick for `provider`: up to [`PAGES_PER_TICK`] pages, each
 /// under background debrid budget (one prepaid request per page, the unused
 /// part settled back).
-pub async fn refresh(
+pub(crate) async fn refresh(
     plugins: PluginHost,
     budget: DebridBudgetPool,
     accounts: Arc<AccountSnapshots>,
     provider: String,
     generation: u64,
     tick: Tick,
+    refresher: Option<crate::setup::RealDebridRefresher>,
 ) {
+    if let Some(ref r) = refresher {
+        let _ = r
+            .refresh_if_needed(crate::setup::RealDebridRefreshTrigger::OnDemand)
+            .await;
+    }
     let mut cursor = tick.cursor;
     let mut failed = false;
+    let mut auth_retried = false;
     for _ in 0..PAGES_PER_TICK {
         // Rotated credentials: stop before spending budget on another account.
         if plugins.provider_generation() != generation {
@@ -264,9 +271,60 @@ pub async fn refresh(
                 break;
             }
         };
-        let outcome = plugins
+        let rd_token_before = refresher
+            .as_ref()
+            .filter(|_| !auth_retried)
+            .and_then(|r| r.oauth_access_token());
+        let mut outcome = plugins
             .debrid_account_hashes(&provider, cursor.as_deref(), Some(generation))
             .await;
+        let mut permit = Some(permit);
+        if outcome.generation == generation
+            && crate::setup::is_realdebrid_auth_failure(
+                &provider,
+                outcome.result.as_ref().err(),
+                &outcome.meter,
+            )
+            && let (Some(r), Some(failed_token)) = (refresher.as_ref(), rd_token_before)
+        {
+            auth_retried = true;
+            if let Some(p) = permit.take() {
+                p.settle(outcome.meter.requests as f64);
+            }
+            let refreshed = r
+                .refresh_if_needed(crate::setup::RealDebridRefreshTrigger::Forced(
+                    &failed_token,
+                ))
+                .await;
+            if plugins.provider_generation() != generation {
+                break;
+            }
+            if let Some(new_token) = refreshed
+                && new_token != failed_token
+            {
+                let retry_deadline = tokio::time::Instant::now() + PAGE_BUDGET_WAIT;
+                match budget
+                    .acquire(
+                        &[provider.as_str()],
+                        Priority::Background,
+                        cost,
+                        retry_deadline,
+                    )
+                    .await
+                {
+                    Ok(retry_permit) => {
+                        permit = Some(retry_permit);
+                        outcome = plugins
+                            .debrid_account_hashes(&provider, cursor.as_deref(), Some(generation))
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::debug!(plugin = %provider, error = %err, "account refresh retry deferred");
+                        break;
+                    }
+                }
+            }
+        }
         // The cooldown goes in before the permit refunds and wakes waiters:
         // the upstream's own backoff, else the plugin's typed limit.
         let typed_wait = match &outcome.result {
@@ -282,7 +340,9 @@ pub async fn refresh(
                 .unwrap_or(Duration::from_secs(30));
             budget.penalize(&provider, wait);
         }
-        permit.settle(outcome.meter.requests as f64);
+        if let Some(p) = permit.take() {
+            p.settle(outcome.meter.requests as f64);
+        }
         if outcome.generation != generation {
             // Read with rotated credentials: it describes another account.
             break;

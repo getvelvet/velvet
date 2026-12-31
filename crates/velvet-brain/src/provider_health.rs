@@ -304,7 +304,7 @@ impl velvet_plugins::HealthObserver for Observer {
         let Some(b) = self.0.upgrade() else { return };
         // Credential publishers hold the write side through health.changed(),
         // including OAuth rotation which preserves the provider generation.
-        let _credentials = b.secrets.read().unwrap();
+        let credentials = b.secrets.read().unwrap();
         // Component reloads take the host context write lock independently.
         // Keep its read side through both WAN and health publication.
         let Some(_generation) = b.plugins.guard_health_generation(health_generation) else {
@@ -326,7 +326,15 @@ impl velvet_plugins::HealthObserver for Observer {
             3000
         };
         let h = match failure_reason(m, None) {
-            Some("auth_failed") => H::AuthFailed,
+            Some("auth_failed") => {
+                // Defer passive AuthFailed for recoverable Real-Debrid OAuth
+                // sessions until the call site's single-flight refresh fails or
+                // the retry itself is rejected (when post-rotation cooldown is active).
+                if id == "realdebrid" && b.can_attempt_realdebrid_forced_refresh(&credentials) {
+                    return;
+                }
+                H::AuthFailed
+            }
             Some("quota_exceeded") => H::QuotaExceeded,
             Some("rate_limited") => H::RateLimited,
             Some("timeout" | "unreachable") => {
@@ -488,7 +496,7 @@ impl BrainState {
                     if debrid && let Some(wait) = self.preflight.budget.cooldown(id) {
                         e.cooldown = e.cooldown.max(Some(now + wait));
                     }
-                    if joined {
+                    if joined && (e.claim_status.is_some() || id != "realdebrid" || !manual) {
                         return e.claim_status;
                     }
                     if e.cooldown.is_some_and(|t| t > now) {
@@ -533,7 +541,20 @@ impl BrainState {
                 return self.probe_rotated_trakt(&current, manual).await;
             }
         }
-        let permit = if debrid {
+        if id == "realdebrid"
+            && let Some(current) = self
+                .refresh_realdebrid_token_if_needed(if manual {
+                    crate::setup::RealDebridRefreshTrigger::OnDemand
+                } else {
+                    crate::setup::RealDebridRefreshTrigger::Background
+                })
+                .await
+            && current != key
+        {
+            // Rotation publishes a new revision. Reclaim that slot.
+            return self.probe_rotated_realdebrid(&current, manual).await;
+        }
+        let mut permit = if debrid {
             let Ok(p) = self
                 .preflight
                 .budget
@@ -560,7 +581,11 @@ impl BrainState {
         } else {
             None
         };
-        let base = (id == "trakt").then(|| self.trakt_api_base());
+        let base = match id {
+            "trakt" => Some(self.trakt_api_base()),
+            "realdebrid" => Some(self.realdebrid_api_base()),
+            _ => None,
+        };
         let r = providers::probe(
             &self.provider_http,
             id,
@@ -576,6 +601,21 @@ impl BrainState {
             && current != prev
         {
             return self.probe_rotated_trakt(&current, manual).await;
+        }
+        if id == "realdebrid" && r.outcome == Outcome::Auth {
+            // Release the debrid permit before awaiting network/disk token refresh.
+            if let Some(p) = permit.take() {
+                p.settle(1.);
+            }
+            if let Some(current) = self
+                .refresh_realdebrid_token_if_needed(crate::setup::RealDebridRefreshTrigger::Forced(
+                    &key,
+                ))
+                .await
+                && current != key
+            {
+                return self.probe_rotated_realdebrid(&current, manual).await;
+            }
         }
         if manual && let Some(acct) = &r.account {
             self.set_trakt_account_for_session(fp.as_deref(), Some(acct.clone()))
@@ -629,6 +669,80 @@ impl BrainState {
         }
         self.publish_probe(id, revision, Some(&fp), r)
             .map(|r| r.status)
+    }
+
+    async fn probe_rotated_realdebrid(
+        self: &Arc<Self>,
+        token: &str,
+        manual: bool,
+    ) -> Option<ProviderStatus> {
+        let id = "realdebrid";
+        let mut joined = false;
+        let revision = loop {
+            let done = self.health.published.notified();
+            tokio::pin!(done);
+            {
+                let secrets = self.secrets.read().unwrap();
+                if secret_for_slot(id, &secrets) != Some(token) {
+                    return None;
+                }
+                let mut entries = self.health.entries.lock().unwrap();
+                let e = entries.entry(id.into()).or_default();
+                if !e.inflight {
+                    if joined && let Some(status) = e.claim_status {
+                        return Some(status);
+                    }
+                    e.inflight = true;
+                    e.claim_status = None;
+                    break e.revision;
+                }
+                if !manual {
+                    return None;
+                }
+                done.as_mut().enable();
+            }
+            joined = true;
+            done.await;
+        };
+        let _claim = Claim(&self.health, id, revision);
+        let Ok(permit) = self
+            .preflight
+            .budget
+            .acquire(
+                &[id],
+                if manual {
+                    Priority::Interactive
+                } else {
+                    Priority::Background
+                },
+                1.,
+                Instant::now()
+                    + if manual {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::ZERO
+                    },
+            )
+            .await
+        else {
+            return None;
+        };
+        let base = self.realdebrid_api_base();
+        let r = providers::probe(
+            &self.provider_http,
+            id,
+            token,
+            None,
+            Some(&base),
+            Some(&self.wan),
+        )
+        .await;
+        let result = self.publish_probe(id, revision, None, r);
+        if let Some(Outcome::RateLimited(s)) = result.as_ref().map(|r| r.outcome) {
+            self.preflight.budget.penalize(id, Duration::from_secs(s));
+        }
+        permit.settle(1.);
+        result.map(|r| r.status)
     }
 
     fn publish_probe(
@@ -912,5 +1026,178 @@ mod tests {
     fn user_labels_never_become_public_ids() {
         assert_eq!(public_id("my-personal-addon"), "provider");
         assert_eq!(public_id("torbox"), "torbox");
+    }
+
+    #[tokio::test]
+    async fn realdebrid_manual_probe_rotates_on_401_and_fails_closed_on_revoked_and_static_tokens()
+    {
+        use axum::{
+            Json, Router,
+            extract::Request,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let user_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let revoke_refresh = Arc::new(AtomicBool::new(false));
+        let reject_all_user = Arc::new(AtomicBool::new(false));
+        let uh = user_hits.clone();
+        let th = token_hits.clone();
+        let rr = revoke_refresh.clone();
+        let rau = reject_all_user.clone();
+
+        let app = Router::new()
+            .route(
+                "/rest/1.0/user",
+                get(move |req: Request| {
+                    let uh = uh.clone();
+                    let rau = rau.clone();
+                    async move {
+                        uh.fetch_add(1, Ordering::Relaxed);
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok());
+                        if !rau.load(Ordering::Relaxed) && auth == Some("Bearer rd-fresh-token") {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "id": 42,
+                                    "type": "premium",
+                                    "expiration": "2099-01-01T00:00:00Z"
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "bad_token", "error_code": 8})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/oauth/v2/token",
+                post(move || {
+                    let th = th.clone();
+                    let rr = rr.clone();
+                    async move {
+                        th.fetch_add(1, Ordering::Relaxed);
+                        if rr.load(Ordering::Relaxed) {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({"error": "invalid_grant"})),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "access_token": "rd-fresh-token",
+                                    "refresh_token": "rd-refresh-2",
+                                    "expires_in": 86400
+                                })),
+                            )
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("velvet-rd-health-{}", uuid::Uuid::new_v4()));
+        let cfg = crate::config::BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("config/secrets.toml"),
+            ..Default::default()
+        };
+        let mut secrets = SecretConfig {
+            realdebrid_api_key: Some("rd-expired-token".into()),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("realdebrid_refresh_token".into(), "rd-refresh-1".into());
+        secrets
+            .extra_slots
+            .insert("realdebrid_client_id".into(), "rd-cid".into());
+        secrets
+            .extra_slots
+            .insert("realdebrid_client_secret".into(), "rd-csec".into());
+        secrets.extra_slots.insert(
+            "realdebrid_expires_at".into(),
+            (Utc::now() + chrono::Duration::hours(12)).to_rfc3339(),
+        );
+        crate::config::write_secrets_atomic(&cfg.secrets_path, &secrets).unwrap();
+        let mut state = BrainState::new(cfg, secrets).await.unwrap();
+        state
+            .device_auth
+            .set_realdebrid_base(format!("{base}/oauth/v2"));
+        let state = Arc::new(state);
+
+        // 1) Reactive 401 rotation recovers probe & updates runtime health + subscription.
+        let status = state.manual_probe_status("realdebrid", true).await;
+        assert_eq!(status, ProviderStatus::Ok);
+        assert_eq!(token_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(user_hits.load(Ordering::Relaxed), 2);
+        let (health, sub) = state.health.snapshot("realdebrid");
+        assert_eq!(health.state, H::Healthy);
+        assert_eq!(sub.as_ref().map(|s| s.state.as_str()), Some("active"));
+
+        // 1b) Account-level refusal after successful rotation: post-rotation cooldown
+        // suppresses further /oauth/v2/token exchanges on subsequent probes.
+        reject_all_user.store(true, Ordering::Relaxed);
+        user_hits.store(0, Ordering::Relaxed);
+        token_hits.store(0, Ordering::Relaxed);
+        let refused_status = state.manual_probe_status("realdebrid", true).await;
+        assert_eq!(refused_status, ProviderStatus::Invalid);
+        assert_eq!(user_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(token_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(state.health.snapshot("realdebrid").0.state, H::AuthFailed);
+        reject_all_user.store(false, Ordering::Relaxed);
+
+        // 2) Revoked refresh token fails closed with Invalid + AuthFailed and no retry loop.
+        revoke_refresh.store(true, Ordering::Relaxed);
+        {
+            let mut s = state.secrets.write().unwrap();
+            s.realdebrid_api_key = Some("rd-revoked-access".into());
+            s.extra_slots.insert(
+                "realdebrid_refresh_token".into(),
+                "rd-revoked-refresh".into(),
+            );
+            s.extra_slots.insert(
+                "realdebrid_expires_at".into(),
+                (Utc::now() + chrono::Duration::hours(12)).to_rfc3339(),
+            );
+            crate::config::write_secrets_atomic(&state.config.secrets_path, &s).unwrap();
+        }
+        state.health.entries.lock().unwrap().clear();
+        user_hits.store(0, Ordering::Relaxed);
+        token_hits.store(0, Ordering::Relaxed);
+        let revoked_status = state.manual_probe_status("realdebrid", true).await;
+        assert_eq!(revoked_status, ProviderStatus::Invalid);
+        assert_eq!(user_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(token_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(state.health.snapshot("realdebrid").0.state, H::AuthFailed);
+
+        // 3) Permanent `/apitoken` 401 never hits /oauth/v2/token.
+        state
+            .update_secret_slot("realdebrid", Some("rd-bad-static-key".into()), false)
+            .unwrap();
+        user_hits.store(0, Ordering::Relaxed);
+        token_hits.store(0, Ordering::Relaxed);
+        let static_status = state.manual_probe_status("realdebrid", true).await;
+        assert_eq!(static_status, ProviderStatus::Invalid);
+        assert_eq!(user_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(token_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(state.health.snapshot("realdebrid").0.state, H::AuthFailed);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

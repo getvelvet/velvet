@@ -3221,29 +3221,73 @@ async fn resolve_debrid_budgeted(
     if let Some(error) = cooldown() {
         return Err(error);
     }
-    let permit = state
-        .preflight
-        .budget
-        .acquire(
-            &[provider],
-            crate::preflight::budget::Priority::Interactive,
-            f64::from(state.plugins.resolve_allowance(provider)),
-            (tokio::time::Instant::now() + PROVIDER_BUDGET_WAIT).min(deadline),
-        )
-        .await
-        .map_err(|_| cooldown().unwrap_or(PlayFailure::Local("debrid budget unavailable")))?;
-    if state.plugins.provider_generation() != generation {
-        permit.settle(0.);
-        return Err(PROVIDER_CHANGED.into());
+    if provider == "realdebrid" {
+        let _ = state
+            .refresh_realdebrid_token_if_needed(crate::setup::RealDebridRefreshTrigger::OnDemand)
+            .await;
     }
+    let acquire_permit = || async {
+        let permit = state
+            .preflight
+            .budget
+            .acquire(
+                &[provider],
+                crate::preflight::budget::Priority::Interactive,
+                f64::from(state.plugins.resolve_allowance(provider)),
+                (tokio::time::Instant::now() + PROVIDER_BUDGET_WAIT).min(deadline),
+            )
+            .await
+            .map_err(|_| cooldown().unwrap_or(PlayFailure::Local("debrid budget unavailable")))?;
+        if state.plugins.provider_generation() != generation {
+            permit.settle(0.);
+            return Err(PlayFailure::from(PROVIDER_CHANGED));
+        }
+        Ok(permit)
+    };
+    let rd_token_before = (provider == "realdebrid")
+        .then(|| state.realdebrid_oauth_access_token())
+        .flatten();
+    let mut permit = Some(acquire_permit().await?);
     let mut outcome = state
         .plugins
         .resolve_debrid_on(provider, info_hash, selector)
         .await;
+    if outcome.generation == generation
+        && state.plugins.provider_generation() == generation
+        && crate::setup::is_realdebrid_auth_failure(
+            provider,
+            outcome.result.as_ref().err(),
+            &outcome.meter,
+        )
+        && let Some(failed_token) = rd_token_before
+    {
+        if let Some(p) = permit.take() {
+            p.settle(f64::from(outcome.meter.requests));
+        }
+        if let Some(new_token) = state
+            .refresh_realdebrid_token_if_needed(crate::setup::RealDebridRefreshTrigger::Forced(
+                &failed_token,
+            ))
+            .await
+            && new_token != failed_token
+            && state.plugins.provider_generation() == generation
+        {
+            if let Some(error) = cooldown() {
+                return Err(error);
+            }
+            permit = Some(acquire_permit().await?);
+            outcome = state
+                .plugins
+                .resolve_debrid_on(provider, info_hash, selector)
+                .await;
+        }
+    }
     let cleanup = outcome.take_cleanup();
     let meter = &outcome.meter;
     if outcome.generation != generation || state.plugins.provider_generation() != generation {
-        permit.settle(f64::from(meter.requests));
+        if let Some(p) = permit.take() {
+            p.settle(f64::from(meter.requests));
+        }
         return Err(PROVIDER_CHANGED.into());
     }
     let failure = outcome.result.as_ref().err();
@@ -3269,7 +3313,9 @@ async fn resolve_debrid_budgeted(
             .unwrap_or(RATE_LIMIT_COOLDOWN);
         state.preflight.budget.penalize(provider, cooldown);
     }
-    permit.settle(f64::from(meter.requests));
+    if let Some(p) = permit.take() {
+        p.settle(f64::from(meter.requests));
+    }
     note_debrid_availability(state, provider, info_hash, started, &outcome).await;
     match outcome.result {
         Ok(playback) => Ok((playback, cleanup)),
