@@ -78,12 +78,89 @@ impl NativePlay {
     }
 }
 
+/// The episode a queued local file was picked for. An edited `.nfo` can give
+/// the same, unchanged file another show or number while it waits in the queue.
+struct LocalEpisode {
+    file_id: String,
+    media: String,
+    season: i64,
+    episode: i64,
+}
+
+impl LocalEpisode {
+    fn of(request: &Selection<'_>, file: &velvet_db::local::LocalFile) -> Option<Self> {
+        let media = request.media?;
+        if file.media_kind == "movie"
+            || velvet_db::is_native_media_id(media)
+            || local::file_id(media).is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            file_id: file.file_id.clone(),
+            media: media.to_owned(),
+            season: request.season?.into(),
+            episode: request.episode?.into(),
+        })
+    }
+
+    async fn current(&self, state: &BrainState) -> anyhow::Result<bool> {
+        let Some(file) = state
+            .db
+            .local_episode_file(&self.file_id, self.season, self.episode)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let local = velvet_db::local::parse_local_show_id(&self.media);
+        if local.is_some() || file.local_show_id.is_some() {
+            return Ok(file.local_show_id.as_deref() == local);
+        }
+        if file.match_state == 0 {
+            return Ok(false);
+        }
+        // Something has to say that the file is this very show. That nothing
+        // contradicts it is not enough: both may have been matched anew.
+        let known = async |imdb: &str| -> anyhow::Result<Option<i64>> {
+            let kind = velvet_db::imdb::ImdbKind::Show;
+            let found = state.db.tmdb_ids_for_imdb(&[(kind, imdb)]).await?;
+            Ok(found
+                .first()
+                .copied()
+                .flatten()
+                .and_then(|id| i64::try_from(id).ok()))
+        };
+        let asked_imdb = crate::imdb::parse_media_id(&self.media)
+            .map(|(_, imdb)| imdb)
+            .or_else(|| velvet_db::imdb::valid_imdb_id(&self.media).then_some(self.media.as_str()));
+        if let Some(asked) = crate::parse_tmdb_id(&self.media) {
+            let tmdb = match (file.tmdb_id, file.imdb_id.as_deref()) {
+                (None, Some(imdb)) => known(imdb).await?,
+                (tmdb, _) => tmdb,
+            };
+            if let Some(tmdb) = tmdb {
+                return Ok(i64::try_from(asked) == Ok(tmdb));
+            }
+        } else if let Some(asked) = asked_imdb {
+            if let Some(imdb) = file.imdb_id.as_deref() {
+                return Ok(imdb == asked);
+            }
+            if let (Some(tmdb), Some(asked)) = (file.tmdb_id, known(asked).await?) {
+                return Ok(tmdb == asked);
+            }
+        }
+        let work = state.db.resolve_legacy_media_id(&self.media).await?;
+        Ok(work.is_some() && work == file.work_id)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Admission {
     pub(super) exact: Option<Arc<ExactOffer>>,
     ledger: Option<(i64, String)>,
     file: Option<(String, u64)>,
     native: Option<Box<NativePlay>>,
+    episode: Option<Box<LocalEpisode>>,
 }
 
 impl Admission {
@@ -149,6 +226,7 @@ impl Admission {
                 }
                 admission.ledger =
                     Self::ledger(state, request.media, file.work_id.or(work), &file.uid).await?;
+                admission.episode = LocalEpisode::of(request, file).map(Box::new);
                 admission.file = pins::normalize_path(local::filename(file))
                     .map(|name| (name, file.revision.size_bytes as u64));
                 (
@@ -255,6 +333,7 @@ impl Admission {
             ledger,
             file,
             native: None,
+            episode: None,
         };
         // A queued Play Next may already be known bad. Do not mint a
         // provider link just to reject that same file.
@@ -322,6 +401,11 @@ impl Admission {
         } else {
             None
         };
+        if let Some(episode) = &self.episode
+            && !episode.current(state).await.map_err(|_| changed())?
+        {
+            return Err(changed());
+        }
         self.check_file(state, false).await
     }
 

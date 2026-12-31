@@ -787,8 +787,14 @@ paths:
         - name: tmdb_id
           in: path
           required: true
-          description: "TMDb ID, or the IMDb ID (`tt…`) of a `series:tt…` card."
-          schema: {oneOf: [{type: integer, minimum: 0}, {type: string, pattern: "^tt[0-9]{1,12}$"}]}
+          description: >-
+            TMDb ID, the IMDb ID (`tt…`) of a `series:tt…` card, or the local show ID (`lshow_…`) of a
+            `series:lshow_…` card.
+          schema:
+            oneOf:
+              - {type: integer, minimum: 0}
+              - {type: string, pattern: "^tt[0-9]{1,12}$"}
+              - {type: string, pattern: "^lshow_[0-9a-f]{16}$"}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
         - {$ref: "#/components/parameters/Prefetch"}
@@ -804,7 +810,9 @@ paths:
           description: "`CONTENT_BLOCKED`: the active profile can't see this title."
         "404":
           $ref: "#/components/responses/Error"
-          description: "`NO_EPISODE_LIST`: nothing lists the episodes of this IMDb-only show."
+          description: >-
+            `NO_EPISODE_LIST`: nothing lists the episodes of this IMDb-only show, or no available library holds this
+            local show or season.
         "409": {$ref: "#/components/responses/ProfileChanged"}
         "502": {$ref: "#/components/responses/Error", description: "`UPSTREAM_ERROR`."}
 
@@ -820,8 +828,14 @@ paths:
         - name: tmdb_id
           in: path
           required: true
-          description: "TMDb ID, or the IMDb ID (`tt…`) of a `series:tt…` card."
-          schema: {oneOf: [{type: integer, minimum: 0}, {type: string, pattern: "^tt[0-9]{1,12}$"}]}
+          description: >-
+            TMDb ID, the IMDb ID (`tt…`) of a `series:tt…` card, or the local show ID (`lshow_…`) of a
+            `series:lshow_…` card.
+          schema:
+            oneOf:
+              - {type: integer, minimum: 0}
+              - {type: string, pattern: "^tt[0-9]{1,12}$"}
+              - {type: string, pattern: "^lshow_[0-9a-f]{16}$"}
         - {name: season, in: path, required: true, schema: {type: integer, minimum: 0}}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -836,7 +850,9 @@ paths:
           description: "`CONTENT_BLOCKED`: the active profile can't see this title."
         "404":
           $ref: "#/components/responses/Error"
-          description: "`NO_EPISODE_LIST`: nothing lists the episodes of this IMDb-only show."
+          description: >-
+            `NO_EPISODE_LIST`: nothing lists the episodes of this IMDb-only show, or no available library holds this
+            local show or season.
         "409": {$ref: "#/components/responses/ProfileChanged"}
         "502": {$ref: "#/components/responses/Error", description: "`UPSTREAM_ERROR`."}
 
@@ -1800,7 +1816,7 @@ paths:
         "200":
           description: "Updated list. `outcome: \"already_available\"` means the title was saved, not followed."
           content: {application/json: {schema: {$ref: "#/components/schemas/Radar"}}}
-        "400": {$ref: "#/components/responses/BadRequest", description: Inconsistent title or coordinates.}
+        "400": {$ref: "#/components/responses/BadRequest", description: "Inconsistent title or coordinates, or a local-only show, which has no release to follow."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403":
           $ref: "#/components/responses/Error"
@@ -4480,6 +4496,7 @@ components:
         enabled: {type: boolean, default: true}
         removable: {type: boolean, default: false}
         sentinel: {type: [string, "null"]}
+        nfo_precedence: {$ref: "#/components/schemas/NfoPrecedence"}
       additionalProperties: false
     AddonInfo:
       type: object
@@ -5462,6 +5479,13 @@ components:
         title: {type: string}
         resume_secs: {type: number, format: double}
         is_resume: {type: boolean}
+    NfoPrecedence:
+      type: string
+      enum: [fallback, prefer_nfo]
+      default: fallback
+      description: >-
+        Whose title, plot, dates and artwork a matched title shows. `fallback`: the catalog's, with `.nfo` files and
+        local images filling gaps. `prefer_nfo`: the local ones. A file with `<lockdata>true</lockdata>` always wins.
     NowPlayingState:
       description: What a TV is playing.
       type: object
@@ -5559,6 +5583,7 @@ components:
         enabled: {type: [boolean, "null"]}
         removable: {type: [boolean, "null"]}
         sentinel: {type: [string, "null"]}
+        nfo_precedence: {anyOf: [{$ref: "#/components/schemas/NfoPrecedence"}, {type: "null"}]}
       additionalProperties: false
     PinClearRequest:
       type: object
@@ -6911,7 +6936,7 @@ components:
         setup_completed: {type: boolean}
     SetupLocalLibraryView:
       type: object
-      required: [id, name, path, kind, enabled, removable, sentinel, status, diagnostic, counts, scan]
+      required: [id, name, path, kind, enabled, removable, sentinel, nfo_precedence, status, diagnostic, counts, scan]
       properties:
         id: {type: string}
         name: {type: string}
@@ -6920,6 +6945,7 @@ components:
         enabled: {type: boolean}
         removable: {type: boolean}
         sentinel: {type: [string, "null"]}
+        nfo_precedence: {$ref: "#/components/schemas/NfoPrecedence"}
         status: {type: string}
         diagnostic: {$ref: "#/components/schemas/LocalLibraryDiagnostic"}
         counts: {$ref: "#/components/schemas/LocalLibraryCounts"}

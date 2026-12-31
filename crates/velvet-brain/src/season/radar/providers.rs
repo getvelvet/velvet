@@ -593,7 +593,7 @@ pub(super) async fn gather(
 ) -> Result<()> {
     if !state.plugins.builtin_scrapers_enabled()
         || state.plugins.builtin_scraper_count() == 0
-        || crate::local::file_id(&obs.request.media).is_some()
+        || crate::local::is_local_title(&obs.request.media)
         || crate::adapters::parse_adapter_media_id(&obs.request.media).is_some()
     {
         return Ok(());

@@ -23,6 +23,7 @@ pub(super) fn config(dir: &TempDir) -> LocalLibraryConfig {
         enabled: true,
         removable: true,
         sentinel: Some(".mounted".into()),
+        nfo_precedence: Default::default(),
     }
 }
 
@@ -486,7 +487,7 @@ async fn startup_scans_in_background_and_rescan_requests_share_a_pending_batch()
     assert_eq!(brain.db.local_inventory().await.unwrap().len(), 1);
 }
 
-async fn serve(brain: Arc<BrainState>) -> (String, tokio::task::JoinHandle<()>) {
+pub(super) async fn serve(brain: Arc<BrainState>) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { crate::http::serve(listener, brain).await.unwrap() });
@@ -1295,6 +1296,7 @@ fn macos_permission_denied_classification_includes_privacy_hint() {
         enabled: true,
         removable: true,
         sentinel: None,
+        nfo_precedence: Default::default(),
     };
     let eperm = std::io::Error::from_raw_os_error(libc::EPERM);
     let issue = scanner::classify_root_error(&cfg, &eperm);

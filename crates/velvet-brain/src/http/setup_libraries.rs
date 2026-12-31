@@ -26,7 +26,7 @@ use crate::local::preflight::{
 };
 use crate::local::{
     LibraryRescanError, LibraryScanView, LocalLibraryConfig, LocalLibraryKind, MATCH_STATE_MANUAL,
-    MATCH_STATE_UNMATCHED, RescanAccepted, valid_id,
+    MATCH_STATE_UNMATCHED, NfoPrecedence, RescanAccepted, valid_id,
 };
 
 const MAX_SETUP_LIBRARY_BODY: usize = 16 * 1024;
@@ -63,6 +63,8 @@ pub struct SetupLocalLibraryView {
     pub enabled: bool,
     pub removable: bool,
     pub sentinel: Option<String>,
+    #[serde(default)]
+    pub nfo_precedence: NfoPrecedence,
     pub status: String,
     pub diagnostic: LocalLibraryDiagnostic,
     pub counts: LocalLibraryCounts,
@@ -102,6 +104,8 @@ pub struct AddLibraryRequest {
     pub removable: bool,
     #[serde(default)]
     pub sentinel: Option<String>,
+    #[serde(default)]
+    pub nfo_precedence: NfoPrecedence,
 }
 
 fn default_enabled() -> bool {
@@ -123,6 +127,8 @@ pub struct PatchLibraryRequest {
     pub removable: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub sentinel: Option<Option<String>>,
+    #[serde(default)]
+    pub nfo_precedence: Option<NfoPrecedence>,
 }
 
 fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
@@ -228,6 +234,7 @@ async fn build_library_views(state: &BrainState) -> Result<Vec<SetupLocalLibrary
                 enabled: cfg.enabled,
                 removable: cfg.removable,
                 sentinel: cfg.sentinel,
+                nfo_precedence: cfg.nfo_precedence,
                 status,
                 diagnostic,
                 counts: lib_counts,
@@ -316,6 +323,7 @@ async fn add_library(
         enabled: request.enabled,
         removable: request.removable,
         sentinel,
+        nfo_precedence: request.nfo_precedence,
     };
 
     // Run mutation in an owned task so an HTTP disconnect cannot interrupt commit/rollback.
@@ -387,6 +395,7 @@ async fn update_library(
         enabled: request.enabled,
         removable: request.removable,
         sentinel,
+        nfo_precedence: request.nfo_precedence,
     };
 
     let state_for_op = state.clone();

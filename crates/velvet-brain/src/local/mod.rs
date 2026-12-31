@@ -14,10 +14,12 @@ mod fs_safe;
 mod fs_safe_darwin;
 pub(crate) mod matcher;
 pub(crate) mod nfo;
+pub(crate) mod overlay;
 mod owned;
 pub(crate) mod preflight;
 mod probe;
 mod scanner;
+mod sidecar_art;
 pub(crate) mod stream;
 pub(crate) mod tmdb_lookup;
 mod windows_policy;
@@ -37,7 +39,7 @@ use velvet_proto::{OpticalAudioBadge, StreamCandidate, StreamResolveRequest};
 use crate::BrainState;
 pub(crate) use changes::{InventoryChanges, same_match};
 use config_edit::{LibraryEditError, LibraryPatch, TomlOp, commit_toml_edit, rollback_toml_edit};
-pub(crate) use owned::OwnedLookup;
+pub(crate) use owned::{OwnedLookup, nfo_numbered};
 
 /// Wall-clock phase breakdown of one local scan (bench/diagnostics only).
 #[doc(hidden)]
@@ -100,6 +102,30 @@ impl LocalLibraryKind {
     }
 }
 
+/// Which side wins when a provider and a local `.nfo` both describe a title.
+/// An `.nfo` always fills what the provider lacks, and one with
+/// `<lockdata>true</lockdata>` always wins.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NfoPrecedence {
+    #[default]
+    Fallback,
+    PreferNfo,
+}
+
+impl NfoPrecedence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fallback => "fallback",
+            Self::PreferNfo => "prefer_nfo",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Fallback
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LocalLibraryConfig {
@@ -112,6 +138,9 @@ pub struct LocalLibraryConfig {
     #[serde(default)]
     pub removable: bool,
     pub sentinel: Option<String>,
+    // Older builds refuse unknown keys, so the default is never written.
+    #[serde(default, skip_serializing_if = "NfoPrecedence::is_default")]
+    pub nfo_precedence: NfoPrecedence,
 }
 
 fn enabled() -> bool {
@@ -264,6 +293,11 @@ pub(crate) fn probe_root_access(cfg: &LocalLibraryConfig) -> std::result::Result
 pub(crate) fn file_id(id: &str) -> Option<&str> {
     let raw = id.strip_prefix("local:")?;
     valid_id(raw).then_some(raw)
+}
+
+/// Titles no provider or scraper has ever heard of.
+pub(crate) fn is_local_title(media_id: &str) -> bool {
+    file_id(media_id).is_some() || velvet_db::local::parse_local_show_id(media_id).is_some()
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -512,6 +546,8 @@ pub(crate) struct LocalMedia {
     test_rate: Mutex<VecDeque<Instant>>,
     pub(crate) scanner_wake: Arc<Notify>,
     pub(crate) tmdb_cache: Mutex<tmdb_lookup::TmdbLookupCache>,
+    art_salt: tokio::sync::OnceCell<Arc<str>>,
+    unusable_art: Arc<Mutex<HashSet<String>>>,
     pub tickets: stream::Tickets,
 }
 
@@ -528,6 +564,8 @@ impl LocalMedia {
             test_rate: Mutex::new(VecDeque::new()),
             scanner_wake: Arc::new(Notify::new()),
             tmdb_cache: Default::default(),
+            art_salt: Default::default(),
+            unusable_art: Default::default(),
             tickets: stream::Tickets::new()?,
         })
     }
@@ -597,6 +635,12 @@ impl BrainState {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         (guard.generation, guard.configs.clone())
+    }
+
+    /// Changes with every edit of the library configuration.
+    pub(crate) fn local_generation(&self) -> u64 {
+        let libraries = self.local.libraries.read();
+        libraries.unwrap_or_else(|e| e.into_inner()).generation
     }
 
     pub(crate) fn allow_preflight_test(&self) -> bool {
@@ -888,11 +932,14 @@ impl BrainState {
         // superseded scan never discards unselected libraries' fast-scan caches.
         let mut selected_caches = scanner::ScanCache::new();
         for cfg in &configs {
-            if target_ids.as_ref().is_none_or(|set| set.contains(&cfg.id))
-                && let Some(entry) = cache.remove(&cfg.id)
-            {
-                selected_caches.insert(cfg.id.clone(), entry);
+            if !target_ids.as_ref().is_none_or(|set| set.contains(&cfg.id)) {
+                continue;
             }
+            let entry = match cache.remove(&cfg.id) {
+                Some(entry) => entry,
+                None => scanner::LibraryCache::with_images(self.load_art_index(&cfg.id).await),
+            };
+            selected_caches.insert(cfg.id.clone(), entry);
         }
         *self.local.publish_gate.lock().await = Some(HashMap::new());
         let prepared =
@@ -908,6 +955,7 @@ impl BrainState {
         let (live_gen, live_configs) = self.local_generation_and_configs();
         let live_ids: HashSet<&str> = live_configs.iter().map(|c| c.id.as_str()).collect();
         let superseded = captured_gen != live_gen;
+        let art = std::mem::take(&mut prepared.art);
 
         if !superseded {
             let publish_started = Instant::now();
@@ -925,6 +973,9 @@ impl BrainState {
             phases.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
             for (id, entry) in prepared.scanned_caches {
                 if live_ids.contains(id.as_str()) {
+                    if entry.images_changed {
+                        self.save_art_index(&id, &entry.images).await;
+                    }
                     cache.insert(id, entry);
                 }
             }
@@ -959,6 +1010,11 @@ impl BrainState {
                 };
                 sched.last_results.insert(id, (job_id.to_owned(), outcome));
             }
+        }
+        // The inventory is live already: a slow or broken image never holds it up.
+        drop(gate);
+        if !superseded && let Err(error) = self.publish_local_art(art).await {
+            tracing::warn!(%error, "could not update local artwork");
         }
         Ok(())
     }
@@ -1057,6 +1113,15 @@ impl BrainState {
             for id in &plan.clear_cache {
                 cache.remove(id);
             }
+        }
+        for id in &plan.clear_cache {
+            sidecar_art::forget_index(&self.db, id).await;
+        }
+        // No scan may follow that would notice what is no longer used.
+        if !plan.clear_cache.is_empty()
+            && let Err(error) = self.reclaim_local_art().await
+        {
+            tracing::warn!(%error, "could not reclaim local artwork");
         }
 
         let setup_completed = if !plan.to_scan.is_empty() {
@@ -1383,6 +1448,10 @@ fn build_reconcile_plan(
                         });
                         to_scan.insert(cfg.id.clone());
                     }
+                } else if cfg.enabled && old.nfo_precedence != cfg.nfo_precedence {
+                    // Display follows the setting as it is read. Only matches and
+                    // episode numbers need a new scan, and nothing stops playing.
+                    to_scan.insert(cfg.id.clone());
                 }
             }
         }
@@ -1443,7 +1512,18 @@ pub(crate) async fn reconcile_local_libraries_on_startup(
             _ => {}
         }
     }
-    db.apply_local_library_reconcile(&ops).await
+    db.apply_local_library_reconcile(&ops).await?;
+    // As after a live edit. `BrainState::initialize` then drops the images.
+    for op in &ops {
+        let (LocalLibraryReconcileOp::Delete { library_id }
+        | LocalLibraryReconcileOp::ResetInventory { library_id, .. }
+        | LocalLibraryReconcileOp::SetDisabled { library_id, .. }) = op
+        else {
+            continue;
+        };
+        sidecar_art::forget_index(db, library_id).await;
+    }
+    Ok(())
 }
 
 fn scope_covered_by(wanted: &ScanScope, existing: &ScanScope) -> bool {
@@ -1454,6 +1534,8 @@ fn scope_covered_by(wanted: &ScanScope, existing: &ScanScope) -> bool {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod nfo_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 #[cfg(all(test, windows))]

@@ -1507,6 +1507,10 @@ impl BrainState {
             self.hub.register_disconnected_device(profile);
         }
         profiles::restore_defaults(self).await?;
+        // `velvet.toml` may have lost a library while the Brain was off.
+        if let Err(err) = self.reclaim_local_art().await {
+            tracing::warn!(error = %err, "could not reclaim local artwork");
+        }
         Ok(())
     }
 
@@ -2672,7 +2676,7 @@ impl BrainState {
             .content_profile()
             .await
             .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
-        self.filter_home(&profile, &mut snapshot)
+        self.personalize_home(&profile, &mut snapshot)
             .await
             .map_err(|_| anyhow::anyhow!("home unavailable"))?;
         Ok(snapshot)
@@ -2756,23 +2760,26 @@ impl BrainState {
         state: &ShowWatchState<'_>,
         today: NaiveDate,
     ) -> Option<UpNextPick> {
-        let ledger = self
-            .air_ledgers
-            .read()
-            .unwrap()
-            .get(&state.tmdb_id)?
-            .clone();
         let season = state.anchor.season?;
-        // A partially built ledger can still advance within the anchor season.
-        if !ledger.has_episodes(season) {
-            return None;
-        }
         let watched = state
             .rows
             .iter()
             .filter(|r| r.watched)
             .filter_map(|r| r.season.zip(r.episode))
             .collect();
+        let tmdb_id = match state.show {
+            velvet_db::ShowRef::Tmdb(id) => id,
+            velvet_db::ShowRef::Local(id) => {
+                let view = self.db.local_show_view(id)?;
+                let anchor = (season, state.anchor.episode?);
+                return local::overlay::next_local_episode(&view, anchor, &watched, today);
+            }
+        };
+        let ledger = self.air_ledgers.read().unwrap().get(&tmdb_id)?.clone();
+        // A partially built ledger can still advance within the anchor season.
+        if !ledger.has_episodes(season) {
+            return None;
+        }
         series::pick_up_next(&ledger, season, state.anchor.episode?, &watched, today)
     }
 
@@ -3924,8 +3931,7 @@ impl BrainState {
         let has_scrapers = (self.plugins.builtin_scrapers_enabled()
             && self.plugins.builtin_scraper_count() > 0)
             || self.plugins.active_addon_count() > 0;
-        let scrape_enabled =
-            external && has_scrapers && local::file_id(&request.media_id).is_none();
+        let scrape_enabled = external && has_scrapers && !local::is_local_title(&request.media_id);
         let tmdb_for_hydrate = request
             .ids
             .tmdb
@@ -5740,6 +5746,13 @@ impl BrainState {
             return None;
         }
         let mut cached = self.db.get_catalog_item(media_id).await.ok().flatten();
+        if velvet_db::local::parse_local_show_id(media_id).is_some() {
+            // Its folder is the only source, whatever id a client sends along.
+            if let Some(item) = cached.as_mut() {
+                self.strip_dead_artwork_paths(item).await;
+            }
+            return cached.map(Hydration::Ready);
+        }
         let dead_art_stripped = match cached.as_mut() {
             Some(item) => self.strip_dead_artwork_paths(item).await,
             None => false,
@@ -6714,7 +6727,7 @@ pub(crate) fn artwork_rel_key_from_path(path: &str) -> Option<String> {
     Some(format!("{}/{sha}", variant.as_str()))
 }
 
-fn brain_artwork_path(variant: ArtworkVariant, sha256: &str) -> String {
+pub(crate) fn brain_artwork_path(variant: ArtworkVariant, sha256: &str) -> String {
     format!("/api/v1/artwork/{}/{sha256}.webp", variant.as_str())
 }
 

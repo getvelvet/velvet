@@ -5917,6 +5917,88 @@ test "IMDb-only addon shows load by IMDb id and continue under the TMDb id the B
     try expectCmd(&app, "{\"cmd\":\"load_work\",\"media_id\":\"anime:tt0388629\",\"imdb_id\":\"tt0388629\"}");
 }
 
+test "a local-only show loads by its own id, anime included, never through works" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "series:lshow_0123456789abcdef", "lshow_0123456789abcdef" },
+        .{ "anime:lshow_0123456789abcdef", "lshow_0123456789abcdef" },
+        .{ "series:lshow_0123456789ABCDEF", null },
+        .{ "series:lshow_0123", null },
+        .{ "movie:lshow_0123456789abcdef", null },
+        .{ "lshow_0123456789abcdef", null },
+        .{ "series:1399", null },
+    }) |case| {
+        const got = state.parseLocalShowId(case[0]);
+        if (case[1]) |want| try std.testing.expectEqualStrings(want, got.?) else try std.testing.expect(got == null);
+    }
+    app.section = .tv_shows;
+    app.tab = .trending;
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"trending","section":"tv","title":"TV","items":[
+        \\  {"id":"series:lshow_0123456789abcdef","ids":{},"kind":"series","title":"Looney Tunes","overview":""},
+        \\  {"id":"anime:lshow_fedcba9876543210","ids":{},"kind":"anime","title":"Shorts","overview":""}
+        \\]}]}
+    );
+    if (app.focus_zone != .content_grid) app.onDpad(.down);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_series\",\"show_id\":\"lshow_0123456789abcdef\",\"media_id\":\"series:lshow_0123456789abcdef\"}");
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:lshow_0123456789abcdef","ids":{},"kind":"series","title":"Looney Tunes","overview":""},
+        \\ "active_season":1930,
+        \\ "seasons":[{"season_number":1930,"name":"1930","overview":"","episode_count":1},
+        \\            {"season_number":1932,"name":"1932","overview":"","episode_count":1}],
+        \\ "episodes":[{"season":1930,"episode":1,"title":"Sinkin' in the Bathtub","overview":""}]}
+    );
+    try std.testing.expect(!app.series.loading);
+    drainCmds(&app);
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_season\",\"show_id\":\"lshow_0123456789abcdef\",\"season\":1932}");
+    app.onDpad(.back);
+
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_series\",\"show_id\":\"lshow_fedcba9876543210\",\"media_id\":\"anime:lshow_fedcba9876543210\"}");
+
+    try app.setSeriesJson(
+        \\{"item":{"id":"anime:lshow_fedcba9876543210","ids":{},"kind":"anime","title":"Shorts","overview":""},
+        \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":1},{"season_number":2,"name":"Season 2","episode_count":1}],
+        \\ "active_season":1,
+        \\ "episodes":[{"season":1,"episode":1,"title":"One","overview":""}],
+        \\ "next_up":null}
+    );
+    drainCmds(&app);
+    // Both spellings of a season's answer end the wait for it.
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_season\",\"show_id\":\"lshow_fedcba9876543210\",\"season\":2}");
+    try std.testing.expect(app.series.loading);
+    try app.setSeriesJson(
+        \\{"media_id":"anime:lshow_fedcba9876543210","tmdb_id":0,"season":2,"name":"Season 2","episodes":[{"season":2,"episode":1,"title":"Two","overview":""}]}
+    );
+    try std.testing.expect(!app.series.loading);
+    try std.testing.expectEqualStrings("Two", app.series.episodes[0].title);
+    app.onDpad(.left);
+    app.onDpad(.up);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_season\",\"show_id\":\"lshow_fedcba9876543210\",\"season\":1}");
+    // Another show's late answer doesn't.
+    try app.setSeriesJson(
+        \\{"media_id":"anime:lshow_0123456789abcdef","tmdb_id":0,"season":1,"name":"Season 1","episodes":[]}
+    );
+    try std.testing.expect(app.series.loading);
+    try app.setSeriesJson(
+        \\{"media_id":"series:lshow_fedcba9876543210","tmdb_id":0,"season":1,"name":"Season 1","episodes":[{"season":1,"episode":1,"title":"One","overview":""}]}
+    );
+    try std.testing.expect(!app.series.loading);
+    try std.testing.expectEqualStrings("One", app.series.episodes[0].title);
+}
+
 /// A Brain with TMDb: Movies Studios + Series Networks alongside their Lists (Popular kept there).
 const STUDIOS_NETWORKS_DISCOVERY =
     \\{"categories":[

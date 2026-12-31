@@ -18,6 +18,7 @@ pub(crate) struct OwnedLookup {
     pub work_id: Option<i64>,
     pub tmdb_id: Option<i64>,
     pub imdb_id: Option<String>,
+    pub local_show_id: Option<String>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub abs_episode: Option<i64>,
@@ -27,6 +28,17 @@ pub(crate) struct OwnedLookup {
 
 fn agrees<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
     !matches!((a, b), (Some(x), Some(y)) if x != y)
+}
+
+/// An `.nfo` says the file holds this episode, so its name doesn't have to.
+pub(crate) fn nfo_numbered(
+    units: &[velvet_db::local::LocalUnit],
+    season: Option<i64>,
+    episode: Option<i64>,
+) -> bool {
+    units
+        .iter()
+        .any(|unit| unit.from_nfo && Some(unit.season) == season && Some(unit.episode) == episode)
 }
 
 impl OwnedLookup {
@@ -70,10 +82,17 @@ impl OwnedLookup {
             work_id,
             tmdb_id: req.ids.tmdb.or(tmdb).and_then(|id| i64::try_from(id).ok()),
             imdb_id: req.ids.imdb.clone().or_else(|| imdb.map(str::to_owned)),
+            local_show_id: velvet_db::local::parse_local_show_id(media).map(str::to_owned),
             season: req.season.map(i64::from),
             episode: req.episode.map(i64::from),
             ..Self::default()
         };
+        if lookup.local_show_id.is_some() {
+            // Only its own files are this show. An id a client sends along can
+            // only belong to something else.
+            lookup.tmdb_id = None;
+            lookup.imdb_id = None;
+        }
         if native {
             let Some(id) = work_id else {
                 return Ok(None);
@@ -271,22 +290,26 @@ impl OwnedLookup {
                 season: self.season,
                 episode: self.episode,
                 abs_episode: self.abs_episode,
+                local_show_id: self.local_show_id.as_deref(),
             })
             .await?;
-        if self.native_episode() {
+        let ids: Vec<_> = files.iter().map(|f| f.file_id.as_str()).collect();
+        let units = state.db.local_units_for_files(&ids).await?;
+        files.retain(|f| {
+            let units = units.get(&f.file_id).map_or(&[][..], Vec::as_slice);
             // An unnumbered combined file can satisfy the SQL EXISTS for
             // several different episodes. Radar only accepts a single unit.
-            let ids: Vec<_> = files.iter().map(|f| f.file_id.as_str()).collect();
-            let units = state.db.local_units_for_files(&ids).await?;
-            files.retain(|f| units.get(&f.file_id).is_some_and(|rows| rows.len() == 1));
-        }
-        files.retain(|f| {
+            if self.native_episode() && units.len() != 1 {
+                return false;
+            }
             state.local_config(&f.library_id).is_some()
-                && self.accepts(
+                && self.local_show_id == f.local_show_id
+                && self.accepts_unit(
                     f.work_id,
                     f.tmdb_id,
                     f.imdb_id.as_deref(),
                     super::filename(f),
+                    nfo_numbered(units, self.season, self.episode),
                 )
         });
         Ok(files)
@@ -334,6 +357,19 @@ impl OwnedLookup {
         imdb: Option<&str>,
         name: &str,
     ) -> bool {
+        self.accepts_unit(work, tmdb, imdb, name, false)
+    }
+
+    /// `numbered`: an `.nfo` says the file is this very episode, so a different
+    /// number in its name proves nothing.
+    fn accepts_unit(
+        &self,
+        work: Option<i64>,
+        tmdb: Option<i64>,
+        imdb: Option<&str>,
+        name: &str,
+        numbered: bool,
+    ) -> bool {
         let (expected_tmdb, expected_imdb) = match &self.work_only_hints {
             Some(_) if self.work_id != work => return false,
             Some((id, external)) => (*id, external.as_deref()),
@@ -348,7 +384,7 @@ impl OwnedLookup {
         let Some(episode) = self.episode else {
             return true;
         };
-        Self::matches_episode(name, self.season, episode, self.native_unit)
+        numbered || Self::matches_episode(name, self.season, episode, self.native_unit)
     }
 
     /// The index already established the show coordinates. A qualified

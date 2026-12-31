@@ -2622,8 +2622,8 @@ class MainActivity :
             is EngineCommand.LoadFeed -> loadFeed(command)
             is EngineCommand.LoadSeries -> loadSeries(command)
             is EngineCommand.LoadSeason -> loadSeason(command)
-            is EngineCommand.LoadImdbSeries -> loadImdbSeries(command)
-            is EngineCommand.LoadImdbSeason -> loadImdbSeason(command)
+            is EngineCommand.LoadSeriesByShowId -> loadSeriesByShowId(command)
+            is EngineCommand.LoadSeasonByShowId -> loadSeasonByShowId(command)
             is EngineCommand.LoadWork -> loadWork(command)
             is EngineCommand.LoadWorkSeason -> loadWorkSeason(command)
             EngineCommand.PlaybackToggle -> toggleOrReclaim()
@@ -3487,7 +3487,7 @@ class MainActivity :
                 val workId = event.workId ?: MediaIds.lookup(mediaIndex, event.mediaId)?.longOrNull("work_id")
                 episodeProgress.forgetWork(event.mediaId, workId)
             } else {
-                episodeProgress.forget(tmdbId)
+                episodeProgress.forget(tmdbId, event.mediaId)
             }
         }
         val snapshot = playback.snapshot()
@@ -3865,11 +3865,12 @@ class MainActivity :
     }
 
     /**
-     * A show an addon lists by IMDb id only. The engine carries on under the TMDb id the Brain
+     * A show without a TMDb id: one an addon lists by IMDb id, or one only the Brain's own files
+     * know, which stays under its `lshow_…` id. For the former, the engine carries on under the TMDb id the Brain
      * answers with, so everything after this load is [loadSeason] and the usual play path. Without
      * TMDb the answer keeps the IMDb id, and so does the screen.
      */
-    private fun loadImdbSeries(command: EngineCommand.LoadImdbSeries) {
+    private fun loadSeriesByShowId(command: EngineCommand.LoadSeriesByShowId) {
         if (shownSeries?.mediaId != command.mediaId) detailNavGeneration++
         val generation = ++seriesGeneration
         seasonGeneration++
@@ -3877,8 +3878,8 @@ class MainActivity :
         fun tmdbIdOf(json: JSONObject) =
             json.optJSONObject("item")?.optJSONObject("ids")?.longOrNull("tmdb")?.takeIf { it > 0L }
         cachedFetch(
-            key = "series:${command.imdbId}",
-            fetch = { brain.fetchSeries(command.imdbId, onResult = it) },
+            key = "series:${command.showId}",
+            fetch = { brain.fetchSeries(command.showId, onResult = it) },
             titles = { payload ->
                 tmdbIdOf(payload.json)?.let { showTitles(it, payload.json) }
                     ?: setOf(MediaIds.normalize(command.mediaId)).takeIf { payload.json.has("item") }
@@ -3894,6 +3895,7 @@ class MainActivity :
                     indexSeries(tmdbId, command.mediaId, payload.json)
                 } else {
                     item?.let(::indexBrowsed)
+                    episodeProgress.rememberAll(null, payload.json.optJSONArray("episodes"), command.mediaId)
                 }
                 shownSeries = ShownSeries(
                     tmdbId ?: 0L,
@@ -3906,7 +3908,9 @@ class MainActivity :
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 showNotice(
                     contentBlockedNotice(it)
-                        ?: if (brain.isNotFound(it)) {
+                        ?: if (brain.isNotFound(it) && MediaIds.isLocalShowId(command.showId)) {
+                            "This show’s folder isn’t available right now."
+                        } else if (brain.isNotFound(it)) {
                             "No episode list for this show. A TMDb key in Setup can add it."
                         } else {
                             "Could not load episodes: ${it.message}"
@@ -3916,12 +3920,13 @@ class MainActivity :
         }
     }
 
-    private fun loadImdbSeason(command: EngineCommand.LoadImdbSeason) {
+    private fun loadSeasonByShowId(command: EngineCommand.LoadSeasonByShowId) {
         val generation = ++seasonGeneration
         shownSeries = shownSeries?.copy(season = command.season)
-        brain.fetchSeason(command.imdbId, command.season) { result ->
+        brain.fetchSeason(command.showId, command.season) { result ->
             if (generation != seasonGeneration) return@fetchSeason
             result.onSuccess { payload ->
+                episodeProgress.rememberAll(null, payload.json.optJSONArray("episodes"), "series:${command.showId}")
                 engine?.setSeriesJson(payload.raw)
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
@@ -4138,7 +4143,7 @@ class MainActivity :
                     return@cachedFetch
                 }
                 if (command.fallbackImdbId != null && brain.isNotFound(it)) {
-                    loadImdbSeries(EngineCommand.LoadImdbSeries(command.fallbackImdbId, command.mediaId))
+                    loadSeriesByShowId(EngineCommand.LoadSeriesByShowId(command.fallbackImdbId, command.mediaId))
                     return@cachedFetch
                 }
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
@@ -4199,9 +4204,9 @@ class MainActivity :
             refreshShownWorkSeries(played.mediaId, played.effectiveWireWorkId)
             return
         }
-        val imdbId = MediaIds.imdbShow(played.mediaId)
-        if (imdbId != null && shown != null && shown.tmdbId == 0L && shown.mediaId == played.mediaId) {
-            refreshShown(imdbId, shown)
+        val showId = MediaIds.showWithoutTmdb(played.mediaId)
+        if (showId != null && shown != null && shown.tmdbId == 0L && shown.mediaId == played.mediaId) {
+            refreshShown(showId, shown)
             return
         }
         refreshShownSeriesIfMatching(played.kind, EpisodeProgress.tmdbIdOf(played))
@@ -4261,6 +4266,7 @@ class MainActivity :
             val payload = result.getOrNull() ?: return@fetchSeries
             val detail = payload.json
             if (tmdbId != null) indexSeries(tmdbId, shown.mediaId, detail)
+            else episodeProgress.rememberAll(null, detail.optJSONArray("episodes"), shown.mediaId)
             val onScreen = shownSeries?.season
             if (onScreen == null || onScreen == detail.intOrNull("active_season")) {
                 engine?.setSeriesJson(payload.raw)
@@ -4270,7 +4276,7 @@ class MainActivity :
             brain.fetchSeason(showId, onScreen) { seasonResult ->
                 if (!isCurrent()) return@fetchSeason
                 val response = seasonResult.getOrNull()?.json ?: return@fetchSeason
-                if (tmdbId != null) episodeProgress.rememberAll(tmdbId, response.optJSONArray("episodes"))
+                episodeProgress.rememberAll(tmdbId, response.optJSONArray("episodes"), shown.mediaId)
                 engine?.setSeriesJson(EnginePayloads.detailShowingSeason(detail, onScreen, response))
             }
         }
@@ -4513,7 +4519,7 @@ class MainActivity :
             "title" -> if (command.watched) restoreLocalProgress(command.mediaId, echo) else clearLocalProgress(command.mediaId)
             "episode" -> {
                 echo.put("season", command.season).put("episode", command.episode)
-                episodeProgress.remember(tmdbId, command.season, command.episode, echo)
+                episodeProgress.remember(tmdbId, command.season, command.episode, echo, command.mediaId)
                 if (MediaIds.isNativeWork(command.mediaId) && command.season != null) {
                     if (wire.episode != null) {
                         val report = JSONObject(echo.toString()).put("season", 1)
@@ -4527,7 +4533,7 @@ class MainActivity :
             }
             // The Brain just rewrote the whole season; its next answer is the truth.
             else -> if (MediaIds.isNativeWork(wire.mediaId)) episodeProgress.forgetWork(wire.mediaId, wire.workId)
-                else episodeProgress.forget(tmdbId)
+                else episodeProgress.forget(tmdbId, command.mediaId)
         }
         responses.invalidate(ResponseCache.titleTag(command.kind, tmdbId, command.mediaId))
     }
@@ -5976,7 +5982,7 @@ class MainActivity :
         pushPlaybackQueueJson(queue)
 
         if (tmdbId <= 0L) {
-            MediaIds.imdbShow(queue.seriesId)?.let { fillImdbQueue(queue, it, gen) }
+            MediaIds.showWithoutTmdb(queue.seriesId)?.let { fillQueueByShowId(queue, it, gen) }
             if (queue.seriesId.startsWith("al:") || queue.seriesId.startsWith("work:")) {
                 fun maybePreloadNextWorkSeason() {
                     val preloadSeason = queue.nextSeasonToPreload(todayProvider()) ?: return
@@ -6050,26 +6056,28 @@ class MainActivity :
     }
 
     /** Episodes for a show that has no TMDb id: its season list, then the season that is playing. */
-    private fun fillImdbQueue(queue: PlaybackSeriesQueue, imdbId: String, generation: Int) {
-        brain.fetchSeries(imdbId) { result ->
+    private fun fillQueueByShowId(queue: PlaybackSeriesQueue, showId: String, generation: Int) {
+        brain.fetchSeries(showId) { result ->
             val detail = result.getOrNull()?.json
             if (generation != playbackQueueGeneration || playbackQueue !== queue || detail == null) {
                 return@fetchSeries
             }
+            episodeProgress.rememberAll(null, detail.optJSONArray("episodes"), "series:$showId")
             queue.mergeSeries(detail)
             pushPlaybackQueueJson(queue)
             sendDeviceStateIfActive()
             val season = queue.currentSeason
-            if (queue.episodesFor(season).isEmpty()) fetchImdbQueueSeason(queue, imdbId, season, generation)
+            if (queue.episodesFor(season).isEmpty()) fetchQueueSeasonByShowId(queue, showId, season, generation)
         }
     }
 
-    private fun fetchImdbQueueSeason(queue: PlaybackSeriesQueue, imdbId: String, season: Int, generation: Int) {
-        brain.fetchSeason(imdbId, season) { result ->
+    private fun fetchQueueSeasonByShowId(queue: PlaybackSeriesQueue, showId: String, season: Int, generation: Int) {
+        brain.fetchSeason(showId, season) { result ->
             val episodes = result.getOrNull()?.json
             if (generation != playbackQueueGeneration || playbackQueue !== queue || episodes == null) {
                 return@fetchSeason
             }
+            episodeProgress.rememberAll(null, episodes.optJSONArray("episodes"), "series:$showId")
             queue.mergeSeason(season, episodes, selectLoadedSeason = true)
             pushPlaybackQueueJson(queue)
             sendDeviceStateIfActive()
@@ -6144,9 +6152,9 @@ class MainActivity :
             sendDeviceStateIfActive()
             return
         }
-        val imdbId = MediaIds.imdbShow(command.mediaId)
-        if (tmdbId == null && imdbId != null) {
-            fetchImdbQueueSeason(queue, imdbId, command.season, playbackQueueGeneration)
+        val showId = MediaIds.showWithoutTmdb(command.mediaId)
+        if (tmdbId == null && showId != null) {
+            fetchQueueSeasonByShowId(queue, showId, command.season, playbackQueueGeneration)
             return
         }
         if (tmdbId == null) {

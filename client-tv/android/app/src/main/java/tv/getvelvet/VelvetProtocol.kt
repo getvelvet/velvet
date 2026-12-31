@@ -176,9 +176,9 @@ sealed interface EngineCommand {
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
 
-    /** The same for a show an addon lists by IMDb id only; the Brain finds out which show it is. */
-    data class LoadImdbSeries(val imdbId: String, val mediaId: String) : EngineCommand
-    data class LoadImdbSeason(val imdbId: String, val season: Int) : EngineCommand
+    /** A show without a TMDb id: [showId] is an IMDb id or a local-only `lshow_…`. */
+    data class LoadSeriesByShowId(val showId: String, val mediaId: String) : EngineCommand
+    data class LoadSeasonByShowId(val showId: String, val season: Int) : EngineCommand
     /**
      * Work-native detail (AniList Franchise Spine). [fallbackTmdbId] is set for legacy
      * `anime:<tmdb>` cards: the shell loads the legacy TMDb series view only when the Brain
@@ -542,22 +542,22 @@ sealed interface EngineCommand {
                 }
                 "load_series" -> {
                     val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
-                    val imdbId = o.str("imdb_id")?.takeIf(MediaIds::isImdbId)
+                    val showId = MediaIds.commandShowId(o)
                     val mediaId = o.str("media_id")
                     when {
                         tmdbId != null -> LoadSeries(tmdbId, mediaId)
-                        imdbId != null && mediaId != null -> LoadImdbSeries(imdbId, mediaId)
+                        showId != null && mediaId != null -> LoadSeriesByShowId(showId, mediaId)
                         else -> null
                     }
                 }
                 "load_season" -> {
                     val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
-                    val imdbId = o.str("imdb_id")?.takeIf(MediaIds::isImdbId)
+                    val showId = MediaIds.commandShowId(o)
                     when {
                         // Season 0 is the specials.
                         season == null || season < 0 -> null
                         tmdbId != null -> LoadSeason(tmdbId, season)
-                        imdbId != null -> LoadImdbSeason(imdbId, season)
+                        showId != null -> LoadSeasonByShowId(showId, season)
                         else -> null
                     }
                 }
@@ -1270,11 +1270,21 @@ object MediaIds {
     private val SERIES_PREFIXES = listOf("series:", "anime:", "tv:")
     private val IMDB_ID = Regex("tt[0-9]{1,12}")
 
+    /** A show that only a `tvshow.nfo` on the Brain describes. */
+    private val LOCAL_SHOW_ID = Regex("lshow_[0-9a-f]{16}")
+
     fun isImdbId(id: String): Boolean = IMDB_ID.matches(id)
 
-    /** The `tt…` of a show known only by its IMDb id (`series:tt0944947`). */
-    fun imdbShow(mediaId: String): String? =
-        SERIES_PREFIXES.firstOrNull(mediaId::startsWith)?.let(mediaId::removePrefix)?.takeIf(::isImdbId)
+    fun isLocalShowId(id: String): Boolean = LOCAL_SHOW_ID.matches(id)
+
+    /** The show a `load_series` / `load_season` names when it has no TMDb id. */
+    fun commandShowId(o: JSONObject): String? =
+        o.str("show_id")?.takeIf(::isLocalShowId) ?: o.str("imdb_id")?.takeIf(::isImdbId)
+
+    /** The id of a show without a TMDb one (`series:tt0944947`, `series:lshow_…`). */
+    fun showWithoutTmdb(mediaId: String): String? =
+        SERIES_PREFIXES.firstOrNull(mediaId::startsWith)?.let(mediaId::removePrefix)
+            ?.takeIf { isImdbId(it) || isLocalShowId(it) }
 
     /** Work-graph ids (`al:<anilist>` / `work:<velvet work>`) open the AniList Franchise Spine. */
     fun isNativeWork(mediaId: String): Boolean {
@@ -2081,6 +2091,11 @@ class EpisodeProgress {
         return titles.toList()
     }
 
+    /** One name for a show under every spelling. A local-only one has just its own id. */
+    private fun showTitle(mediaId: String?, tmdbId: Long?): String? =
+        tmdbId?.let(ResponseCache::showTag)
+            ?: mediaId?.let(MediaIds::showWithoutTmdb)?.takeIf(MediaIds::isLocalShowId)?.let { "show:$it" }
+
     private fun keys(context: PlayContext, recordAlias: Boolean = false): List<Key> {
         if (context.effectiveWireKind == "movie") return emptyList()
         val (season, episode) = ProgressReports.wireUnit(context)
@@ -2090,7 +2105,7 @@ class EpisodeProgress {
             if (context.season != 1 && context.wireMediaId == null && context.wireWorkId == null) return emptyList()
             workTitles(context.effectiveWireMediaId, context.effectiveWireWorkId, recordAlias)
         } else {
-            listOf(ResponseCache.showTag(tmdbIdOf(context) ?: return emptyList()))
+            listOf(showTitle(context.mediaId, tmdbIdOf(context)) ?: return emptyList())
         }
         return titles.map { Key(it, season, episode) }
     }
@@ -2256,17 +2271,18 @@ class EpisodeProgress {
     }
 
     /** Takes a `SeriesDetailResponse.episodes` or `SeasonEpisodesResponse.episodes` array. */
-    fun rememberAll(tmdbId: Long, episodes: JSONArray?) {
+    fun rememberAll(tmdbId: Long?, episodes: JSONArray?, mediaId: String? = null) {
         for (episode in episodes?.objects().orEmpty()) {
             val progress = episode.optJSONObject("progress") ?: continue
-            remember(tmdbId, episode.intOrNull("season"), episode.intOrNull("episode"), progress)
+            remember(tmdbId, episode.intOrNull("season"), episode.intOrNull("episode"), progress, mediaId)
         }
     }
 
     /** A report this TV just made may be newer than what the brain has answered with. */
-    fun remember(tmdbId: Long?, season: Int?, episode: Int?, progress: JSONObject) {
-        if (tmdbId == null || season == null || episode == null) return
-        remember(listOf(Key(ResponseCache.showTag(tmdbId), season, episode)), progress)
+    fun remember(tmdbId: Long?, season: Int?, episode: Int?, progress: JSONObject, mediaId: String? = null) {
+        val title = showTitle(mediaId, tmdbId)
+        if (title == null || season == null || episode == null) return
+        remember(listOf(Key(title, season, episode)), progress)
     }
 
     fun remember(context: PlayContext, progress: JSONObject, localWrite: Boolean = false) {
@@ -2341,16 +2357,15 @@ class EpisodeProgress {
             workTitles(mediaId, workId, recordAlias = true).map { Key(it, 1, episode) }
         } else {
             val season = progress.intOrNull("season") ?: return
-            listOf(Key(ResponseCache.showTag(tmdbId ?: return), season, episode))
+            listOf(Key(showTitle(mediaId, tmdbId) ?: return, season, episode))
         }
         for (key in keys) if (byEpisode[key]?.progress == null) byEpisode.remove(key)
         remember(keys, progress)
     }
 
     /** Purges all cached per-episode progress for a show. */
-    fun forget(tmdbId: Long?) {
-        if (tmdbId == null) return
-        val title = ResponseCache.showTag(tmdbId)
+    fun forget(tmdbId: Long?, mediaId: String? = null) {
+        val title = showTitle(mediaId, tmdbId) ?: return
         byEpisode.keys.removeAll { it.title == title }
     }
 
@@ -2492,7 +2507,7 @@ object LocalHistoryCleaner {
         if (MediaIds.isNativeWork(mediaId)) {
             episodeProgress.forgetWork(mediaId, target.workId)
         } else if (target.kind != "movie") {
-            episodeProgress.forget(target.tmdbId)
+            episodeProgress.forget(target.tmdbId, mediaId)
         }
         responses.invalidate(target.titleTag)
         if (target.tmdbId == null && target.kind != "movie") {

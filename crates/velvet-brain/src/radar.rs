@@ -134,6 +134,12 @@ async fn update(
         }
         Action::Copy | Action::Season => {
             state.check_media(id).await?;
+            if velvet_db::local::parse_local_show_id(id).is_some() {
+                // No catalog schedules it and no source outside the folder has it.
+                return Err(bad(
+                    "this show is only in your own library, so there is no release to follow",
+                ));
+            }
             let kind = change
                 .kind
                 .ok_or_else(|| bad("choose a title to monitor"))?;

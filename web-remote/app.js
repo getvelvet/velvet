@@ -3448,9 +3448,14 @@
     return /^(?:series|anime|tv|show|movie):(tt\d{1,12})$/.exec(mediaId || "")?.[1] || null;
   }
 
+  /** The id of a show only a `tvshow.nfo` on the brain describes. */
+  function localShowIdOf(mediaId) {
+    return /^(?:series|anime|tv|show):(lshow_[0-9a-f]{16})$/.exec(mediaId || "")?.[1] || null;
+  }
+
   /** How the brain is asked for a show: by TMDb id, or by the only id its card has. */
   function showIdOf(mediaId) {
-    return tmdbIdOf(mediaId) || imdbIdOf(mediaId);
+    return tmdbIdOf(mediaId) || imdbIdOf(mediaId) || localShowIdOf(mediaId);
   }
 
   /** An IMDb-only title goes on under the id the brain found for it; any other keeps its own. */
@@ -5546,7 +5551,9 @@
     // the TMDb seasons view whenever the link pinned an episode.
     const pinnedTmdb = detail.hint.season !== null && (detail.hint.episode !== null || detail.hint.mediaId)
       && showIdOf(detail.hint.mediaId || title.mediaId) !== null;
-    if ((title.kind === "anime" || title.workId || detail.hint.workId) && !pinnedTmdb) {
+    // A local-only show has no work to ask for, not even as anime.
+    const localShow = localShowIdOf(title.mediaId) !== null;
+    if ((title.kind === "anime" || title.workId || detail.hint.workId) && !pinnedTmdb && !localShow) {
       try {
         const work = await getJson(workDetailPath(), signal);
         if (gen !== detail.gen) return;
@@ -12829,6 +12836,7 @@
       enabled: raw.enabled !== false,
       removable: raw.removable === true,
       sentinel: cleanText(raw.sentinel),
+      preferNfo: raw.nfo_precedence === "prefer_nfo",
       status: (cleanText(raw.status) || "pending").toLowerCase(),
       diagnostic: diag ? toDiagnostic(diag) : null,
       counts: {
@@ -13633,31 +13641,51 @@
       card.append(buildDiagnosticPanel(lib.diagnostic, data.os, { showChecks: false, showSummary: false }));
     }
 
-    const toggle = element("button", "watch-night watch-night-inline source-toggle");
-    toggle.type = "button";
-    toggle.setAttribute("role", "switch");
-    toggle.setAttribute("aria-checked", String(lib.enabled));
-    toggle.dataset.action = "toggle";
-    toggle.disabled = Boolean(ui.busy) || !writable;
-    const copy = element("span", "watch-night-copy");
-    const toggleTitle = element("span", "watch-night-title", ui.busy === "toggle" ? (lib.enabled ? "Turning off…" : "Turning on…") : "Show in Velvet");
-    const toggleDetail = element("span", "watch-night-detail", lib.enabled
-      ? "Turn off to hide this folder’s titles. Watch history stays."
-      : "Off. Its titles are hidden, and watch history is kept.");
-    toggleTitle.id = `library-toggle-${lib.id}`;
-    toggleDetail.id = `library-toggle-${lib.id}-detail`;
-    toggle.setAttribute("aria-labelledby", toggleTitle.id);
-    toggle.setAttribute("aria-describedby", toggleDetail.id);
-    copy.append(toggleTitle, toggleDetail);
-    const sw = element("span", "watch-switch");
-    sw.setAttribute("aria-hidden", "true");
-    toggle.append(copy, sw);
-    toggle.addEventListener("click", () => {
-      haptic(8);
-      toggleLibrary(lib);
+    const addSwitch = ({ action, on, title, detail, onClick }) => {
+      const toggle = element("button", "watch-night watch-night-inline source-toggle");
+      toggle.type = "button";
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-checked", String(on));
+      toggle.dataset.action = action;
+      toggle.disabled = Boolean(ui.busy) || !writable;
+      const copy = element("span", "watch-night-copy");
+      const toggleTitle = element("span", "watch-night-title", title);
+      const toggleDetail = element("span", "watch-night-detail", detail);
+      toggleTitle.id = `library-${action}-${lib.id}`;
+      toggleDetail.id = `library-${action}-${lib.id}-detail`;
+      toggle.setAttribute("aria-labelledby", toggleTitle.id);
+      toggle.setAttribute("aria-describedby", toggleDetail.id);
+      copy.append(toggleTitle, toggleDetail);
+      const sw = element("span", "watch-switch");
+      sw.setAttribute("aria-hidden", "true");
+      toggle.append(copy, sw);
+      toggle.addEventListener("click", () => {
+        haptic(8);
+        onClick();
+      });
+      ui.buttons[action] = toggle;
+      card.append(toggle);
+    };
+    addSwitch({
+      action: "toggle",
+      on: lib.enabled,
+      title: ui.busy === "toggle" ? (lib.enabled ? "Turning off…" : "Turning on…") : "Show in Velvet",
+      detail: lib.enabled
+        ? "Turn off to hide this folder’s titles. Watch history stays."
+        : "Off. Its titles are hidden, and watch history is kept.",
+      onClick: () => toggleLibrary(lib),
     });
-    ui.buttons.toggle = toggle;
-    card.append(toggle);
+    if (lib.enabled) {
+      addSwitch({
+        action: "nfo",
+        on: lib.preferNfo,
+        title: ui.busy === "nfo" ? "Saving…" : "Prefer .nfo details",
+        detail: lib.preferNfo
+          ? "Titles, artwork and episode numbers come from this folder’s own files first."
+          : "This folder’s .nfo files only fill in what TMDb doesn’t have.",
+        onClick: () => toggleLibraryNfo(lib),
+      });
+    }
 
     const actions = element("div", "action-row");
     actions.append(sourceActionButton("libraries", lib.id, ui, {
@@ -14726,17 +14754,17 @@
     }
   }
 
-  async function toggleLibrary(lib) {
+  /** Change one library setting from its card. The brain rescans when it has to. */
+  async function patchLibrary(lib, { action, body, rescans, done, failed }) {
     const ui = getSourceUi("libraries", lib.id);
     if (ui.busy) return;
-    const next = !lib.enabled;
-    ui.busy = "toggle";
-    ui.focusAction = "toggle";
+    ui.busy = action;
+    ui.focusAction = action;
     ui.confirmRemove = false;
     ui.feedback = null;
     rerenderSourceCard("libraries", lib.id);
     try {
-      const res = await apiJson(`${SOURCE_PATHS.libraries}/${encodeURIComponent(lib.id)}`, { method: "PATCH", body: { enabled: next }, timeoutMs: 15000 });
+      const res = await apiJson(`${SOURCE_PATHS.libraries}/${encodeURIComponent(lib.id)}`, { method: "PATCH", body, timeoutMs: 15000 });
       const info = toLibraryInfo(res?.library);
       const data = sources.libraries.data;
       if (info && data) {
@@ -14744,18 +14772,40 @@
         if (index >= 0) data.libraries[index] = info;
       }
       ui.busy = null;
-      ui.watchScan = next;
+      ui.watchScan = rescans;
       haptic(10);
-      toast(next ? `${lib.name} is on` : `${lib.name} is off`);
-      if (next) startLibraryPoll();
+      toast(done);
+      if (rescans) startLibraryPoll();
     } catch (err) {
       ui.busy = null;
       if (!requestSetupUnlock(err)) {
-        ui.feedback = sourceErrorFeedback(err, next ? `Couldn’t turn on ${lib.name}.` : `Couldn’t turn off ${lib.name}.`);
+        ui.feedback = sourceErrorFeedback(err, failed);
         if (err.code === "LIBRARY_NOT_FOUND") loadSource("libraries");
       }
     }
     rerenderSourceCard("libraries", lib.id);
+  }
+
+  function toggleLibrary(lib) {
+    const next = !lib.enabled;
+    return patchLibrary(lib, {
+      action: "toggle",
+      body: { enabled: next },
+      rescans: next,
+      done: next ? `${lib.name} is on` : `${lib.name} is off`,
+      failed: next ? `Couldn’t turn on ${lib.name}.` : `Couldn’t turn off ${lib.name}.`,
+    });
+  }
+
+  function toggleLibraryNfo(lib) {
+    const next = !lib.preferNfo;
+    return patchLibrary(lib, {
+      action: "nfo",
+      body: { nfo_precedence: next ? "prefer_nfo" : "fallback" },
+      rescans: true,
+      done: next ? `${lib.name} uses its .nfo details` : `${lib.name} uses TMDb details`,
+      failed: `Couldn’t change ${lib.name}.`,
+    });
   }
 
   async function rescanLibrary(lib) {

@@ -9,7 +9,8 @@
 //!   title leaves Continue Watching / History / walls immediately and a later
 //!   play or mark writes normally.
 //! * A season mark takes the caller's explicit episode list, or resolves the
-//!   aired episodes on the brain: a TMDb season for `series:` / `anime:` /
+//!   aired episodes on the brain: the season as it is listed (TMDb's, with the
+//!   household's own episodes) for `series:` / `anime:` /
 //!   `tv:` ids, an anime work's aired units for `al:` / `work:` ids (or any id
 //!   carrying `work_id`). A season unmark without a list clears every stored
 //!   row of that season.
@@ -19,7 +20,7 @@
 
 use std::sync::Arc;
 
-use chrono::{NaiveDate, Utc};
+use chrono::Utc;
 use serde_json::json;
 use velvet_db::viewer;
 use velvet_proto::works::{EntityKind, WorkStatus};
@@ -170,11 +171,27 @@ async fn season_units(
         return Ok(units);
     }
     let episodes = match (show, work) {
-        (Some(tmdb_id), _) => aired_tmdb_episodes(state, tmdb_id, season).await?,
+        (Some(tmdb_id), _) => {
+            crate::series::aired_season_episodes(state, tmdb_id, season, Utc::now().date_naive())
+                .await
+                .map_err(|err| {
+                    WatchedError::Upstream(format!("season {season} unavailable: {err}"))
+                })?
+        }
         (None, Some(work_id)) => aired_work_units(state, work_id).await?,
-        (None, None) => match crate::imdb::parse_media_id(media_id) {
-            Some((_, imdb)) => aired_imdb_episodes(state, imdb, season).await?,
-            None => return Err(bad("season scope needs episodes or a show/work id")),
+        (None, None) => match (
+            velvet_db::local::parse_local_show_id(media_id),
+            crate::imdb::parse_media_id(media_id),
+        ) {
+            (Some(id), _) => {
+                let show = crate::series::ShowId::Local(id.to_owned());
+                aired_listed_episodes(state, &show, season, true).await?
+            }
+            (None, Some((_, imdb))) => {
+                let show = crate::series::ShowId::Imdb(imdb.to_owned());
+                aired_listed_episodes(state, &show, season, false).await?
+            }
+            (None, None) => return Err(bad("season scope needs episodes or a show/work id")),
         },
     };
     Ok(episodes
@@ -201,7 +218,7 @@ async fn work_target(
     media_id: &str,
     is_show: bool,
 ) -> Result<Option<i64>, WatchedError> {
-    if is_show {
+    if is_show || velvet_db::local::parse_local_show_id(media_id).is_some() {
         return Ok(None);
     }
     if let Some(work_id) = request.work_id.filter(|&w| w > 0) {
@@ -216,55 +233,24 @@ async fn work_target(
     Ok(None)
 }
 
-/// Episodes of an IMDb-only show's season that have aired.
-async fn aired_imdb_episodes(
+/// Episodes of a season without TMDb that have aired. An undated one counts
+/// when the household `owns` it: the file is there.
+async fn aired_listed_episodes(
     state: &Arc<BrainState>,
-    imdb: &str,
+    show: &crate::series::ShowId,
     season: u16,
+    owns: bool,
 ) -> Result<Vec<u16>, WatchedError> {
-    let show = crate::series::ShowId::Imdb(imdb.to_owned());
     let today = Utc::now().date_naive().to_string();
-    let listed = crate::series::fetch_show_season(state, &show, season)
+    let listed = crate::series::fetch_show_season(state, show, season)
         .await
         .map_err(|err| WatchedError::NotFound(err.to_string()))?;
     Ok(listed
         .episodes
         .into_iter()
-        .filter(|ep| ep.air_date.as_ref().is_some_and(|date| *date <= today))
+        .filter(|ep| ep.air_date.as_ref().map_or(owns, |date| *date <= today))
         .map(|ep| ep.episode)
         .collect())
-}
-
-/// Episodes of a TMDb season that have aired (dated today or earlier).
-async fn aired_tmdb_episodes(
-    state: &BrainState,
-    tmdb_id: u64,
-    season: u16,
-) -> Result<Vec<u16>, WatchedError> {
-    if !state.has_secret("tmdb") {
-        return Err(WatchedError::Upstream(
-            "TMDb API key is required to resolve a season".into(),
-        ));
-    }
-    let detail = crate::series::load_season_detail(state, tmdb_id, season)
-        .await
-        .map_err(|err| WatchedError::Upstream(format!("season {season} unavailable: {err}")))?;
-    let today = Utc::now().date_naive();
-    let mut episodes: Vec<u16> = detail
-        .episodes
-        .iter()
-        .filter(|ep| ep.season_number.unwrap_or(season) == season)
-        .filter(|ep| {
-            ep.air_date
-                .as_deref()
-                .and_then(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
-                .is_some_and(|aired| aired <= today)
-        })
-        .map(|ep| ep.episode_number)
-        .collect();
-    episodes.sort_unstable();
-    episodes.dedup();
-    Ok(episodes)
 }
 
 /// Aired units of an anime work (same clamp as the units list).

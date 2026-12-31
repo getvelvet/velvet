@@ -147,6 +147,9 @@ impl Target {
                 target.aired.extend(1..=count as u16);
                 target.uncertain = false;
             }
+        } else if velvet_db::local::parse_local_show_id(media).is_some() {
+            // Nobody but the files knows this show, and those need no aliases.
+            target.season = Some(request.season.filter(|&n| n > 0)?);
         } else {
             let season = request.season.filter(|&n| n > 0)?;
             let show = media

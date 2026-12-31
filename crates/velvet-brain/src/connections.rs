@@ -1481,6 +1481,18 @@ fn media_ids_for(
             })
             .find_map(|a| a.external_id.parse::<u64>().ok())
     };
+    // The work that keeps the history of a local-only show goes by the show's id.
+    if let Some(show) = aliases
+        .iter()
+        .filter(|a| a.namespace == "legacy")
+        .find_map(|a| a.external_id.strip_prefix("show:"))
+        .filter(|id| velvet_db::local::valid_local_show_id(id))
+    {
+        return vec![
+            (format!("series:{show}"), MediaKind::Series, None),
+            (format!("anime:{show}"), MediaKind::Anime, None),
+        ];
+    }
     let mut out = Vec::new();
     if work.domain == WorkDomain::Anime {
         if let Some(t) = confirmed("tmdb", "tv") {
@@ -1554,6 +1566,13 @@ pub async fn works_to_media_items(state: &Arc<BrainState>, works: &[WorkRecord])
                 crate::wrestling::tag_genre(&mut item);
             }
             out.push(item);
+            continue;
+        }
+        // Only its folder can show a local-only show, and that is gone.
+        if ids
+            .iter()
+            .any(|(id, _, _)| velvet_db::local::parse_local_show_id(id).is_some())
+        {
             continue;
         }
         if work.domain == WorkDomain::Anime {

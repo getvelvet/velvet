@@ -51,8 +51,16 @@ pub use works::{
 
 const CONTINUE_RAIL_LIMIT: usize = 24;
 
+/// A show whose next episode is wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowRef<'a> {
+    Tmdb(u64),
+    /// A local-only `lshow_…` id.
+    Local(&'a str),
+}
+
 pub struct ShowWatchState<'a> {
-    pub tmdb_id: u64,
+    pub show: ShowRef<'a>,
     pub anchor: &'a WatchProgress,
     pub rows: &'a [WatchProgress],
 }
@@ -83,21 +91,27 @@ impl RawContinueGroup {
                 .any(|r| !r.watched && r.percent >= 88.0 && r.percent < 90.0)
     }
 
-    /// TMDb show id + newest watched episode row, for TMDb air-ledger Up Next.
+    /// The show + its newest watched episode row, for Up Next: from the TMDb air
+    /// ledger, or from the files of a local-only show.
     /// Native `al:` / `work:` titles never yield a TMDb id: their numeric ids
     /// live in other namespaces and would collide with unrelated TMDb shows.
-    fn watched_anchor(&self) -> Option<(u64, &WatchProgress)> {
+    fn watched_anchor(&self) -> Option<(ShowRef<'_>, &WatchProgress)> {
         if self.is_movie || !self.rows[self.winning].watched {
             return None;
         }
-        let tmdb_id = parse_tmdb_media_id(&self.key)
-            .or_else(|| parse_tmdb_media_id(&self.rows[self.winning].media_id))?;
+        let show = match local::parse_local_show_id(&self.key) {
+            Some(id) => ShowRef::Local(id),
+            None => ShowRef::Tmdb(
+                parse_tmdb_media_id(&self.key)
+                    .or_else(|| parse_tmdb_media_id(&self.rows[self.winning].media_id))?,
+            ),
+        };
         let anchor = self
             .rows
             .iter()
             .filter(|r| r.watched && r.season.is_some_and(|s| s > 0))
             .max_by(|a, b| progress_recency_cmp(a, b))?;
-        Some((tmdb_id, anchor))
+        Some((show, anchor))
     }
 }
 
@@ -128,7 +142,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// going back to an older build stays possible.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x560C;
+const SCHEMA_EPOCH: i64 = 0x560D;
 const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 
 /// Number of pre-migration database snapshots (`<db>.pre-<epoch>`) retained
@@ -223,6 +237,8 @@ struct DbCache {
     lenses: lenses::LensViewCache,
     /// TMDb ids of titles known by IMDb id (see [`imdb::ImdbIndex`]).
     imdb: imdb::ImdbIndex,
+    /// Playable local-only shows, replaced after every inventory commit.
+    local_shows: RwLock<local::LocalShowViews>,
     /// Set while a COMMIT is in flight until its cache publish ran. Still set
     /// when the next holder takes the connection lock means the holder was
     /// cancelled mid-commit: the caches are reloaded from disk.
@@ -663,9 +679,24 @@ impl VelvetDb {
         context: &'static str,
         write: impl AsyncFnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
+        self.bulk_write_tx_then(context, write, |value| value).await
+    }
+
+    /// [`Self::bulk_write_tx`], then run `publish` on what was written before the
+    /// next writer gets the gate, so memory always follows commit order.
+    ///
+    /// The `publishing` flag stays out of this. Readers use another connection
+    /// and would take it for a cancelled commit, and there is no `.await` between
+    /// a successful COMMIT and `publish` that a caller could be cancelled at.
+    pub(crate) async fn bulk_write_tx_then<T, U>(
+        &self,
+        context: &'static str,
+        write: impl AsyncFnOnce(&Connection) -> Result<T>,
+        publish: impl FnOnce(T) -> U,
+    ) -> Result<U> {
         let Some(lease) = &self.lease else {
             let conn = self.lock_write_conn().await?;
-            return run_write_tx(&conn, context, write).await;
+            return run_write_tx(&conn, context, write).await.map(publish);
         };
         // The connection first: the checkpoint after the last publish can still
         // have it, and foreground writers must not wait for that at the gate.
@@ -682,7 +713,7 @@ impl VelvetDb {
             *guard = Some(connect_bulk(lease).await?);
         }
         let mut tx = BulkTxGuard(Some((guard, gate)));
-        let result = run_write_tx(tx.conn(), context, write).await;
+        let result = run_write_tx(tx.conn(), context, write).await.map(publish);
         if let Some((mut guard, gate)) = tx.0.take() {
             if result.is_err() && guard.as_ref().is_some_and(|c| !c.is_autocommit()) {
                 tracing::warn!("evicting bulk connection after failed rollback");
@@ -885,6 +916,7 @@ impl VelvetDb {
             }
         }
         let saved = saved::load_cache(conn).await?;
+        let local_shows = local::load_show_views(conn).await?;
         {
             let mut map = write(&self.cache.progress);
             *write(&self.cache.timer_stops) = timers;
@@ -894,6 +926,7 @@ impl VelvetDb {
         *write(&self.cache.enrolled_tvs) = enrolled_tvs;
         *write(&self.cache.tombstones) = tombstones;
         *write(&self.cache.saved) = saved;
+        *write(&self.cache.local_shows) = local_shows;
         Ok(())
     }
 
@@ -2674,7 +2707,7 @@ impl VelvetDb {
 
     /// Collect local `/api/v1/artwork/...` paths referenced by active household
     /// items (Continue Watching / watch progress, Saved items, and live Adapter
-    /// inventory) so on-disk LRU eviction keeps them pinned.
+    /// and local inventory) so on-disk LRU eviction keeps them pinned.
     pub async fn active_artwork_paths(&self) -> Result<Vec<String>> {
         let conn = self.lock_conn().await?;
         let mut paths = Vec::new();
@@ -2713,7 +2746,11 @@ impl VelvetDb {
         let mut adapter_rows = conn
             .query(
                 "SELECT poster_path, landscape_path, backdrop_path, clearlogo_path \
-                 FROM adapter_items WHERE missing_since IS NULL",
+                 FROM adapter_items WHERE missing_since IS NULL \
+                 UNION ALL SELECT poster_path, still_path, backdrop_path, clearlogo_path \
+                 FROM local_files WHERE missing_since IS NULL \
+                 UNION ALL SELECT poster_path, NULL, backdrop_path, clearlogo_path \
+                 FROM local_shows",
                 (),
             )
             .await?;
@@ -3491,7 +3528,7 @@ impl VelvetDb {
             for row in &mut group.rows {
                 self.normalize_watched(row, kind_hint);
             }
-            if let Some((tmdb_id, anchor)) = group.watched_anchor()
+            if let Some((ShowRef::Tmdb(tmdb_id), anchor)) = group.watched_anchor()
                 && let Some(season) = anchor.season
             {
                 candidates.push((tmdb_id, season, anchor.last_played));
@@ -3505,7 +3542,7 @@ impl VelvetDb {
                 for row in &mut group.rows {
                     self.normalize_watched(row, Some(item.kind));
                 }
-                if let Some((tmdb_id, anchor)) = group.watched_anchor()
+                if let Some((ShowRef::Tmdb(tmdb_id), anchor)) = group.watched_anchor()
                     && let Some(season) = anchor.season
                 {
                     candidates.push((tmdb_id, season, anchor.last_played));
@@ -3528,9 +3565,9 @@ impl VelvetDb {
         if in_progress(winning) {
             return Some((winning.clone(), winning.last_played, None));
         }
-        let (tmdb_id, anchor) = group.watched_anchor()?;
+        let (show, anchor) = group.watched_anchor()?;
         let pick = resolve_up_next(&ShowWatchState {
-            tmdb_id,
+            show,
             anchor,
             rows: &group.rows,
         })?;
@@ -6091,7 +6128,7 @@ mod tests {
         .await
         .unwrap();
         let resolve = |show: &ShowWatchState<'_>| {
-            assert_eq!(show.tmdb_id, 42);
+            assert_eq!(show.show, ShowRef::Tmdb(42));
             assert_eq!(show.rows.len(), 2);
             assert_eq!(show.anchor.episode, Some(3));
             assert!(show.anchor.watched);
@@ -6151,7 +6188,11 @@ mod tests {
 
         let home = db
             .build_home_snapshot_with("Test", |show| {
-                Some(next_episode(if show.tmdb_id == 2 { 20 } else { 3 }))
+                Some(next_episode(if show.show == ShowRef::Tmdb(2) {
+                    20
+                } else {
+                    3
+                }))
             })
             .await
             .unwrap();
@@ -7840,7 +7881,10 @@ mod tests {
         let asked = std::sync::Mutex::new(Vec::new());
         let _ = db
             .continue_watching_items_with(|s| {
-                asked.lock().unwrap().push(s.tmdb_id);
+                asked.lock().unwrap().push(match s.show {
+                    ShowRef::Tmdb(id) => id,
+                    ShowRef::Local(_) => 0,
+                });
                 None
             })
             .await

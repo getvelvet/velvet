@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 
-use super::{LocalLibraryConfig, LocalLibraryKind, validate_libraries};
+use super::{LocalLibraryConfig, LocalLibraryKind, NfoPrecedence, validate_libraries};
 use crate::config;
 
 pub(crate) const MAX_LOCAL_LIBRARIES: usize = 32;
@@ -28,6 +28,7 @@ pub(crate) struct LibraryPatch {
     pub removable: Option<bool>,
     /// `None` = leave unchanged; `Some(None)` = clear sentinel; `Some(Some(s))` = set sentinel.
     pub sentinel: Option<Option<String>>,
+    pub nfo_precedence: Option<NfoPrecedence>,
 }
 
 #[derive(Debug)]
@@ -284,6 +285,9 @@ pub(crate) fn commit_toml_edit(
             if let Some(sentinel) = patch.sentinel {
                 next.sentinel = sentinel;
             }
+            if let Some(precedence) = patch.nfo_precedence {
+                next.nfo_precedence = precedence;
+            }
             update_library_in_doc(&mut doc, &id, &next)?;
             Some(next)
         }
@@ -401,6 +405,12 @@ fn library_to_table(cfg: &LocalLibraryConfig) -> Result<toml_edit::Table, Librar
     if let Some(sentinel) = &cfg.sentinel {
         table.insert("sentinel", toml_edit::value(sentinel.as_str()));
     }
+    if !cfg.nfo_precedence.is_default() {
+        table.insert(
+            "nfo_precedence",
+            toml_edit::value(cfg.nfo_precedence.as_str()),
+        );
+    }
     Ok(table)
 }
 
@@ -439,6 +449,11 @@ fn update_library_in_doc(
                 None => {
                     table.remove("sentinel");
                 }
+            }
+            if next.nfo_precedence.is_default() {
+                table.remove("nfo_precedence");
+            } else {
+                set_table_value(table, "nfo_precedence", next.nfo_precedence.as_str());
             }
             return Ok(());
         }

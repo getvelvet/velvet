@@ -36,16 +36,33 @@ class ProtocolV2Test {
         assertNull(parse("""{"cmd":"load_series","media_id":"series:7"}"""))
         assertNull(parse("""{"cmd":"load_series","tmdb_id":0}"""))
         assertEquals(
-            EngineCommand.LoadImdbSeries("tt0944947", "series:tt0944947"),
+            EngineCommand.LoadSeriesByShowId("tt0944947", "series:tt0944947"),
             parse("""{"cmd":"load_series","imdb_id":"tt0944947","media_id":"series:tt0944947"}"""),
         )
-        assertEquals(EngineCommand.LoadImdbSeason("tt1", 2), parse("""{"cmd":"load_season","imdb_id":"tt1","season":2}"""))
+        assertEquals(EngineCommand.LoadSeasonByShowId("tt1", 2), parse("""{"cmd":"load_season","imdb_id":"tt1","season":2}"""))
         assertNull(parse("""{"cmd":"load_series","imdb_id":"tt1/../x","media_id":"series:tt1"}"""))
         assertNull(parse("""{"cmd":"load_season","imdb_id":"1","season":2}"""))
         assertEquals(
             EngineCommand.LoadWork("anime:tt1", null, null, "tt1"),
             parse("""{"cmd":"load_work","media_id":"anime:tt1","imdb_id":"tt1"}"""),
         )
+        val local = "lshow_0123456789abcdef"
+        assertEquals(
+            EngineCommand.LoadSeriesByShowId(local, "anime:$local"),
+            parse("""{"cmd":"load_series","show_id":"$local","media_id":"anime:$local"}"""),
+        )
+        assertEquals(
+            EngineCommand.LoadSeasonByShowId(local, 1930),
+            parse("""{"cmd":"load_season","show_id":"$local","season":1930}"""),
+        )
+        for (bad in listOf("lshow_0123", "lshow_0123456789ABCDEF", "$local/../x")) {
+            assertNull(parse("""{"cmd":"load_series","show_id":"$bad","media_id":"series:$bad"}"""))
+        }
+        // The episode queue finds the show by the same id.
+        assertEquals(local, MediaIds.showWithoutTmdb("series:$local"))
+        assertEquals("tt0944947", MediaIds.showWithoutTmdb("anime:tt0944947"))
+        assertNull(MediaIds.showWithoutTmdb("series:1399"))
+        assertNull(MediaIds.showWithoutTmdb("movie:$local"))
         assertEquals(EngineCommand.LoadSeason(105248, 2), parse("""{"cmd":"load_season","tmdb_id":105248,"season":2}"""))
         assertEquals(EngineCommand.LoadSeason(105248, 0), parse("""{"cmd":"load_season","tmdb_id":105248,"season":0}"""))
         assertNull(parse("""{"cmd":"load_season","tmdb_id":105248}"""))
@@ -127,6 +144,33 @@ class ProtocolV2Test {
 
         progress.clear()
         assertEquals(0.0, progress.apply(PlayContext.of("series:5", item, 1, 4)).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun aLocalOnlyShowKeepsABookmarkForEachEpisode() {
+        val id = "lshow_0123456789abcdef"
+        fun episodes(season: Int, at: Int) = JSONArray().put(
+            JSONObject().put("season", season).put("episode", 2).put(
+                "progress",
+                JSONObject("""{"season":$season,"episode":2,"position_secs":$at,"last_played":"2026-11-01T10:00:00Z"}"""),
+            ),
+        )
+        val cache = EpisodeProgress()
+        fun resume(mediaId: String, season: Int) = cache.apply(PlayContext.of(mediaId, null, season, 2)).resumeSecs()
+        // The detail answers for one season, the season request for another, in either spelling.
+        cache.rememberAll(null, episodes(1930, 120), "anime:$id")
+        cache.rememberAll(null, episodes(1932, 240), "series:$id")
+        assertEquals(120.0, resume("series:$id", 1930), 0.0)
+        assertEquals(240.0, resume("anime:$id", 1932), 0.0)
+        assertEquals(0.0, resume("series:lshow_fedcba9876543210", 1930), 0.0)
+
+        val played = PlayContext.of("anime:$id", null, 1930, 2)
+        cache.remember(played, JSONObject("""{"season":1930,"episode":2,"position_secs":300,"last_played":"2026-11-02T10:00:00Z"}"""))
+        assertEquals(300.0, resume("series:$id", 1930), 0.0)
+        cache.forget(null, "series:$id")
+        assertEquals(0.0, resume("anime:$id", 1930), 0.0)
+        cache.restore("anime:$id", null, null, episodes(1932, 60).getJSONObject(0).getJSONObject("progress"))
+        assertEquals(60.0, resume("series:$id", 1932), 0.0)
     }
 
     @Test

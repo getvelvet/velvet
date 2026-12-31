@@ -65,7 +65,7 @@ fn inventory_params(
     id: &str,
     work_id: Option<i64>,
     catalog_imdb: Option<&str>,
-) -> [crate::sqlite::Value; 10] {
+) -> [crate::sqlite::Value; 11] {
     let (title, season, episode) = title_and_unit(id);
     let tmdb = parse_tmdb_media_id(title).and_then(|v| i64::try_from(v).ok());
     let imdb = title
@@ -91,6 +91,7 @@ fn inventory_params(
         opt_text(title.strip_prefix("adapter:")),
         opt_int(season),
         opt_int(episode),
+        opt_text(crate::local::parse_local_show_id(title)),
     ]
 }
 
@@ -119,9 +120,9 @@ pub(super) fn parental_page_sql(row_count: usize) -> String {
 // scanning `idx_entity_aliases_identity` and visiting `q` last.
 pub(super) fn read_backing_sql(row_count: usize, only: Option<&str>) -> String {
     let mut sql = format!(
-        "WITH q(n,wid,tmdb,movie,imdb,file,uid,item,s,e) AS (VALUES {})
+        "WITH q(n,wid,tmdb,movie,imdb,file,uid,item,s,e,lshow) AS (VALUES {})
         SELECT q.n,0,NULL,NULL,w.certification,NULL FROM q JOIN works w ON w.work_id=q.wid",
-        values_clause(row_count, 10)
+        values_clause(row_count, 11)
     );
     if only.is_none() {
         // A newly mapped work need not have a rating of its own. Probe
@@ -144,19 +145,24 @@ pub(super) fn read_backing_sql(row_count: usize, only: Option<&str>) -> String {
             WHERE a.state='confirmed' AND a.span_json IS NULL",
         );
     }
-    for (table, units, fk, source, columns, matches) in [
+    // A file of a local-only show is as mature as its folder says, whichever id
+    // asks for it. Such a file has no work, whose rating would stand there.
+    for (table, units, fk, source, columns, shared, matches) in [
         (
             "local_files",
             "local_file_units",
             "file_id",
             "JOIN local_libraries l ON l.library_id=i.library_id AND l.status='online'",
             "1,i.library_id,NULL",
+            "COALESCE((SELECT s.certification FROM local_shows s
+                WHERE s.show_id=i.local_show_id),w.certification)",
             &[
                 "i.file_id=q.file",
                 "i.uid=q.uid",
                 "i.work_id=q.wid",
                 "i.imdb_id=q.imdb",
                 "i.tmdb_id=q.tmdb AND (i.media_kind='movie')=q.movie",
+                "i.local_show_id=q.lshow",
             ][..],
         ),
         (
@@ -167,6 +173,7 @@ pub(super) fn read_backing_sql(row_count: usize, only: Option<&str>) -> String {
             "CASE WHEN q.s IS NOT NULL AND i.parent_upstream_id IS NULL AND NOT EXISTS
                 (SELECT 1 FROM adapter_item_units u WHERE u.item_uid=i.item_uid)
                 THEN 3 ELSE 2 END,i.adapter_id,i.library_keys_json",
+            "w.certification",
             &[
                 "i.item_uid=q.item",
                 "i.work_id=q.wid",
@@ -188,7 +195,7 @@ pub(super) fn read_backing_sql(row_count: usize, only: Option<&str>) -> String {
         };
         for condition in matches {
             sql.push_str(&format!(" UNION ALL
-                SELECT q.n,{columns},i.certification,w.certification
+                SELECT q.n,{columns},i.certification,{shared}
                 FROM q JOIN {table} i ON {condition} {source}
                 LEFT JOIN works w ON w.work_id=i.work_id
                 WHERE i.missing_since IS NULL AND (q.s IS NULL OR EXISTS (

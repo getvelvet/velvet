@@ -519,10 +519,14 @@ async fn unmatched(
         .map_err(db_error)?;
     let mut items = Vec::with_capacity(visible.len());
     for file in visible {
-        let units = units_by_file
+        let units: Vec<_> = units_by_file
             .get(&file.file_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .into_iter()
+            .flatten()
+            .map(
+                |u| json!({"season": u.season, "episode": u.episode, "abs_episode": u.abs_episode}),
+            )
+            .collect();
         items.push(json!({
             "media_id": format!("local:{}", file.file_id), "file_id": file.file_id, "uid": file.uid,
             "library_id": file.library_id, "title": file.title, "year": file.year, "kind": file.media_kind,

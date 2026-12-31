@@ -7330,6 +7330,39 @@ test("removable drives send their marker file, and the brain's 409/422 codes rea
   assert.equal(api.sourceErrorFeedback({ code: "VALIDATION_FAILED", status: 502 }, "x").message, "Couldn’t reach that server.");
 });
 
+test("a library switches between TMDb and its own .nfo details, and keeps the setting on an error", async (t) => {
+  let precedence;
+  let fail = false;
+  const lib = () => ({ ...LIB_ONLINE, ...(precedence ? { nfo_precedence: precedence } : {}) });
+  const { api, calls, sections, remote } = sourcesRemote({
+    // An older brain doesn't send the field: that is the default.
+    "GET /api/v1/setup/local-libraries": () => jsonReply(200, { libraries: [lib()], config_writable: true, os: "linux" }),
+    "PATCH /api/v1/setup/local-libraries/movies": (body) => {
+      if (fail) return jsonReply(500, { error: "could not persist local library configuration" });
+      precedence = body.nfo_precedence;
+      return jsonReply(200, { library: lib(), needs_setup: false, setup_completed: false });
+    },
+  });
+  remote.elementById("setup-sheet").showModal();
+  t.after(() => api.resetSourceForms());
+  await api.loadSource("libraries");
+  const toggle = () => byAction(byClass(sections.libraries, "source-card")[0], "nfo");
+  const patches = () => plain(calls.filter((c) => c.method === "PATCH").map((c) => c.body));
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  toggle().dispatch("click");
+  await settle();
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+  toggle().dispatch("click");
+  await settle();
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  assert.deepEqual(patches(), [{ nfo_precedence: "prefer_nfo" }, { nfo_precedence: "fallback" }]);
+  fail = true;
+  toggle().dispatch("click");
+  await settle();
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  assert.match(visibleFeedback(byClass(sections.libraries, "source-card")[0])[0].text, /could not persist/);
+});
+
 test("a library toggles with PATCH, rescans with live counts, and removes only after an inline confirm", async (t) => {
   let scanState = "idle";
   let counts = LIB_ONLINE.counts;
@@ -11662,6 +11695,42 @@ test("IMDb-only titles from an addon open, list their episodes and go on under t
   assert.equal(api.mergeTitle({ mediaId: "movie:tt0133093" }, { id: "movie:603", kind: "movie" }).mediaId, "movie:603");
   assert.equal(api.mergeTitle({ mediaId: "anime:5" }, { id: "series:5", kind: "series" }).mediaId, "anime:5");
   assert.equal(node("title-trailer").hidden, false, "it has a TMDb id now");
+});
+
+test("a local-only show lists its year seasons by its own id, anime and watched ones too", async () => {
+  const calls = [];
+  const id = "lshow_0123456789abcdef";
+  const detail = (kind) => ({
+    item: { id: `${kind}:${id}`, kind, title: "Looney Tunes", ids: {} },
+    seasons: [{ season_number: 1930, name: "1930", episode_count: 1 }, { season_number: 1932, name: "1932", episode_count: 1 }],
+    active_season: 1930, episodes: [{ season: 1930, episode: 1, title: "Sinkin’ in the Bathtub" }],
+  });
+  const answers = {
+    [`/api/v1/series/${id}`]: detail("anime"),
+    [`/api/v1/series/${id}/season/1932`]: { episodes: [{ season: 1932, episode: 1, title: "Ride Him, Bosko!" }] },
+  };
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      calls.push(String(url));
+      return Object.hasOwn(answers, url) ? jsonReply(200, answers[url]) : jsonReply(404, {});
+    },
+  });
+  const { api } = remote;
+  const node = (name) => remote.elementById(name);
+  const listed = () => textOf(node("episode-list"));
+  for (const item of [{ id: `anime:${id}`, kind: "anime" }, { id: `series:${id}`, kind: "series", work_id: 41 }]) {
+    calls.length = 0;
+    api.openTitle(api.titleFromItem({ ...item, title: "Looney Tunes" }));
+    await settle(20);
+    assert.match(listed(), /Bathtub/);
+    assert.match(textOf(node("season-pills")), /1930.*1932/s);
+    node("season-pills").children[1].dispatch("click");
+    await settle(20);
+    assert.match(listed(), /Bosko/);
+    assert.ok(calls.includes(`/api/v1/series/${id}`));
+    assert.equal(calls.some((url) => url.startsWith("/api/v1/works/by-media") || url === "/api/v1/works/41"), false);
+  }
 });
 
 test("a just-added or just-verified addon shows its catalogs without reloading the addon list", async () => {

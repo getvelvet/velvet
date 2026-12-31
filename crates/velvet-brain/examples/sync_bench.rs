@@ -943,11 +943,13 @@ fn gate_file(i: usize, label: &str) -> LocalFileUpdate {
             work_id: None,
             match_state: 0,
             missing_since: None,
+            ..Default::default()
         },
         units: vec![LocalUnit {
             season: 1,
             episode: i as i64 + 1,
             abs_episode: None,
+            ..Default::default()
         }],
         sidecars: vec![],
         facts: None,
@@ -1304,6 +1306,7 @@ async fn main() {
             enabled: true,
             removable: false,
             sentinel: Some(".mounted".into()),
+            nfo_precedence: Default::default(),
         }],
         ..Default::default()
     };

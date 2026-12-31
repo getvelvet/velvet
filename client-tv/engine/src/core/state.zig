@@ -2539,7 +2539,12 @@ pub const AppState = struct {
                 self.syncSeriesTargets(true);
             },
             .season => |*s| {
-                const matches = (s.tmdb_id != 0 and s.tmdb_id == self.series.tmdb_id) or
+                // A local-only show is the same one under `series:` and `anime:`.
+                const same_local_show = if (parseLocalShowId(s.media_id)) |id|
+                    std.mem.eql(u8, id, parseLocalShowId(self.series.mediaId()) orelse "")
+                else
+                    false;
+                const matches = (s.tmdb_id != 0 and s.tmdb_id == self.series.tmdb_id) or same_local_show or
                     (s.media_id.len > 0 and std.mem.eql(u8, s.media_id, self.series.mediaId()));
                 const awaiting_detail = self.series.arrival == null and self.series.arrivalCard() != null;
                 if (awaiting_detail or !matches or s.season != self.series.active_season) {
@@ -8745,11 +8750,13 @@ pub const AppState = struct {
         self.series.clear(self.allocator);
         self.series.item = copy;
         const is_native_work = isNativeWorkId(item.id);
-        const legacy_tmdb: u64 = item.ids.tmdb orelse parseTrailingId(item.id);
+        // Only the Brain's own files know this show: no TMDb seasons, and no AniList spine.
+        const is_local = parseLocalShowId(item.id) != null;
+        const legacy_tmdb: u64 = if (is_local) 0 else item.ids.tmdb orelse parseTrailingId(item.id);
         // Anime normally opens on the AniList franchise spine with a TMDb fallback.
         // A legacy arrival names an exact TMDb season. A franchise position
         // cannot stand in for that number.
-        const route_work = is_native_work or (item.kind == .anime and !copy.newly_ready_episode);
+        const route_work = !is_local and (is_native_work or (item.kind == .anime and !copy.newly_ready_episode));
         self.series.tmdb_id = if (route_work) 0 else legacy_tmdb;
         self.series.fallback_tmdb_id = if (route_work and !is_native_work) legacy_tmdb else 0;
         self.series.work_id = item.work_id;
@@ -8775,7 +8782,11 @@ pub const AppState = struct {
         var fbs: std.Io.Writer = .fixed(&buf);
         const w = &fbs;
         const imdb = parseImdbId(self.series.mediaId());
-        if (self.series.tmdb_id == 0 and imdb != null and !std.mem.startsWith(u8, self.series.mediaId(), "anime:")) {
+        if (parseLocalShowId(self.series.mediaId())) |show| {
+            w.print("{{\"cmd\":\"load_series\",\"show_id\":\"{s}\",\"media_id\":", .{show}) catch return;
+            std.json.Stringify.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            w.writeAll("}") catch return;
+        } else if (self.series.tmdb_id == 0 and imdb != null and !std.mem.startsWith(u8, self.series.mediaId(), "anime:")) {
             // An addon card known only by its IMDb id: the Brain finds the show, and its answer names it.
             w.print("{{\"cmd\":\"load_series\",\"imdb_id\":\"{s}\",\"media_id\":", .{imdb.?}) catch return;
             std.json.Stringify.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
@@ -9072,6 +9083,11 @@ pub const AppState = struct {
         if (self.series.tmdb_id == 0) {
             var fbs: std.Io.Writer = .fixed(&buf);
             const w = &fbs;
+            if (parseLocalShowId(self.series.mediaId())) |show| {
+                w.print("{{\"cmd\":\"load_season\",\"show_id\":\"{s}\",\"season\":{d}}}", .{ show, season }) catch return;
+                self.pushCommand(fbs.buffered());
+                return;
+            }
             if (parseImdbId(self.series.mediaId())) |imdb| {
                 w.print("{{\"cmd\":\"load_season\",\"imdb_id\":\"{s}\",\"season\":{d}}}", .{ imdb, season }) catch return;
                 self.pushCommand(fbs.buffered());
@@ -11764,13 +11780,27 @@ pub fn parseTrailingId(s: []const u8) u64 {
     return std.fmt.parseInt(u64, rest, 10) catch 0;
 }
 
-/// The `tt…` of an episodic card known only by its IMDb id (`series:tt0944947`, as addon catalogs list them).
-pub fn parseImdbId(s: []const u8) ?[]const u8 {
+/// What follows the kind in an episodic media id (`series:…`).
+fn episodicId(s: []const u8) ?[]const u8 {
     const colon = std.mem.findScalar(u8, s, ':') orelse return null;
     for ([_][]const u8{ "series", "anime", "tv", "show" }) |prefix| {
-        if (std.mem.eql(u8, s[0..colon], prefix)) break;
-    } else return null;
-    const id = s[colon + 1 ..];
+        if (std.mem.eql(u8, s[0..colon], prefix)) return s[colon + 1 ..];
+    }
+    return null;
+}
+
+/// The `lshow_<16 hex>` of a show that only a local `tvshow.nfo` describes.
+pub fn parseLocalShowId(s: []const u8) ?[]const u8 {
+    const id = episodicId(s) orelse return null;
+    const prefix = "lshow_";
+    if (!std.mem.startsWith(u8, id, prefix) or id.len != prefix.len + 16) return null;
+    for (id[prefix.len..]) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return null;
+    return id;
+}
+
+/// The `tt…` of an episodic card known only by its IMDb id (`series:tt0944947`, as addon catalogs list them).
+pub fn parseImdbId(s: []const u8) ?[]const u8 {
+    const id = episodicId(s) orelse return null;
     if (!std.mem.startsWith(u8, id, "tt") or id.len < 3 or id.len > 14) return null;
     for (id[2..]) |c| if (!std.ascii.isDigit(c)) return null;
     return id;

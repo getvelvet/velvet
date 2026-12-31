@@ -874,6 +874,10 @@ it (`item.id` is `series:<tmdb>`) and keeps the ID that was asked for in `item.i
 show TMDb does not know, `item.id` stays `series:tt…` and the episodes are Cinemeta's. `/api/v1/media/movie:tt…`
 answers under the TMDb ID in the same way.
 
+For a `series:lshow_…` card, `{tmdb_id}` is the local show ID: `lshow_` and 16 lowercase hex digits. Such a show exists
+only in a local library, as a folder whose `tvshow.nfo` has a title and no catalog ID. Its seasons, episodes and artwork
+come from `.nfo` files and images on disk. No catalog or online source is asked about it.
+
 - **Auth:** Household.
 - **Returns:** `200` `SeriesDetailResponse`. Series detail; `204` speculative request declined
   (`X-Velvet-Prefetch: 1` only).
@@ -887,13 +891,14 @@ answers under the TMDb ID in the same way.
 
 - **Errors:**
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title.
-  - `404` `NO_EPISODE_LIST`: nothing lists the episodes of this IMDb-only show.
+  - `404` `NO_EPISODE_LIST`: nothing lists the episodes of this IMDb-only show, or no available library holds
+    this local show.
   - `502` `UPSTREAM_ERROR`.
 
 ### `GET /api/v1/series/{tmdb_id}/season/{season}`
 
-**Episodes of one season.** Season `0` is specials. `{tmdb_id}` may be an IMDb ID, as above; `tmdb_id` in the reply is
-`0` while the show has none.
+**Episodes of one season.** Season `0` is specials. `{tmdb_id}` may be an IMDb ID or a local show ID, as above;
+`tmdb_id` in the reply is `0` while the show has none.
 
 - **Auth:** Household.
 - **Returns:** `200` `SeasonEpisodesResponse`.
@@ -904,7 +909,7 @@ answers under the TMDb ID in the same way.
 
 - **Errors:**
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title.
-  - `404` `NO_EPISODE_LIST`: nothing lists this season of an IMDb-only show.
+  - `404` `NO_EPISODE_LIST`: nothing lists this season of an IMDb-only or local show.
   - `502` `UPSTREAM_ERROR`.
 
 ### `GET /api/v1/series/{tmdb_id}/season/{season}/episode/{episode}/segments`
@@ -1660,7 +1665,7 @@ limit it to `ready` or `found`. See [Release Radar](PROFILES-AND-RADAR.md#follow
   ```
 
 - **Errors:**
-  - `400` Inconsistent title or coordinates.
+  - `400` Inconsistent title or coordinates, or a local-only show (`lshow_…`), which has no release to follow.
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title. Also returned for Guest night and
     temporary viewers.
   - `409` The arrival changed, or too many titles are followed. Or `profile_changed`.
@@ -3129,13 +3134,18 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
 
 **Add a local library.** Body limit 16 KiB.
 
+`nfo_precedence` decides whose title, plot, dates and artwork a matched title shows. With `fallback`, the default, the
+catalog's win and `.nfo` files and local images fill gaps. With `prefer_nfo`, the local ones win. A file with
+`<lockdata>true</lockdata>` wins either way.
+
 - **Auth:** Setup.
 - **Body:** `AddLibraryRequest`
 
   ```ts
   {
     id?: string | null, name: string, path: string, kind: "movies" | "series" | "anime" | "mixed",
-    enabled?: boolean, removable?: boolean, sentinel?: string | null
+    enabled?: boolean, removable?: boolean, sentinel?: string | null,
+    nfo_precedence?: "fallback" | "prefer_nfo"
   }
   ```
 
@@ -3177,7 +3187,8 @@ Body limit 16 KiB.
 
 ### `PATCH /api/v1/setup/local-libraries/{id}`
 
-**Change a local library.** Send only what changes. `sentinel: null` clears it. Body limit 16 KiB.
+**Change a local library.** Send only what changes. `sentinel: null` clears it. Body limit 16 KiB. Changing
+`nfo_precedence` rescans the library without stopping what plays from it.
 
 - **Auth:** Setup.
 - **Body:** `PatchLibraryRequest`
@@ -3185,7 +3196,8 @@ Body limit 16 KiB.
   ```ts
   {
     name?: string | null, path?: string | null, kind?: "movies" | "series" | "anime" | "mixed" | null,
-    enabled?: boolean | null, removable?: boolean | null, sentinel?: string | null
+    enabled?: boolean | null, removable?: boolean | null, sentinel?: string | null,
+    nfo_precedence?: "fallback" | "prefer_nfo" | null
   }
   ```
 
