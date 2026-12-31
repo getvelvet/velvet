@@ -16,7 +16,7 @@ import org.robolectric.annotation.Config
 import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [29])
+@Config(sdk = [30])
 class SurfaceControlHidingTest {
 
     private class Harness(
