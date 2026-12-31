@@ -24,6 +24,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
@@ -440,7 +441,10 @@ class VelvetPlaybackController(
                     Log.i(TAG, "Media ready at ${posSec}s (buffered=${bufSec}s)")
                 }
             }
-            if (playbackState == Player.STATE_READY) markMediaReadyIfCurrent()
+            if (playbackState == Player.STATE_READY) {
+                markMediaReadyIfCurrent()
+                if (speechWindows != null) rescheduleSpeechTick(immediate = true)
+            }
             if (playbackState == Player.STATE_ENDED) {
                 when (mode) {
                     Mode.MEDIA -> close(ended = true)
@@ -459,6 +463,11 @@ class VelvetPlaybackController(
                 session?.watch?.interrupt()
                 player?.let(::observePlayback)
             }
+            if (speechWindows != null) rescheduleSpeechTick(immediate = isPlaying)
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            if (speechWindows != null) rescheduleSpeechTick(immediate = true)
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -577,6 +586,7 @@ class VelvetPlaybackController(
                 overlayMerger.reset()
                 speechWindows?.onSeek()
                 speechRepaint = true
+                if (speechWindows != null) rescheduleSpeechTick(immediate = true)
             }
             session?.watch?.interrupt()
         }
@@ -823,6 +833,7 @@ class VelvetPlaybackController(
         val durMs = existing?.durationMs ?: p?.duration?.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
         val wantPlay = existing?.playWhenReady ?: (p?.playWhenReady ?: true)
         connectionHold = ConnectionHold(posMs, durMs, wantPlay)
+        if (speechWindows != null) rescheduleSpeechTick(immediate = false)
         session?.watch?.interrupt()
         notifyDropDiscontinuity()
         listener.onPlaybackChanged()
@@ -878,6 +889,7 @@ class VelvetPlaybackController(
         }
         p.playWhenReady = hold.playWhenReady
         p.prepare()
+        if (speechWindows != null) rescheduleSpeechTick(immediate = true)
         listener.onPlaybackChanged()
         return true
     }
@@ -2124,6 +2136,10 @@ class VelvetPlaybackController(
         // Repaint from the last snapshot: the companion lines drop (or return) without
         // waiting for the next cue event, which never comes while paused.
         lastDualSnapshot?.let { handleDualCueSnapshot(it) }
+        if (speechWindows != null) {
+            speechRepaint = true
+            rescheduleSpeechTick(immediate = true)
+        }
         // The companion selector reads this set; it never needs a re-prepare.
         externalSubtitles.forEach(::markBrainMerged)
         if (mode == Mode.MEDIA && !isHoldingMediaForFallback) {
@@ -2170,7 +2186,8 @@ class VelvetPlaybackController(
             val p = player ?: return
             if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
             val pos = p.currentPosition.coerceAtLeast(0L)
-            windows.update(pos, p.duration)
+            val duration = p.duration
+            windows.update(pos, duration)
             val timed = windows.at(pos)
             if (timed != null && stageBox == null) {
                 val extra = if (forcedOverlayEnabled) lastDualSnapshot?.companionCues.orEmpty() else emptyList()
@@ -2189,8 +2206,38 @@ class VelvetPlaybackController(
                 speechVisible = timed != null
                 speechReady?.invoke(speechVisible)
             }
-            if (windows === speechWindows) mainHandler.postDelayed(this, if (p.isPlaying) 30L else 100L)
+            if (windows === speechWindows) scheduleNextSpeechTick(windows, p, pos, duration)
         }
+    }
+
+    private fun rescheduleSpeechTick(immediate: Boolean) {
+        mainHandler.removeCallbacks(speechTick)
+        val windows = speechWindows ?: return
+        if (immediate) {
+            mainHandler.post(speechTick)
+            return
+        }
+        val p = player ?: return
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+        scheduleNextSpeechTick(windows, p, p.currentPosition.coerceAtLeast(0L), p.duration)
+    }
+
+    private fun scheduleNextSpeechTick(
+        windows: TimedCaptionWindows,
+        p: ExoPlayer,
+        posMs: Long,
+        durationMs: Long,
+    ) {
+        mainHandler.removeCallbacks(speechTick)
+        if (windows !== speechWindows || mode != Mode.MEDIA || isHoldingMediaForFallback) return
+        val advancing = p.isPlaying && !isHoldingForRecovery
+        val delayMs = windows.nextWakeDelayMs(
+            positionMs = posMs,
+            durationMs = durationMs,
+            isPlaying = advancing,
+            playbackSpeed = p.playbackParameters.speed,
+        ) ?: return
+        mainHandler.postDelayed(speechTick, delayMs)
     }
 
     internal fun useTimedCaptions(
@@ -2198,9 +2245,16 @@ class VelvetPlaybackController(
         ready: (Boolean) -> Unit,
     ) {
         clearTimedCaptions()
-        speechWindows = TimedCaptionWindows(load = loader)
+        lateinit var windows: TimedCaptionWindows
+        windows = TimedCaptionWindows(
+            onUpdated = {
+                if (windows === speechWindows) rescheduleSpeechTick(immediate = true)
+            },
+            load = loader,
+        )
+        speechWindows = windows
         speechReady = ready
-        mainHandler.post(speechTick)
+        rescheduleSpeechTick(immediate = true)
     }
 
     internal fun clearTimedCaptions() {
@@ -2308,7 +2362,13 @@ class VelvetPlaybackController(
             player?.currentPosition?.coerceAtLeast(0L) ?: SystemClock.elapsedRealtime()
         }
         // The timed window paints this position, companion included.
-        if (speechWindows?.at(player?.currentPosition?.coerceAtLeast(0L) ?: 0L) != null) return
+        if (speechWindows?.at(player?.currentPosition?.coerceAtLeast(0L) ?: 0L) != null) {
+            val extra = if (forcedOverlayEnabled) snapshot.companionCues else emptyList()
+            if (speechPainted == null || speechPainted?.second != extra) {
+                rescheduleSpeechTick(immediate = true)
+            }
+            return
+        }
         val merged = overlayMerger.merge(snapshot.primaryCues, companion, nowMs)
         subtitles.setCues(merged)
     }
@@ -2524,6 +2584,7 @@ class VelvetPlaybackController(
             }
         }
         if (box != null) subtitles.resetTrack()
+        if (speechWindows != null) rescheduleSpeechTick(immediate = true)
     }
 
     /**

@@ -11,6 +11,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.TrackGroup
@@ -797,10 +798,10 @@ class VolumeLevelingControllerTest {
         assertEquals(listOf("untouched"), playback.visibleCueTexts())
         assertEquals(history, playback.mergerHistory())
 
-        playback.positionMs = 32_000
+        playback.seekToPosition(32_000)
         idle(100)
         assertEquals(listOf("Second line"), playback.visibleCueTexts())
-        playback.positionMs = 41_000
+        playback.seekToPosition(41_000)
         idle(100)
         assertEquals(emptyList<String>(), playback.visibleCueTexts())
         // A translation that arrives in the gap still shows.
@@ -884,6 +885,7 @@ class VolumeLevelingControllerTest {
         private var state = Player.STATE_BUFFERING
         var playWhenReady = false
         var suppressed = false
+        var playbackParameters = PlaybackParameters.DEFAULT
         var parameters = TrackSelectionParameters.DEFAULT
         var prepares = 0
         var changes = 0
@@ -904,6 +906,7 @@ class VolumeLevelingControllerTest {
                 "getPlaybackSuppressionReason" -> if (suppressed) Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
                     else Player.PLAYBACK_SUPPRESSION_REASON_NONE
                 "getPlayWhenReady" -> playWhenReady
+                "getPlaybackParameters" -> playbackParameters
                 "getVideoDecoderCounters" -> null
                 "getTrackSelectionParameters" -> parameters
                 "getRendererCount" -> 2
@@ -967,6 +970,14 @@ class VolumeLevelingControllerTest {
         fun events(newState: Int) {
             state = newState
             callbacks.onEvents(player, Player.Events(FlagSet.Builder().add(Player.EVENT_PLAYBACK_STATE_CHANGED).build()))
+        }
+
+        fun seekToPosition(newPositionMs: Long) {
+            val oldPos = positionMs
+            positionMs = newPositionMs
+            val oldInfo = Player.PositionInfo(null, 0, item, null, 0, oldPos, oldPos, -1, -1)
+            val newInfo = Player.PositionInfo(null, 0, item, null, 0, newPositionMs, newPositionMs, -1, -1)
+            callbacks.onPositionDiscontinuity(oldInfo, newInfo, Player.DISCONTINUITY_REASON_SEEK)
         }
 
         fun load(filename: String = "feature") {

@@ -1,20 +1,26 @@
 package tv.getvelvet
 
 import android.annotation.SuppressLint
+import android.annotation.TargetApi
 import android.content.Context
 import android.graphics.PixelFormat
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.SurfaceControl
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
-/** Pure dirty-mode render and command-polling rules driven by `nativeFrameStatus()`. */
+/** Pure dirty-mode render, command-polling, and API 29+ surface-hiding rules driven by `nativeFrameStatus()`. */
 internal object EngineRenderPolicy {
     const val STATUS_NEEDS_NEXT_FRAME = 1
     const val STATUS_HAS_COMMANDS = 2
@@ -24,6 +30,15 @@ internal object EngineRenderPolicy {
     const val LEGACY_STATUS = STATUS_NEEDS_NEXT_FRAME or STATUS_HAS_COMMANDS
     /** The slow tick: ~4 Hz keeps a paused film's overlay nearly free. */
     const val LOW_RATE_FRAME_MS = 250L
+    /** Minimum Android API level that exposes [SurfaceView.getSurfaceControl] and [SurfaceControl.Transaction]. */
+    const val SURFACE_CONTROL_MIN_SDK = Build.VERSION_CODES.Q
+    /**
+     * Settle window after `transparentIdle` before hiding the GL overlay via [SurfaceControl].
+     * Covers >= 2 display vsyncs even at 23.976 Hz (~83 ms) so the final `(0, 0, 0, 0)` clear frame
+     * has swapped and latched in SurfaceFlinger before hiding (preventing any 1-frame flash on
+     * unhide) and coalesces rapid OSD toggles without churning binder transactions.
+     */
+    const val SURFACE_HIDE_SETTLE_MS = 100L
 
     fun wantsLowRateFrames(status: Int): Boolean =
         (status and STATUS_LOW_RATE) != 0
@@ -42,6 +57,19 @@ internal object EngineRenderPolicy {
     fun isTransparentIdle(status: Int): Boolean =
         (status and STATUS_TRANSPARENT_IDLE) != 0
 
+    fun supportsSurfaceControlHiding(sdkInt: Int): Boolean =
+        sdkInt >= SURFACE_CONTROL_MIN_SDK
+
+    fun shouldScheduleSurfaceHide(
+        sdkInt: Int,
+        status: Int,
+        hasPendingOpsOrState: Boolean,
+        hasPendingTextures: Boolean,
+    ): Boolean = supportsSurfaceControlHiding(sdkInt) &&
+        isTransparentIdle(status) &&
+        !hasPendingOpsOrState &&
+        !shouldRequestNextFrame(status, hasPendingOpsOrState, hasPendingTextures)
+
     fun shouldRequestNextFrame(
         status: Int,
         hasPendingOpsOrState: Boolean,
@@ -50,6 +78,26 @@ internal object EngineRenderPolicy {
         if (hasPendingOpsOrState) return true
         if (isTransparentIdle(status)) return false
         return (status and STATUS_NEEDS_NEXT_FRAME) != 0 || hasPendingTextures
+    }
+}
+
+/** Isolated API 29+ SurfaceControl helper so API 25-28 never load [SurfaceControl] classes. */
+@TargetApi(Build.VERSION_CODES.Q)
+private object Api29SurfaceControlVisibility {
+    private const val TAG = "VelvetEngineView"
+
+    fun setVisible(view: SurfaceView, visible: Boolean): Boolean {
+        val sc = view.surfaceControl ?: return false
+        if (!sc.isValid) return false
+        return try {
+            SurfaceControl.Transaction().use { tx ->
+                tx.setVisibility(sc, visible).apply()
+            }
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "SurfaceControl.setVisibility($visible) failed (${e.javaClass.simpleName})")
+            false
+        }
     }
 }
 
@@ -185,20 +233,41 @@ class VelvetEngineView(
     @Volatile private var destroyed = false
     @Volatile private var failed = false
     @Volatile private var transparentIdle = false
+    @Volatile internal var surfaceHidden = false
+        private set
+    private val surfaceWakeGen = AtomicLong(0L)
+    private var surfaceAvailable = false
+    @Volatile private var pendingHideToken = -1L
 
     /** Overridable hook for unit tests to observe dirty-mode `requestRender()` calls. */
     internal var renderRequester: () -> Unit = ::requestRender
+
+    /** Overridable API 29+ SurfaceControl hooks for unit tests. */
+    internal var sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT }
+    internal var surfaceAttachedProvider: () -> Boolean = { isAttachedToWindow }
+    internal var surfaceVisibilityApplier: (Boolean) -> Boolean = { visible ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Api29SurfaceControlVisibility.setVisible(this, visible)
+        } else {
+            false
+        }
+    }
 
     /** Overridable JNI hooks for unit tests covering initialization and frame ordering. */
     internal var shaderCacheDirSetter: (String) -> Unit = VelvetNativeBridge::nativeSetShaderCacheDir
     internal var nativeInitializer: (Int, Int) -> Int = VelvetNativeBridge::nativeInit
     internal var compressedArtFormatsQuerier: () -> Int = VelvetNativeBridge::compressedArtFormats
     internal var historyActionSetter: (String) -> Unit = VelvetNativeBridge::nativeSetHistoryActionJson
+    internal var dpadSender: (Int, Boolean) -> Unit = VelvetNativeBridge::onDpad
     internal var playbackSetter: (PlaybackState) -> Unit = {
         VelvetNativeBridge.nativeSetPlaybackState(it.playing, it.paused, it.posSecs, it.durSecs, it.title, it.badge)
     }
     internal var playbackQueueSetter: (String) -> Unit = VelvetNativeBridge::nativeSetPlaybackQueueJson
     internal var discoverySetter: (String) -> Unit = VelvetNativeBridge::nativeSetDiscoveryJson
+    internal var frameRunner: (Float) -> Unit = VelvetNativeBridge::nativeFrame
+    internal var navSoundPoller: () -> Int = VelvetNativeBridge::nativePollNavSound
+    internal var frameStatusPoller: () -> Int = VelvetNativeBridge::frameStatus
+    internal var commandPoller: () -> String? = VelvetNativeBridge::nativePollCommand
 
     // Sticky state: only the latest value matters, and it is replayed after a context loss.
     @Volatile private var discovery: Pair<Long, String>? = null
@@ -232,7 +301,9 @@ class VelvetEngineView(
     private var freshContext = false
     private var lastFrameNanos = 0L
     private var lastFrameStatus = 0
-    private val lowRateTick = Runnable { scheduleRender() }
+    private val lowRateTick = Runnable { requestRenderOnly() }
+    private val hideSurfaceTask = Runnable { applyPendingSurfaceHide() }
+    private val ensureSurfaceVisibleTask = Runnable { ensureSurfaceVisibleOnMain() }
 
     init {
         setEGLContextClientVersion(3)
@@ -248,8 +319,105 @@ class VelvetEngineView(
         isFocusable = false // the Activity owns the remote
     }
 
-    private fun scheduleRender() {
+    private fun requestRenderOnly() {
         if (!destroyed && !failed) renderRequester()
+    }
+
+    private fun scheduleRender() {
+        ensureSurfaceVisible()
+        requestRenderOnly()
+    }
+
+    /**
+     * Cancels any pending API 29+ surface hide and synchronously restores `SurfaceControl`
+     * visibility when called on the main thread. Safe to call from any thread or lifecycle hook.
+     */
+    fun ensureSurfaceVisible() {
+        surfaceWakeGen.incrementAndGet()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            ensureSurfaceVisibleOnMain()
+        } else {
+            main.removeCallbacks(hideSurfaceTask)
+            if (surfaceHidden || pendingHideToken >= 0L) {
+                main.postAtFrontOfQueue(ensureSurfaceVisibleTask)
+            }
+        }
+    }
+
+    private fun ensureSurfaceVisibleOnMain() {
+        main.removeCallbacks(hideSurfaceTask)
+        pendingHideToken = -1L
+        if (!surfaceHidden) return
+        surfaceHidden = false
+        if (surfaceAvailable && surfaceAttachedProvider() &&
+            EngineRenderPolicy.supportsSurfaceControlHiding(sdkIntProvider())
+        ) {
+            surfaceVisibilityApplier(true)
+        }
+    }
+
+    private fun scheduleSurfaceHide(token: Long) {
+        if (destroyed || failed || !EngineRenderPolicy.supportsSurfaceControlHiding(sdkIntProvider())) return
+        main.post {
+            if (destroyed || failed || surfaceHidden) return@post
+            if (surfaceWakeGen.get() != token) return@post
+            if (!transparentIdle || hasPendingOpsOrState()) return@post
+            if (pendingHideToken == token) return@post
+            main.removeCallbacks(hideSurfaceTask)
+            pendingHideToken = token
+            main.postDelayed(hideSurfaceTask, EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS)
+        }
+    }
+
+    private fun applyPendingSurfaceHide() {
+        val token = pendingHideToken
+        pendingHideToken = -1L
+        if (token < 0L || destroyed || failed || surfaceHidden) return
+        if (!EngineRenderPolicy.supportsSurfaceControlHiding(sdkIntProvider())) return
+        if (surfaceWakeGen.get() != token) return
+        if (!transparentIdle || hasPendingOpsOrState()) return
+        if (!surfaceAvailable || !surfaceAttachedProvider()) return
+        if (surfaceVisibilityApplier(false)) {
+            if (surfaceWakeGen.get() != token || destroyed || failed || !transparentIdle ||
+                !surfaceAvailable || !surfaceAttachedProvider()
+            ) {
+                surfaceVisibilityApplier(true)
+            } else {
+                surfaceHidden = true
+            }
+        }
+    }
+
+    private fun resetSurfaceHideState() {
+        surfaceWakeGen.incrementAndGet()
+        main.removeCallbacks(hideSurfaceTask)
+        main.removeCallbacks(ensureSurfaceVisibleTask)
+        pendingHideToken = -1L
+        surfaceHidden = false
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        super.surfaceCreated(holder)
+        surfaceAvailable = true
+        ensureSurfaceVisible()
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceAvailable = false
+        resetSurfaceHideState()
+        super.surfaceDestroyed(holder)
+    }
+
+    override fun onDetachedFromWindow() {
+        surfaceAvailable = false
+        resetSurfaceHideState()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onPause() {
+        main.removeCallbacks(lowRateTick)
+        ensureSurfaceVisible()
+        super.onPause()
     }
 
     override fun onResume() {
@@ -260,7 +428,7 @@ class VelvetEngineView(
     override fun sendDpad(action: DpadAction) = sendDpad(action, repeat = false)
 
     override fun sendDpad(action: DpadAction, repeat: Boolean) {
-        ops.add { VelvetNativeBridge.onDpad(action.code, repeat) }
+        ops.add { dpadSender(action.code, repeat) }
         scheduleRender()
     }
 
@@ -269,7 +437,7 @@ class VelvetEngineView(
         ops.add {
             if (!VelvetNativeBridge.onSeekInput(direction, repeat)) {
                 val fallbackAction = if (direction < 0) DpadAction.LEFT else DpadAction.RIGHT
-                VelvetNativeBridge.onDpad(fallbackAction.code, repeat)
+                dpadSender(fallbackAction.code, repeat)
             }
         }
         scheduleRender()
@@ -495,6 +663,7 @@ class VelvetEngineView(
         if (destroyed) return
         destroyed = true
         main.removeCallbacks(lowRateTick)
+        ensureSurfaceVisible()
         val done = CountDownLatch(1)
         queueEvent {
             if (initialised) {
@@ -518,6 +687,7 @@ class VelvetEngineView(
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         freshContext = true
         transparentIdle = false
+        ensureSurfaceVisible()
         // After a lost context, pending uploads are stale: the shell re-requests its art.
         // Before the first init they are simply early, and still wanted.
         if (initialised) textures.clear()
@@ -618,6 +788,7 @@ class VelvetEngineView(
     override fun onDrawFrame(gl: GL10?) {
         if (failed || destroyed || !initialised) return
         guard("frame") {
+            val frameWakeGen = surfaceWakeGen.get()
             applyViewerAndPlayback()
             if (pairingDirty) {
                 pairingDirty = false
@@ -668,25 +839,29 @@ class VelvetEngineView(
             val now = System.nanoTime()
             val dt = if (lastFrameNanos == 0L) 1f / 60f else (now - lastFrameNanos) / 1_000_000_000f
             lastFrameNanos = now
-            VelvetNativeBridge.nativeFrame(dt.coerceIn(0f, EngineRenderPolicy.MAX_FRAME_DELTA_SECS))
+            frameRunner(dt.coerceIn(0f, EngineRenderPolicy.MAX_FRAME_DELTA_SECS))
 
             // Every frame, not gated on frameStatus(): a D-pad move wakes exactly one dirty-mode
             // frame, and its tick must reach NavSoundPlayer from that same frame.
-            val navCode = VelvetNativeBridge.nativePollNavSound()
+            val navCode = navSoundPoller()
             if (navCode != 0) {
                 NavSound.fromCode(navCode)?.takeIf { it != NavSound.OFF }?.let { sound ->
                     main.post { listener.onNavSound(sound) }
                 }
             }
 
-            val status = VelvetNativeBridge.frameStatus()
+            val status = frameStatusPoller()
             lastFrameStatus = status
-            transparentIdle = EngineRenderPolicy.isTransparentIdle(status)
+            val nowTransparentIdle = EngineRenderPolicy.isTransparentIdle(status)
+            transparentIdle = nowTransparentIdle
+            if (!nowTransparentIdle && (surfaceHidden || pendingHideToken >= 0L)) {
+                ensureSurfaceVisible()
+            }
 
             if (EngineRenderPolicy.shouldPollCommands(status)) {
                 val viewer = renderedViewer
                 for (i in 0 until MAX_COMMANDS_PER_FRAME) {
-                    val command = VelvetNativeBridge.nativePollCommand() ?: break
+                    val command = commandPoller() ?: break
                     main.post { if (viewer == requestedViewer) listener.onEngineCommand(command) }
                 }
             }
@@ -695,7 +870,7 @@ class VelvetEngineView(
             val hasPendingTextures = allowTextureUploads && textures.isNotEmpty()
             if (EngineRenderPolicy.shouldRequestNextFrame(status, hasPendingOpsOrState, hasPendingTextures)) {
                 main.removeCallbacks(lowRateTick)
-                scheduleRender()
+                requestRenderOnly()
             } else if (EngineRenderPolicy.wantsLowRateFrames(status)) {
                 // Keep lastFrameNanos: the next frame carries the real elapsed time.
                 main.removeCallbacks(lowRateTick)
@@ -705,6 +880,16 @@ class VelvetEngineView(
                 // 16.7 ms step.
                 main.removeCallbacks(lowRateTick)
                 lastFrameNanos = 0L
+            }
+
+            if (EngineRenderPolicy.shouldScheduleSurfaceHide(
+                    sdkInt = sdkIntProvider(),
+                    status = status,
+                    hasPendingOpsOrState = hasPendingOpsOrState,
+                    hasPendingTextures = hasPendingTextures,
+                ) && surfaceWakeGen.get() == frameWakeGen
+            ) {
+                scheduleSurfaceHide(frameWakeGen)
             }
         }
     }
@@ -750,6 +935,8 @@ class VelvetEngineView(
             block()
         } catch (e: Throwable) {
             failed = true
+            main.removeCallbacks(lowRateTick)
+            ensureSurfaceVisible()
             Log.e(TAG, "Engine failed during $stage", e)
             val reason = "$stage failed: ${e.javaClass.simpleName}: ${e.message}"
             main.post { listener.onEngineFailed(reason) }
