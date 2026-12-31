@@ -64,11 +64,9 @@ internal object EngineRenderPolicy {
         sdkInt: Int,
         status: Int,
         hasPendingOpsOrState: Boolean,
-        hasPendingTextures: Boolean,
     ): Boolean = supportsSurfaceControlHiding(sdkInt) &&
         isTransparentIdle(status) &&
-        !hasPendingOpsOrState &&
-        !shouldRequestNextFrame(status, hasPendingOpsOrState, hasPendingTextures)
+        !hasPendingOpsOrState
 
     fun shouldRequestNextFrame(
         status: Int,
@@ -348,16 +346,22 @@ class VelvetEngineView(
         main.removeCallbacks(hideSurfaceTask)
         pendingHideToken = -1L
         if (!surfaceHidden) return
-        surfaceHidden = false
-        if (surfaceAvailable && surfaceAttachedProvider() &&
-            EngineRenderPolicy.supportsSurfaceControlHiding(sdkIntProvider())
+        if (!surfaceAvailable || !surfaceAttachedProvider() ||
+            !EngineRenderPolicy.supportsSurfaceControlHiding(sdkIntProvider())
         ) {
-            surfaceVisibilityApplier(true)
+            return
+        }
+        if (surfaceVisibilityApplier(true)) {
+            surfaceHidden = false
         }
     }
 
     private fun scheduleSurfaceHide(token: Long) {
-        if (destroyed || failed || !EngineRenderPolicy.supportsSurfaceControlHiding(sdkIntProvider())) return
+        if (destroyed || failed || surfaceHidden || pendingHideToken == token ||
+            !EngineRenderPolicy.supportsSurfaceControlHiding(sdkIntProvider())
+        ) {
+            return
+        }
         main.post {
             if (destroyed || failed || surfaceHidden) return@post
             if (surfaceWakeGen.get() != token) return@post
@@ -377,14 +381,18 @@ class VelvetEngineView(
         if (surfaceWakeGen.get() != token) return
         if (!transparentIdle || hasPendingOpsOrState()) return
         if (!surfaceAvailable || !surfaceAttachedProvider()) return
-        if (surfaceVisibilityApplier(false)) {
-            if (surfaceWakeGen.get() != token || destroyed || failed || !transparentIdle ||
-                !surfaceAvailable || !surfaceAttachedProvider()
-            ) {
-                surfaceVisibilityApplier(true)
-            } else {
-                surfaceHidden = true
-            }
+        // Publish surfaceHidden before hiding and before re-checking volatile wakeup state
+        // (Dekker order): any concurrent off-main wakeup either bumps surfaceWakeGen before
+        // our re-check or observes surfaceHidden == true and posts a show to main.
+        surfaceHidden = true
+        if (!surfaceVisibilityApplier(false)) {
+            surfaceHidden = false
+            return
+        }
+        if (surfaceWakeGen.get() != token || destroyed || failed || !transparentIdle ||
+            !surfaceAvailable || !surfaceAttachedProvider()
+        ) {
+            ensureSurfaceVisibleOnMain()
         }
     }
 
@@ -886,7 +894,6 @@ class VelvetEngineView(
                     sdkInt = sdkIntProvider(),
                     status = status,
                     hasPendingOpsOrState = hasPendingOpsOrState,
-                    hasPendingTextures = hasPendingTextures,
                 ) && surfaceWakeGen.get() == frameWakeGen
             ) {
                 scheduleSurfaceHide(frameWakeGen)

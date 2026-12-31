@@ -17,12 +17,12 @@ import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
-class VelvetEngineViewSurfaceHidingTest {
+class SurfaceControlHidingTest {
 
     private class Harness(
-        sdkInt: Int = Build.VERSION_CODES.Q,
+        sdkInt: Int? = null,
         attached: Boolean = true,
-        applierResult: (Boolean) -> Boolean = { true },
+        applierResult: ((Boolean) -> Boolean)? = { true },
     ) {
         val commands = mutableListOf<String>()
         val failedReasons = mutableListOf<String>()
@@ -31,7 +31,7 @@ class VelvetEngineViewSurfaceHidingTest {
         var renderRequests = 0
         var nextFrameStatus = 0
         var attachedState = attached
-        var applier: (Boolean) -> Boolean = applierResult
+        var applier: ((Boolean) -> Boolean)? = applierResult
 
         val view = VelvetEngineView(
             RuntimeEnvironment.getApplication(),
@@ -42,11 +42,13 @@ class VelvetEngineViewSurfaceHidingTest {
             },
         ).apply {
             renderRequester = { renderRequests++ }
-            sdkIntProvider = { sdkInt }
+            if (sdkInt != null) sdkIntProvider = { sdkInt }
             surfaceAttachedProvider = { attachedState }
-            surfaceVisibilityApplier = { visible ->
-                visibilityEvents += visible
-                applier(visible)
+            if (applierResult != null) {
+                surfaceVisibilityApplier = { visible ->
+                    visibilityEvents += visible
+                    applier!!.invoke(visible)
+                }
             }
             shaderCacheDirSetter = {}
             nativeInitializer = { _, _ -> 0 }
@@ -83,7 +85,7 @@ class VelvetEngineViewSurfaceHidingTest {
 
     @Test
     fun api29HidesSurfaceAfterTransparentIdleSettlesAndNeverUsesViewGoneOrInvisible() {
-        val h = Harness(sdkInt = Build.VERSION_CODES.Q)
+        val h = Harness()
         h.initAndCreateSurface()
         assertEquals(GLSurfaceView.RENDERMODE_WHEN_DIRTY, h.view.renderMode)
         assertEquals(View.VISIBLE, h.view.visibility)
@@ -110,24 +112,31 @@ class VelvetEngineViewSurfaceHidingTest {
     }
 
     @Test
-    fun apiBelow29NeverHidesSurfaceControlAndStaysOnDirtyModePath() {
-        for (api in listOf(25, 28)) {
-            val h = Harness(sdkInt = api)
-            h.initAndCreateSurface()
+    @Config(sdk = [25, 28])
+    fun apiBelow29NeverHidesSurfaceControlAndLoadsCleanlyWithoutSurfaceControlClasses() {
+        assertTrue(Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
+        // Uses real Build.VERSION.SDK_INT and real default SurfaceControl applier wiring.
+        val h = Harness(sdkInt = null, applierResult = null)
+        h.initAndCreateSurface()
 
-            h.drawFrame(EngineRenderPolicy.STATUS_TRANSPARENT_IDLE)
-            h.idle(EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS * 4)
+        h.drawFrame(EngineRenderPolicy.STATUS_TRANSPARENT_IDLE)
+        h.idle(EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS * 4)
 
-            assertTrue("API $api must never call SurfaceControl applier", h.visibilityEvents.isEmpty())
-            assertFalse("API $api must never mark surfaceHidden", h.view.surfaceHidden)
-            assertEquals(View.VISIBLE, h.view.visibility)
-            assertEquals(GLSurfaceView.RENDERMODE_WHEN_DIRTY, h.view.renderMode)
-        }
+        assertFalse("API ${Build.VERSION.SDK_INT} must never mark surfaceHidden", h.view.surfaceHidden)
+        assertEquals(View.VISIBLE, h.view.visibility)
+        assertEquals(GLSurfaceView.RENDERMODE_WHEN_DIRTY, h.view.renderMode)
+
+        // Wakeup and lifecycle transitions run cleanly without touching Q-only classes.
+        h.view.sendDpad(DpadAction.UP)
+        h.view.onPause()
+        h.view.onResume()
+        assertFalse(h.view.surfaceHidden)
+        assertTrue(h.failedReasons.isEmpty())
     }
 
     @Test
     fun dpadOsdPlaybackStateAndLifecycleWakeupsUnhideSynchronously() {
-        val h = Harness(sdkInt = Build.VERSION_CODES.Q)
+        val h = Harness()
         h.initAndCreateSurface()
 
         fun settleHidden() {
@@ -157,7 +166,7 @@ class VelvetEngineViewSurfaceHidingTest {
         assertEquals(listOf(true), h.visibilityEvents)
 
         h.drawFrame(0)
-        // 3. Direct OSD wakeup hook (MainActivity.touchOsd / CaptionSafeRect) unhides synchronously.
+        // 3. Direct OSD wakeup hook (MainActivity.touchOsd) unhides synchronously.
         settleHidden()
         h.view.ensureSurfaceVisible()
         assertFalse("ensureSurfaceVisible must unhide synchronously", h.view.surfaceHidden)
@@ -183,8 +192,31 @@ class VelvetEngineViewSurfaceHidingTest {
     }
 
     @Test
+    fun failedShowTransactionKeepsSurfaceHiddenSoNextWakeupRetriesAndSucceeds() {
+        var allowShow = false
+        val h = Harness(applierResult = { visible -> if (visible) allowShow else true })
+        h.initAndCreateSurface()
+
+        h.drawFrame(EngineRenderPolicy.STATUS_TRANSPARENT_IDLE)
+        h.idle(EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS + 10)
+        assertTrue(h.view.surfaceHidden)
+        assertEquals(listOf(false), h.visibilityEvents)
+
+        // First wakeup fails to show (e.g. transient binder/surface failure): surfaceHidden stays true.
+        h.view.sendDpad(DpadAction.UP)
+        assertEquals(listOf(false, true), h.visibilityEvents)
+        assertTrue("Failed show must keep surfaceHidden=true so future wakeups retry", h.view.surfaceHidden)
+
+        // Next wakeup retries show and succeeds, clearing surfaceHidden to false.
+        allowShow = true
+        h.view.sendDpad(DpadAction.DOWN)
+        assertEquals(listOf(false, true, true), h.visibilityEvents)
+        assertFalse("Successful retry must clear surfaceHidden", h.view.surfaceHidden)
+    }
+
+    @Test
     fun rapidToggleDuringSettleCancelsHideWithoutSurfaceControlChurn() {
-        val h = Harness(sdkInt = Build.VERSION_CODES.Q)
+        val h = Harness()
         h.initAndCreateSurface()
 
         // Enter transparentIdle, then press D-pad before settle completes.
@@ -209,7 +241,7 @@ class VelvetEngineViewSurfaceHidingTest {
 
     @Test
     fun lowRateTickStaysHiddenWhileTransparentAndUnhidesWhenOverlayWakes() {
-        val h = Harness(sdkInt = Build.VERSION_CODES.Q)
+        val h = Harness()
         h.initAndCreateSurface()
 
         val transparentLowRate = EngineRenderPolicy.STATUS_TRANSPARENT_IDLE or EngineRenderPolicy.STATUS_LOW_RATE
@@ -225,6 +257,11 @@ class VelvetEngineViewSurfaceHidingTest {
         assertTrue("lowRateTick must not unhide while still transparentIdle", h.view.surfaceHidden)
         assertEquals(listOf(false), h.visibilityEvents)
 
+        // If a low-rate frame stays transparentIdle while already hidden, no redundant main-looper hide posts occur.
+        h.drawFrame(transparentLowRate)
+        assertTrue(h.view.surfaceHidden)
+        assertEquals(listOf(false), h.visibilityEvents)
+
         // If the low-rate frame transitions out of transparentIdle (e.g. House Lights veil starts),
         // the view must unhide immediately.
         h.drawFrame(EngineRenderPolicy.STATUS_NEEDS_NEXT_FRAME)
@@ -236,7 +273,7 @@ class VelvetEngineViewSurfaceHidingTest {
     @Test
     fun invalidSurfaceControlDestroyedSurfaceAndDetachedViewAreSafelyGuarded() {
         // 1. Applier returning false (null/invalid SurfaceControl or runtime failure) never sets surfaceHidden.
-        val invalid = Harness(sdkInt = Build.VERSION_CODES.Q, applierResult = { false })
+        val invalid = Harness(applierResult = { false })
         invalid.initAndCreateSurface()
         invalid.drawFrame(EngineRenderPolicy.STATUS_TRANSPARENT_IDLE)
         invalid.idle(EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS + 10)
@@ -244,7 +281,7 @@ class VelvetEngineViewSurfaceHidingTest {
         assertFalse("Failed SurfaceControl transaction must leave surfaceHidden=false", invalid.view.surfaceHidden)
 
         // 2. surfaceDestroyed cancels pending hide and resets hidden state without touching dead SurfaceControl.
-        val destroyed = Harness(sdkInt = Build.VERSION_CODES.Q)
+        val destroyed = Harness()
         destroyed.initAndCreateSurface()
         destroyed.drawFrame(EngineRenderPolicy.STATUS_TRANSPARENT_IDLE)
         destroyed.idle(EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS / 2)
@@ -266,7 +303,7 @@ class VelvetEngineViewSurfaceHidingTest {
         assertEquals(listOf(false), destroyed.visibilityEvents)
 
         // 3. Detached view never hides SurfaceControl.
-        val detached = Harness(sdkInt = Build.VERSION_CODES.Q, attached = false)
+        val detached = Harness(attached = false)
         detached.initAndCreateSurface()
         detached.drawFrame(EngineRenderPolicy.STATUS_TRANSPARENT_IDLE)
         detached.idle(EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS * 2)
@@ -277,30 +314,11 @@ class VelvetEngineViewSurfaceHidingTest {
     @Test
     fun realApi29SurfaceControlHelperHandlesNullSurfaceControlSafely() {
         // Without a real SurfaceFlinger window, SurfaceView.getSurfaceControl() is null in Robolectric.
-        val view = VelvetEngineView(
-            RuntimeEnvironment.getApplication(),
-            object : VelvetEngineView.Listener {
-                override fun onEngineCommand(json: String) = Unit
-                override fun onEngineRecreated() = Unit
-                override fun onEngineFailed(reason: String) = Unit
-            },
-        ).apply {
-            renderRequester = {}
-            surfaceAttachedProvider = { true }
-            shaderCacheDirSetter = {}
-            nativeInitializer = { _, _ -> 0 }
-            compressedArtFormatsQuerier = { 0 }
-            frameRunner = {}
-            navSoundPoller = { 0 }
-            frameStatusPoller = { EngineRenderPolicy.STATUS_TRANSPARENT_IDLE }
-            commandPoller = { null }
-        }
-        view.surfaceCreated(view.holder)
-        view.onSurfaceCreated(null, null)
-        view.onSurfaceChanged(null, 1920, 1080)
-        view.onDrawFrame(null)
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS + 50))
-        assertFalse("Null SurfaceControl must safely keep surfaceHidden=false", view.surfaceHidden)
-        assertEquals(View.VISIBLE, view.visibility)
+        val h = Harness(sdkInt = null, applierResult = null)
+        h.initAndCreateSurface()
+        h.drawFrame(EngineRenderPolicy.STATUS_TRANSPARENT_IDLE)
+        h.idle(EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS + 50)
+        assertFalse("Null SurfaceControl must safely keep surfaceHidden=false", h.view.surfaceHidden)
+        assertEquals(View.VISIBLE, h.view.visibility)
     }
 }

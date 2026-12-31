@@ -878,15 +878,17 @@ class VolumeLevelingControllerTest {
         assertFalse("a choice by hand is final", playback.controller.preferRankedSubtitle("ext:ranked"))
     }
 
-    private class PlaybackFixture {
+    internal class PlaybackFixture {
         var item: MediaItem? = null
         var positionMs = 0L
+        var durationMs = C.TIME_UNSET
         var bufferedPositionMs = 0L
-        private var state = Player.STATE_BUFFERING
+        var state = Player.STATE_BUFFERING
         var playWhenReady = false
         var suppressed = false
         var playbackParameters = PlaybackParameters.DEFAULT
         var parameters = TrackSelectionParameters.DEFAULT
+        var positionReads = 0
         var prepares = 0
         var changes = 0
         var frameListener: VideoFrameMetadataListener? = null
@@ -896,13 +898,17 @@ class VolumeLevelingControllerTest {
         private val player = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, args ->
             when (method.name) {
                 "getCurrentMediaItem" -> item
-                "getCurrentPosition" -> positionMs
+                "getCurrentPosition" -> {
+                    positionReads++
+                    positionMs
+                }
                 "getCurrentTracks" -> tracks
-                "getDuration" -> C.TIME_UNSET
+                "getDuration" -> durationMs
                 "getPlaybackState" -> state
                 "getBufferedPosition" -> bufferedPositionMs
                 "isPlaying" -> state == Player.STATE_READY && playWhenReady && !suppressed
                 "isLoading" -> state == Player.STATE_BUFFERING
+                "isCurrentMediaItemSeekable" -> true
                 "getPlaybackSuppressionReason" -> if (suppressed) Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
                     else Player.PLAYBACK_SUPPRESSION_REASON_NONE
                 "getPlayWhenReady" -> playWhenReady
@@ -922,7 +928,9 @@ class VolumeLevelingControllerTest {
                 }
                 "clearMediaItems" -> { item = null }
                 "prepare" -> { prepares++ }
-                "stop", "setAudioAttributes", "setVolume", "setSeekParameters" -> Unit
+                "seekTo" -> { positionMs = args[0] as Long }
+                "stop", "setAudioAttributes", "setVolume", "setSeekParameters",
+                "release", "removeListener", "removeAnalyticsListener" -> Unit
                 else -> error("Unexpected ExoPlayer call: ${method.name}")
             }
         } as ExoPlayer
@@ -972,12 +980,22 @@ class VolumeLevelingControllerTest {
             callbacks.onEvents(player, Player.Events(FlagSet.Builder().add(Player.EVENT_PLAYBACK_STATE_CHANGED).build()))
         }
 
-        fun seekToPosition(newPositionMs: Long) {
+        fun seekToPosition(newPositionMs: Long, reason: Int = Player.DISCONTINUITY_REASON_SEEK) {
             val oldPos = positionMs
             positionMs = newPositionMs
             val oldInfo = Player.PositionInfo(null, 0, item, null, 0, oldPos, oldPos, -1, -1)
             val newInfo = Player.PositionInfo(null, 0, item, null, 0, newPositionMs, newPositionMs, -1, -1)
-            callbacks.onPositionDiscontinuity(oldInfo, newInfo, Player.DISCONTINUITY_REASON_SEEK)
+            callbacks.onPositionDiscontinuity(oldInfo, newInfo, reason)
+        }
+
+        fun setPlaying(playing: Boolean) {
+            playWhenReady = playing
+            callbacks.onIsPlayingChanged(playing)
+        }
+
+        fun setSpeed(speed: Float) {
+            playbackParameters = PlaybackParameters(speed)
+            callbacks.onPlaybackParametersChanged(playbackParameters)
         }
 
         fun load(filename: String = "feature") {

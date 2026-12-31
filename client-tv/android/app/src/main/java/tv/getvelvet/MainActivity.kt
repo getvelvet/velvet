@@ -801,7 +801,6 @@ class MainActivity :
         cancelRollback()
         cancelForStop()
         // Release before stopping the client so the final progress report goes out.
-        engineView?.ensureSurfaceVisible()
         playback.release()
         syncPlayback()
         main.removeCallbacks(ticker)
@@ -2769,7 +2768,6 @@ class MainActivity :
             is EngineCommand.CaptionSafeRect -> {
                 val wasOsdVisible = engineOsdVisible
                 engineOsdVisible = command.rect.osdVisible
-                if (engineOsdVisible) engineView?.ensureSurfaceVisible()
                 subtitles.setSafeRect(command.rect)
                 if (!engineOsdVisible && wasOsdVisible) {
                     lastInputAt = Long.MIN_VALUE / 2
