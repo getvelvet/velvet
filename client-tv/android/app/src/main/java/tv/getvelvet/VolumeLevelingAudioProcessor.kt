@@ -431,6 +431,12 @@ internal class PcmPreferringAudioSink(
     private var startedSinceRecovery = false
     private var nextTrackAtMs = 0L
 
+    /** First timestamp taken since the last [flush], and so since the last seek or lost track. */
+    private var takenFromUs = C.TIME_UNSET
+
+    /** See [RouteHoldingOutputProvider.isConfiguredOutputStale]. */
+    val isConfiguredOutputStale: Boolean get() = route?.isConfiguredOutputStale == true
+
     /** Rides out a display mode switch that is about to be requested. [playback] is the playback thread. */
     fun holdRoute(playback: Handler) {
         route?.hold(playback)
@@ -439,6 +445,11 @@ internal class PcmPreferringAudioSink(
     override fun play() {
         super.play()
         startedSinceRecovery = true
+    }
+
+    override fun flush() {
+        super.flush()
+        takenFromUs = C.TIME_UNSET
     }
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
@@ -451,8 +462,12 @@ internal class PcmPreferringAudioSink(
                 // The AudioTrack can't open while HDMI is down. Clear the failure, so that Media3 neither
                 // gives up after 200 ms nor waits for the track of a released player, whose release it
                 // never sees. It offers this buffer again, and playback buffers until it is taken.
-                super.flush()
+                flush()
                 nextTrackAtMs = nowMs + TRACK_RETRY_MS
+            }
+            if (taken) {
+                if (takenFromUs == C.TIME_UNSET) takenFromUs = presentationTimeUs
+                if (presentationTimeUs - takenFromUs >= SUSTAINED_PLAYBACK_US) route?.onSustainedPlayback()
             }
             return taken
         } catch (e: AudioSink.InitializationException) {
@@ -462,13 +477,13 @@ internal class PcmPreferringAudioSink(
             if (e.isRecoverable && (startedSinceRecovery || !held)) {
                 startedSinceRecovery = false
                 Log.i(VelvetPlaybackController.TAG, "Audio track lost; recovering (display mode switch=$held)")
-                if (!held) route?.recheckAfterTrackLoss(Handler(checkNotNull(Looper.myLooper())))
+                if (!held) route?.onAudioTrackLost(Handler(checkNotNull(Looper.myLooper())))
                 throw e
             }
             if (!held) throw e
             // Media3 fails playback if a track is lost again before the last recovery got it going. The
             // buffer may be partly written, so drop it with the dead track, as Media3 does when one stalls.
-            super.flush()
+            flush()
             nextTrackAtMs = nowMs + TRACK_RETRY_MS
             return true
         }
@@ -518,6 +533,9 @@ internal class PcmPreferringAudioSink(
     internal companion object {
         /** Pause between attempts to open an `AudioTrack` during a display mode switch. */
         private const val TRACK_RETRY_MS = 50L
+
+        /** How much audio has to play without a break before another lost `AudioTrack` counts as a new problem. */
+        private const val SUSTAINED_PLAYBACK_US = 30_000_000L
 
         /** Core DTS carries at most 5.1. */
         private const val MAX_DTS_CORE_CHANNELS = 6
@@ -591,6 +609,9 @@ internal class VelvetAudioRenderer(
 ) {
     override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int =
         super.supportsFormat(mediaCodecSelector, sink.playableFormat(format))
+
+    /** Whether the route changed under what this renderer is playing. For the capabilities listener only. */
+    val isOutputStale: Boolean get() = sink.isConfiguredOutputStale
 
     override fun onStarted() {
         super.onStarted()

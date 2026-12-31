@@ -2638,12 +2638,7 @@ class VelvetPlaybackController(
         companionSelector = selector
         // Language outranks codec in Media3, so an optical-friendly dub can never win over
         // the viewer's language.
-        selector.setParameters(
-            applyPreferenceParams(
-                // [RouteHoldingOutputProvider] reports a change only when reselecting would help.
-                selector.buildUponParameters().setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true),
-            ).build(),
-        )
+        selector.setParameters(applyPreferenceParams(selector.buildUponParameters()).build())
 
         // TV boxes have little RAM (and AFTDCT31 is 32-bit / 1.7 GB): cap buffer at 40 MiB there.
         val maxBufferBytes = resolveMaxBufferBytes()

@@ -13,12 +13,15 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.util.Clock
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSource
@@ -63,6 +66,7 @@ import org.robolectric.shadows.ShadowAudioTrack
 import org.robolectric.shadows.ShadowSystemClock
 import java.nio.ByteBuffer
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
 
 /**
  * Bitstream audio across an HDMI renegotiation, on the real ExoPlayer, audio sink and capability
@@ -87,7 +91,7 @@ class DisplayModeSwitchAudioTest {
      */
     @Volatile
     private var doomedTracks = 0
-    private lateinit var hdmi: AudioDeviceInfo
+    private var hdmi: AudioDeviceInfo? = null
 
     @Before
     fun tv() {
@@ -103,7 +107,8 @@ class DisplayModeSwitchAudioTest {
     }
 
     /** Lets an `AudioTrack` open and take writes. Without this it dies with `ERROR_DEAD_OBJECT`. */
-    private fun reviveAudioTracks() = ENCODINGS.forEach(ShadowAudioTrack::addAllowedNonPcmEncoding)
+    private fun reviveAudioTracks(encodings: List<Int> = ENCODINGS) =
+        encodings.forEach(ShadowAudioTrack::addAllowedNonPcmEncoding)
 
     /** The sticky broadcast that carries the capabilities before API 29. */
     @Suppress("DEPRECATION")
@@ -114,10 +119,11 @@ class DisplayModeSwitchAudioTest {
             .putExtra(AudioManager.EXTRA_MAX_CHANNEL_COUNT, 8),
     )
 
-    private fun plugHdmi() {
-        reviveAudioTracks()
-        broadcastHdmiPlug(ENCODINGS)
-        if (Build.VERSION.SDK_INT >= 29) for (encoding in ENCODINGS) {
+    /** Plugs in an output for [encodings], in place of the current one. */
+    private fun plugHdmi(encodings: List<Int> = ENCODINGS) {
+        reviveAudioTracks(encodings)
+        broadcastHdmiPlug(encodings)
+        if (Build.VERSION.SDK_INT >= 29) for (encoding in encodings) {
             ShadowAudioTrack.addDirectPlaybackSupport(
                 AudioFormat.Builder().setEncoding(encoding).setSampleRate(48_000)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build(),
@@ -127,19 +133,21 @@ class DisplayModeSwitchAudioTest {
         val builder = AudioDeviceInfoBuilder.newBuilder().setType(AudioDeviceInfo.TYPE_HDMI)
         if (Build.VERSION.SDK_INT >= 33) {
             builder.setProfiles(
-                ENCODINGS.map {
+                encodings.map {
                     AudioProfileBuilder.newBuilder().setFormat(it).setSamplingRates(intArrayOf(48_000))
-                        .setChannelMasks(intArrayOf(AudioFormat.CHANNEL_OUT_7POINT1_SURROUND))
+                        .setChannelMasks(intArrayOf(AudioFormat.CHANNEL_OUT_7POINT1_SURROUND, AudioFormat.CHANNEL_OUT_5POINT1))
                         .setChannelIndexMasks(intArrayOf())
                         .setEncapsulationType(android.media.AudioProfile.AUDIO_ENCAPSULATION_TYPE_NONE)
                         .build()
                 },
             )
         }
-        hdmi = builder.build()
+        unplugDevice()
+        val device = builder.build()
+        hdmi = device
         onPlaybackThread {
-            if (Build.VERSION.SDK_INT >= 33) audioManager.addOutputDeviceWithDirectProfiles(hdmi)
-            audioManager.addOutputDevice(hdmi, /* notifyAudioDeviceCallbacks = */ true)
+            if (Build.VERSION.SDK_INT >= 33) audioManager.addOutputDeviceWithDirectProfiles(device)
+            audioManager.addOutputDevice(device, /* notifyAudioDeviceCallbacks = */ true)
         }
     }
 
@@ -147,15 +155,22 @@ class DisplayModeSwitchAudioTest {
         ShadowAudioTrack.clearAllowedNonPcmEncodings()
         ShadowAudioTrack.clearDirectPlaybackSupportedFormats()
         broadcastHdmiPlug(emptyList())
+        unplugDevice()
+    }
+
+    private fun unplugDevice() {
+        val device = hdmi ?: return
+        hdmi = null
         onPlaybackThread {
-            if (Build.VERSION.SDK_INT >= 33) audioManager.removeOutputDeviceWithDirectProfiles(hdmi)
-            audioManager.removeOutputDevice(hdmi, /* notifyAudioDeviceCallbacks = */ true)
+            if (Build.VERSION.SDK_INT >= 33) audioManager.removeOutputDeviceWithDirectProfiles(device)
+            audioManager.removeOutputDevice(device, /* notifyAudioDeviceCallbacks = */ true)
         }
     }
 
     /** Robolectric calls device callbacks in place, where Android posts them to Media3's playback thread. */
     private fun onPlaybackThread(block: () -> Unit) {
         val looper = current?.player?.playbackLooper ?: return block()
+        if (looper == Looper.myLooper()) return block()
         Handler(looper).post(block)
         shadowOf(looper).idle()
     }
@@ -209,8 +224,8 @@ class DisplayModeSwitchAudioTest {
         }
     }
 
-    /** Plays [mime], through stock Media3 outputs if [route] is null. */
-    private inner class Harness(mime: String, private val route: RouteHoldingOutputProvider?) {
+    /** Plays a file with [tracks], through stock Media3 outputs and track selection if [route] is null. */
+    private inner class Harness(tracks: List<Format>, private val route: RouteHoldingOutputProvider?) {
         private val renderers = object : DefaultRenderersFactory(context) {
             override fun buildAudioRenderers(
                 context: Context,
@@ -232,19 +247,15 @@ class DisplayModeSwitchAudioTest {
             }
         }
         val player: ExoPlayer = ExoPlayer.Builder(context, renderers)
-            .setTrackSelector(
-                DefaultTrackSelector(context).apply {
-                    setParameters(
-                        buildUponParameters()
-                            .setAllowInvalidateSelectionsOnRendererCapabilitiesChange(route != null),
-                    )
-                },
-            )
+            .setTrackSelector(if (route == null) DefaultTrackSelector(context) else CompanionTrackSelector(context))
             .build()
-        private val playback = Handler(player.playbackLooper)
+        val playback = Handler(player.playbackLooper)
 
         /** `AudioTrack`s opened so far. */
         var audioTracks = 0
+
+        /** The [C.Encoding] of the last one. */
+        var encoding = C.ENCODING_INVALID
 
         @Volatile
         var deadWrites = 0
@@ -252,6 +263,8 @@ class DisplayModeSwitchAudioTest {
         /** Whether the track list was ever without selected audio since the last [watchTracks]. */
         var lostAudio = false
 
+        val selectedAudio: Tracks.Group?
+            get() = player.currentTracks.groups.singleOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
         val audioSelected get() = player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
         val isHeld get() = checkNotNull(route).isHeld
 
@@ -265,6 +278,7 @@ class DisplayModeSwitchAudioTest {
                     audioTrackConfig: AudioSink.AudioTrackConfig,
                 ) {
                     audioTracks++
+                    encoding = audioTrackConfig.encoding
                 }
             })
             player.addListener(object : Player.Listener {
@@ -272,7 +286,7 @@ class DisplayModeSwitchAudioTest {
                     if (!tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) lostAudio = true
                 }
             })
-            player.setMediaSource(source(mime))
+            player.setMediaSource(source(tracks))
             player.prepare()
             player.play()
             runUntil("playing") { player.isPlaying }
@@ -325,12 +339,17 @@ class DisplayModeSwitchAudioTest {
         }
     }
 
-    private fun velvet(mime: String) = Harness(mime, RouteHoldingOutputProvider(PacedOutputs()))
+    private fun format(mime: String, channels: Int = 8): Format =
+        Format.Builder().setSampleMimeType(mime).setChannelCount(channels).setSampleRate(48_000).build()
+
+    private fun velvet(vararg tracks: Format) = Harness(tracks.asList(), RouteHoldingOutputProvider(PacedOutputs()))
+
+    private fun velvet(mime: String) = velvet(format(mime))
 
     /** Why the hold exists. If this fails after a Media3 upgrade, the hold may no longer be needed. */
     @Test
     fun stockMedia3LosesTheTrackForGood() {
-        val stock = Harness(lossless.first(), route = null)
+        val stock = Harness(listOf(format(lossless.first())), route = null)
         stock.loseAudioTrack()
         stock.runUntil("without audio") { !stock.audioSelected }
         stock.runFor(8_000)
@@ -400,7 +419,7 @@ class DisplayModeSwitchAudioTest {
             dropHdmi()
             velvet.runFor(300)
             // As when an online subtitle is merged in, or the next episode starts.
-            velvet.player.setMediaSource(source(mime), velvet.player.currentPosition)
+            velvet.player.setMediaSource(source(listOf(format(mime))), velvet.player.currentPosition)
             velvet.player.prepare()
             velvet.runUntil("prepared") { !velvet.player.currentTracks.isEmpty }
             velvet.watchTracks()
@@ -449,6 +468,118 @@ class DisplayModeSwitchAudioTest {
         assertNull(velvet.player.playerError)
     }
 
+    @Test
+    fun aTrackThatKeepsDyingIsRetriedOnceUntilPlaybackHoldsOrTheRouteChanges() {
+        val velvet = velvet(lossless.first())
+        fun loseItFor(ms: Long) {
+            velvet.loseAudioTrack()
+            velvet.runUntil("without audio") { !velvet.audioSelected }
+            velvet.runFor(ms)
+        }
+        loseItFor(2_500)
+        assertTrue("The first loss is retried", velvet.audioSelected)
+        velvet.runFor(1_000)
+        val before = velvet.audioTracks
+        loseItFor(6_000)
+        assertFalse("The next one is not", velvet.audioSelected)
+        assertEquals(before, velvet.audioTracks)
+        assertNull(velvet.player.playerError)
+
+        dropHdmi()
+        plugHdmi()
+        velvet.runUntil("playing with audio") { velvet.audioSelected && velvet.player.isPlaying }
+        // A new problem after half a minute of playback, not the same one.
+        velvet.runFor(1_000)
+        loseItFor(2_500)
+        assertTrue("The route change allows another retry", velvet.audioSelected)
+        velvet.runFor(31_000)
+        loseItFor(2_500)
+        assertTrue("So does sustained playback", velvet.audioSelected)
+    }
+
+    @Test
+    fun stoppingDuringASwitchThatLosesHdmiIsNotAPlaybackError() {
+        val velvet = velvet(lossless.first())
+        velvet.switchDisplayMode()
+        velvet.player.stop()
+        velvet.player.clearMediaItems()
+        dropHdmi()
+        velvet.runFor(6_000)
+        plugHdmi()
+        velvet.runFor(500)
+        assertNull(velvet.player.playerError)
+
+        // The next item gets the route as it is now.
+        velvet.player.setMediaSource(source(listOf(format(lossless.first()))))
+        velvet.player.prepare()
+        velvet.runUntil("playing with audio") { velvet.audioSelected && velvet.player.isPlaying }
+
+        // Media3 may also be told of a change with the stop already queued behind it.
+        dropHdmi()
+        velvet.runUntil("without audio") { !velvet.audioSelected }
+        val stopQueued = CountDownLatch(1)
+        velvet.playback.post {
+            stopQueued.await()
+            plugHdmi()
+        }
+        velvet.player.stop()
+        velvet.player.clearMediaItems()
+        stopQueued.countDown()
+        velvet.runFor(500)
+        assertNull(velvet.player.playerError)
+    }
+
+    @Test
+    fun anOverrideForATrackTheOutputCanNoLongerPlayIsSetAsideUntilItCan() {
+        val dtsHd = format(MimeTypes.AUDIO_DTS_HD)
+        // Core DTS as an alternative in another language, so Media3 can't tell them apart by quality alone.
+        val core = format(MimeTypes.AUDIO_DTS, channels = 6).buildUpon().setLanguage("fr").build()
+        for (tracks in listOf(listOf(format(lossless.first())), listOf(core, format(lossless.first())), listOf(core, dtsHd))) {
+            val velvet = velvet(*tracks.toTypedArray())
+            val wanted = velvet.player.currentTracks.groups.last().mediaTrackGroup
+            velvet.player.trackSelectionParameters = velvet.player.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(wanted, 0)).build()
+            velvet.runUntil("playing the override") {
+                velvet.selectedAudio?.mediaTrackGroup == wanted && velvet.player.isPlaying
+            }
+            val coreIsLeft = lossless.first() == MimeTypes.AUDIO_TRUEHD && tracks.last() != dtsHd && tracks.size > 1
+
+            velvet.switchDisplayMode()
+            dropHdmi()
+            if (coreIsLeft) plugHdmi(listOf(C.ENCODING_DTS))
+            velvet.runFor(6_000)
+            assertNull(velvet.player.playerError)
+            assertEquals(core.takeIf { coreIsLeft }?.sampleMimeType, velvet.selectedAudio?.getTrackFormat(0)?.sampleMimeType)
+            if (coreIsLeft) velvet.runUntil("playing core DTS") { velvet.player.isPlaying }
+
+            plugHdmi()
+            velvet.runUntil("back on the override") {
+                velvet.selectedAudio?.mediaTrackGroup == wanted && velvet.player.isPlaying
+            }
+        }
+    }
+
+    @Test
+    fun dtsHdMovesToItsCoreAndBackWithTheOutput() {
+        for (channels in listOf(6, 8)) {
+            val velvet = velvet(format(MimeTypes.AUDIO_DTS_HD, channels))
+            assertEquals(C.ENCODING_DTS_HD, velvet.encoding)
+            velvet.switchDisplayMode()
+            dropHdmi()
+            plugHdmi(listOf(C.ENCODING_DTS))
+            velvet.runFor(4_000)
+            assertFalse("Held as DTS-HD, which this output can't open", velvet.player.isPlaying)
+            velvet.runFor(1_500)
+            velvet.assertPlaysOnWithoutEverLosingAudio()
+            assertEquals(C.ENCODING_DTS, velvet.encoding)
+
+            // An upgrade is worth a restart outside a switch too.
+            plugHdmi()
+            velvet.runUntil("playing DTS-HD") { velvet.encoding == C.ENCODING_DTS_HD && velvet.player.isPlaying }
+            velvet.assertPlaysOnWithoutEverLosingAudio()
+        }
+    }
+
     /** An HDR switch by the platform, say, that leaves the `AudioTrack` valid. */
     @Test
     fun capabilitiesFlappingUnderAHealthyTrackDoNotInterruptIt() {
@@ -475,6 +606,95 @@ class DisplayModeSwitchAudioTest {
         assertFalse(velvet.isHeld)
     }
 
+    /** A route that plays everything or nothing, and counts how often it is read afresh. */
+    private class FakeRoute : AudioOutputProvider {
+        var playable = true
+        var refreshes = 0
+        var onRefresh = {}
+
+        override fun getFormatSupport(formatConfig: AudioOutputProvider.FormatConfig): AudioOutputProvider.FormatSupport {
+            // RouteHoldingOutputProvider's detour through other attributes.
+            if (formatConfig.audioAttributes == AudioAttributes.DEFAULT) {
+                refreshes++
+                onRefresh()
+            }
+            val level =
+                if (playable) AudioOutputProvider.FORMAT_SUPPORTED_DIRECTLY else AudioOutputProvider.FORMAT_UNSUPPORTED
+            return AudioOutputProvider.FormatSupport.Builder().setFormatSupportLevel(level).build()
+        }
+
+        override fun getOutputConfig(formatConfig: AudioOutputProvider.FormatConfig): AudioOutputProvider.OutputConfig =
+            AudioOutputProvider.OutputConfig.Builder().setEncoding(C.ENCODING_DOLBY_TRUEHD).build()
+
+        override fun getAudioOutput(config: AudioOutputProvider.OutputConfig) = throw UnsupportedOperationException()
+        override fun addListener(listener: AudioOutputProvider.Listener) = Unit
+        override fun removeListener(listener: AudioOutputProvider.Listener) = Unit
+        override fun setClock(clock: Clock) = Unit
+        override fun release() = Unit
+    }
+
+    private fun advance(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+
+    @Test
+    fun onlyTheLatestOfOverlappingHoldsEndsAndReadsTheRouteOnce() {
+        val fake = FakeRoute()
+        val route = RouteHoldingOutputProvider(fake)
+        val main = Handler(Looper.getMainLooper())
+        val config = AudioOutputProvider.FormatConfig.Builder(format(MimeTypes.AUDIO_TRUEHD))
+            .setAudioAttributes(VelvetPlaybackController.movieAudio).build()
+        fun isPlayable() =
+            route.getFormatSupport(config).supportLevel == AudioOutputProvider.FORMAT_SUPPORTED_DIRECTLY
+        var reported = 0
+        route.addListener { reported++ }
+        assertTrue(isPlayable())
+        fake.playable = false
+
+        // Two at once, then one more: only the last one's end counts.
+        repeat(2) { route.hold(main) }
+        advance(3_000)
+        route.hold(main)
+        route.onAudioTrackLost(main)
+        advance(4_900)
+        assertEquals("Nothing reads the route during a hold", 0, fake.refreshes)
+        assertTrue(route.isHeld)
+        assertTrue("Still held", isPlayable())
+
+        // Another switch begins just as that end queries the platform.
+        fake.onRefresh = {
+            fake.onRefresh = {}
+            route.hold(main)
+        }
+        advance(200)
+        assertEquals(1, fake.refreshes)
+        assertTrue(route.isHeld)
+        assertEquals("The new hold decides", 0, reported)
+        assertTrue("It keeps what was playable", isPlayable())
+        advance(5_000)
+        assertFalse(route.isHeld)
+        assertEquals(2, fake.refreshes)
+        assertEquals(1, reported)
+        assertFalse(isPlayable())
+    }
+
+    @Test
+    fun aReleasedRouteIsLeftAlone() {
+        val fake = FakeRoute()
+        val route = RouteHoldingOutputProvider(fake)
+        var reported = 0
+        route.addListener { reported++ }
+        route.getFormatSupport(
+            AudioOutputProvider.FormatConfig.Builder(format(MimeTypes.AUDIO_TRUEHD))
+                .setAudioAttributes(VelvetPlaybackController.movieAudio).build(),
+        )
+        route.onAudioTrackLost(Handler(Looper.getMainLooper()))
+        route.release()
+        route.hold(Handler(Looper.getMainLooper()))
+        fake.playable = false
+        advance(6_000)
+        assertEquals(0, fake.refreshes)
+        assertEquals(0, reported)
+    }
+
     @Test
     fun dtsHdMaGetsTrueHdsBufferDurationInsteadOfDtsExpresss() {
         fun DefaultAudioSink.AudioTrackBufferSizeProvider.size(encoding: Int, bitrate: Int) = getBufferSizeInBytes(
@@ -498,21 +718,21 @@ class DisplayModeSwitchAudioTest {
         }
     }
 
-    private fun source(mime: String) = ProgressiveMediaSource.Factory(
+    private fun source(tracks: List<Format>) = ProgressiveMediaSource.Factory(
         DataSource.Factory { ByteArrayDataSource(ByteArray(1)) },
-        ExtractorsFactory { arrayOf(BitstreamExtractor(mime)) },
+        ExtractorsFactory { arrayOf(BitstreamExtractor(tracks)) },
     ).createMediaSource(MediaItem.fromUri("velvet://test/bitstream"))
 
-    /** A minute of one bitstream track, seekable to any sample. */
-    private class BitstreamExtractor(private val mime: String) : Extractor {
-        private lateinit var track: TrackOutput
+    /** A minute of bitstream audio, seekable to any sample. */
+    private class BitstreamExtractor(private val formats: List<Format>) : Extractor {
+        private lateinit var outputs: List<TrackOutput>
         private var startTimeUs = 0L
 
         override fun sniff(input: ExtractorInput) = true
 
         override fun init(output: ExtractorOutput) {
-            track = output.track(1, C.TRACK_TYPE_AUDIO)
-            track.format(Format.Builder().setSampleMimeType(mime).setChannelCount(8).setSampleRate(48_000).build())
+            outputs = formats.indices.map { output.track(it, C.TRACK_TYPE_AUDIO) }
+            outputs.zip(formats) { track, format -> track.format(format) }
             output.endTracks()
             output.seekMap(object : SeekMap {
                 override fun isSeekable() = true
@@ -522,12 +742,14 @@ class DisplayModeSwitchAudioTest {
         }
 
         override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
-            val trueHd = mime == MimeTypes.AUDIO_TRUEHD
-            val sample = if (trueHd) TRUEHD_SAMPLE else DTS_HD_SAMPLE
-            val sampleUs = if (trueHd) TRUEHD_SAMPLE_US else DTS_HD_SAMPLE_US
-            for (timeUs in startTimeUs / sampleUs * sampleUs until DURATION_US step sampleUs) {
-                track.sampleData(ParsableByteArray(sample.copyOf()), sample.size)
-                track.sampleMetadata(timeUs, C.BUFFER_FLAG_KEY_FRAME, sample.size, /* offset = */ 0, null)
+            outputs.zip(formats) { track, format ->
+                val trueHd = format.sampleMimeType == MimeTypes.AUDIO_TRUEHD
+                val sample = if (trueHd) TRUEHD_SAMPLE else DTS_HD_SAMPLE
+                val sampleUs = if (trueHd) TRUEHD_SAMPLE_US else DTS_HD_SAMPLE_US
+                for (timeUs in startTimeUs / sampleUs * sampleUs until DURATION_US step sampleUs) {
+                    track.sampleData(ParsableByteArray(sample.copyOf()), sample.size)
+                    track.sampleMetadata(timeUs, C.BUFFER_FLAG_KEY_FRAME, sample.size, /* offset = */ 0, null)
+                }
             }
             return Extractor.RESULT_END_OF_INPUT
         }

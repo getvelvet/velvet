@@ -28,7 +28,8 @@ import java.util.concurrent.atomic.AtomicLong
  * During a [hold], every bitstream format that was playable before stays playable. Afterwards the real
  * route is read again and the track selector is told about any difference.
  *
- * Everything but [hold] and [isHeld] is for the playback thread.
+ * Everything but [hold] and [isHeld] is for the playback thread. Changes are reported to
+ * [CompanionTrackSelector], which reselects tracks.
  */
 internal class RouteHoldingOutputProvider(
     private val delegate: AudioOutputProvider,
@@ -42,39 +43,76 @@ internal class RouteHoldingOutputProvider(
 
     /** What the track selector was last told about each encoded format. */
     private val answers = HashMap<FormatKey, Answer>()
+
+    /** What the sink was last configured to play as a bitstream, or null for PCM. */
+    private var configured: OutputConfig? = null
+    private var configuredFor: FormatConfig? = null
     private val listeners = CopyOnWriteArrayList<AudioOutputProvider.Listener>()
     private val delegateListener = AudioOutputProvider.Listener {
-        if (!isHeld && !refreshing) reportChanges(gainsOnly = true)
+        if (released || refreshing) return@Listener
+        recheckArmed = true
+        reportChanges(gainsOnly = true)
     }
     private var lastConfig: FormatConfig? = null
     private var refreshing = false
+    private var released = false
 
-    /** [SystemClock.elapsedRealtime] when the hold ends, or 0. Cleared only by [settle]. */
+    /** Whether the next track lost outside a hold may have the route read again; see [onAudioTrackLost]. */
+    private var recheckArmed = true
+
+    /** [SystemClock.elapsedRealtime] when the hold ends, or 0. */
     private val heldUntilMs = AtomicLong()
 
     val isHeld: Boolean get() = heldUntilMs.get() != 0L
 
-    /** Called just before a display mode switch, from any thread. */
+    /**
+     * Whether what the sink was configured with no longer matches the route, so that the audio renderer
+     * has to start over even if the same track stays selected. Read while listeners are being notified.
+     */
+    var isConfiguredOutputStale = false
+        private set
+
+    /** Called just before a display mode switch, from any thread. Replaces a hold still in place. */
     fun hold(playback: Handler) {
-        heldUntilMs.set(SystemClock.elapsedRealtime() + HOLD_MS)
-        playback.postDelayed({ settle(playback) }, HOLD_MS)
+        val until = SystemClock.elapsedRealtime() + HOLD_MS
+        heldUntilMs.set(until)
+        playback.postDelayed({ endHold(playback, until) }, HOLD_MS)
     }
 
-    /** The `AudioTrack` died outside a hold, so Media3 now assumes PCM only. Check once HDMI is back. */
-    fun recheckAfterTrackLoss(playback: Handler) {
-        playback.postDelayed({ settle(playback) }, RECHECK_MS)
-    }
-
-    private fun settle(playback: Handler) {
-        val until = heldUntilMs.get()
+    private fun endHold(playback: Handler, until: Long) {
+        if (released || heldUntilMs.get() != until) return
         val remainingMs = until - SystemClock.elapsedRealtime()
         if (remainingMs > 0L) {
-            playback.postDelayed({ settle(playback) }, remainingMs)
+            playback.postDelayed({ endHold(playback, until) }, remainingMs)
             return
         }
         if (!heldUntilMs.compareAndSet(until, 0L)) return
         refreshRoute()
-        reportChanges(gainsOnly = until == 0L)
+        reportChanges(gainsOnly = false)
+    }
+
+    /**
+     * An `AudioTrack` died outside a hold, so Media3 now assumes PCM only. Reads the route again once HDMI
+     * had time to come back. Only once until [onSustainedPlayback] or a route change, as an output that
+     * keeps failing would otherwise interrupt playback every time.
+     */
+    fun onAudioTrackLost(playback: Handler) {
+        if (!recheckArmed) return
+        recheckArmed = false
+        playback.postDelayed(
+            {
+                // The end of a hold reads the route anyway.
+                if (!released && !isHeld) {
+                    refreshRoute()
+                    reportChanges(gainsOnly = true)
+                }
+            },
+            RECHECK_MS,
+        )
+    }
+
+    fun onSustainedPlayback() {
+        recheckArmed = true
     }
 
     /**
@@ -98,19 +136,41 @@ internal class RouteHoldingOutputProvider(
     }
 
     /**
-     * Has tracks reselected, which rebuffers, if the route no longer matches [answers]. Losses count
-     * only after a hold: at other times HDMI may just be flapping under a healthy `AudioTrack`, and if
-     * it does die Media3 reselects by itself.
+     * Has tracks reselected if the route no longer matches [answers] or [configured]. Losses count only
+     * after a hold: at other times HDMI may just be flapping under a healthy `AudioTrack`, and if it does
+     * die Media3 reselects by itself.
      */
     private fun reportChanges(gainsOnly: Boolean) {
-        val changed = answers.values.any { answer ->
-            val playable = delegate.getFormatSupport(answer.config).isPlayable
-            playable != answer.support.isPlayable && (playable || !gainsOnly)
-        }
-        if (!changed) return
+        val answersChanged = answers.values.any { it.differsFromRoute(gainsOnly) }
+        val stale = configuredFor?.let { config ->
+            isChange(config.format, configured?.encoding, routeEncoding(config), gainsOnly)
+        } == true
+        // A hold can begin on another thread while the platform is being queried. Its end reports then.
+        if (isHeld || (!answersChanged && !stale)) return
         answers.clear()
-        listeners.forEach { it.onFormatSupportChanged() }
+        isConfiguredOutputStale = stale
+        try {
+            listeners.forEach { it.onFormatSupportChanged() }
+        } finally {
+            isConfiguredOutputStale = false
+        }
     }
+
+    private fun Answer.differsFromRoute(gainsOnly: Boolean): Boolean {
+        val playable = delegate.getFormatSupport(config).isPlayable
+        if (playable != support.isPlayable) return playable || !gainsOnly
+        // DTS-HD and E-AC-3 JOC stay playable as their core on lesser outputs, in another encoding.
+        return output != null && isChange(config.format, output.encoding, routeEncoding(config), gainsOnly)
+    }
+
+    /** The encoding [config] would now be sent as, or null if it isn't playable. */
+    private fun routeEncoding(config: FormatConfig): Int? {
+        if (!delegate.getFormatSupport(config).isPlayable) return null
+        return runCatching { delegate.getOutputConfig(config).encoding }.getOrNull()
+    }
+
+    private fun isChange(format: Format, old: Int?, new: Int?, gainsOnly: Boolean): Boolean =
+        old != new && (!gainsOnly || new == MimeTypes.getEncoding(checkNotNull(format.sampleMimeType), format.codecs))
 
     override fun getFormatSupport(formatConfig: FormatConfig): FormatSupport {
         lastConfig = formatConfig
@@ -124,13 +184,18 @@ internal class RouteHoldingOutputProvider(
         return support
     }
 
+    /** Called only when the sink is configured. */
     override fun getOutputConfig(formatConfig: FormatConfig): OutputConfig {
         val held = if (isHeld) answers[FormatKey(formatConfig.format)]?.output else null
-        if (held == null) return super.getOutputConfig(formatConfig)
-        return held.buildUpon()
-            .setAudioAttributes(formatConfig.audioAttributes)
-            .setAudioSessionId(formatConfig.audioSessionId)
-            .build()
+        val output = held?.buildUpon()
+            ?.setAudioAttributes(formatConfig.audioAttributes)
+            ?.setAudioSessionId(formatConfig.audioSessionId)
+            ?.build()
+            ?: super.getOutputConfig(formatConfig)
+        val isBitstream = formatConfig.format.sampleMimeType != MimeTypes.AUDIO_RAW
+        configured = output.takeIf { isBitstream }
+        configuredFor = formatConfig.takeIf { isBitstream }
+        return output
     }
 
     override fun addListener(listener: AudioOutputProvider.Listener) {
@@ -141,6 +206,13 @@ internal class RouteHoldingOutputProvider(
     override fun removeListener(listener: AudioOutputProvider.Listener) {
         listeners -= listener
         if (listeners.isEmpty()) super.removeListener(delegateListener)
+    }
+
+    override fun release() {
+        released = true
+        answers.clear()
+        listeners.clear()
+        super.release()
     }
 
     companion object {

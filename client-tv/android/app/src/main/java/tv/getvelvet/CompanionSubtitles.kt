@@ -15,6 +15,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.SampleStream
@@ -30,6 +31,7 @@ import androidx.media3.exoplayer.upstream.BandwidthMeter
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Automatic Forced + Full subtitle companion overlay for Fire TV (Media3 1.9.5).
@@ -213,6 +215,9 @@ object CompanionPolicy {
  * Because Media3 1.9.5 invokes `createTrackSelections` *after* `applyTrackSelectionOverrides` and
  * disabled-type nulling and *before* computing `rendererConfigurations[]`, Media3 itself keeps
  * `rendererConfigurations[]`, `TrackSelectorResult`, and primary-only `Tracks` consistent.
+ *
+ * The same step handles audio outputs that come and go: an audio override (the viewer's or Velvet's
+ * default) applies only while its track is playable.
  */
 class CompanionTrackSelector private constructor(
     context: Context,
@@ -231,6 +236,15 @@ class CompanionTrackSelector private constructor(
         if (factory.enabled.getAndSet(enabled) != enabled) {
             invalidate()
         }
+    }
+
+    /**
+     * The audio output changed; see [RouteHoldingOutputProvider]. Media3's own handling, off by default,
+     * seeks as well. That rebuffers video, and fails playback if the player was just stopped.
+     */
+    override fun onRendererCapabilitiesChanged(renderer: Renderer) {
+        if (renderer is VelvetAudioRenderer && renderer.isOutputStale) factory.audioGeneration.incrementAndGet()
+        invalidate()
     }
 
     fun isCompanionEnabled(): Boolean = factory.enabled.get()
@@ -256,7 +270,24 @@ class CompanionTrackSelector private constructor(
         val mappedTrackInfo: MappingTrackSelector.MappedTrackInfo,
         val rendererFormatSupports: Array<Array<IntArray>>,
         val params: Parameters,
-    )
+    ) {
+        /** Media3's own picks, before it replaces them in [definitions] with any overrides. */
+        val picks: Array<ExoTrackSelection.Definition?> = definitions.copyOf()
+    }
+
+    /**
+     * An audio selection that equals only those of the same output [generation]. Media3 keeps a renderer
+     * running while its selection is equal, so a new generation restarts it on the current output.
+     */
+    private class AudioSelection(
+        private val selection: ExoTrackSelection,
+        private val generation: Int,
+    ) : ExoTrackSelection by selection {
+        override fun equals(other: Any?) =
+            other is AudioSelection && other.generation == generation && other.selection == selection
+
+        override fun hashCode() = 31 * selection.hashCode() + generation
+    }
 
     private class CompanionTrackSelectionFactory(
         private val delegate: ExoTrackSelection.Factory,
@@ -264,6 +295,7 @@ class CompanionTrackSelector private constructor(
     ) : ExoTrackSelection.Factory {
 
         val enabled = AtomicBoolean(true)
+        val audioGeneration = AtomicInteger()
 
         @Volatile
         private var pendingHandoff: SelectionHandoff? = null
@@ -284,16 +316,40 @@ class CompanionTrackSelector private constructor(
             timeline: Timeline,
         ): Array<ExoTrackSelection?> {
             val handoff = pendingHandoff.also { pendingHandoff = null }
-            val selections = delegate.createTrackSelections(definitions, bandwidthMeter, mediaPeriodId, timeline)
-            if (handoff == null || handoff.definitions !== definitions || !enabled.get()) {
-                return selections
+            if (handoff == null || handoff.definitions !== definitions) {
+                return delegate.createTrackSelections(definitions, bandwidthMeter, mediaPeriodId, timeline)
             }
+            replaceUnplayableAudio(handoff, definitions)
+            val selections = delegate.createTrackSelections(definitions, bandwidthMeter, mediaPeriodId, timeline)
+            for (i in selections.indices) {
+                if (handoff.mappedTrackInfo.getRendererType(i) != C.TRACK_TYPE_AUDIO) continue
+                // Only single tracks: Media3 adapts between several, which this wrapper doesn't forward.
+                selections[i] = selections[i]?.let { if (it.length() == 1) AudioSelection(it, audioGeneration.get()) else it }
+            }
+            if (!enabled.get()) return selections
             try {
                 attachCompanionIfValid(handoff, definitions, selections)
             } catch (t: Throwable) {
                 Log.w(TAG, "Companion selection failed closed: ${t.javaClass.simpleName}: ${t.message}")
             }
             return selections
+        }
+
+        /**
+         * Media3 applies an override even to a track that no renderer can play, and then fails playback.
+         * Falls back to its own pick. The override itself stays, for when the output returns.
+         */
+        private fun replaceUnplayableAudio(handoff: SelectionHandoff, definitions: Array<ExoTrackSelection.Definition?>) {
+            for (i in definitions.indices) {
+                val definition = definitions[i] ?: continue
+                if (handoff.mappedTrackInfo.getRendererType(i) != C.TRACK_TYPE_AUDIO) continue
+                val group = handoff.mappedTrackInfo.getTrackGroups(i).indexOf(definition.group)
+                val supports = handoff.rendererFormatSupports[i].getOrNull(group) ?: continue
+                val playable = definition.tracks.all {
+                    RendererCapabilities.getFormatSupport(supports[it]) >= C.FORMAT_EXCEEDS_CAPABILITIES
+                }
+                if (!playable) definitions[i] = handoff.picks[i]
+            }
         }
 
         private fun attachCompanionIfValid(

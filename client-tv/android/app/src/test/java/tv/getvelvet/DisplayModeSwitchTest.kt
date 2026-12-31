@@ -15,7 +15,6 @@ import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioOutputProvider
-import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -135,12 +134,6 @@ class DisplayModeSwitchTest {
         controller.stop()
         controller.onDisplayModeSwitchRequested()
         assertTrue(route.isHeld)
-        // Without this, tracks aren't selected again once a lost output returns.
-        val player = controllerField<ExoPlayer>("player")
-        assertTrue(
-            (player.trackSelectionParameters as DefaultTrackSelector.Parameters)
-                .allowInvalidateSelectionsOnRendererCapabilitiesChange,
-        )
     }
 
     @Test
