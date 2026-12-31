@@ -1363,7 +1363,7 @@ pub(crate) async fn progress(
     if let Some(id) = crate::imdb::known_media_id(&state, &progress.media_id).await {
         progress.media_id = id;
     }
-    let target = crate::series::progress_series_season(&progress);
+    let target = crate::series::progress_series_season(&state, &progress);
     // An unscoped report still has to pass the Guest check in the write
     // transaction. Don't persist a show-specific air ledger on rejection.
     let defer_ledger = matches!(fence, ProgressFence::UnscopedLegacy { .. });

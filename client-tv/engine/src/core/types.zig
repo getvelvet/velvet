@@ -86,7 +86,7 @@ pub const WatchProgress = struct {
     }
 };
 
-pub const UpNextRef = struct { season: u16, episode: u16 };
+pub const UpNextRef = struct { season: u16, episode: u16, display_season: ?u16 = null };
 
 pub const AnimeAiringInfo = struct {
     next_episode: ?u32 = null,
@@ -570,6 +570,7 @@ pub const StreamResolveResponse = struct {
 };
 
 pub const ResumePromptPayload = struct {
+    display_season: ?u16 = null,
     close: bool = false,
     media_id: ?[]u8 = null,
     title: ?[]u8 = null,
@@ -1296,6 +1297,7 @@ pub fn showSpineRatings(seasons: []const SeasonSummary, work_native: bool) bool 
 }
 
 pub const EpisodeItem = struct {
+    display_season: ?u16 = null,
     season: u16 = 1,
     episode: u16 = 1,
     title: []u8,
@@ -1314,6 +1316,10 @@ pub const EpisodeItem = struct {
     }
 
     /// Score worth showing on an episode card (`★ 8.6`): 0.05 < r <= 10, else null.
+    pub fn displaySeason(self: *const EpisodeItem, loaded: u16) ?u16 {
+        return self.display_season orelse if (self.season == 0 and loaded > 0) loaded else null;
+    }
+
     pub fn displayRating(self: *const EpisodeItem) ?f32 {
         const r = self.rating orelse return null;
         if (!(r > 0.05 and r <= 10.0)) return null;
@@ -1348,6 +1354,7 @@ pub fn freeEpisodes(allocator: std.mem.Allocator, eps: []EpisodeItem) void {
 }
 
 pub const NextUpEpisode = struct {
+    display_season: ?u16 = null,
     season: u16 = 1,
     episode: u16 = 1,
     title: []u8,
@@ -2572,6 +2579,7 @@ pub const BrainUpdate = struct {
 };
 
 pub const NextEpisodeInfo = struct {
+    display_season: ?u16 = null,
     season: u16 = 1,
     episode: u16 = 1,
     title: []u8,
@@ -2819,6 +2827,7 @@ pub const PlaybackQueuePayload = struct {
     /// Wrestling (Stage 4B): never an Up Next card or post-episode countdown over a finish.
     is_wrestling: bool = false,
     current_season: u16 = 1,
+    container_season: ?u16 = null,
     current_episode: u16 = 1,
     episode_title: []u8,
     credits_window_secs: f32 = 0.0,

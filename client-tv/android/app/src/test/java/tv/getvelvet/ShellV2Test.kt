@@ -51,9 +51,9 @@ class ShellV2Test {
                 val body = when (path) {
                     "/api/v1/discovery" -> discoveryBody
                     "/api/v1/anime/discovery" -> animeBody
-                    "/api/v1/series/105248" -> SERIES
-                    "/api/v1/series/tt0944947" -> IMDB_SERIES
-                    "/api/v1/series/tt0000001" -> UNMATCHED_SERIES
+                    "/api/v1/series/105248?inline_specials=1" -> SERIES
+                    "/api/v1/series/tt0944947?inline_specials=1" -> IMDB_SERIES
+                    "/api/v1/series/tt0000001?inline_specials=1" -> UNMATCHED_SERIES
                     "/api/v1/feed/genre:movie:53?page=2" -> FEED
                     "/api/v1/streams/resolve" -> """{"candidates":[]}"""
                     else -> "{}"
@@ -218,7 +218,7 @@ class ShellV2Test {
         await("the show") { engine.series.isNotEmpty() }
         assertEquals("series:1399", JSONObject(engine.series[0]).getJSONObject("item").getString("id"))
         activity.onEngineCommand("""{"cmd":"load_season","tmdb_id":1399,"season":2}""")
-        await("season two") { saw("GET /api/v1/series/1399/season/2") }
+        await("season two") { saw("GET /api/v1/series/1399/season/2?inline_specials=1") }
 
         // An episode played from it refreshes the show on screen.
         val context = PlayContext("series:1399", "series", "Thrones", 1, 1, null)
@@ -226,12 +226,12 @@ class ShellV2Test {
             VelvetPlaybackController.Session("https://cdn.example/a.mkv", "Thrones", "", context),
             600.0, 1200.0, ended = false,
         )
-        await("refresh") { saw("GET /api/v1/series/1399") }
+        await("refresh") { saw("GET /api/v1/series/1399?inline_specials=1") }
 
         // Without TMDb the show keeps its IMDb id throughout.
         activity.onEngineCommand("""{"cmd":"load_series","imdb_id":"tt0000001","media_id":"series:tt0000001"}""")
         activity.onEngineCommand("""{"cmd":"load_season","imdb_id":"tt0000001","season":2}""")
-        await("both") { saw("GET /api/v1/series/tt0000001") && saw("GET /api/v1/series/tt0000001/season/2") }
+        await("both") { saw("GET /api/v1/series/tt0000001?inline_specials=1") && saw("GET /api/v1/series/tt0000001/season/2?inline_specials=1") }
 
         // An anime card tries the franchise spine first.
         requests.clear()
@@ -249,8 +249,8 @@ class ShellV2Test {
         activity.onEngineCommand("""{"cmd":"load_series","tmdb_id":105248,"media_id":"series:105248"}""")
         activity.onEngineCommand("""{"cmd":"load_season","tmdb_id":105248,"season":2}""")
         await("feed, series and season") {
-            saw("GET /api/v1/feed/genre:movie:53?page=2") && saw("GET /api/v1/series/105248") &&
-                saw("GET /api/v1/series/105248/season/2")
+            saw("GET /api/v1/feed/genre:movie:53?page=2") && saw("GET /api/v1/series/105248?inline_specials=1") &&
+                saw("GET /api/v1/series/105248/season/2?inline_specials=1")
         }
         settle()
         // A home refresh rebuilds the index; browsed titles must survive it.
@@ -342,7 +342,7 @@ class ShellV2Test {
         assertEquals(series[0], series[1])
         settle()
         assertEquals(1, fetches("/api/v1/feed/fast?page=1"))
-        assertEquals(1, fetches("/api/v1/series/105248"))
+        assertEquals(1, fetches("/api/v1/series/105248?inline_specials=1"))
 
         // Later pages always go to the brain.
         repeat(2) {
@@ -357,13 +357,13 @@ class ShellV2Test {
             600.0, 1200.0, ended = false,
         )
         await("progress posted and shown series refreshed") {
-            saw("POST /api/v1/progress") && fetches("/api/v1/series/105248") >= 2
+            saw("POST /api/v1/progress") && fetches("/api/v1/series/105248?inline_specials=1") >= 2
         }
         settle()
-        val seriesFetchesBeforeRevisit = fetches("/api/v1/series/105248")
+        val seriesFetchesBeforeRevisit = fetches("/api/v1/series/105248?inline_specials=1")
         show()
         await("series revisit after progress") {
-            fetches("/api/v1/series/105248") == seriesFetchesBeforeRevisit + 1
+            fetches("/api/v1/series/105248?inline_specials=1") == seriesFetchesBeforeRevisit + 1
         }
         settle()
         feed("fast")

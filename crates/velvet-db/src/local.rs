@@ -1,6 +1,6 @@
 //! Inventory and identity for host-configured media. Missing and offline rows retain their IDs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::sqlite::{Connection, Row, params};
@@ -364,15 +364,58 @@ pub struct LocalShowEpisode {
     pub season: u16,
     pub episode: u16,
     pub aired: Option<String>,
+    pub placement: Option<SpecialPlacement>,
 }
 
-pub(crate) type LocalShowViews = HashMap<String, Arc<LocalShowView>>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpecialPlacement {
+    pub season: u16,
+    /// Zero opens the season, None follows its last episode.
+    pub before: Option<u16>,
+}
+
+impl SpecialPlacement {
+    fn new(before: Option<i64>, episode: Option<i64>, after: Option<i64>) -> Option<Self> {
+        let season = u16::try_from(before.or(after)?).ok().filter(|s| *s > 0)?;
+        Some(Self {
+            season,
+            before: before.and_then(|_| u16::try_from(episode.unwrap_or(0)).ok()),
+        })
+    }
+}
+
+/// Sort by host, insertion point, then canonical coordinate (specials before regulars).
+pub fn display_order(
+    season: u16,
+    episode: u16,
+    positions: &BTreeMap<u16, SpecialPlacement>,
+) -> (u16, u32, u16, u16) {
+    if season == 0
+        && let Some(pos) = positions.get(&episode)
+    {
+        return (
+            pos.season,
+            pos.before.map_or(u32::MAX, u32::from),
+            0,
+            episode,
+        );
+    }
+    (season, u32::from(episode), season, episode)
+}
+
+#[derive(Default)]
+pub(crate) struct LocalShowViews {
+    local: HashMap<String, Arc<LocalShowView>>,
+    // Only TMDb shows with placement metadata need a local playback index.
+    tmdb: HashMap<u64, Arc<Vec<(String, LocalShowEpisode)>>>,
+}
 
 /// The show whose local episodes are wanted.
 #[derive(Clone, Copy, Debug)]
 pub enum LocalShowKey<'a> {
     Tmdb(i64),
     Local(&'a str),
+    Imdb(&'a str),
 }
 
 #[derive(Clone, Debug)]
@@ -386,7 +429,7 @@ pub struct LocalUnit {
     pub season: i64,
     pub episode: i64,
     pub abs_episode: Option<i64>,
-    /// Where a special belongs in the regular run (stored, not yet shown).
+    /// Where a special belongs in the regular run.
     pub airs_before_season: Option<i64>,
     pub airs_before_episode: Option<i64>,
     pub airs_after_season: Option<i64>,
@@ -400,6 +443,17 @@ pub struct LocalUnit {
 }
 
 impl LocalUnit {
+    pub fn placement(&self) -> Option<SpecialPlacement> {
+        if self.season != 0 || self.abs_episode.is_some() {
+            return None;
+        }
+        SpecialPlacement::new(
+            self.airs_before_season,
+            self.airs_before_episode,
+            self.airs_after_season,
+        )
+    }
+
     /// An `.nfo` describes this episode.
     pub fn has_nfo(&self) -> bool {
         self.from_nfo
@@ -546,13 +600,13 @@ pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews>
     let mut rows = conn
         .query(
             &format!(
-                "SELECT {SHOW_COLS}, u.season, u.episode, u.unit_aired
+                "SELECT {SHOW_COLS}, u.season, u.episode, u.unit_aired, u.airs_before_season, u.airs_before_episode, u.airs_after_season
                  FROM local_shows s
                  JOIN local_libraries l ON l.library_id=s.library_id AND l.status='online'
                  JOIN local_files f ON f.local_show_id=s.show_id AND f.missing_since IS NULL
                  JOIN local_file_units u ON u.file_id=f.file_id
                  WHERE s.tmdb_id IS NULL AND s.imdb_id IS NULL
-                 ORDER BY s.show_id, u.season, u.episode, u.unit_aired IS NULL, f.file_id"
+                 ORDER BY s.show_id, u.season, u.episode, u.airs_before_season IS NULL AND u.airs_after_season IS NULL, CASE WHEN u.season=0 THEN f.mtime_ns END DESC, u.unit_aired IS NULL, f.file_id"
             ),
             (),
         )
@@ -581,10 +635,47 @@ pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews>
                 season,
                 episode,
                 aired: r.get(20)?,
+                placement: SpecialPlacement::new(r.get(21)?, r.get(22)?, r.get(23)?),
             });
         }
     }
-    Ok(views.into_iter().map(|(id, v)| (id, Arc::new(v))).collect())
+    let mut tmdb = HashMap::<u64, Vec<(String, LocalShowEpisode)>>::new();
+    let mut rows = conn
+        .query(
+            "SELECT f.tmdb_id, f.library_id, u.season, u.episode, u.unit_aired,
+                u.airs_before_season, u.airs_before_episode, u.airs_after_season
+         FROM local_files f JOIN local_libraries l USING(library_id)
+         JOIN local_file_units u ON u.file_id=f.file_id
+         WHERE l.status='online' AND f.missing_since IS NULL AND f.media_kind != 'movie'
+           AND u.abs_episode IS NULL AND f.tmdb_id IN (
+             SELECT sf.tmdb_id FROM local_file_units su JOIN local_files sf USING(file_id)
+             WHERE su.season=0 AND (su.airs_before_season > 0 OR su.airs_after_season > 0))
+         ORDER BY f.mtime_ns DESC, f.file_id",
+            (),
+        )
+        .await?;
+    while let Some(r) = rows.next().await? {
+        let (Ok(id), Ok(season), Ok(episode)) = (
+            u64::try_from(r.get::<i64>(0)?),
+            u16::try_from(r.get::<i64>(2)?),
+            u16::try_from(r.get::<i64>(3)?),
+        ) else {
+            continue;
+        };
+        tmdb.entry(id).or_default().push((
+            r.get(1)?,
+            LocalShowEpisode {
+                season,
+                episode,
+                aired: r.get(4)?,
+                placement: SpecialPlacement::new(r.get(5)?, r.get(6)?, r.get(7)?),
+            },
+        ));
+    }
+    Ok(LocalShowViews {
+        local: views.into_iter().map(|(id, v)| (id, Arc::new(v))).collect(),
+        tmdb: tmdb.into_iter().map(|(id, v)| (id, Arc::new(v))).collect(),
+    })
 }
 
 /// Drop local-only shows nothing plays any more, then their catalog cards.
@@ -764,6 +855,7 @@ impl VelvetDb {
         let conn = self.lock_conn().await?;
         let (column, id) = match show {
             LocalShowKey::Tmdb(id) => ("f.tmdb_id", crate::sqlite::Value::Integer(id)),
+            LocalShowKey::Imdb(id) => ("f.imdb_id", crate::sqlite::Value::Text(id.to_owned())),
             LocalShowKey::Local(id) => {
                 ("f.local_show_id", crate::sqlite::Value::Text(id.to_owned()))
             }
@@ -802,14 +894,22 @@ impl VelvetDb {
         Ok(out)
     }
 
+    pub fn local_tmdb_episodes(&self, id: u64) -> Option<Arc<Vec<(String, LocalShowEpisode)>>> {
+        crate::read(&self.cache.local_shows).tmdb.get(&id).cloned()
+    }
+
     /// A playable local-only show, from memory.
     pub fn local_show_view(&self, show_id: &str) -> Option<Arc<LocalShowView>> {
-        crate::read(&self.cache.local_shows).get(show_id).cloned()
+        crate::read(&self.cache.local_shows)
+            .local
+            .get(show_id)
+            .cloned()
     }
 
     /// Every playable local-only show, from memory.
     pub fn local_show_views(&self) -> Vec<Arc<LocalShowView>> {
         crate::read(&self.cache.local_shows)
+            .local
             .values()
             .cloned()
             .collect()

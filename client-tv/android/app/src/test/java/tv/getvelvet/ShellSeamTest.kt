@@ -271,7 +271,7 @@ class ShellSeamTest {
     fun boot() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                val path = request.path.orEmpty()
+                val path = request.path.orEmpty().removeSuffix("?inline_specials=1")
                 household?.respond(request)?.let { return it }
                 if (path.startsWith("/api/v1/profiles?")) return MockResponse().setResponseCode(404)
                 if (path == "/ws/remote") {

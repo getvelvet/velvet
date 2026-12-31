@@ -399,11 +399,12 @@ test "Long Specials season keeps the focused episode and watched action visible"
     );
     for (1..130) |episode| {
         if (episode > 1) try detail.writer.writeByte(',');
-        try detail.writer.print("{{\"season\":0,\"episode\":{d},\"title\":\"Special {d}\",\"air_date\":\"2020-02-12\"}}", .{ episode, episode });
+        try detail.writer.print("{{\"season\":0,\"episode\":{d},\"title\":\"Bonus {d}\",\"air_date\":\"2020-02-12\"}}", .{ episode, episode });
     }
     try detail.writer.writeAll("]}");
     try app.setSeriesJson(detail.written());
     try settle(cpu);
+    _ = try pickerTextBounds(cpu, "Special 1");
     try expectEqual(@as(u16, 0), app.series.active_season);
     for (1..130) |episode| {
         if (episode > 1) {

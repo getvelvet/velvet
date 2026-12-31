@@ -67,6 +67,7 @@ pub struct ShowWatchState<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpNextPick {
+    pub display_season: Option<u16>,
     pub season: u16,
     pub episode: u16,
     pub air_date: Option<String>,
@@ -109,7 +110,7 @@ impl RawContinueGroup {
         let anchor = self
             .rows
             .iter()
-            .filter(|r| r.watched && r.season.is_some_and(|s| s > 0))
+            .filter(|r| r.watched && r.season.is_some())
             .max_by(|a, b| progress_recency_cmp(a, b))?;
         Some((show, anchor))
     }
@@ -3272,6 +3273,7 @@ impl VelvetDb {
                         continue;
                     }
                     let up_next = UpNextRef {
+                        display_season: None,
                         season: 1,
                         episode: next.unit.and_then(|u| u16::try_from(u).ok()).unwrap_or(1),
                         air_date: None,
@@ -3508,6 +3510,52 @@ impl VelvetDb {
             .collect())
     }
 
+    // A restart with only a special in history must warm its regular season.
+    // Ignore placements from libraries this viewer cannot see.
+    async fn ledger_candidate(
+        &self,
+        group: &RawContinueGroup,
+    ) -> Result<Option<(u64, u16, DateTime<Utc>)>> {
+        let Some((ShowRef::Tmdb(id), anchor)) = group.watched_anchor() else {
+            return Ok(None);
+        };
+        if let Some(season) = anchor.season.filter(|s| *s > 0) {
+            return Ok(Some((id, season, anchor.last_played)));
+        }
+        let files = self.local_tmdb_episodes(id);
+        let viewer = viewer::current();
+        let allowed = match viewer.as_str() {
+            HOUSEHOLD_VIEWER => None,
+            viewer::GUEST => {
+                velvet_proto::profiles::Profile::guest()
+                    .source_policy
+                    .allowed_local_libraries
+            }
+            v if v.starts_with("viewer:") || files.is_none() => None,
+            _ => self
+                .stored_profile(&viewer)
+                .await?
+                .map(|p| p.profile.source_policy.allowed_local_libraries)
+                .unwrap_or_else(|| Some(Vec::new())),
+        };
+        let host = |p: &WatchProgress| match p.season? {
+            0 => files.as_ref()?.iter().find_map(|(lib, ep)| {
+                (ep.season == 0
+                    && Some(ep.episode) == p.episode
+                    && allowed.as_ref().is_none_or(|libs| libs.contains(lib)))
+                .then_some(ep.placement?.season)
+            }),
+            s => Some(s),
+        };
+        Ok(group
+            .rows
+            .iter()
+            .filter(|p| p.watched)
+            .filter_map(|p| Some((p, host(p)?)))
+            .max_by(|(a, _), (b, _)| progress_recency_cmp(a, b))
+            .map(|(p, s)| (id, s, p.last_played)))
+    }
+
     pub async fn watched_series_candidates(&self) -> Result<Vec<(u64, u16, DateTime<Utc>)>> {
         let raw_groups = self.raw_continue_groups();
         let mut candidates = Vec::new();
@@ -3528,11 +3576,7 @@ impl VelvetDb {
             for row in &mut group.rows {
                 self.normalize_watched(row, kind_hint);
             }
-            if let Some((ShowRef::Tmdb(tmdb_id), anchor)) = group.watched_anchor()
-                && let Some(season) = anchor.season
-            {
-                candidates.push((tmdb_id, season, anchor.last_played));
-            }
+            candidates.extend(self.ledger_candidate(&group).await?);
         }
         if !borderline.is_empty() {
             let keys: Vec<&str> = borderline.iter().map(|g| g.key.as_str()).collect();
@@ -3542,11 +3586,7 @@ impl VelvetDb {
                 for row in &mut group.rows {
                     self.normalize_watched(row, Some(item.kind));
                 }
-                if let Some((ShowRef::Tmdb(tmdb_id), anchor)) = group.watched_anchor()
-                    && let Some(season) = anchor.season
-                {
-                    candidates.push((tmdb_id, season, anchor.last_played));
-                }
+                candidates.extend(self.ledger_candidate(&group).await?);
             }
         }
         candidates.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -3584,6 +3624,7 @@ impl VelvetDb {
             Some((row.clone(), row.last_played.max(anchor.last_played), None))
         } else {
             let up_next = UpNextRef {
+                display_season: pick.display_season,
                 season: pick.season,
                 episode: pick.episode,
                 air_date: pick.air_date,
@@ -6038,6 +6079,7 @@ mod tests {
 
     fn next_episode(air_day: u32) -> UpNextPick {
         UpNextPick {
+            display_season: None,
             season: 1,
             episode: 4,
             air_date: Some(format!("2026-10-{air_day:02}")),
@@ -6096,6 +6138,7 @@ mod tests {
             None,
         );
         catalog.up_next = Some(UpNextRef {
+            display_season: None,
             season: 1,
             episode: 9,
             air_date: None,

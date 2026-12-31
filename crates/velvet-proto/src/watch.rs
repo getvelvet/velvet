@@ -185,6 +185,9 @@ pub struct ScreenCaps {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlanRequest {
+    /// Host season for an inline special when sending playback to a TV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_season: Option<u16>,
     pub intent: PlanIntent,
     /// Device the action starts from (`catch`: the TV now playing).
     #[serde(default, skip_serializing_if = "Option::is_none")]

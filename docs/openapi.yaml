@@ -784,6 +784,10 @@ paths:
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
+        - name: inline_specials
+          in: query
+          description: Include permitted local specials in display order while preserving their Season 0 coordinates.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
         - name: tmdb_id
           in: path
           required: true
@@ -825,6 +829,10 @@ paths:
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
+        - name: inline_specials
+          in: query
+          description: Include permitted local specials in display order while preserving their Season 0 coordinates.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
         - name: tmdb_id
           in: path
           required: true
@@ -4967,6 +4975,11 @@ components:
       type: object
       required: [season, episode, title, overview, air_date, runtime_mins, rating, still_path, progress]
       properties:
+        display_season:
+          type: integer
+          format: uint16
+          minimum: 1
+          description: Host season of an inline special. Playback and progress use the canonical season and episode.
         season: {type: integer, format: uint16, minimum: 0}
         episode: {type: integer, format: uint16, minimum: 0}
         title: {type: string}
@@ -5474,6 +5487,11 @@ components:
       type: object
       required: [season, episode, title, resume_secs, is_resume]
       properties:
+        display_season:
+          type: integer
+          format: uint16
+          minimum: 1
+          description: Host season of an inline special. Playback and progress use the canonical season and episode.
         season: {type: integer, format: uint16, minimum: 0}
         episode: {type: integer, format: uint16, minimum: 0}
         title: {type: string}
@@ -5833,6 +5851,11 @@ components:
       type: object
       required: [intent]
       properties:
+        display_season:
+          type: integer
+          format: uint16
+          minimum: 1
+          description: Host season of an inline special. Playback and progress use the canonical season and episode.
         intent: {$ref: "#/components/schemas/PlanIntent"}
         from: {type: string, description: "`catch` only: the TV now playing."}
         to: {type: string, description: "Target TV for `throw`, `play` and `stop`."}
@@ -6454,6 +6477,11 @@ components:
       type: object
       required: [type, target_device_id, media_id]
       properties:
+        display_season:
+          type: integer
+          format: uint16
+          minimum: 1
+          description: Host season of an inline special. Playback and progress use the canonical season and episode.
         type: {const: play_media}
         target_device_id: {type: string}
         viewer_id:
@@ -7391,6 +7419,11 @@ components:
       type: object
       required: [season, episode]
       properties:
+        display_season:
+          type: integer
+          format: uint16
+          minimum: 1
+          description: Host season of an inline special. Playback and progress use the canonical season and episode.
         season: {type: integer, format: uint16, minimum: 0}
         episode: {type: integer, format: uint16, minimum: 0}
         air_date: {type: string}

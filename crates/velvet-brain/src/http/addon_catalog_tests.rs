@@ -1259,13 +1259,22 @@ async fn fake_tmdb() -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 async fn series(state: &Arc<BrainState>, id: &str) -> (StatusCode, Value) {
-    let reply = super::series_detail(State(state.clone()), HeaderMap::new(), AxumPath(id.into()));
+    let reply = super::series_detail(
+        axum::extract::Query(Default::default()),
+        State(state.clone()),
+        HeaderMap::new(),
+        AxumPath(id.into()),
+    );
     let (status, _, json) = body(reply.await.into_response()).await;
     (status, json)
 }
 
 async fn season(state: &Arc<BrainState>, id: &str, season: u16) -> (StatusCode, Value) {
-    let reply = super::season_episodes(State(state.clone()), AxumPath((id.into(), season)));
+    let reply = super::season_episodes(
+        axum::extract::Query(Default::default()),
+        State(state.clone()),
+        AxumPath((id.into(), season)),
+    );
     let (status, _, json) = body(reply.await.into_response()).await;
     (status, json)
 }

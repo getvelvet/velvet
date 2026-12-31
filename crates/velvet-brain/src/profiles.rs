@@ -374,26 +374,32 @@ fn permitted(profile: &Profile, id: &str, evidence: &TitleEvidence<'_>) -> bool 
 
 impl BrainState {
     // Content gates don't need verifier summaries or playback preferences.
-    pub(crate) async fn content_profile(&self) -> Result<Profile, ApiError> {
+    pub(crate) fn cached_content_profile(&self) -> Option<Profile> {
         let id = viewer::current();
         if let Some(profile) = self.content_profiles.read().unwrap().get(&id) {
-            return Ok(profile.clone());
+            return Some(profile.clone());
         }
         match id.as_str() {
-            GUEST => Ok(Profile::guest()),
-            EVERYONE => Ok(Profile::everyone()),
-            _ if id.starts_with("viewer:") => Ok(Profile {
+            GUEST => Some(Profile::guest()),
+            EVERYONE => Some(Profile::everyone()),
+            _ if id.starts_with("viewer:") => Some(Profile {
                 id,
                 ..Profile::everyone()
             }),
-            _ => self
-                .db
-                .stored_profile(&id)
-                .await
-                .map_err(unavailable)?
-                .map(|s| s.profile)
-                .ok_or_else(conflict),
+            _ => None,
         }
+    }
+
+    pub(crate) async fn content_profile(&self) -> Result<Profile, ApiError> {
+        if let Some(profile) = self.cached_content_profile() {
+            return Ok(profile);
+        }
+        self.db
+            .stored_profile(&viewer::current())
+            .await
+            .map_err(unavailable)?
+            .map(|s| s.profile)
+            .ok_or_else(conflict)
     }
 
     pub(crate) async fn title_mask(
@@ -1803,6 +1809,7 @@ mod tests {
         while h.tv.try_recv().is_ok() {}
         for id in ["movie:10", "movie:12"] {
             let event = RemoteEvent::PlayMedia {
+                display_season: None,
                 target_device_id: "fire".into(),
                 media_id: id.into(),
                 viewer_id: None,

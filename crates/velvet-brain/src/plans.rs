@@ -1556,6 +1556,10 @@ async fn dispatch(
             let sent = state.hub.send_to_device(
                 &to,
                 &RemoteEvent::PlayMedia {
+                    display_season: record
+                        .request
+                        .display_season
+                        .filter(|&s| play_season == Some(0) && s > 0),
                     target_device_id: to.clone(),
                     viewer_id: Some(crate::profiles::viewer_for(&record.audience)),
                     media_id: play_media_id,

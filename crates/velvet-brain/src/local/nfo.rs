@@ -548,7 +548,12 @@ impl Fields {
                 keep_first(&mut self.display_season, parse_number(raw));
             }
             CaptureTarget::DisplayEpisode => {
-                keep_first(&mut self.display_episode, parse_number(raw));
+                // Large positive sentinels still mean "after the season".
+                let episode = raw
+                    .parse::<u64>()
+                    .ok()
+                    .map(|n| u16::try_from(n).unwrap_or(u16::MAX));
+                keep_first(&mut self.display_episode, episode);
             }
         }
     }

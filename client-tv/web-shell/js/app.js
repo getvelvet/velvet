@@ -1097,6 +1097,7 @@
     var progress = unitProgress(player.mediaId, player.season, player.episode);
     executeCommand({ cmd: "play_media", media_id: player.mediaId, title: player.title,
       season: player.season, episode: player.episode,
+      display_season: player.season === 0 && state.playbackQueueCtx ? state.playbackQueueCtx.container_season : undefined,
       start_secs: progress && !progress.watched && !(progress.percent >= 98) ? progress.position_secs : 0 });
   }
 
@@ -1112,7 +1113,8 @@
     });
   }
 
-  function loadPlaybackQueueForEpisode(mediaId, season, episode, playbackId, partId) {
+  function loadPlaybackQueueForEpisode(mediaId, season, episode, playbackId, partId, displaySeason) {
+    var containerSeason;
     state.playbackQueueCtx = null;
     var m = /^(?:series|tv|anime):(\d+|tt\d+|lshow_[0-9a-f]{16})$/.exec(mediaId);
     var nativeWork = /^(?:al|work):\d+$/.test(mediaId);
@@ -1135,9 +1137,16 @@
           }
         }
       }
-      var target = resolvePlaybackSeasonTarget({ media_id: mediaId, season: season }, ser);
+      containerSeason = season;
+      if (!nativeWork && season === 0) {
+        if (displaySeason > 0) containerSeason = displaySeason;
+        else if (ser.active_season > 0 && Array.isArray(ser.episodes) && ser.episodes.some(function (ep) {
+          return ep.season === 0 && ep.episode === episode;
+        })) containerSeason = ser.active_season;
+      }
+      var target = resolvePlaybackSeasonTarget({ media_id: mediaId, season: containerSeason }, ser);
       if (!target) return;
-      var episodes = ser.active_season === season && Array.isArray(ser.episodes)
+      var episodes = ser.active_season === containerSeason && Array.isArray(ser.episodes)
         ? ser.episodes : fetchPlaybackSeason(brain, target);
       return Promise.all([ser, episodes, brain.getSegments(mediaId, season, episode, target.workId)]);
     }).then(function (parts) {
@@ -1149,48 +1158,68 @@
       var curEp = null;
       var nextEp = null;
       for (var i = 0; i < eps.length; i++) {
-        if (eps[i].season === season && eps[i].episode === episode) {
-          curEp = eps[i];
-          if (i + 1 < eps.length) nextEp = eps[i + 1];
+        if (curEp && isEpisodeAired(eps[i])) {
+          nextEp = eps[i];
           break;
         }
+        if (eps[i].season === season && eps[i].episode === episode) curEp = eps[i];
       }
-      var segs = (segResp && Array.isArray(segResp.segments)) ? segResp.segments : [];
-      var payload = {
-        active: true,
-        series_id: mediaId,
-        show_title: (ser.item && ser.item.title) || state.player.title || "",
-        is_anime: isAnime,
-        current_season: season,
-        current_episode: episode,
-        episode_title: (curEp && curEp.title) || ("Episode " + episode),
-        credits_window_secs: 45,
-        credits_exact: false,
-        buffering: !!state.player.buffering,
-        ended: false,
-        segments: segs,
-        segments_settled: true,
-        seekable: true,
-        playback_id: playbackId || "",
-        current_still_path: (curEp && curEp.still_path) || null,
-        backdrop_path: (ser.item && ser.item.backdrop_path) || null,
-        seasons: Array.isArray(ser.seasons) ? ser.seasons : [],
-        loaded_season: season,
-        episodes: eps,
-        next_episode: nextEp ? {
-          season: nextEp.season,
-          episode: nextEp.episode,
-          title: nextEp.title || ("Episode " + nextEp.episode),
-          overview: nextEp.overview || "",
-          still_path: nextEp.still_path || null,
-          runtime_mins: nextEp.runtime_mins || null,
-          air_date: nextEp.air_date || null,
-          watched: !!(nextEp.progress && (nextEp.progress.watched || nextEp.progress.percent >= 98))
-        } : null
-      };
-      state.playbackQueueCtx = payload;
-      state.core.feed(ABI.FeedKind.playback_queue, JSON.stringify(payload), 0);
-      requestFrame();
+      if (!nativeWork && curEp && !nextEp && Array.isArray(ser.seasons)) {
+        var following = ser.seasons.filter(function (s) {
+          return s.season_number > containerSeason && s.episode_count !== 0 && isEpisodeAired(s);
+        }).sort(function (a, b) { return a.season_number - b.season_number; })[0];
+        if (following) {
+          var nextTarget = resolvePlaybackSeasonTarget({ media_id: mediaId, season: following.season_number }, ser);
+          return fetchPlaybackSeason(brain, nextTarget).then(function (rows) {
+            for (var j = 0; j < rows.length; j++) {
+              if (isEpisodeAired(rows[j])) { nextEp = rows[j]; break; }
+            }
+          }, function () { /* Keep the current tray if the next season is offline. */ }).then(publish);
+        }
+      }
+      publish();
+
+      function publish() {
+        if (gen !== state.playGen || request !== state.playbackSeasonGen || !state.player || !state.player.active) return;
+        var segs = (segResp && Array.isArray(segResp.segments)) ? segResp.segments : [];
+        var payload = {
+          active: true,
+          series_id: mediaId,
+          show_title: (ser.item && ser.item.title) || state.player.title || "",
+          is_anime: isAnime,
+          current_season: season,
+          current_episode: episode,
+          episode_title: (curEp && curEp.title) || ("Episode " + episode),
+          credits_window_secs: 45,
+          credits_exact: false,
+          buffering: !!state.player.buffering,
+          ended: false,
+          segments: segs,
+          segments_settled: true,
+          seekable: true,
+          playback_id: playbackId || "",
+          current_still_path: (curEp && curEp.still_path) || null,
+          backdrop_path: (ser.item && ser.item.backdrop_path) || null,
+          seasons: Array.isArray(ser.seasons) ? ser.seasons : [],
+          loaded_season: containerSeason,
+          container_season: containerSeason,
+          episodes: eps,
+          next_episode: nextEp ? {
+            season: nextEp.season,
+            display_season: nextEp.display_season,
+            episode: nextEp.episode,
+            title: nextEp.title || ("Episode " + nextEp.episode),
+            overview: nextEp.overview || "",
+            still_path: nextEp.still_path || null,
+            runtime_mins: nextEp.runtime_mins || null,
+            air_date: nextEp.air_date || null,
+            watched: !!(nextEp.progress && (nextEp.progress.watched || nextEp.progress.percent >= 98))
+          } : null
+        };
+        state.playbackQueueCtx = payload;
+        state.core.feed(ABI.FeedKind.playback_queue, JSON.stringify(payload), 0);
+        requestFrame();
+      }
     }).catch(function () { /* Queue metadata is optional during playback. */ });
   }
 
@@ -2248,6 +2277,7 @@
       languages: playbackLanguages(parsed, meta),
       mediaId: cmd.media_id,
       season: cmd.season,
+      displaySeason: cmd.display_season,
       episode: cmd.episode,
       title: (meta && meta.title) || "",
       kind: (meta && meta.kind) || "movie",
@@ -2370,6 +2400,7 @@
         partId: partId,
         kind: kind,
         season: cmd.season,
+        displaySeason: cmd.display_season,
         episode: cmd.episode,
         title: title,
         protectBookmark: protectBookmark
@@ -2383,6 +2414,7 @@
         partId: partId,
         kind: kind,
         season: cmd.season,
+        displaySeason: cmd.display_season,
         episode: cmd.episode,
         title: title,
         startSecs: resumeInfo.startSecs,
@@ -2460,6 +2492,7 @@
       mediaId: mediaId,
       kind: kind,
       season: season,
+      displaySeason: (src && src.displaySeason) || cmd.display_season,
       episode: episode,
       title: title,
       badge: cmd.badge || (cand && cand.print) || "",
@@ -2692,7 +2725,7 @@
       if (paused) player.pause();
       return started.then(function () {
         hideToast();
-        loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, player.playbackId, opts.partId);
+        loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, player.playbackId, opts.partId, opts.displaySeason);
         pushWsDeviceState();
       }, function (err) {
         if (reply && reply.lease_id) brain.releaseStream(reply.lease_id, false, viewer);
@@ -2835,7 +2868,7 @@
           if (attached !== playerSession() || viewer !== brain.viewer || (!opts.recoveryHold && gen !== state.playGen)) return;
           clearRecoveryHold();
           state.automaticGen = null;
-          loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, (reply && reply.playback_id) || "", opts.partId);
+          loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, (reply && reply.playback_id) || "", opts.partId, opts.displaySeason);
           pushWsDeviceState();
         }, function (err) {
           // start() rejects an unusable URL before the player takes the lease.
@@ -2950,6 +2983,7 @@
         partId: fm.partId,
         kind: fm.kind,
         season: fm.season,
+        displaySeason: fm.displaySeason,
         episode: fm.episode,
         title: fm.title,
         startSecs: state.fallbackBestPos,
@@ -3926,7 +3960,7 @@
       var watched = !!ep.watched;
       var blur = !!(blurSetting && !watched);
       var pct = (!watched && ep.percent > 1 && ep.percent < 98) ? ep.percent : -1;
-      var epNum = ep.episode;
+      var epNum = (ep.season === 0 ? "SP" : "E") + ep.episode;
       var runtime = ep.runtime_mins || 0;
       var rating = ep.rating || 0;
       var titleRaw = ep.title || "";
@@ -4002,14 +4036,14 @@
         rec.pct = pct;
       }
       if (rec.epNum !== epNum || rec.runtime !== runtime || rec.rating !== rating || rec.watched !== watched) {
-        var numParts = ["E" + epNum];
+        var numParts = [epNum];
         if (runtime) numParts.push(runtime + "m");
         if (rating) numParts.push("★ " + rating.toFixed(1));
         if (watched) numParts.push("Watched");
         rec.numEl.textContent = numParts.join(" · ");
       }
       if (rec.titleRaw !== titleRaw || rec.epNum !== epNum) {
-        rec.titleEl.textContent = titleRaw || ("Episode " + epNum);
+        rec.titleEl.textContent = titleRaw || ("Episode " + ep.episode);
         rec.titleRaw = titleRaw;
       }
       rec.epNum = epNum;
@@ -4488,7 +4522,7 @@
         var tep = epList[ei];
         var tStillRaw = tep.still || "";
         var tBlur = !!(trayBlur && !tep.watched);
-        var tEpNum = tep.episode;
+        var tEpNum = (tep.season === 0 ? "SP" : "E") + tep.episode + (tep.current ? " · Now playing" : "");
         var tTitleRaw = tep.title || "";
         var trec = trayRetained[ei];
         if (!trec) {
@@ -4536,7 +4570,7 @@
           trec.blur = tBlur;
         }
         if (trec.epNum !== tEpNum || trec.titleRaw !== tTitleRaw) {
-          trec.metaEl.textContent = "E" + tEpNum + " · " + (tTitleRaw || ("Episode " + tEpNum));
+          trec.metaEl.textContent = tEpNum + " · " + (tTitleRaw || ("Episode " + tep.episode));
           trec.epNum = tEpNum;
           trec.titleRaw = tTitleRaw;
         }

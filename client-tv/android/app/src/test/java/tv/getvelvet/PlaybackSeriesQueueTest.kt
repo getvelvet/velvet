@@ -84,6 +84,60 @@ class PlaybackSeriesQueueTest {
     }
 
     @Test
+    fun continueWatchingOpensTheHostBeforeAnySeasonIsLoaded() {
+        val item = JSONObject("""{"up_next":{"season":0,"episode":1,"display_season":2}}""")
+        val ctx = PlayContext.of("series:77001", item, null, null)
+        val q = PlaybackSeriesQueue(ctx, 77001L)
+        assertEquals(0, q.currentSeason)
+        assertEquals(2, q.containerSeason)
+    }
+
+    @Test
+    fun inlineSpecialKeepsItsIdentityAndItsPlaceInTheQueue() {
+        val q = PlaybackSeriesQueue(showContext(season = 2, episode = 4), 77001L)
+        q.mergeSeries(sampleSeries())
+        q.mergeSeason(2, JSONObject("""{"episodes":[{"season":2,"episode":4},
+            {"season":0,"episode":1,"display_season":2,"title":"Interlude"},
+            {"season":2,"episode":5},{"season":0,"episode":5,"display_season":2}]}"""))
+        q.mergeSeason(0, JSONObject("""{"episodes":[{"season":0,"episode":1},{"season":0,"episode":5}]}"""), false)
+        assertEquals("Special · E1 · Interlude", q.nextEpisodeLabel())
+        val next = q.nextEpisode()!!
+        assertEquals(2, next.displaySeason)
+        q.advanceTo(q.buildContextFor(next.season, next.episode))
+        assertEquals(0, q.currentSeason)
+        assertEquals(2, q.containerSeason)
+        assertEquals(2, q.loadedSeason)
+        assertEquals("Interlude", q.episodeTitle)
+        assertEquals(5, q.nextEpisode()!!.episode)
+        assertEquals(2, q.nextEpisode()!!.season)
+        q.markEpisodeWatchedLocal(0, 5)
+        assertTrue(q.episodesFor(0).last().getJSONObject("progress").getBoolean("watched"))
+        assertTrue(q.episodesFor(2).last().getJSONObject("progress").getBoolean("watched"))
+        assertFalse(q.episodesFor(2)[2].has("progress"))
+        assertTrue(q.applyWatchedChanged(q.seriesId, "episode", false, 0, 5))
+        assertFalse(q.episodesFor(2).last().has("progress"))
+        assertFalse(q.episodesFor(0).last().has("progress"))
+    }
+
+    @Test
+    fun rollsIntoAnOpeningSpecialAcrossSeasonGaps() {
+        for ((from, to) in listOf(1 to 2, 1950 to 1953)) {
+            val q = PlaybackSeriesQueue(showContext(season = from, episode = 13), 77001L)
+            q.mergeSeries(JSONObject("""{"active_season":$from,"seasons":[{"season_number":0},
+                {"season_number":$from},{"season_number":$to,"episode_count":1}],
+                "episodes":[{"season":$from,"episode":13}]}"""))
+            assertEquals(to, q.nextSeasonToPreload())
+            q.mergeSeason(to, JSONObject("""{"episodes":[{"season":0,"episode":1,"display_season":$to},
+                {"season":$to,"episode":1}]}"""), false)
+            assertEquals(0, q.nextEpisode()!!.season)
+            q.advanceTo(showContext(season = 0, episode = 1))
+            assertEquals(to, q.containerSeason)
+            assertEquals(to, q.nextEpisode()!!.season)
+            assertEquals(1, q.nextEpisode()!!.episode)
+        }
+    }
+
+    @Test
     fun resolvesNextEpisodeInSeasonSkipsUnairedAndSerializesEngineJson() {
         val q = PlaybackSeriesQueue(showContext(season = 1, episode = 6), 77001L)
         q.mergeSeries(sampleSeries())

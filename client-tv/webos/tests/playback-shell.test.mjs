@@ -238,7 +238,7 @@ test("saved and history variants bypass the catalog cache", async () => {
 test("Up Next uses the playing season when series detail defaults elsewhere", async () => {
   const { state, brain, loadPlaybackQueueForEpisode } = shell();
   brain.getSegments = async () => null;
-  brain.requestRaw = async url => JSON.stringify(url.endsWith("/season/2") ? seasonData(2)
+  brain.requestRaw = async url => JSON.stringify(url.endsWith("/season/2?inline_specials=1") ? seasonData(2)
     : { active_season: 1, ...seasonData(1) });
   loadPlaybackQueueForEpisode(series, 2, 1, "session");
   await flush();
@@ -656,4 +656,31 @@ test("only an unsolicited auto-play fallback explains a slow provider in the pic
     const picker = host.readSnapshot(1 << ABI.Region.picker).picker;
     assert.equal(picker.notice, manualChoice ? undefined : "Premiumize is slow. Some sources couldn’t be checked.");
   }
+});
+
+test("inline specials follow display order across gaps with canonical progress", async () => {
+  const { state, brain, loadPlaybackQueueForEpisode, computeResumeSecs } = shell();
+  const calls = [];
+  brain.getSegments = async () => null;
+  brain.requestRaw = async url => {
+    calls.push(url);
+    return JSON.stringify(url.includes("/season/") ? {
+      media_id: series, season: 1953, episodes: [
+        { season: 0, episode: 5, display_season: 1953, progress: bookmark },
+        { season: 1953, episode: 5 },
+      ],
+    } : { active_season: 1950, seasons: [{ season_number: 1953 }, { season_number: 1950 }], ...seasonData(1950) });
+  };
+  loadPlaybackQueueForEpisode(series, 1950, 2, "first");
+  await flush();
+  assert.deepEqual(calls, ["/api/v1/series/77?inline_specials=1", "/api/v1/series/77/season/1953?inline_specials=1"]);
+  const special = state.playbackQueueCtx.next_episode;
+  assert.equal(special.season, 0);
+  assert.equal(special.display_season, 1953);
+  loadPlaybackQueueForEpisode(series, 0, 5, "second", null, special.display_season);
+  await flush();
+  assert.equal(state.playbackQueueCtx.current_season, 0);
+  assert.equal(state.playbackQueueCtx.loaded_season, 1953);
+  assert.equal(state.playbackQueueCtx.next_episode.season, 1953);
+  assert.equal(computeResumeSecs(series, 0, 5, false).startSecs, bookmark.position_secs);
 });

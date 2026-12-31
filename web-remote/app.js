@@ -3432,7 +3432,7 @@
       progressSecs: resume.progressSecs,
       progressDurationSecs: resume.durationSecs,
       watched: resume.watched,
-      progressSeason: progress ? positiveInt(progress.season) : null,
+      progressSeason: progress?.season === 0 ? 0 : positiveInt(progress?.season),
       progressEpisode: progress ? positiveInt(progress.episode) : null,
       saved: item.saved === true,
     };
@@ -3782,6 +3782,7 @@
       episode: pair ? episode : null,
       stream_id: cleanString(target?.streamId),
     };
+    if (fields.season === 0 && u16(target.containerSeason) > 0) fields.display_season = target.containerSeason;
     if (target?.seasonPick) fields.season_pick = target.seasonPick;
     // An explicit start (the viewer chose Resume or Start from beginning on the phone) means
     // the TV plays from there and never asks again. Absent, the TV keeps its own bookmark.
@@ -4540,7 +4541,8 @@
       rating: episodeRating(ep.rating),
       hasProgress: Boolean(ep.progress && typeof ep.progress === "object"),
       ...progressFrom(ep.progress, ep.runtime_mins),
-      target: { mediaId, season: ep.season, episode: ep.episode, kind: "series" },
+      target: { mediaId, season: ep.season, episode: ep.episode, kind: "series",
+        ...(ep.display_season ? { containerSeason: ep.display_season } : {}) },
     };
   }
 
@@ -4702,6 +4704,7 @@
       hint: {
         mediaId: cleanString(hint.media_id), workId: positiveInt(hint.work_id),
         season: Number.isInteger(hint.season) ? hint.season : null,
+        containerSeason: positiveInt(hint.display_season),
         episode: positiveInt(hint.unit) || positiveInt(hint.episode),
       },
     });
@@ -4716,6 +4719,7 @@
     });
     setPlayCta(
       { mediaId, season: hinted.season, episode: hinted.episode, kind: title.kind,
+        containerSeason: detail.hint.containerSeason,
         ...(native ? { workId: detail.hint.workId, unit: hinted.episode } : {}) },
       { suffix: hinted.episode !== null ? ` · ${formatEpisodeTag(hinted.season, hinted.episode)}` : "" },
     );
@@ -5583,7 +5587,7 @@
     }
     detail.mode = "series";
     try {
-      const res = await getJson(`/api/v1/series/${showId}`, signal);
+      const res = await getJson(`/api/v1/series/${showId}?inline_specials=1`, signal);
       if (gen !== detail.gen) return;
       applySeriesDetail(res);
     } catch (error) {
@@ -5621,7 +5625,7 @@
     if (episode !== null || (mediaId && season !== null && next?.season !== season)) return;
     if (!Number.isInteger(next?.season) || !Number.isInteger(next?.episode)) return;
     setPlayCta(
-      { mediaId: mediaId || detail.title.mediaId, season: next.season, episode: next.episode, kind: "series", progress: nextUpProgress(next) },
+      { mediaId: mediaId || detail.title.mediaId, season: next.season, episode: next.episode, containerSeason: next.display_season, kind: "series", progress: nextUpProgress(next) },
       { prefix: next.is_resume ? "Resume" : "Play", suffix: ` · ${formatEpisodeTag(next.season, next.episode)}` },
     );
   }
@@ -5632,11 +5636,11 @@
     detail.hint.mediaId = resolvedMediaId(detail.hint.mediaId, cleanString(res?.item?.id));
     renderTitleHeader(detail.title);
     detail.seasons = seasonPillsFromSeries(res);
-    const hintSeason = detail.hint.season;
+    const hintSeason = detail.hint.containerSeason ?? detail.hint.season;
     const nextUp = res?.next_up;
     const requested = detail.seasons.find((s) => s.season === hintSeason);
     const active = detail.hint.mediaId && hintSeason !== null ? requested
-      : requested || detail.seasons.find((s) => s.season === nextUp?.season)
+      : requested || detail.seasons.find((s) => s.season === (nextUp?.display_season ?? nextUp?.season))
         || detail.seasons.find((s) => s.season === res?.active_season) || detail.seasons[0];
     showSeriesNextUp(nextUp);
     renderSeasonPills();
@@ -5770,7 +5774,7 @@
         let episodes = preloaded;
         if (!episodes) {
           const showId = showIdOf(detail.hint.mediaId || detail.title.mediaId);
-          const res = await getJson(`/api/v1/series/${showId}/season/${season.season}`, signal);
+          const res = await getJson(`/api/v1/series/${showId}/season/${season.season}?inline_specials=1`, signal);
           episodes = Array.isArray(res?.episodes) ? res.episodes : [];
         }
         if (!stillCurrent()) return;
@@ -6652,7 +6656,11 @@
     return season;
   }
 
-  const airedEpisodes = () => detail.episodes.filter((ep) => ep.aired && Number.isInteger(ep.target?.episode));
+  const airedEpisodes = () => {
+    const season = markableSeason();
+    return detail.episodes.filter((ep) => ep.aired && Number.isInteger(ep.target?.episode)
+      && (detail.mode !== "series" || ep.target.season === season?.season));
+  };
 
   function markSeasonPillWatched(pill, season) {
     if (season.allWatched) pill.dataset.watched = "true";
@@ -6780,7 +6788,7 @@
       if (detail.mode === "series") {
         const showId = showIdOf(detail.hint.mediaId || detail.title.mediaId);
         if (!showId) return;
-        const res = await getJson(`/api/v1/series/${showId}`);
+        const res = await getJson(`/api/v1/series/${showId}?inline_specials=1`);
         if (gen !== detail.gen || !titleSheet.open) return;
         showSeriesNextUp(res?.next_up);
       } else if (detail.mode === "work") {
@@ -6816,6 +6824,17 @@
       || (mediaId && activeSeason?.mediaId === mediaId)
       || (workId && detail.seasons.some((s) => s.workId === workId));
     if (!matchesTitle) return;
+    if (detail.mode === "series" && event.season === 0 && typeof event.watched === "boolean") {
+      for (const ep of detail.episodes) {
+        if (ep.target.season !== 0 || (event.scope === "season" ? !ep.aired : ep.target.episode !== event.episode)) continue;
+        if (ep.watched === event.watched) continue;
+        setWatchedState(ep, event.watched);
+        refreshEpisodeRow(ep);
+      }
+      const specials = detail.seasons.find((s) => s.season === 0);
+      if (specials && !event.watched) specials.allWatched = false;
+      renderSeasonWatched();
+    }
     if (event.scope === "season" && detail.seasonKey && seasonEventDiverges(event, activeSeason)) {
       selectSeason(detail.seasonKey);
     }
@@ -7994,7 +8013,7 @@
     if (tag) open.append(element("span", "tile-meta", tag));
     open.addEventListener("click", () => {
       haptic();
-      openTitle(title, up ? { season: up.season, episode: up.episode } : {});
+      openTitle(title, up ? { season: up.season, episode: up.episode, display_season: up.display_season } : {});
     });
     li.append(open);
     return li;
@@ -8323,6 +8342,7 @@
     loadPrints,
     returnToRemote,
     episodeFromSeries,
+    nextWatchEpisode,
     isResumableProgress,
     resumePlanFor,
     toggleFullscreen,
@@ -19679,8 +19699,33 @@
     }
   }
 
+  // Preserve the Brain’s row order even when the next row is a lower-numbered special.
+  async function nextWatchEpisode(session) {
+    const showId = showIdOf(session.media_id);
+    if (!showId || !Number.isInteger(session.season) || !positiveInt(session.episode)) return null;
+    const path = `/api/v1/series/${showId}`;
+    const series = await getJson(`${path}?inline_specials=1`);
+    const current = (ep) => ep.season === session.season && ep.episode === session.episode;
+    const host = session.containerSeason ?? (series.episodes?.some(current) ? series.active_season : session.season);
+    const rows = async (season) => season === series.active_season ? series.episodes || []
+      : (await getJson(`${path}/season/${season}?inline_specials=1`)).episodes || [];
+    const episodes = await rows(host);
+    const index = episodes.findIndex(current);
+    if (index < 0) return null;
+    const today = new Date().toISOString().slice(0, 10);
+    const aired = (ep) => !ep.air_date || ep.air_date <= today;
+    let next = episodes.slice(index + 1).find(aired);
+    if (!next) {
+      const following = (series.seasons || []).filter((s) => s.season_number > host && s.episode_count !== 0 && aired(s))
+        .sort((a, b) => a.season_number - b.season_number)[0];
+      if (following) next = (await rows(following.season_number)).find(aired);
+    }
+    if (!next) return null;
+    return { ...episodeFromSeries(next, session.media_id).target, title: session.title, startSecs: 0 };
+  }
+
   /** Direct Play Here on this phone or computer without requiring an active TV (#76). */
-  async function watchHereTitle(target, { button = null } = {}) {
+  async function watchHereTitle(target, { button = null, continuation = null } = {}) {
     const fields = playFields(target);
     if (!fields.media_id || watch.busy) return false;
     watch.busy = true;
@@ -19702,13 +19747,13 @@
     const detailItem = sameDetail ? detail.item : null;
     const art = artworkUrl(target?.poster || titleObj?.poster || detailItem?.poster);
     const titleName = cleanString(target?.title) || cleanString(titleObj?.title) || cleanString(detailItem?.title) || "";
-    const epTag = fields.season && fields.episode ? formatEpisodeTag(fields.season, fields.episode) : "";
+    const epTag = fields.season !== null && fields.episode ? formatEpisodeTag(fields.season, fields.episode) : "";
     for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "search-sheet", "setup-sheet"]) {
       const dialog = $(id);
       if (dialog?.open) dialog.close();
     }
     setMode("remote");
-    watch.opening = { title: titleName, subtitle: epTag, art: art || null, audience: normalizeAudience(activeDevice()?.audience) };
+    watch.opening = { title: titleName, subtitle: epTag, art: art || null, audience: normalizeAudience(continuation ? continuation.audience : activeDevice()?.audience) };
     watch.lane = null;
     setHold("Getting it ready…");
     render();
@@ -19751,7 +19796,7 @@
       if (!session?.sid) throw new Error("no session");
       recordWatchDiag("session", { lane: session.lane });
       if (button) flashSent(button, "Playing");
-      startWatch(session, watch.opening);
+      startWatch({ ...session, containerSeason: fields.display_season ?? fields.season }, watch.opening);
       return true;
     } catch (err) {
       if (watch.startGen !== startGen) return false;
@@ -20072,7 +20117,8 @@
       const key = idempotencyKey();
       const plan = await apiJson("/api/v1/plans", {
         method: "POST",
-        body: { intent: "throw", to, session: session.sid, start_secs: sendBackStart(titleTime()), idempotency_key: key },
+        body: { intent: "throw", to, session: session.sid, start_secs: sendBackStart(titleTime()), idempotency_key: key,
+          ...(session.season === 0 && session.containerSeason > 0 ? { display_season: session.containerSeason } : {}) },
         planViewer,
         includeSetupToken: false,
         timeoutMs: 8000,
@@ -20494,7 +20540,7 @@
 
   function subtitleSearchRequestFor(session, prefLang, item = null) {
     const mediaId = cleanString(session?.media_id) || "";
-    const season = Number.isInteger(session?.season) && session.season > 0 ? session.season : null;
+    const season = Number.isInteger(session?.season) && session.season >= 0 ? session.season : null;
     const episode = Number.isInteger(session?.episode) && session.episode > 0 ? session.episode : null;
     const itemKind = item?.kind === "movie" || item?.kind === "series" || item?.kind === "anime" ? item.kind : null;
     const prefix = mediaId.split(":")[0].toLowerCase();
@@ -22647,7 +22693,18 @@
       return;
     }
     releaseWakeLock();
-    reportProgress();
+    const session = watch.session;
+    const epoch = profiles.epoch;
+    const generation = watch.startGen;
+    const report = reportProgress();
+    const canAdvance = () => session && watch.session === session && watch.claimed && watchVideo.ended
+      && profiles.epoch === epoch && viewerIdFor(session.audience) === profiles.id
+      && watch.startGen === generation && !watch.sending && !watch.timerStopped && sessionPrefs().auto_play_next;
+    if (canAdvance()) {
+      report.then(() => canAdvance() && nextWatchEpisode(session)).then((target) => {
+        if (target && canAdvance()) return watchHereTitle(target, { continuation: session });
+      }).catch(() => {}); // A missing episode list leaves the finished player in place.
+    }
     renderWatch();
   });
   watchVideo.addEventListener("error", () => {

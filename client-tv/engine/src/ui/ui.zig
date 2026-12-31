@@ -4932,7 +4932,9 @@ pub const VelvetUi = struct {
             var kicker: []const u8 = undefined;
             var is_next = false;
             if (app.series.next_up) |n| is_next = n.season == ep.season and n.episode == ep.episode;
-            if (ep.inProgress()) {
+            if (ep.season == 0) {
+                kicker = if (ep.inProgress()) self.fmt("Special {d}  ·  {d} min left", .{ ep.episode, ep.remainingMins() }) else self.fmt("Special {d}", .{ep.episode});
+            } else if (ep.inProgress()) {
                 kicker = self.fmt("{s}  ·  {d} min left", .{ if (is_next) "Up Next" else "Continue", ep.remainingMins() });
             } else if (is_next) {
                 kicker = self.fmt("Up Next  ·  {d} min", .{ep.runtime_mins orelse 0});
@@ -6445,7 +6447,7 @@ pub const VelvetUi = struct {
         });
         for (q.episodes[first..last], first..) |*ep, ei| {
             const focused = ep_zone_focused and ei == app.episode_tray.episode_idx;
-            const is_playing_ep = q.loaded_season == q.current_season and ep.episode == q.current_episode;
+            const is_playing_ep = ep.season == q.current_season and ep.episode == q.current_episode;
             const is_watched = ep.isWatched();
             const prog_frac: f32 = if (ep.progress) |pr|
                 (if (!pr.watched and pr.percent > 0.5) std.math.clamp(pr.percent / 100.0, 0.0, 1.0) else -1.0)
@@ -6514,7 +6516,7 @@ pub const VelvetUi = struct {
                     rect(8, 8, self.dyeLine(a), 4);
                 }
                 const meta_col = if (focused or is_playing_ep) theme.fade(theme.COLOR_INK, a) else theme.fade(theme.COLOR_STONE, a);
-                text(self.fmt("E{d}", .{ep.episode}), theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, meta_col, 24);
+                text(if (ep.season == 0) self.fmt("SP{d}", .{ep.episode}) else self.fmt("E{d}", .{ep.episode}), theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, meta_col, 24);
                 if (is_playing_ep) {
                     text("·  Now playing", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_BODY, a), 24);
                 } else {
@@ -8115,4 +8117,39 @@ test "marking an unwatched episode watched unblurs its still in the series episo
         }
     }
     try std.testing.expectEqual(@as(?bool, false), e2_blur_after);
+}
+
+test "inline tray puts Now playing on SP1 alone when E1 is also visible" {
+    const alloc = std.testing.allocator;
+    const atlas = try @import("../render/text.zig").initAtlas(alloc, false, true);
+    defer atlas.deinit();
+    const ui = try VelvetUi.init(alloc, atlas);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 600, 3000, "Show", "HD");
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:7","show_title":"Show","loaded_season":2,"current_season":0,"current_episode":1,
+        \\"seasons":[{"season_number":2,"name":"Season 2","episode_count":1}],
+        \\"episodes":[{"season":2,"episode":1,"title":"Regular"},{"season":0,"episode":1,"display_season":2,"title":"Bridge"}]}
+    );
+    app.openEpisodeTray();
+    app.episode_tray.tween.snap(true);
+    try std.testing.expectEqual(@as(usize, 1), app.episode_tray.episode_idx);
+    const cmds = ui.layout(&app);
+    var playing: usize = 0;
+    var special = false;
+    for (0..@intCast(cmds.length)) |i| {
+        const cmd = cmds.internalArray[i];
+        if (cmd.commandType != clay.CLAY_RENDER_COMMAND_TYPE_TEXT) continue;
+        const t = cmd.renderData.text.stringContents;
+        const label = t.chars[0..@intCast(t.length)];
+        if (std.mem.eql(u8, label, "E1")) special = false;
+        if (std.mem.eql(u8, label, "SP1")) special = true;
+        if (std.mem.find(u8, label, "Now playing") != null) {
+            try std.testing.expect(special);
+            playing += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), playing);
 }

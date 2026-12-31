@@ -3505,6 +3505,13 @@ test("renderSeries and playback tray reuse episode row and image nodes across fo
   assert.equal(el("tray-episodes").children[1].children[0].children[0], trayImg1);
   assert.equal(trayCard1.classList.contains("focused"), true);
 
+  // A different season can reuse the same numbered row, title and still.
+  const inline = { ...baseTray.tray.episodes[1], season: 0, current: true };
+  renderPlayback({ ...baseTray, tray: { ...baseTray.tray, episodes: [baseTray.tray.episodes[0], inline] } });
+  assert.equal(trayCard1.querySelector(".tray-ep-meta").textContent, "SP2 · Now playing · Twist");
+  renderPlayback(baseTray);
+  assert.equal(trayCard1.querySelector(".tray-ep-meta").textContent, "E2 · Twist");
+
   // Live unblur in tray keeps card, <img>, and .focused intact.
   renderPlayback({
     ...baseTray,

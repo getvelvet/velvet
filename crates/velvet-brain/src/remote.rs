@@ -1698,6 +1698,7 @@ mod tests {
         let (phone, _rx) = hub.connect().unwrap();
         assert!(hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv-1")));
         let play = |viewer: Option<&str>| RemoteEvent::PlayMedia {
+            display_season: None,
             target_device_id: "tv-1".into(),
             viewer_id: viewer.map(str::to_owned),
             media_id: "series:23".into(),

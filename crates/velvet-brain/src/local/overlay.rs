@@ -6,8 +6,6 @@
 
 use std::collections::HashMap;
 
-use chrono::NaiveDate;
-use velvet_db::UpNextPick;
 use velvet_db::local::{LocalFile, LocalShow, LocalShowView, LocalUnit, parse_local_show_id};
 use velvet_proto::profiles::Profile;
 use velvet_proto::{EpisodeItem, MediaItem, WatchProgress};
@@ -157,6 +155,7 @@ pub(crate) fn merge_episodes(
             Some(at) => at,
             None if adds(unit) => {
                 episodes.push(EpisodeItem {
+                    display_season: None,
                     season,
                     episode,
                     title: format!("Episode {episode}"),
@@ -165,7 +164,7 @@ pub(crate) fn merge_episodes(
                     runtime_mins: None,
                     rating: None,
                     still_path: None,
-                    progress: progress.remove(&(season, episode)),
+                    progress: progress.get(&(season, episode)).cloned(),
                 });
                 episodes.len() - 1
             }
@@ -174,34 +173,6 @@ pub(crate) fn merge_episodes(
         overlay_episode(&mut episodes[at], file, unit, wins);
     }
     episodes.sort_by_key(|ep| ep.episode);
-}
-
-/// The next episode on disk after the last watched one. A file without an air
-/// date is there to be played, so it counts as aired.
-pub(crate) fn next_local_episode(
-    view: &LocalShowView,
-    anchor: (u16, u16),
-    watched: &std::collections::HashSet<(u16, u16)>,
-    today: NaiveDate,
-) -> Option<UpNextPick> {
-    let next = view.episodes.iter().find(|e| {
-        let at = (e.season, e.episode);
-        e.season > 0 && at > anchor && !watched.contains(&at)
-    })?;
-    let date = next
-        .aired
-        .as_deref()
-        .and_then(|raw| NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok());
-    if date.is_some_and(|date| date > today) {
-        return None;
-    }
-    Some(UpNextPick {
-        season: next.season,
-        episode: next.episode,
-        air_date: date.map(|d| d.to_string()),
-        // Its arrival on disk is what matters, not a decades-old premiere.
-        air_timestamp: None,
-    })
 }
 
 impl BrainState {

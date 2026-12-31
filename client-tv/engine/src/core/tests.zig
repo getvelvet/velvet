@@ -8007,3 +8007,83 @@ test "next_episode watched flag survives switching Episode Tray seasons" {
     try std.testing.expect(app.post_episode.still_is_next_episode);
     try std.testing.expect(app.post_episode.next_watched);
 }
+
+test "inline specials use canonical coordinates for Home, focus, play, and season edits" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    app.section = .tv_shows;
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"continue-tv","section":"tv","card_style":"landscape","items":[
+        \\{"id":"series:7","kind":"series","title":"Show","up_next":{"season":0,"episode":1,"display_season":2}},
+        \\{"id":"series:8","kind":"series","title":"Missing","up_next":{"episode":1}}]}]}
+    );
+    app.focus_zone = .content_grid;
+    const special = app.gridItem(0).?.up_next.?;
+    try std.testing.expectEqual(@as(u16, 0), special.season);
+    try std.testing.expectEqual(@as(?u16, 2), special.display_season);
+    try std.testing.expect(app.gridItem(1).?.up_next == null);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"season\":0,\"episode\":1,\"display_season\":2");
+    app.openSeries(app.gridItem(0).?, .browse);
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"Show"},
+        \\"seasons":[{"season_number":2,"name":"Season 2","episode_count":1},{"season_number":0,"name":"Specials","episode_count":1}],
+        \\"active_season":2,"next_up":{"season":0,"episode":1,"display_season":2,"title":"Bridge"},
+        \\"episodes":[{"season":2,"episode":1,"title":"Regular"},{"season":0,"episode":1,"display_season":2,"title":"Bridge"}]}
+    );
+    try std.testing.expectEqual(@as(usize, 1), app.episode_idx);
+    app.series_ep_focus = .mark_season;
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"scope\":\"season\"");
+    try std.testing.expect(app.series.episodes[0].isWatched());
+    try std.testing.expect(!app.series.episodes[1].isWatched());
+    try std.testing.expect(app.seasonAllAiredWatched());
+    try std.testing.expectEqual(@as(u16, 1), app.series.seasons[0].watched_count);
+    app.series_ep_focus = .row;
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"season\":0,\"episode\":1,\"display_season\":2");
+}
+
+test "tray distinguishes an inline special from the playing regular episode with the same number" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 600, 3000, "Show", "HD");
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"series:7","show_title":"Show","loaded_season":2,"current_season":2,"current_episode":1,
+        \\"seasons":[{"season_number":2,"name":"Season 2","episode_count":1}],
+        \\"episodes":[{"season":0,"episode":1,"title":"Bridge","progress":{"position_secs":100,"duration_secs":1000,"percent":10}},
+        \\{"season":2,"episode":1,"title":"Regular"}]}
+    );
+    app.openEpisodeTray();
+    try std.testing.expectEqual(@as(usize, 1), app.episode_tray.episode_idx);
+    app.onDpad(.left);
+    drainCmds(&app);
+    app.onDpad(.long_select);
+    var fetched = false;
+    while (app.popCommand()) |cmd| {
+        defer app.allocator.free(cmd);
+        if (std.mem.find(u8, cmd, "\"cmd\":\"fetch_streams\"") != null) {
+            fetched = std.mem.find(u8, cmd, "\"season\":0,\"episode\":1,\"display_season\":2") != null;
+        }
+    }
+    try std.testing.expect(fetched);
+    try std.testing.expectEqual(@as(?u16, 0), app.source_picker.season);
+    app.onDpad(.back);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expectEqual(@as(?u16, 0), app.resume_prompt.season);
+    try std.testing.expectEqual(@as(?u16, 2), app.resume_prompt.display_season);
+    var prepared = false;
+    while (app.popCommand()) |cmd| {
+        defer app.allocator.free(cmd);
+        if (std.mem.find(u8, cmd, "\"cmd\":\"prepare_play\"") != null) {
+            prepared = std.mem.find(u8, cmd, "\"season\":0,\"episode\":1,\"display_season\":2") != null;
+        }
+    }
+    try std.testing.expect(prepared);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"season\":0,\"episode\":1,\"mark_current_watched\":false,\"display_season\":2");
+}
