@@ -685,6 +685,8 @@ async fn a_show_ends_where_its_folder_or_another_nfo_does() {
     lib.write("Archive/Broken/tvshow.nfo", "not a show");
     lib.video("Archive/Broken/Broken S01E02.mp4");
     lib.write("Archive/Twins/tvshow.nfo", show("One"));
+    // On a case-insensitive volume the second write replaces the first.
+    let distinct = !lib.cfg.path.join("Archive/Twins/TVShow.nfo").exists();
     lib.write("Archive/Twins/TVShow.nfo", show("Two"));
     lib.video("Archive/Twins/Twins S01E03.mp4");
     lib.write("Archive/Nested/tvshow.nfo", show("Nested"));
@@ -738,7 +740,11 @@ async fn a_show_ends_where_its_folder_or_another_nfo_does() {
             ("Archive/Reels/Archive S01E01.mp4", "series", "Archive"),
             ("Archive/Reels/Interview.mp4", "movie", ""),
             ("Archive/Shorts/Archive S01E05.mp4", "series", "Archive"),
-            ("Archive/Twins/Twins S01E03.mp4", "series", ""),
+            (
+                "Archive/Twins/Twins S01E03.mp4",
+                "series",
+                if distinct { "" } else { "Two" }
+            ),
             ("Drama/Drama S01E01.mp4", "series", ""),
             ("Film (2020).mp4", "movie", ""),
             ("Loose/Pilot.mp4", "series", ""),
