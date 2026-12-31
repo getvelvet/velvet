@@ -221,6 +221,9 @@ class ArtworkLoader(
     private val queued = ConcurrentHashMap<String, Ticket>()
     private val activeCalls = ConcurrentHashMap<Ticket, Call>()
 
+    /** Claimed keys [sink] has been handed; a ticket that is cancelled or fails leaves them claimed. */
+    private val delivered: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     /** Tickets a worker has taken on and not finished. */
     private val loading: MutableSet<Ticket> = ConcurrentHashMap.newKeySet()
 
@@ -289,6 +292,7 @@ class ArtworkLoader(
         }
         queued.clear()
         claimed.clear()
+        delivered.clear()
         prefetchedBytes.set(0)
     }
 
@@ -310,6 +314,7 @@ class ArtworkLoader(
 
     /** The engine never received this one, so it may be asked for again. */
     fun forget(key: String) {
+        delivered.remove(key)
         claimed.remove(key)
     }
 
@@ -382,8 +387,7 @@ class ArtworkLoader(
                 ticket.cancelled = true
                 queued.remove(ticket.request.key, ticket)
             }
-            val wanted = queued.keys + loading.filterNot { it.cancelled }.map { it.request.key }
-            for (ticket in doomed) if (ticket.request.key !in wanted) claimed.remove(ticket.request.key)
+            for (ticket in doomed) releaseClaim(ticket.request.key, ticket)
         }
         cancelActiveCalls { it.cancelled }
     }
@@ -427,7 +431,21 @@ class ArtworkLoader(
 
     /** A cancelled or outdated ticket no longer owns its claim; a newer one may. */
     private fun unclaim(ticket: Ticket) {
-        if (!ticket.cancelled && ticket.generation == generation) claimed.remove(ticket.request.key)
+        synchronized(delivery) {
+            if (!ticket.cancelled && ticket.generation == generation) releaseClaim(ticket.request.key, ticket)
+        }
+    }
+
+    /**
+     * Gives up [ticket]'s claim on [key], unless the art was delivered or another live ticket
+     * still wants it. Hold [delivery].
+     */
+    private fun releaseClaim(key: String, ticket: Ticket) {
+        if (key in delivered || queued.containsKey(key)) return
+        val owned = loading.any {
+            it !== ticket && !it.cancelled && it.generation == generation && it.request.key == key
+        }
+        if (!owned) claimed.remove(key)
     }
 
     private fun load(ticket: Ticket) {
@@ -506,7 +524,9 @@ class ArtworkLoader(
                     }
                     prefetchedBytes.addAndGet(budgetBytes)
                 }
+                delivered.add(key) // first, so a sink that drops it can [forget] it
                 sink(key, art, ticket.priority)
+                loading.remove(ticket)
             }
         } catch (e: ResponseTooLargeException) {
             failures.block(key) // it will not get smaller

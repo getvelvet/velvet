@@ -364,6 +364,36 @@ class MemoryTrimTest {
         }
     }
 
+    @Test
+    fun aTrimLeavesADeliveredKeyClaimedWhenAnOlderPrefetchIsCancelled() {
+        val prefetching = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val decodes = AtomicInteger()
+        val decode = {
+            // Only the first decode, the prefetch, is slow.
+            if (decodes.incrementAndGet() == 1) {
+                prefetching.countDown()
+                finish.await(10, TimeUnit.SECONDS)
+            }
+            DecodedArt(1, 1, ByteArray(4))
+        }
+        withLoader(decode) { loader, delivered ->
+            loader.prefetch(plan("shared"))
+            assertTrue(prefetching.await(10, TimeUnit.SECONDS))
+            loader.request(plan("shared").single())
+            await("the demanded delivery") { delivered.size == 1 }
+
+            loader.trim(keepDemanded = true)
+            finish.countDown()
+            await("an idle loader") { loader.isIdle }
+
+            loader.prefetch(plan("shared"))
+            await("an idle loader") { loader.isIdle }
+            assertEquals("the prefetch and the demand, no third", 2, fetches("shared"))
+            assertEquals(1, delivered.size)
+        }
+    }
+
     private fun engineView() = VelvetEngineView(
         RuntimeEnvironment.getApplication(),
         object : VelvetEngineView.Listener {
@@ -387,10 +417,62 @@ class MemoryTrimTest {
         assertEquals(2, released)
     }
 
-    /** The context release itself needs a real GPU; this pins what it must leave behind. */
+    /** A view whose pause cycles are recorded as the preserve flag each one ran under. */
+    private fun recordingView(): Pair<VelvetEngineView, List<Boolean>> {
+        val view = engineView()
+        val bounces = mutableListOf<Boolean>()
+        view.contextBouncer = { bounces += view.preserveEGLContextOnPause }
+        return view to bounces
+    }
+
+    @Test
+    fun repeatedReleasesDropTheContextOnce() {
+        val (view, bounces) = recordingView()
+        view.releaseGpu()
+        assertEquals("never pause a GL thread that was not paused", emptyList<Boolean>(), bounces)
+
+        view.onPause()
+        repeat(3) { view.releaseGpu() }
+
+        assertEquals("once, with preserving off", listOf(false), bounces)
+        assertTrue(view.preserveEGLContextOnPause)
+    }
+
+    @Test
+    fun aReleaseWaitsForTheSurfaceToGo() {
+        val (view, bounces) = recordingView()
+        view.onPause()
+        view.surfaceCreated(view.holder)
+
+        view.releaseGpu()
+        view.releaseGpu()
+        assertEquals(emptyList<Boolean>(), bounces)
+
+        view.surfaceDestroyed(view.holder)
+        assertEquals(listOf(false), bounces)
+    }
+
+    @Test
+    fun resumingCancelsADeferredRelease() {
+        val (view, bounces) = recordingView()
+        view.onPause()
+        view.surfaceCreated(view.holder)
+        view.releaseGpu()
+
+        view.onResume()
+        view.onPause()
+        view.surfaceDestroyed(view.holder)
+        assertEquals(emptyList<Boolean>(), bounces)
+
+        view.releaseGpu() // a later trim still releases
+        assertEquals(listOf(false), bounces)
+    }
+
+    /** The release itself needs a real GPU; this runs the real pause cycle to completion. */
     @Test
     fun releasingTheGpuKeepsLaterStopsPreservingTheContext() {
         val view = engineView()
+        view.onPause()
         view.releaseGpu()
         assertTrue(view.preserveEGLContextOnPause)
     }

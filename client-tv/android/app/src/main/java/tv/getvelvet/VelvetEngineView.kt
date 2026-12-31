@@ -238,6 +238,12 @@ class VelvetEngineView(
     private var renderedPlaying = false
     @Volatile private var homeRevision = 0L
     @Volatile private var destroyed = false
+
+    // Where the GL lifecycle stands, for [releaseGpu]. Main thread only.
+    private var glPaused = false
+    private var gpuReleased = false
+    private var pendingGpuRelease = false
+
     @Volatile private var failed = false
     @Volatile private var transparentIdle = false
     @Volatile internal var surfaceHidden = false
@@ -258,6 +264,12 @@ class VelvetEngineView(
         } else {
             false
         }
+    }
+
+    /** The pause cycle [releaseGpu] runs; unit tests observe it. */
+    internal var contextBouncer: () -> Unit = {
+        super@VelvetEngineView.onResume()
+        super@VelvetEngineView.onPause()
     }
 
     /** Overridable JNI hooks for unit tests covering initialization and frame ordering. */
@@ -423,6 +435,10 @@ class VelvetEngineView(
         surfaceAvailable = false
         resetSurfaceHideState()
         super.surfaceDestroyed(holder)
+        if (pendingGpuRelease) {
+            pendingGpuRelease = false
+            releaseGpu()
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -435,9 +451,13 @@ class VelvetEngineView(
         main.removeCallbacks(lowRateTick)
         ensureSurfaceVisible()
         super.onPause()
+        glPaused = true
     }
 
     override fun onResume() {
+        pendingGpuRelease = false
+        glPaused = false
+        gpuReleased = false
         super.onResume()
         scheduleRender()
     }
@@ -679,16 +699,26 @@ class VelvetEngineView(
 
     /**
      * [preserveEGLContextOnPause] keeps the textures across a stop, and the GL thread reads it only
-     * as it pauses, so this resumes and pauses again with it off. There is no surface while stopped,
-     * so nothing draws in between. The next resume creates a context and takes the lost-context
-     * path: [onSurfaceCreated], `nativeInit`, [Listener.onEngineRecreated].
+     * as it pauses, so this resumes and pauses again with it off. The next resume creates a context
+     * and takes the lost-context path: [onSurfaceCreated], `nativeInit`,
+     * [Listener.onEngineRecreated].
+     *
+     * A stopped view can still have its surface (API 25 destroys it later, or keeps it), and a
+     * resumed GL thread would draw on it, so the release waits for [surfaceDestroyed].
      */
     override fun releaseGpu() {
-        if (destroyed) return
-        preserveEGLContextOnPause = false
-        super.onResume()
-        super.onPause()
-        preserveEGLContextOnPause = true
+        if (destroyed || !glPaused || gpuReleased) return
+        if (surfaceAvailable) {
+            pendingGpuRelease = true
+            return
+        }
+        try {
+            preserveEGLContextOnPause = false
+            contextBouncer()
+            gpuReleased = true
+        } finally {
+            preserveEGLContextOnPause = true
+        }
     }
 
     /** Releases the engine on its own thread. Call before the view goes away. */
