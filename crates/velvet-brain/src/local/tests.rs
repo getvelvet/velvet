@@ -165,11 +165,13 @@ fn pread_probes_real_container_structure_outside_the_head_and_tail() {
         let path = dir.path().join(name);
         fs::write(&path, &bytes).unwrap();
         let file = fs::File::open(path).unwrap();
-        let report = probe::probe(bytes.len() as u64, None, CuesState::Unknown, |at, len| {
+        let attempt = probe::probe(bytes.len() as u64, None, CuesState::Unknown, |at, len| {
             probe::read_at(&file, at, len)
         })
         .unwrap()
         .unwrap();
+        assert!(attempt.parsed);
+        let report = attempt.report;
         assert_eq!(report.facts.container, container);
         assert_eq!(report.facts.cues, cues);
         let hash_window = 64 * 1024;
@@ -577,6 +579,35 @@ async fn empty_sentinel_remount_checks_the_head_then_requires_the_saved_movie_ha
     let recovered = lookup().await.unwrap();
     assert_eq!(recovered.uid, file.uid);
     assert_eq!(recovered.os_hash, Some(hash));
+
+    // Move the same inode onto a replacement root after a middle edit.
+    // Both hash windows still match, but the old playback facts are stale.
+    let prior = dir.path().join("prior");
+    fs::rename(&cfg.path, &prior).unwrap();
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    let movie = cfg.path.join("Film.mkv");
+    fs::rename(prior.join("Film.mkv"), &movie).unwrap();
+    bytes[128 * 1024] ^= 1;
+    fs::write(&movie, &bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&movie)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    let edited = lookup().await.unwrap();
+    assert_eq!(edited.revision.ino, recovered.revision.ino);
+    assert_eq!(edited.os_hash, None);
+    let key = (edited.uid, 0);
+    let rows = brain
+        .db
+        .release_facts(std::slice::from_ref(&key))
+        .await
+        .unwrap();
+    assert_eq!(rows[&key].os_file_hash, None);
+    assert_eq!(rows[&key].has_cues, CuesState::Unknown.as_db());
 }
 
 #[tokio::test]

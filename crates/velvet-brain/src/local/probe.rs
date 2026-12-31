@@ -71,6 +71,13 @@ pub(super) fn index(
     )))
 }
 
+/// A recognized container can yield a valid movie hash even when the
+/// parser rejects its metadata. Only parsed reports can inform Watch Here.
+pub(super) struct Attempt {
+    pub report: ProbeReport,
+    pub parsed: bool,
+}
+
 /// Playback can follow sparse metadata and Cues. A known movie hash never
 /// requires fetching the tail again.
 pub(super) fn probe(
@@ -78,7 +85,7 @@ pub(super) fn probe(
     known_hash: Option<String>,
     known_cues: CuesState,
     mut read: impl FnMut(u64, usize) -> io::Result<Vec<u8>>,
-) -> io::Result<Option<ProbeReport>> {
+) -> io::Result<Option<Attempt>> {
     let started = Instant::now();
     let head = read(0, HEAD_WINDOW as usize)?;
     let container = sniff(&head);
@@ -97,7 +104,7 @@ pub(super) fn probe(
         hash
     };
     sparse.insert(0, head);
-    let mut facts = loop {
+    let facts = loop {
         let (step, partial) = match container {
             Container::Mkv => (
                 mkv::probe_step(&sparse, None).0,
@@ -107,16 +114,11 @@ pub(super) fn probe(
                 mp4::parse_mp4(&sparse),
                 mp4::parse_mp4_partial as fn(_) -> _,
             ),
-            _ => {
-                break ContainerFacts {
-                    container,
-                    ..ContainerFacts::default()
-                };
-            }
+            _ => break Some(ContainerFacts::default()),
         };
         let needs = match step {
-            Step::Done(facts) => break facts,
-            Step::Fail(_) => return Ok(None),
+            Step::Done(facts) => break Some(facts),
+            Step::Fail(_) => break None,
             Step::Need { offset, len } => vec![(offset, len)],
             Step::NeedMany(needs) => needs,
         };
@@ -131,14 +133,14 @@ pub(super) fn probe(
             progress = true;
         }
         if !progress {
-            let Some(facts) = partial(&sparse) else {
-                return Ok(None);
-            };
-            break facts;
+            break partial(&sparse);
         }
     };
+    let parsed = facts.is_some();
+    let mut facts = facts.unwrap_or_default();
+    facts.container = container;
     if container == Container::Mkv {
-        if facts.cues == CuesState::Unknown {
+        if parsed && facts.cues == CuesState::Unknown {
             facts.cues = match known_cues {
                 CuesState::Unknown => mkv::scan_local_cues(&sparse, size, |at, len| {
                     windows += 1;
@@ -151,11 +153,14 @@ pub(super) fn probe(
         facts.cues = CuesState::Absent;
     }
     facts.size_bytes = Some(size);
-    Ok(Some(ProbeReport {
-        facts,
-        os_file_hash,
-        windows,
-        elapsed: started.elapsed(),
+    Ok(Some(Attempt {
+        parsed,
+        report: ProbeReport {
+            facts,
+            os_file_hash,
+            windows,
+            elapsed: started.elapsed(),
+        },
     }))
 }
 

@@ -1464,12 +1464,14 @@ pub async fn prepare_scoped_scan(
             // (metadata between the two hash windows may have changed).
             let verified = old.filter(|f| {
                 let renamed = f.library_id != cfg.id || f.rel_path != seen.path;
-                let edited = scan.stable_inodes
-                    && identity(f.revision) == identity(seen.revision)
+                // Even a synthetic inode match can signal an edit. A false
+                // positive only costs a fresh probe at playback.
+                let edited = identity(f.revision) == identity(seen.revision)
                     && f.revision.mtime_ns != seen.revision.mtime_ns;
-                f.os_hash.is_some()
+                !edited
+                    && f.os_hash.is_some()
                     && same_hash(f, seen)
-                    && (seen.report.is_none() || scan.remounted || (renamed && !edited))
+                    && (seen.report.is_none() || scan.remounted || renamed)
             });
             let mut file = LocalFile {
                 certification: parsed.certification.clone(),

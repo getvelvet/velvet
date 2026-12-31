@@ -49,7 +49,7 @@ pub(crate) struct LocalSource {
 #[derive(Default)]
 pub(super) struct PlaybackProbe {
     background: OnceCell<()>,
-    report: OnceCell<ProbeReport>,
+    attempt: OnceCell<probe::Attempt>,
     cues: OnceCell<Option<Arc<CueIndex>>>,
 }
 
@@ -97,11 +97,15 @@ impl LocalSource {
         state: &BrainState,
     ) -> Option<(ProbeReport, Option<Arc<CueIndex>>)> {
         let flight = self.flight(state);
-        let report = flight
-            .report
+        let attempt = flight
+            .attempt
             .get_or_try_init(|| async { self.probe_once(state, None).await.ok_or(()) })
             .await
             .ok()?;
+        if !attempt.parsed {
+            return None;
+        }
+        let report = &attempt.report;
         let cues = if report.facts.container == crate::preflight::model::Container::Mkv
             && report.facts.cues == CuesState::Present
         {
@@ -118,7 +122,7 @@ impl LocalSource {
 
     pub(super) async fn background_probe(self: &Arc<Self>, state: &BrainState) {
         let flight = self.flight(state);
-        // Queue once per revision, outside the report cell so a foreground
+        // Queue once per revision, outside the attempt cell so a foreground
         // request never waits for the background slot on another file.
         flight
             .background
@@ -133,7 +137,7 @@ impl LocalSource {
                     return;
                 };
                 let _ = flight
-                    .report
+                    .attempt
                     .get_or_try_init(|| async {
                         self.probe_once(state, Some(slot)).await.ok_or(())
                     })
@@ -146,7 +150,7 @@ impl LocalSource {
         self: &Arc<Self>,
         state: &BrainState,
         slot: Option<OwnedSemaphorePermit>,
-    ) -> Option<ProbeReport> {
+    ) -> Option<probe::Attempt> {
         let current = state.db.local_probe_status(&self.file).await.ok()??;
         let cues = current
             .has_cues
@@ -165,10 +169,10 @@ impl LocalSource {
         let needs_hash = current.os_hash.is_none();
         let hash = current.os_hash;
         let source = self.clone();
-        let report = tokio::task::spawn_blocking(move || {
+        let attempt = tokio::task::spawn_blocking(move || {
             let read = || {
                 let file = source.open().ok()?;
-                let report = probe::probe(
+                let attempt = probe::probe(
                     source.file.revision.size_bytes as u64,
                     hash,
                     cues,
@@ -180,7 +184,7 @@ impl LocalSource {
                     },
                 )
                 .ok()??;
-                (fs_safe::stat(&file).ok()?.revision() == source.file.revision).then_some(report)
+                (fs_safe::stat(&file).ok()?.revision() == source.file.revision).then_some(attempt)
             };
             if let Some(_slot) = slot {
                 crate::process::background_io(read)
@@ -194,7 +198,7 @@ impl LocalSource {
             return None;
         }
         if !complete {
-            let mut facts = facts_row(&self.file.uid, 0, &report);
+            let mut facts = facts_row(&self.file.uid, 0, &attempt.report);
             facts.evidence |= EVIDENCE_LOCAL_EXTENDED;
             // Serialize only publication with scan commit, never file I/O.
             let mut gate = state.local.publish_gate.lock().await;
@@ -208,7 +212,7 @@ impl LocalSource {
                 tracing::warn!(%error, "could not persist local playback facts");
             }
         }
-        Some(report)
+        Some(attempt)
     }
 
     pub async fn read_range(self: &Arc<Self>, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -1102,7 +1106,7 @@ async fn direct_ranges_probe_a_truncated_mkv_only_once() {
 
     let first = source.flight(&brain);
     source.background_probe(&brain).await;
-    let report = first.report.get().unwrap();
+    let report = &first.attempt.get().unwrap().report;
     assert_eq!(report.facts.cues, CuesState::Unknown);
     assert!(report.os_file_hash.is_some());
     drop(first);
@@ -1112,7 +1116,55 @@ async fn direct_ranges_probe_a_truncated_mkv_only_once() {
     let next = source.flight(&brain);
     source.background_probe(&brain).await;
     assert!(next.background.initialized());
-    assert!(!next.report.initialized());
+    assert!(!next.attempt.initialized());
     let status = brain.db.local_probe_status(&file).await.unwrap().unwrap();
     assert_ne!(status.evidence.unwrap() & EVIDENCE_LOCAL_EXTENDED, 0);
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn direct_ranges_remember_a_rejected_mp4_but_retry_io_errors() {
+    use super::tests::{config, state};
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    let mut bytes = crate::preflight::mp4::local_fixture();
+    let moov = bytes.windows(4).position(|w| w == b"moov").unwrap();
+    bytes.truncate(moov + 2); // header is visible only after the head probe
+    let path = cfg.path.join("Film.mp4");
+    fs::write(&path, &bytes).unwrap();
+    let brain = state(&dir, cfg, false).await;
+    let file = brain.db.local_inventory().await.unwrap().pop().unwrap();
+    let source = brain
+        .local_source(None, Some(&file.uid))
+        .await
+        .unwrap()
+        .unwrap();
+    let status = async || brain.db.local_probe_status(&file).await.unwrap().unwrap();
+
+    let away = dir.path().join("away");
+    fs::rename(&path, &away).unwrap();
+    source.background_probe(&brain).await;
+    assert!(status().await.os_hash.is_none());
+    fs::rename(away, path).unwrap();
+
+    let first = source.flight(&brain);
+    source.background_probe(&brain).await;
+    assert!(!first.attempt.get().unwrap().parsed);
+    assert!(source.probe_for_watch(&brain).await.is_none());
+    let saved = status().await;
+    assert_eq!(saved.container.as_deref(), Some("mp4"));
+    assert_eq!(saved.evidence, Some(EVIDENCE_LOCAL_EXTENDED));
+    assert_eq!(
+        saved.os_hash,
+        crate::preflight::oshash::opensubtitles_hash(&bytes, &bytes, bytes.len() as u64)
+    );
+    drop(first);
+
+    let next = source.flight(&brain);
+    source.background_probe(&brain).await;
+    assert!(!next.attempt.initialized());
 }
