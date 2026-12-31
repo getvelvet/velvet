@@ -6,6 +6,7 @@
 //! nothing here ever becomes a fetchable artwork source.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +15,7 @@ use futures::StreamExt;
 use velvet_artwork::{ArtworkVariant, BACKDROP_FRAMING_VERSION, MAX_ARTWORK_BYTES};
 use velvet_db::local::{FileRevision, LocalArt};
 
-use super::{LocalLibraryConfig, fs_safe};
+use super::{LocalLibraryConfig, fadvise, fs_safe};
 use crate::{BrainState, artwork_rel_key_from_path, brain_artwork_path};
 
 const SALT_KEY: &str = "artwork:local-salt";
@@ -162,6 +163,14 @@ struct Job {
     hash: String,
 }
 
+/// The whole image, without leaving it in the page cache: a scan reads every
+/// new image of a library, and afterwards only the framed copy is served.
+pub(crate) fn read_image(file: &File, revision: FileRevision) -> std::io::Result<Vec<u8>> {
+    let bytes = fs_safe::read_exact_at(file, 0, revision.size_bytes as usize);
+    fadvise::drop_scanned(file, revision);
+    bytes
+}
+
 fn blob_name(variant: ArtworkVariant, hash: &str) -> String {
     format!("{}/{hash}", variant.as_str())
 }
@@ -179,11 +188,11 @@ fn store(data_dir: &Path, library: &ArtRoot, job: &Job) -> Outcome {
     let read = || -> std::io::Result<Vec<u8>> {
         let root = fs_safe::verify_root(&library.cfg, library.root, library.sentinel.as_deref())?;
         let file = fs_safe::open_regular_anchored(&root, Path::new(&job.file.rel_path))?;
-        let size = fs_safe::stat(&file)?.revision().size_bytes;
-        if !(1..=MAX_ARTWORK_BYTES as i64).contains(&size) {
+        let revision = fs_safe::stat(&file)?.revision();
+        if !(1..=MAX_ARTWORK_BYTES as i64).contains(&revision.size_bytes) {
             return Err(std::io::Error::other("image changed since the scan"));
         }
-        fs_safe::read_exact_at(&file, 0, size as usize)
+        read_image(&file, revision)
     };
     match read() {
         Ok(bytes) if velvet_artwork::sha256_hex(&bytes) == job.file.sha256 => {

@@ -121,6 +121,14 @@ impl NfoPrecedence {
         }
     }
 
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fallback" => Some(Self::Fallback),
+            "prefer-nfo" | "prefer_nfo" => Some(Self::PreferNfo),
+            _ => None,
+        }
+    }
+
     pub fn is_default(&self) -> bool {
         *self == Self::Fallback
     }

@@ -17,7 +17,7 @@ use crate::local::config_edit::{
     validate_library_id, validate_library_name, validate_library_path_raw, validate_sentinel_raw,
 };
 use crate::local::preflight::{LocalLibraryDiagnostic, TestCandidate, current_os, test_candidate};
-use crate::local::{LocalLibraryConfig, LocalLibraryKind};
+use crate::local::{LocalLibraryConfig, LocalLibraryKind, NfoPrecedence};
 
 #[derive(Debug, Clone)]
 pub enum LibraryAction {
@@ -36,6 +36,7 @@ pub enum LibraryAction {
         enabled: bool,
         removable: bool,
         sentinel: Option<String>,
+        nfo_precedence: NfoPrecedence,
     },
     Update {
         id: String,
@@ -45,6 +46,7 @@ pub enum LibraryAction {
         enabled: Option<bool>,
         removable: Option<bool>,
         sentinel: Option<Option<String>>,
+        nfo_precedence: Option<NfoPrecedence>,
     },
     Remove {
         id: String,
@@ -81,6 +83,7 @@ pub(super) async fn run(
             enabled,
             removable,
             sentinel,
+            nfo_precedence,
         } => {
             add(
                 &client,
@@ -94,6 +97,7 @@ pub(super) async fn run(
                 enabled,
                 removable,
                 sentinel,
+                nfo_precedence,
             )
             .await
         }
@@ -105,6 +109,7 @@ pub(super) async fn run(
             enabled,
             removable,
             sentinel,
+            nfo_precedence,
         } => {
             update(
                 &client,
@@ -118,6 +123,7 @@ pub(super) async fn run(
                 enabled,
                 removable,
                 sentinel,
+                nfo_precedence,
             )
             .await
         }
@@ -166,6 +172,7 @@ async fn list(
                 "enabled": l.enabled,
                 "removable": l.removable,
                 "sentinel": l.sentinel,
+                "nfo_precedence": l.nfo_precedence.as_str(),
                 "status": if l.enabled { "offline" } else { "disabled" },
             })
         })
@@ -255,8 +262,9 @@ async fn add(
     enabled: bool,
     removable: bool,
     sentinel: Option<String>,
+    nfo_precedence: NfoPrecedence,
 ) -> Result<Output> {
-    let body = json!({
+    let mut body = json!({
         "id": id,
         "name": name,
         "path": path,
@@ -265,6 +273,10 @@ async fn add(
         "removable": removable,
         "sentinel": sentinel,
     });
+    // Older Brains refuse unknown keys, so the default is not sent.
+    if !nfo_precedence.is_default() {
+        body["nfo_precedence"] = json!(nfo_precedence);
+    }
     if let Some(resp) = try_send(
         client
             .request(Method::POST, "/api/v1/setup/local-libraries")
@@ -305,13 +317,13 @@ async fn add(
         enabled,
         removable,
         sentinel,
-        nfo_precedence: Default::default(),
+        nfo_precedence,
     };
     let snap = apply_offline_edit(&target, &protected, TomlOp::Add(entry))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let created = snap.affected.context("missing created library")?;
     let payload = json!({
-        "library": created,
+        "library": library_json(&created)?,
         "config_path": target,
         "reloaded": false,
     });
@@ -334,6 +346,7 @@ async fn update(
     enabled: Option<bool>,
     removable: Option<bool>,
     sentinel: Option<Option<String>>,
+    nfo_precedence: Option<NfoPrecedence>,
 ) -> Result<Output> {
     let id = validate_existing_library_id(&id)
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -356,6 +369,9 @@ async fn update(
     }
     if let Some(v) = &sentinel {
         body.insert("sentinel".into(), json!(v));
+    }
+    if let Some(v) = nfo_precedence {
+        body.insert("nfo_precedence".into(), json!(v));
     }
     if body.is_empty() {
         bail!("library update requires at least one change flag");
@@ -397,7 +413,7 @@ async fn update(
                 Some(validate_sentinel_raw(Some(raw)).map_err(|e| anyhow::anyhow!("{e}"))?)
             }
         },
-        nfo_precedence: None,
+        nfo_precedence,
     };
     let target = config::client_config_path(cli)?;
     let protected = cfg.protected_paths(target.parent())?;
@@ -412,7 +428,7 @@ async fn update(
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let updated = snap.affected.context("missing updated library")?;
     let payload = json!({
-        "library": updated,
+        "library": library_json(&updated)?,
         "config_path": target,
         "reloaded": false,
     });
@@ -505,6 +521,14 @@ async fn rescan(client: &BrainClient, id: Option<String>) -> Result<Output> {
     Ok(Output::new(out)?.human(human))
 }
 
+/// A library as the setup API shows it. `velvet.toml` leaves out the default
+/// `nfo_precedence`; output always names it.
+fn library_json(library: &LocalLibraryConfig) -> Result<Value> {
+    let mut value = serde_json::to_value(library)?;
+    value["nfo_precedence"] = json!(library.nfo_precedence);
+    Ok(value)
+}
+
 fn format_library_list(body: &Value) -> String {
     let Some(list) = body["libraries"].as_array() else {
         return "No local libraries configured.".into();
@@ -520,8 +544,13 @@ fn format_library_list(body: &Value) -> String {
         let status = item["status"].as_str().unwrap_or("?");
         let path = item["path"].as_str().unwrap_or("");
         let count = item["counts"]["indexed_files"].as_i64().unwrap_or(0);
+        // Absent when an older Brain answers.
+        let nfo = item["nfo_precedence"]
+            .as_str()
+            .map(|value| format!("  [nfo: {value}]"))
+            .unwrap_or_default();
         lines.push(format!(
-            "{id}  [{kind}]  {status}  ({count} files)  {name} -> {path}"
+            "{id}  [{kind}]{nfo}  {status}  ({count} files)  {name} -> {path}"
         ));
         if let Some(issue) = item["diagnostic"]["issue"].as_object() {
             let code = issue.get("code").and_then(Value::as_str).unwrap_or("issue");
