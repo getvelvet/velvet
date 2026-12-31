@@ -155,6 +155,7 @@ internal class DeferredCuesSeekMap(
     initialIndex: MkvSeekIndex? = null,
     private val resumePoint: SeekPoint? = null,
     private val resumeTargetUs: Long = 0L,
+    private val onSeekWithoutIndex: (() -> Unit)? = null,
 ) : SeekMap {
     @Volatile
     private var resolved: SeekMap? = initialIndex?.toSeekMap(initialDurationUs)
@@ -187,9 +188,8 @@ internal class DeferredCuesSeekMap(
 
     override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
         resolved?.let { return it.getSeekPoints(timeUs) }
-        // Both the requested time and Media3's PREVIOUS_SYNC adjustment use the launch
-        // keyframe. Other seeks still wait for the full index, which supersedes this hint.
-        if (resumePoint != null && (timeUs == resumeTargetUs || timeUs == resumePoint.timeUs)) {
+        // Media3 may clamp the launch time or adjust it to PREVIOUS_SYNC.
+        if (resumePoint != null && timeUs in resumePoint.timeUs..resumeTargetUs) {
             return SeekMap.SeekPoints(resumePoint)
         }
         if (timeUs <= 0L) {
@@ -197,8 +197,12 @@ internal class DeferredCuesSeekMap(
         }
         // Early scrub before background Cues finish: wait briefly for the real keyframe table so
         // the seek lands on a real Cluster boundary instead of falling back to Cluster 1.
-        runCatching { latch.await(EARLY_SCRUB_WAIT_MS, TimeUnit.MILLISECONDS) }
+        if (latch.count > 0L) {
+            onSeekWithoutIndex?.invoke()
+            runCatching { latch.await(EARLY_SCRUB_WAIT_MS, TimeUnit.MILLISECONDS) }
+        }
         resolved?.let { return it.getSeekPoints(timeUs) }
+        if (resumePoint != null && timeUs >= resumePoint.timeUs) return SeekMap.SeekPoints(resumePoint)
         return SeekMap.SeekPoints(SeekPoint(0L, firstClusterOffset.coerceAtLeast(0L)))
     }
 
@@ -326,11 +330,9 @@ internal object MkvEbmlParser {
         val id = c.readId() ?: return null
         if (id != ID_CUES) return null
         val cuesSize = c.readSize() ?: return null
-        val end = if (cuesSize >= 0L) {
-            minOf(cuesBytes.size.toLong(), c.pos.toLong() + cuesSize).toInt()
-        } else {
-            cuesBytes.size
-        }
+        // A valid prefix is not a complete seek index. Never cache it as one.
+        if (cuesSize < 0L || cuesSize > c.remaining()) return null
+        val end = c.pos + cuesSize.toInt()
 
         val times = LongArrayList(2048)
         val offs = LongArrayList(2048)
@@ -338,12 +340,10 @@ internal object MkvEbmlParser {
 
         val inner = Cursor(cuesBytes, c.pos, end)
         while (inner.remaining() > 0) {
-            val pid = inner.readId() ?: break
-            val psize = inner.readSize() ?: break
-            if (psize < 0L) break
-            val pEnd = (inner.pos.toLong() + psize)
-            if (pEnd > end.toLong()) break // truncated final CuePoint in window; keep parsed prefix
-            val pEndInt = pEnd.toInt()
+            val pid = inner.readId() ?: return null
+            val psize = inner.readSize() ?: return null
+            if (psize < 0L || psize > inner.remaining()) return null
+            val pEndInt = inner.pos + psize.toInt()
             if (pid == ID_CUE_POINT) {
                 parseCuePoint(
                     bytes = cuesBytes,

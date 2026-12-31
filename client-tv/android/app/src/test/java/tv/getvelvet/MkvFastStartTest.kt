@@ -7,13 +7,13 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Timeline
 import androidx.media3.datasource.DataSpec
-import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import androidx.media3.exoplayer.source.TrackGroupArray
+import androidx.media3.extractor.SeekPoint
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -24,6 +24,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -176,6 +177,33 @@ class MkvFastStartTest {
         assertNotNull(reloaded!!.seekIndex)
         assertArrayEquals(idx.timesUs, reloaded.seekIndex!!.timesUs)
         assertArrayEquals(idx.offsets, reloaded.seekIndex!!.offsets)
+    }
+
+    @Test
+    fun incompleteCuesNeverBecomeASeekIndex() {
+        val (head, cues, offset) = buildSyntheticMkvHeadAndCues()
+        val info = checkNotNull(MkvEbmlParser.parseHead(head, offset + cues.size))
+        for (size in cues.indices) {
+            val index = MkvEbmlParser.parseCues(cues.copyOf(size), info.segmentDataOffset, info.timecodeScaleNs,
+                info.videoTrackNumber, info.firstClusterOffset, info.durationUs)
+            assertNull("Accepted a truncated Cues element at $size bytes", index)
+        }
+        val session = MkvIgnitionController.ArmedSession("movie.mkv", "hash:0", true, false, true, null)
+        session.knownTotalLength = offset + cues.size
+        session.recordHead(head)
+        session.recordCues(offset, cues.copyOf(cues.size - 1))
+        assertNull(session.buildSaveableCapsule())
+        session.recordCues(offset, cues)
+        assertEquals(3, session.buildSaveableCapsule()?.seekIndex?.size)
+    }
+
+    @Test
+    fun failedHydrationFallsBackToNearestKnownPrecedingCluster() {
+        val launch = SeekPoint(10_000_000L, 1_000_000L)
+        val map = DeferredCuesSeekMap(60_000_000L, 4096L, resumePoint = launch, resumeTargetUs = 11_000_000L)
+        map.markUnavailable()
+        assertEquals(launch, map.getSeekPoints(25_000_000L).first)
+        assertEquals(4096L, map.getSeekPoints(9_000_000L).first.position)
     }
 
     @Test
@@ -429,7 +457,7 @@ class MkvFastStartTest {
             start()
         }
         val client = OkHttpClient.Builder().build()
-        val upstreamFactory = OkHttpDataSource.Factory(client)
+        val upstreamFactory = MkvIgnitionController.HttpSources(client)
         val cacheDir = tempFolder.newFolder("faststart")
 
         try {

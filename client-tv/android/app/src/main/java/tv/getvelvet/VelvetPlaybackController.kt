@@ -35,7 +35,6 @@ import androidx.media3.common.text.Cue
 import androidx.media3.common.util.Clock
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.HttpDataSource
-import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.DecoderReuseEvaluation
@@ -378,7 +377,7 @@ class VelvetPlaybackController(
     // hop) goes through PlaybackHttp, which checks the destination and every address its name
     // resolves to. Only the brain's exact origin may be local. Lazy so onCreate() never triggers
     // OkHttp/Conscrypt or PackageManager IPC on the cold-boot critical path.
-    private val streamingHttp: OkHttpDataSource.Factory by lazy {
+    private val streamingHttp: MkvIgnitionController.HttpSources by lazy {
         // PlaybackHttp installs its redirect loop before this interceptor. Restore the original
         // request on the response so even a same-origin redirect starts without supplier headers.
         val base = PlaybackHttp.sharedBaseClient.newBuilder().addInterceptor { chain ->
@@ -396,8 +395,10 @@ class VelvetPlaybackController(
                 chain.proceed(request.build()).newBuilder().request(original).build()
             }
         }.build()
-        OkHttpDataSource.Factory(PlaybackHttp.callFactory(brainUrl, base, manualBrain = manualBrain, manualResolver = manualResolver))
-            .setUserAgent(Util.getUserAgent(context, "Velvet"))
+        MkvIgnitionController.HttpSources(
+            PlaybackHttp.callFactory(brainUrl, base, manualBrain = manualBrain, manualResolver = manualResolver),
+            Util.getUserAgent(context, "Velvet"),
+        )
     }
     private val mkvIgnitionDelegate = lazy { MkvIgnitionController(context.cacheDir) }
     private val mkvIgnition: MkvIgnitionController by mkvIgnitionDelegate
