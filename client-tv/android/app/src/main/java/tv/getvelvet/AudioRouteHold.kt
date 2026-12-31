@@ -1,0 +1,242 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package tv.getvelvet
+
+import android.os.Handler
+import android.os.SystemClock
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.exoplayer.audio.AudioOutputProvider
+import androidx.media3.exoplayer.audio.AudioOutputProvider.FormatConfig
+import androidx.media3.exoplayer.audio.AudioOutputProvider.FormatSupport
+import androidx.media3.exoplayer.audio.AudioOutputProvider.OutputConfig
+import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
+import androidx.media3.exoplayer.audio.ForwardingAudioOutputProvider
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Keeps bitstream audio playable while Velvet's own display mode switch drops and renegotiates HDMI.
+ *
+ * AudioFlinger invalidates the `AudioTrack` during the switch. On that write error Media3 replaces the
+ * audio capabilities with PCM only, until the next hotplug event, and reselects tracks. The HDMI events
+ * have often all arrived by then, and TrueHD or DTS-HD, which most TV boxes can't decode, leaves no
+ * `AudioTrack` whose routing callback would refresh them. The audio track is then lost for good.
+ *
+ * During a [hold], every bitstream format that was playable before stays playable. Afterwards the real
+ * route is read again and the track selector is told about any difference.
+ *
+ * Everything but [hold] and [isHeld] is for the playback thread. Changes are reported to
+ * [CompanionTrackSelector], which reselects tracks.
+ */
+internal class RouteHoldingOutputProvider(
+    private val delegate: AudioOutputProvider,
+) : ForwardingAudioOutputProvider(delegate) {
+    private data class FormatKey(val mime: String?, val codecs: String?, val channels: Int, val sampleRate: Int) {
+        constructor(format: Format) :
+            this(format.sampleMimeType, format.codecs, format.channelCount, format.sampleRate)
+    }
+
+    private class Answer(val config: FormatConfig, val support: FormatSupport, val output: OutputConfig?)
+
+    /** What the track selector was last told about each encoded format. */
+    private val answers = HashMap<FormatKey, Answer>()
+
+    /** What the sink was last configured to play as a bitstream, or null for PCM. */
+    private var configured: OutputConfig? = null
+    private var configuredFor: FormatConfig? = null
+    private val listeners = CopyOnWriteArrayList<AudioOutputProvider.Listener>()
+    private val delegateListener = AudioOutputProvider.Listener {
+        if (released || refreshing) return@Listener
+        recheckArmed = true
+        // The end of a hold reads the route anyway.
+        if (!isHeld) reportChanges(gainsOnly = true)
+    }
+    private var lastConfig: FormatConfig? = null
+    private var refreshing = false
+    private var released = false
+
+    /** Whether the next track lost outside a hold may have the route read again; see [onAudioTrackLost]. */
+    private var recheckArmed = true
+
+    /** [SystemClock.elapsedRealtime] when the hold ends, or 0. */
+    private val heldUntilMs = AtomicLong()
+
+    val isHeld: Boolean get() = heldUntilMs.get() != 0L
+
+    /**
+     * Whether what the sink was configured with no longer matches the route, so that the audio renderer
+     * has to start over even if the same track stays selected. Read while listeners are being notified.
+     */
+    var isConfiguredOutputStale = false
+        private set
+
+    /** Called just before a display mode switch, from any thread. Replaces a hold still in place. */
+    fun hold(playback: Handler) {
+        val until = SystemClock.elapsedRealtime() + HOLD_MS
+        heldUntilMs.set(until)
+        playback.postDelayed({ endHold(playback, until) }, HOLD_MS)
+    }
+
+    private fun endHold(playback: Handler, until: Long) {
+        if (released || heldUntilMs.get() != until) return
+        val remainingMs = until - SystemClock.elapsedRealtime()
+        if (remainingMs > 0L) {
+            playback.postDelayed({ endHold(playback, until) }, remainingMs)
+            return
+        }
+        if (!heldUntilMs.compareAndSet(until, 0L)) return
+        refreshRoute()
+        reportChanges(gainsOnly = false)
+    }
+
+    /**
+     * An `AudioTrack` died outside a hold, so Media3 now assumes PCM only. Reads the route again once HDMI
+     * had time to come back. Only once until [onSustainedPlayback] or a route change, as an output that
+     * keeps failing would otherwise interrupt playback every time.
+     */
+    fun onAudioTrackLost(playback: Handler) {
+        if (!recheckArmed) return
+        recheckArmed = false
+        playback.postDelayed(
+            {
+                if (!released && !isHeld) {
+                    refreshRoute()
+                    reportChanges(gainsOnly = true)
+                }
+            },
+            RECHECK_MS,
+        )
+    }
+
+    fun onSustainedPlayback() {
+        recheckArmed = true
+    }
+
+    /**
+     * Makes Media3 query the platform again. It has no call for that, but its receiver does so
+     * whenever the audio attributes change.
+     */
+    private fun refreshRoute() {
+        val config = lastConfig ?: return
+        val other = if (config.audioAttributes == AudioAttributes.DEFAULT) {
+            VelvetPlaybackController.movieAudio
+        } else {
+            AudioAttributes.DEFAULT
+        }
+        refreshing = true
+        try {
+            delegate.getFormatSupport(config.buildUpon().setAudioAttributes(other).build())
+            delegate.getFormatSupport(config)
+        } finally {
+            refreshing = false
+        }
+    }
+
+    /**
+     * Has tracks reselected if the route no longer matches [answers] or [configured]. Losses count only
+     * after a hold: at other times HDMI may just be flapping under a healthy `AudioTrack`, and if it does
+     * die Media3 reselects by itself.
+     */
+    private fun reportChanges(gainsOnly: Boolean) {
+        val answersChanged = answers.values.any { it.differsFromRoute(gainsOnly) }
+        val stale = configuredFor?.let { config ->
+            isChange(config.format, configured?.encoding, routeEncoding(config), gainsOnly)
+        } == true
+        // A hold can begin on another thread while the platform is being queried. Its end reports then.
+        if (isHeld || (!answersChanged && !stale)) return
+        answers.clear()
+        isConfiguredOutputStale = stale
+        try {
+            listeners.forEach { it.onFormatSupportChanged() }
+        } finally {
+            isConfiguredOutputStale = false
+        }
+    }
+
+    private fun Answer.differsFromRoute(gainsOnly: Boolean): Boolean {
+        val playable = delegate.getFormatSupport(config).isPlayable
+        if (playable != support.isPlayable) return playable || !gainsOnly
+        // DTS-HD and E-AC-3 JOC stay playable as their core on lesser outputs, in another encoding.
+        return output != null && isChange(config.format, output.encoding, routeEncoding(config), gainsOnly)
+    }
+
+    /** The encoding [config] would now be sent as, or null if it isn't playable. */
+    private fun routeEncoding(config: FormatConfig): Int? {
+        if (!delegate.getFormatSupport(config).isPlayable) return null
+        return runCatching { delegate.getOutputConfig(config).encoding }.getOrNull()
+    }
+
+    private fun isChange(format: Format, old: Int?, new: Int?, gainsOnly: Boolean): Boolean =
+        old != new && (!gainsOnly || new == MimeTypes.getEncoding(checkNotNull(format.sampleMimeType), format.codecs))
+
+    override fun getFormatSupport(formatConfig: FormatConfig): FormatSupport {
+        lastConfig = formatConfig
+        if (formatConfig.format.sampleMimeType == MimeTypes.AUDIO_RAW) return super.getFormatSupport(formatConfig)
+        val key = FormatKey(formatConfig.format)
+        if (isHeld) answers[key]?.let { if (it.output != null) return it.support }
+        val support = super.getFormatSupport(formatConfig)
+        // Media3 can't build this once the route is gone, so keep it with the answer.
+        val output = if (support.isPlayable) runCatching { super.getOutputConfig(formatConfig) }.getOrNull() else null
+        answers[key] = Answer(formatConfig, support, output)
+        return support
+    }
+
+    /** Called only when the sink is configured. */
+    override fun getOutputConfig(formatConfig: FormatConfig): OutputConfig {
+        val held = if (isHeld) answers[FormatKey(formatConfig.format)]?.output else null
+        val output = held?.buildUpon()
+            ?.setAudioAttributes(formatConfig.audioAttributes)
+            ?.setAudioSessionId(formatConfig.audioSessionId)
+            ?.build()
+            ?: super.getOutputConfig(formatConfig)
+        val isBitstream = formatConfig.format.sampleMimeType != MimeTypes.AUDIO_RAW
+        configured = output.takeIf { isBitstream }
+        configuredFor = formatConfig.takeIf { isBitstream }
+        return output
+    }
+
+    override fun addListener(listener: AudioOutputProvider.Listener) {
+        if (listeners.isEmpty()) super.addListener(delegateListener)
+        listeners += listener
+    }
+
+    override fun removeListener(listener: AudioOutputProvider.Listener) {
+        listeners -= listener
+        if (listeners.isEmpty()) super.removeListener(delegateListener)
+    }
+
+    override fun release() {
+        released = true
+        answers.clear()
+        listeners.clear()
+        super.release()
+    }
+
+    companion object {
+        /** Longest HDMI renegotiation to ride out, the same as for the becoming-noisy broadcast. */
+        const val HOLD_MS = 5_000L
+        const val RECHECK_MS = 2_000L
+
+        private val FormatSupport.isPlayable get() = supportLevel != AudioOutputProvider.FORMAT_UNSUPPORTED
+    }
+}
+
+/**
+ * Media3's buffer sizes, except for DTS-HD of unknown bitrate, which is every DTS-HD MA track in an MKV.
+ *
+ * Media3 multiplies the DTS-HD buffer by four for low-bitrate DTS Express, whose bitrate it always
+ * supplies. Without a bitrate it assumes the 18 Mbps maximum, so DTS-HD MA got four times 250 ms of that:
+ * 2.25 MB, often over 4 s of actual audio. AudioFlinger starts a compressed track only once its buffer is
+ * full, which holds the first frame until that much of the file has loaded. Drop the factor there, so
+ * DTS-HD MA gets 250 ms at its maximum bitrate, like TrueHD.
+ */
+internal object VelvetAudioTrackBufferSizes : DefaultAudioTrackBufferSizeProvider(DefaultAudioTrackBufferSizeProvider.Builder()) {
+    override fun getPassthroughBufferSizeInBytes(encoding: Int, bitrate: Int): Int {
+        val size = super.getPassthroughBufferSizeInBytes(encoding, bitrate)
+        val oversized = encoding == C.ENCODING_DTS_HD && bitrate == Format.NO_VALUE
+        return if (oversized) size / dtshdBufferMultiplicationFactor else size
+    }
+}

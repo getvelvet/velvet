@@ -590,6 +590,120 @@ class MkvIgnitionDataSourceTest {
         }
     }
 
+    /** A DTS track whose first sample lies past the cached head must not cost the pre-opened resume Cluster. */
+    @Test
+    fun capsuleResumeKeepsTheTargetOpenWhileReadingPastTheCachedHead() {
+        val window = MkvIgnitionController.HEAD_WINDOW_BYTES.toInt()
+        val target = 1_800_000
+        val file = syntheticFile(6_500_000)
+        val key = MkvIgnitionController.buildCapsuleKey("0123456789abcdef0123456789abcdef01234567", 0)!!
+        fun capsule(totalLength: Long) = MkvIgnitionCapsule(
+            key, totalLength, file.copyOf(window), cuesOffset = -1L, cuesBytes = ByteArray(0),
+            seekIndex = MkvSeekIndex(longArrayOf(0L, 5_000_000L), longArrayOf(1_000L, target.toLong()), 1_000L, 10_000_000L),
+        )
+        // The second capsule was cached from an earlier revision of the file.
+        for (cachedLength in listOf(file.size.toLong(), file.size + 1L)) {
+            val requests = CopyOnWriteArrayList<RecordedRequest>()
+            val server = rangeServer(file, requests)
+            val url = server.url("/movie.mkv").toString()
+            val cacheDir = tempFolder.newFolder()
+            MkvIgnitionCache(cacheDir.resolve("mkv-capsules")).apply { saveBlocking(capsule(cachedLength)) }.release()
+            val controller = MkvIgnitionController(cacheDir)
+            val ds = controller.wrapFactory(MkvIgnitionController.HttpSources(OkHttpClient())).createDataSource()
+            try {
+                assertEquals(5_000L, controller.armSession(url, key, true, 6_000, enableFastStart = true))
+                ds.open(DataSpec(Uri.parse(url)))
+                assertArrayEquals(file.copyOf(window), readFully(ds, window))
+                if (cachedLength != file.size.toLong()) {
+                    assertThrows(IOException::class.java) { ds.read(ByteArray(1), 0, 1) }
+                    assertTrue(controller.currentSummary(), controller.currentSummary().contains("capsule=invalidated"))
+                    continue
+                }
+                assertArrayEquals(file.copyOfRange(window, 1_100_000), readFully(ds, 1_100_000 - window))
+                ds.close()
+                ds.open(DataSpec.Builder().setUri(url).setPosition(target.toLong()).build())
+                assertArrayEquals(file.copyOfRange(target, target + 128), readFully(ds, 128))
+                assertTrue(controller.currentSummary(), controller.currentSummary().contains("preopen=1"))
+                // Closing the continuation doesn't read out its remainder either.
+                assertTrue(controller.currentSummary(), controller.currentSummary().endsWith("drain_kb=0"))
+                // The pre-open and the first continuation run in parallel.
+                assertEquals(
+                    listOf("bytes=$window-${2 * window - 1}", "bytes=${2 * window}-${3 * window - 1}", "bytes=$target-").sorted(),
+                    requests.map { it.getHeader("Range")!! }.sorted(),
+                )
+            } finally {
+                ds.close()
+                controller.release()
+                server.shutdown()
+            }
+        }
+    }
+
+    /** Media3 cancels the header load by interrupting it, possibly just as it reads past the head window. */
+    @Test
+    fun interruptedHeaderContinuationKeepsTheTargetOpen() {
+        val target = 1_800_000
+        val file = syntheticFile(2_000_000)
+        byteArrayOf(0x1f, 0x43, 0xb6.toByte(), 0x75).copyInto(file, target)
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val server = rangeServer(file, requests)
+        val url = server.url("/api/v1/streams/lan/movie.mkv").toString()
+        val controller = MkvIgnitionController(tempFolder.newFolder())
+        val ds = controller.wrapFactory(MkvIgnitionController.HttpSources(OkHttpClient())).createDataSource()
+        try {
+            controller.armSession(url, null, true, 6000, enableFastStart = true,
+                brainResume = StreamPayloads.MkvResume(5000, target.toLong(), file.size.toLong()))
+            ds.open(DataSpec(Uri.parse(url)))
+            readFully(ds, MkvIgnitionController.HEAD_WINDOW_BYTES.toInt())
+            Thread.currentThread().interrupt()
+            try {
+                runCatching { ds.read(ByteArray(1), 0, 1) }
+            } finally {
+                Thread.interrupted()
+            }
+            ds.close()
+            ds.open(DataSpec.Builder().setUri(url).setPosition(target.toLong()).build())
+            assertArrayEquals(file.copyOfRange(target, target + 128), readFully(ds, 128))
+            assertTrue(controller.currentSummary(), controller.currentSummary().contains("preopen=1"))
+            assertEquals(1, requests.count { it.getHeader("Range") == "bytes=$target-" })
+        } finally {
+            ds.close()
+            controller.release()
+            server.shutdown()
+        }
+    }
+
+    /** At 0:00 the pre-open is the continuation of the cached head, and claiming it already waits for it. */
+    @Test(timeout = 20_000)
+    fun readingPastTheCachedHeadDoesNotWaitForAPreopenThatIsNotAhead() {
+        val window = MkvIgnitionController.HEAD_WINDOW_BYTES.toInt()
+        val file = syntheticFile(window + 4_096)
+        val server = rangeServer(file, CopyOnWriteArrayList())
+        val url = server.url("/movie.mkv").toString()
+        val key = MkvIgnitionController.buildCapsuleKey("0123456789abcdef0123456789abcdef01234567", 0)!!
+        val cacheDir = tempFolder.newFolder()
+        MkvIgnitionCache(cacheDir.resolve("mkv-capsules")).apply {
+            saveBlocking(MkvIgnitionCapsule(key, file.size.toLong(), file.copyOf(window), -1L, ByteArray(0)))
+        }.release()
+        val controller = MkvIgnitionController(cacheDir)
+        val ds = controller.wrapFactory(MkvIgnitionController.HttpSources(OkHttpClient())).createDataSource()
+        try {
+            controller.armSession(url, key, true)
+            val session = MkvIgnitionController::class.java.getDeclaredField("activeSession")
+                .apply { isAccessible = true }.get(controller) as MkvIgnitionController.ArmedSession
+            session.cancelPreopen()
+            // Never started, so waiting for it would take the whole hour.
+            session.preopenedRange =
+                MkvIgnitionController.PreopenedRange(url, window - 1L, awaitTimeoutMs = 3_600_000L)
+            ds.open(DataSpec(Uri.parse(url)))
+            assertArrayEquals(file, readFully(ds, file.size))
+        } finally {
+            ds.close()
+            controller.release()
+            server.shutdown()
+        }
+    }
+
     @Test
     fun oversizedHeaderSwitchesToStreamingAfterFourContinuations() {
         val target = 3_000_000

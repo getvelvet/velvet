@@ -221,6 +221,9 @@ internal class MkvIgnitionController(
             }
         }
 
+        /** Whether [claim] may still succeed. Never waits. */
+        fun isClaimable(): Boolean = synchronized(lock) { state == State.OPENING || state == State.READY }
+
         fun awaitReady(): Boolean = try {
             ready.await(awaitTimeoutMs, TimeUnit.MILLISECONDS) && synchronized(lock) { state == State.READY }
         } catch (_: InterruptedException) {
@@ -1346,24 +1349,9 @@ internal class MkvIgnitionDataSource(
         }
         val spec = openSpec ?: return C.RESULT_END_OF_INPUT
         val session = currentSession
-        val target = session?.brainResume?.clusterOffset
-        if (boundedIsHead && target != null && currentPos < target && session.preopenedRange != null &&
-            headerContinuations < MkvIgnitionController.MAX_HEADER_CONTINUATIONS
-        ) {
-            // Preserve the target during DTS analysis. For very large attachments, fall
-            // through to a single streaming GET once the extra round trips hit the cap.
-            headerContinuations++
-            val window = minOf(MkvIgnitionController.HEAD_WINDOW_BYTES, target - currentPos)
-            activeUpstream = sources.ranges().createDataSource()
-            upstreamOpened = true
-            activeUpstream.open(spec.buildUpon().setPosition(currentPos).setLength(window).build())
-            activeUpstream.requireRange(currentPos, window, total)
-            boundedRemaining = window
-            val next = activeUpstream.read(buffer, offset, length)
-            if (next <= 0) throw IOException("Empty MKV header continuation")
-            currentPos += next
-            boundedRemaining -= next
-            return next
+        if (boundedIsHead) {
+            val next = continueHeader(spec, buffer, offset, length)
+            if (next != C.RESULT_NOTHING_READ) return next
         }
         session?.hasStreamedCluster = true
         val contSpec = spec.buildUpon()
@@ -1373,6 +1361,42 @@ internal class MkvIgnitionDataSource(
         openPassthrough(contSpec, currentSession)
         val next = activeUpstream.read(buffer, offset, length)
         if (next > 0) currentPos += next
+        return next
+    }
+
+    /**
+     * Reads on past the header window in bounded steps, so the pre-opened resume Cluster stays open while
+     * the extractor looks for each `A_DTS` track's first sample. Returns [C.RESULT_NOTHING_READ] if there
+     * is no such Cluster ahead. That is also the answer once very large attachments hit the cap on extra
+     * round trips: a single streaming GET is then cheaper.
+     */
+    @Throws(IOException::class)
+    private fun continueHeader(spec: DataSpec, buffer: ByteArray, offset: Int, length: Int): Int {
+        val session = currentSession ?: return C.RESULT_NOTHING_READ
+        val preopened = session.preopenedRange ?: return C.RESULT_NOTHING_READ
+        val target = preopened.position
+        // Don't wait for the pre-open here. Media3 interrupts this thread to end the header load, and an
+        // interrupted wait would cancel the very range the next open is about to claim.
+        if (currentPos >= target || headerContinuations >= MkvIgnitionController.MAX_HEADER_CONTINUATIONS ||
+            !preopened.isClaimable()
+        ) {
+            return C.RESULT_NOTHING_READ
+        }
+        headerContinuations++
+        val window = minOf(MkvIgnitionController.HEAD_WINDOW_BYTES, target - currentPos)
+        activeUpstream = sources.ranges().createDataSource()
+        upstreamOpened = true
+        activeUpstream.open(spec.buildUpon().setPosition(currentPos).setLength(window).build())
+        val total = MkvIgnitionController.parseContentRangeTotal(activeUpstream.responseHeaders)
+        if (total > 0L) validateCapsuleLength(session, total)
+        activeUpstream.requireRange(currentPos, window, virtualTotalLength)
+        mode = Mode.BOUNDED_UPSTREAM
+        boundedIsHead = true
+        boundedRemaining = window
+        val next = activeUpstream.read(buffer, offset, length)
+        if (next <= 0) throw IOException("Empty MKV header continuation")
+        currentPos += next
+        boundedRemaining -= next
         return next
     }
 
@@ -1392,11 +1416,13 @@ internal class MkvIgnitionDataSource(
             return C.RESULT_END_OF_INPUT
         }
         val spec = openSpec ?: return C.RESULT_END_OF_INPUT
+        memSlice = null
+        val continued = continueHeader(spec, buffer, offset, length)
+        if (continued != C.RESULT_NOTHING_READ) return continued
         val contSpec = spec.buildUpon()
             .setPosition(currentPos)
             .setLength(C.LENGTH_UNSET.toLong())
             .build()
-        memSlice = null
         openPassthrough(contSpec, currentSession)
         val next = activeUpstream.read(buffer, offset, length)
         if (next > 0) currentPos += next
@@ -1430,8 +1456,9 @@ internal class MkvIgnitionDataSource(
     override fun close() {
         try {
             if (mode == Mode.BOUNDED_UPSTREAM && upstreamOpened) {
-                // No tail-drain on LAN brain streams or addon relays (see ArmedSession.drainsBoundedRemainder).
-                if (currentSession?.drainsBoundedRemainder != false) {
+                // No tail-drain on LAN brain streams or addon relays (see ArmedSession.drainsBoundedRemainder),
+                // nor when continuing a header, since the resume Cluster is already open.
+                if (currentSession?.drainsBoundedRemainder != false && headerContinuations == 0) {
                     drainBoundedRemainder()
                 }
                 commitTeedWindow()

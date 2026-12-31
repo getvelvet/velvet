@@ -4,6 +4,9 @@ package tv.getvelvet
 
 import android.content.Context
 import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
@@ -386,15 +389,20 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
  * Formats with no platform PCM decoder (e.g. DTS on devices that only support DTS passthrough)
  * fall back to passthrough instead of going silent.
  *
- * Also decides how DTS-HD tracks play on this device; see [playableFormat].
+ * Also decides how DTS-HD tracks play on this device; see [playableFormat]. While [route] is held for a
+ * display mode switch, it waits for HDMI to come back instead of failing playback.
  */
 internal class PcmPreferringAudioSink(
     delegate: AudioSink,
     private val hasPcmDecoder: (Format) -> Boolean,
+    private val route: RouteHoldingOutputProvider?,
 ) : ForwardingAudioSink(delegate) {
-    constructor(context: Context, delegate: AudioSink) : this(
+    constructor(delegate: AudioSink, hasPcmDecoder: (Format) -> Boolean) : this(delegate, hasPcmDecoder, route = null)
+
+    constructor(context: Context, delegate: AudioSink, route: RouteHoldingOutputProvider) : this(
         delegate = delegate,
         hasPcmDecoder = { format -> defaultHasPcmDecoder(context.applicationContext ?: context, format) },
+        route = route,
     )
 
     @Volatile
@@ -417,6 +425,68 @@ internal class PcmPreferringAudioSink(
     override fun reset() {
         super.reset()
         isBitstream = false
+    }
+
+    /** Whether playback started since Media3 last recovered from a lost `AudioTrack`. Playback thread only. */
+    private var startedSinceRecovery = false
+    private var nextTrackAtMs = 0L
+
+    /** First timestamp taken since the last [flush], and so since the last seek or lost track. */
+    private var takenFromUs = C.TIME_UNSET
+
+    /** See [RouteHoldingOutputProvider.isConfiguredOutputStale]. */
+    val isConfiguredOutputStale: Boolean get() = route?.isConfiguredOutputStale == true
+
+    /** Rides out a display mode switch that is about to be requested. [playback] is the playback thread. */
+    fun holdRoute(playback: Handler) {
+        route?.hold(playback)
+    }
+
+    override fun play() {
+        super.play()
+        startedSinceRecovery = true
+    }
+
+    override fun flush() {
+        super.flush()
+        takenFromUs = C.TIME_UNSET
+    }
+
+    override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+        val held = route?.isHeld == true
+        val nowMs = SystemClock.elapsedRealtime()
+        if (held && nowMs < nextTrackAtMs) return false
+        try {
+            val taken = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            if (held && !taken && super.getCurrentPositionUs(false) == AudioSink.CURRENT_POSITION_NOT_SET) {
+                // The AudioTrack can't open while HDMI is down. Clear the failure, so that Media3 neither
+                // gives up after 200 ms nor waits for the track of a released player, whose release it
+                // never sees. It offers this buffer again, and playback buffers until it is taken.
+                flush()
+                nextTrackAtMs = nowMs + TRACK_RETRY_MS
+            }
+            if (taken) {
+                if (takenFromUs == C.TIME_UNSET) takenFromUs = presentationTimeUs
+                if (presentationTimeUs - takenFromUs >= SUSTAINED_PLAYBACK_US) route?.onSustainedPlayback()
+            }
+            return taken
+        } catch (e: AudioSink.InitializationException) {
+            if (!held) throw e
+            return false
+        } catch (e: AudioSink.WriteException) {
+            if (e.isRecoverable && (startedSinceRecovery || !held)) {
+                startedSinceRecovery = false
+                Log.i(VelvetPlaybackController.TAG, "Audio track lost; recovering (display mode switch=$held)")
+                if (!held) route?.onAudioTrackLost(Handler(checkNotNull(Looper.myLooper())))
+                throw e
+            }
+            if (!held) throw e
+            // Media3 fails playback if a track is lost again before the last recovery got it going. The
+            // buffer may be partly written, so drop it with the dead track, as Media3 does when one stalls.
+            flush()
+            nextTrackAtMs = nowMs + TRACK_RETRY_MS
+            return true
+        }
     }
 
     private fun shouldDecodeToPcm(format: Format): Boolean {
@@ -461,6 +531,12 @@ internal class PcmPreferringAudioSink(
         if (shouldDecodeToPcm(format)) AudioOffloadSupport.DEFAULT_UNSUPPORTED else super.getFormatOffloadSupport(format)
 
     internal companion object {
+        /** Pause between attempts to open an `AudioTrack` during a display mode switch. */
+        private const val TRACK_RETRY_MS = 50L
+
+        /** How much audio has to play without a break before another lost `AudioTrack` counts as a new problem. */
+        private const val SUSTAINED_PLAYBACK_US = 30_000_000L
+
         /** Core DTS carries at most 5.1. */
         private const val MAX_DTS_CORE_CHANNELS = 6
 
@@ -534,13 +610,39 @@ internal class VelvetAudioRenderer(
     override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int =
         super.supportsFormat(mediaCodecSelector, sink.playableFormat(format))
 
+    /** The playing track's own format, and what [PcmPreferringAudioSink.playableFormat] made of it. */
+    private var trackFormat: Format? = null
+    private var renderedFormat: Format? = null
+
+    /**
+     * Whether the route changed under what this renderer is playing, or can now take the track in a better
+     * form: as more than its DTS core, or as a bitstream instead of decoded. The sink only knows what it
+     * was given, so it can't tell that. Media3 asks neither while the same track stays selected.
+     *
+     * For the capabilities listener only, on the playback thread.
+     */
+    val isOutputStale: Boolean
+        get() {
+            if (sink.isConfiguredOutputStale) return true
+            val playable = sink.playableFormat(trackFormat ?: return false)
+            return playable != renderedFormat || (!sink.isBitstream && sink.supportsFormat(playable))
+        }
+
     override fun onStarted() {
         super.onStarted()
         onPlaybackStarted()
     }
 
     override fun onInputFormatChanged(formatHolder: FormatHolder): DecoderReuseEvaluation? {
-        formatHolder.format = formatHolder.format?.let(sink::playableFormat)
+        trackFormat = formatHolder.format
+        renderedFormat = trackFormat?.let(sink::playableFormat)
+        formatHolder.format = renderedFormat
         return super.onInputFormatChanged(formatHolder)
+    }
+
+    override fun onDisabled() {
+        trackFormat = null
+        renderedFormat = null
+        super.onDisabled()
     }
 }
