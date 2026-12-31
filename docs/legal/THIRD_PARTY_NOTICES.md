@@ -16,9 +16,9 @@ This repository vendors or bundles the following third-party source libraries an
 
 | Component | Version / Ref | Location | License | Scope |
 | :--- | :--- | :--- | :--- | :--- |
-| Kiln | `v1.0.0-rc.1` (`50b3a05`) | [`client-tv/engine/build.zig.zon`](../../client-tv/engine/build.zig.zon) (`0xBreadguy/kiln`) | MIT | TV engine micro-engine (`kiln`, `kiln-core`) across Android TV, simulator, and webOS Wasm32 |
-| Clay | `0.14` | Provided via Kiln `v1.0.0-rc.1` (`deps/clay.h`) | zlib/libpng | Shipped in TV engine & simulator |
-| `stb_truetype` | `1.28` | Provided via Kiln `v1.0.0-rc.1` (`deps/stb_truetype.h`) | MIT or Public Domain (Unlicense) | Host-only simulator synthetic Clearlogo tool (excluded from Android `.so`) |
+| Kiln | `v1.2.0` (`63be740`) | [`client-tv/engine/build.zig.zon`](../../client-tv/engine/build.zig.zon) (`0xBreadguy/kiln`) | MIT | TV engine micro-engine (`kiln`, `kiln-core`) across Android TV, simulator, and webOS Wasm32 |
+| Clay | `0.14` | Provided via Kiln `v1.2.0` (`deps/clay.h`) | zlib/libpng | Shipped in TV engine & simulator |
+| `stb_truetype` | `1.28` | Provided via Kiln `v1.2.0` (`deps/stb_truetype.h`) | MIT or Public Domain (Unlicense) | Host-only simulator synthetic Clearlogo tool (excluded from Android `.so`) |
 | Fraunces | `1.000` (`SOFT=100`, `opsz=72`) | `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`, `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2`, `web-remote/fonts/fraunces-soft-semibold.woff2`, `site/public/assets/fonts/fraunces-variable.woff2` | SIL OFL 1.1 | Brand display, wordmark, and editorial titles across TV engine, webOS, Web Remote, and `getvelvet.tv` |
 | Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/web-shell/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-*.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
 | JetBrains Mono | `2.304` | `client-tv/engine/assets/JetBrainsMono-Medium.ttf`, `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`, `client-tv/web-shell/fonts/jetbrains-mono-medium.woff2`, `web-remote/fonts/jetbrains-mono-medium.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | SIL OFL 1.1 | Tabular clocks, timecodes, pair codes, and technical copy |
@@ -28,7 +28,7 @@ This repository vendors or bundles the following third-party source libraries an
 
 ## Vendored Libraries
 
-### Kiln v1.0.0-rc.1 (`50b3a05`)
+### Kiln v1.2.0 (`63be740`)
 
 - **Upstream:** `https://github.com/0xBreadguy/kiln` (pinned in [`client-tv/engine/build.zig.zon`](../../client-tv/engine/build.zig.zon))
 - **Copyright:** `Copyright (c) 2026 BREAD (0xBreadguy)`
@@ -37,14 +37,14 @@ This repository vendors or bundles the following third-party source libraries an
 
 ### Clay v0.14
 
-- **Source:** Provided via Kiln `v1.0.0-rc.1` (`deps/clay.h`)
+- **Source:** Provided via Kiln `v1.2.0` (`deps/clay.h`), an **altered source version** of upstream [`nicbarker/clay`](https://github.com/nicbarker/clay) `v0.14`. Its header marks the changes, and Kiln's [`THIRD_PARTY_NOTICES.md`](https://github.com/0xBreadguy/kiln/blob/v1.2.0/THIRD_PARTY_NOTICES.md#clay) lists them.
 - **Copyright:** `Copyright (c) 2024 Nic Barker`
 - **License:** zlib/libpng License (reproduced in [License Texts](#license-texts) below)
 - **Usage:** Layout engine compiled into both `libvelvet_engine.so` (Android TV / Fire TV) and `velvet-sim` (Linux headless simulator).
 
 ### stb_truetype v1.28
 
-- **Source:** Provided via Kiln `v1.0.0-rc.1` (`deps/stb_truetype.h` + `deps/stb_truetype_impl.c`; no longer vendored in this repository)
+- **Source:** Provided via Kiln `v1.2.0` (`deps/stb_truetype.h` + `deps/stb_truetype_impl.c`; no longer vendored in this repository)
 - **Copyright:** `Copyright (c) 2017 Sean Barrett` (authored 2009–2021 by Sean Barrett / RAD Game Tools)
 - **License:** Dual-licensed under the MIT License or Public Domain (Unlicense) (full text embedded at the bottom of Kiln's `deps/stb_truetype.h`)
 - **Usage:** Host-only simulator synthetic Clearlogo rasterizer in `velvet-sim` (compiled from Kiln's `deps/stb_truetype_impl.c`) and Kiln's host-only `kiln-bake-atlas` build tool; excluded from Android `.so` builds.

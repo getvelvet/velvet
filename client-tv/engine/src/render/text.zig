@@ -58,15 +58,21 @@ pub fn preloadAtlas() !void {
     try kiln_atlas.preloadAtlas(BAKED_ATLAS_BYTES);
 }
 
-pub fn initAtlas(allocator: std.mem.Allocator, upload: bool, use_r11_eac: bool) !*TextAtlas {
+/// `upload` is comptime so CPU-only callers (text/UI tests, `velvet-sim --mcp`) never analyze Kiln's
+/// `uploadGl()` and link without a GL library.
+pub fn initAtlas(allocator: std.mem.Allocator, comptime upload: bool, use_r11_eac: bool) !*TextAtlas {
     return initAtlasFromBlob(allocator, BAKED_ATLAS_BYTES, upload, use_r11_eac);
 }
 
-pub fn initAtlasFromBlob(allocator: std.mem.Allocator, blob: []const u8, upload: bool, use_r11_eac: bool) !*TextAtlas {
-    return kiln_atlas.TextAtlas.init(allocator, blob, .{
-        .upload = upload,
-        .use_r11_eac = use_r11_eac,
+pub fn initAtlasFromBlob(allocator: std.mem.Allocator, blob: []const u8, comptime upload: bool, use_r11_eac: bool) !*TextAtlas {
+    // Kiln drops `uploadGl()` only when its whole options struct is comptime-known, and `use_r11_eac`
+    // comes from a live GL probe, so upload separately.
+    const atlas = try kiln_atlas.TextAtlas.init(allocator, blob, .{
+        .upload = false,
         .auto_tracking = autoTrackingPx,
         .min_space_em = 0.0,
     });
+    errdefer atlas.deinitEx(false);
+    if (upload) try atlas.uploadGl(use_r11_eac);
+    return atlas;
 }
