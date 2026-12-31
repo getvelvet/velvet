@@ -363,13 +363,38 @@ async fn track_relay(
     if !response.status().is_success() || axum::body::HttpBody::is_end_stream(response.body()) {
         return response;
     }
-    let relay = state.watch.relays.subscribe();
     response.map(|body| {
-        Body::from_stream(body.into_data_stream().map(move |chunk| {
-            let _ = &relay;
-            chunk
-        }))
+        Body::new(RelayBody {
+            body,
+            _relay: state.watch.relays.subscribe(),
+        })
     })
+}
+
+// Preserve trailers and exact sizes so Hyper can still set Content-Length.
+struct RelayBody {
+    body: Body,
+    _relay: tokio::sync::watch::Receiver<()>,
+}
+
+impl http_body::Body for RelayBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
 }
 
 /// A request path as a span or a log line may show it: a path segment that

@@ -541,17 +541,21 @@ struct ScanScheduler {
     last_results: HashMap<String, (String, String)>,
 }
 
-type PlaybackProbes = HashMap<
-    (String, velvet_db::local::FileRevision),
-    std::sync::Weak<tokio::sync::OnceCell<Option<crate::preflight::ProbeReport>>>,
->;
+type PlaybackProbes =
+    HashMap<(String, velvet_db::local::FileRevision), std::sync::Weak<stream::PlaybackProbe>>;
+
+#[derive(Default)]
+pub(crate) struct ScanEdits {
+    pub(crate) matches: HashMap<String, LocalFile>,
+    new_hashes: HashSet<String>,
+}
 
 pub(crate) struct LocalMedia {
     libraries: RwLock<LibrarySnapshot>,
     edit_lock: AsyncMutex<()>,
-    // While a scan is being prepared, retain the latest manual matches.
-    // A removal or offline transition must retire those matches too.
-    pub(crate) publish_gate: AsyncMutex<Option<HashMap<String, LocalFile>>>,
+    // While a scan is being prepared, track manual matches to retire
+    // on removal and new playback hashes that can change move detection.
+    pub(crate) publish_gate: AsyncMutex<Option<ScanEdits>>,
     scan: AsyncMutex<scanner::ScanCache>,
     scan_invalidated: watch::Sender<()>,
     #[cfg(test)]
@@ -964,17 +968,47 @@ impl BrainState {
             };
             selected_caches.insert(cfg.id.clone(), entry);
         }
-        *self.local.publish_gate.lock().await = Some(HashMap::new());
-        let prepared =
-            scanner::prepare_scoped_scan(self, configs, target_ids, selected_caches, force).await;
-        phases.walk_probe_ms = walk_started.elapsed().as_secs_f64() * 1000.0;
-
-        // Coordinate DB commit + cache + issue publication with live config
-        // mutations under `publish_gate` so a superseded scan can never
-        // resurrect deleted/repointed rows in Turso or memory.
+        // One budget across all probes and retries. A paused player can
+        // keep a relay open indefinitely, including across wake from sleep.
+        let mut pause_budget = Duration::from_secs(30);
         let mut gate = self.local.publish_gate.lock().await;
-        let edits = gate.take().unwrap_or_default();
-        let mut prepared = prepared?;
+        *gate = Some(ScanEdits::default());
+        let mut prepared = loop {
+            drop(gate);
+            let result = scanner::prepare_scoped_scan(
+                self,
+                configs.clone(),
+                target_ids.clone(),
+                selected_caches,
+                force,
+                captured_gen,
+                &mut pause_budget,
+            )
+            .await;
+            gate = self.local.publish_gate.lock().await;
+            let prepared = match result {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    gate.take();
+                    return Err(error);
+                }
+            };
+            // A move/remount paired using just the head must be rechecked
+            // against any stronger evidence acquired during the walk. Warm
+            // metadata-only updates preserve a concurrent hash in SQLite.
+            let edits = gate.as_mut().expect("active scan");
+            if edits.new_hashes.is_disjoint(&prepared.head_matches) {
+                break prepared;
+            }
+            edits.new_hashes.clear();
+            selected_caches = prepared.scanned_caches;
+        };
+        phases.walk_probe_ms = walk_started.elapsed().as_secs_f64() * 1000.0;
+        let edits = gate.take().expect("active scan");
+        ensure!(
+            !*self.watch.shutdown_rx().borrow(),
+            "library scan cancelled at shutdown"
+        );
         let (live_gen, live_configs) = self.local_generation_and_configs();
         let live_ids: HashSet<&str> = live_configs.iter().map(|c| c.id.as_str()).collect();
         let superseded = captured_gen != live_gen;
@@ -990,7 +1024,7 @@ impl BrainState {
                 // A newly matched file can also change a cached remote-only
                 // result. Retire hits and make overlapping flights gather again.
                 self.prefetch.clear_resolve_cache();
-                prepared.changes.include_edits(edits.into_values());
+                prepared.changes.include_edits(edits.matches.into_values());
                 prepared.changes.refresh(self).await;
             }
             phases.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;

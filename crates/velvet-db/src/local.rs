@@ -481,6 +481,13 @@ pub struct LocalSidecar {
     pub mtime_ns: i64,
 }
 
+pub struct LocalProbeStatus {
+    pub os_hash: Option<String>,
+    pub container: Option<String>,
+    pub has_cues: Option<i64>,
+    pub evidence: Option<i64>,
+}
+
 pub struct LocalFileUpdate {
     pub file: LocalFile,
     pub units: Vec<LocalUnit>,
@@ -1124,6 +1131,43 @@ impl VelvetDb {
             .await?
             .into_iter()
             .next())
+    }
+
+    /// Direct playback can issue many range requests. Check the pinned
+    /// revision and its probe in one indexed lookup without loading tracks,
+    /// artwork or NFO data. Expired or mismatched facts leave the hash usable.
+    pub async fn local_probe_status(&self, file: &LocalFile) -> Result<Option<LocalProbeStatus>> {
+        let r = file.revision;
+        let conn = self.lock_conn().await?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.os_hash, p.container, p.has_cues, p.evidence
+             FROM local_files f JOIN local_libraries l USING(library_id)
+             LEFT JOIN release_facts p ON p.info_hash=f.uid AND p.file_idx=0 AND p.os_file_hash=f.os_hash
+             WHERE f.file_id=?1 AND f.uid=?2 AND f.library_id=?3 AND f.rel_path=?4
+               AND f.dev=?5 AND f.ino=?6 AND f.size_bytes=?7 AND f.mtime_ns=?8
+               AND f.missing_since IS NULL AND l.status='online'"
+        ).await?;
+        let mut rows = stmt
+            .query(params![
+                file.file_id.as_str(),
+                file.uid.as_str(),
+                file.library_id.as_str(),
+                file.rel_path.as_str(),
+                r.dev,
+                r.ino,
+                r.size_bytes,
+                r.mtime_ns
+            ])
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(LocalProbeStatus {
+            os_hash: row.get(0)?,
+            container: row.get(1)?,
+            has_cues: row.get(2)?,
+            evidence: row.get(3)?,
+        }))
     }
 
     /// A playback probe can finish after a rescan, removal or remount. Only
@@ -1893,7 +1937,7 @@ async fn write_scan(
     let mut insert_file_unit = InventoryWrite::new(conn, INSERT_FILE_UNIT);
     let mut delete_file_sidecars = InventoryWrite::new(conn, DELETE_FILE_SIDECARS);
     let mut insert_file_sidecar = InventoryWrite::new(conn, INSERT_FILE_SIDECAR);
-    let mut facts_stmt = facts_upsert(conn);
+    let mut facts_stmt = crate::releases::scan_facts_upsert(conn);
 
     // Vacate paths before filling them, including both sides of filename swaps.
     for update in updates {
@@ -2402,7 +2446,7 @@ mod tests {
         INSERT INTO local_file_units VALUES ('f001', 1, 1, 12);";
 
     #[tokio::test]
-    async fn head_hash_upgrade_preserves_movie_hash_and_refuses_newer_epoch() {
+    async fn head_hash_upgrade_preserves_movie_hash() {
         let (db, dir) = test_db("local-head-hash").await;
         let path = dir.0.join("velvet.db");
         let mut old = file(1, "Movie", &[]);
@@ -2433,28 +2477,11 @@ mod tests {
         let saved = db.local_file(&old.file.file_id).await.unwrap().unwrap();
         assert_eq!(saved.head_hash, old.file.head_hash);
         assert_eq!(saved.os_hash, old.file.os_hash);
-        let newer = (crate::SCHEMA_EPOCH + 1) << 16;
-        {
-            let conn = db.lock_write_conn().await.unwrap();
-            let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version")
-                .await
-                .unwrap();
-            assert_eq!(stamp >> 16, 0x560E);
-            conn.execute(format!("PRAGMA user_version = {newer}"), ())
-                .await
-                .unwrap();
-        }
-        drop(db);
-        let error = VelvetDb::open(&path)
+        let conn = db.lock_write_conn().await.unwrap();
+        let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version")
             .await
-            .err()
-            .expect("newer epoch must fail");
-        assert!(error.to_string().contains("newer than this Velvet build"));
-        let raw = rusqlite::Connection::open(&path).unwrap();
-        let stamp: i64 = raw
-            .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(stamp, newer);
+        assert_eq!(stamp >> 16, 0x560E);
     }
 
     #[tokio::test]

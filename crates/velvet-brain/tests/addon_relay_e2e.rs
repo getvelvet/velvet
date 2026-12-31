@@ -3229,7 +3229,9 @@ async fn a_relayed_mkv_is_remuxed_by_ffmpeg_through_a_twelve_second_cold_start()
     };
     let init = slow.get(uri("init.mp4")).send().await.unwrap();
     let status = init.status();
+    let length = init.content_length();
     let bytes = init.bytes().await.unwrap();
+    assert_eq!(length, Some(bytes.len() as u64));
     assert_eq!(
         status,
         StatusCode::OK,

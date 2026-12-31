@@ -23,8 +23,11 @@ use super::{
     LibraryLease, LocalLibraryConfig, fadvise, filename, fs_safe, preflight, probe, valid_id,
 };
 use crate::BrainState;
-use crate::preflight::{CuesState, ProbeReport, facts_row, sniff};
+use crate::preflight::{
+    CuesState, EVIDENCE_TRACKS_COMPLETE, ProbeReport, cues::CueIndex, facts_row, sniff,
+};
 use crate::watch::proxy::{self, ByteRange, RelayCtx};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit};
 
 pub(crate) const TICKET_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const PAYLOAD: usize = 8 + 8 + 4 * 8 + 32 + 16;
@@ -40,6 +43,13 @@ pub(crate) struct LocalSource {
     pub root: (i64, i64),
     pub sentinel_stamp: Option<String>,
     pub file: LocalFile,
+}
+
+#[derive(Default)]
+pub(super) struct PlaybackProbe {
+    background: OnceCell<()>,
+    report: OnceCell<ProbeReport>,
+    cues: OnceCell<Option<Arc<CueIndex>>>,
 }
 
 impl LocalSource {
@@ -68,51 +78,91 @@ impl LocalSource {
 
     /// Range requests and Watch Here can race on the first play. Share the
     /// in-flight read even when they resolved different LocalSource snapshots.
-    pub async fn probe(self: &Arc<Self>, state: &BrainState) -> Option<ProbeReport> {
-        let flight = {
-            let mut probes = state.local.playback_probes.lock().expect("local probes");
-            probes.retain(|_, cell| cell.strong_count() > 0);
-            let slot = probes
-                .entry((self.file.uid.clone(), self.file.revision))
-                .or_default();
-            slot.upgrade().unwrap_or_else(|| {
-                let cell = Arc::new(tokio::sync::OnceCell::new());
-                *slot = Arc::downgrade(&cell);
-                cell
-            })
-        };
-        flight.get_or_init(|| self.probe_once(state)).await.clone()
+    fn flight(&self, state: &BrainState) -> Arc<PlaybackProbe> {
+        let mut probes = state.local.playback_probes.lock().expect("local probes");
+        probes.retain(|_, cell| cell.strong_count() > 0);
+        let slot = probes
+            .entry((self.file.uid.clone(), self.file.revision))
+            .or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let cell = Arc::new(PlaybackProbe::default());
+            *slot = Arc::downgrade(&cell);
+            cell
+        })
     }
 
-    async fn probe_once(self: &Arc<Self>, state: &BrainState) -> Option<ProbeReport> {
-        // Alongside the single inventory walker, allow one deferred probe.
-        // The blocking read keeps its permit even if its caller goes away.
-        let slot = state
-            .local
-            .playback_probe_slot
-            .clone()
-            .acquire_owned()
+    pub async fn probe_for_watch(
+        self: &Arc<Self>,
+        state: &BrainState,
+    ) -> Option<(ProbeReport, Option<Arc<CueIndex>>)> {
+        let flight = self.flight(state);
+        let report = flight
+            .report
+            .get_or_try_init(|| async { self.probe_once(state, None).await.ok_or(()) })
             .await
             .ok()?;
-        let current = state.db.local_file(&self.file.file_id).await.ok()??;
-        if current.revision != self.file.revision || current.uid != self.file.uid {
+        let cues = if report.facts.container == crate::preflight::model::Container::Mkv
+            && report.facts.cues == CuesState::Present
+        {
+            flight
+                .cues
+                .get_or_init(|| async { self.read_cue_index().await.map(Arc::new) })
+                .await
+                .clone()
+        } else {
+            None
+        };
+        Some((report.clone(), cues))
+    }
+
+    pub(super) async fn background_probe(self: &Arc<Self>, state: &BrainState) {
+        let flight = self.flight(state);
+        // Queue once per revision, outside the report cell so a foreground
+        // request never waits for the background slot on another file.
+        flight
+            .background
+            .get_or_init(|| async {
+                let Ok(slot) = state
+                    .local
+                    .playback_probe_slot
+                    .clone()
+                    .acquire_owned()
+                    .await
+                else {
+                    return;
+                };
+                let _ = flight
+                    .report
+                    .get_or_try_init(|| async {
+                        self.probe_once(state, Some(slot)).await.ok_or(())
+                    })
+                    .await;
+            })
+            .await;
+    }
+
+    async fn probe_once(
+        self: &Arc<Self>,
+        state: &BrainState,
+        slot: Option<OwnedSemaphorePermit>,
+    ) -> Option<ProbeReport> {
+        let current = state.db.local_probe_status(&self.file).await.ok()??;
+        let cues = current
+            .has_cues
+            .map_or(CuesState::Unknown, CuesState::from_db);
+        let complete = cues != CuesState::Unknown
+            && (matches!(current.container.as_deref(), Some("ts" | "avi"))
+                || current.evidence.unwrap_or_default() & EVIDENCE_TRACKS_COMPLETE != 0);
+        if complete && slot.is_some() {
+            // A direct range needs no in-memory report. Leave the cell
+            // uninitialized for a concurrent Watch Here request.
             return None;
         }
-        let mut cues = CuesState::Unknown;
-        if current.os_hash.is_some() {
-            let key = (current.uid.clone(), 0);
-            if let Ok(rows) = state.db.release_facts(std::slice::from_ref(&key)).await
-                && let Some(row) = rows.get(&key)
-                && row.os_file_hash == current.os_hash
-            {
-                cues = CuesState::from_db(row.has_cues);
-            }
-        }
-        let hash = current.os_hash.clone();
+        let needs_hash = current.os_hash.is_none();
+        let hash = current.os_hash;
         let source = self.clone();
         let report = tokio::task::spawn_blocking(move || {
-            crate::process::background_io(|| {
-                let _slot = slot;
+            let read = || {
                 let file = source.open().ok()?;
                 let report = probe::probe(
                     source.file.revision.size_bytes as u64,
@@ -127,15 +177,28 @@ impl LocalSource {
                 )
                 .ok()??;
                 (fs_safe::stat(&file).ok()?.revision() == source.file.revision).then_some(report)
-            })
+            };
+            if let Some(_slot) = slot {
+                crate::process::background_io(read)
+            } else {
+                read()
+            }
         })
         .await
         .ok()??;
         if self.lease.is_revoked() {
             return None;
         }
-        if current.os_hash.is_none() || cues == CuesState::Unknown {
-            let facts = facts_row(&current.uid, 0, &report);
+        if !complete {
+            let facts = facts_row(&self.file.uid, 0, &report);
+            // Serialize only publication with scan commit, never file I/O.
+            let mut gate = state.local.publish_gate.lock().await;
+            if needs_hash
+                && facts.os_file_hash.is_some()
+                && let Some(edits) = gate.as_mut()
+            {
+                edits.new_hashes.insert(self.file.file_id.clone());
+            }
             if let Err(error) = state.db.store_local_probe(&self.file, &facts).await {
                 tracing::warn!(%error, "could not persist local playback facts");
             }
@@ -202,7 +265,7 @@ impl LocalSource {
     }
 
     /// Read a local MKV's `Cues` index (bounded by the same caps as remote preflight).
-    pub async fn read_cue_index(self: &Arc<Self>) -> Option<crate::preflight::cues::CueIndex> {
+    async fn read_cue_index(self: &Arc<Self>) -> Option<CueIndex> {
         let source = self.clone();
         tokio::task::spawn_blocking(move || {
             let file = source.open().ok()?;
@@ -638,8 +701,8 @@ async fn media(
     let response = relay(source.clone(), range, head, None, |_| {}).await;
     // A direct TV play bypasses Watch Here planning. Keep its first byte
     // independent of the optional hash and seek index.
-    if !head && response.status().is_success() && source.file.os_hash.is_none() {
-        tokio::spawn(async move { source.probe(&state).await });
+    if !head && response.status().is_success() {
+        tokio::spawn(async move { source.background_probe(&state).await });
     }
     response
 }

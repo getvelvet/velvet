@@ -509,15 +509,8 @@ async fn probe_source_opts(
             if let Some(cached) = state.watch.probed(&source.source_id) {
                 return Some(cached);
             }
-            let report = local.probe(state).await?;
+            let (report, cue_index) = local.probe_for_watch(state).await?;
             let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
-            let cue_index = if facts.container == crate::preflight::model::Container::Mkv
-                && facts.cues == crate::preflight::CuesState::Present
-            {
-                local.read_cue_index().await.map(Arc::new)
-            } else {
-                None
-            };
             (facts, cue_index, true)
         }
         // There is no URL to hand the HTTP prober: the sparse parser reads

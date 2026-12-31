@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use velvet_artwork::ArtworkVariant;
@@ -81,6 +81,7 @@ struct ScanHistory<'a> {
     previous: &'a HashMap<(String, String), LocalFile>,
     /// Previously played files and pre-upgrade rows without a head digest.
     hashed: HashSet<(i64, Option<&'a str>)>,
+    check_cancelled: &'a dyn Fn() -> io::Result<()>,
     wait_for_idle: &'a dyn Fn() -> io::Result<()>,
 }
 
@@ -203,7 +204,7 @@ impl Walk<'_> {
         depth: usize,
         inherited: &Inherited,
     ) -> io::Result<()> {
-        (self.history.wait_for_idle)()?;
+        (self.history.check_cancelled)()?;
         let before = directory_revision(dir)?;
         if depth > 128 || !self.directories.insert((before.0, before.1)) {
             return Err(io::Error::other(
@@ -310,6 +311,9 @@ impl Walk<'_> {
         for name in &names {
             let path = relative.join(name);
             if let Err(error) = self.visit_entry(dir, name, &path, depth, &below, &mut siblings) {
+                if error.kind() == ErrorKind::Interrupted {
+                    return Err(error);
+                }
                 self.skip(&path, &error);
                 complete = false;
                 if suffix(&path) == "nfo"
@@ -731,10 +735,11 @@ impl Walk<'_> {
                 },
             );
             fadvise::drop_scanned(&file, rev);
+            let result = result?;
             if fs_safe::stat(&file)?.revision() != rev {
                 return Err(io::Error::other("file changed during library scan"));
             }
-            let Some((head_hash, report)) = result? else {
+            let Some((head_hash, report)) = result else {
                 self.scanned.rejected.insert(path.to_path_buf(), rev);
                 return Ok(None);
             };
@@ -953,7 +958,7 @@ fn scan_root(
     fast: LibraryCache,
     roots: &HashSet<(i64, i64)>,
     populated: bool,
-) -> RootScan {
+) -> io::Result<RootScan> {
     let started = Instant::now();
     let root_path = cfg.path.to_str().expect("validated root").to_owned();
     let saved = saved.filter(|l| Path::new(&l.root_path) == cfg.path);
@@ -997,6 +1002,7 @@ fn scan_root(
                 library.status = "online".into();
                 library.last_scan_at = Some(chrono::Utc::now().to_rfc3339());
             }
+            Err(error) if error.kind() == ErrorKind::Interrupted => return Err(error),
             Err(error) => {
                 library.status = "offline".into();
                 issue = Some(classify_root_error(cfg, &error));
@@ -1008,7 +1014,7 @@ fn scan_root(
         library.scan_ms = i64::try_from(started.elapsed().as_millis()).ok();
     }
     walk.scanned.images_changed |= walk.scanned.images.len() != known_images;
-    RootScan {
+    Ok(RootScan {
         library,
         remounted,
         stable_inodes,
@@ -1017,7 +1023,7 @@ fn scan_root(
         incomplete: walk.incomplete,
         unreadable_shows: walk.unreadable_shows,
         cache: walk.scanned,
-    }
+    })
 }
 
 /// A prepared scoped scan ready to be committed atomically once the caller
@@ -1026,6 +1032,8 @@ pub struct PreparedScopedScan {
     pub libraries: Vec<LocalLibrary>,
     pub updates: Vec<LocalFileUpdate>,
     pub missing: Vec<String>,
+    /// Rows whose identity was decided before a movie hash was available.
+    pub head_matches: HashSet<String>,
     pub scanned_caches: ScanCache,
     pub updated_issues: HashMap<String, Option<RootIssue>>,
     pub statuses: HashMap<String, String>,
@@ -1034,6 +1042,10 @@ pub struct PreparedScopedScan {
     pub shows: LocalShowChanges,
     /// Every artwork file the scan refers to.
     pub(crate) art: Vec<ArtRoot>,
+}
+
+fn scan_cancelled() -> io::Error {
+    io::Error::new(ErrorKind::Interrupted, "library scan cancelled")
 }
 
 /// Walk, probe, and verify the selected libraries without mutating Turso yet.
@@ -1045,14 +1057,20 @@ pub async fn prepare_scoped_scan(
     target_ids: Option<HashSet<String>>,
     selected_caches: ScanCache,
     force: bool,
+    captured_gen: u64,
+    pause_budget: &mut Duration,
 ) -> Result<PreparedScopedScan> {
     let invalidated = state.local.scan_invalidated.subscribe();
+    if state.local_generation() != captured_gen {
+        return Err(scan_cancelled().into());
+    }
     let db = &state.db;
     if configs.is_empty() {
         return Ok(PreparedScopedScan {
             libraries: Vec::new(),
             updates: Vec::new(),
             missing: Vec::new(),
+            head_matches: HashSet::new(),
             scanned_caches: ScanCache::new(),
             updated_issues: HashMap::new(),
             statuses: HashMap::new(),
@@ -1075,6 +1093,7 @@ pub async fn prepare_scoped_scan(
             libraries: Vec::new(),
             updates: Vec::new(),
             missing: Vec::new(),
+            head_matches: HashSet::new(),
             scanned_caches: ScanCache::new(),
             updated_issues: HashMap::new(),
             statuses: HashMap::new(),
@@ -1136,24 +1155,36 @@ pub async fn prepare_scoped_scan(
     // Dropping a spawn_blocking handle doesn't stop the walk. Wake a paused
     // worker on cancellation, shutdown or a superseding library edit.
     let (cancel, _running) = tokio::sync::watch::channel(());
-    let (scans, previous, saved) = tokio::task::spawn_blocking(move || {
+    let remaining = std::cell::Cell::new(*pause_budget);
+    let (scans, previous, saved, left) = tokio::task::spawn_blocking(move || {
+        let check_cancelled = || {
+            if cancel.is_closed() || invalidated.has_changed().unwrap_or(true) || *shutdown.borrow()
+            {
+                return Err(scan_cancelled());
+            }
+            Ok(())
+        };
         let wait_for_idle = || {
-            if relays.is_closed() {
+            check_cancelled()?;
+            if relays.is_closed() || remaining.get().is_zero() {
                 return Ok(());
             }
             #[cfg(test)]
             paused.notify_one();
             let mut changed = invalidated.clone();
             let mut stopping = shutdown.clone();
+            let started = Instant::now();
             tokio::runtime::Handle::current().block_on(async {
                 tokio::select! {
-                    _ = relays.closed() => return Ok(()),
                     _ = cancel.closed() => {},
                     _ = changed.changed() => {},
                     _ = stopping.wait_for(|stop| *stop) => {},
+                    _ = relays.closed() => {},
+                    _ = tokio::time::sleep(remaining.get()) => {},
                 }
-                Err(io::Error::other("library scan cancelled"))
-            })
+            });
+            remaining.set(remaining.get().saturating_sub(started.elapsed()));
+            check_cancelled()
         };
         let history = ScanHistory {
             previous: &previous,
@@ -1162,6 +1193,7 @@ pub async fn prepare_scoped_scan(
                 .filter(|f| f.os_hash.is_some())
                 .map(|f| (f.revision.size_bytes, f.head_hash.as_deref()))
                 .collect(),
+            check_cancelled: &check_cancelled,
             wait_for_idle: &wait_for_idle,
         };
         let mut selected_caches = selected_caches;
@@ -1170,6 +1202,7 @@ pub async fn prepare_scoped_scan(
         let scans: Vec<_> = selected_configs
             .into_iter()
             .map(|cfg| {
+                check_cancelled()?;
                 let mut fast = selected_caches.remove(&cfg.id).unwrap_or_default();
                 if force {
                     fast.directories.clear();
@@ -1182,18 +1215,20 @@ pub async fn prepare_scoped_scan(
                     fast,
                     &roots,
                     populated.contains(cfg.id.as_str()),
-                );
+                )?;
                 if root.library.status == "online"
                     && let Some(stamp) = root.library.root
                 {
                     roots.insert(stamp);
                 }
-                (cfg, root)
+                Ok((cfg, root))
             })
-            .collect();
-        (scans, previous, saved)
+            .collect::<io::Result<_>>()?;
+        check_cancelled()?;
+        Ok::<_, io::Error>((scans, previous, saved, remaining.get()))
     })
-    .await?;
+    .await??;
+    *pause_budget = left;
 
     anyhow::ensure!(
         !*state.watch.shutdown_rx().borrow(),
@@ -1258,6 +1293,7 @@ pub async fn prepare_scoped_scan(
         }
     }
     let mut claimed = HashSet::new();
+    let mut head_matches = HashSet::new();
     // Pair every file with its earlier row first: a show folder keeps its id
     // through a rename because its files bring it along.
     let mut found_files = Vec::new();
@@ -1287,6 +1323,13 @@ pub async fn prepare_scoped_scan(
                 .or(same_path_copy)
                 .or(copied)
                 .filter(|f| claimed.insert(f.file_id.clone()));
+            // Include remount evidence even when an unreadable NFO later
+            // causes us to keep the existing row without writing an update.
+            if seen.report.is_some()
+                && let Some(f) = old.filter(|f| f.os_hash.is_none() && same_hash(f, seen))
+            {
+                head_matches.insert(f.file_id.clone());
+            }
             // The common case on a warm scan: nothing describes the file but its
             // name, and nothing about it changed. Don't even parse that.
             let undescribed =
@@ -1440,6 +1483,17 @@ pub async fn prepare_scoped_scan(
                     )
                 }
             };
+            // A comparison tail is identity evidence only. Carry playback
+            // facts across verified moves, never across an in-place edit
+            // (metadata between the two hash windows may have changed).
+            let verified = old.filter(|f| {
+                f.os_hash.is_some()
+                    && same_hash(f, seen)
+                    && (seen.report.is_none()
+                        || scan.remounted
+                        || f.library_id != cfg.id
+                        || f.rel_path != seen.path)
+            });
             let mut file = LocalFile {
                 certification: parsed.certification.clone(),
                 file_id,
@@ -1448,7 +1502,7 @@ pub async fn prepare_scoped_scan(
                 rel_path: seen.path.clone(),
                 revision: seen.revision,
                 head_hash: seen.head_hash.clone(),
-                os_hash: seen.os_hash.clone(),
+                os_hash: verified.and_then(|f| f.os_hash.clone()),
                 probed_fp: fingerprint,
                 media_kind: parsed.kind.as_str().into(),
                 title,
@@ -1567,13 +1621,15 @@ pub async fn prepare_scoped_scan(
                     .updates
                     .push(updates.len());
             }
-            // A verified move must not overwrite complete playback facts
-            // with the partial facts available from the scan window.
             let facts = seen
                 .report
                 .as_ref()
-                .filter(|_| !old.is_some_and(|f| f.os_hash.is_some() && same_hash(f, seen)))
-                .map(|report| facts_row(&file.uid, 0, report));
+                .filter(|_| verified.is_none())
+                .map(|report| {
+                    let mut row = facts_row(&file.uid, 0, report);
+                    row.os_file_hash = None;
+                    row
+                });
             let mut sidecars = seen.sidecars.clone();
             if let Some(prev) = old
                 && prev.library_id == cfg.id
@@ -1850,6 +1906,7 @@ pub async fn prepare_scoped_scan(
             libraries: failed,
             updates: Vec::new(),
             missing: Vec::new(),
+            head_matches: HashSet::new(),
             scanned_caches: ScanCache::new(),
             updated_issues,
             statuses,
@@ -1873,6 +1930,7 @@ pub async fn prepare_scoped_scan(
         libraries,
         updates,
         missing,
+        head_matches,
         scanned_caches,
         updated_issues,
         statuses,
@@ -2325,6 +2383,7 @@ mod tests {
                 &ScanHistory {
                     previous: &HashMap::new(),
                     hashed: HashSet::new(),
+                    check_cancelled: &|| Ok(()),
                     wait_for_idle: &|| Ok(()),
                 },
                 None,
@@ -2332,6 +2391,7 @@ mod tests {
                 &HashSet::new(),
                 false,
             )
+            .unwrap()
         };
         STEM_CHECKS.set(0);
         let wide = scan();
