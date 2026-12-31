@@ -2446,6 +2446,7 @@ class MainActivity :
 
     private fun touchOsd() {
         lastInputAt = SystemClock.elapsedRealtime()
+        engineView?.ensureSurfaceVisible()
     }
 
     private fun stopRequested() {
