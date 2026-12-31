@@ -73,6 +73,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             nfo_locked INTEGER NOT NULL DEFAULT 0, nfo_title TEXT, nfo_sort_title TEXT,
             nfo_overview TEXT, nfo_aired TEXT, nfo_runtime_mins INTEGER, nfo_set_name TEXT,
             nfo_year INTEGER, poster_path TEXT, backdrop_path TEXT, still_path TEXT, clearlogo_path TEXT,
+            head_hash TEXT,
             UNIQUE(library_id, rel_path)
         );
         CREATE TABLE IF NOT EXISTS local_shows (
@@ -110,6 +111,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
     .await?;
     crate::ensure_column(conn, "local_libraries", "sentinel_stamp", "TEXT").await?;
     for (table, column, ty) in [
+        ("local_files", "head_hash", "TEXT"),
         ("local_files", "certification", "TEXT"),
         ("local_files", "local_show_id", "TEXT"),
         ("local_files", "nfo_locked", "INTEGER NOT NULL DEFAULT 0"),
@@ -250,6 +252,8 @@ pub struct LocalFile {
     pub library_id: String,
     pub rel_path: String,
     pub revision: FileRevision,
+    /// SHA-256 of the first 64 KiB. Older inventories have only the movie hash.
+    pub head_hash: Option<String>,
     pub os_hash: Option<String>,
     pub probed_fp: i64,
     pub media_kind: String,
@@ -477,6 +481,13 @@ pub struct LocalSidecar {
     pub mtime_ns: i64,
 }
 
+pub struct LocalProbeStatus {
+    pub os_hash: Option<String>,
+    pub container: Option<String>,
+    pub has_cues: Option<i64>,
+    pub evidence: Option<i64>,
+}
+
 pub struct LocalFileUpdate {
     pub file: LocalFile,
     pub units: Vec<LocalUnit>,
@@ -500,9 +511,9 @@ const COLS: &str = "f.file_id, f.uid, f.library_id, f.rel_path, f.dev, f.ino, f.
     f.mtime_ns, f.os_hash, f.probed_fp, f.media_kind, f.title, f.year, f.tmdb_id, f.imdb_id,
     f.work_id, f.match_state, f.missing_since, f.certification, f.local_show_id, f.nfo_locked,
     f.nfo_title, f.nfo_sort_title, f.nfo_overview, f.nfo_aired, f.nfo_runtime_mins, f.nfo_set_name,
-    f.poster_path, f.backdrop_path, f.still_path, f.clearlogo_path, f.nfo_year";
+    f.poster_path, f.backdrop_path, f.still_path, f.clearlogo_path, f.nfo_year, f.head_hash";
 /// Number of columns in [`COLS`]: where a joined query's own columns start.
-const COL_COUNT: usize = 32;
+const COL_COUNT: usize = 33;
 const UNIT_COLS: &str = "u.season, u.episode, u.abs_episode, u.airs_before_season,
     u.airs_before_episode, u.airs_after_season, u.unit_title, u.unit_overview, u.unit_aired,
     u.from_nfo, u.unit_locked, u.unit_runtime_mins";
@@ -524,6 +535,7 @@ fn file_row(r: &Row) -> Result<LocalFile> {
             size_bytes: r.get(6)?,
             mtime_ns: r.get(7)?,
         },
+        head_hash: r.get(32)?,
         os_hash: r.get(8)?,
         probed_fp: r.get(9)?,
         media_kind: r.get(10)?,
@@ -1119,6 +1131,85 @@ impl VelvetDb {
             .await?
             .into_iter()
             .next())
+    }
+
+    /// Direct playback can issue many range requests. Check the pinned
+    /// revision and its probe in one indexed lookup without loading tracks,
+    /// artwork or NFO data. Expired or mismatched facts leave the hash usable.
+    pub async fn local_probe_status(&self, file: &LocalFile) -> Result<Option<LocalProbeStatus>> {
+        let r = file.revision;
+        let conn = self.lock_conn().await?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.os_hash, p.container, p.has_cues, p.evidence
+             FROM local_files f JOIN local_libraries l USING(library_id)
+             LEFT JOIN release_facts p ON p.info_hash=f.uid AND p.file_idx=0 AND p.os_file_hash=f.os_hash
+             WHERE f.file_id=?1 AND f.uid=?2 AND f.library_id=?3 AND f.rel_path=?4
+               AND f.dev=?5 AND f.ino=?6 AND f.size_bytes=?7 AND f.mtime_ns=?8
+               AND f.missing_since IS NULL AND l.status='online'"
+        ).await?;
+        let mut rows = stmt
+            .query(params![
+                file.file_id.as_str(),
+                file.uid.as_str(),
+                file.library_id.as_str(),
+                file.rel_path.as_str(),
+                r.dev,
+                r.ino,
+                r.size_bytes,
+                r.mtime_ns
+            ])
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(LocalProbeStatus {
+            os_hash: row.get(0)?,
+            container: row.get(1)?,
+            has_cues: row.get(2)?,
+            evidence: row.get(3)?,
+        }))
+    }
+
+    /// A playback probe can finish after a rescan, removal or remount. Only
+    /// publish both copies of the hash for the exact live revision we opened.
+    pub async fn store_local_probe(
+        &self,
+        file: &LocalFile,
+        facts: &ReleaseFactsRow,
+    ) -> Result<bool> {
+        anyhow::ensure!(facts.info_hash == file.uid && facts.file_idx == 0);
+        let r = file.revision;
+        self.write_tx("failed to store local probe", async |conn| {
+            let updated = conn
+                .execute(
+                    "UPDATE local_files SET os_hash=?1
+                 WHERE file_id=?2 AND uid=?3 AND library_id=?4 AND rel_path=?5
+                   AND dev=?6 AND ino=?7 AND size_bytes=?8 AND mtime_ns=?9
+                   AND missing_since IS NULL AND library_id IN
+                       (SELECT library_id FROM local_libraries WHERE status='online')",
+                    params![
+                        facts.os_file_hash.as_deref(),
+                        file.file_id.as_str(),
+                        file.uid.as_str(),
+                        file.library_id.as_str(),
+                        file.rel_path.as_str(),
+                        r.dev,
+                        r.ino,
+                        r.size_bytes,
+                        r.mtime_ns
+                    ],
+                )
+                .await?;
+            if updated == 0 {
+                return Ok(false);
+            }
+            anyhow::ensure!(
+                write_facts(&mut facts_upsert(conn), facts).await?,
+                "newer local probe already stored"
+            );
+            Ok(true)
+        })
+        .await
     }
 
     /// Live inventory for title details, including shows without a selected episode.
@@ -1768,12 +1859,16 @@ const UPSERT_FILE: &str = "INSERT INTO local_files
     (file_id, uid, library_id, rel_path, dev, ino, size_bytes, mtime_ns, os_hash, probed_fp,
     media_kind, title, year, tmdb_id, imdb_id, work_id, match_state, missing_since, indexed_at, certification,
     local_show_id, nfo_locked, nfo_title, nfo_sort_title, nfo_overview, nfo_aired, nfo_runtime_mins,
-    nfo_set_name, poster_path, backdrop_path, still_path, clearlogo_path, nfo_year)
+    nfo_set_name, poster_path, backdrop_path, still_path, clearlogo_path, nfo_year, head_hash)
     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?19,
-        ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)
+        ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)
      ON CONFLICT(file_id) DO UPDATE SET library_id=excluded.library_id, rel_path=excluded.rel_path,
      dev=excluded.dev, ino=excluded.ino, size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns,
-     os_hash=excluded.os_hash, probed_fp=excluded.probed_fp, media_kind=excluded.media_kind, title=excluded.title,
+     head_hash=excluded.head_hash,
+     os_hash=CASE WHEN (local_files.dev,local_files.ino,local_files.size_bytes,local_files.mtime_ns)
+                     = (excluded.dev,excluded.ino,excluded.size_bytes,excluded.mtime_ns)
+                  THEN COALESCE(excluded.os_hash,local_files.os_hash) ELSE excluded.os_hash END,
+     probed_fp=excluded.probed_fp, media_kind=excluded.media_kind, title=excluded.title,
      year=excluded.year, certification=excluded.certification,
      tmdb_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.tmdb_id ELSE excluded.tmdb_id END,
      imdb_id=CASE WHEN local_files.match_state=2 AND local_files.media_kind=excluded.media_kind THEN local_files.imdb_id ELSE excluded.imdb_id END,
@@ -1842,7 +1937,7 @@ async fn write_scan(
     let mut insert_file_unit = InventoryWrite::new(conn, INSERT_FILE_UNIT);
     let mut delete_file_sidecars = InventoryWrite::new(conn, DELETE_FILE_SIDECARS);
     let mut insert_file_sidecar = InventoryWrite::new(conn, INSERT_FILE_SIDECAR);
-    let mut facts_stmt = facts_upsert(conn);
+    let mut facts_stmt = crate::releases::scan_facts_upsert(conn);
 
     // Vacate paths before filling them, including both sides of filename swaps.
     for update in updates {
@@ -1893,7 +1988,8 @@ async fn write_scan(
                 f.art.backdrop.as_deref(),
                 f.art.still.as_deref(),
                 f.art.clearlogo.as_deref(),
-                f.nfo.year
+                f.nfo.year,
+                f.head_hash.as_deref()
             ])
             .await?;
         delete_file_units.execute((f.file_id.as_str(),)).await?;
@@ -2350,6 +2446,45 @@ mod tests {
         INSERT INTO local_file_units VALUES ('f001', 1, 1, 12);";
 
     #[tokio::test]
+    async fn head_hash_upgrade_preserves_movie_hash() {
+        let (db, dir) = test_db("local-head-hash").await;
+        let path = dir.0.join("velvet.db");
+        let mut old = file(1, "Movie", &[]);
+        db.apply_local_scan(&[library()], std::slice::from_ref(&old), &[])
+            .await
+            .unwrap();
+        {
+            let conn = db.lock_write_conn().await.unwrap();
+            conn.execute_batch("ALTER TABLE local_files DROP COLUMN head_hash")
+                .await
+                .unwrap();
+            conn.execute(format!("PRAGMA user_version = {}", 0x560D_i64 << 16), ())
+                .await
+                .unwrap();
+        }
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        let migrated = db.local_file(&old.file.file_id).await.unwrap().unwrap();
+        assert_eq!(migrated.head_hash, None);
+        assert_eq!(migrated.os_hash, old.file.os_hash);
+        assert!(dir.0.join("velvet.db.pre-560d").exists());
+        old.file.head_hash = Some("a".repeat(64));
+        db.apply_local_scan(&[], std::slice::from_ref(&old), &[])
+            .await
+            .unwrap();
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        let saved = db.local_file(&old.file.file_id).await.unwrap().unwrap();
+        assert_eq!(saved.head_hash, old.file.head_hash);
+        assert_eq!(saved.os_hash, old.file.os_hash);
+        let conn = db.lock_write_conn().await.unwrap();
+        let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version")
+            .await
+            .unwrap();
+        assert_eq!(stamp >> 16, 0x560E);
+    }
+
+    #[tokio::test]
     async fn the_previous_schema_gains_local_shows_and_loses_nothing() {
         let (db, dir) = test_db("local-shows-upgrade").await;
         let path = dir.0.join("velvet.db");
@@ -2391,7 +2526,7 @@ mod tests {
             let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version")
                 .await
                 .unwrap();
-            assert_eq!(stamp >> 16, 0x560D);
+            assert_eq!(stamp >> 16, crate::SCHEMA_EPOCH);
         }
         // The copy to go back to is the old schema.
         let backup = rusqlite::Connection::open(dir.0.join("velvet.db.pre-560c")).unwrap();
@@ -2414,7 +2549,7 @@ mod tests {
         assert!(db.local_show_view(SHOW).is_some());
 
         // A build that is one schema behind refuses the file and leaves it alone.
-        let newer = 0x560E_i64 << 16;
+        let newer = (crate::SCHEMA_EPOCH + 1) << 16;
         {
             let conn = db.lock_write_conn().await.unwrap();
             conn.execute(format!("PRAGMA user_version = {newer}"), ())
@@ -2429,7 +2564,11 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(stamp, newer);
-        assert!(!dir.0.join("velvet.db.pre-560e").exists());
+        assert!(
+            !dir.0
+                .join(format!("velvet.db.pre-{:04x}", newer >> 16))
+                .exists()
+        );
     }
 
     #[tokio::test]

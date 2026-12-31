@@ -323,11 +323,14 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/subtitles/file/{filename}", get(subtitle_file))
         // Watch Here media: no bearer (a native <video> cannot send one), the session
         // capability instead; outside CORS and compression.
-        .merge(crate::watch::routes::media_routes())
         .merge(crate::local::stream::media_routes())
-        .merge(crate::adapters::media_routes())
-        .merge(crate::addon_media::media_routes())
-        .merge(crate::lan_ignition::media_routes())
+        .merge(
+            crate::watch::routes::media_routes()
+                .merge(crate::adapters::media_routes())
+                .merge(crate::addon_media::media_routes())
+                .merge(crate::lan_ignition::media_routes())
+                .route_layer(middleware::from_fn_with_state(state.clone(), track_relay)),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_trusted_host,
@@ -347,6 +350,51 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             }),
         )
         .with_state(state)
+}
+
+/// Keep indexing off the disk until the response body is consumed or
+/// dropped. Direct local playback holds the same guard in its file reader.
+async fn track_relay(
+    State(state): State<Arc<BrainState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let response = next.run(request).await;
+    if !response.status().is_success() || axum::body::HttpBody::is_end_stream(response.body()) {
+        return response;
+    }
+    response.map(|body| {
+        Body::new(RelayBody {
+            body,
+            _relay: state.watch.relays.subscribe(),
+        })
+    })
+}
+
+// Preserve trailers and exact sizes so Hyper can still set Content-Length.
+struct RelayBody {
+    body: Body,
+    _relay: tokio::sync::watch::Receiver<()>,
+}
+
+impl http_body::Body for RelayBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
 }
 
 /// A request path as a span or a log line may show it: a path segment that

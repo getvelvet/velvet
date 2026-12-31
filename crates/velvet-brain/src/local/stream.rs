@@ -23,8 +23,12 @@ use super::{
     LibraryLease, LocalLibraryConfig, fadvise, filename, fs_safe, preflight, probe, valid_id,
 };
 use crate::BrainState;
-use crate::preflight::{ProbeReport, sniff};
+use crate::preflight::{
+    CuesState, EVIDENCE_LOCAL_EXTENDED, EVIDENCE_TRACKS_COMPLETE, ProbeReport, cues::CueIndex,
+    facts_row, sniff,
+};
 use crate::watch::proxy::{self, ByteRange, RelayCtx};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit};
 
 pub(crate) const TICKET_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const PAYLOAD: usize = 8 + 8 + 4 * 8 + 32 + 16;
@@ -34,11 +38,19 @@ const CHUNK: u64 = 1024 * 1024;
 /// A server-owned origin. Neither host paths nor an HTTP URL supplied by the
 /// client can create one. The root and file revisions travel with a session.
 pub(crate) struct LocalSource {
+    pub(super) relays: tokio::sync::watch::Sender<()>,
     pub cfg: LocalLibraryConfig,
     pub lease: Arc<LibraryLease>,
     pub root: (i64, i64),
     pub sentinel_stamp: Option<String>,
     pub file: LocalFile,
+}
+
+#[derive(Default)]
+pub(super) struct PlaybackProbe {
+    background: OnceCell<()>,
+    attempt: OnceCell<probe::Attempt>,
+    cues: OnceCell<Option<Arc<CueIndex>>>,
 }
 
 impl LocalSource {
@@ -65,16 +77,142 @@ impl LocalSource {
             .unwrap_or(Err(StatusCode::GONE))
     }
 
-    pub async fn probe(self: &Arc<Self>) -> Option<ProbeReport> {
+    /// Range requests and Watch Here can race on the first play. Share the
+    /// in-flight read even when they resolved different LocalSource snapshots.
+    fn flight(&self, state: &BrainState) -> Arc<PlaybackProbe> {
+        let mut probes = state.local.playback_probes.lock().expect("local probes");
+        probes.retain(|_, cell| cell.strong_count() > 0);
+        let slot = probes
+            .entry((self.file.uid.clone(), self.file.revision))
+            .or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let cell = Arc::new(PlaybackProbe::default());
+            *slot = Arc::downgrade(&cell);
+            cell
+        })
+    }
+
+    pub async fn probe_for_watch(
+        self: &Arc<Self>,
+        state: &BrainState,
+    ) -> Option<(ProbeReport, Option<Arc<CueIndex>>)> {
+        let flight = self.flight(state);
+        let attempt = flight
+            .attempt
+            .get_or_try_init(|| async { self.probe_once(state, None).await.ok_or(()) })
+            .await
+            .ok()?;
+        if !attempt.parsed {
+            return None;
+        }
+        let report = &attempt.report;
+        let cues = if report.facts.container == crate::preflight::model::Container::Mkv
+            && report.facts.cues == CuesState::Present
+        {
+            flight
+                .cues
+                .get_or_init(|| async { self.read_cue_index().await.map(Arc::new) })
+                .await
+                .clone()
+        } else {
+            None
+        };
+        Some((report.clone(), cues))
+    }
+
+    pub(super) async fn background_probe(self: &Arc<Self>, state: &BrainState) {
+        let flight = self.flight(state);
+        // Queue once per revision, outside the attempt cell so a foreground
+        // request never waits for the background slot on another file.
+        flight
+            .background
+            .get_or_init(|| async {
+                let Ok(slot) = state
+                    .local
+                    .playback_probe_slot
+                    .clone()
+                    .acquire_owned()
+                    .await
+                else {
+                    return;
+                };
+                let _ = flight
+                    .attempt
+                    .get_or_try_init(|| async {
+                        self.probe_once(state, Some(slot)).await.ok_or(())
+                    })
+                    .await;
+            })
+            .await;
+    }
+
+    async fn probe_once(
+        self: &Arc<Self>,
+        state: &BrainState,
+        slot: Option<OwnedSemaphorePermit>,
+    ) -> Option<probe::Attempt> {
+        let current = state.db.local_probe_status(&self.file).await.ok()??;
+        let cues = current
+            .has_cues
+            .map_or(CuesState::Unknown, CuesState::from_db);
+        // Only facts joined to the pinned file's current hash carry this
+        // bit. Expiration or a revision reset makes a new attempt eligible.
+        let evidence = current.evidence.unwrap_or_default();
+        let complete = cues != CuesState::Unknown
+            && (matches!(current.container.as_deref(), Some("ts" | "avi"))
+                || evidence & EVIDENCE_TRACKS_COMPLETE != 0);
+        if slot.is_some() && (complete || evidence & EVIDENCE_LOCAL_EXTENDED != 0) {
+            // A direct range needs no in-memory report. Leave the cell
+            // uninitialized for a concurrent Watch Here request.
+            return None;
+        }
+        let needs_hash = current.os_hash.is_none();
+        let hash = current.os_hash;
         let source = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let file = source.open().ok()?;
-            let report = probe::probe(&file, source.file.revision.size_bytes as u64).ok()??;
-            (fs_safe::stat(&file).ok()?.revision() == source.file.revision).then_some(report)
+        let attempt = tokio::task::spawn_blocking(move || {
+            let read = || {
+                let file = source.open().ok()?;
+                let attempt = probe::probe(
+                    source.file.revision.size_bytes as u64,
+                    hash,
+                    cues,
+                    |at, len| {
+                        if source.lease.is_revoked() {
+                            return Err(io::ErrorKind::BrokenPipe.into());
+                        }
+                        probe::read_at(&file, at, len)
+                    },
+                )
+                .ok()??;
+                (fs_safe::stat(&file).ok()?.revision() == source.file.revision).then_some(attempt)
+            };
+            if let Some(_slot) = slot {
+                crate::process::background_io(read)
+            } else {
+                read()
+            }
         })
         .await
-        .ok()
-        .flatten()
+        .ok()??;
+        if self.lease.is_revoked() {
+            return None;
+        }
+        if !complete {
+            let mut facts = facts_row(&self.file.uid, 0, &attempt.report);
+            facts.evidence |= EVIDENCE_LOCAL_EXTENDED;
+            // Serialize only publication with scan commit, never file I/O.
+            let mut gate = state.local.publish_gate.lock().await;
+            if needs_hash
+                && facts.os_file_hash.is_some()
+                && let Some(edits) = gate.as_mut()
+            {
+                edits.new_hashes.insert(self.file.file_id.clone());
+            }
+            if let Err(error) = state.db.store_local_probe(&self.file, &facts).await {
+                tracing::warn!(%error, "could not persist local playback facts");
+            }
+        }
+        Some(attempt)
     }
 
     pub async fn read_range(self: &Arc<Self>, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -136,7 +274,7 @@ impl LocalSource {
     }
 
     /// Read a local MKV's `Cues` index (bounded by the same caps as remote preflight).
-    pub async fn read_cue_index(self: &Arc<Self>) -> Option<crate::preflight::cues::CueIndex> {
+    async fn read_cue_index(self: &Arc<Self>) -> Option<CueIndex> {
         let source = self.clone();
         tokio::task::spawn_blocking(move || {
             let file = source.open().ok()?;
@@ -568,7 +706,14 @@ async fn media(
         Ok(range) => range,
         Err(_) => return proxy::unsatisfiable(Some(source.file.revision.size_bytes as u64)),
     };
-    relay(source, range, method == Method::HEAD, None, |_| {}).await
+    let head = method == Method::HEAD;
+    let response = relay(source.clone(), range, head, None, |_| {}).await;
+    // A direct TV play bypasses Watch Here planning. Keep its first byte
+    // independent of the optional hash and seek index.
+    if !head && response.status().is_success() {
+        tokio::spawn(async move { source.background_probe(&state).await });
+    }
+    response
 }
 
 pub(crate) fn request_range(headers: &HeaderMap) -> Result<ByteRange, proxy::Unsatisfiable> {
@@ -705,6 +850,7 @@ async fn load_sidecar(
 /// Each response owns its file cursor. Only read on demand: a paused body
 /// must check the revision again before it can give Hyper any more bytes.
 struct Reader {
+    _relay: tokio::sync::watch::Receiver<()>,
     file: Arc<File>,
     residency: fadvise::Residency,
     revision: FileRevision,
@@ -835,6 +981,7 @@ pub(crate) async fn relay(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let lease = source.lease.clone();
+    let relay = source.relays.subscribe();
     let opened = tokio::task::spawn_blocking(move || {
         let mut file = source.open()?;
         let signature = probe::read_at(&file, 0, 384).map_err(|_| StatusCode::GONE)?;
@@ -867,6 +1014,7 @@ pub(crate) async fn relay(
         let lease_rx = lease.subscribe();
         let file = Arc::new(file);
         let reader = Reader {
+            _relay: relay,
             residency: fadvise::Residency::new(&file, revision, &lease, start, sample),
             file,
             revision,
@@ -934,4 +1082,89 @@ pub(crate) async fn relay(
         *response.status_mut() = StatusCode::PARTIAL_CONTENT;
     }
     response
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn direct_ranges_probe_a_truncated_mkv_only_once() {
+    use super::tests::{config, state};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    std::fs::create_dir(&cfg.path).unwrap();
+    std::fs::write(cfg.path.join(".mounted"), "").unwrap();
+    let mut bytes = crate::preflight::mkv::local_fixture(true);
+    bytes.truncate(fs_safe::MIN_VIDEO as usize); // inside the first Cluster, before Cues
+    std::fs::write(cfg.path.join("Film.mkv"), bytes).unwrap();
+    let brain = state(&dir, cfg, false).await;
+    let file = brain.db.local_inventory().await.unwrap().pop().unwrap();
+    let source = brain
+        .local_source(None, Some(&file.uid))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let first = source.flight(&brain);
+    source.background_probe(&brain).await;
+    let report = &first.attempt.get().unwrap().report;
+    assert_eq!(report.facts.cues, CuesState::Unknown);
+    assert!(report.os_file_hash.is_some());
+    drop(first);
+
+    // A new flight cannot reuse the in-memory report. The persisted
+    // attempt should make the range skip disk I/O and the facts write.
+    let next = source.flight(&brain);
+    source.background_probe(&brain).await;
+    assert!(next.background.initialized());
+    assert!(!next.attempt.initialized());
+    let status = brain.db.local_probe_status(&file).await.unwrap().unwrap();
+    assert_ne!(status.evidence.unwrap() & EVIDENCE_LOCAL_EXTENDED, 0);
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn direct_ranges_remember_a_rejected_mp4_but_retry_io_errors() {
+    use super::tests::{config, state};
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    let mut bytes = crate::preflight::mp4::local_fixture();
+    let moov = bytes.windows(4).position(|w| w == b"moov").unwrap();
+    bytes.truncate(moov + 2); // header is visible only after the head probe
+    let path = cfg.path.join("Film.mp4");
+    fs::write(&path, &bytes).unwrap();
+    let brain = state(&dir, cfg, false).await;
+    let file = brain.db.local_inventory().await.unwrap().pop().unwrap();
+    let source = brain
+        .local_source(None, Some(&file.uid))
+        .await
+        .unwrap()
+        .unwrap();
+    let status = async || brain.db.local_probe_status(&file).await.unwrap().unwrap();
+
+    let away = dir.path().join("away");
+    fs::rename(&path, &away).unwrap();
+    source.background_probe(&brain).await;
+    assert!(status().await.os_hash.is_none());
+    fs::rename(away, path).unwrap();
+
+    let first = source.flight(&brain);
+    source.background_probe(&brain).await;
+    assert!(!first.attempt.get().unwrap().parsed);
+    assert!(source.probe_for_watch(&brain).await.is_none());
+    let saved = status().await;
+    assert_eq!(saved.container.as_deref(), Some("mp4"));
+    assert_eq!(saved.evidence, Some(EVIDENCE_LOCAL_EXTENDED));
+    assert_eq!(
+        saved.os_hash,
+        crate::preflight::oshash::opensubtitles_hash(&bytes, &bytes, bytes.len() as u64)
+    );
+    drop(first);
+
+    let next = source.flight(&brain);
+    source.background_probe(&brain).await;
+    assert!(!next.attempt.initialized());
 }

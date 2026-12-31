@@ -1569,6 +1569,9 @@ type ContentProbeEntry = (Instant, Arc<ProbedSource>, Option<Arc<SparseBytes>>);
 type FfmpegAttempt = Arc<tokio::sync::OnceCell<Result<(), FfmpegProbeError>>>;
 
 pub struct WatchService {
+    /// Each playback relay holds a receiver for its body lifetime. The scanner
+    /// waits for the last receiver to drop, including on disconnect or error.
+    pub(crate) relays: tokio::sync::watch::Sender<()>,
     root: PathBuf,
     /// [`STARTUP_DEADLINE`], and [`ADDON_STARTUP_DEADLINE`] for a relayed
     /// addon stream (tests shorten both).
@@ -1611,6 +1614,7 @@ impl WatchService {
         }
         Ok(Self {
             root,
+            relays: tokio::sync::watch::channel(()).0,
             startup_deadline: Mutex::new((STARTUP_DEADLINE, ADDON_STARTUP_DEADLINE)),
             stopping: tokio::sync::watch::channel(false).0,
             sources: Mutex::new(HashMap::new()),

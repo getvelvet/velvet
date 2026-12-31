@@ -541,13 +541,27 @@ struct ScanScheduler {
     last_results: HashMap<String, (String, String)>,
 }
 
+type PlaybackProbes =
+    HashMap<(String, velvet_db::local::FileRevision), std::sync::Weak<stream::PlaybackProbe>>;
+
+#[derive(Default)]
+pub(crate) struct ScanEdits {
+    pub(crate) matches: HashMap<String, LocalFile>,
+    new_hashes: HashSet<String>,
+}
+
 pub(crate) struct LocalMedia {
     libraries: RwLock<LibrarySnapshot>,
     edit_lock: AsyncMutex<()>,
-    // While a scan is being prepared, retain the latest manual matches.
-    // A removal or offline transition must retire those matches too.
-    pub(crate) publish_gate: AsyncMutex<Option<HashMap<String, LocalFile>>>,
+    // While a scan is being prepared, track manual matches to retire
+    // on removal and new playback hashes that can change move detection.
+    pub(crate) publish_gate: AsyncMutex<Option<ScanEdits>>,
     scan: AsyncMutex<scanner::ScanCache>,
+    scan_invalidated: watch::Sender<()>,
+    #[cfg(test)]
+    scan_paused: Arc<Notify>,
+    playback_probes: Mutex<PlaybackProbes>,
+    playback_probe_slot: Arc<Semaphore>,
     scheduler: Mutex<ScanScheduler>,
     root_issues: Mutex<HashMap<String, RootIssue>>,
     preflight_permits: Arc<Semaphore>,
@@ -566,6 +580,11 @@ impl LocalMedia {
             edit_lock: AsyncMutex::new(()),
             publish_gate: AsyncMutex::new(None),
             scan: Default::default(),
+            scan_invalidated: watch::channel(()).0,
+            #[cfg(test)]
+            scan_paused: Default::default(),
+            playback_probes: Default::default(),
+            playback_probe_slot: Arc::new(Semaphore::new(1)),
             scheduler: Default::default(),
             root_issues: Default::default(),
             preflight_permits: Arc::new(Semaphore::new(2)),
@@ -949,17 +968,58 @@ impl BrainState {
             };
             selected_caches.insert(cfg.id.clone(), entry);
         }
-        *self.local.publish_gate.lock().await = Some(HashMap::new());
-        let prepared =
-            scanner::prepare_scoped_scan(self, configs, target_ids, selected_caches, force).await;
-        phases.walk_probe_ms = walk_started.elapsed().as_secs_f64() * 1000.0;
-
-        // Coordinate DB commit + cache + issue publication with live config
-        // mutations under `publish_gate` so a superseded scan can never
-        // resurrect deleted/repointed rows in Turso or memory.
+        // One budget across all probes and retries. A paused player can
+        // keep a relay open indefinitely, including across wake from sleep.
+        let mut pause_budget = Duration::from_secs(30);
         let mut gate = self.local.publish_gate.lock().await;
-        let edits = gate.take().unwrap_or_default();
-        let mut prepared = prepared?;
+        *gate = Some(ScanEdits::default());
+        let mut prepared = loop {
+            drop(gate);
+            let result = scanner::prepare_scoped_scan(
+                self,
+                configs.clone(),
+                target_ids.clone(),
+                selected_caches,
+                force,
+                captured_gen,
+                &mut pause_budget,
+            )
+            .await;
+            gate = self.local.publish_gate.lock().await;
+            let prepared = match result {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let interrupted = error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::Interrupted);
+                    if interrupted
+                        && self.local_generation() != captured_gen
+                        && !*self.watch.shutdown_rx().borrow()
+                    {
+                        // Follow the same superseded-job path as an edit
+                        // arriving after preparation, while holding the gate.
+                        break scanner::PreparedScopedScan::default();
+                    }
+                    gate.take();
+                    return Err(error);
+                }
+            };
+            // A move/remount paired using just the head must be rechecked
+            // against any stronger evidence acquired during the walk. Warm
+            // metadata-only updates preserve a concurrent hash in SQLite.
+            let edits = gate.as_mut().expect("active scan");
+            if edits.new_hashes.is_disjoint(&prepared.head_matches) {
+                break prepared;
+            }
+            edits.new_hashes.clear();
+            selected_caches = prepared.scanned_caches;
+        };
+        phases.walk_probe_ms = walk_started.elapsed().as_secs_f64() * 1000.0;
+        let edits = gate.take().expect("active scan");
+        ensure!(
+            !*self.watch.shutdown_rx().borrow(),
+            "library scan cancelled at shutdown"
+        );
         let (live_gen, live_configs) = self.local_generation_and_configs();
         let live_ids: HashSet<&str> = live_configs.iter().map(|c| c.id.as_str()).collect();
         let superseded = captured_gen != live_gen;
@@ -975,14 +1035,15 @@ impl BrainState {
                 // A newly matched file can also change a cached remote-only
                 // result. Retire hits and make overlapping flights gather again.
                 self.prefetch.clear_resolve_cache();
-                prepared.changes.include_edits(edits.into_values());
+                prepared.changes.include_edits(edits.matches.into_values());
                 prepared.changes.refresh(self).await;
             }
             phases.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
-            for (id, entry) in prepared.scanned_caches {
+            for (id, mut entry) in prepared.scanned_caches {
                 if live_ids.contains(id.as_str()) {
                     if entry.images_changed {
                         self.save_art_index(&id, &entry.images).await;
+                        entry.images_changed = false;
                     }
                     cache.insert(id, entry);
                 }
@@ -1010,13 +1071,20 @@ impl BrainState {
         }
         if let Some(job_id) = job_id {
             let mut sched = self.local.scheduler.lock().expect("scan scheduler");
-            for (id, status) in prepared.statuses {
-                let outcome = if superseded {
-                    "superseded".into()
-                } else {
-                    status
-                };
-                sched.last_results.insert(id, (job_id.to_owned(), outcome));
+            if superseded {
+                for cfg in &configs {
+                    if live_ids.contains(cfg.id.as_str())
+                        && target_ids.as_ref().is_none_or(|set| set.contains(&cfg.id))
+                    {
+                        sched
+                            .last_results
+                            .insert(cfg.id.clone(), (job_id.to_owned(), "superseded".into()));
+                    }
+                }
+            } else {
+                for (id, status) in prepared.statuses {
+                    sched.last_results.insert(id, (job_id.to_owned(), status));
+                }
             }
         }
         // The inventory is live already: a slow or broken image never holds it up.
@@ -1098,6 +1166,7 @@ impl BrainState {
             .write()
             .unwrap()
             .publish(next, &plan.revoke);
+        self.local.scan_invalidated.send_replace(());
         if !plan.revoke.is_empty() {
             self.prefetch.clear_resolve_cache();
             changes.refresh(self).await;
@@ -1287,6 +1356,7 @@ impl BrainState {
         });
         Ok(library.and_then(|library| {
             Some(Arc::new(stream::LocalSource {
+                relays: self.watch.relays.clone(),
                 cfg,
                 lease,
                 root: library.root?,

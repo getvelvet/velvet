@@ -2519,6 +2519,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
+ "http-body",
  "icu_normalizer",
  "if-addrs",
  "libc",

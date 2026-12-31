@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use velvet_artwork::ArtworkVariant;
@@ -52,6 +52,7 @@ pub type ScanCache = HashMap<String, LibraryCache>;
 struct Seen {
     path: String,
     revision: FileRevision,
+    head_hash: Option<String>,
     os_hash: Option<String>,
     report: Option<ProbeReport>,
     sidecars: Vec<LocalSidecar>,
@@ -76,10 +77,19 @@ struct Inherited {
     shorts: bool,
 }
 
+struct ScanHistory<'a> {
+    previous: &'a HashMap<(String, String), LocalFile>,
+    /// Previously played files and pre-upgrade rows without a head digest.
+    hashed: HashSet<(i64, Option<&'a str>)>,
+    check_cancelled: &'a dyn Fn() -> io::Result<()>,
+    wait_for_idle: &'a dyn Fn() -> io::Result<()>,
+}
+
 struct Walk<'a> {
     library_id: &'a str,
     library_kind: LocalLibraryKind,
-    previous: &'a HashMap<(String, String), LocalFile>,
+    history: &'a ScanHistory<'a>,
+    remounted: bool,
     fast: LibraryCache,
     scanned: LibraryCache,
     cache_directories: bool,
@@ -194,6 +204,7 @@ impl Walk<'_> {
         depth: usize,
         inherited: &Inherited,
     ) -> io::Result<()> {
+        (self.history.check_cancelled)()?;
         let before = directory_revision(dir)?;
         if depth > 128 || !self.directories.insert((before.0, before.1)) {
             return Err(io::Error::other(
@@ -300,6 +311,9 @@ impl Walk<'_> {
         for name in &names {
             let path = relative.join(name);
             if let Err(error) = self.visit_entry(dir, name, &path, depth, &below, &mut siblings) {
+                if error.kind() == ErrorKind::Interrupted {
+                    return Err(error);
+                }
                 self.skip(&path, &error);
                 complete = false;
                 if suffix(&path) == "nfo"
@@ -693,34 +707,48 @@ impl Walk<'_> {
             return Ok(None);
         };
         let old = self
+            .history
             .previous
             .get(&(self.library_id.to_owned(), rel.clone()))
             // The probe reads video bytes only. The inventory fingerprint also
             // includes effective NFO metadata, which is known after the walk.
-            .filter(|f| f.revision == rev);
-        let (os_hash, report) = if let Some(old) = old {
-            (old.os_hash.clone(), None)
+            .filter(|f| !self.remounted && f.revision == rev);
+        let (head_hash, os_hash, report) = if let Some(old) = old {
+            (old.head_hash.clone(), old.os_hash.clone(), None)
         } else {
-            if self.fast.rejected.get(path) == Some(&rev) {
+            if !self.remounted && self.fast.rejected.get(path) == Some(&rev) {
                 self.scanned.rejected.insert(path.to_path_buf(), rev);
                 return Ok(None);
             }
+            (self.history.wait_for_idle)()?;
             let file = fs_safe::read_regular(pin)?;
-            let report = probe::probe(&file, rev.size_bytes as u64);
+            let hashed = &self.history.hashed;
+            let result = probe::index(
+                rev.size_bytes as u64,
+                |head| {
+                    hashed.contains(&(rev.size_bytes, Some(head)))
+                        || hashed.contains(&(rev.size_bytes, None))
+                },
+                |at, len| {
+                    (self.history.wait_for_idle)()?;
+                    probe::read_at(&file, at, len)
+                },
+            );
             fadvise::drop_scanned(&file, rev);
-            let report = report?;
+            let result = result?;
             if fs_safe::stat(&file)?.revision() != rev {
                 return Err(io::Error::other("file changed during library scan"));
             }
-            let Some(report) = report else {
+            let Some((head_hash, report)) = result else {
                 self.scanned.rejected.insert(path.to_path_buf(), rev);
                 return Ok(None);
             };
-            (report.os_file_hash.clone(), Some(report))
+            (Some(head_hash), report.os_file_hash.clone(), Some(report))
         };
         Ok(Some(Seen {
             path: rel,
             revision: rev,
+            head_hash,
             os_hash,
             report,
             sidecars: Vec::new(),
@@ -879,6 +907,7 @@ fn inspect_root(
     if roots.contains(&stamp) {
         return Err(io::Error::other("duplicate local library root inode"));
     }
+    walk.remounted = library.root.is_some_and(|old| old != stamp);
     walk.case_sensitive = fs_safe::is_case_sensitive(&root);
     walk.network_fs = fs_safe::is_network_fs(&root);
     let stable_inodes = fs_safe::stable_inodes(&root);
@@ -903,7 +932,8 @@ fn inspect_root(
         let marker_verified = saved_marker.is_some_and(|saved| !saved.ends_with(':'));
         let known_file = (cfg.sentinel.is_some() || !cfg.removable)
             && walk.seen.iter().any(|seen| {
-                walk.previous
+                walk.history
+                    .previous
                     .get(&(cfg.id.clone(), seen.path.clone()))
                     .is_some_and(|old| same_hash(old, seen))
             });
@@ -923,12 +953,12 @@ fn inspect_root(
 
 fn scan_root(
     cfg: &LocalLibraryConfig,
-    previous: &HashMap<(String, String), LocalFile>,
+    history: &ScanHistory<'_>,
     saved: Option<&LocalLibrary>,
     fast: LibraryCache,
     roots: &HashSet<(i64, i64)>,
     populated: bool,
-) -> RootScan {
+) -> io::Result<RootScan> {
     let started = Instant::now();
     let root_path = cfg.path.to_str().expect("validated root").to_owned();
     let saved = saved.filter(|l| Path::new(&l.root_path) == cfg.path);
@@ -945,7 +975,8 @@ fn scan_root(
     let mut walk = Walk {
         library_id: &cfg.id,
         library_kind: cfg.kind,
-        previous,
+        history,
+        remounted: false,
         fast,
         scanned: LibraryCache::default(),
         cache_directories: true,
@@ -971,6 +1002,7 @@ fn scan_root(
                 library.status = "online".into();
                 library.last_scan_at = Some(chrono::Utc::now().to_rfc3339());
             }
+            Err(error) if error.kind() == ErrorKind::Interrupted => return Err(error),
             Err(error) => {
                 library.status = "offline".into();
                 issue = Some(classify_root_error(cfg, &error));
@@ -981,8 +1013,10 @@ fn scan_root(
         }
         library.scan_ms = i64::try_from(started.elapsed().as_millis()).ok();
     }
-    walk.scanned.images_changed |= walk.scanned.images.len() != known_images;
-    RootScan {
+    // A revalidation pass can reuse hashes that have not yet been saved.
+    walk.scanned.images_changed |=
+        walk.fast.images_changed || walk.scanned.images.len() != known_images;
+    Ok(RootScan {
         library,
         remounted,
         stable_inodes,
@@ -991,15 +1025,18 @@ fn scan_root(
         incomplete: walk.incomplete,
         unreadable_shows: walk.unreadable_shows,
         cache: walk.scanned,
-    }
+    })
 }
 
 /// A prepared scoped scan ready to be committed atomically once the caller
 /// verifies the library snapshot generation has not changed under `publish_gate`.
+#[derive(Default)]
 pub struct PreparedScopedScan {
     pub libraries: Vec<LocalLibrary>,
     pub updates: Vec<LocalFileUpdate>,
     pub missing: Vec<String>,
+    /// Rows whose identity was decided before a movie hash was available.
+    pub head_matches: HashSet<String>,
     pub scanned_caches: ScanCache,
     pub updated_issues: HashMap<String, Option<RootIssue>>,
     pub statuses: HashMap<String, String>,
@@ -1008,6 +1045,10 @@ pub struct PreparedScopedScan {
     pub shows: LocalShowChanges,
     /// Every artwork file the scan refers to.
     pub(crate) art: Vec<ArtRoot>,
+}
+
+fn scan_cancelled() -> io::Error {
+    io::Error::new(ErrorKind::Interrupted, "library scan cancelled")
 }
 
 /// Walk, probe, and verify the selected libraries without mutating Turso yet.
@@ -1019,22 +1060,14 @@ pub async fn prepare_scoped_scan(
     target_ids: Option<HashSet<String>>,
     selected_caches: ScanCache,
     force: bool,
+    captured_gen: u64,
+    pause_budget: &mut Duration,
 ) -> Result<PreparedScopedScan> {
-    let db = &state.db;
-    if configs.is_empty() {
-        return Ok(PreparedScopedScan {
-            libraries: Vec::new(),
-            updates: Vec::new(),
-            missing: Vec::new(),
-            scanned_caches: ScanCache::new(),
-            updated_issues: HashMap::new(),
-            statuses: HashMap::new(),
-            availability_changed: false,
-            changes: InventoryChanges::default(),
-            shows: LocalShowChanges::default(),
-            art: Vec::new(),
-        });
+    let invalidated = state.local.scan_invalidated.subscribe();
+    if state.local_generation() != captured_gen {
+        return Err(scan_cancelled().into());
     }
+    let db = &state.db;
     let selected_configs: Vec<LocalLibraryConfig> = match &target_ids {
         Some(targets) => configs
             .iter()
@@ -1044,18 +1077,7 @@ pub async fn prepare_scoped_scan(
         None => configs.clone(),
     };
     if selected_configs.is_empty() {
-        return Ok(PreparedScopedScan {
-            libraries: Vec::new(),
-            updates: Vec::new(),
-            missing: Vec::new(),
-            scanned_caches: ScanCache::new(),
-            updated_issues: HashMap::new(),
-            statuses: HashMap::new(),
-            availability_changed: false,
-            changes: InventoryChanges::default(),
-            shows: LocalShowChanges::default(),
-            art: Vec::new(),
-        });
+        return Ok(PreparedScopedScan::default());
     }
     let selected_set: HashSet<String> = selected_configs.iter().map(|c| c.id.clone()).collect();
     let (inventory, old_sidecars) = db
@@ -1102,13 +1124,61 @@ pub async fn prepare_scoped_scan(
     } else {
         HashSet::new()
     };
-    let (scans, previous, saved) = tokio::task::spawn_blocking(move || {
+    #[cfg(test)]
+    let paused = state.local.scan_paused.clone();
+    let relays = state.watch.relays.clone();
+    let shutdown = state.watch.shutdown_rx();
+    // Dropping a spawn_blocking handle doesn't stop the walk. Wake a paused
+    // worker on cancellation, shutdown or a superseding library edit.
+    let (cancel, _running) = tokio::sync::watch::channel(());
+    let remaining = std::cell::Cell::new(*pause_budget);
+    let (scans, previous, saved, left) = tokio::task::spawn_blocking(move || {
+        let check_cancelled = || {
+            if cancel.is_closed() || invalidated.has_changed().unwrap_or(true) || *shutdown.borrow()
+            {
+                return Err(scan_cancelled());
+            }
+            Ok(())
+        };
+        let wait_for_idle = || {
+            check_cancelled()?;
+            if relays.is_closed() || remaining.get().is_zero() {
+                return Ok(());
+            }
+            #[cfg(test)]
+            paused.notify_one();
+            let mut changed = invalidated.clone();
+            let mut stopping = shutdown.clone();
+            let started = Instant::now();
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    _ = cancel.closed() => {},
+                    _ = changed.changed() => {},
+                    _ = stopping.wait_for(|stop| *stop) => {},
+                    _ = relays.closed() => {},
+                    _ = tokio::time::sleep(remaining.get()) => {},
+                }
+            });
+            remaining.set(remaining.get().saturating_sub(started.elapsed()));
+            check_cancelled()
+        };
+        let history = ScanHistory {
+            previous: &previous,
+            hashed: previous
+                .values()
+                .filter(|f| f.os_hash.is_some())
+                .map(|f| (f.revision.size_bytes, f.head_hash.as_deref()))
+                .collect(),
+            check_cancelled: &check_cancelled,
+            wait_for_idle: &wait_for_idle,
+        };
         let mut selected_caches = selected_caches;
         let mut roots = seeded_roots;
         let populated: HashSet<_> = previous.values().map(|f| f.library_id.as_str()).collect();
         let scans: Vec<_> = selected_configs
             .into_iter()
             .map(|cfg| {
+                check_cancelled()?;
                 let mut fast = selected_caches.remove(&cfg.id).unwrap_or_default();
                 if force {
                     fast.directories.clear();
@@ -1116,24 +1186,30 @@ pub async fn prepare_scoped_scan(
                 }
                 let root = scan_root(
                     &cfg,
-                    &previous,
+                    &history,
                     saved.get(&cfg.id),
                     fast,
                     &roots,
                     populated.contains(cfg.id.as_str()),
-                );
+                )?;
                 if root.library.status == "online"
                     && let Some(stamp) = root.library.root
                 {
                     roots.insert(stamp);
                 }
-                (cfg, root)
+                Ok((cfg, root))
             })
-            .collect();
-        (scans, previous, saved)
+            .collect::<io::Result<_>>()?;
+        check_cancelled()?;
+        Ok::<_, io::Error>((scans, previous, saved, remaining.get()))
     })
-    .await?;
+    .await??;
+    *pause_budget = left;
 
+    anyhow::ensure!(
+        !*state.watch.shutdown_rx().borrow(),
+        "library scan cancelled at shutdown"
+    );
     let online: HashMap<_, _> = scans
         .iter()
         .filter(|(_, s)| s.library.status == "online")
@@ -1146,9 +1222,11 @@ pub async fn prepare_scoped_scan(
     let identity = |r: FileRevision| (r.dev, r.ino);
     let keeps_path = |old: &LocalFile, seen: &Seen| {
         let scan = online[old.library_id.as_str()];
-        let inode_match = identity(old.revision) == identity(seen.revision)
-            && (scan.stable_inodes || same_hash(old, seen));
-        inode_match || (scan.remounted && same_hash(old, seen))
+        if scan.remounted {
+            return same_hash(old, seen);
+        }
+        identity(old.revision) == identity(seen.revision)
+            && (scan.stable_inodes || same_hash(old, seen))
     };
     let checked = |file: &LocalFile| {
         online.get(file.library_id.as_str()).is_some_and(|scan| {
@@ -1164,7 +1242,7 @@ pub async fn prepare_scoped_scan(
             continue;
         }
         *new_inodes.entry(identity(seen.revision)).or_insert(0usize) += 1;
-        if let Some(hash) = seen.os_hash.as_deref() {
+        for hash in seen.hashes() {
             *new_hashes
                 .entry((hash, seen.revision.size_bytes))
                 .or_insert(0usize) += 1;
@@ -1183,7 +1261,7 @@ pub async fn prepare_scoped_scan(
             .entry((f.revision.dev, f.revision.ino))
             .or_default()
             .push(f);
-        if let Some(hash) = f.os_hash.as_deref() {
+        if let Some(hash) = f.os_hash.as_deref().or(f.head_hash.as_deref()) {
             hashes
                 .entry((hash, f.revision.size_bytes))
                 .or_default()
@@ -1191,6 +1269,7 @@ pub async fn prepare_scoped_scan(
         }
     }
     let mut claimed = HashSet::new();
+    let mut head_matches = HashSet::new();
     // Pair every file with its earlier row first: a show folder keeps its id
     // through a rename because its files bring it along.
     let mut found_files = Vec::new();
@@ -1203,17 +1282,16 @@ pub async fn prepare_scoped_scan(
             let renamed = (new_inodes.get(&inode) == Some(&1))
                 .then(|| unique(&inodes, inode))
                 .flatten()
-                .filter(|f| scan.stable_inodes || same_hash(f, seen));
+                .filter(|f| (!scan.remounted && scan.stable_inodes) || same_hash(f, seen));
             let copied = seen
-                .os_hash
-                .as_deref()
-                .and_then(|h| {
+                .hashes()
+                .find_map(|h| {
                     let key = (h, seen.revision.size_bytes);
                     (new_hashes.get(&key) == Some(&1))
                         .then(|| unique(&hashes, key))
                         .flatten()
                 })
-                .filter(|f| !new_inodes.contains_key(&identity(f.revision)));
+                .filter(|f| same_hash(f, seen) && !new_inodes.contains_key(&identity(f.revision)));
             let same_path_copy = current
                 .filter(|f| same_hash(f, seen) && !new_inodes.contains_key(&identity(f.revision)));
             let old = exact
@@ -1221,6 +1299,13 @@ pub async fn prepare_scoped_scan(
                 .or(same_path_copy)
                 .or(copied)
                 .filter(|f| claimed.insert(f.file_id.clone()));
+            // Include remount evidence even when an unreadable NFO later
+            // causes us to keep the existing row without writing an update.
+            if seen.report.is_some()
+                && let Some(f) = old.filter(|f| f.os_hash.is_none() && same_hash(f, seen))
+            {
+                head_matches.insert(f.file_id.clone());
+            }
             // The common case on a warm scan: nothing describes the file but its
             // name, and nothing about it changed. Don't even parse that.
             let undescribed =
@@ -1374,6 +1459,20 @@ pub async fn prepare_scoped_scan(
                     )
                 }
             };
+            // A comparison tail is identity evidence only. Carry playback
+            // facts across verified moves, never across an in-place edit
+            // (metadata between the two hash windows may have changed).
+            let verified = old.filter(|f| {
+                let renamed = f.library_id != cfg.id || f.rel_path != seen.path;
+                // Even a synthetic inode match can signal an edit. A false
+                // positive only costs a fresh probe at playback.
+                let edited = identity(f.revision) == identity(seen.revision)
+                    && f.revision.mtime_ns != seen.revision.mtime_ns;
+                !edited
+                    && f.os_hash.is_some()
+                    && same_hash(f, seen)
+                    && (seen.report.is_none() || scan.remounted || renamed)
+            });
             let mut file = LocalFile {
                 certification: parsed.certification.clone(),
                 file_id,
@@ -1381,7 +1480,8 @@ pub async fn prepare_scoped_scan(
                 library_id: cfg.id.clone(),
                 rel_path: seen.path.clone(),
                 revision: seen.revision,
-                os_hash: seen.os_hash.clone(),
+                head_hash: seen.head_hash.clone(),
+                os_hash: verified.and_then(|f| f.os_hash.clone()),
                 probed_fp: fingerprint,
                 media_kind: parsed.kind.as_str().into(),
                 title,
@@ -1503,7 +1603,12 @@ pub async fn prepare_scoped_scan(
             let facts = seen
                 .report
                 .as_ref()
-                .map(|report| facts_row(&file.uid, 0, report));
+                .filter(|_| verified.is_none())
+                .map(|report| {
+                    let mut row = facts_row(&file.uid, 0, report);
+                    row.os_file_hash = None;
+                    row
+                });
             let mut sidecars = seen.sidecars.clone();
             if let Some(prev) = old
                 && prev.library_id == cfg.id
@@ -1704,7 +1809,7 @@ pub async fn prepare_scoped_scan(
                 .map(|root| (cfg.clone(), root, scan.library.clone()))
         })
         .collect();
-    let failed = tokio::task::spawn_blocking(move || {
+    let mut failed = tokio::task::spawn_blocking(move || {
         checks
             .into_iter()
             .filter_map(|(cfg, root, mut library)| {
@@ -1763,7 +1868,14 @@ pub async fn prepare_scoped_scan(
         // preserving unscanned libraries' caches untouched.
         let mut updated_issues = HashMap::new();
         let mut statuses = HashMap::new();
-        for lib in &failed {
+        for lib in &mut failed {
+            // The inventory still belongs to the last committed mount. A
+            // failed check cannot authorize this mount on the next scan.
+            let prior = saved
+                .get(&lib.library_id)
+                .filter(|old| old.root_path == lib.root_path);
+            lib.root = prior.and_then(|old| old.root);
+            lib.sentinel_stamp = prior.and_then(|old| old.sentinel_stamp.clone());
             updated_issues.insert(
                 lib.library_id.clone(),
                 Some(RootIssue {
@@ -1780,6 +1892,7 @@ pub async fn prepare_scoped_scan(
             libraries: failed,
             updates: Vec::new(),
             missing: Vec::new(),
+            head_matches: HashSet::new(),
             scanned_caches: ScanCache::new(),
             updated_issues,
             statuses,
@@ -1803,6 +1916,7 @@ pub async fn prepare_scoped_scan(
         libraries,
         updates,
         missing,
+        head_matches,
         scanned_caches,
         updated_issues,
         statuses,
@@ -2214,10 +2328,21 @@ fn unique<'a, K: std::hash::Hash + Eq>(
     }
 }
 
+impl Seen {
+    fn hashes(&self) -> impl Iterator<Item = &str> {
+        self.os_hash
+            .as_deref()
+            .into_iter()
+            .chain(self.head_hash.as_deref())
+    }
+}
+
 fn same_hash(old: &LocalFile, seen: &Seen) -> bool {
-    seen.os_hash.is_some()
-        && seen.os_hash == old.os_hash
-        && old.revision.size_bytes == seen.revision.size_bytes
+    old.revision.size_bytes == seen.revision.size_bytes
+        && match &old.os_hash {
+            Some(hash) => seen.os_hash.as_ref() == Some(hash),
+            None => old.head_hash.is_some() && old.head_hash == seen.head_hash,
+        }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -2241,12 +2366,18 @@ mod tests {
         let scan = || {
             scan_root(
                 &cfg,
-                &HashMap::new(),
+                &ScanHistory {
+                    previous: &HashMap::new(),
+                    hashed: HashSet::new(),
+                    check_cancelled: &|| Ok(()),
+                    wait_for_idle: &|| Ok(()),
+                },
                 None,
                 LibraryCache::default(),
                 &HashSet::new(),
                 false,
             )
+            .unwrap()
         };
         STEM_CHECKS.set(0);
         let wide = scan();

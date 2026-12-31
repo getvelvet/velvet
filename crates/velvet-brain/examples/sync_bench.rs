@@ -17,8 +17,8 @@
 //!   (per-show fallback) — plus thumbs.
 //! * WebDAV: 10,000 videos across ~820 nested Depth-1 `207` directories with an
 //!   `.srt` beside every 10th video.
-//! * Local: 2,000 sparse 1 MiB Matroska files (50 dirs x 40) that really
-//!   probe + oshash, then a 1% delta (10 rewrites + 10 adds in 2 new dirs);
+//! * Local: 2,000 sparse 1 MiB Matroska files (50 dirs x 40) with real
+//!   head probes, then a 1% delta (10 rewrites + 10 adds in 2 new dirs);
 //!   `--holdout` uses a disjoint delta.
 //!
 //! While syncs and rescans run, a foreground task resolves streams every 50 ms
@@ -1342,13 +1342,13 @@ async fn main() {
         .filter(|f| f.missing_since.is_none())
         .count();
 
-    let before_hashes: HashMap<String, Option<String>> = state
+    let before_revisions: HashMap<_, _> = state
         .db
         .local_inventory()
         .await
         .unwrap()
         .into_iter()
-        .map(|f| (f.rel_path, f.os_hash))
+        .map(|f| (f.rel_path, f.revision))
         .collect();
     if holdout {
         // The holdout trace runs on top of the (untimed) tune trace, so its
@@ -1398,12 +1398,12 @@ async fn main() {
     for rel in &rewritten {
         let now = inventory
             .iter()
-            .find(|f| &f.rel_path == rel)
-            .map(|f| f.os_hash.clone());
-        let was = before_hashes.get(rel).cloned();
+            .find(|f| &f.rel_path == rel && f.missing_since.is_none())
+            .map(|f| f.revision);
+        let was = before_revisions.get(rel).copied();
         assert!(
-            now.is_some() && now != was,
-            "rewritten {rel} must get a new os_hash"
+            was.is_some() && now.is_some() && now != was,
+            "rewritten {rel} must get a new revision"
         );
     }
     assert!(
