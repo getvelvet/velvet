@@ -312,14 +312,16 @@ pub(super) fn fields(
     let mut why = 0;
     let mut key = 0;
     let truth = s.truth.as_ref();
+    let truth_avi = truth.is_some_and(|t| t.container == TruthContainer::Avi);
+    let confirmed_non_avi = truth
+        .is_some_and(|t| !matches!(t.container, TruthContainer::Avi | TruthContainer::Unknown));
+    let is_avi = truth_avi || (!confirmed_non_avi && s.avi_container);
+    let is_legacy = s.legacy_container || is_avi;
     if let Some(t) = truth {
         why |= 1;
         pic.apply(t);
         if t.stereo_3d {
             veto |= VETO_3D_SBS;
-        }
-        if t.container == TruthContainer::Avi {
-            veto |= VETO_LEGACY_CONTAINER;
         }
         if t.container == TruthContainer::Mkv && t.cues == TruthCues::Absent {
             veto |= VETO_NOT_SEEKABLE;
@@ -344,10 +346,16 @@ pub(super) fn fields(
     if r.source == CAM {
         veto |= VETO_CAM;
     }
-    if s.legacy_container {
+    if is_legacy && !(c.supports_avi && is_avi) {
         veto |= VETO_LEGACY_CONTAINER;
     }
-    if (r.codec == AV1 && !c.supports_av1) || (r.codec == HEVC && !c.supports_hevc) {
+    // Media3's AviExtractor/StreamFormatChunk does not recognize HEVC or AV1
+    // FourCCs in AVI, so veto those codecs inside AVI even when the TV decodes
+    // them in modern containers.
+    if (r.codec == AV1 && !c.supports_av1)
+        || (r.codec == HEVC && !c.supports_hevc)
+        || (is_avi && matches!(r.codec, HEVC | AV1))
+    {
         veto |= VETO_CODEC_UNSUPPORTED;
     }
     if r.codec == AVC && r.bit_depth >= 10 && !c.has_hi10p_hw {
@@ -399,7 +407,8 @@ pub(super) fn fields(
     let outcome = 8 + u64::from(s.outcome.plays_ok.min(4))
         - 4 * u64::from(s.outcome.decoder_fails != 0)
         - 2 * u64::from(s.outcome.heavy_drops);
-    key |= (u64::from(cached) << 34)
+    key |= (u64::from(cached) << 35)
+        | (u64::from(!is_legacy) << 34)
         | (u64::from(s.identity == IdentityTier::Exact) << 33)
         | (u64::from(s.pin_lineage_match) << 32)
         | (u64::from(s.lang_fit.min(3)) << 30)

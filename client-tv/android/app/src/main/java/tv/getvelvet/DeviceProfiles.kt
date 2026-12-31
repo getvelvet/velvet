@@ -1,5 +1,6 @@
 package tv.getvelvet
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Wire values and track preference for `velvet_proto::AudioOutputProfile`. */
@@ -48,6 +49,12 @@ data class CodecSupport(
     val dolbyVision: Boolean,
     val hdr10: Boolean,
     val hi10pHw: Boolean = false,
+    /**
+     * MPEG-4 (`video/mp4v-es`) decoder availability. `null` when the caller did not probe it
+     * (e.g. a legacy cached codec mask), in which case [DeviceProfiles.resolve] checks
+     * [DeviceProfiles.probeMpeg4Decoder].
+     */
+    val mpeg4: Boolean? = null,
 )
 
 /** The physical width and height of one display mode, in pixels. */
@@ -129,6 +136,7 @@ data class VelvetDeviceProfile(
     val audioOutput: AudioOutput,
     val maxBitrateMbps: Int,
     val hasHi10pHw: Boolean = false,
+    val containers: List<String> = DeviceProfiles.NATIVE_CONTAINERS,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("device_id", deviceId)
@@ -143,9 +151,42 @@ data class VelvetDeviceProfile(
         .put("audio_output", audioOutput.wire)
         .put("max_bitrate_mbps", maxBitrateMbps)
         .put("has_hi10p_hw", hasHi10pHw)
+        .apply {
+            if (containers.isNotEmpty()) {
+                put("containers", JSONArray(containers))
+            }
+        }
 }
 
 object DeviceProfiles {
+    /** Base containers played natively by Android TV / Fire TV Media3 without MPEG-4 AVI decode. */
+    val BASE_CONTAINERS: List<String> = listOf("mkv", "mp4", "hls_fmp4", "webm")
+
+    /**
+     * Full native container set advertised when Media3's `AviExtractor` is paired with a
+     * `video/mp4v-es` decoder. Android TV CDD guarantees MPEG-4 SP (`video/mp4v-es`); MPEG-4 ASP
+     * (XviD/DivX) depends on the device decoder. Sent in `DeviceProfile.containers` so Brain lifts
+     * the AVI legacy-container veto only for AVI-capable clients while keeping webOS, Tizen,
+     * browsers, and older clients protected.
+     */
+    val NATIVE_CONTAINERS: List<String> = BASE_CONTAINERS + "avi"
+
+    internal fun containersFor(supportsMpeg4: Boolean): List<String> =
+        if (supportsMpeg4) NATIVE_CONTAINERS else BASE_CONTAINERS
+
+    /**
+     * Probes Android's `MediaCodecList` for a non-encoder `video/mp4v-es` decoder.
+     * Returns `false` when no MPEG-4 decoder is listed or `MediaCodecList` is unavailable.
+     */
+    internal fun probeMpeg4Decoder(): Boolean = runCatching {
+        android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+            .codecInfos
+            .any { info ->
+                !info.isEncoder && info.supportedTypes.any {
+                    it.equals("video/mp4v-es", ignoreCase = true)
+                }
+            }
+    }.getOrDefault(false)
     /**
      * Lossless bitstream encodings supported by Media3 1.9.5 `AudioCapabilities` / `DefaultAudioSink`.
      * Platform `ENCODING_DTS_HD_MA` (29) is deliberately excluded because Media3 1.9.5 maps
@@ -306,6 +347,7 @@ object DeviceProfiles {
         audioOverride: String? = null,
         audioCapabilities: () -> AudioRouteCapabilities? = { null },
         displayHdr: () -> DisplayHdrSupport? = { null },
+        mpeg4Probe: () -> Boolean = ::probeMpeg4Decoder,
         displayModes: () -> List<DisplayResolution> = { emptyList() },
     ): VelvetDeviceProfile {
         val override = AudioOutput.fromWire(audioOverride)
@@ -314,7 +356,7 @@ object DeviceProfiles {
                 deviceId, "Fire TV (AFTDCT31)", "AFTDCT31", 3840, 2160,
                 supportsHevc = true, supportsAv1 = true, supportsDolbyVision = true,
                 supportsHdr10 = true, audioOutput = override ?: AudioOutput.OPTICAL_SPDIF,
-                maxBitrateMbps = 65,
+                maxBitrateMbps = 65, containers = NATIVE_CONTAINERS,
             )
         }
 
@@ -336,7 +378,7 @@ object DeviceProfiles {
                 supportsDolbyVision = hasDolbyVisionDecoder(model, device) { codecs.dolbyVision },
                 supportsHdr10 = codecs.hdr10, audioOutput = resolvedAudio,
                 maxBitrateMbps = if (remux) 120 else bitrateCapForHeight(resolution.height),
-                hasHi10pHw = false,
+                hasHi10pHw = false, containers = NATIVE_CONTAINERS,
             )
         }
 
@@ -351,12 +393,14 @@ object DeviceProfiles {
                     supportsHdr10 = hdr?.hdr10 ?: true,
                     audioOutput = resolvedAudio,
                     maxBitrateMbps = bitrateCapForHeight(resolution.height),
+                    containers = NATIVE_CONTAINERS,
                 )
             }
 
             else -> {
                 val codecs = probe()
                 val resolution = highestResolution(displayModes())
+                val supportsMpeg4 = codecs.mpeg4 ?: runCatching { mpeg4Probe() }.getOrDefault(false)
                 VelvetDeviceProfile(
                     deviceId, "Velvet TV ($model)", model, resolution.width, resolution.height,
                     supportsHevc = codecs.hevc, supportsAv1 = codecs.av1,
@@ -364,6 +408,7 @@ object DeviceProfiles {
                     supportsHdr10 = codecs.hdr10,
                     audioOutput = resolvedAudio, maxBitrateMbps = bitrateCapForHeight(resolution.height),
                     hasHi10pHw = codecs.hi10pHw,
+                    containers = containersFor(supportsMpeg4),
                 )
             }
         }
@@ -387,18 +432,33 @@ object DeviceProfiles {
             .maxWithOrNull(compareBy<DisplayResolution> { it.height }.thenBy { it.width })
             ?: fallback
 
+    private const val CODEC_BIT_HEVC = 1
+    private const val CODEC_BIT_AV1 = 2
+    private const val CODEC_BIT_DOLBY_VISION = 4
+    private const val CODEC_BIT_HDR10 = 8
+    private const val CODEC_BIT_HI10P_HW = 16
+    private const val CODEC_BIT_MPEG4_KNOWN = 32
+    private const val CODEC_BIT_MPEG4_SUPPORTED = 64
+
     fun encodeCodecSupport(codecs: CodecSupport): Int =
-        (if (codecs.hevc) 1 else 0) or
-            (if (codecs.av1) 2 else 0) or
-            (if (codecs.dolbyVision) 4 else 0) or
-            (if (codecs.hdr10) 8 else 0) or
-            (if (codecs.hi10pHw) 16 else 0)
+        (if (codecs.hevc) CODEC_BIT_HEVC else 0) or
+            (if (codecs.av1) CODEC_BIT_AV1 else 0) or
+            (if (codecs.dolbyVision) CODEC_BIT_DOLBY_VISION else 0) or
+            (if (codecs.hdr10) CODEC_BIT_HDR10 else 0) or
+            (if (codecs.hi10pHw) CODEC_BIT_HI10P_HW else 0) or
+            (if (codecs.mpeg4 != null) CODEC_BIT_MPEG4_KNOWN else 0) or
+            (if (codecs.mpeg4 == true) CODEC_BIT_MPEG4_SUPPORTED else 0)
 
     fun decodeCodecSupport(mask: Int): CodecSupport = CodecSupport(
-        hevc = (mask and 1) != 0,
-        av1 = (mask and 2) != 0,
-        dolbyVision = (mask and 4) != 0,
-        hdr10 = (mask and 8) != 0,
-        hi10pHw = (mask and 16) != 0,
+        hevc = (mask and CODEC_BIT_HEVC) != 0,
+        av1 = (mask and CODEC_BIT_AV1) != 0,
+        dolbyVision = (mask and CODEC_BIT_DOLBY_VISION) != 0,
+        hdr10 = (mask and CODEC_BIT_HDR10) != 0,
+        hi10pHw = (mask and CODEC_BIT_HI10P_HW) != 0,
+        mpeg4 = if ((mask and CODEC_BIT_MPEG4_KNOWN) != 0) {
+            (mask and CODEC_BIT_MPEG4_SUPPORTED) != 0
+        } else {
+            null
+        },
     )
 }

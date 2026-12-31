@@ -213,6 +213,7 @@ pub struct DeviceCaps {
     pub supports_hdr10: bool,
     pub has_hi10p_hw: bool,
     pub supports_ordered_chapters: bool,
+    pub supports_avi: bool,
     pub audio_output: AudioOutputProfile,
     pub max_height: u16,
     pub max_bitrate_mbps: u16,
@@ -228,6 +229,7 @@ impl From<&DeviceProfile> for DeviceCaps {
             supports_hdr10: profile.supports_hdr10,
             has_hi10p_hw: profile.has_hi10p_hw,
             supports_ordered_chapters: profile.supports_ordered_chapters,
+            supports_avi: profile.supports_container("avi"),
             audio_output: profile.audio_output,
             max_height: profile.max_height,
             max_bitrate_mbps: profile.max_bitrate_mbps,
@@ -279,6 +281,10 @@ pub struct CandidateSignals {
     pub pin_lineage_match: bool,
     /// AVI, XviD or DivX in the release text.
     pub legacy_container: bool,
+    /// Release text indicates an AVI candidate (`.avi`, or `XviD` without a
+    /// conflicting non-AVI container or `DivX`). Ignored when container truth
+    /// proves a non-AVI container.
+    pub avi_container: bool,
     /// `size_bytes` describes exactly this file (not a season pack).
     pub size_trusted: bool,
     pub outcome: OutcomeSignal,
@@ -300,6 +306,7 @@ impl Default for CandidateSignals {
             curation: CurationTier::None,
             pin_lineage_match: false,
             legacy_container: false,
+            avi_container: false,
             size_trusted: true,
             outcome: OutcomeSignal::default(),
             truth: None,
@@ -334,7 +341,8 @@ impl ScoreResult {
         if self.veto != 0 {
             i32::MIN
         } else {
-            // The key spans bits 34..0, so `key >> 5` fits in 30 bits.
+            // The key spans bits 35..0 with curation <= 2 and domain bits <= 0xEFFC,
+            // so `1 + (key >> 5)` fits comfortably in positive `i32`.
             1 + (self.key >> 5) as i32
         }
     }
@@ -525,11 +533,7 @@ pub fn rank_candidates_v2_for_profile(
     signals: &[CandidateSignals],
 ) {
     let prefer_mkv = device.device_class.is_tv()
-        && (device.containers.is_empty()
-            || device
-                .containers
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case("mkv")));
+        && (device.containers.is_empty() || device.supports_container("mkv"));
     rank_candidates_v2_inner(
         candidates,
         &DeviceCaps::from(device),

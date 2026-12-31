@@ -9,6 +9,8 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioProfile
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.os.Build
 import android.os.Looper
 import android.provider.Settings
@@ -32,9 +34,11 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.AudioDeviceInfoBuilder
 import org.robolectric.shadows.AudioProfileBuilder
+import org.robolectric.shadows.MediaCodecInfoBuilder
 import org.robolectric.shadows.ShadowAudioTrack
 import org.robolectric.shadows.ShadowBuild
 import org.robolectric.shadows.ShadowDisplayManager
+import org.robolectric.shadows.ShadowMediaCodecList
 import org.robolectric.util.ReflectionHelpers
 import java.time.Duration
 
@@ -102,8 +106,132 @@ class DeviceProfileActivityTest {
             assertEquals(2160, profile.getInt("max_height"))
             assertEquals(65, profile.getInt("max_bitrate_mbps"))
             assertEquals("stereo_pcm", profile.getString("audio_output"))
+            val containers = profile.getJSONArray("containers")
+            // Without an MPEG-4 decoder in ShadowMediaCodecList, generic boxes omit "avi".
+            assertEquals(
+                listOf("mkv", "mp4", "hls_fmp4", "webm"),
+                (0 until containers.length()).map { containers.getString(it) },
+            )
         } finally {
             controller.destroy()
+        }
+    }
+
+    @Test
+    fun startupProfileAdvertisesAviWhenMediaCodecListHasMpeg4Decoder() {
+        ShadowMediaCodecList.reset()
+        ShadowMediaCodecList.addCodec(
+            MediaCodecInfoBuilder.newBuilder()
+                .setName("c2.android.mpeg4.decoder")
+                .setCapabilities(
+                    MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
+                        .setMediaFormat(
+                            MediaFormat().apply {
+                                setString(MediaFormat.KEY_MIME, "video/mp4v-es")
+                                setString("size-range", "64x64-1920x1080")
+                            },
+                        )
+                        .setColorFormats(intArrayOf(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible))
+                        .setProfileLevels(emptyArray())
+                        .build(),
+                )
+                .build(),
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+            try {
+                val containers = controller.get().currentProfile.toJson().getJSONArray("containers")
+                assertEquals(
+                    listOf("mkv", "mp4", "hls_fmp4", "webm", "avi"),
+                    (0 until containers.length()).map { containers.getString(it) },
+                )
+            } finally {
+                controller.destroy()
+            }
+        } finally {
+            ShadowMediaCodecList.reset()
+        }
+    }
+
+    @Test
+    fun warmCodecCacheServesMpeg4WithoutReEnumeratingMediaCodecList() {
+        ShadowMediaCodecList.reset()
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        val warmMask = DeviceProfiles.encodeCodecSupport(
+            CodecSupport(hevc = true, av1 = false, dolbyVision = false, hdr10 = false, mpeg4 = true),
+        )
+        prefs.edit()
+            .putString("codec_cache_fingerprint", Build.FINGERPRINT)
+            .putInt("codec_cache_mask", warmMask)
+            .commit()
+
+        // ShadowMediaCodecList has no video/mp4v-es codec, so advertising "avi" proves the
+        // warm cache satisfied both probeDecoderSupport() and DeviceProfiles.resolve().
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        try {
+            val profile = controller.get().currentProfile
+            assertTrue(profile.supportsHevc)
+            assertEquals(listOf("mkv", "mp4", "hls_fmp4", "webm", "avi"), profile.containers)
+            assertEquals(warmMask, prefs.getInt("codec_cache_mask", -1))
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun legacyCodecCacheWithoutMpeg4BitReprobesOnceAndRewritesMask() {
+        ShadowMediaCodecList.reset()
+        ShadowMediaCodecList.addCodec(
+            MediaCodecInfoBuilder.newBuilder()
+                .setName("c2.android.mpeg4.decoder")
+                .setCapabilities(
+                    MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
+                        .setMediaFormat(
+                            MediaFormat().apply {
+                                setString(MediaFormat.KEY_MIME, "video/mp4v-es")
+                                setString("size-range", "64x64-1920x1080")
+                            },
+                        )
+                        .setColorFormats(intArrayOf(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible))
+                        .setProfileLevels(emptyArray())
+                        .build(),
+                )
+                .build(),
+        )
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        // Legacy 5-bit mask (hevc=true, no MPEG4_KNOWN bit).
+        prefs.edit()
+            .putString("codec_cache_fingerprint", Build.FINGERPRINT)
+            .putInt("codec_cache_mask", 1)
+            .commit()
+        try {
+            val first = Robolectric.buildActivity(MainActivity::class.java).create()
+            try {
+                val profile = first.get().currentProfile
+                assertTrue("legacy cached hevc bit must be preserved", profile.supportsHevc)
+                assertEquals(listOf("mkv", "mp4", "hls_fmp4", "webm", "avi"), profile.containers)
+                val rewritten = DeviceProfiles.decodeCodecSupport(prefs.getInt("codec_cache_mask", -1))
+                assertEquals(true, rewritten.mpeg4)
+                assertTrue(rewritten.hevc)
+            } finally {
+                first.destroy()
+            }
+
+            // Clearing ShadowMediaCodecList proves the next boot reads mpeg4=true from the rewritten cache.
+            ShadowMediaCodecList.reset()
+            val second = Robolectric.buildActivity(MainActivity::class.java).create()
+            try {
+                assertEquals(
+                    listOf("mkv", "mp4", "hls_fmp4", "webm", "avi"),
+                    second.get().currentProfile.containers,
+                )
+            } finally {
+                second.destroy()
+            }
+        } finally {
+            ShadowMediaCodecList.reset()
         }
     }
 

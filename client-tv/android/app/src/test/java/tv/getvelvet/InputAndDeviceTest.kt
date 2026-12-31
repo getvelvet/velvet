@@ -90,6 +90,75 @@ class DeviceProfilesTest {
     }
 
     @Test
+    fun androidProfilesAdvertiseNativeContainersAndGateAviOnMpeg4Decoder() {
+        val withAvi = listOf("mkv", "mp4", "hls_fmp4", "webm", "avi")
+        val withoutAvi = listOf("mkv", "mp4", "hls_fmp4", "webm")
+        val presets = listOf(
+            DeviceProfiles.resolve(
+                "AFTDCT31", "croma", "fire", unexpectedProbe,
+                displayModes = unexpectedProbe, mpeg4Probe = unexpectedProbe,
+            ),
+            DeviceProfiles.resolve(
+                "Chromecast", "sabrina", "sabrina", unexpectedProbe,
+                displayModes = { listOf(DisplayResolution(3840, 2160)) },
+                mpeg4Probe = unexpectedProbe,
+            ),
+            DeviceProfiles.resolve(
+                "SHIELD Android TV", "mdarcy", "shield", { codecs },
+                displayModes = { listOf(DisplayResolution(3840, 2160)) },
+                mpeg4Probe = unexpectedProbe,
+            ),
+            DeviceProfiles.resolve(
+                "Mystery", "box", "generic-mpeg4", { codecs.copy(mpeg4 = true) },
+                displayModes = { listOf(DisplayResolution(1920, 1080)) },
+                mpeg4Probe = unexpectedProbe,
+            ),
+            DeviceProfiles.resolve(
+                "Mystery", "box", "generic-probed-mpeg4", { codecs },
+                displayModes = { listOf(DisplayResolution(1920, 1080)) },
+                mpeg4Probe = { true },
+            ),
+        )
+        for (profile in presets) {
+            assertEquals(withAvi, profile.containers)
+            val json = profile.toJson()
+            assertTrue("missing containers on ${profile.model}", json.has("containers"))
+            val wire = json.getJSONArray("containers")
+            assertEquals(withAvi, (0 until wire.length()).map { wire.getString(it) })
+        }
+
+        // Generic box without a `video/mp4v-es` decoder omits "avi" while preserving MKV/MP4/HLS/WebM.
+        for (noMpeg4 in listOf(
+            DeviceProfiles.resolve(
+                "Mystery", "box", "no-mpeg4-codec", { codecs.copy(mpeg4 = false) },
+                displayModes = { listOf(DisplayResolution(1920, 1080)) },
+                mpeg4Probe = unexpectedProbe,
+            ),
+            DeviceProfiles.resolve(
+                "Mystery", "box", "no-mpeg4-probe", { codecs },
+                displayModes = { listOf(DisplayResolution(1920, 1080)) },
+                mpeg4Probe = { false },
+            ),
+        )) {
+            assertEquals(withoutAvi, noMpeg4.containers)
+            val wire = noMpeg4.toJson().getJSONArray("containers")
+            assertEquals(withoutAvi, (0 until wire.length()).map { wire.getString(it) })
+        }
+
+        val withoutContainers = presets.first().copy(containers = emptyList()).toJson()
+        assertFalse(withoutContainers.has("containers"))
+
+        // CodecSupport bitmask round-trips unknown (legacy), false, and true MPEG-4 states.
+        for (mpeg4 in listOf(null, false, true)) {
+            val sample = CodecSupport(
+                hevc = true, av1 = false, dolbyVision = true, hdr10 = false, hi10pHw = true, mpeg4 = mpeg4,
+            )
+            assertEquals(sample, DeviceProfiles.decodeCodecSupport(DeviceProfiles.encodeCodecSupport(sample)))
+        }
+        assertNull(DeviceProfiles.decodeCodecSupport(1).mpeg4)
+    }
+
+    @Test
     fun chromecastDefaultsToStereoPcmAndProbesDisplayModesFor4kAnd1080p() {
         val on4kTv = DeviceProfiles.resolve(
             "Chromecast", "sabrina", "id", unexpectedProbe,

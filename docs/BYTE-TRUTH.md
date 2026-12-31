@@ -157,9 +157,9 @@ OpenSubtitles tail all completed.
 | :--- | :--- |
 | `KernelRelease` | The Goose filename/label parser, which now also reads bit depth (`10bit`, `Hi10P`), revisions (`01v2`, `v3`), and anime/source tags (`Dual Audio`, `Multi-Subs`, `RAW`, `Hardsub`, `Mini`, `Upscale`, `BD`, `HDTV`, `FLAC`, `Opus`) |
 | `ContainerTruth` | `release_facts` reduced in Rust: resolution tier from both pixel dimensions, and audio/subtitle evidence from eligible tracks only (the viewer's or the original language, or undetermined; never commentary) |
-| `DeviceCaps` | `DeviceProfile`, plus `has_hi10p_hw` and `supports_ordered_chapters` (both default false) |
+| `DeviceCaps` | `DeviceProfile`, plus `has_hi10p_hw`, `supports_ordered_chapters`, and `supports_avi` (derived from `containers` containing `"avi"`, all default false) |
 | `RoomPrefs` | Domain, audio mode (Original/Sub/Dub/DualPreferred), runtime and whether it is trusted |
-| `CandidateSignals` | Cache state, identity tier, language/track fit, curation, pin lineage, legacy container, size trust, outcome on this device model, container truth |
+| `CandidateSignals` | Cache state, identity tier, language/track fit, curation, pin lineage, legacy container, AVI container hint, size trust, outcome on this device model, container truth |
 
 Truth merges field by field. A Dolby Vision configuration record is definitive about the base
 layer; its EL flag cannot tell MEL from FEL, so a name that says MEL or FEL keeps that
@@ -181,13 +181,13 @@ vetoed print in the Source Picker.
 
 | Bit | Name | Fires when |
 | :--- | :--- | :--- |
-| 0 | `VETO_CODEC_UNSUPPORTED` | HEVC or AV1 without device support |
+| 0 | `VETO_CODEC_UNSUPPORTED` | HEVC or AV1 without device support, or HEVC/AV1 inside an AVI container (unsupported by Media3's `AviExtractor`) |
 | 1 | `VETO_HI10P_NO_HW_DECODE` | AVC at 10 bits or more (explicit `Hi10P`, AVC plus `10bit`, or `avcC`) without `has_hi10p_hw` |
 | 2 | `VETO_DV_EL_UNSUPPORTED` | Explicit profile 7/FEL, or a verified EL, with no HDR10 base on a DV display without FEL support; DV without an HDR10 base on a non-DV display. An inferred profile 7 (a DV remux with no profile tag) is demoted, not vetoed. MEL plays as single-layer DV |
 | 3 | `VETO_OVER_LINK` | Bitrate above `max_bitrate_mbps * 1.15`, only when both the size (one file: a movie, or an episode with an explicit index and a single-episode name; never a pack) and the runtime (metadata, never a fallback) are trusted |
 | 4 | `VETO_CAM` | CAM, TS, telesync, screener |
 | 5 | `VETO_3D_SBS` | Stereoscopic release tags (with the `SBS` broadcaster guard) or Matroska `StereoMode` |
-| 6 | `VETO_LEGACY_CONTAINER` | AVI, XviD, DivX |
+| 6 | `VETO_LEGACY_CONTAINER` | AVI, XviD, or DivX — lifted only for actual AVI candidates (verified `TruthContainer::Avi`, or unverified `.avi`/unextended `XviD` without conflicting non-AVI container or `DivX`) on devices advertising `"avi"` in `DeviceProfile.containers` |
 | 7 | `VETO_NOT_SEEKABLE` | Verified Matroska with no `Cues` |
 | 8 | `VETO_ORDERED_CHAPTERS` | Verified ordered chapters on a device without support |
 | 9 | `VETO_IDENTITY_AMBIGUOUS` | A single `SxxEyy` marker naming another episode (series only; anime numbering disagrees with TMDb too often) |
@@ -197,10 +197,11 @@ vetoed print in the Source Picker.
 
 ### 3.3 Lexicographic key
 
-The key has 35 bits, packed from bit 34 down:
+The key has 36 bits, packed from bit 35 down (`curation <= 2` and `domain block <= 0xEFFC`, so `1 + (key >> 5)` stays positive in `i32`):
 
 ```text
-bit  34      cached
+bit  35      cached
+bit  34      modern_container     1 for modern containers, 0 for legacy AVI/XviD/DivX
 bit  33      identity_exact
 bit  32      pin_lineage_match
 bits 31..30  lang_and_track_fit   0 foreign-only, 2 neutral, 3 verified track

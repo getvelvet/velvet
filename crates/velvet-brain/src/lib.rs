@@ -4960,6 +4960,7 @@ impl BrainState {
                     curation,
                     pin_lineage_match,
                     legacy_container: is_legacy_release(&c.raw_title, c.filename.as_deref()),
+                    avi_container: is_avi_release(&c.raw_title, c.filename.as_deref()),
                     // A series size describes one file only with an explicit index
                     // and a single-episode name; packs never vouch for a bitrate.
                     size_trusted,
@@ -6550,14 +6551,63 @@ fn static_lang_code(code: &str) -> Option<&'static str> {
 
 fn is_legacy_release(raw_title: &str, filename: Option<&str>) -> bool {
     let text = format!("{raw_title} {}", filename.unwrap_or_default()).to_ascii_lowercase();
-    let first_line_avi = raw_title
+    let title_line_avi = raw_title
         .lines()
-        .next()
-        .is_some_and(|l| l.trim().to_ascii_lowercase().ends_with(".avi"));
-    filename.is_some_and(|f| f.to_ascii_lowercase().ends_with(".avi"))
-        || first_line_avi
-        || text.contains(".avi\n")
+        .any(|l| l.trim().to_ascii_lowercase().ends_with(".avi"));
+    filename.is_some_and(|f| f.trim().to_ascii_lowercase().ends_with(".avi"))
+        || title_line_avi
         || release_tokens(&text).any(|t| t == "xvid" || t == "divx")
+}
+
+/// True when release text indicates an AVI candidate eligible for a device's
+/// `"avi"` container capability: an explicit `.avi` file/title, or an
+/// unextended `XviD` release with no `DivX` tag or conflicting non-AVI
+/// container extension/token.
+pub(crate) fn is_avi_release(raw_title: &str, filename: Option<&str>) -> bool {
+    const NON_AVI_EXTS: &[&str] = &[
+        "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "divx", "wmv", "flv", "mpg", "mpeg",
+        "ogm", "asf", "rmvb",
+    ];
+    let ext = |s: &str| {
+        s.trim()
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .filter(|e| e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+    };
+
+    if let Some(file_ext) = filename.and_then(ext) {
+        if file_ext == "avi" {
+            return true;
+        }
+        if NON_AVI_EXTS.contains(&file_ext.as_str()) {
+            return false;
+        }
+    }
+
+    let first_line_ext = raw_title.lines().next().and_then(ext);
+    if raw_title
+        .lines()
+        .any(|l| l.trim().to_ascii_lowercase().ends_with(".avi"))
+    {
+        return true;
+    }
+    if first_line_ext
+        .as_deref()
+        .is_some_and(|e| NON_AVI_EXTS.contains(&e))
+    {
+        return false;
+    }
+
+    let text = format!("{raw_title} {}", filename.unwrap_or_default()).to_ascii_lowercase();
+    let mut has_xvid = false;
+    for tok in release_tokens(&text) {
+        match tok.as_str() {
+            "xvid" => has_xvid = true,
+            "divx" | "mkv" | "mp4" | "m4v" | "webm" => return false,
+            _ => {}
+        }
+    }
+    has_xvid
 }
 
 fn release_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -7815,6 +7865,154 @@ mod tests {
         assert_eq!(veto("wrong"), velvet_ranker::VETO_IDENTITY_AMBIGUOUS);
         assert_eq!(veto("xvid"), velvet_ranker::VETO_LEGACY_CONTAINER);
         assert!(ranked[2..].iter().all(|c| c.score == i32::MIN));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn goose_v2_allows_avi_on_android_tv_without_outranking_modern_prints() {
+        let (brain, dir) = v2_brain().await;
+        let request = v2_request(MediaKind::Series, "Show", Some(1), Some(3));
+
+        let mut android = DeviceProfile::fire_tv_aftdct31("android-tv");
+        android.containers = vec![
+            "mkv".into(),
+            "mp4".into(),
+            "hls_fmp4".into(),
+            "webm".into(),
+            "avi".into(),
+        ];
+        let mut webos = DeviceProfile::fire_tv_aftdct31("webos-tv");
+        webos.containers = vec!["mkv".into(), "mp4".into(), "hls_fmp4".into(), "webm".into()];
+
+        let make_pool = || {
+            let mut avi = v2_candidate("avi", "Show.S01E03.DVDRip.XviD.MP3.avi", 'a', 350_000_000);
+            avi.filename = Some("Show.S01E03.DVDRip.XviD.MP3.avi".into());
+            let mut mkv = v2_candidate(
+                "mkv",
+                "Show.S01E03.720p.WEB-DL.H264.AAC.mkv",
+                'b',
+                1_200_000_000,
+            );
+            mkv.filename = Some("Show.S01E03.720p.WEB-DL.H264.AAC.mkv".into());
+            vec![avi, mkv]
+        };
+
+        // Android TV: AVI has no veto/warning, and modern MKV still ranks first.
+        let android_ranked = brain
+            .rank_with_goose_v2(
+                make_pool(),
+                &request,
+                &android,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        assert_eq!(android_ranked[0].id, "mkv");
+        assert_eq!(android_ranked[1].id, "avi");
+        assert_eq!(android_ranked[1].veto, 0);
+        assert_eq!(android_ranked[1].veto_line, None);
+        assert!(android_ranked[1].score > 0);
+        assert!(android_ranked[0].score > android_ranked[1].score);
+
+        // When AVI is the only print on Android TV, it plays cleanly without a veto line.
+        let mut solo_avi = v2_candidate("local-avi", "Show.S01E03.XviD.MP3.avi", 'c', 350_000_000);
+        solo_avi.filename = Some("Show.S01E03.XviD.MP3.avi".into());
+        let solo_ranked = brain
+            .rank_with_goose_v2(
+                vec![solo_avi],
+                &request,
+                &android,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        assert_eq!(solo_ranked[0].veto, 0);
+        assert_eq!(solo_ranked[0].veto_line, None);
+        assert!(solo_ranked[0].score > 0);
+
+        // webOS (no "avi" in containers): AVI stays hard-vetoed with the legacy format warning.
+        let webos_ranked = brain
+            .rank_with_goose_v2(
+                make_pool(),
+                &request,
+                &webos,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        let webos_avi = webos_ranked.iter().find(|c| c.id == "avi").unwrap();
+        assert_eq!(webos_avi.veto, velvet_ranker::VETO_LEGACY_CONTAINER);
+        assert_eq!(webos_avi.score, i32::MIN);
+        assert_eq!(
+            webos_avi.veto_line.as_deref(),
+            Some("This TV can\u{2019}t play this video format")
+        );
+
+        // Non-AVI legacy releases (.divx, DivX, XviD-in-MKV) stay vetoed even on Android TV.
+        let mut divx_file = v2_candidate("divx-file", "Show.S01E03.divx", 'd', 350_000_000);
+        divx_file.filename = Some("Show.S01E03.divx".into());
+        let divx_tag = v2_candidate("divx-tag", "Show.S01E03.DVDRip.DivX.AC3", 'e', 350_000_000);
+        let mut xvid_mkv = v2_candidate("xvid-mkv", "Show.S01E03.XviD.mkv", 'f', 350_000_000);
+        xvid_mkv.filename = Some("Show.S01E03.XviD.mkv".into());
+        let non_avi_legacy = brain
+            .rank_with_goose_v2(
+                vec![divx_file, divx_tag, xvid_mkv],
+                &request,
+                &android,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        for c in &non_avi_legacy {
+            assert_eq!(
+                c.veto,
+                velvet_ranker::VETO_LEGACY_CONTAINER,
+                "{} should remain vetoed on AVI-capable Android TV",
+                c.id
+            );
+            assert_eq!(c.score, i32::MIN);
+        }
+
+        // Trailing whitespace in a `.avi ` filename stays classified consistently as legacy AVI:
+        // vetoed on non-AVI profiles and demoted below modern prints on AVI-capable Android TV.
+        let mut spaced_avi = v2_candidate("spaced-avi", "Show.S01E03", 'g', 350_000_000);
+        spaced_avi.filename = Some("Show.S01E03.avi ".into());
+        let mut modern_mkv = v2_candidate(
+            "modern-mkv",
+            "Show.S01E03.720p.WEB-DL.H264.AAC.mkv",
+            'h',
+            1_200_000_000,
+        );
+        modern_mkv.filename = Some("Show.S01E03.720p.WEB-DL.H264.AAC.mkv".into());
+        let spaced_webos = brain
+            .rank_with_goose_v2(
+                vec![spaced_avi.clone()],
+                &request,
+                &webos,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        assert_eq!(spaced_webos[0].veto, velvet_ranker::VETO_LEGACY_CONTAINER);
+        let spaced_android = brain
+            .rank_with_goose_v2(
+                vec![spaced_avi, modern_mkv],
+                &request,
+                &android,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        assert_eq!(spaced_android[0].id, "modern-mkv");
+        assert_eq!(spaced_android[1].id, "spaced-avi");
+        assert_eq!(spaced_android[1].veto, 0);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

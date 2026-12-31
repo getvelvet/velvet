@@ -235,6 +235,7 @@ fn score<'a>(
         identity: IdentityTier::Exact,
         is_local: matches!(&file.hint.origin, Origin::Owned { id } if crate::local::file_id(id).is_some()),
         legacy_container: crate::is_legacy_release(&file.label, Some(name)),
+        avi_container: crate::is_avi_release(&file.label, Some(name)),
         curation: match hint.and_then(|h| h.curation.as_deref()) {
             Some("best") => CurationTier::Best,
             Some("alt") => CurationTier::Alt,
