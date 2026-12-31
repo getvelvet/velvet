@@ -9,6 +9,8 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioProfile
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.os.Build
 import android.os.Looper
 import android.provider.Settings
@@ -32,9 +34,11 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.AudioDeviceInfoBuilder
 import org.robolectric.shadows.AudioProfileBuilder
+import org.robolectric.shadows.MediaCodecInfoBuilder
 import org.robolectric.shadows.ShadowAudioTrack
 import org.robolectric.shadows.ShadowBuild
 import org.robolectric.shadows.ShadowDisplayManager
+import org.robolectric.shadows.ShadowMediaCodecList
 import org.robolectric.util.ReflectionHelpers
 import java.time.Duration
 
@@ -103,12 +107,49 @@ class DeviceProfileActivityTest {
             assertEquals(65, profile.getInt("max_bitrate_mbps"))
             assertEquals("stereo_pcm", profile.getString("audio_output"))
             val containers = profile.getJSONArray("containers")
+            // Without an MPEG-4 decoder in ShadowMediaCodecList, generic boxes omit "avi".
             assertEquals(
-                listOf("mkv", "mp4", "hls_fmp4", "webm", "avi"),
+                listOf("mkv", "mp4", "hls_fmp4", "webm"),
                 (0 until containers.length()).map { containers.getString(it) },
             )
         } finally {
             controller.destroy()
+        }
+    }
+
+    @Test
+    fun startupProfileAdvertisesAviWhenMediaCodecListHasMpeg4Decoder() {
+        ShadowMediaCodecList.reset()
+        ShadowMediaCodecList.addCodec(
+            MediaCodecInfoBuilder.newBuilder()
+                .setName("c2.android.mpeg4.decoder")
+                .setCapabilities(
+                    MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
+                        .setMediaFormat(
+                            MediaFormat().apply {
+                                setString(MediaFormat.KEY_MIME, "video/mp4v-es")
+                                setString("size-range", "64x64-1920x1080")
+                            },
+                        )
+                        .setColorFormats(intArrayOf(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible))
+                        .setProfileLevels(emptyArray())
+                        .build(),
+                )
+                .build(),
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+            try {
+                val containers = controller.get().currentProfile.toJson().getJSONArray("containers")
+                assertEquals(
+                    listOf("mkv", "mp4", "hls_fmp4", "webm", "avi"),
+                    (0 until containers.length()).map { containers.getString(it) },
+                )
+            } finally {
+                controller.destroy()
+            }
+        } finally {
+            ShadowMediaCodecList.reset()
         }
     }
 

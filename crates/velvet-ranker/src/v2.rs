@@ -281,6 +281,10 @@ pub struct CandidateSignals {
     pub pin_lineage_match: bool,
     /// AVI, XviD or DivX in the release text.
     pub legacy_container: bool,
+    /// Release text indicates an AVI candidate (`.avi`, or `XviD` without a
+    /// conflicting non-AVI container or `DivX`). Ignored when container truth
+    /// proves a non-AVI container.
+    pub avi_container: bool,
     /// `size_bytes` describes exactly this file (not a season pack).
     pub size_trusted: bool,
     pub outcome: OutcomeSignal,
@@ -302,6 +306,7 @@ impl Default for CandidateSignals {
             curation: CurationTier::None,
             pin_lineage_match: false,
             legacy_container: false,
+            avi_container: false,
             size_trusted: true,
             outcome: OutcomeSignal::default(),
             truth: None,

@@ -4960,6 +4960,7 @@ impl BrainState {
                     curation,
                     pin_lineage_match,
                     legacy_container: is_legacy_release(&c.raw_title, c.filename.as_deref()),
+                    avi_container: is_avi_release(&c.raw_title, c.filename.as_deref()),
                     // A series size describes one file only with an explicit index
                     // and a single-episode name; packs never vouch for a bitrate.
                     size_trusted,
@@ -6560,6 +6561,55 @@ fn is_legacy_release(raw_title: &str, filename: Option<&str>) -> bool {
         || release_tokens(&text).any(|t| t == "xvid" || t == "divx")
 }
 
+/// True when release text indicates an AVI candidate eligible for a device's
+/// `"avi"` container capability: an explicit `.avi` file/title, or an
+/// unextended `XviD` release with no `DivX` tag or conflicting non-AVI
+/// container extension/token.
+pub(crate) fn is_avi_release(raw_title: &str, filename: Option<&str>) -> bool {
+    const NON_AVI_EXTS: &[&str] = &[
+        "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "divx", "wmv", "flv", "mpg", "mpeg",
+        "ogm", "asf", "rmvb",
+    ];
+    let ext = |s: &str| {
+        s.trim()
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .filter(|e| e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+    };
+
+    if let Some(file_ext) = filename.and_then(ext) {
+        if file_ext == "avi" {
+            return true;
+        }
+        if NON_AVI_EXTS.contains(&file_ext.as_str()) {
+            return false;
+        }
+    }
+
+    let first_line_ext = raw_title.lines().next().and_then(ext);
+    if first_line_ext.as_deref() == Some("avi") || raw_title.to_ascii_lowercase().contains(".avi\n")
+    {
+        return true;
+    }
+    if first_line_ext
+        .as_deref()
+        .is_some_and(|e| NON_AVI_EXTS.contains(&e))
+    {
+        return false;
+    }
+
+    let text = format!("{raw_title} {}", filename.unwrap_or_default()).to_ascii_lowercase();
+    let mut has_xvid = false;
+    for tok in release_tokens(&text) {
+        match tok.as_str() {
+            "xvid" => has_xvid = true,
+            "divx" | "mkv" | "mp4" | "m4v" | "webm" => return false,
+            _ => {}
+        }
+    }
+    has_xvid
+}
+
 fn release_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
@@ -7900,6 +7950,32 @@ mod tests {
             webos_avi.veto_line.as_deref(),
             Some("This TV can\u{2019}t play this video format")
         );
+
+        // Non-AVI legacy releases (.divx, DivX, XviD-in-MKV) stay vetoed even on Android TV.
+        let mut divx_file = v2_candidate("divx-file", "Show.S01E03.divx", 'd', 350_000_000);
+        divx_file.filename = Some("Show.S01E03.divx".into());
+        let divx_tag = v2_candidate("divx-tag", "Show.S01E03.DVDRip.DivX.AC3", 'e', 350_000_000);
+        let mut xvid_mkv = v2_candidate("xvid-mkv", "Show.S01E03.XviD.mkv", 'f', 350_000_000);
+        xvid_mkv.filename = Some("Show.S01E03.XviD.mkv".into());
+        let non_avi_legacy = brain
+            .rank_with_goose_v2(
+                vec![divx_file, divx_tag, xvid_mkv],
+                &request,
+                &android,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        for c in &non_avi_legacy {
+            assert_eq!(
+                c.veto,
+                velvet_ranker::VETO_LEGACY_CONTAINER,
+                "{} should remain vetoed on AVI-capable Android TV",
+                c.id
+            );
+            assert_eq!(c.score, i32::MIN);
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }
