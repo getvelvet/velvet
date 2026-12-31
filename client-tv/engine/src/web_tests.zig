@@ -303,6 +303,23 @@ test "webOS PIN overlay reports counts only, accepts digit codes 12..21, and tic
     try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.overlays))), "\"pin\":null") != null);
 }
 
+test "hero ends_at uses playback seconds or null for an unknown duration" {
+    const core = try abi.WasmCore.init(t.allocator, 0);
+    defer core.deinit();
+    core.state.clock.setFixed(21, 15);
+    try feed(core, .home,
+        \\{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"CW","card_style":"landscape","items":[
+        \\ {"id":"movie:1","kind":"movie","title":"Known","runtime_mins":90,"progress":{"position_secs":299,"duration_secs":1380,"percent":22}},
+        \\ {"id":"movie:2","kind":"movie","title":"Unknown","progress":{"position_secs":60,"percent":10}}
+        \\]}]}
+    , 0);
+    _ = core.tick(0.016);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.hero))), "\"ends_at\":\"9:34 PM\"") != null);
+    core.onDpad(DPAD_RIGHT, false);
+    _ = core.tick(0.016);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.hero))), "\"ends_at\":null") != null);
+}
+
 test "a wall focus move dirties only hero and chrome, and the hero payload stays small" {
     const core = try wallCore(120, false);
     defer core.deinit();

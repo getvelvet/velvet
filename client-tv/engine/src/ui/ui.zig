@@ -120,6 +120,12 @@ pub const VelvetUi = struct {
         return self.dupeStr(core.types.episodeTag(&buf, season, episode));
     }
 
+    fn timeLeft(self: *VelvetUi, item: *const core.MediaItem) ?[]const u8 {
+        const mins = item.remainingMins() orelse return null;
+        var buf: [24]u8 = undefined;
+        return self.dupeStr(core.clock.formatLeft(mins, &buf));
+    }
+
     fn fmt(self: *VelvetUi, comptime format: []const u8, args: anytype) []const u8 {
         return self.ctx.fmt(format, args);
     }
@@ -814,13 +820,9 @@ pub const VelvetUi = struct {
                             if (!first) dot(theme.COLOR_PEWTER, size);
                             const wtxt = if (rel.len > 0) self.fmt("Watched {s}", .{rel}) else "Watched";
                             text(wtxt, theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);
-                        } else {
-                            var lb: [24]u8 = undefined;
-                            const left = self.dupeStr(core.clock.formatLeft(item.remainingMins(), &lb));
-                            if (left.len > 0) {
-                                if (!first) dot(theme.COLOR_PEWTER, size);
-                                text(left, theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);
-                            }
+                        } else if (self.timeLeft(item)) |left| {
+                            if (!first) dot(theme.COLOR_PEWTER, size);
+                            text(left, theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);
                         }
                     }
                 }
@@ -852,10 +854,12 @@ pub const VelvetUi = struct {
                     }
                 }
                 if (!showed_history and !app.isSavedRadarTab()) {
-                    var eb: [24]u8 = undefined;
-                    if (!first) dot(theme.COLOR_PEWTER, size);
-                    text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(item.remainingMins(), &eb)}), theme.FONT_MONO, theme.SIZE_TELEMETRY, theme.COLOR_INK, line_h);
-                    first = false;
+                    if (item.remainingMins()) |mins| {
+                        var eb: [24]u8 = undefined;
+                        if (!first) dot(theme.COLOR_PEWTER, size);
+                        text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(mins, &eb)}), theme.FONT_MONO, theme.SIZE_TELEMETRY, theme.COLOR_INK, line_h);
+                        first = false;
+                    }
                 }
             }
         }
@@ -1461,16 +1465,14 @@ pub const VelvetUi = struct {
                 const art = item.landscape_path orelse item.backdrop_path orelse item.poster_path orelse item.id;
                 var prog: f32 = -1.0;
                 var sub: []const u8 = "";
-                var lb: [24]u8 = undefined;
                 if (item.up_next) |next| {
                     sub = self.fmt("Up Next · {s}", .{self.episodeTag(next.season, next.episode)});
                 } else if (item.progress) |p| {
                     prog = std.math.clamp(p.percent / 100.0, 0.0, 1.0);
-                    const left = self.dupeStr(core.clock.formatLeft(item.remainingMins(), &lb));
-                    sub = if (p.season != null and p.episode != null)
-                        self.fmt("{s} · {s}", .{ self.episodeTag(p.season.?, p.episode.?), left })
-                    else
-                        left;
+                    if (p.season != null and p.episode != null) sub = self.episodeTag(p.season.?, p.episode.?);
+                    if (self.timeLeft(item)) |left| {
+                        sub = if (sub.len > 0) self.fmt("{s} · {s}", .{ sub, left }) else left;
+                    }
                 }
                 const anim = cardAnim(app, idx);
                 open(.{
@@ -4046,9 +4048,10 @@ pub const VelvetUi = struct {
             open(.{ .layout = .{ .sizing = fixed(bar_w, 30), .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
             var wb: [24]u8 = undefined;
             text(self.fmt("Watched {s}", .{core.clock.formatDurationSecs(@floatCast(p.position_secs), &wb)}), theme.FONT_MONO, theme.SIZE_HINT, theme.COLOR_STONE, 30);
-            growX();
-            var lb: [24]u8 = undefined;
-            text(self.dupeStr(core.clock.formatLeft(item.remainingMins(), &lb)), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
+            if (self.timeLeft(item)) |left| {
+                growX();
+                text(left, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
+            }
             close();
         } else if (item.isWatched()) {
             const p = item.progress.?;
@@ -4515,9 +4518,10 @@ pub const VelvetUi = struct {
                 if (n < segs.len) segs[n] = if (when.len > 0) self.fmt("Watched {s}", .{when}) else "Watched";
                 n += 1;
             } else if (p.isResumable()) {
-                var lb: [24]u8 = undefined;
-                if (n < segs.len) segs[n] = self.dupeStr(core.clock.formatLeft(item.remainingMins(), &lb));
-                n += 1;
+                if (self.timeLeft(item)) |left| {
+                    if (n < segs.len) segs[n] = left;
+                    n += 1;
+                }
             }
         }
         if (item.print_ready) {
@@ -4934,20 +4938,24 @@ pub const VelvetUi = struct {
         if (e > 0.5) {
             // Expanded: kicker, large serif title, 3-line overview
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingGrow() }, .padding = .{ .top = 4 }, .childGap = 6, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
-            var kicker: []const u8 = undefined;
             var is_next = false;
             if (app.series.next_up) |n| is_next = n.season == ep.season and n.episode == ep.episode;
-            if (ep.season == 0) {
-                kicker = if (ep.inProgress()) self.fmt("Special {d}  ·  {d} min left", .{ ep.episode, ep.remainingMins() }) else self.fmt("Special {d}", .{ep.episode});
-            } else if (ep.inProgress()) {
-                kicker = self.fmt("{s}  ·  {d} min left", .{ if (is_next) "Up Next" else "Continue", ep.remainingMins() });
-            } else if (is_next) {
-                kicker = self.fmt("Up Next  ·  {d} min", .{ep.runtime_mins orelse 0});
-            } else {
-                kicker = self.fmt("Episode {d}  ·  {d} min", .{ ep.episode, ep.runtime_mins orelse 0 });
+            const in_progress = ep.inProgress();
+            var kicker: []const u8 = if (ep.season == 0)
+                self.fmt("Special {d}", .{ep.episode})
+            else if (is_next)
+                "Up Next"
+            else if (in_progress)
+                "Continue"
+            else
+                self.fmt("Episode {d}", .{ep.episode});
+            if (in_progress) {
+                if (ep.remainingMins()) |mins| kicker = self.fmt("{s}  ·  {d} min left", .{ kicker, mins });
+            } else if (ep.season != 0 and (ep.runtime_mins orelse 0) > 0) {
+                kicker = self.fmt("{s}  ·  {d} min", .{ kicker, ep.runtime_mins.? });
             }
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(30) }, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
-            text(kicker, theme.FONT_REGULAR, theme.SIZE_HINT, if (is_next or ep.inProgress() or focused_row) self.dyeMuted(1.0) else theme.COLOR_STONE, 30);
+            text(kicker, theme.FONT_REGULAR, theme.SIZE_HINT, if (is_next or in_progress or focused_row) self.dyeMuted(1.0) else theme.COLOR_STONE, 30);
             if (ep.displayRating()) |r| {
                 open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(30) }, .padding = .{ .left = 10 }, .childGap = 8, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
                 dot(if (focused_row) self.dyeMuted(0.75) else theme.COLOR_PEWTER, theme.SIZE_HINT);

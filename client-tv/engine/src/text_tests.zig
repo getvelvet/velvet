@@ -632,6 +632,26 @@ fn hasText(texts: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
+test "Continue Watching shows the episode time and omits unknown time without a dangling separator" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"continue-movies","section":"movies","title":"Continue Watching","card_style":"landscape","items":[
+        \\ {"id":"movie:1","kind":"movie","title":"Movie","progress":{"position_secs":60,"percent":10}},
+        \\ {"id":"series:2","kind":"series","title":"Series","progress":{"season":1,"episode":2,"position_secs":30,"duration_secs":1380,"percent":2.2}},
+        \\ {"id":"series:3","kind":"series","title":"Unknown","progress":{"season":1,"episode":3,"position_secs":60,"percent":10}}
+        \\]}]}
+    );
+    var buf: [128][]const u8 = undefined;
+    const texts = layoutTexts(cpu.commands(), &buf);
+    try std.testing.expect(hasText(texts, "S1 · E2 · 23m left"));
+    try std.testing.expect(hasText(texts, "S1 · E3"));
+    for (texts) |s| try std.testing.expect(!std.mem.startsWith(u8, s, "Ends at "));
+}
+
 test "Settings › About shows a quiet Brain update plate only when a newer release exists" {
     const alloc = std.testing.allocator;
     var app = core.AppState.init(alloc);
