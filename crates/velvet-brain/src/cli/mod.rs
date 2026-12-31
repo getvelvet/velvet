@@ -209,7 +209,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "library",
-        usage: "library list [--brain URL]\n       velvet-brain library test PATH [--id ID] [--removable] [--sentinel NAME] [--brain URL]\n       velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--brain URL]\n       velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--brain URL]\n       velvet-brain library remove ID [--brain URL]\n       velvet-brain library rescan [ID] [--brain URL]",
+        usage: "library list [--brain URL]\n       velvet-brain library test PATH [--id ID] [--removable] [--sentinel NAME] [--brain URL]\n       velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--nfo-precedence <fallback|prefer-nfo>] [--brain URL]\n       velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--nfo-precedence <fallback|prefer-nfo>] [--brain URL]\n       velvet-brain library remove ID [--brain URL]\n       velvet-brain library rescan [ID] [--brain URL]",
         options: &[
             "--brain",
             "--id",
@@ -217,6 +217,7 @@ const SPECS: &[Spec] = &[
             "--kind",
             "--path",
             "--sentinel",
+            "--nfo-precedence",
         ],
         flags: &[
             "--disabled",
@@ -528,6 +529,7 @@ impl Invocation {
                     let sentinel = options.remove("--sentinel");
                     let enabled = options.remove("--disabled").is_none();
                     let removable = options.remove("--removable").is_some();
+                    let nfo_precedence = take_nfo_precedence(&mut options)?.unwrap_or_default();
                     if !options.is_empty() {
                         bail!("unexpected option for library add");
                     }
@@ -541,6 +543,7 @@ impl Invocation {
                             enabled,
                             removable,
                             sentinel,
+                            nfo_precedence,
                         },
                     }
                 }
@@ -589,6 +592,7 @@ impl Invocation {
                     } else {
                         set_sentinel.map(Some)
                     };
+                    let nfo_precedence = take_nfo_precedence(&mut options)?;
                     if !options.is_empty() {
                         bail!("unexpected option for library update");
                     }
@@ -602,6 +606,7 @@ impl Invocation {
                             enabled,
                             removable,
                             sentinel,
+                            nfo_precedence,
                         },
                     }
                 }
@@ -1265,6 +1270,18 @@ fn take_url(options: &mut HashMap<&str, String>, key: &str) -> Result<Option<Url
     options
         .remove(key)
         .map(|raw| http_url(&raw).with_context(|| format!("invalid {key}")))
+        .transpose()
+}
+
+fn take_nfo_precedence(
+    options: &mut HashMap<&str, String>,
+) -> Result<Option<crate::local::NfoPrecedence>> {
+    options
+        .remove("--nfo-precedence")
+        .map(|raw| {
+            crate::local::NfoPrecedence::parse(&raw)
+                .context("--nfo-precedence must be fallback or prefer-nfo")
+        })
         .transpose()
 }
 

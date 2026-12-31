@@ -217,8 +217,8 @@ live scanner automatically; when the local Brain is stopped, `list`, `test`, `ad
 ```text
 velvet-brain library list [--brain URL] [--config PATH] [--json]
 velvet-brain library test PATH [--id ID] [--removable] [--sentinel NAME] [--brain URL] [--config PATH] [--json]
-velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--brain URL] [--config PATH] [--json]
-velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--brain URL] [--config PATH] [--json]
+velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--nfo-precedence <fallback|prefer-nfo>] [--brain URL] [--config PATH] [--json]
+velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--nfo-precedence <fallback|prefer-nfo>] [--brain URL] [--config PATH] [--json]
 velvet-brain library remove ID [--brain URL] [--config PATH] [--json]
 velvet-brain library rescan [ID] [--brain URL] [--config PATH] [--json]
 ```
@@ -226,6 +226,12 @@ velvet-brain library rescan [ID] [--brain URL] [--config PATH] [--json]
 `library test` runs TOCTOU-free, OS-specific pre-flight checks (macOS Privacy/TCC, `/Volumes/<Name> 1`
 mount conflicts, Windows protected roots / UNC / reparse points, Linux permissions / autofs, symlink
 escapes, sentinel presence) and exits `1` when `ok` is `false`.
+
+`--nfo-precedence` decides whose title, plot, dates and artwork a matched title shows. With `fallback` (the
+default), `.nfo` files and local images only fill gaps in the catalog's. With `prefer-nfo`, the local ones win.
+An `.nfo` with `<lockdata>true</lockdata>` wins either way. Changing the setting on a running Brain rescans the
+library. `library list` reports it as `nfo_precedence`, spelled `fallback` or `prefer_nfo`. The flag also accepts
+`prefer_nfo`.
 
 ### `adapter list` / `adapter add` / `adapter remove` / `adapter test` / `adapter sync`
 

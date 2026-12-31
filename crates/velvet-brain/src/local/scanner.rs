@@ -573,7 +573,7 @@ impl Walk<'_> {
             return Ok(None);
         }
         let file = fs_safe::read_regular(pin)?;
-        let bytes = fs_safe::read_exact_at(&file, 0, rev.size_bytes as usize)?;
+        let bytes = sidecar_art::read_image(&file, rev)?;
         if fs_safe::stat(&file)?.revision() != rev {
             return Err(io::Error::other("artwork changed during library scan"));
         }

@@ -8,7 +8,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::RawQuery;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -169,6 +169,112 @@ async fn credentialed_clients_ignore_cwd_config_unless_requested() {
         args.extend_from_slice(options);
         let output = mcp_tool(&mut dir.command(&args), "velvet_list_local_libraries").await;
         assert_eq!(output["structuredContent"]["libraries"][0]["id"], expected);
+    }
+}
+
+#[tokio::test]
+async fn library_nfo_precedence_is_set_reported_and_validated_offline() {
+    let dir = Scratch::new();
+    // Libraries are refused in some temporary directories, like the one in
+    // `AppData` on Windows, so use Cargo's. macOS keeps the system's, as the
+    // library unit tests do.
+    let media = if cfg!(target_os = "macos") {
+        tempfile::tempdir()
+    } else {
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+    }
+    .unwrap();
+    let films = media.path();
+    let config = dir.path("velvet.toml");
+    // Nothing listens there, so every command edits the file.
+    fs::write(&config, "[brain]\nbind_addr = '127.0.0.1:1'\n").unwrap();
+    let (films, config) = (films.to_str().unwrap(), config.to_str().unwrap());
+    let run = async |args: &[&str]| {
+        let args = [&["library"], args, &["--config", config]].concat();
+        dir.run(&args).await
+    };
+    let add = ["add", films, "--kind", "movies", "--json", "--name"];
+    let listed = async |id: &str| {
+        let list = parsed(&run(&["list", "--json"]).await, 0);
+        let libraries = list["libraries"].as_array().unwrap();
+        let library = libraries.iter().find(|library| library["id"] == id);
+        library.unwrap()["nfo_precedence"].clone()
+    };
+
+    let added = parsed(&run(&[&add[..], &["plain"]].concat()).await, 0);
+    assert_eq!(added["library"]["nfo_precedence"], "fallback");
+    assert_eq!(listed("plain").await, "fallback");
+    parsed(&run(&["remove", "plain", "--json"]).await, 0);
+
+    let flag = "--nfo-precedence";
+    let added = parsed(
+        &run(&[&add[..], &["films", flag, "prefer-nfo"]].concat()).await,
+        0,
+    );
+    assert_eq!(added["library"]["nfo_precedence"], "prefer_nfo");
+    let stored = || fs::read_to_string(config).unwrap();
+    assert!(stored().contains("nfo_precedence = \"prefer_nfo\""));
+    for (value, expected) in [
+        ("fallback", "fallback"),
+        ("prefer_nfo", "prefer_nfo"),
+        ("fallback", "fallback"),
+        ("prefer-nfo", "prefer_nfo"),
+    ] {
+        let updated = parsed(&run(&["update", "films", flag, value, "--json"]).await, 0);
+        assert_eq!(updated["library"]["nfo_precedence"], expected);
+        assert_eq!(listed("films").await, expected);
+    }
+    // A change to something else leaves it alone.
+    let renamed = run(&["update", "films", "--name", "Films", "--json"]).await;
+    assert_eq!(
+        parsed(&renamed, 0)["library"]["nfo_precedence"],
+        "prefer_nfo"
+    );
+    let human = run(&["list"]).await;
+    assert!(String::from_utf8_lossy(&human.stdout).contains("[nfo: prefer_nfo]"));
+
+    let before = stored();
+    for args in [
+        &[&add[..], &["other", flag, "nfo"]].concat()[..],
+        &["update", "films", flag, "--json"],
+        &["test", films, flag, "fallback", "--json"],
+    ] {
+        assert_eq!(parsed(&run(args).await, 2)["code"], "usage_error");
+    }
+    let error = parsed(&run(&["update", "films", flag, "tmdb", "--json"]).await, 2);
+    let message = error["error"].as_str().unwrap();
+    assert!(message.contains("--nfo-precedence must be fallback or prefer-nfo"));
+    assert_eq!(stored(), before);
+}
+
+#[tokio::test]
+async fn library_nfo_precedence_reaches_a_running_brain_only_when_asked_for() {
+    let dir = Scratch::new();
+    // Older Brains refuse keys they don't know.
+    let echo = |Json(body): Json<Value>| async move {
+        Json(json!({"library": {"id": "films"}, "sent": body.get("nfo_precedence")}))
+    };
+    let route = "/api/v1/setup/local-libraries";
+    let server = Mock::serve(
+        Router::new()
+            .route(route, post(echo))
+            .route(&format!("{route}/films"), patch(echo)),
+    )
+    .await;
+    let add = &["add", "/films", "--name", "Films", "--kind", "movies"][..];
+    let update = &["update", "films", "--enable"][..];
+    for (command, value, sent) in [
+        (add, None, Value::Null),
+        (add, Some("prefer-nfo"), json!("prefer_nfo")),
+        (update, None, Value::Null),
+        (update, Some("prefer-nfo"), json!("prefer_nfo")),
+        (update, Some("fallback"), json!("fallback")),
+    ] {
+        let mut args = vec!["library"];
+        args.extend_from_slice(command);
+        args.extend(value.into_iter().flat_map(|v| ["--nfo-precedence", v]));
+        args.extend(["--brain", &server.url, "--json"]);
+        assert_eq!(parsed(&dir.run(&args).await, 0)["sent"], sent, "{args:?}");
     }
 }
 

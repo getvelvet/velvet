@@ -279,8 +279,8 @@ mod linux {
         None
     }
 
-    /// Indexing reads a little of every file in the library, once. Leave a
-    /// file that is being played alone.
+    /// Indexing reads a little of every video in the library, and all of every
+    /// image, once. Leave a file that is being played alone.
     pub fn drop_scanned(file: &File, revision: FileRevision) {
         if !files().contains_key(&(revision.dev, revision.ino)) {
             // To the end of the file, with its last partial page.
@@ -292,6 +292,7 @@ mod linux {
     mod tests {
         use std::os::unix::fs::FileExt;
 
+        use super::super::super::sidecar_art;
         use super::*;
 
         const SIZE: u64 = 128 * MIB;
@@ -479,6 +480,18 @@ mod linux {
             files().remove(&(film.revision.dev, film.revision.ino));
             drop_scanned(&film.file, film.revision);
             assert_eq!(film.pages(0..film.revision.size_bytes as u64), 0);
+        }
+
+        #[test]
+        fn reading_an_image_whole_leaves_nothing() {
+            let film = Film::new();
+            let image = FileRevision {
+                size_bytes: 4 * MIB as i64,
+                ..film.revision
+            };
+            let bytes = sidecar_art::read_image(&film.file, image).unwrap();
+            assert_eq!(bytes.len() as u64, 4 * MIB);
+            assert_eq!(film.pages(0..SIZE), 0);
         }
     }
 }
