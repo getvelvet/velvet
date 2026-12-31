@@ -1,5 +1,6 @@
 package tv.getvelvet
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Wire values and track preference for `velvet_proto::AudioOutputProfile`. */
@@ -129,6 +130,7 @@ data class VelvetDeviceProfile(
     val audioOutput: AudioOutput,
     val maxBitrateMbps: Int,
     val hasHi10pHw: Boolean = false,
+    val containers: List<String> = DeviceProfiles.NATIVE_CONTAINERS,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("device_id", deviceId)
@@ -143,9 +145,21 @@ data class VelvetDeviceProfile(
         .put("audio_output", audioOutput.wire)
         .put("max_bitrate_mbps", maxBitrateMbps)
         .put("has_hi10p_hw", hasHi10pHw)
+        .apply {
+            if (containers.isNotEmpty()) {
+                put("containers", JSONArray(containers))
+            }
+        }
 }
 
 object DeviceProfiles {
+    /**
+     * Containers played natively by the Android TV / Fire TV Media3 shell (Matroska, MP4,
+     * fragmented-MP4 HLS, WebM, and AVI via Media3's `AviExtractor` + Android CDD MPEG-4/H.264/MP3
+     * decoders). Sent in `DeviceProfile.containers` so Brain lifts the AVI legacy-container veto
+     * for Android TV while keeping webOS, Tizen, browsers, and older clients protected.
+     */
+    val NATIVE_CONTAINERS: List<String> = listOf("mkv", "mp4", "hls_fmp4", "webm", "avi")
     /**
      * Lossless bitstream encodings supported by Media3 1.9.5 `AudioCapabilities` / `DefaultAudioSink`.
      * Platform `ENCODING_DTS_HD_MA` (29) is deliberately excluded because Media3 1.9.5 maps

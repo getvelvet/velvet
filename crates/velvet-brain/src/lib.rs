@@ -7819,6 +7819,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goose_v2_allows_avi_on_android_tv_without_outranking_modern_prints() {
+        let (brain, dir) = v2_brain().await;
+        let request = v2_request(MediaKind::Series, "Show", Some(1), Some(3));
+
+        let mut android = DeviceProfile::fire_tv_aftdct31("android-tv");
+        android.containers = vec![
+            "mkv".into(),
+            "mp4".into(),
+            "hls_fmp4".into(),
+            "webm".into(),
+            "avi".into(),
+        ];
+        let mut webos = DeviceProfile::fire_tv_aftdct31("webos-tv");
+        webos.containers = vec!["mkv".into(), "mp4".into(), "hls_fmp4".into(), "webm".into()];
+
+        let make_pool = || {
+            let mut avi = v2_candidate("avi", "Show.S01E03.DVDRip.XviD.MP3.avi", 'a', 350_000_000);
+            avi.filename = Some("Show.S01E03.DVDRip.XviD.MP3.avi".into());
+            let mut mkv = v2_candidate(
+                "mkv",
+                "Show.S01E03.720p.WEB-DL.H264.AAC.mkv",
+                'b',
+                1_200_000_000,
+            );
+            mkv.filename = Some("Show.S01E03.720p.WEB-DL.H264.AAC.mkv".into());
+            vec![avi, mkv]
+        };
+
+        // Android TV: AVI has no veto/warning, and modern MKV still ranks first.
+        let android_ranked = brain
+            .rank_with_goose_v2(
+                make_pool(),
+                &request,
+                &android,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        assert_eq!(android_ranked[0].id, "mkv");
+        assert_eq!(android_ranked[1].id, "avi");
+        assert_eq!(android_ranked[1].veto, 0);
+        assert_eq!(android_ranked[1].veto_line, None);
+        assert!(android_ranked[1].score > 0);
+        assert!(android_ranked[0].score > android_ranked[1].score);
+
+        // When AVI is the only print on Android TV, it plays cleanly without a veto line.
+        let mut solo_avi = v2_candidate("local-avi", "Show.S01E03.XviD.MP3.avi", 'c', 350_000_000);
+        solo_avi.filename = Some("Show.S01E03.XviD.MP3.avi".into());
+        let solo_ranked = brain
+            .rank_with_goose_v2(
+                vec![solo_avi],
+                &request,
+                &android,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        assert_eq!(solo_ranked[0].veto, 0);
+        assert_eq!(solo_ranked[0].veto_line, None);
+        assert!(solo_ranked[0].score > 0);
+
+        // webOS (no "avi" in containers): AVI stays hard-vetoed with the legacy format warning.
+        let webos_ranked = brain
+            .rank_with_goose_v2(
+                make_pool(),
+                &request,
+                &webos,
+                None,
+                (2700, true),
+                (Some(1), Some(3)),
+            )
+            .await;
+        let webos_avi = webos_ranked.iter().find(|c| c.id == "avi").unwrap();
+        assert_eq!(webos_avi.veto, velvet_ranker::VETO_LEGACY_CONTAINER);
+        assert_eq!(webos_avi.score, i32::MIN);
+        assert_eq!(
+            webos_avi.veto_line.as_deref(),
+            Some("This TV can\u{2019}t play this video format")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn pack_sizes_never_veto_a_print_for_its_bitrate() {
         let (brain, dir) = v2_brain().await;
         let device = DeviceProfile::fire_tv_aftdct31("tv");

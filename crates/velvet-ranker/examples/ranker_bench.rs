@@ -201,6 +201,7 @@ fn main() {
             supports_hdr10: hdr10,
             has_hi10p_hw: false,
             supports_ordered_chapters: false,
+            supports_avi: false,
             audio_output: output,
             max_height,
             max_bitrate_mbps: 80,

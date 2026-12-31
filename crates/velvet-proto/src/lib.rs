@@ -598,6 +598,14 @@ pub enum AudioOutputProfile {
 }
 
 impl DeviceProfile {
+    /// True when the client explicitly advertises native support for `container`
+    /// (case-insensitive, e.g. `"mkv"`, `"mp4"`, `"avi"`).
+    pub fn supports_container(&self, container: &str) -> bool {
+        self.containers
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(container))
+    }
+
     pub fn fire_tv_aftdct31(device_id: impl Into<String>) -> Self {
         Self {
             device_id: device_id.into(),

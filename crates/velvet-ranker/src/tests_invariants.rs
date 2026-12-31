@@ -22,6 +22,7 @@ fn caps(hevc: bool, av1: bool, dv: bool, fel: bool, hdr10: bool, max_height: u16
         supports_hdr10: hdr10,
         has_hi10p_hw: false,
         supports_ordered_chapters: false,
+        supports_avi: false,
         audio_output: AudioOutputProfile::OpticalSpdif,
         max_height,
         max_bitrate_mbps: 80,

@@ -2276,3 +2276,172 @@ fn verified_hdr10_base_layer_plays_without_dolby_vision_or_a_release_tag() {
         );
     }
 }
+
+#[test]
+fn avi_veto_is_capability_driven_and_never_outranks_modern_containers() {
+    let mut android_tv = velvet_proto::DeviceProfile::fire_tv_aftdct31("android");
+    android_tv.containers = vec![
+        "mkv".into(),
+        "mp4".into(),
+        "hls_fmp4".into(),
+        "webm".into(),
+        "avi".into(),
+    ];
+    let android_caps = DeviceCaps::from(&android_tv);
+    assert!(android_caps.supports_avi);
+
+    let mut webos = velvet_proto::DeviceProfile::fire_tv_aftdct31("webos");
+    webos.containers = vec!["mkv".into(), "mp4".into(), "hls_fmp4".into(), "webm".into()];
+    let mut tizen = velvet_proto::DeviceProfile::fire_tv_aftdct31("tizen");
+    tizen.containers = vec!["mkv".into(), "mp4".into(), "webm".into()];
+    let empty = velvet_proto::DeviceProfile::fire_tv_aftdct31("legacy");
+    let generic = velvet_proto::DeviceProfile::generic("generic");
+
+    let room = movie();
+    let legacy_name = CandidateSignals {
+        legacy_container: true,
+        ..plain()
+    };
+    let avi_truth = with_truth(ContainerTruth {
+        container: TruthContainer::Avi,
+        ..ContainerTruth::default()
+    });
+
+    // Non-AVI devices keep the hard legacy-container veto and user-facing copy.
+    for (label, profile) in [
+        ("webos", &webos),
+        ("tizen", &tizen),
+        ("empty", &empty),
+        ("generic", &generic),
+    ] {
+        let caps = DeviceCaps::from(profile);
+        assert!(!caps.supports_avi, "{label} should not advertise AVI");
+        for (kind, title, sig) in [
+            ("name", "Film.2005.720p.XviD.AC3", &legacy_name),
+            ("truth", "Film.2005.720p.AC3", &avi_truth),
+        ] {
+            let scored = score(title, &caps, &room, sig);
+            assert_eq!(scored.veto, VETO_LEGACY_CONTAINER, "{label} ({kind})");
+            assert_eq!(scored.compat_score(), i32::MIN, "{label} ({kind})");
+            assert_eq!(
+                veto_line(scored.veto),
+                Some("This TV can\u{2019}t play this video format"),
+                "{label} ({kind})"
+            );
+        }
+    }
+
+    // AVI-capable Android TV lifts VETO_LEGACY_CONTAINER for both release-name and verified AVI.
+    for (kind, title, sig) in [
+        ("name", "Film.2005.DVDRip.XviD.MP3", &legacy_name),
+        ("truth", "Film.2005.480p.AC3", &avi_truth),
+    ] {
+        let scored = score(title, &android_caps, &room, sig);
+        assert_eq!(scored.veto, 0, "android ({kind})");
+        assert!(scored.compat_score() > 0, "android ({kind})");
+        assert_eq!(veto_line(scored.veto), None, "android ({kind})");
+    }
+
+    // Other hard vetoes (CAM, unsupported video codec) still fire on AVI-capable devices.
+    let cam_avi = score("Film.2005.CAM.XviD", &android_caps, &room, &legacy_name);
+    assert_eq!(cam_avi.veto, VETO_CAM);
+    let avc_only_android = DeviceCaps {
+        supports_hevc: false,
+        ..android_caps
+    };
+    let hevc_avi = score(
+        "Film.2005.1080p.HEVC.avi",
+        &avc_only_android,
+        &room,
+        &avi_truth,
+    );
+    assert_eq!(hevc_avi.veto, VETO_CODEC_UNSUPPORTED);
+
+    // Ranking invariant: even when AVI is playable (veto == 0), modern MKV/MP4 H.264/HEVC prints
+    // strictly outrank legacy AVI/XviD/DivX across resolutions, sources, audio tracks, and domains.
+    let mut avi_1080 = candidate(0, "Film.2005.1080p.BluRay.XviD.AC3.5.1.avi", 4 * GB);
+    avi_1080.filename = Some("Film.2005.1080p.BluRay.XviD.AC3.5.1.avi".into());
+    avi_1080.seeders = 100;
+    let mut mp4_720 = candidate(1, "Film.2005.720p.WEBRip.x264.AAC.mp4", 2 * GB);
+    mp4_720.filename = Some("Film.2005.720p.WEBRip.x264.AAC.mp4".into());
+    mp4_720.seeders = 5;
+    let mut mkv_1080 = candidate(2, "Film.2005.1080p.WEB-DL.x265.EAC3.mkv", 5 * GB);
+    mkv_1080.filename = Some("Film.2005.1080p.WEB-DL.x265.EAC3.mkv".into());
+    mkv_1080.seeders = 5;
+    let mut mkv_720 = candidate(3, "Film.2005.720p.WEBRip.x264.AAC.mkv", 2 * GB);
+    mkv_720.filename = Some("Film.2005.720p.WEBRip.x264.AAC.mkv".into());
+    mkv_720.seeders = 5;
+
+    let mut pool = vec![avi_1080, mp4_720, mkv_1080, mkv_720];
+    let signals = vec![
+        CandidateSignals {
+            legacy_container: true,
+            truth: Some(ContainerTruth {
+                container: TruthContainer::Avi,
+                ..ContainerTruth::default()
+            }),
+            ..plain()
+        },
+        plain(),
+        plain(),
+        plain(),
+    ];
+    rank_candidates_v2_for_profile(&mut pool, &android_tv, &room, &signals);
+    let ids: Vec<_> = pool.iter().map(|c| c.id.as_str()).collect();
+    // 1080p MKV > 720p MKV (prefer_mkv tie-break over equal 720p MP4) > 720p MP4 > 1080p BluRay XviD AVI
+    assert_eq!(ids, ["2", "3", "1", "0"]);
+    assert!(pool.iter().all(|c| c.veto == 0 && c.veto_line.is_none()));
+    assert!(pool[2].score > pool[3].score);
+
+    // Same invariant holds for Anime where source tier otherwise outranks resolution.
+    let anime_room = RoomPrefs {
+        domain: Domain::Anime,
+        audio_mode: AudioMode::Sub,
+        duration_secs: 1440,
+        duration_trusted: true,
+    };
+    let avi_anime = score(
+        "[Grp] Show - 01 [720p BluRay XviD Multi-Subs]",
+        &android_caps,
+        &anime_room,
+        &legacy_name,
+    );
+    let mkv_anime = score(
+        "[Grp] Show - 01 [720p WEB-DL x264 Multi-Subs]",
+        &android_caps,
+        &anime_room,
+        &plain(),
+    );
+    assert_eq!(avi_anime.veto, 0);
+    assert!(mkv_anime.key > avi_anime.key);
+
+    // Max-field compat_score never overflows positive i32 with the 36-bit key layout.
+    let max_signals = CandidateSignals {
+        identity: IdentityTier::Exact,
+        pin_lineage_match: true,
+        lang_fit: 3,
+        curation: CurationTier::Best,
+        outcome: OutcomeSignal {
+            plays_ok: 4,
+            decoder_fails: 0,
+            heavy_drops: false,
+        },
+        truth: Some(ContainerTruth {
+            cues: TruthCues::Present,
+            ..mkv_truth()
+        }),
+        ..plain()
+    };
+    let maxed = score_release_v2(
+        "Film.2025.2160p.UHD.BluRay.REMUX.DV.P8.HDR10+.HEVC.AC3.5.1",
+        None,
+        40 * GB,
+        500,
+        true,
+        &android_caps,
+        &room,
+        &max_signals,
+    );
+    assert_eq!(maxed.veto, 0);
+    assert!(maxed.compat_score() > 0);
+}

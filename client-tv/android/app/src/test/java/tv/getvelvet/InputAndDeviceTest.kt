@@ -90,6 +90,33 @@ class DeviceProfilesTest {
     }
 
     @Test
+    fun androidProfilesAdvertiseNativeContainersIncludingMkvAndAvi() {
+        val expected = listOf("mkv", "mp4", "hls_fmp4", "webm", "avi")
+        val profiles = listOf(
+            DeviceProfiles.resolve("AFTDCT31", "croma", "fire", unexpectedProbe, displayModes = unexpectedProbe),
+            DeviceProfiles.resolve(
+                "Chromecast", "sabrina", "sabrina", unexpectedProbe,
+                displayModes = { listOf(DisplayResolution(3840, 2160)) },
+            ),
+            DeviceProfiles.resolve(
+                "SHIELD Android TV", "mdarcy", "shield", { codecs },
+                displayModes = { listOf(DisplayResolution(3840, 2160)) },
+            ),
+            unknownProfile(DisplayResolution(1920, 1080)),
+        )
+        for (profile in profiles) {
+            assertEquals(expected, profile.containers)
+            val json = profile.toJson()
+            assertTrue("missing containers on ${profile.model}", json.has("containers"))
+            val wire = json.getJSONArray("containers")
+            assertEquals(expected, (0 until wire.length()).map { wire.getString(it) })
+        }
+
+        val withoutContainers = profiles.first().copy(containers = emptyList()).toJson()
+        assertFalse(withoutContainers.has("containers"))
+    }
+
+    @Test
     fun chromecastDefaultsToStereoPcmAndProbesDisplayModesFor4kAnd1080p() {
         val on4kTv = DeviceProfiles.resolve(
             "Chromecast", "sabrina", "id", unexpectedProbe,

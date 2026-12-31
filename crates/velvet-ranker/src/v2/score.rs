@@ -312,14 +312,13 @@ pub(super) fn fields(
     let mut why = 0;
     let mut key = 0;
     let truth = s.truth.as_ref();
+    let legacy_avi =
+        s.legacy_container || truth.is_some_and(|t| t.container == TruthContainer::Avi);
     if let Some(t) = truth {
         why |= 1;
         pic.apply(t);
         if t.stereo_3d {
             veto |= VETO_3D_SBS;
-        }
-        if t.container == TruthContainer::Avi {
-            veto |= VETO_LEGACY_CONTAINER;
         }
         if t.container == TruthContainer::Mkv && t.cues == TruthCues::Absent {
             veto |= VETO_NOT_SEEKABLE;
@@ -344,7 +343,7 @@ pub(super) fn fields(
     if r.source == CAM {
         veto |= VETO_CAM;
     }
-    if s.legacy_container {
+    if legacy_avi && !c.supports_avi {
         veto |= VETO_LEGACY_CONTAINER;
     }
     if (r.codec == AV1 && !c.supports_av1) || (r.codec == HEVC && !c.supports_hevc) {
@@ -399,10 +398,11 @@ pub(super) fn fields(
     let outcome = 8 + u64::from(s.outcome.plays_ok.min(4))
         - 4 * u64::from(s.outcome.decoder_fails != 0)
         - 2 * u64::from(s.outcome.heavy_drops);
-    key |= (u64::from(cached) << 34)
-        | (u64::from(s.identity == IdentityTier::Exact) << 33)
-        | (u64::from(s.pin_lineage_match) << 32)
-        | (u64::from(s.lang_fit.min(3)) << 30)
+    key |= (u64::from(cached) << 35)
+        | (u64::from(s.identity == IdentityTier::Exact) << 34)
+        | (u64::from(s.pin_lineage_match) << 33)
+        | (u64::from(s.lang_fit.min(3)) << 31)
+        | (u64::from(!legacy_avi) << 30)
         | (u64::from(curation) << 28)
         | (bits << 12)
         | (outcome << 8)

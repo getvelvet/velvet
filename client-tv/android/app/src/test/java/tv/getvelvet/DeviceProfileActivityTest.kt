@@ -102,6 +102,11 @@ class DeviceProfileActivityTest {
             assertEquals(2160, profile.getInt("max_height"))
             assertEquals(65, profile.getInt("max_bitrate_mbps"))
             assertEquals("stereo_pcm", profile.getString("audio_output"))
+            val containers = profile.getJSONArray("containers")
+            assertEquals(
+                listOf("mkv", "mp4", "hls_fmp4", "webm", "avi"),
+                (0 until containers.length()).map { containers.getString(it) },
+            )
         } finally {
             controller.destroy()
         }
