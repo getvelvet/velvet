@@ -112,6 +112,37 @@ class SurfaceControlHidingTest {
     }
 
     @Test
+    fun aDeferredGpuReleaseRunsAfterTheHideStateResetsAndLeavesItAlone() {
+        val h = Harness(sdkInt = 34)
+        h.initAndCreateSurface()
+        h.drawFrame(EngineRenderPolicy.STATUS_TRANSPARENT_IDLE)
+        h.idle(EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS * 2)
+        assertTrue(h.view.surfaceHidden)
+
+        h.view.onPause()
+        assertEquals(listOf(false, true), h.visibilityEvents)
+        val pauseCycle = h.view.contextBouncer
+        var cycles = 0
+        h.view.contextBouncer = {
+            cycles++
+            pauseCycle()
+        }
+        var released = 0
+        h.view.releaseGpu { released++ }
+        assertEquals("waits for the surface", 0, cycles)
+
+        val renders = h.renderRequests
+        h.view.surfaceDestroyed(h.view.holder)
+        h.idle(EngineRenderPolicy.SURFACE_HIDE_SETTLE_MS * 2)
+
+        assertEquals(1, cycles)
+        assertEquals(1, released)
+        assertFalse(h.view.surfaceHidden)
+        assertEquals("the cycle is GLSurfaceView's own: no show or hide", listOf(false, true), h.visibilityEvents)
+        assertEquals("and no render request", renders, h.renderRequests)
+    }
+
+    @Test
     @Config(sdk = [25, 28])
     fun apiBelow29NeverHidesSurfaceControlAndLoadsCleanlyWithoutSurfaceControlClasses() {
         assertTrue(Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
