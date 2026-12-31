@@ -2227,6 +2227,7 @@ async fn start_for_viewer(
                 artwork: None,
                 media_id: wire_media_id.clone(),
                 season: wire_season,
+                display_season: None,
                 episode: wire_episode,
                 audience,
                 from_device: None,

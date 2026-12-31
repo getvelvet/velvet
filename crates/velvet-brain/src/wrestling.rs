@@ -973,6 +973,7 @@ pub fn next_up(episodes: &[EpisodeItem]) -> Option<NextUpEpisode> {
         .max_by_key(|ep| ep.progress.as_ref().map(|p| p.last_played))
     {
         return Some(NextUpEpisode {
+            display_season: None,
             season: ep.season,
             episode: ep.episode,
             title: ep.title.clone(),
@@ -985,6 +986,7 @@ pub fn next_up(episodes: &[EpisodeItem]) -> Option<NextUpEpisode> {
         .find(|ep| !ep.progress.as_ref().is_some_and(|p| p.watched))
         .or_else(|| episodes.first())?;
     Some(NextUpEpisode {
+        display_season: None,
         season: pick.season,
         episode: pick.episode,
         title: pick.title.clone(),

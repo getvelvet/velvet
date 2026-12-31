@@ -4892,7 +4892,7 @@ test("Release Radar keeps failed writes retryable and old Brains free of inactiv
 const episodeMeta = (row) => row.children[0].children[1].children.find((n) => n.className === "episode-meta")?.textContent ?? null;
 
 test("an in-progress episode asks on the phone; watched and unwatched episodes play in one tap", async () => {
-  const remote = await titleRemote({ "/api/v1/series/1399": GOT_DETAIL });
+  const remote = await titleRemote({ "/api/v1/series/1399?inline_specials=1": GOT_DETAIL });
   const { api } = remote;
   api.openTitle(api.titleFromItem(GOT));
   await w3aSettle(30);
@@ -4976,7 +4976,7 @@ test("a percent-only bookmark estimates its playhead from the duration", async (
 });
 
 test("episode rows show their own score, ★ 8.6, for series episodes and anime units, and nothing for none", async () => {
-  const remote = await titleRemote({ "/api/v1/series/1399": GOT_DETAIL });
+  const remote = await titleRemote({ "/api/v1/series/1399?inline_specials=1": GOT_DETAIL });
   const { api } = remote;
   const series = plain(api.episodeFromSeries(GOT_DETAIL.episodes[0], "series:1399"));
   assert.equal(series.rating, 8.6);
@@ -5366,7 +5366,7 @@ test("Mark watched on a film: beside Choose Source, it toggles, posts scope titl
 });
 
 test("Mark watched on episodes and seasons: a quiet check per aired row, a season action, scope episode and season, and rows that follow", async () => {
-  const { remote, posts } = await watchedRemote({ "/api/v1/series/1399": GOT_DETAIL });
+  const { remote, posts } = await watchedRemote({ "/api/v1/series/1399?inline_specials=1": GOT_DETAIL });
   const { api } = remote;
   api.openTitle(api.titleFromItem(GOT));
   await w3aSettle(30);
@@ -5428,7 +5428,7 @@ test("Mark watched on episodes and seasons: a quiet check per aired row, a seaso
 });
 
 test("Marking watched draws the check in: only on the user's own mark, cancelled by unmark, staggered across a season", async () => {
-  const { remote } = await watchedRemote({ "/api/v1/series/1399": GOT_DETAIL });
+  const { remote } = await watchedRemote({ "/api/v1/series/1399?inline_specials=1": GOT_DETAIL });
   const { api } = remote;
   api.openTitle(api.titleFromItem(GOT));
   await w3aSettle(30);
@@ -5488,7 +5488,7 @@ function recordCheckDraws(rows) {
 
 test("watched rollbacks settle without drawing: a refused unmark, a refused season mark, and an authoritative unmark mid-draw", async () => {
   let refuse = false;
-  const { remote } = await watchedRemote({ "/api/v1/series/1399": GOT_DETAIL }, { fail: () => refuse });
+  const { remote } = await watchedRemote({ "/api/v1/series/1399?inline_specials=1": GOT_DETAIL }, { fail: () => refuse });
   const { api } = remote;
   api.openTitle(api.titleFromItem(GOT));
   await w3aSettle(30);
@@ -5530,7 +5530,7 @@ test("watched rollbacks settle without drawing: a refused unmark, a refused seas
 
 test("the film's check draws on mark, survives its own echo, and settles on a refused unmark or another title", async () => {
   let refuse = false;
-  const { remote } = await watchedRemote({ "/api/v1/media/movie%3A603": { ...MATRIX }, "/api/v1/series/1399": GOT_DETAIL }, { fail: () => refuse });
+  const { remote } = await watchedRemote({ "/api/v1/media/movie%3A603": { ...MATRIX }, "/api/v1/series/1399?inline_specials=1": GOT_DETAIL }, { fail: () => refuse });
   const { api } = remote;
   api.openTitle(api.titleFromItem(MATRIX));
   await w3aSettle(20);
@@ -5568,7 +5568,7 @@ test("the film's check draws on mark, survives its own echo, and settles on a re
 
 test("a long season mark indexes rows once and draws only a few checks on screen", async () => {
   const episodes = Array.from({ length: 200 }, (_, i) => ({ season: 1, episode: i + 1, title: `Episode ${i + 1}`, overview: "", runtime_mins: 50 }));
-  const { remote } = await watchedRemote({ "/api/v1/series/1399": { ...GOT_DETAIL, seasons: [{ season_number: 1, episode_count: 200 }], next_up: null, episodes } });
+  const { remote } = await watchedRemote({ "/api/v1/series/1399?inline_specials=1": { ...GOT_DETAIL, seasons: [{ season_number: 1, episode_count: 200 }], next_up: null, episodes } });
   const { api } = remote;
   api.openTitle(api.titleFromItem(GOT));
   await w3aSettle(30);
@@ -5596,7 +5596,7 @@ function seasonEchoRemote() {
   const twoSeasons = { ...GOT_DETAIL, seasons: [{ season_number: 1, episode_count: 4 }, { season_number: 2, episode_count: 3 }] };
   const unwatched = { position_secs: 0, duration_secs: 3600, percent: 0, watched: false };
   const seasonOne = { episodes: GOT_DETAIL.episodes.map((ep) => ({ ...ep, progress: unwatched })) };
-  return watchedRemote({ "/api/v1/series/1399": twoSeasons, "/api/v1/series/1399/season/1": seasonOne });
+  return watchedRemote({ "/api/v1/series/1399?inline_specials=1": twoSeasons, "/api/v1/series/1399/season/1?inline_specials=1": seasonOne });
 }
 
 const echoSeason = (remote, extra) => remote.socket.receive({ type: "watched_changed", media_id: "series:1399", scope: "season", ...extra });
@@ -8898,7 +8898,7 @@ const seasonReport = {
 
 test("a unique phone pick works with both the original TV id and a new TV's exact choice", async () => {
   const { remote, api } = sourcesRemote({
-    "GET /api/v1/series/1399": () => jsonReply(200, GOT_DETAIL),
+    "GET /api/v1/series/1399?inline_specials=1": () => jsonReply(200, GOT_DETAIL),
     "POST /api/v1/streams/resolve": () => jsonReply(200, {
       candidates: printsCandidates, auto_play: { id: "c2" }, season_plan: seasonReport,
     }),
@@ -8921,7 +8921,7 @@ test("a unique phone pick works with both the original TV id and a new TV's exac
 test("episode Sources keeps evidence on the exact row and forgets only the shown revision", async () => {
   let cleared = false;
   const { remote, api, calls } = sourcesRemote({
-    "GET /api/v1/series/1399": () => jsonReply(200, GOT_DETAIL),
+    "GET /api/v1/series/1399?inline_specials=1": () => jsonReply(200, GOT_DETAIL),
     "POST /api/v1/streams/resolve": () => jsonReply(200, {
       candidates: printsCandidates, auto_play: { id: "c2" },
       season_plan: cleared ? { ...seasonReport, remembered: null, forgotten: true, sources: [] } : seasonReport,
@@ -8983,7 +8983,7 @@ test("season diagnostics are passive, omit private fields and never retry a stal
 
 test("Watch Here never adopts a TV binding or plays the wrong row for a duplicate supplier ID", async () => {
   const { remote, api, calls } = sourcesRemote({
-    "GET /api/v1/series/1399": () => jsonReply(200, GOT_DETAIL),
+    "GET /api/v1/series/1399?inline_specials=1": () => jsonReply(200, GOT_DETAIL),
     // A mixed-version server may include its TV-only plan for a browser request.
     "POST /api/v1/streams/resolve": () => jsonReply(200, {
       candidates: printsCandidates.map(c => ({ ...c, id: "duplicate" })),
@@ -11634,25 +11634,25 @@ test("IMDb-only titles from an addon open, list their episodes and go on under t
   const episode = (season, number, title) => ({ season, episode: number, title });
   const seasons = [{ season_number: 1, episode_count: 2 }, { season_number: 2, episode_count: 1 }];
   const answers = {
-    "/api/v1/series/tt0944947": {
+    "/api/v1/series/tt0944947?inline_specials=1": {
       item: { id: "series:1399", kind: "series", title: "Thrones", ids: { tmdb: 1399, imdb: "tt0944947" } },
       seasons, active_season: 1, episodes: [episode(1, 1, "Winter"), episode(1, 2, "Kingsroad")],
       next_up: { season: 1, episode: 1 },
     },
-    "/api/v1/series/1399/season/2": { episodes: [episode(2, 1, "North")] },
+    "/api/v1/series/1399/season/2?inline_specials=1": { episodes: [episode(2, 1, "North")] },
     // No TMDb: the brain keeps the IMDb id.
-    "/api/v1/series/tt0000001": {
+    "/api/v1/series/tt0000001?inline_specials=1": {
       item: { id: "series:tt0000001", kind: "series", title: "Rare", ids: { tmdb: null, imdb: "tt0000001" } },
       seasons, active_season: 1, episodes: [episode(1, 1, "One")],
     },
-    "/api/v1/series/tt0000001/season/2": { episodes: [episode(2, 1, "Two")] },
+    "/api/v1/series/tt0000001/season/2?inline_specials=1": { episodes: [episode(2, 1, "Two")] },
     "/api/v1/media/movie%3Att0133093": { id: "movie:603", kind: "movie", title: "Matrix", ids: { tmdb: 603, imdb: "tt0133093" } },
   };
   const remote = loadRemoteHelpers({
     dom: true,
     fetchImpl: async (url) => {
       calls.push(String(url));
-      if (url === "/api/v1/series/tt0000002") return jsonReply(404, { code: "NO_EPISODE_LIST", error: "no episode list for this show" });
+      if (url === "/api/v1/series/tt0000002?inline_specials=1") return jsonReply(404, { code: "NO_EPISODE_LIST", error: "no episode list for this show" });
       return Object.hasOwn(answers, url) ? jsonReply(200, answers[url]) : jsonReply(404, {});
     },
   });
@@ -11673,7 +11673,7 @@ test("IMDb-only titles from an addon open, list their episodes and go on under t
   assert.match(listed(), /Winter.*Kingsroad/s);
   await pickSeason(1);
   assert.match(listed(), /North/);
-  assert.ok(calls.includes("/api/v1/series/1399/season/2"), "the brain's id from here on");
+  assert.ok(calls.includes("/api/v1/series/1399/season/2?inline_specials=1"), "the brain's id from here on");
 
   await open("series:tt0000001", "series", "Rare");
   assert.match(listed(), /One/);
@@ -11706,8 +11706,8 @@ test("a local-only show lists its year seasons by its own id, anime and watched 
     active_season: 1930, episodes: [{ season: 1930, episode: 1, title: "Sinkin’ in the Bathtub" }],
   });
   const answers = {
-    [`/api/v1/series/${id}`]: detail("anime"),
-    [`/api/v1/series/${id}/season/1932`]: { episodes: [{ season: 1932, episode: 1, title: "Ride Him, Bosko!" }] },
+    [`/api/v1/series/${id}?inline_specials=1`]: detail("anime"),
+    [`/api/v1/series/${id}/season/1932?inline_specials=1`]: { episodes: [{ season: 1932, episode: 1, title: "Ride Him, Bosko!" }] },
   };
   const remote = loadRemoteHelpers({
     dom: true,
@@ -11728,7 +11728,7 @@ test("a local-only show lists its year seasons by its own id, anime and watched 
     node("season-pills").children[1].dispatch("click");
     await settle(20);
     assert.match(listed(), /Bosko/);
-    assert.ok(calls.includes(`/api/v1/series/${id}`));
+    assert.ok(calls.includes(`/api/v1/series/${id}?inline_specials=1`));
     assert.equal(calls.some((url) => url.startsWith("/api/v1/works/by-media") || url === "/api/v1/works/41"), false);
   }
 });
@@ -12951,4 +12951,89 @@ test("an Up Next episode opens with its Play label already fitted, before any de
   remote.api.openTitle(remote.api.titleFromItem(GOT), { season: 1, episode: 2 });
   assert.equal(label.textContent, "Play on TV · S1 E2");
   assert.match(node("title-play").getAttribute("aria-label"), /^Play on Living Room · S01 · E02/);
+});
+
+test("Watch Here and TV handoff keep the host season and the special's own progress", async () => {
+  const special = { season: 0, episode: 1, title: "Bridge", display_season: 2 };
+  const remote = await titleRemote({
+    "/api/v1/series/1399?inline_specials=1": {
+      ...GOT_DETAIL, active_season: 1, episodes: [{ season: 1, episode: 13 }],
+      seasons: [{ season_number: 1 }, { season_number: 2 }],
+      next_up: special,
+    },
+    "/api/v1/series/1399/season/2?inline_specials=1": { episodes: [special, { season: 2, episode: 1 }] },
+  });
+  const { api } = remote;
+  const session = { media_id: GOT.id, season: 1, episode: 13, title: GOT.title };
+  const target = await api.nextWatchEpisode(session);
+  assert.equal(target.containerSeason, 2);
+  assert.equal(api.playFields(target).display_season, 2);
+  assert.equal(api.playFields(target).season, 0);
+  const next = await api.nextWatchEpisode({ ...session, season: 0, episode: 1, containerSeason: 2 });
+  assert.deepEqual([next.season, next.episode], [2, 1]);
+  assert.equal(api.titleFromItem({ ...GOT, progress: { season: 0, episode: 1, percent: 50 } }).progressSeason, 0);
+  assert.equal(api.episodeFromSeries(special, GOT.id).tag, "SP01");
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  remote.elementById("episode-list").children[0].children[0].dispatch("click");
+  assert.equal(plays(remote).at(-1).display_season, 2);
+  assert.equal(plays(remote).at(-1).season, 0);
+});
+
+test("Watch Here stops at the end of Specials and leaves weekly wrestling alone", async () => {
+  const special = { season: 0, episode: 5 };
+  const session = { media_id: GOT.id, ...special };
+  const series = { ...GOT_DETAIL, active_season: 0, episodes: [special], seasons: [{ season_number: 2 }] };
+  const { api } = await titleRemote({
+    "/api/v1/series/1399?inline_specials=1": series,
+    "/api/v1/series/1399/season/2?inline_specials=1": { episodes: [special, { season: 2, episode: 1 }] },
+  });
+  assert.equal(api.formatEpisodeTag(0, 5), "Special · E5");
+  assert.equal(await api.nextWatchEpisode(session), null);
+  series.active_season = 1;
+  const next = await api.nextWatchEpisode({ ...session, containerSeason: 1 });
+  assert.deepEqual([next.season, next.episode], [2, 1]);
+  series.item = { genres: ["Wrestling"] };
+  assert.equal(await api.nextWatchEpisode({ ...session, containerSeason: 1 }), null);
+});
+
+test("caught special auto-advances in fullscreen with the original sleep deadline", async () => {
+  const special = { ...SESSION, media_id: GOT.id, season: 0, episode: 1, display_season: 2 };
+  const { remote, video } = await caught(catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { state: "confirmed", watch: special }],
+    "GET /api/v1/watch/s1": () => [200, special],
+    "GET /api/v1/series/1399": () => [200, {
+      active_season: 2, episodes: [{ season: 0, episode: 1 }, { season: 2, episode: 1 }],
+    }],
+    "POST /api/v1/watch": () => [200, { ...SESSION, media_id: GOT.id, sid: "s2", season: 2, episode: 1, start_secs: 0 }],
+  }));
+  const { api } = remote;
+  assert.equal(api.watchState.session.containerSeason, 2);
+  let exits = 0;
+  remote.sandbox.document.fullscreenElement = remote.elementById("watch-stage");
+  remote.sandbox.document.exitFullscreen = async () => { exits++; };
+  video.currentTime = 1800;
+  api.setSleep(15);
+  const until = api.watchState.sleep.until;
+  video.ended = true;
+  video.dispatch("ended");
+  await w3aSettle(40);
+  assert.equal(api.watchState.session?.sid, "s2");
+  assert.equal(api.watchState.sleep.until, until);
+  assert.equal(api.watchState.sleep.bookmark, 0);
+  assert.equal(exits, 0);
+});
+
+test("a superseded Watch Here advance releases fullscreen while preserving the newer start", async () => {
+  const { remote } = await caught(catchRoutes());
+  const { api } = remote;
+  let exits = 0;
+  remote.sandbox.document.fullscreenElement = remote.elementById("watch-stage");
+  remote.sandbox.document.exitFullscreen = async () => { exits++; };
+  const pending = api.watchHereTitle({ mediaId: GOT.id, season: 2, episode: 1 },
+    { continuation: api.watchState.session });
+  api.watchState.startGen++;
+  assert.equal(await pending, false);
+  assert.equal(exits, 1);
+  assert.equal(api.watchState.busy, true);
 });

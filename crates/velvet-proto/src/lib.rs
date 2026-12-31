@@ -173,6 +173,8 @@ impl Default for AdaptivePalette {
 /// open on an episodic Newly Ready card. Native work coordinates are local.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpNextRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_season: Option<u16>,
     pub season: u16,
     pub episode: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,6 +465,8 @@ pub struct SeasonSummary {
 /// Individual episode with pre-sized still artwork and merged watch progress.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_season: Option<u16>,
     pub season: u16,
     pub episode: u16,
     pub title: String,
@@ -477,6 +481,8 @@ pub struct EpisodeItem {
 /// Next episode recommendation (resume in-progress episode, or next unwatched, or S01E01).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NextUpEpisode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_season: Option<u16>,
     pub season: u16,
     pub episode: u16,
     pub title: String,
@@ -996,6 +1002,8 @@ pub enum RemoteEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         viewer_id: Option<String>,
         media_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_season: Option<u16>,
         season: Option<u16>,
         episode: Option<u16>,
         stream_id: Option<String>,
@@ -1125,6 +1133,9 @@ pub enum PlaybackAction {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NowPlayingState {
+    /// Regular season containing this Season 0 episode in playback order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_season: Option<u16>,
     pub media_id: String,
     pub title: String,
     pub subtitle: Option<String>,
@@ -2066,6 +2077,7 @@ mod tests {
     fn up_next_round_trips_on_media_item() {
         let mut item: MediaItem = serde_json::from_str(LEGACY_MEDIA_ITEM).unwrap();
         item.up_next = Some(UpNextRef {
+            display_season: None,
             season: 1,
             episode: 4,
             air_date: Some("2026-11-30".into()),

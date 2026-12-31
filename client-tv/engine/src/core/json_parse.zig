@@ -374,7 +374,7 @@ pub fn parseResumePrompt(a: Allocator, bytes: []const u8) !types.ResumePromptPay
     errdefer out.deinit(a);
     var obj = Object{};
     defer obj.deinit(a);
-    const Key = enum { close, media_id, title, subtitle, season, episode, stream_id, position_secs, duration_secs, percent };
+    const Key = enum { close, media_id, title, subtitle, season, display_season, episode, stream_id, position_secs, duration_secs, percent };
     while (try r.field(Key, &obj)) |key| {
         if (out.close) {
             try r.skip();
@@ -385,6 +385,7 @@ pub fn parseResumePrompt(a: Allocator, bytes: []const u8) !types.ResumePromptPay
             .media_id => out.media_id = try r.optString(),
             .title => out.title = try r.optString(),
             .subtitle => out.subtitle = try r.optString(),
+            .display_season => out.display_season = try r.strictU16(),
             .season => out.season = try r.uint(u16, 65535),
             .episode => out.episode = try r.uint(u16, 65535),
             .stream_id => out.stream_id = try r.optString(),
@@ -563,6 +564,7 @@ pub fn parsePlaybackQueuePayload(a: Allocator, bytes: []const u8) !types.Playbac
         is_anime,
         is_wrestling,
         current_season,
+        container_season,
         current_episode,
         episode_title,
         credits_window_secs,
@@ -589,6 +591,7 @@ pub fn parsePlaybackQueuePayload(a: Allocator, bytes: []const u8) !types.Playbac
         .show_title => payload.show_title = try r.string(),
         .is_anime => payload.is_anime = (try r.boolean()) orelse false,
         .is_wrestling => payload.is_wrestling = (try r.boolean()) orelse false,
+        .container_season => payload.container_season = try r.strictU16(),
         .current_season => current_season = try r.uint(u16, 65535),
         .current_episode => payload.current_episode = (try r.uint(u16, 65535)) orelse 1,
         .episode_title => payload.episode_title = try r.string(),
@@ -632,8 +635,9 @@ pub fn parsePlaybackQueuePayload(a: Allocator, bytes: []const u8) !types.Playbac
             const next = &payload.next_episode.?;
             var row = Object{};
             defer row.deinit(a);
-            const Next = enum { season, episode, title, overview, runtime_mins, pre_resolved, still_path, watched };
+            const Next = enum { season, display_season, episode, title, overview, runtime_mins, pre_resolved, still_path, watched };
             while (try r.field(Next, &row)) |nk| switch (nk) {
+                .display_season => next.display_season = try r.strictU16(),
                 .season => next.season = (try r.uint(u16, 65535)) orelse 1,
                 .episode => next.episode = (try r.uint(u16, 65535)) orelse 1,
                 .title => next.title = try r.string(),

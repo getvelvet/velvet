@@ -797,6 +797,7 @@ async fn catch_and_audio_routes_preserve_track_choices_and_restart_remuxes() {
             screen: "player".into(),
             telemetry: None,
             now_playing: Some(NowPlayingState {
+                display_season: None,
                 media_id: "movie:438631".into(),
                 title: "Dune".into(),
                 subtitle: None,
@@ -3178,6 +3179,7 @@ async fn issue_25_mkv_without_ffmpeg_reports_ffmpeg_missing_in_plan_and_session(
             screen: "player".into(),
             telemetry: None,
             now_playing: Some(NowPlayingState {
+                display_season: None,
                 media_id: "movie:25".into(),
                 title: "Issue 25 Sample".into(),
                 subtitle: None,

@@ -1206,7 +1206,7 @@ class VelvetBrainClient(
         prefetch: Boolean = false,
         onResult: (Result<ParsedPayload>) -> Unit,
     ): Call? {
-        val url = apiUrl("series", showId)
+        val url = apiUrl("series", showId)?.newBuilder()?.addQueryParameter("inline_specials", "1")?.build()
         if (url == null) {
             onResult(Result.failure(IOException("Bad brain URL")))
             return null
@@ -1228,7 +1228,7 @@ class VelvetBrainClient(
         fetchSeason(tmdbId.toString(), season, onResult)
 
     fun fetchSeason(showId: String, season: Int, onResult: (Result<ParsedPayload>) -> Unit) {
-        val url = apiUrl("series", showId, "season", season.toString())
+        val url = apiUrl("series", showId, "season", season.toString())?.newBuilder()?.addQueryParameter("inline_specials", "1")?.build()
             ?: return onResult(Result.failure(IOException("Bad brain URL")))
         execute(
             slow,

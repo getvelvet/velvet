@@ -141,10 +141,14 @@ async fn season_units(
     show: Option<u64>,
     work: Option<i64>,
 ) -> Result<Vec<Unit>, WatchedError> {
-    if !request.episodes.is_empty() {
+    if let Some(first) = request.episodes.first() {
+        if request.season.is_none() && request.episodes.iter().any(|e| e.season != first.season) {
+            return Err(bad("season scope needs a single season"));
+        }
         let mut units: Vec<Unit> = request
             .episodes
             .iter()
+            .filter(|e| request.season.is_none_or(|season| e.season == season))
             .map(|e| (Some(e.season), Some(e.episode)))
             .collect();
         units.sort_unstable();
@@ -242,13 +246,34 @@ async fn aired_listed_episodes(
     owns: bool,
 ) -> Result<Vec<u16>, WatchedError> {
     let today = Utc::now().date_naive().to_string();
-    let listed = crate::series::fetch_show_season(state, show, season)
+    let listed = crate::series::fetch_show_season(state, show, season, false)
         .await
         .map_err(|err| WatchedError::NotFound(err.to_string()))?;
+    // A mixed Cinemeta/local list can contain undated episodes from either source.
+    let mut owned = std::collections::HashSet::new();
+    if let crate::series::ShowId::Imdb(id) = show
+        && let Some(rows) = state.db.local_imdb_episodes(id)
+    {
+        let profile = state
+            .content_profile()
+            .await
+            .map_err(|_| bad("content profile unavailable"))?;
+        for (library, unit) in rows.iter() {
+            if unit.season == season && crate::parental::local_library_allowed(&profile, library) {
+                owned.insert(unit.episode);
+            }
+        }
+    }
     Ok(listed
         .episodes
         .into_iter()
-        .filter(|ep| ep.air_date.as_ref().map_or(owns, |date| *date <= today))
+        .filter(|ep| ep.season == season)
+        .filter(|ep| {
+            ep.air_date.as_ref().map_or_else(
+                || owns || owned.contains(&ep.episode),
+                |date| *date <= today,
+            )
+        })
         .map(|ep| ep.episode)
         .collect())
 }
@@ -452,7 +477,7 @@ fn broadcast_watched_changed(
 /// Same follow-up as a played progress report: keep the show's Up Next
 /// ledger current and hydrate metadata for newly watched titles.
 async fn after_write(state: &Arc<BrainState>, newest: &WatchProgress) {
-    if let Some((tmdb_id, season)) = crate::series::progress_series_season(newest)
+    if let Some((tmdb_id, season)) = crate::series::progress_series_season(state, newest)
         && !state.air_ledger_covers(tmdb_id, season)
     {
         crate::series::ensure_air_ledger_from_cache(state, tmdb_id, season).await;

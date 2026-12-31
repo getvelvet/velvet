@@ -120,6 +120,7 @@ sealed interface EngineCommand {
         val resumeConfirmed: Boolean = false,
         val streamId: String? = null,
         val seasonIsSpine: Boolean = false,
+        val displaySeason: Int? = null,
     ) : EngineCommand
 
     data class PreparePlay(
@@ -127,6 +128,7 @@ sealed interface EngineCommand {
         val season: Int?,
         val episode: Int?,
         val seasonIsSpine: Boolean = false,
+        val displaySeason: Int? = null,
     ) : EngineCommand
 
     data object CancelPreparePlay : EngineCommand
@@ -145,6 +147,7 @@ sealed interface EngineCommand {
         val episode: Int?,
         val requestId: Int? = null,
         val seasonIsSpine: Boolean = false,
+        val displaySeason: Int? = null,
     ) : EngineCommand
 
     data class ForgetPrint(val resolveId: Long) : EngineCommand
@@ -271,6 +274,7 @@ sealed interface EngineCommand {
         val binge: Boolean = false,
         /** The playback id the binge was pressed on; a stale one never adopts. */
         val playbackId: String? = null,
+        val displaySeason: Int? = null,
     ) : EngineCommand
     data class PlaybackOverlayState(
         val trayOpen: Boolean,
@@ -484,10 +488,11 @@ sealed interface EngineCommand {
                         o.optBoolean("resume_confirmed", false),
                         o.str("stream_id"),
                         o.optBoolean("season_is_spine", false),
+                        o.intOrNull("display_season"),
                     )
                 }
                 "prepare_play" -> o.str("media_id")?.let {
-                    PreparePlay(it, season, episode, o.optBoolean("season_is_spine", false))
+                    PreparePlay(it, season, episode, o.optBoolean("season_is_spine", false), o.intOrNull("display_season"))
                 }
                 "cancel_prepare_play" -> CancelPreparePlay
                 "prefetch_focus" -> o.str("media_id")?.let {
@@ -500,7 +505,7 @@ sealed interface EngineCommand {
                     )
                 }
                 "fetch_streams" -> o.str("media_id")?.let {
-                    FetchStreams(it, season, episode, o.intOrNull("request_id"), o.optBoolean("season_is_spine", false))
+                    FetchStreams(it, season, episode, o.intOrNull("request_id"), o.optBoolean("season_is_spine", false), o.intOrNull("display_season"))
                 }
                 "forget_print" -> o.pinInteger("resolve_id")?.let { ForgetPrint(it) }
                 "play_stream" -> {
@@ -643,6 +648,7 @@ sealed interface EngineCommand {
                             o.optBoolean("start_from_beginning", true),
                             o.optBoolean("resume_confirmed", false),
                             binge = o.optBoolean("binge", false),
+                            displaySeason = o.intOrNull("display_season"),
                             playbackId = o.str("playback_id")?.takeIf { it.isNotEmpty() },
                         )
                     }
@@ -839,6 +845,7 @@ sealed interface RemoteCommand {
         /** Start here instead of the bookmark (a phone sending its playhead back). */
         val startSecs: Double? = null,
         override val viewerId: String? = null,
+        val displaySeason: Int? = null,
     ) : RemoteCommand
 
     data class Control(val action: PlaybackAction, val seekSecs: Double?, override val viewerId: String? = null) : RemoteCommand
@@ -1014,6 +1021,7 @@ sealed interface RemoteCommand {
                         o.str("season_pick") ?: o.str("stream_id"),
                         o.doubleOrNull("start_secs")?.takeIf { s -> s.isFinite() && s >= 0 },
                         viewer,
+                        o.intOrNull("display_season"),
                     )
                 }
                 "playback_control" -> PlaybackAction.fromWire(o.str("action"))?.let {
@@ -1403,13 +1411,13 @@ object EnginePayloads {
             ?: context.item?.intOrNull("runtime_mins")?.takeIf { it > 0 }?.let { it * 60.0 }
         val pct = progress?.doubleOrNull("percent")
             ?: if (durSecs != null && durSecs > 1.0 && posSecs > 0.0) (posSecs / durSecs) * 100.0 else 0.0
-        val resolvedSubtitle = subtitle
-            ?: if (context.season != null && context.episode != null) "S${context.season} · E${context.episode}" else null
+        val resolvedSubtitle = subtitle ?: context.subtitle
         return JSONObject()
             .put("media_id", context.mediaId)
             .put("title", context.title)
             .apply {
                 if (resolvedSubtitle != null) put("subtitle", resolvedSubtitle)
+                context.displaySeason?.let { put("display_season", it) }
                 if (context.season != null) put("season", context.season)
                 if (context.episode != null) put("episode", context.episode)
                 if (streamId != null) put("stream_id", streamId)
@@ -1915,6 +1923,7 @@ data class PlayContext(
     val wireTitle: String? = null,
     /** Bound to this resolve, including manual sources and automatic retries. Never a hint for another resolve. */
     val resolvedLanguages: ResolvedLanguages? = null,
+    val displaySeason: Int? = null,
 ) {
     val effectiveWireMediaId: String get() = wireMediaId ?: mediaId
     val effectiveWireKind: String get() = wireKind ?: kind
@@ -1939,7 +1948,11 @@ data class PlayContext(
             .copy(resolvedLanguages = ResolvedLanguages.parse(response))
 
     val subtitle: String?
-        get() = if (season != null && episode != null) "S$season · E$episode" else null
+        get() = when {
+            season == null || episode == null -> null
+            season == 0 -> "Special · E$episode"
+            else -> "S$season · E$episode"
+        }
 
     /** True when the shell resolved a real display title from metadata rather than falling back to [mediaId]. */
     val hasKnownTitle: Boolean
@@ -1947,7 +1960,11 @@ data class PlayContext(
 
     /** Modal header label matching the Zig engine's episode format (`Show · S1 E59`). */
     val pickerTitle: String
-        get() = if (season != null && episode != null) "$title · S$season E$episode" else title
+        get() = when {
+            season == null || episode == null -> title
+            season == 0 -> "$title · SP$episode"
+            else -> "$title · S$season E$episode"
+        }
 
     /** Saved position to resume from, or 0 for a fresh start. */
     fun resumeSecs(): Double {
@@ -2053,6 +2070,9 @@ data class PlayContext(
                 title = item?.str("title") ?: mediaId,
                 season = season ?: if (episodic) defaultSource?.intOrNull("season") ?: 1 else null,
                 episode = episode ?: if (episodic) defaultSource?.intOrNull("episode") ?: 1 else null,
+                displaySeason = upNext?.intOrNull("display_season")?.takeIf {
+                    season == null && episode == null && upNext.intOrNull("season") == 0 && it >= 0
+                },
                 item = item,
                 originalLanguage = origLang,
             )
@@ -3060,6 +3080,7 @@ object DeviceStates {
         playbackId: String? = null,
         season: Int? = null,
         episode: Int? = null,
+        displaySeason: Int? = null,
     ): JSONObject = JSONObject()
         .put("media_id", mediaId)
         .put("title", title)
@@ -3072,6 +3093,7 @@ object DeviceStates {
             if (!playbackId.isNullOrBlank()) put("playback_id", playbackId)
             if (season != null) put("season", season)
             if (episode != null) put("episode", episode)
+            if (season == 0 && displaySeason != null && displaySeason >= 0) put("display_season", displaySeason)
             if (!nextEpisode.isNullOrBlank()) put("next_episode", nextEpisode)
             if (!audioTrack.isNullOrBlank()) put("audio_track", audioTrack)
             if (!subtitleTrack.isNullOrBlank()) put("subtitle_track", subtitleTrack)

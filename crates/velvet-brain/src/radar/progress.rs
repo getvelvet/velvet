@@ -106,6 +106,7 @@ pub(super) async fn arrival_card(
     item.work_id = req.work_id;
     item.saved = true;
     item.up_next = Some(UpNextRef {
+        display_season: None,
         season,
         episode,
         air_date: None,

@@ -1698,6 +1698,7 @@ mod tests {
         let (phone, _rx) = hub.connect().unwrap();
         assert!(hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv-1")));
         let play = |viewer: Option<&str>| RemoteEvent::PlayMedia {
+            display_season: None,
             target_device_id: "tv-1".into(),
             viewer_id: viewer.map(str::to_owned),
             media_id: "series:23".into(),
@@ -2195,6 +2196,7 @@ mod tests {
                 device_name: "Living Room".into(),
                 screen: "player".into(),
                 now_playing: Some(velvet_proto::NowPlayingState {
+                    display_season: None,
                     season: None,
                     episode: None,
                     media_id: "series:77001".into(),
@@ -2224,6 +2226,7 @@ mod tests {
                 device_name: "Living Room".into(),
                 screen: "player".into(),
                 now_playing: Some(velvet_proto::NowPlayingState {
+                    display_season: None,
                     season: None,
                     episode: None,
                     media_id: "movie:9001".into(),

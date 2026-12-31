@@ -86,7 +86,14 @@ pub const WatchProgress = struct {
     }
 };
 
-pub const UpNextRef = struct { season: u16, episode: u16 };
+pub fn episodeTag(buf: []u8, season: u16, episode: u16) []const u8 {
+    return if (season == 0)
+        std.fmt.bufPrint(buf, "Special · E{d}", .{episode}) catch ""
+    else
+        std.fmt.bufPrint(buf, "S{d} · E{d}", .{ season, episode }) catch "";
+}
+
+pub const UpNextRef = struct { season: u16, episode: u16, display_season: ?u16 = null };
 
 pub const AnimeAiringInfo = struct {
     next_episode: ?u32 = null,
@@ -570,6 +577,7 @@ pub const StreamResolveResponse = struct {
 };
 
 pub const ResumePromptPayload = struct {
+    display_season: ?u16 = null,
     close: bool = false,
     media_id: ?[]u8 = null,
     title: ?[]u8 = null,
@@ -1296,6 +1304,7 @@ pub fn showSpineRatings(seasons: []const SeasonSummary, work_native: bool) bool 
 }
 
 pub const EpisodeItem = struct {
+    display_season: ?u16 = null,
     season: u16 = 1,
     episode: u16 = 1,
     title: []u8,
@@ -1311,6 +1320,11 @@ pub const EpisodeItem = struct {
         allocator.free(self.overview);
         if (self.air_date) |s| allocator.free(s);
         if (self.still_path) |s| allocator.free(s);
+    }
+
+    /// An explicit pick in Specials carries zero. Home resumes without a list omit the hint.
+    pub fn displaySeason(self: *const EpisodeItem, loaded: u16) ?u16 {
+        return self.display_season orelse if (self.season == 0) loaded else null;
     }
 
     /// Score worth showing on an episode card (`★ 8.6`): 0.05 < r <= 10, else null.
@@ -1348,6 +1362,7 @@ pub fn freeEpisodes(allocator: std.mem.Allocator, eps: []EpisodeItem) void {
 }
 
 pub const NextUpEpisode = struct {
+    display_season: ?u16 = null,
     season: u16 = 1,
     episode: u16 = 1,
     title: []u8,
@@ -2572,6 +2587,7 @@ pub const BrainUpdate = struct {
 };
 
 pub const NextEpisodeInfo = struct {
+    display_season: ?u16 = null,
     season: u16 = 1,
     episode: u16 = 1,
     title: []u8,
@@ -2819,6 +2835,7 @@ pub const PlaybackQueuePayload = struct {
     /// Wrestling (Stage 4B): never an Up Next card or post-episode countdown over a finish.
     is_wrestling: bool = false,
     current_season: u16 = 1,
+    container_season: ?u16 = null,
     current_episode: u16 = 1,
     episode_title: []u8,
     credits_window_secs: f32 = 0.0,

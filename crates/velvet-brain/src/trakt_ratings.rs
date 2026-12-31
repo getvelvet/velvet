@@ -510,6 +510,7 @@ mod tests {
 
     fn episode(season: u16, episode: u16, rating: Option<f32>) -> EpisodeItem {
         EpisodeItem {
+            display_season: None,
             season,
             episode,
             title: format!("Episode {episode}"),

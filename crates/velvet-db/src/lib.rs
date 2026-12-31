@@ -54,6 +54,7 @@ const CONTINUE_RAIL_LIMIT: usize = 24;
 /// A show whose next episode is wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShowRef<'a> {
+    Imdb(&'a str),
     Tmdb(u64),
     /// A local-only `lshow_…` id.
     Local(&'a str),
@@ -67,6 +68,7 @@ pub struct ShowWatchState<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpNextPick {
+    pub display_season: Option<u16>,
     pub season: u16,
     pub episode: u16,
     pub air_date: Option<String>,
@@ -99,17 +101,24 @@ impl RawContinueGroup {
         if self.is_movie || !self.rows[self.winning].watched {
             return None;
         }
-        let show = match local::parse_local_show_id(&self.key) {
-            Some(id) => ShowRef::Local(id),
-            None => ShowRef::Tmdb(
+        let show = if let Some(id) = local::parse_local_show_id(&self.key) {
+            ShowRef::Local(id)
+        } else if let Some(id) = self
+            .key
+            .strip_prefix("show:")
+            .filter(|s| imdb::valid_imdb_id(s))
+        {
+            ShowRef::Imdb(id)
+        } else {
+            ShowRef::Tmdb(
                 parse_tmdb_media_id(&self.key)
                     .or_else(|| parse_tmdb_media_id(&self.rows[self.winning].media_id))?,
-            ),
+            )
         };
         let anchor = self
             .rows
             .iter()
-            .filter(|r| r.watched && r.season.is_some_and(|s| s > 0))
+            .filter(|r| r.watched && r.season.is_some())
             .max_by(|a, b| progress_recency_cmp(a, b))?;
         Some((show, anchor))
     }
@@ -3272,6 +3281,7 @@ impl VelvetDb {
                         continue;
                     }
                     let up_next = UpNextRef {
+                        display_season: None,
                         season: 1,
                         episode: next.unit.and_then(|u| u16::try_from(u).ok()).unwrap_or(1),
                         air_date: None,
@@ -3508,6 +3518,71 @@ impl VelvetDb {
             .collect())
     }
 
+    // A restart with only a special in history must warm its regular season.
+    // Ignore placements from libraries this viewer cannot see.
+    async fn add_ledger_candidates(
+        &self,
+        group: &RawContinueGroup,
+        candidates: &mut Vec<(u64, u16, DateTime<Utc>)>,
+    ) -> Result<()> {
+        let Some((ShowRef::Tmdb(id), anchor)) = group.watched_anchor() else {
+            return Ok(());
+        };
+        if let Some(season) = anchor.season.filter(|s| *s > 0)
+            && !group
+                .rows
+                .iter()
+                .any(|p| p.watched && p.season == Some(0) && p.last_played >= anchor.last_played)
+        {
+            candidates.push((id, season, anchor.last_played));
+            return Ok(());
+        }
+        let files = self.local_tmdb_episodes(id);
+        let viewer = viewer::current();
+        let allowed = match viewer.as_str() {
+            HOUSEHOLD_VIEWER => None,
+            viewer::GUEST => {
+                velvet_proto::profiles::Profile::guest()
+                    .source_policy
+                    .allowed_local_libraries
+            }
+            v if v.starts_with("viewer:") || files.is_none() => None,
+            _ => self
+                .stored_profile(&viewer)
+                .await?
+                .map(|p| p.profile.source_policy.allowed_local_libraries)
+                .unwrap_or_else(|| Some(Vec::new())),
+        };
+        let host = |p: &WatchProgress| match p.season? {
+            0 => files.as_ref()?.iter().find_map(|(lib, ep)| {
+                (ep.season == 0
+                    && Some(ep.episode) == p.episode
+                    && allowed.as_ref().is_none_or(|libs| libs.contains(lib)))
+                .then_some(ep.placement?.season)
+            }),
+            s => Some(s),
+        };
+        let newest = |regular_only: bool| {
+            group
+                .rows
+                .iter()
+                .filter(|p| p.watched && (!regular_only || p.season != Some(0)))
+                .filter_map(|p| Some((p, host(p)?)))
+                .max_by_key(|(p, s)| (p.last_played, *s))
+        };
+        if let Some((row, season)) = newest(false) {
+            candidates.push((id, season, row.last_played));
+            // Warm the fallback window too if an early special was watched last.
+            if row.season == Some(0)
+                && let Some((regular, later)) = newest(true)
+                && later > season
+            {
+                candidates.push((id, later, regular.last_played));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn watched_series_candidates(&self) -> Result<Vec<(u64, u16, DateTime<Utc>)>> {
         let raw_groups = self.raw_continue_groups();
         let mut candidates = Vec::new();
@@ -3528,11 +3603,7 @@ impl VelvetDb {
             for row in &mut group.rows {
                 self.normalize_watched(row, kind_hint);
             }
-            if let Some((ShowRef::Tmdb(tmdb_id), anchor)) = group.watched_anchor()
-                && let Some(season) = anchor.season
-            {
-                candidates.push((tmdb_id, season, anchor.last_played));
-            }
+            self.add_ledger_candidates(&group, &mut candidates).await?;
         }
         if !borderline.is_empty() {
             let keys: Vec<&str> = borderline.iter().map(|g| g.key.as_str()).collect();
@@ -3542,11 +3613,7 @@ impl VelvetDb {
                 for row in &mut group.rows {
                     self.normalize_watched(row, Some(item.kind));
                 }
-                if let Some((ShowRef::Tmdb(tmdb_id), anchor)) = group.watched_anchor()
-                    && let Some(season) = anchor.season
-                {
-                    candidates.push((tmdb_id, season, anchor.last_played));
-                }
+                self.add_ledger_candidates(&group, &mut candidates).await?;
             }
         }
         candidates.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -3584,6 +3651,7 @@ impl VelvetDb {
             Some((row.clone(), row.last_played.max(anchor.last_played), None))
         } else {
             let up_next = UpNextRef {
+                display_season: pick.display_season,
                 season: pick.season,
                 episode: pick.episode,
                 air_date: pick.air_date,
@@ -6038,6 +6106,7 @@ mod tests {
 
     fn next_episode(air_day: u32) -> UpNextPick {
         UpNextPick {
+            display_season: None,
             season: 1,
             episode: 4,
             air_date: Some(format!("2026-10-{air_day:02}")),
@@ -6096,6 +6165,7 @@ mod tests {
             None,
         );
         catalog.up_next = Some(UpNextRef {
+            display_season: None,
             season: 1,
             episode: 9,
             air_date: None,
@@ -7883,7 +7953,7 @@ mod tests {
             .continue_watching_items_with(|s| {
                 asked.lock().unwrap().push(match s.show {
                     ShowRef::Tmdb(id) => id,
-                    ShowRef::Local(_) => 0,
+                    ShowRef::Local(_) | ShowRef::Imdb(_) => 0,
                 });
                 None
             })

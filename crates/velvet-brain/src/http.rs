@@ -1760,7 +1760,19 @@ fn series_error(show: &crate::series::ShowId, err: anyhow::Error) -> ApiError {
     api_error(StatusCode::BAD_GATEWAY, err)
 }
 
+#[derive(Default, serde::Deserialize)]
+struct SeriesQuery {
+    inline_specials: Option<String>,
+}
+
+impl SeriesQuery {
+    fn inline(&self) -> bool {
+        matches!(self.inline_specials.as_deref(), Some("1" | "true"))
+    }
+}
+
 async fn series_detail(
+    Query(query): Query<SeriesQuery>,
     State(state): State<Arc<BrainState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
@@ -1775,7 +1787,7 @@ async fn series_detail(
         None
     };
     let (asked, show) = requested_show(&state, &id).await?;
-    match crate::series::fetch_show_detail(&state, &asked, &show).await {
+    match crate::series::fetch_show_detail(&state, &asked, &show, query.inline()).await {
         Ok(body) => {
             state.check_catalog_card(&body.item).await?;
             Ok(Json(body).into_response())
@@ -1789,11 +1801,12 @@ async fn series_detail(
 }
 
 async fn season_episodes(
+    Query(query): Query<SeriesQuery>,
     State(state): State<Arc<BrainState>>,
     AxumPath((id, season)): AxumPath<(String, u16)>,
 ) -> Result<Json<velvet_proto::SeasonEpisodesResponse>, ApiError> {
     let (_, show) = requested_show(&state, &id).await?;
-    crate::series::fetch_show_season(&state, &show, season)
+    crate::series::fetch_show_season(&state, &show, season, query.inline())
         .await
         .map(Json)
         .map_err(|err| series_error(&show, err))

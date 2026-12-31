@@ -878,6 +878,20 @@ For a `series:lshow_…` card, `{tmdb_id}` is the local show ID: `lshow_` and 16
 only in a local library, as a folder whose `tvshow.nfo` has a title and no catalog ID. Its seasons, episodes and artwork
 come from `.nfo` files and images on disk. No catalog or online source is asked about it.
 
+Add `?inline_specials=1` or `?inline_specials=true` to include local specials in viewing order. Omit the option
+or set it to `0` or `false` to list only each season’s own episodes. The same option applies to the season endpoint.
+
+A special can appear in both Specials and a regular season. For example, a movie before Season 2 opens
+as `{"season":0,"episode":1,"display_season":2}`. The optional `display_season` on an episode, `next_up`,
+or Continue Watching’s `up_next` tells the player which list to follow. Keep the returned order and pass
+the hint through `play_media` or a throw plan. Resolve streams, report progress and mark watched with
+the original `season` and `episode`. Season counts and bulk edits cover only that season’s own episodes.
+
+The Brain reads `airsbefore_season`, `airsbefore_episode`, `airsafter_season` and Kodi’s
+`displayseason` / `displayepisode` from local episode files the viewer can access. A missing episode
+number places the special at the start. A numbered placement precedes the first episode at or above
+that number, or follows the last episode if none qualifies. A missing target season leaves it in Specials.
+
 - **Auth:** Household.
 - **Returns:** `200` `SeriesDetailResponse`. Series detail; `204` speculative request declined
   (`X-Velvet-Prefetch: 1` only).
@@ -899,6 +913,9 @@ come from `.nfo` files and images on disk. No catalog or online source is asked 
 
 **Episodes of one season.** Season `0` is specials. `{tmdb_id}` may be an IMDb ID or a local show ID, as above;
 `tmdb_id` in the reply is `0` while the show has none.
+
+Use `?inline_specials=1` or `?inline_specials=true` to request the same viewing order as series detail.
+Season 0 always returns the canonical list without a `display_season` hint.
 
 - **Auth:** Household.
 - **Returns:** `200` `SeasonEpisodesResponse`.

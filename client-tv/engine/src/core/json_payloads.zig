@@ -134,11 +134,14 @@ fn upNext(r: *Cursor) Error!?types.UpNextRef {
     var obj = Object{};
     defer obj.deinit(r.a);
     var out = types.UpNextRef{ .season = 0, .episode = 0 };
-    while (try r.field(enum { season, episode }, &obj)) |key| switch (key) {
-        .season => out.season = (try r.strictU16()) orelse 0,
+    var parsed_season: ?u16 = null;
+    while (try r.field(enum { season, display_season, episode }, &obj)) |key| switch (key) {
+        .season => parsed_season = try r.strictU16(),
+        .display_season => out.display_season = try r.strictU16(),
         .episode => out.episode = (try r.strictU16()) orelse 0,
     };
-    return if (out.season != 0 and out.episode != 0) out else null;
+    out.season = parsed_season orelse return null;
+    return if (out.episode != 0) out else null;
 }
 
 fn seriesRun(r: *Cursor) Error!?types.SeriesRun {
@@ -617,8 +620,9 @@ fn episode(r: *Cursor, out: *types.EpisodeItem) Error!void {
     out.* = .{ .title = &.{}, .overview = &.{} };
     var obj = Object{};
     defer obj.deinit(r.a);
-    const Key = enum { season, episode, title, overview, runtime_mins, rating, progress, air_date, still_path };
+    const Key = enum { season, display_season, episode, title, overview, runtime_mins, rating, progress, air_date, still_path };
     while (try r.field(Key, &obj)) |key| switch (key) {
+        .display_season => out.display_season = try r.strictU16(),
         .season => out.season = (try r.uint(u16, 65535)) orelse 1,
         .episode => out.episode = (try r.uint(u16, 65535)) orelse 1,
         .title => out.title = try r.string(),
@@ -644,7 +648,8 @@ fn nextUp(r: *Cursor) Error!?types.NextUpEpisode {
     defer obj.deinit(r.a);
     var out = types.NextUpEpisode{ .title = &.{} };
     errdefer out.deinit(r.a);
-    while (try r.field(enum { season, episode, title, resume_secs, is_resume }, &obj)) |key| switch (key) {
+    while (try r.field(enum { season, display_season, episode, title, resume_secs, is_resume }, &obj)) |key| switch (key) {
+        .display_season => out.display_season = try r.strictU16(),
         .season => out.season = (try r.uint(u16, 65535)) orelse 1,
         .episode => out.episode = (try r.uint(u16, 65535)) orelse 1,
         .title => out.title = try r.string(),

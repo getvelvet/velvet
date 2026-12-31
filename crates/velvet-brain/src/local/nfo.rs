@@ -539,7 +539,7 @@ impl Fields {
                 keep_first(&mut self.airs_before_season, parse_number(raw));
             }
             CaptureTarget::AirsBeforeEpisode => {
-                keep_first(&mut self.airs_before_episode, parse_number(raw));
+                keep_first(&mut self.airs_before_episode, parse_placement_episode(raw));
             }
             CaptureTarget::AirsAfterSeason => {
                 keep_first(&mut self.airs_after_season, parse_number(raw));
@@ -548,7 +548,7 @@ impl Fields {
                 keep_first(&mut self.display_season, parse_number(raw));
             }
             CaptureTarget::DisplayEpisode => {
-                keep_first(&mut self.display_episode, parse_number(raw));
+                keep_first(&mut self.display_episode, parse_placement_episode(raw));
             }
         }
     }
@@ -937,6 +937,13 @@ fn parse_runtime(raw: &str) -> Option<i64> {
         .parse()
         .ok()
         .filter(|mins| (1..=6000).contains(mins))
+}
+
+// Kodi uses large positive sentinels for positions past the last episode.
+fn parse_placement_episode(raw: &str) -> Option<u16> {
+    raw.parse::<u64>()
+        .ok()
+        .map(|n| u16::try_from(n).unwrap_or(u16::MAX))
 }
 
 /// A season or episode number. Kodi writes `-1` for "not set".
@@ -1569,6 +1576,10 @@ mod tests {
             (
                 "<airsbefore_season>2</airsbefore_season><airsbefore_episode>5</airsbefore_episode>",
                 (Some(2), Some(5), None),
+            ),
+            (
+                "<airsbefore_season>2</airsbefore_season><airsbefore_episode>999999</airsbefore_episode>",
+                (Some(2), Some(u16::MAX), None),
             ),
             (
                 "<airsafter_season>3</airsafter_season>",

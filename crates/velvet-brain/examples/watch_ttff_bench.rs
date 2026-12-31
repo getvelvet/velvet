@@ -1163,6 +1163,7 @@ async fn run_catch_mid_movie(
             device_name: "Living Room".into(),
             screen: "player".into(),
             now_playing: Some(NowPlayingState {
+                display_season: None,
                 media_id: media_id.into(),
                 title: "Bench Film".into(),
                 subtitle: None,

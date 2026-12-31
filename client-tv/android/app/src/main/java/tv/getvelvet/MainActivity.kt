@@ -2596,12 +2596,14 @@ class MainActivity :
                 resumeConfirmed = command.resumeConfirmed,
                 fromEngine = true,
                 seasonIsSpine = command.seasonIsSpine,
+                displaySeason = command.displaySeason,
             )
             is EngineCommand.PreparePlay -> preparePlay(
                 command.mediaId,
                 command.season,
                 command.episode,
                 seasonIsSpine = command.seasonIsSpine,
+                displaySeason = command.displaySeason,
             )
             EngineCommand.CancelPreparePlay -> cancelPreparePlay()
             is EngineCommand.PrefetchFocus -> prefetchFocus(command)
@@ -2731,6 +2733,7 @@ class MainActivity :
                     command.markCurrentWatched,
                     startFromBeginning = command.startFromBeginning,
                     binge = command.binge,
+                    displaySeason = command.displaySeason,
                 )
             }
             is EngineCommand.PlaybackOverlayState -> handlePlaybackOverlayState(command)
@@ -3333,6 +3336,7 @@ class MainActivity :
                     startFromBeginning = command.startSecs == 0.0,
                     resumeConfirmed = command.startSecs == null,
                     startAtOverride = command.startSecs,
+                    displaySeason = command.displaySeason,
                 )
             is RemoteCommand.SearchText -> search(command.query)
             is RemoteCommand.SkipSegment -> remoteSkipSegment(command)
@@ -3518,8 +3522,8 @@ class MainActivity :
             if (MediaIds.normalize(shownMediaId) == MediaIds.normalize(event.mediaId) || spineContains) {
                 refreshShownWorkSeries(shownMediaId, event.workId)
             }
-        } else if (tmdbId != null && shown.tmdbId == tmdbId) {
-            refreshShownSeriesIfMatching(kind, tmdbId)
+        } else {
+            refreshShownSeriesIfMatching(kind, tmdbId, event.mediaId)
         }
     }
 
@@ -3980,9 +3984,12 @@ class MainActivity :
         season: Int?,
         episode: Int?,
         seasonIsSpine: Boolean = false,
+        displaySeason: Int? = null,
     ): PlayContext {
         val base = PlayContext.of(mediaId, item, season, episode)
-        if (!base.isNativeWork) return episodeProgress.apply(base)
+        if (!base.isNativeWork) return episodeProgress.apply(
+            if (base.season == 0 && displaySeason != null && displaySeason >= 0) base.copy(displaySeason = displaySeason) else base,
+        )
         val detail = workDetailCache[mediaId]
         val bound = WorkDetailAdapter.bindSpinePart(base, detail, seasonIsSpineIndex = seasonIsSpine)
         val targetSeason = bound.season ?: 1
@@ -4246,8 +4253,12 @@ class MainActivity :
         }
     }
 
-    private fun refreshShownSeriesIfMatching(kind: String, tmdbId: Long?) {
+    private fun refreshShownSeriesIfMatching(kind: String, tmdbId: Long?, mediaId: String? = null) {
         val shown = shownSeries ?: return
+        if (tmdbId == null && mediaId != null && shown.mediaId == mediaId) {
+            MediaIds.showWithoutTmdb(mediaId)?.let { refreshShown(it, shown) }
+            return
+        }
         if (kind == "movie" || tmdbId == null || tmdbId != shown.tmdbId) return
         refreshShown(tmdbId.toString(), shown)
     }
@@ -4454,7 +4465,7 @@ class MainActivity :
                 if (MediaIds.isNativeWork(command.mediaId)) {
                     refreshShownWorkSeries(command.mediaId, command.workId)
                 } else {
-                    refreshShownSeriesIfMatching(command.kind, MediaRef.parse(command.mediaId).tmdbId)
+                    refreshShownSeriesIfMatching(command.kind, MediaRef.parse(command.mediaId).tmdbId, command.mediaId)
                 }
             }
         }
@@ -4631,11 +4642,12 @@ class MainActivity :
         done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (Throwable) -> Unit,
         seasonIsSpine: Boolean = false,
+        displaySeason: Int? = null,
         prefetch: Boolean = false,
         onCall: ((Call?) -> Unit)? = null,
     ) {
         withMedia(mediaId, isCurrent, prefetch = prefetch, onCall = onCall, onBlocked = failed) { item ->
-            val context = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine)
+            val context = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine, displaySeason = displaySeason)
             resolveContext(
                 context,
                 requestId,
@@ -4717,7 +4729,7 @@ class MainActivity :
     private fun prepareKey(mediaId: String, season: Int?, episode: Int?): PrepareKey =
         PrepareKey(MediaIds.normalize(mediaId), season, episode)
 
-    private fun preparePlay(mediaId: String, season: Int?, episode: Int?, seasonIsSpine: Boolean = false) {
+    private fun preparePlay(mediaId: String, season: Int?, episode: Int?, seasonIsSpine: Boolean = false, displaySeason: Int? = null) {
         if (!resumed || playPending) return
         val key = prepareKey(mediaId, season, episode)
         val existing = preparedPlay
@@ -4760,6 +4772,7 @@ class MainActivity :
                 retry?.invoke()
             },
             seasonIsSpine = seasonIsSpine,
+            displaySeason = displaySeason,
             prefetch = true,
             onCall = { call -> if (gen == prepareGeneration) preparePlayCall = call },
         )
@@ -4781,6 +4794,7 @@ class MainActivity :
         markPreviousEpisodeWatched: Boolean? = null,
         seasonIsSpine: Boolean = false,
         bingeOrigin: Boolean = false,
+        displaySeason: Int? = null,
         /** An exact start (a phone sending its playhead back): no resume prompt, no bookmark. */
         startAtOverride: Double? = null,
     ) {
@@ -4844,7 +4858,7 @@ class MainActivity :
                 cancelPending()
                 return
             }
-            val freshCtx = episodeProgress.apply(ctx)
+            val freshCtx = episodeProgress.apply(ctx).copy(displaySeason = displaySeason ?: ctx.displaySeason)
             val initialStart = startAtOverride ?: if (startFromBeginning) 0.0 else null
             launchFromResolved(resolveId, freshCtx, resolved, generation, initialStart, streamId, startFromBeginning)
         }
@@ -4883,7 +4897,7 @@ class MainActivity :
                     cancelPending()
                     return@withMedia
                 }
-                val context = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine)
+                val context = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine, displaySeason = displaySeason)
                 if (canPrompt && context.resumeSecs() > 0.0) {
                     val promptJson = EnginePayloads.resumePrompt(context, streamId)
                     if (engine?.setResumePromptJson(promptJson) == true) {
@@ -4891,7 +4905,7 @@ class MainActivity :
                         resumePromptOpen = true
                         main.removeCallbacks(hideNotice)
                         hideNotice.run()
-                        preparePlay(mediaId, season, episode, seasonIsSpine = seasonIsSpine)
+                        preparePlay(mediaId, season, episode, seasonIsSpine = seasonIsSpine, displaySeason = displaySeason)
                         return@withMedia
                     }
                 }
@@ -5064,6 +5078,7 @@ class MainActivity :
                 done = done,
                 failed = failed,
                 seasonIsSpine = command.seasonIsSpine,
+                displaySeason = command.displaySeason,
             )
         }
     }
@@ -5971,8 +5986,8 @@ class MainActivity :
             responses.get(ResponseCache.seriesKey(tmdbId))?.let { raw ->
                 runCatching { queue.mergeSeries(JSONObject(raw)) }
             }
-            responses.get(ResponseCache.seasonKey(tmdbId, queue.currentSeason))?.let { raw ->
-                runCatching { queue.mergeSeason(queue.currentSeason, JSONObject(raw)) }
+            responses.get(ResponseCache.seasonKey(tmdbId, queue.containerSeason))?.let { raw ->
+                runCatching { queue.mergeSeason(queue.containerSeason, JSONObject(raw)) }
             }
         } else if (queue.seriesId.startsWith("al:") || queue.seriesId.startsWith("work:")) {
             workDetailCache[queue.seriesId]?.let { cached ->
@@ -5991,9 +6006,9 @@ class MainActivity :
                 }
                 fun afterWorkReady() {
                     if (gen != playbackQueueGeneration || playbackQueue !== queue) return
-                    if (queue.episodesFor(queue.currentSeason).isEmpty()) {
-                        val wid = queue.workIdForSeason(queue.currentSeason) ?: queue.workId ?: return
-                        fetchQueueWorkSeason(queue, wid, queue.currentSeason, gen, selectLoadedSeason = true, requestArt = false) {
+                    if (queue.episodesFor(queue.containerSeason).isEmpty()) {
+                        val wid = queue.workIdForSeason(queue.containerSeason) ?: queue.workId ?: return
+                        fetchQueueWorkSeason(queue, wid, queue.containerSeason, gen, selectLoadedSeason = true, requestArt = false) {
                             maybePreloadNextWorkSeason()
                         }
                     } else {
@@ -6025,8 +6040,8 @@ class MainActivity :
         }
         fun afterSeriesReady() {
             if (gen != playbackQueueGeneration || playbackQueue !== queue) return
-            if (queue.episodesFor(queue.currentSeason).isEmpty()) {
-                fetchQueueSeason(queue, tmdbId, queue.currentSeason, gen, selectLoadedSeason = true, requestArt = false) {
+            if (queue.episodesFor(queue.containerSeason).isEmpty()) {
+                fetchQueueSeason(queue, tmdbId, queue.containerSeason, gen, selectLoadedSeason = true, requestArt = false) {
                     maybePreloadNextSeason()
                 }
             } else {
@@ -6066,19 +6081,26 @@ class MainActivity :
             queue.mergeSeries(detail)
             pushPlaybackQueueJson(queue)
             sendDeviceStateIfActive()
-            val season = queue.currentSeason
-            if (queue.episodesFor(season).isEmpty()) fetchQueueSeasonByShowId(queue, showId, season, generation)
+            val season = queue.containerSeason
+            if (queue.episodesFor(season).isEmpty()) {
+                fetchQueueSeasonByShowId(queue, showId, season, generation)
+            } else {
+                queue.nextSeasonToPreload(todayProvider())?.let { fetchQueueSeasonByShowId(queue, showId, it, generation, false) }
+            }
         }
     }
 
-    private fun fetchQueueSeasonByShowId(queue: PlaybackSeriesQueue, showId: String, season: Int, generation: Int) {
+    private fun fetchQueueSeasonByShowId(queue: PlaybackSeriesQueue, showId: String, season: Int, generation: Int, select: Boolean = true) {
         brain.fetchSeason(showId, season) { result ->
             val episodes = result.getOrNull()?.json
             if (generation != playbackQueueGeneration || playbackQueue !== queue || episodes == null) {
                 return@fetchSeason
             }
             episodeProgress.rememberAll(null, episodes.optJSONArray("episodes"), "series:$showId")
-            queue.mergeSeason(season, episodes, selectLoadedSeason = true)
+            queue.mergeSeason(season, episodes, selectLoadedSeason = select)
+            if (select && season == queue.containerSeason) {
+                queue.nextSeasonToPreload(todayProvider())?.let { fetchQueueSeasonByShowId(queue, showId, it, generation, false) }
+            }
             pushPlaybackQueueJson(queue)
             sendDeviceStateIfActive()
         }
@@ -6242,6 +6264,7 @@ class MainActivity :
         markCurrentWatched: Boolean,
         startFromBeginning: Boolean = true,
         binge: Boolean = false,
+        displaySeason: Int? = null,
     ) {
         // The slate can re-emit the countdown's advance; a pick of another episode supersedes it.
         if (episodeAdvanceTarget == prepareKey(mediaId, season, episode)) return
@@ -6257,6 +6280,8 @@ class MainActivity :
             markPreviousEpisodeWatched = markCurrentWatched,
             seasonIsSpine = true,
             bingeOrigin = binge,
+            displaySeason = displaySeason ?: playbackQueue?.nextEpisode(todayProvider())
+                ?.takeIf { binge && it.season == season && it.episode == episode }?.displaySeason,
         )
     }
 
@@ -6332,7 +6357,7 @@ class MainActivity :
         val next = queue.nextEpisode(today) ?: return null
         val pre = queue.getPreResolved(queue.seriesId, next.season, next.episode) ?: return null
         val target = PinTarget.from(pre.context) ?: return null
-        if (target != PinTarget.from(queue.buildContextFor(next.season, next.episode))) return null
+        if (target != PinTarget.from(queue.buildContextFor(next.season, next.episode, next.displaySeason))) return null
         val primary = pre.resolved.json.optJSONObject("auto_play") ?: return null
         val expected = if (SeasonPlayback.bound(primary)) SeasonPlayback.remembered(pre.resolved.json) ?: return null else null
         return PinScope(playbackSessionId, playbackQueueGeneration, pre.resolveId, target,
@@ -6379,7 +6404,7 @@ class MainActivity :
         val printGen = queue.printGeneration
         queue.markPreResolveInFlight(nxt.season, nxt.episode)
         val requestedAtMs = SystemClock.elapsedRealtime()
-        val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode))
+        val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode, nxt.displaySeason))
         val resolveId = ++nextResolveId
         val engineMeta = StreamPayloads.EngineMeta(
             mediaId = ctx.mediaId,
@@ -7973,6 +7998,9 @@ class MainActivity :
                 nextEpisode = nextEpLabel, audioTrack = audioTrack, subtitleTrack = subtitleTrack,
                 skipOffer = skipOffer, playbackId = activePlaybackId,
                 season = unit?.first, episode = unit?.second,
+                displaySeason = context?.displaySeason ?: playbackQueue?.takeIf {
+                    it.seriesId == context?.mediaId && it.currentSeason == unit?.first && it.currentEpisode == unit.second
+                }?.containerSeason,
             )
         } else {
             null

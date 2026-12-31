@@ -2760,27 +2760,7 @@ impl BrainState {
         state: &ShowWatchState<'_>,
         today: NaiveDate,
     ) -> Option<UpNextPick> {
-        let season = state.anchor.season?;
-        let watched = state
-            .rows
-            .iter()
-            .filter(|r| r.watched)
-            .filter_map(|r| r.season.zip(r.episode))
-            .collect();
-        let tmdb_id = match state.show {
-            velvet_db::ShowRef::Tmdb(id) => id,
-            velvet_db::ShowRef::Local(id) => {
-                let view = self.db.local_show_view(id)?;
-                let anchor = (season, state.anchor.episode?);
-                return local::overlay::next_local_episode(&view, anchor, &watched, today);
-            }
-        };
-        let ledger = self.air_ledgers.read().unwrap().get(&tmdb_id)?.clone();
-        // A partially built ledger can still advance within the anchor season.
-        if !ledger.has_episodes(season) {
-            return None;
-        }
-        series::pick_up_next(&ledger, season, state.anchor.episode?, &watched, today)
+        series::continuation(self, state.show, state.rows, today).next
     }
 
     pub(crate) fn air_ledger_covers(&self, tmdb_id: u64, season: u16) -> bool {
@@ -5837,7 +5817,7 @@ impl BrainState {
         if let Some(id) = imdb::known_media_id(self, &progress.media_id).await {
             progress.media_id = id;
         }
-        if let Some((tmdb_id, season)) = series::progress_series_season(&progress)
+        if let Some((tmdb_id, season)) = series::progress_series_season(self, &progress)
             && !self.air_ledger_covers(tmdb_id, season)
         {
             series::ensure_air_ledger_from_cache(self, tmdb_id, season).await;

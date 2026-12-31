@@ -1624,13 +1624,13 @@
   // `showId` is a TMDb id, or the `tt…` of a show no TMDb id is known for.
   BrainClient.prototype.getSeriesRaw = function (showId) {
     var index = this._progressRead("detail");
-    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(showId))).then(index);
+    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(showId)) + "?inline_specials=1").then(index);
   };
 
   BrainClient.prototype.getSeasonRaw = function (showId, season) {
     var index = this._progressRead("detail");
     return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(showId)) + "/season/" +
-      encodeURIComponent(String(season))).then(index);
+      encodeURIComponent(String(season)) + "?inline_specials=1").then(index);
   };
 
   BrainClient.prototype._fetchAllWorkUnits = function (workId, expectedTotal) {

@@ -363,12 +363,30 @@ async fn an_archive_without_provider_ids_is_one_show_on_every_surface() {
     let shelf = continues().await;
     assert_eq!(ids(&shelf), [media.as_str()]);
     let next = shelf[0].up_next.as_ref().unwrap();
-    assert_eq!((next.season, next.episode), (1932, 1));
+    assert_eq!(
+        (next.season, next.episode, next.display_season),
+        (0, 1, Some(1932))
+    );
     assert_eq!(shelf[0].title, "Looney Tunes & Friends");
     let detail = tv.get(&format!("series/{id}")).await;
     assert_eq!(detail["next_up"]["season"], 1932);
     assert_eq!(detail["next_up"]["title"], "Ride Him, Bosko!");
     assert_ne!(detail["item"]["watched"], true);
+
+    let inline = tv.get(&format!("series/{id}?inline_specials=1")).await;
+    assert_eq!(inline["next_up"]["display_season"], 1932);
+    assert_eq!(inline["next_up"]["season"], 0);
+    tv.post(
+        "watched",
+        mark(json!({"scope":"episode","season":0,"episode":1})),
+    )
+    .await;
+    let inline = tv.get(&format!("series/{id}?inline_specials=true")).await;
+    assert_eq!(inline["active_season"], 1932);
+    assert_eq!(inline["episodes"][0]["progress"]["watched"], true);
+    assert_eq!(inline["next_up"]["season"], 1932);
+    assert_eq!(inline["next_up"]["episode"], 1);
+    assert_eq!(continues().await[0].up_next.as_ref().unwrap().season, 1932);
 
     // The first watch leaves a receipt work behind. It never claims other files.
     let work = brain
@@ -415,6 +433,121 @@ async fn an_archive_without_provider_ids_is_one_show_on_every_surface() {
     fs::write(lib.cfg.path.join(".mounted"), "").unwrap();
     brain.scan_local_libraries().await.unwrap();
     assert_eq!(show_id(&brain).await, id);
+}
+
+#[tokio::test]
+async fn inline_specials_are_opt_in_ordered_and_share_only_canonical_progress() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write("Show/tvshow.nfo", "<tvshow><title>Show</title></tvshow>");
+    for e in [1, 3] {
+        lib.episode(
+            &format!("Show/Show S01E{e:02}.mp4"),
+            &format!("<season>1</season><episode>{e}</episode>"),
+        );
+    }
+    for (e, placement) in [
+        (1, "<airsbefore_season>1</airsbefore_season>"),
+        (
+            2,
+            "<airsbefore_season>1</airsbefore_season><airsbefore_episode>2</airsbefore_episode>",
+        ),
+        (
+            3,
+            "<displayseason>1</displayseason><displayepisode>2</displayepisode>",
+        ),
+        (4, "<airsafter_season>1</airsafter_season>"),
+        (
+            5,
+            "<displayseason>1</displayseason><displayepisode>999999</displayepisode>",
+        ),
+        (
+            6,
+            "<displayseason>-1</displayseason><displayepisode>-1</displayepisode>",
+        ),
+        (7, "<airsbefore_season>7</airsbefore_season>"),
+        (
+            8,
+            "<airsbefore_season>1</airsbefore_season><airsbefore_episode>99</airsbefore_episode>",
+        ),
+    ] {
+        lib.episode(
+            &format!("Show/Specials/Show S00E{e:02}.mp4"),
+            &format!("<season>0</season><episode>{e}</episode>{placement}"),
+        );
+    }
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let id = show_id(&brain).await;
+    for suffix in [
+        "",
+        "?inline_specials=false",
+        "/season/1",
+        "/season/1?inline_specials=0",
+    ] {
+        let res = tv.get(&format!("series/{id}{suffix}")).await;
+        assert_eq!(res["episodes"].as_array().unwrap().len(), 2);
+        assert!(res["episodes"][0].get("display_season").is_none());
+    }
+    let path = format!("series/{id}/season/1?inline_specials=1");
+    let res = tv.get(&path).await;
+    let coords: Vec<_> = res["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            assert_eq!(e.get("display_season").is_some(), e["season"] == 0);
+            (
+                e["season"].as_u64().unwrap(),
+                e["episode"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        coords,
+        [
+            (0, 1),
+            (1, 1),
+            (0, 2),
+            (0, 3),
+            (1, 3),
+            (0, 8),
+            (0, 4),
+            (0, 5)
+        ]
+    );
+    let mark = |scope: &str, season, episode: Option<u16>| {
+        json!({
+            "media_id":format!("series:{id}"),"kind":"series","title":"Show","watched":true,"scope":scope,"season":season,"episode":episode
+        })
+    };
+    let mut batch = mark("season", 1, None);
+    batch["season"] = Value::Null;
+    batch["episodes"] = json!([{"season":1,"episode":1},{"season":0,"episode":1}]);
+    assert_eq!(
+        tv.call(Method::POST, "watched", Some(batch.clone()))
+            .await
+            .0,
+        400
+    );
+    batch["episodes"][1] = json!({"season":1,"episode":3});
+    assert_eq!(tv.post("watched", batch).await["updated"], 2);
+    assert_eq!(
+        tv.post("watched", mark("season", 1, None)).await["updated"],
+        2
+    );
+    assert!(tv.get(&path).await["episodes"][0]["progress"].is_null());
+    tv.post("watched", mark("episode", 0, Some(1))).await;
+    let canonical = tv
+        .get(&format!("series/{id}/season/0?inline_specials=true"))
+        .await;
+    assert_eq!(canonical["episodes"].as_array().unwrap().len(), 8);
+    let ep = &canonical["episodes"][0];
+    assert!(ep.get("display_season").is_none());
+    assert_eq!(ep["progress"]["watched"], true);
+    assert_eq!(
+        ep["progress"],
+        tv.get(&path).await["episodes"][0]["progress"]
+    );
 }
 
 /// A TMDb that knows every title it is asked for, until it is `down`.
@@ -1111,6 +1244,157 @@ async fn tmdb_wins_unless_the_nfo_is_locked_or_preferred() {
     )
     .await;
     assert_eq!(card.title, "TMDb 1");
+}
+
+#[tokio::test]
+async fn inline_specials_bridge_tmdb_seasons_with_and_without_a_provider() {
+    use crate::series::{ShowId, fetch_show_detail, fetch_show_season};
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write(
+        "Bridge/tvshow.nfo",
+        "<tvshow><title>Bridge</title><tmdbid>9</tmdbid></tvshow>",
+    );
+    for (s, e, tags) in [
+        (1, 13, ""),
+        (2, 1, ""),
+        (
+            0,
+            1,
+            "<displayseason>2</displayseason><displayepisode>1</displayepisode>",
+        ),
+    ] {
+        lib.episode(
+            &format!("Bridge/Bridge S{s:02}E{e:02}.mp4"),
+            &format!("<season>{s}</season><episode>{e}</episode>{tags}"),
+        );
+    }
+    let brain = lib.open().await;
+    let id = ShowId::Tmdb(9);
+    let now = chrono::Utc::now();
+    let record = async |season, episode, watched, seconds_ago| {
+        brain
+            .db
+            .upsert_watch_progress(&WatchProgress {
+                media_id: "series:9".into(),
+                kind: MediaKind::Series,
+                title: "Bridge".into(),
+                season: Some(season),
+                episode: Some(episode),
+                watched,
+                position_secs: if watched { 1000. } else { 300. },
+                duration_secs: Some(1000.),
+                percent: if watched { 100. } else { 30. },
+                last_played: now - chrono::Duration::seconds(seconds_ago),
+            })
+            .await
+            .unwrap();
+    };
+    let shelf = async || {
+        brain
+            .db
+            .continue_watching_items_with(|show| brain.resolve_up_next(show, now.date_naive()))
+            .await
+            .unwrap()
+            .remove(0)
+            .up_next
+            .unwrap()
+    };
+    record(1, 13, true, 30).await;
+    let check_bridge = async || {
+        let detail = fetch_show_detail(&brain, &id, &id, true).await.unwrap();
+        let next = detail.next_up.unwrap();
+        assert_eq!(
+            (next.season, next.episode, next.display_season),
+            (0, 1, Some(2))
+        );
+        let next = shelf().await;
+        assert_eq!(
+            (next.season, next.episode, next.display_season),
+            (0, 1, Some(2))
+        );
+    };
+    check_bridge().await;
+
+    brain
+        .update_secret_slot("tmdb", Some("test-tmdb-v3-key".into()), false)
+        .unwrap();
+    brain
+        .db
+        .kv_set(
+            "tmdb:tv:9",
+            &json!({"id":9,"status":"Ended","seasons":[
+                {"season_number":1,"name":"Season 1","episode_count":13},
+                {"season_number":2,"name":"Season 2","episode_count":1}
+            ]})
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    for (s, e) in [(1, 13), (2, 1)] {
+        brain
+            .db
+            .kv_set(
+                &format!("tmdb:tv:9:s:{s}"),
+                &json!({"name":format!("Season {s}"),"episodes": (1..=e).map(|n| json!({
+                    "season_number":s,"episode_number":n,"name":"Episode","air_date":"2001-01-01"
+                })).collect::<Vec<_>>()})
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut card: MediaItem = serde_json::from_value(json!({
+        "id":"series:9", "kind":"series","title":"Bridge","overview":"x","genres":[],
+        "palette":velvet_proto::AdaptivePalette::default(),"ids":{"tmdb":9,"imdb":"tt0000009"}
+    }))
+    .unwrap();
+    card.poster_path = Some(format!("/api/v1/artwork/poster/{}.webp", "a".repeat(64)));
+    brain.db.upsert_catalog_item(&card).await.unwrap();
+    brain
+        .db
+        .kv_set("hydrated:series:9", "v2:imdb")
+        .await
+        .unwrap();
+    check_bridge().await;
+    assert!(brain.air_ledger_covers(9, 1));
+    record(0, 1, false, 20).await;
+    let detail = fetch_show_detail(&brain, &id, &id, true).await.unwrap();
+    assert_eq!(detail.active_season, 2);
+    let next = detail.next_up.unwrap();
+    assert!(next.is_resume);
+    assert_eq!(
+        (next.season, next.episode, next.display_season),
+        (0, 1, Some(2))
+    );
+    record(0, 1, true, 10).await;
+    assert_eq!(brain.db.air_ledger_anchors().await.unwrap(), [(9, 2)]);
+    let detail = fetch_show_detail(&brain, &id, &id, true).await.unwrap();
+    assert_eq!(detail.active_season, 2);
+    assert!(!detail.item.watched);
+    let next = detail.next_up.unwrap();
+    assert_eq!(
+        (next.season, next.episode, next.display_season),
+        (2, 1, None)
+    );
+    let next = shelf().await;
+    assert_eq!(
+        (next.season, next.episode, next.display_season),
+        (2, 1, None)
+    );
+
+    brain
+        .db
+        .store_profile(&kid(Some(vec![]), Some(MaturityCeiling::R)))
+        .await
+        .unwrap();
+    let restricted = viewer::scope(
+        "profile:kid".into(),
+        fetch_show_season(&brain, &id, 2, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restricted.episodes.len(), 1);
+    assert_eq!(restricted.episodes[0].season, 2);
 }
 
 #[tokio::test]
@@ -1944,4 +2228,276 @@ async fn a_library_deleted_from_velvet_toml_leaves_nothing_behind() {
     // Its history stays, but no card can open it any more.
     let recalled = crate::connections::recall(&brain, "reels", None).await;
     assert!(recalled.works.is_empty(), "{:?}", ids(&recalled.works));
+}
+
+#[tokio::test]
+async fn inline_specials_merge_local_seasons_and_resume_past_an_early_special() {
+    use crate::series::{ensure_air_ledger_from_cache, stamp_title_watched};
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write(
+        "Show/tvshow.nfo",
+        "<tvshow><title>Show</title><tmdbid>9</tmdbid><imdbid>tt0000009</imdbid></tvshow>",
+    );
+    for (s, e, tag) in [
+        (0, 1, "<airsafter_season>1</airsafter_season>"),
+        (0, 2, "<airsbefore_season>4</airsbefore_season>"),
+        (3, 1, ""),
+        (3, 2, "<title>Bonus</title>"),
+        (4, 1, ""),
+    ] {
+        lib.episode(
+            &format!("Show/Show S{s:02}E{e:02}.mp4"),
+            &format!("<season>{s}</season><episode>{e}</episode>{tag}"),
+        );
+    }
+    lib.video("Show/Show S03E40.mp4");
+    let brain = lib.open().await;
+    assert_eq!(
+        brain.db.local_imdb_episodes("tt0000009").unwrap().len(),
+        brain.db.local_tmdb_episodes(9).unwrap().len()
+    );
+    let now = chrono::Utc::now();
+    let progress = |season, episode, seconds| WatchProgress {
+        media_id: "series:9".into(),
+        kind: MediaKind::Series,
+        title: "Show".into(),
+        season: Some(season),
+        episode: Some(episode),
+        watched: true,
+        percent: 100.,
+        position_secs: 900.,
+        duration_secs: Some(900.),
+        last_played: now - chrono::Duration::seconds(seconds),
+    };
+    let mut card: MediaItem = serde_json::from_value(
+        json!({"id":"series:9","kind":"series","title":"Show","overview":"","genres":[],
+        "palette":velvet_proto::AdaptivePalette::default(),"ids":{"tmdb":9}}),
+    )
+    .unwrap();
+    let record = async |s, e, t| {
+        brain
+            .db
+            .upsert_watch_progress(&progress(s, e, t))
+            .await
+            .unwrap()
+    };
+    let next = async || {
+        brain
+            .db
+            .continue_watching_items_with(|show| brain.resolve_up_next(show, now.date_naive()))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .and_then(|item| item.up_next)
+            .map(|n| (n.season, n.episode, n.display_season))
+    };
+    // Local files alone cannot certify that an entire TMDb show is finished.
+    viewer::scope("viewer:cold".into(), async {
+        record(4, 1, 1).await;
+        card.progress = Some(progress(4, 1, 1));
+        stamp_title_watched(&brain, std::slice::from_mut(&mut card));
+        assert!(!card.watched);
+    })
+    .await;
+    let seasons: Vec<_> = (1..=3)
+        .map(|s| json!({"season_number":s,"episode_count":1}))
+        .collect();
+    brain
+        .db
+        .kv_set(
+            "tmdb:tv:9",
+            &json!({"id":9,"status":"Ended","seasons":seasons}).to_string(),
+        )
+        .await
+        .unwrap();
+    for s in 1..=3 {
+        brain
+            .db
+            .kv_set(
+                &format!("tmdb:tv:9:s:{s}"),
+                &json!({"episodes":[
+            {"season_number":s,"episode_number":1,"name":"E1","air_date":"2000-01-01"}]})
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(ensure_air_ledger_from_cache(&brain, 9, 1).await);
+    record(2, 1, 30).await;
+    // Locally owned episodes still wait for the provider page.
+    assert_eq!(next().await, None);
+    viewer::scope("viewer:unloaded".into(), async {
+        record(3, 1, 1).await;
+        assert_eq!(next().await, None);
+    })
+    .await;
+    record(0, 1, 20).await;
+    assert_eq!(
+        brain
+            .db
+            .watched_series_candidates()
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| c.1)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    card.progress = Some(progress(0, 1, 20));
+    stamp_title_watched(&brain, std::slice::from_mut(&mut card));
+    assert!(!card.watched);
+    assert!(ensure_air_ledger_from_cache(&brain, 9, 2).await);
+    assert_eq!(next().await, Some((3, 1, None)));
+    let rows = [progress(2, 1, 30)];
+    let pick =
+        crate::series::continuation(&brain, velvet_db::ShowRef::Tmdb(9), &rows, now.date_naive())
+            .next
+            .unwrap();
+    assert_eq!(
+        pick.air_timestamp.unwrap().to_rfc3339(),
+        "2000-01-01T00:00:00+00:00"
+    );
+    record(3, 1, 15).await;
+    assert_eq!(next().await, Some((3, 2, None)));
+    record(3, 2, 10).await;
+    assert_eq!(next().await, Some((0, 2, Some(4))));
+    record(0, 2, 10).await;
+    assert_eq!(next().await, Some((4, 1, None)));
+    // The tied special is displayed after S03E02, so warm its host.
+    assert_eq!(brain.db.watched_series_candidates().await.unwrap()[0].1, 4);
+}
+
+#[tokio::test]
+async fn inline_specials_imdb_inventory_supports_canonical_edits_and_continuation() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write(
+        "Show/tvshow.nfo",
+        "<tvshow><title>Show</title><imdbid>tt0000009</imdbid></tvshow>",
+    );
+    for (s, tag) in [
+        (0, "<airsbefore_season>2</airsbefore_season>"),
+        (1, ""),
+        (2, ""),
+    ] {
+        lib.episode(
+            &format!("Show/Show S{s:02}E01.mp4"),
+            &format!("<season>{s}</season><episode>1</episode>{tag}"),
+        );
+    }
+    let brain = lib.open().await;
+    brain
+        .db
+        .kv_set("cinemeta:series:tt0000009", "[]")
+        .await
+        .unwrap();
+    let show = crate::series::ShowId::Imdb("tt0000009".into());
+    let eps = crate::series::fetch_show_season(&brain, &show, 0, false)
+        .await
+        .unwrap();
+    assert_eq!(eps.episodes[0].season, 0);
+    let tv = Client::new(&brain).await;
+    for (s, expected) in [(1, (0, Some(2))), (0, (2, None))] {
+        let result=tv.post("watched",json!({"media_id":"series:tt0000009","kind":"series","title":"Show","watched":true,"scope":"season","season":s})).await;
+        assert_eq!(result["updated"], 1);
+        let shelf = brain
+            .db
+            .continue_watching_items_with(|show| {
+                brain.resolve_up_next(show, chrono::Utc::now().date_naive())
+            })
+            .await
+            .unwrap();
+        let n = shelf[0].up_next.as_ref().unwrap();
+        assert_eq!((n.season, n.display_season), expected);
+    }
+}
+
+#[tokio::test]
+async fn inline_specials_use_the_anime_threshold_on_both_endpoints() {
+    let lib = Library::new(LocalLibraryKind::Anime);
+    lib.write("Show/tvshow.nfo", "<tvshow><title>Show</title></tvshow>");
+    lib.video("Show/Show S01E01.mp4");
+    lib.episode(
+        "Show/Show S00E01.mp4",
+        "<season>0</season><episode>1</episode><airsbefore_season>1</airsbefore_season>",
+    );
+    let brain = lib.open().await;
+    let id = show_id(&brain).await;
+    brain
+        .db
+        .upsert_watch_progress(&WatchProgress {
+            media_id: format!("series:{id}"),
+            kind: MediaKind::Series,
+            title: "Show".into(),
+            season: Some(0),
+            episode: Some(1),
+            percent: 89.,
+            watched: false,
+            position_secs: 890.,
+            duration_secs: Some(1000.),
+            last_played: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+    let tv = Client::new(&brain).await;
+    for path in ["", "/season/1"] {
+        let result = tv
+            .get(&format!("series/{id}{path}?inline_specials=1"))
+            .await;
+        assert_eq!(result["episodes"][0]["progress"]["watched"], true);
+    }
+}
+
+#[tokio::test]
+async fn inline_specials_undated_provider_episode_uses_future_local_air_date() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write(
+        "Show/tvshow.nfo",
+        "<tvshow><title>Show</title><tmdbid>9</tmdbid></tvshow>",
+    );
+    lib.episode(
+        "Show/Show S01E02.mp4",
+        "<season>1</season><episode>2</episode><aired>2030-02-01</aired>",
+    );
+    let brain = lib.open().await;
+    brain
+        .db
+        .kv_set(
+            "tmdb:tv:9",
+            &json!({"id":9,"seasons":[{"season_number":1,"episode_count":2}]}).to_string(),
+        )
+        .await
+        .unwrap();
+    brain
+        .db
+        .kv_set(
+            "tmdb:tv:9:s:1",
+            &json!({"episodes":[{"episode_number":1},{"episode_number":2}]}).to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(crate::series::ensure_air_ledger_from_cache(&brain, 9, 1).await);
+    let rows = [WatchProgress {
+        media_id: "series:9".into(),
+        kind: MediaKind::Series,
+        title: "Show".into(),
+        season: Some(1),
+        episode: Some(1),
+        watched: true,
+        percent: 100.,
+        position_secs: 900.,
+        duration_secs: Some(900.),
+        last_played: chrono::Utc::now(),
+    }];
+    let pick = |day: &str| {
+        crate::series::continuation(
+            &brain,
+            velvet_db::ShowRef::Tmdb(9),
+            &rows,
+            day.parse().unwrap(),
+        )
+        .next
+    };
+    assert!(pick("2030-01-31").is_none());
+    assert_eq!(pick("2030-02-01").unwrap().episode, 2);
 }

@@ -16,7 +16,7 @@ use velvet_proto::{
 };
 
 use crate::BrainState;
-use crate::local::overlay::{merge_episodes, next_local_episode};
+use crate::local::overlay::merge_episodes;
 
 pub(crate) const TMDB_IMG: &str = "https://image.tmdb.org/t/p";
 
@@ -1499,6 +1499,81 @@ async fn permitted_local_units(
     Ok(rows)
 }
 
+/// The season is a navigation hint only. Every copy keeps the same progress key.
+#[derive(Default)]
+struct Specials {
+    positions: BTreeMap<u16, velvet_db::local::SpecialPlacement>,
+    episodes: Vec<EpisodeItem>,
+}
+
+impl Specials {
+    async fn load(state: &BrainState, show: &ShowId, inline: bool) -> Result<Self> {
+        if !inline || !state.has_local_libraries() {
+            return Ok(Self::default());
+        }
+        let key = match show {
+            ShowId::Tmdb(id) if crate::wrestling::weekly_show_by_tmdb(*id).is_some() => {
+                return Ok(Self::default());
+            }
+            ShowId::Tmdb(id) => LocalShowKey::Tmdb(i64::try_from(*id)?),
+            ShowId::Local(id) => LocalShowKey::Local(id),
+            ShowId::Imdb(id) => LocalShowKey::Imdb(id),
+        };
+        let profile = state
+            .content_profile()
+            .await
+            .map_err(|_| anyhow!("content profile unavailable"))?;
+        let rows = permitted_local_units(state, &profile, key, Some(0)).await?;
+        let mut specials = Self::default();
+        for (_, unit) in &rows {
+            if let (Ok(n), Some(position)) = (u16::try_from(unit.episode), unit.placement()) {
+                specials.positions.entry(n).or_insert(position);
+            }
+        }
+        if !specials.positions.is_empty() {
+            merge_episodes(
+                state,
+                &mut specials.episodes,
+                &rows,
+                0,
+                &mut HashMap::new(),
+                |u| u.placement().is_some(),
+            );
+        }
+        Ok(specials)
+    }
+
+    fn host(&self, progress: &WatchProgress) -> Option<u16> {
+        match progress.season? {
+            0 => self.positions.get(&progress.episode?).map(|pos| pos.season),
+            s => Some(s),
+        }
+    }
+
+    fn place(&self, season: u16, episodes: &mut Vec<EpisodeItem>, progress: &[WatchProgress]) {
+        if season == 0 || episodes.is_empty() || self.positions.is_empty() {
+            return;
+        }
+        let by_episode = build_progress_map(progress);
+        for special in &self.episodes {
+            let Some(pos) = self
+                .positions
+                .get(&special.episode)
+                .filter(|pos| pos.season == season)
+            else {
+                continue;
+            };
+            let mut ep = special.clone();
+            ep.progress = by_episode.get(&(0, ep.episode)).cloned();
+            ep.display_season = Some(pos.season);
+            episodes.push(ep);
+        }
+        episodes.sort_by_key(|ep| {
+            velvet_db::local::display_order(ep.season, ep.episode, &self.positions)
+        });
+    }
+}
+
 /// A show the household's own files and media servers can list.
 #[derive(Clone, Copy)]
 enum OwnedShow<'a> {
@@ -1585,6 +1660,7 @@ async fn adapter_series(
             continue;
         }
         episodes.push(EpisodeItem {
+            display_season: None,
             season,
             episode,
             title: format!("Episode {episode}"),
@@ -1629,11 +1705,12 @@ fn local_seasons(rows: &[(LocalFile, LocalUnit)]) -> BTreeSet<u16> {
 async fn adapter_series_detail(
     state: &Arc<BrainState>,
     tmdb_id: u64,
+    specials: &Specials,
 ) -> Result<SeriesDetailResponse> {
     let Some(series) = adapter_series(state, OwnedShow::Tmdb(tmdb_id), None).await? else {
         bail!("TMDb API key is required for series seasons");
     };
-    listed_series_detail(state, series).await
+    listed_series_detail(state, series, specials).await
 }
 
 /// The detail of a show whose episodes come from a complete list, not from
@@ -1641,6 +1718,7 @@ async fn adapter_series_detail(
 async fn listed_series_detail(
     state: &Arc<BrainState>,
     series: AdapterSeries,
+    specials: &Specials,
 ) -> Result<SeriesDetailResponse> {
     let AdapterSeries {
         mut item,
@@ -1669,15 +1747,25 @@ async fn listed_series_detail(
         .flatten()
         .filter(|ep| ep.season > 0)
         .filter_map(|ep| ep.progress.as_ref())
-        .max_by_key(|p| (p.last_played, p.season))
-        .and_then(|p| p.season)
+        .chain(progress.iter().filter(|p| {
+            p.season == Some(0)
+                && (p.watched || velvet_db::has_resume_point(p))
+                && specials.host(p).is_some_and(|s| available.contains_key(&s))
+        }))
+        .max_by_key(|p| (p.last_played, specials.host(p)))
+        .and_then(|p| specials.host(p))
         .unwrap_or(seasons[0].season_number);
-    let episodes = available.remove(&active_season).unwrap_or_default();
+    let mut episodes = available.remove(&active_season).unwrap_or_default();
+    specials.place(active_season, &mut episodes, &progress);
     let next = season_after(active_season, &seasons)
-        .and_then(|s| available.get(&s))
+        .and_then(|s| {
+            let eps = available.get_mut(&s)?;
+            specials.place(s, eps, &progress);
+            Some(&*eps)
+        })
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let next_up = compute_next_up(&episodes, &progress, &seasons, next);
+    let next_up = compute_next_up(active_season, &episodes, &progress, &seasons, next);
     state
         .overlay_local_nfo_for_viewer(std::slice::from_mut(&mut item))
         .await;
@@ -1739,9 +1827,12 @@ async fn imdb_seasons(
     state: &Arc<BrainState>,
     imdb: &str,
 ) -> Result<Option<(BTreeMap<u16, Vec<EpisodeItem>>, Vec<WatchProgress>)>> {
-    let Some(listed) = crate::episode_map::cinemeta_episodes(state, imdb).await else {
+    let listed = crate::episode_map::cinemeta_episodes(state, imdb)
+        .await
+        .unwrap_or_default();
+    if listed.is_empty() && !state.has_local_libraries() {
         return Ok(None);
-    };
+    }
     let progress = state.db.show_watch_progress(imdb).await?;
     let mut by_episode = build_progress_map(&progress);
     let mut seasons: BTreeMap<u16, Vec<EpisodeItem>> = BTreeMap::new();
@@ -1751,6 +1842,7 @@ async fn imdb_seasons(
             continue;
         }
         episodes.push(EpisodeItem {
+            display_season: None,
             season: ep.season,
             episode: ep.episode,
             title: ep.name.unwrap_or_else(|| format!("Episode {}", ep.episode)),
@@ -1765,6 +1857,26 @@ async fn imdb_seasons(
     for episodes in seasons.values_mut() {
         episodes.sort_by_key(|ep| ep.episode);
     }
+    // Cinemeta may omit Specials entirely. Keep their canonical copies
+    // accessible, including when local files are the only episode list.
+    if state.has_local_libraries() {
+        let profile = state
+            .content_profile()
+            .await
+            .map_err(|_| anyhow!("content profile unavailable"))?;
+        let rows = permitted_local_units(state, &profile, LocalShowKey::Imdb(imdb), None).await?;
+        for season in local_seasons(&rows) {
+            merge_episodes(
+                state,
+                seasons.entry(season).or_default(),
+                &rows,
+                season,
+                &mut by_episode,
+                |_| true,
+            );
+        }
+        seasons.retain(|_, episodes| !episodes.is_empty());
+    }
     Ok((!seasons.is_empty()).then_some((seasons, progress)))
 }
 
@@ -1775,15 +1887,17 @@ pub(crate) async fn fetch_show_detail(
     state: &Arc<BrainState>,
     asked: &ShowId,
     show: &ShowId,
+    inline: bool,
 ) -> Result<SeriesDetailResponse> {
+    let specials = &Specials::load(state, show, inline).await?;
     let mut detail = match show {
-        ShowId::Tmdb(id) => fetch_series_detail(state, *id).await?,
-        ShowId::Imdb(imdb) => imdb_series_detail(state, imdb).await?,
+        ShowId::Tmdb(id) => series_with_specials(state, *id, specials).await?,
+        ShowId::Imdb(imdb) => imdb_series_detail(state, imdb, specials).await?,
         ShowId::Local(id) => {
             let series = adapter_series(state, OwnedShow::Local(id), None)
                 .await?
                 .ok_or(NoEpisodeList)?;
-            listed_series_detail(state, series).await?
+            listed_series_detail(state, series, specials).await?
         }
     };
     if let ShowId::Imdb(imdb) = asked {
@@ -1792,7 +1906,11 @@ pub(crate) async fn fetch_show_detail(
     Ok(detail)
 }
 
-async fn imdb_series_detail(state: &Arc<BrainState>, imdb: &str) -> Result<SeriesDetailResponse> {
+async fn imdb_series_detail(
+    state: &Arc<BrainState>,
+    imdb: &str,
+    specials: &Specials,
+) -> Result<SeriesDetailResponse> {
     // The card came from an addon's shelf, which left its row behind.
     let mut card = None;
     for prefix in ["series", "anime"] {
@@ -1813,6 +1931,7 @@ async fn imdb_series_detail(state: &Arc<BrainState>, imdb: &str) -> Result<Serie
                 seasons,
                 progress,
             },
+            specials,
         )
         .await;
     }
@@ -1821,7 +1940,7 @@ async fn imdb_series_detail(state: &Arc<BrainState>, imdb: &str) -> Result<Serie
     if let Some(Some(tmdb_id)) = state.db.tmdb_ids_for_imdb(&[(kind, imdb)]).await?.first()
         && let Some(series) = adapter_series(state, OwnedShow::Tmdb(*tmdb_id), None).await?
     {
-        return listed_series_detail(state, series).await;
+        return listed_series_detail(state, series, specials).await;
     }
     Err(NoEpisodeList.into())
 }
@@ -1840,6 +1959,31 @@ impl std::error::Error for NoEpisodeList {}
 
 /// [`fetch_season_episodes`] for either kind of id.
 pub(crate) async fn fetch_show_season(
+    state: &Arc<BrainState>,
+    show: &ShowId,
+    season: u16,
+    inline: bool,
+) -> Result<SeasonEpisodesResponse> {
+    let specials = Specials::load(state, show, inline).await?;
+    let mut response = canonical_season(state, show, season).await?;
+    if season > 0 && !specials.positions.is_empty() {
+        let mut progress = match show {
+            ShowId::Tmdb(id) => {
+                series_progress(state, *id, show_kind_hint(state, *id).await).await?
+            }
+            ShowId::Local(id) | ShowId::Imdb(id) => state.db.show_watch_progress(id).await?,
+        };
+        if response.media_id.starts_with("anime:") {
+            for row in &mut progress {
+                state.db.normalize_watched(row, Some(MediaKind::Anime));
+            }
+        }
+        specials.place(season, &mut response.episodes, &progress);
+    }
+    Ok(response)
+}
+
+async fn canonical_season(
     state: &Arc<BrainState>,
     show: &ShowId,
     season: u16,
@@ -1872,20 +2016,32 @@ pub async fn fetch_series_detail(
     state: &Arc<BrainState>,
     tmdb_id: u64,
 ) -> Result<SeriesDetailResponse> {
+    series_with_specials(state, tmdb_id, &Specials::default()).await
+}
+
+async fn series_with_specials(
+    state: &Arc<BrainState>,
+    tmdb_id: u64,
+    specials: &Specials,
+) -> Result<SeriesDetailResponse> {
     if !state.has_secret("tmdb") {
-        return adapter_series_detail(state, tmdb_id).await;
+        return adapter_series_detail(state, tmdb_id, specials).await;
     }
-    match tmdb_series_detail(state, tmdb_id).await {
+    match tmdb_series_detail(state, tmdb_id, specials).await {
         Ok(detail) => Ok(detail),
         // TMDb doesn't have the show, or can't be reached: its files can.
         Err(err) => match adapter_series(state, OwnedShow::Tmdb(tmdb_id), None).await {
-            Ok(Some(series)) => listed_series_detail(state, series).await,
+            Ok(Some(series)) => listed_series_detail(state, series, specials).await,
             _ => Err(err),
         },
     }
 }
 
-async fn tmdb_series_detail(state: &Arc<BrainState>, tmdb_id: u64) -> Result<SeriesDetailResponse> {
+async fn tmdb_series_detail(
+    state: &Arc<BrainState>,
+    tmdb_id: u64,
+    specials: &Specials,
+) -> Result<SeriesDetailResponse> {
     // Season choice depends on playback recency, not hydrated metadata. Use
     // local progress to start the likely season in the same wave as the show.
     let raw_progress = state.db.series_watch_progress(tmdb_id).await?;
@@ -2018,6 +2174,20 @@ async fn tmdb_series_detail(state: &Arc<BrainState>, tmdb_id: u64) -> Result<Ser
 
     // Validate the prediction against the show, falling back to the first
     // regular season (or Specials if it is the only season).
+    let last_season = if specials.positions.is_empty() {
+        last_season
+    } else {
+        all_progress
+            .iter()
+            .filter(|p| p.season != Some(0) || p.watched || velvet_db::has_resume_point(p))
+            .filter(|p| {
+                specials
+                    .host(p)
+                    .is_some_and(|s| raw_seasons.iter().any(|x| x.season_number == i32::from(s)))
+            })
+            .max_by_key(|p| (p.last_played, specials.host(p)))
+            .and_then(|p| specials.host(p))
+    };
     let active_season = last_season
         .filter(|_| wrestling_show.is_none())
         .filter(|s| raw_seasons.iter().any(|x| x.season_number as u16 == *s))
@@ -2128,10 +2298,11 @@ async fn tmdb_series_detail(state: &Arc<BrainState>, tmdb_id: u64) -> Result<Ser
     // A speculative next season is only used if the actual episode list
     // confirms that Next Up should advance into it; otherwise dropping
     // `spec_next` aborts the in-flight request immediately.
+    specials.place(active_season, &mut season_resp.episodes, &all_progress);
     let next_needed = if wrestling_show.is_some() {
         None
     } else {
-        next_season_needed(&season_resp.episodes, &all_progress, &seasons)
+        next_season_needed(active_season, &season_resp.episodes, &seasons)
     };
     let mut next_season_episodes = match next_needed {
         Some(next) if local_only.contains(&next) => Vec::new(),
@@ -2154,12 +2325,14 @@ async fn tmdb_series_detail(state: &Arc<BrainState>, tmdb_id: u64) -> Result<Ser
     };
     if let Some(next) = next_needed {
         merge_local(next, &mut next_season_episodes);
+        specials.place(next, &mut next_season_episodes, &all_progress);
     }
     ensure_air_ledger_from_cache(state, tmdb_id, active_season).await;
     let next_up = if wrestling_show.is_some() {
         crate::wrestling::next_up(&season_resp.episodes)
     } else {
         compute_next_up(
+            active_season,
             &season_resp.episodes,
             &all_progress,
             &seasons,
@@ -2459,6 +2632,7 @@ fn build_episode_item(
 ) -> EpisodeItem {
     let season = ep.season_number.unwrap_or(default_season);
     EpisodeItem {
+        display_season: None,
         season,
         episode: ep.episode_number,
         title: ep
@@ -2532,42 +2706,20 @@ pub(crate) fn spawn_still_prewarm(state: &Arc<BrainState>, key: &str, urls: Vec<
 /// When the active season has been watched through (Next Up steps 1-2 find
 /// nothing), the next regular season to advance into.
 fn next_season_needed(
+    active_season: u16,
     active_episodes: &[EpisodeItem],
-    all_progress: &[WatchProgress],
     seasons: &[SeasonSummary],
 ) -> Option<u16> {
-    let in_progress = active_episodes.iter().any(|ep| {
-        ep.progress
-            .as_ref()
-            .is_some_and(velvet_db::has_resume_point)
-    });
-    if in_progress {
-        return None;
-    }
-    let highest_watched = highest_watched_episode(active_episodes);
-    let has_unwatched_after = active_episodes
-        .iter()
-        .any(|ep| ep.episode > highest_watched && !ep.progress.as_ref().is_some_and(|p| p.watched));
-    if has_unwatched_after {
-        return None;
-    }
-    let last_s = active_episodes.first().map(|e| e.season)?;
-    if !all_progress
-        .iter()
-        .any(|p| p.season == Some(last_s) && p.watched)
+    if !active_episodes.last()?.progress.as_ref()?.watched
+        || active_episodes.iter().any(|ep| {
+            ep.progress
+                .as_ref()
+                .is_some_and(velvet_db::has_resume_point)
+        })
     {
         return None;
     }
-    season_after(last_s, seasons)
-}
-
-fn highest_watched_episode(episodes: &[EpisodeItem]) -> u16 {
-    episodes
-        .iter()
-        .filter(|ep| ep.progress.as_ref().is_some_and(|p| p.watched))
-        .map(|ep| ep.episode)
-        .max()
-        .unwrap_or(0)
+    season_after(active_season, seasons)
 }
 
 /// Episode list without stills (used for the S(n+1) Next Up lookup).
@@ -2589,92 +2741,66 @@ fn bare_episodes(
 }
 
 fn compute_next_up(
+    active_season: u16,
     active_episodes: &[EpisodeItem],
     all_progress: &[WatchProgress],
     seasons: &[SeasonSummary],
     next_season_episodes: &[EpisodeItem],
 ) -> Option<NextUpEpisode> {
-    // 1. If an episode in the active season is currently in progress, resume it.
-    if let Some(ep) = active_episodes.iter().find(|ep| {
-        ep.progress
+    let pick = |ep: &EpisodeItem| {
+        let resume = ep
+            .progress
             .as_ref()
-            .is_some_and(velvet_db::has_resume_point)
-    }) {
-        let secs = ep.progress.as_ref().map(|p| p.position_secs).unwrap_or(0.0);
-        return Some(NextUpEpisode {
+            .filter(|p| velvet_db::has_resume_point(p));
+        NextUpEpisode {
+            display_season: ep.display_season,
             season: ep.season,
             episode: ep.episode,
             title: ep.title.clone(),
-            resume_secs: secs,
-            is_resume: true,
-        });
-    }
-
-    // 2. Otherwise find the first unwatched episode after the highest watched episode in active season.
-    let highest_watched = highest_watched_episode(active_episodes);
-    if let Some(next) = active_episodes
-        .iter()
-        .find(|ep| ep.episode > highest_watched && !ep.progress.as_ref().is_some_and(|p| p.watched))
-    {
-        return Some(NextUpEpisode {
-            season: next.season,
-            episode: next.episode,
-            title: next.title.clone(),
-            resume_secs: 0.0,
-            is_resume: false,
-        });
-    }
-
-    // 3. The active season is done: advance into S(n+1) using its real
-    //    episode titles and carrying over any resume point.
-    if let Some(next_season) = next_season_needed(active_episodes, all_progress, seasons) {
-        let pick = next_season_episodes
-            .iter()
-            .filter(|ep| ep.season == next_season)
-            .find(|ep| !ep.progress.as_ref().is_some_and(|p| p.watched))
-            .or_else(|| {
-                next_season_episodes
-                    .iter()
-                    .find(|ep| ep.season == next_season)
-            });
-        if let Some(ep) = pick {
-            let resume = ep
-                .progress
-                .as_ref()
-                .filter(|p| velvet_db::has_resume_point(p))
-                .map(|p| p.position_secs);
-            return Some(NextUpEpisode {
-                season: ep.season,
-                episode: ep.episode,
-                title: ep.title.clone(),
-                resume_secs: resume.unwrap_or(0.0),
-                is_resume: resume.is_some(),
-            });
+            resume_secs: resume.map_or(0.0, |p| p.position_secs),
+            is_resume: resume.is_some(),
         }
-        // Season metadata unavailable: fall back to progress or a generic title.
-        let progress = all_progress
+    };
+    if let Some(ep) = active_episodes
+        .iter()
+        .filter(|ep| {
+            ep.progress
+                .as_ref()
+                .is_some_and(velvet_db::has_resume_point)
+        })
+        .max_by_key(|ep| ep.progress.as_ref().map(|p| p.last_played))
+    {
+        return Some(pick(ep));
+    }
+    let watched = |ep: &EpisodeItem| ep.progress.as_ref().is_some_and(|p| p.watched);
+    let after = active_episodes
+        .iter()
+        .rposition(watched)
+        .map_or(0, |i| i + 1);
+    if let Some(ep) = active_episodes.get(after) {
+        return Some(pick(ep));
+    }
+    if let Some(next) = next_season_needed(active_season, active_episodes, seasons) {
+        if let Some(ep) = next_season_episodes
             .iter()
-            .find(|p| p.season == Some(next_season) && p.episode == Some(1));
-        let resume = progress
-            .filter(|p| velvet_db::has_resume_point(p))
-            .map(|p| p.position_secs);
+            .find(|ep| !watched(ep))
+            .or_else(|| next_season_episodes.first())
+        {
+            return Some(pick(ep));
+        }
+        let resume = all_progress.iter().find(|p| {
+            p.season == Some(next) && p.episode == Some(1) && velvet_db::has_resume_point(p)
+        });
         return Some(NextUpEpisode {
-            season: next_season,
+            display_season: None,
+            season: next,
             episode: 1,
             title: "Episode 1".into(),
-            resume_secs: resume.unwrap_or(0.0),
+            resume_secs: resume.map_or(0.0, |p| p.position_secs),
             is_resume: resume.is_some(),
         });
     }
-
-    // 4. Default to the first episode in the active season.
-    active_episodes.first().map(|ep| NextUpEpisode {
-        season: ep.season,
-        episode: ep.episode,
-        title: ep.title.clone(),
-        resume_secs: 0.0,
-        is_resume: false,
-    })
+    active_episodes.first().map(pick)
 }
 
 async fn load_or_fetch_show_item(state: &Arc<BrainState>, tmdb_id: u64) -> Result<MediaItem> {
@@ -3121,6 +3247,7 @@ pub fn pick_up_next(
         return None;
     }
     Some(UpNextPick {
+        display_season: None,
         season,
         episode,
         air_date: date.map(|d| d.to_string()),
@@ -3128,6 +3255,204 @@ pub fn pick_up_next(
             .and_then(|d| d.and_hms_opt(0, 0, 0))
             .map(|d| d.and_utc()),
     })
+}
+
+/// Resolve against a viewer's local inventory without putting personal
+/// placements in the household's shared TMDb air ledger.
+#[derive(Default)]
+pub(crate) struct Continuation {
+    pub next: Option<UpNextPick>,
+    caught_up: bool,
+}
+
+pub(crate) fn continuation(
+    state: &BrainState,
+    show: velvet_db::ShowRef<'_>,
+    rows: &[WatchProgress],
+    today: NaiveDate,
+) -> Continuation {
+    let mut positions = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    let mut add = |ep: &velvet_db::local::LocalShowEpisode| {
+        if ep.season == 0
+            && let Some(pos) = ep.placement
+        {
+            positions.entry(ep.episode).or_insert(pos);
+        }
+        let (date, has_nfo) = files
+            .entry((ep.season, ep.episode))
+            .or_insert((None, false));
+        if date.is_none() {
+            date.clone_from(&ep.aired);
+        }
+        *has_nfo |= ep.has_nfo;
+    };
+    let (local, ledger) = match show {
+        velvet_db::ShowRef::Local(id) => {
+            let Some(view) = state.db.local_show_view(id) else {
+                return Continuation::default();
+            };
+            if !state
+                .cached_content_profile()
+                .is_some_and(|p| crate::parental::local_library_allowed(&p, &view.show.library_id))
+            {
+                return Continuation::default();
+            }
+            view.episodes.iter().for_each(&mut add);
+            (None, None)
+        }
+        velvet_db::ShowRef::Imdb(id) => (state.db.local_imdb_episodes(id), None),
+        velvet_db::ShowRef::Tmdb(id) => {
+            let local = if crate::wrestling::weekly_show_by_tmdb(id).is_none() {
+                state.db.local_tmdb_episodes(id)
+            } else {
+                None
+            };
+            (local, state.air_ledgers.read().unwrap().get(&id).cloned())
+        }
+    };
+    if let Some(local) = local
+        && let Some(profile) = state.cached_content_profile()
+    {
+        for (library, ep) in local.iter() {
+            if crate::parental::local_library_allowed(&profile, library) {
+                add(ep);
+            }
+        }
+    }
+    let mut seasons: BTreeSet<_> = files.keys().map(|&(s, _)| s).filter(|&s| s > 0).collect();
+    if let Some(ledger) = &ledger {
+        seasons.extend(&ledger.seasons);
+    }
+    positions.retain(|_, pos| seasons.contains(&pos.season));
+    let order = |(s, e)| velvet_db::local::display_order(s, e, &positions);
+    let watched: HashSet<_> = rows
+        .iter()
+        .filter(|p| p.watched)
+        .filter_map(|p| p.season.zip(p.episode))
+        .collect();
+    let newest = |regular_only: bool| {
+        rows.iter()
+            .filter(|p| p.watched)
+            .filter_map(|p| Some((p, p.season.zip(p.episode)?)))
+            .filter(|(_, key)| key.0 > 0 || (!regular_only && positions.contains_key(&key.1)))
+            .max_by_key(|(p, key)| (p.last_played, order(*key)))
+            .map(|(_, key)| key)
+    };
+    let Some(mut anchor) = newest(false) else {
+        return Continuation::default();
+    };
+    loop {
+        let host = order(anchor).0;
+        let mut episodes = BTreeMap::new();
+        let covered = if let Some(ledger) = &ledger {
+            // Keep the same two-season window as the provider, including
+            // intervening local seasons. Never bridge an unloaded provider page.
+            let end = seasons
+                .range(host..)
+                .copied()
+                .find(|&s| s > host)
+                .unwrap_or(host);
+            let complete = seasons.last().is_none_or(|&s| s <= end)
+                && ledger_covers(ledger, host)
+                && ledger
+                    .seasons
+                    .iter()
+                    .filter(|&&s| (host..=end).contains(&s))
+                    .all(|&s| ledger.has_episodes(s));
+            if files.is_empty() {
+                if !ledger.has_episodes(host) {
+                    return Continuation::default();
+                }
+                let next = pick_up_next(ledger, host, anchor.1, &watched, today);
+                return Continuation {
+                    caught_up: complete && next.is_none(),
+                    next,
+                };
+            }
+            if ledger.seasons.contains(&host) && !ledger.has_episodes(host) {
+                return Continuation::default();
+            }
+            // Keep provider origin separate from local ownership. Only a
+            // provider episode can move a card up the shelf on its air date.
+            for (season, list) in &ledger.loaded {
+                if (host..=end).contains(season) {
+                    for (n, date) in list {
+                        episodes.insert((*season, *n), (date.as_deref(), true));
+                    }
+                }
+            }
+            for (&key, (date, has_nfo)) in &files {
+                let s = order(key).0;
+                let whole = !ledger.seasons.contains(&s);
+                if !(host..=end).contains(&s) || (!whole && !ledger.has_episodes(s)) {
+                    continue;
+                }
+                // As in adds_to_season, filename-only copies cannot extend
+                // a provider season. The local index excludes absolute numbers.
+                if let Some((aired, _)) = episodes.get_mut(&key) {
+                    if parse_air_date(*aired).is_none() {
+                        *aired = date.as_deref();
+                    }
+                } else if key.0 == 0 || whole || *has_nfo {
+                    episodes.insert(key, (date.as_deref(), false));
+                }
+            }
+            complete
+        } else {
+            episodes.extend(
+                files
+                    .iter()
+                    .map(|(&key, (date, _))| (key, (date.as_deref(), false))),
+            );
+            matches!(show, velvet_db::ShowRef::Local(_))
+        };
+        let mut later: Vec<_> = episodes
+            .into_iter()
+            .filter(|(key, _)| order(*key) > order(anchor))
+            .collect();
+        later.sort_by_key(|(key, _)| order(*key));
+        let mut later = later.into_iter();
+        let candidate = later.find(|(key, _)| !watched.contains(key));
+        // A recently finished early special can trail a much later regular
+        // bookmark. Retry from that bookmark once if this window is exhausted.
+        if candidate.is_none()
+            && anchor.0 == 0
+            && ledger.is_some()
+            && let Some(regular) = newest(true)
+            && order(regular) > order(anchor)
+        {
+            anchor = regular;
+            continue;
+        }
+        let next = candidate.and_then(|((season, episode), (raw, from_ledger))| {
+            let date = parse_air_date(raw);
+            let local = files.contains_key(&(season, episode));
+            let aired = if local {
+                date.is_none_or(|d| d <= today)
+            } else {
+                episode_aired(
+                    date,
+                    later.filter_map(|(_, (raw, _))| parse_air_date(raw)),
+                    today,
+                )
+            };
+            aired.then(|| UpNextPick {
+                season,
+                episode,
+                display_season: (season == 0).then(|| positions[&episode].season),
+                air_date: date.map(|d| d.to_string()),
+                air_timestamp: date
+                    .filter(|_| from_ledger)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                    .map(|d| d.and_utc()),
+            })
+        });
+        return Continuation {
+            caught_up: covered && next.is_none(),
+            next,
+        };
+    }
 }
 
 /// Stamps the title-level `watched` flag (the TV's poster check badge and its
@@ -3152,51 +3477,25 @@ fn title_watched(state: &BrainState, item: &MediaItem, today: NaiveDate) -> bool
     if item.kind == MediaKind::Movie {
         return true;
     }
-    let local = velvet_db::local::parse_local_show_id(&item.id);
-    let tmdb_id = velvet_db::parse_tmdb_media_id(&item.id);
-    if local.is_none() && tmdb_id.is_none() {
+    let show = if let Some(id) = velvet_db::local::parse_local_show_id(&item.id) {
+        velvet_db::ShowRef::Local(id)
+    } else if let Some(id) = velvet_db::parse_tmdb_media_id(&item.id) {
+        velvet_db::ShowRef::Tmdb(id)
+    } else if let Some((_, id)) = item.id.split_once(':')
+        && velvet_db::imdb::valid_imdb_id(id)
+    {
+        velvet_db::ShowRef::Imdb(id)
+    } else {
         return false;
-    }
-    let mut rows: Vec<WatchProgress> = state
-        .db
-        .title_watch_progress(&item.id)
-        .into_iter()
-        .filter(|r| r.season.is_some_and(|s| s > 0) && r.episode.is_some())
-        .collect();
+    };
+    let mut rows = state.db.title_watch_progress(&item.id);
     // Same normalization as `latest_progress`: each row's own kind first (anime
     // rows finish at 88%), then the card's.
     for row in &mut rows {
         state.db.normalize_watched(row, None);
         state.db.normalize_watched(row, Some(item.kind));
     }
-    let Some(anchor) = rows
-        .iter()
-        .filter(|r| r.watched)
-        .max_by_key(|r| (r.last_played, r.season, r.episode))
-    else {
-        return false;
-    };
-    let (Some(season), Some(episode)) = (anchor.season, anchor.episode) else {
-        return false;
-    };
-    let watched: HashSet<(u16, u16)> = rows
-        .iter()
-        .filter(|r| r.watched)
-        .filter_map(|r| r.season.zip(r.episode))
-        .collect();
-    if let Some(id) = local {
-        return state.db.local_show_view(id).is_some_and(|view| {
-            next_local_episode(&view, (season, episode), &watched, today).is_none()
-        });
-    }
-    let ledgers = state.air_ledgers.read().unwrap();
-    let Some(ledger) = tmdb_id.and_then(|id| ledgers.get(&id)) else {
-        return false;
-    };
-    if !ledger.has_episodes(season) || !ledger_covers(ledger, season) {
-        return false;
-    }
-    pick_up_next(ledger, season, episode, &watched, today).is_none()
+    continuation(state, show, &rows, today).caught_up
 }
 
 pub(crate) fn ledger_covers(ledger: &AirLedger, anchor_season: u16) -> bool {
@@ -3286,13 +3585,33 @@ pub(crate) async fn ensure_air_ledger_from_cache(
     store_air_ledger(state, tmdb_id, ledger).await.is_ok() && usable
 }
 
-pub(crate) fn progress_series_season(progress: &WatchProgress) -> Option<(u64, u16)> {
+pub(crate) fn progress_series_season(
+    state: &BrainState,
+    progress: &WatchProgress,
+) -> Option<(u64, u16)> {
     if progress.kind == MediaKind::Movie {
         return None;
     }
-    let season = progress.season.filter(|&s| s > 0)?;
     let id = velvet_db::canonical_history_key(&progress.media_id);
-    Some((id.strip_prefix("show:")?.parse().ok()?, season))
+    let id = id.strip_prefix("show:")?.parse().ok()?;
+    let season = match progress.season? {
+        0 => {
+            let profile = state.cached_content_profile()?;
+            state
+                .db
+                .local_tmdb_episodes(id)?
+                .iter()
+                .find_map(|(lib, ep)| {
+                    (ep.season == 0
+                        && Some(ep.episode) == progress.episode
+                        && crate::parental::local_library_allowed(&profile, lib))
+                    .then_some(ep.placement?)
+                    .map(|pos| pos.season)
+                })?
+        }
+        s => s,
+    };
+    Some((id, season))
 }
 
 pub async fn rebuild_air_ledger(state: &BrainState, tmdb_id: u64, anchor: u16) {
@@ -3969,6 +4288,7 @@ mod tests {
             None
         };
         EpisodeItem {
+            display_season: None,
             season,
             episode,
             title: format!("Ep {episode}"),
@@ -4012,7 +4332,7 @@ mod tests {
             ep(1, 2, false, 45.0, 1080.0),
             ep(1, 3, false, 0.0, 0.0),
         ];
-        let next = compute_next_up(&eps, &[], &seasons, &[]).unwrap();
+        let next = compute_next_up(1, &eps, &[], &seasons, &[]).unwrap();
         assert_eq!((next.season, next.episode, next.is_resume), (1, 2, true));
 
         // A named viewer imported from a pre-profile lease only has seconds.
@@ -4020,7 +4340,7 @@ mod tests {
         let bookmark = imported[1].progress.as_mut().unwrap();
         bookmark.duration_secs = None;
         bookmark.percent = 0.0;
-        let next = compute_next_up(&imported, &[], &seasons, &[]).unwrap();
+        let next = compute_next_up(1, &imported, &[], &seasons, &[]).unwrap();
         assert_eq!(
             (next.episode, next.is_resume, next.resume_secs),
             (2, true, 1080.0)
@@ -4032,7 +4352,7 @@ mod tests {
             ep(1, 2, true, 100.0, 2400.0),
             ep(1, 3, false, 0.0, 0.0),
         ];
-        let next2 = compute_next_up(&eps2, &[], &seasons, &[]).unwrap();
+        let next2 = compute_next_up(1, &eps2, &[], &seasons, &[]).unwrap();
         assert_eq!(
             (next2.season, next2.episode, next2.is_resume),
             (1, 3, false)
@@ -4318,14 +4638,14 @@ mod tests {
         let s1 = vec![ep(1, 1, true, 100.0, 2400.0), ep(1, 2, true, 100.0, 2400.0)];
         let all_progress: Vec<WatchProgress> =
             s1.iter().filter_map(|e| e.progress.clone()).collect();
-        assert_eq!(next_season_needed(&s1, &all_progress, &seasons), Some(2));
+        assert_eq!(next_season_needed(1, &s1, &seasons), Some(2));
 
         let mut s2e1 = ep(2, 1, false, 40.0, 960.0);
         s2e1.title = "Last Chance for a Slow Dance".into();
         let s2 = vec![s2e1, ep(2, 2, false, 0.0, 0.0)];
         let mut progress = all_progress.clone();
         progress.push(s2[0].progress.clone().unwrap());
-        let next = compute_next_up(&s1, &progress, &seasons, &s2).unwrap();
+        let next = compute_next_up(1, &s1, &progress, &seasons, &s2).unwrap();
         assert_eq!((next.season, next.episode), (2, 1));
         assert_eq!(next.title, "Last Chance for a Slow Dance");
         assert!(next.is_resume);
@@ -4333,11 +4653,11 @@ mod tests {
 
         // A watched S2E1 (e.g. anime finished at 88%) advances to S2E2.
         let s2_watched = vec![ep(2, 1, true, 88.6, 1270.0), ep(2, 2, false, 0.0, 0.0)];
-        let next = compute_next_up(&s1, &all_progress, &seasons, &s2_watched).unwrap();
+        let next = compute_next_up(1, &s1, &all_progress, &seasons, &s2_watched).unwrap();
         assert_eq!((next.season, next.episode, next.is_resume), (2, 2, false));
 
         // Metadata unavailable: still S2E1, never a fabricated "Season · Episode" title.
-        let next = compute_next_up(&s1, &all_progress, &seasons, &[]).unwrap();
+        let next = compute_next_up(1, &s1, &all_progress, &seasons, &[]).unwrap();
         assert_eq!((next.season, next.episode), (2, 1));
         assert_eq!(next.title, "Episode 1");
     }

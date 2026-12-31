@@ -503,6 +503,7 @@ fn media_ids_and_cards_are_recognized() {
 
 fn ep(season: u16, episode: u16, air: Option<&str>) -> EpisodeItem {
     EpisodeItem {
+        display_season: None,
         season,
         episode,
         title: format!("Spoiler: champion crowned in episode {episode}"),
