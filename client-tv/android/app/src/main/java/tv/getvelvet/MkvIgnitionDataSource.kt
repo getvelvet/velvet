@@ -79,10 +79,13 @@ internal class MkvIgnitionController(
 
         // Media3 skips position bytes inside open() on HTTP 200. Reject ignored ranges
         // before handing the response to its callback, even for multi-GB offsets.
-        fun ranges(preopen: PreopenedRange? = null): HttpDataSource.Factory {
+        fun ranges(preopen: PreopenedRange? = null): HttpDataSource.Factory =
+            ranges(onCall = preopen?.let { p -> { call -> p.track(call) } })
+
+        fun ranges(onCall: ((Call) -> Unit)?): HttpDataSource.Factory {
             val strict = Call.Factory { request ->
                 val call = calls.newCall(request)
-                preopen?.track(call)
+                onCall?.invoke(call)
                 object : Call by call {
                     override fun enqueue(responseCallback: Callback) {
                         call.enqueue(object : Callback by responseCallback {
@@ -306,15 +309,70 @@ internal class MkvIgnitionController(
 
         // Collected during a cold MKV open (single playback loader thread, guarded by monitor for safety).
         private val lock = Any()
-        @Volatile var pendingHead: ByteArrayOutputStream? = null
+        private var pendingHead: ByteArrayOutputStream? = null
         private var teedHead: ByteArray? = null
         private var teedCuesOffset: Long = -1L
         private var teedCues: ByteArray? = null
         private var teedSeekIndex: MkvSeekIndex? = cachedCapsule?.seekIndex
+        private var headBuffersReleased: Boolean = false
+        private var hydrationCancelled: Boolean = false
+        private var hydrationCall: Call? = null
+
+        fun trackHydrationCall(call: Call) {
+            val cancelNow = synchronized(lock) {
+                if (hydrationCancelled) {
+                    true
+                } else {
+                    hydrationCall = call
+                    false
+                }
+            }
+            if (cancelNow) call.cancel()
+        }
+
+        fun clearHydrationCall() {
+            synchronized(lock) {
+                hydrationCall = null
+            }
+        }
+
+        fun isHydrationCancelled(): Boolean = synchronized(lock) {
+            hydrationCancelled
+        }
+
+        fun cancelHydration() {
+            val call = synchronized(lock) {
+                hydrationCancelled = true
+                val c = hydrationCall
+                hydrationCall = null
+                c
+            }
+            call?.cancel()
+        }
+
+        fun setPendingHead(out: ByteArrayOutputStream) {
+            synchronized(lock) {
+                if (!headBuffersReleased) {
+                    pendingHead = out
+                }
+            }
+        }
+
+        fun clearPendingHead(out: ByteArrayOutputStream) {
+            synchronized(lock) {
+                if (pendingHead === out) {
+                    pendingHead = null
+                }
+            }
+        }
 
         fun recordHead(bytes: ByteArray) {
             if (bytes.isEmpty()) return
             synchronized(lock) {
+                if (headBuffersReleased) {
+                    pendingHead = null
+                    return
+                }
                 val cur = teedHead
                 if (cur == null || bytes.size > cur.size) {
                     teedHead = bytes
@@ -325,12 +383,49 @@ internal class MkvIgnitionController(
 
         // An explicit seek can precede the loader closing its initial header request.
         fun getTeedHead(earlySeek: Boolean): ByteArray? = synchronized(lock) {
-            teedHead ?: if (earlySeek) pendingHead?.toByteArray() else null
+            val recorded = teedHead
+            val pending = pendingHead
+            if (!earlySeek) {
+                // If a retry is actively capturing a fuller head after a truncated first read, wait for it.
+                if (pending != null && (recorded == null || recorded.size.toLong() < HEAD_WINDOW_BYTES)) {
+                    return@synchronized null
+                }
+                return@synchronized recorded
+            }
+            val active = pending?.toByteArray()?.takeIf { it.isNotEmpty() }
+            when {
+                recorded == null -> active
+                active == null -> recorded
+                active.size > recorded.size -> active
+                else -> recorded
+            }
+        }
+
+        fun hasHeadBuffer(): Boolean = synchronized(lock) {
+            teedHead != null || pendingHead != null || teedCues != null
+        }
+
+        fun retainedHeadBytes(): Int = synchronized(lock) {
+            (teedHead?.size ?: 0) + (pendingHead?.size() ?: 0) + (teedCues?.size ?: 0)
+        }
+
+        fun isHeadBufferReleased(): Boolean = synchronized(lock) {
+            headBuffersReleased
+        }
+
+        fun releaseHeadBuffers() {
+            synchronized(lock) {
+                headBuffersReleased = true
+                pendingHead = null
+                teedHead = null
+                teedCues = null
+            }
         }
 
         fun recordCues(offset: Long, bytes: ByteArray) {
             if (offset <= 0L || bytes.isEmpty()) return
             synchronized(lock) {
+                if (headBuffersReleased) return
                 if (teedCues == null || bytes.size > teedCues!!.size) {
                     teedCuesOffset = offset
                     teedCues = bytes
@@ -456,7 +551,7 @@ internal class MkvIgnitionController(
         enableFastStart: Boolean = false,
         brainResume: StreamPayloads.MkvResume? = null,
     ): Long {
-        activeSession?.cancelPreopen()
+        clearSession()
         val loaded = if (isMkv && capsuleKey != null) loadAndUpgradeCapsule(capsuleKey) else null
         val seekIndex = loaded?.seekIndex
         val resume = brainResume?.takeIf {
@@ -568,54 +663,75 @@ internal class MkvIgnitionController(
     }
 
     internal fun maybeStartDeferredCuesHydration(session: ArmedSession, earlySeek: Boolean = false) {
-        if (!session.fastStartEnabled || session.cachedCapsule?.seekIndex != null) return
+        if (session !== activeSession || !session.fastStartEnabled || session.cachedCapsule?.seekIndex != null) return
         val map = session.deferredSeekMap ?: return
+        if (session.cuesHydrationStarted.get()) return
         if (!earlySeek && !session.firstFrameSeen.get()) return
-        val head = session.getTeedHead(earlySeek) ?: return
+        val head = session.getTeedHead(earlySeek)
+        if (head == null) {
+            if (earlySeek) map.markUnavailable()
+            return
+        }
         val total = session.knownTotalLength
         val factory = upstreamFactoryRef
         if (total <= HEAD_WINDOW_BYTES || factory == null || bgExecutor.isShutdown) {
             map.markUnavailable()
+            if (session.capsuleKey == null) session.releaseHeadBuffers()
             return
         }
         if (!session.cuesHydrationStarted.compareAndSet(false, true)) return
 
         try {
             bgExecutor.execute {
-                val index = runCatching { fetchSeekIndex(factory, session.url, head, total) }.getOrNull()
-                if (index == null) {
-                    map.markUnavailable()
-                    return@execute
-                }
-                session.recordSeekIndex(index)
-                map.install(index)
-                if (!session.capsuleSaved) {
-                    session.buildSaveableCapsule()?.let { cap ->
-                        session.capsuleSaved = true
-                        cache.saveAsync(cap)
+                try {
+                    val index = runCatching { fetchSeekIndex(factory, session, head, total) }.getOrNull()
+                    if (index == null || session.isHydrationCancelled()) {
+                        map.markUnavailable()
+                        return@execute
+                    }
+                    session.recordSeekIndex(index)
+                    map.install(index)
+                    if (!session.capsuleSaved) {
+                        session.buildSaveableCapsule()?.let { cap ->
+                            session.capsuleSaved = true
+                            cache.saveAsync(cap)
+                        }
+                    }
+                } finally {
+                    session.clearHydrationCall()
+                    if (session.capsuleKey == null || session.capsuleSaved || session.isHydrationCancelled()) {
+                        session.releaseHeadBuffers()
                     }
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             map.markUnavailable()
+            if (session.capsuleKey == null) session.releaseHeadBuffers()
         }
     }
 
-    private fun fetchSeekIndex(factory: HttpSources, url: String, head: ByteArray, total: Long): MkvSeekIndex? {
+    private fun fetchSeekIndex(
+        factory: HttpSources,
+        session: ArmedSession,
+        head: ByteArray,
+        total: Long,
+    ): MkvSeekIndex? {
+        if (session.isHydrationCancelled()) return null
         val info = MkvEbmlParser.parseHead(head, total) ?: return null
         val offset = info.cuesFileOffset.takeIf { it in 1 until total } ?: return null
         val bytes = ByteArray(minOf(DEFERRED_CUES_MAX_BYTES, total - offset).toInt())
-        val ds = factory.ranges().createDataSource()
+        val ds = factory.ranges(onCall = session::trackHydrationCall).createDataSource()
         // Brain's LAN buffer treats larger requests as a new main playback stream.
         // Keep each read within CUES_PREFETCH_MAX and assemble one complete element.
         var filled = 0
         var end = bytes.size
         while (filled < end) {
+            if (session.isHydrationCancelled()) return null
             val start = offset + filled
             val limit = minOf(end, filled + CUES_REQUEST_BYTES)
             val length = (limit - filled).toLong()
             try {
-                ds.open(DataSpec.Builder().setUri(url).setPosition(start).setLength(length).build())
+                ds.open(DataSpec.Builder().setUri(session.url).setPosition(start).setLength(length).build())
                 ds.requireRange(start, length, total)
                 while (filled < limit) {
                     val n = ds.read(bytes, filled, limit - filled)
@@ -639,9 +755,12 @@ internal class MkvIgnitionController(
     }
 
     fun clearSession() {
-        activeSession?.cancelPreopen()
-        activeSession?.deferredSeekMap?.markUnavailable()
+        val prev = activeSession
         activeSession = null
+        prev?.cancelPreopen()
+        prev?.cancelHydration()
+        prev?.deferredSeekMap?.markUnavailable()
+        prev?.releaseHeadBuffers()
     }
 
     /** Shuts down background executors and releases any active pre-opened upstream socket. */
@@ -652,6 +771,10 @@ internal class MkvIgnitionController(
     }
 
     internal fun isReleased(): Boolean = bgExecutor.isShutdown && cache.isReleased()
+
+    internal fun hasRetainedHeadBuffer(): Boolean = activeSession?.hasHeadBuffer() == true
+
+    internal fun retainedHeadBytes(): Int = activeSession?.retainedHeadBytes() ?: 0
 
     fun currentSummary(): String = activeSession?.summary() ?: "capsule=none"
 
@@ -1010,13 +1133,16 @@ internal class MkvIgnitionDataSource(
                 session.knownTotalLength = total
                 virtualTotalLength = total
             }
-            if (session.capsuleKey != null || session.deferredSeekMap != null) {
+            val needsHeadTee = !session.isHeadBufferReleased() &&
+                (!session.cuesHydrationStarted.get() || (session.capsuleKey != null && !session.capsuleSaved))
+            if (needsHeadTee) {
                 mode = Mode.PASSTHROUGH_HEAD_TEE
                 boundedIsHead = true
                 boundedStartPos = 0L
                 boundedRemaining = MkvIgnitionController.HEAD_WINDOW_BYTES
-                teeOut = ByteArrayOutputStream(64 * 1024)
-                session.pendingHead = teeOut
+                val out = ByteArrayOutputStream(64 * 1024)
+                teeOut = out
+                session.setPendingHead(out)
             }
             return ret
         }
@@ -1071,9 +1197,10 @@ internal class MkvIgnitionDataSource(
                 boundedStartPos = dataSpec.position
                 boundedIsHead = isHeadProbe
                 boundedRemaining = if (ret > 0L) ret else capLen
-                if ((session.capsuleKey != null || resume != null) && !session.capsuleInvalidated) {
-                    teeOut = ByteArrayOutputStream(boundedRemaining.coerceAtMost(MkvIgnitionController.CUES_WINDOW_BYTES).toInt())
-                    if (isHeadProbe) session.pendingHead = teeOut
+                if ((session.capsuleKey != null || resume != null) && !session.capsuleInvalidated && !session.isHeadBufferReleased()) {
+                    val out = ByteArrayOutputStream(boundedRemaining.coerceAtMost(MkvIgnitionController.CUES_WINDOW_BYTES).toInt())
+                    teeOut = out
+                    if (isHeadProbe) session.setPendingHead(out)
                 }
                 return (total - dataSpec.position).coerceAtLeast(0L)
             } else if (upstream.responseCode != 206) {
@@ -1165,6 +1292,11 @@ internal class MkvIgnitionDataSource(
             currentPos += n
             val out = teeOut
             if (out != null && boundedRemaining > 0L) {
+                if (currentSession?.isHeadBufferReleased() == true) {
+                    teeOut = null
+                    mode = Mode.PASSTHROUGH
+                    return n
+                }
                 val toCopy = minOf(n.toLong(), boundedRemaining).toInt()
                 out.write(buffer, offset, toCopy)
                 boundedRemaining -= toCopy
@@ -1180,12 +1312,16 @@ internal class MkvIgnitionDataSource(
             }
         } else if (n == C.RESULT_END_OF_INPUT) {
             val out = teeOut
-            if (out != null && out.size() > 0) {
-                val bytes = out.toByteArray()
-                teeOut = null
-                currentSession?.let { sess ->
-                    sess.recordHead(bytes)
-                    controller?.maybeStartDeferredCuesHydration(sess)
+            teeOut = null
+            if (out != null) {
+                if (out.size() > 0) {
+                    val bytes = out.toByteArray()
+                    currentSession?.let { sess ->
+                        sess.recordHead(bytes)
+                        controller?.maybeStartDeferredCuesHydration(sess)
+                    }
+                } else {
+                    currentSession?.clearPendingHead(out)
                 }
             }
             mode = Mode.PASSTHROUGH
@@ -1305,15 +1441,20 @@ internal class MkvIgnitionDataSource(
             } else if (mode == Mode.PASSTHROUGH_HEAD_TEE) {
                 val out = teeOut
                 if (out != null && out.size() > 0) {
-                    currentSession?.recordHead(out.toByteArray())
+                    currentSession?.let { sess ->
+                        sess.recordHead(out.toByteArray())
+                        controller?.maybeStartDeferredCuesHydration(sess)
+                    }
                 }
             }
         } finally {
+            val out = teeOut
+            teeOut = null
+            if (out != null) currentSession?.clearPendingHead(out)
             closeUpstreamQuietly()
             mode = Mode.NONE
             openSpec = null
             memSlice = null
-            teeOut = null
         }
     }
 
@@ -1343,7 +1484,10 @@ internal class MkvIgnitionDataSource(
         val out = teeOut ?: return
         teeOut = null
         val bytes = out.toByteArray()
-        if (bytes.isEmpty()) return
+        if (bytes.isEmpty()) {
+            session.clearPendingHead(out)
+            return
+        }
         if (boundedIsHead) {
             session.recordHead(bytes)
             if (session.brainResume != null) controller?.maybeStartDeferredCuesHydration(session)
@@ -1354,6 +1498,7 @@ internal class MkvIgnitionDataSource(
             session.buildSaveableCapsule()?.let { cap ->
                 session.capsuleSaved = true
                 cache.saveAsync(cap)
+                session.releaseHeadBuffers()
             }
         }
     }
