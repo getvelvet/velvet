@@ -590,6 +590,54 @@ class MkvIgnitionDataSourceTest {
         }
     }
 
+    /** A DTS track whose first sample lies past the cached head must not cost the pre-opened resume Cluster. */
+    @Test
+    fun capsuleResumeKeepsTheTargetOpenWhileReadingPastTheCachedHead() {
+        val window = MkvIgnitionController.HEAD_WINDOW_BYTES.toInt()
+        val target = 1_800_000
+        val file = syntheticFile(6_500_000)
+        val key = MkvIgnitionController.buildCapsuleKey("0123456789abcdef0123456789abcdef01234567", 0)!!
+        fun capsule(totalLength: Long) = MkvIgnitionCapsule(
+            key, totalLength, file.copyOf(window), cuesOffset = -1L, cuesBytes = ByteArray(0),
+            seekIndex = MkvSeekIndex(longArrayOf(0L, 5_000_000L), longArrayOf(1_000L, target.toLong()), 1_000L, 10_000_000L),
+        )
+        // The second capsule was cached from an earlier revision of the file.
+        for (cachedLength in listOf(file.size.toLong(), file.size + 1L)) {
+            val requests = CopyOnWriteArrayList<RecordedRequest>()
+            val server = rangeServer(file, requests)
+            val url = server.url("/movie.mkv").toString()
+            val cacheDir = tempFolder.newFolder()
+            MkvIgnitionCache(cacheDir.resolve("mkv-capsules")).apply { saveBlocking(capsule(cachedLength)) }.release()
+            val controller = MkvIgnitionController(cacheDir)
+            val ds = controller.wrapFactory(MkvIgnitionController.HttpSources(OkHttpClient())).createDataSource()
+            try {
+                assertEquals(5_000L, controller.armSession(url, key, true, 6_000, enableFastStart = true))
+                ds.open(DataSpec(Uri.parse(url)))
+                assertArrayEquals(file.copyOf(window), readFully(ds, window))
+                if (cachedLength != file.size.toLong()) {
+                    assertThrows(IOException::class.java) { ds.read(ByteArray(1), 0, 1) }
+                    assertTrue(controller.currentSummary(), controller.currentSummary().contains("capsule=invalidated"))
+                    continue
+                }
+                assertArrayEquals(file.copyOfRange(window, 1_100_000), readFully(ds, 1_100_000 - window))
+                ds.close()
+                ds.open(DataSpec.Builder().setUri(url).setPosition(target.toLong()).build())
+                assertArrayEquals(file.copyOfRange(target, target + 128), readFully(ds, 128))
+                assertTrue(controller.currentSummary(), controller.currentSummary().contains("preopen=1"))
+                // Closing the continuation doesn't read out its remainder either.
+                assertTrue(controller.currentSummary(), controller.currentSummary().endsWith("drain_kb=0"))
+                assertEquals(
+                    listOf("bytes=$target-", "bytes=$window-${2 * window - 1}", "bytes=${2 * window}-${3 * window - 1}"),
+                    requests.map { it.getHeader("Range") },
+                )
+            } finally {
+                ds.close()
+                controller.release()
+                server.shutdown()
+            }
+        }
+    }
+
     @Test
     fun oversizedHeaderSwitchesToStreamingAfterFourContinuations() {
         val target = 3_000_000
