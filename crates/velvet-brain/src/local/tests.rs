@@ -157,7 +157,11 @@ fn pread_probes_real_container_structure_outside_the_head_and_tail() {
         let path = dir.path().join(name);
         fs::write(&path, &bytes).unwrap();
         let file = fs::File::open(path).unwrap();
-        let report = probe::probe(&file, bytes.len() as u64).unwrap().unwrap();
+        let report = probe::probe(bytes.len() as u64, None, CuesState::Unknown, |at, len| {
+            probe::read_at(&file, at, len)
+        })
+        .unwrap()
+        .unwrap();
         assert_eq!(report.facts.container, container);
         assert_eq!(report.facts.cues, cues);
         let hash_window = 64 * 1024;
@@ -174,6 +178,166 @@ fn pread_probes_real_container_structure_outside_the_head_and_tail() {
             assert!(report.windows > 2);
         }
     }
+}
+
+#[tokio::test]
+async fn first_play_persists_hash_and_cues_only_for_the_opened_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    let path = cfg.path.join("Film.mkv");
+    let mut bytes = mkv::local_fixture(true);
+    fs::write(&path, &bytes).unwrap();
+    let brain = state(&dir, cfg.clone(), false).await;
+    let file = brain.db.local_inventory().await.unwrap().pop().unwrap();
+    let key = (file.uid.clone(), 0);
+    let facts = async || {
+        brain
+            .db
+            .release_facts(std::slice::from_ref(&key))
+            .await
+            .unwrap()
+            .remove(&key)
+            .unwrap()
+    };
+    assert!(file.head_hash.is_some());
+    assert_eq!(file.os_hash, None);
+    let cold = facts().await;
+    assert_eq!(cold.os_file_hash, None);
+    assert_eq!(cold.has_cues, CuesState::Unknown.as_db());
+
+    let source = brain
+        .local_source(None, Some(&file.uid))
+        .await
+        .unwrap()
+        .unwrap();
+    // A metadata-only update prepared before playback must not erase the hash.
+    fs::write(cfg.path.join("Film.en.srt"), "subtitles").unwrap();
+    let pending = scanner::prepare_scoped_scan(&brain, vec![cfg], None, Default::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(pending.updates.len(), 1);
+    let (first, concurrent) = tokio::join!(source.probe(&brain), source.probe(&brain));
+    let first = first.unwrap();
+    assert_eq!(concurrent.as_ref(), Some(&first));
+    assert!(first.windows > 2, "movie hash and distant Cues");
+    scanner::commit_prepared_scan(&brain.db, &pending)
+        .await
+        .unwrap();
+    let expected = crate::preflight::oshash::opensubtitles_hash(&bytes, &bytes, bytes.len() as u64);
+    assert!(expected.is_some());
+    let saved = facts().await;
+    assert_eq!(saved.os_file_hash, expected);
+    assert_eq!(saved.has_cues, CuesState::Present.as_db());
+    let stored = brain.db.local_file(&file.file_id).await.unwrap().unwrap();
+    assert_eq!(stored.os_hash, expected);
+    // Even a source minted before the first play must consult the stored hash.
+    let replay = source.probe(&brain).await.unwrap();
+    assert_eq!(replay.windows, 1);
+    assert_eq!(replay.os_file_hash, expected);
+    assert_eq!(replay.facts.cues, CuesState::Present);
+    assert_eq!(facts().await, saved);
+
+    bytes.push(1);
+    fs::write(&path, bytes).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    assert!(!brain.db.store_local_probe(&file, &saved).await.unwrap());
+    assert!(source.probe(&brain).await.is_none());
+    assert_eq!(
+        brain
+            .db
+            .local_file(&file.file_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .os_hash,
+        None
+    );
+    assert_eq!(facts().await.os_file_hash, None);
+}
+
+#[tokio::test]
+async fn empty_sentinel_remount_checks_the_head_then_requires_the_saved_movie_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let mount = |bytes: &[u8]| {
+        fs::create_dir(&cfg.path).unwrap();
+        fs::write(cfg.path.join(".mounted"), "").unwrap();
+        fs::write(cfg.path.join("Film.mkv"), bytes).unwrap();
+    };
+    let mut bytes = mkv::local_fixture(true);
+    mount(&bytes);
+    let brain = state(&dir, cfg.clone(), false).await;
+    let file = brain.db.local_inventory().await.unwrap().pop().unwrap();
+    let lookup = async || brain.db.local_file(&file.file_id).await.unwrap();
+    fs::rename(&cfg.path, dir.path().join("original")).unwrap();
+    let mut unrelated = bytes.clone();
+    unrelated[4096] ^= 1;
+    mount(&unrelated);
+    brain.scan_local_libraries().await.unwrap();
+    assert!(lookup().await.is_none());
+    fs::write(cfg.path.join("Film.mkv"), &bytes).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    let recovered = lookup().await.unwrap();
+    assert_eq!(recovered.uid, file.uid);
+    assert_eq!(recovered.os_hash, None);
+    let source = brain
+        .local_source(None, Some(&file.uid))
+        .await
+        .unwrap()
+        .unwrap();
+    let hash = source.probe(&brain).await.unwrap().os_file_hash.unwrap();
+
+    fs::rename(&cfg.path, dir.path().join("verified")).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    mount(&bytes);
+    brain.scan_local_libraries().await.unwrap();
+    assert!(
+        lookup().await.is_none(),
+        "matching head cannot override a different tail"
+    );
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(cfg.path.join("Film.mkv"), &bytes).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    let recovered = lookup().await.unwrap();
+    assert_eq!(recovered.uid, file.uid);
+    assert_eq!(recovered.os_hash, Some(hash));
+}
+
+#[tokio::test]
+async fn scan_waits_for_the_last_playback_body_and_resumes() {
+    use crate::watch::proxy::ByteRange;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    fs::write(cfg.path.join("First.mp4"), mp4::local_fixture()).unwrap();
+    let brain = state(&dir, cfg.clone(), false).await;
+    let file = brain.db.local_inventory().await.unwrap().pop().unwrap();
+    let source = brain
+        .local_source(None, Some(&file.uid))
+        .await
+        .unwrap()
+        .unwrap();
+    let first = stream::relay(source.clone(), ByteRange::Full, false, None, |_| {}).await;
+    let second = stream::relay(source, ByteRange::Full, false, None, |_| {}).await;
+    assert_eq!(brain.watch.relays.receiver_count(), 2);
+    fs::write(cfg.path.join("Second.mkv"), mkv::local_fixture(true)).unwrap();
+    let mut scan = std::pin::pin!(brain.scan_local_libraries());
+    tokio::select! {
+        result = &mut scan => panic!("scan finished during playback: {result:?}"),
+        paused = tokio::time::timeout(Duration::from_secs(5), brain.local.scan_paused.notified()) => paused.unwrap(),
+    }
+    drop(first);
+    assert_eq!(brain.watch.relays.receiver_count(), 1);
+    assert!(futures::poll!(&mut scan).is_pending());
+    drop(second);
+    tokio::time::timeout(Duration::from_secs(5), scan)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(brain.db.local_inventory().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -251,7 +415,7 @@ async fn scan_keeps_units_rename_identity_and_inventory_during_empty_or_replaced
         .unwrap();
     assert_eq!(
         facts[&(first.uid.clone(), 0)].has_cues,
-        CuesState::Present.as_db()
+        CuesState::Unknown.as_db()
     );
     assert_eq!(brain.db.local_inventory().await.unwrap().len(), 2);
 
@@ -621,6 +785,31 @@ async fn local_only_resolve_play_watch_and_sidecars_share_pinned_bytes() {
             .as_ref(),
         b"ftyp"
     );
+
+    // Direct range playback completes the distant MP4 metadata without
+    // waiting for Watch Here or a subtitle request.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let stored = brain.db.local_file(id).await.unwrap().unwrap();
+            if let Some(hash) = stored.os_hash {
+                let key = (uid.to_owned(), 0);
+                let facts = brain
+                    .db
+                    .release_facts(std::slice::from_ref(&key))
+                    .await
+                    .unwrap();
+                assert_eq!(facts[&key].os_file_hash.as_ref(), Some(&hash));
+                assert_eq!(
+                    facts[&key].vcodec.as_deref(),
+                    Some(VideoCodec::Avc.as_str())
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     let play: Value = client
         .post(format!("{base}/api/v1/streams/play"))

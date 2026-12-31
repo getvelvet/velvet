@@ -130,7 +130,11 @@ fn windows_seek_read_probes_real_mkv_and_mp4_containers() {
         let path = dir.path().join(name);
         fs::write(&path, &bytes).unwrap();
         let file = File::open(&path).unwrap();
-        let report = probe::probe(&file, bytes.len() as u64).unwrap().unwrap();
+        let report = probe::probe(bytes.len() as u64, None, CuesState::Unknown, |at, len| {
+            probe::read_at(&file, at, len)
+        })
+        .unwrap()
+        .unwrap();
         assert_eq!(report.facts.container, container);
         assert_eq!(report.facts.cues, cues);
         if container == Container::Mp4 {

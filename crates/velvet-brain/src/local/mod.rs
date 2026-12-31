@@ -541,6 +541,11 @@ struct ScanScheduler {
     last_results: HashMap<String, (String, String)>,
 }
 
+type PlaybackProbes = HashMap<
+    (String, velvet_db::local::FileRevision),
+    std::sync::Weak<tokio::sync::OnceCell<Option<crate::preflight::ProbeReport>>>,
+>;
+
 pub(crate) struct LocalMedia {
     libraries: RwLock<LibrarySnapshot>,
     edit_lock: AsyncMutex<()>,
@@ -548,6 +553,11 @@ pub(crate) struct LocalMedia {
     // A removal or offline transition must retire those matches too.
     pub(crate) publish_gate: AsyncMutex<Option<HashMap<String, LocalFile>>>,
     scan: AsyncMutex<scanner::ScanCache>,
+    scan_invalidated: watch::Sender<()>,
+    #[cfg(test)]
+    scan_paused: Arc<Notify>,
+    playback_probes: Mutex<PlaybackProbes>,
+    playback_probe_slot: Arc<Semaphore>,
     scheduler: Mutex<ScanScheduler>,
     root_issues: Mutex<HashMap<String, RootIssue>>,
     preflight_permits: Arc<Semaphore>,
@@ -566,6 +576,11 @@ impl LocalMedia {
             edit_lock: AsyncMutex::new(()),
             publish_gate: AsyncMutex::new(None),
             scan: Default::default(),
+            scan_invalidated: watch::channel(()).0,
+            #[cfg(test)]
+            scan_paused: Default::default(),
+            playback_probes: Default::default(),
+            playback_probe_slot: Arc::new(Semaphore::new(1)),
             scheduler: Default::default(),
             root_issues: Default::default(),
             preflight_permits: Arc::new(Semaphore::new(2)),
@@ -1098,6 +1113,7 @@ impl BrainState {
             .write()
             .unwrap()
             .publish(next, &plan.revoke);
+        self.local.scan_invalidated.send_replace(());
         if !plan.revoke.is_empty() {
             self.prefetch.clear_resolve_cache();
             changes.refresh(self).await;
@@ -1287,6 +1303,7 @@ impl BrainState {
         });
         Ok(library.and_then(|library| {
             Some(Arc::new(stream::LocalSource {
+                relays: self.watch.relays.clone(),
                 cfg,
                 lease,
                 root: library.root?,

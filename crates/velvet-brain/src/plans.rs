@@ -509,7 +509,7 @@ async fn probe_source_opts(
             if let Some(cached) = state.watch.probed(&source.source_id) {
                 return Some(cached);
             }
-            let report = local.probe().await?;
+            let report = local.probe(state).await?;
             let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
             let cue_index = if facts.container == crate::preflight::model::Container::Mkv
                 && facts.cues == crate::preflight::CuesState::Present

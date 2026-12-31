@@ -2504,6 +2504,7 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
                     let superseded = (!head && service.tuning().fast_ffmpeg_probe)
                         .then(|| session.begin_loopback_read());
                     let grace_after_probed = session.start_secs() > 0.5;
+                    let relay = service.relays.subscribe();
                     let response = proxy::relay_cached(
                         proxy::RelayCtx {
                             supervised_reader: true,
@@ -2516,7 +2517,9 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
                         "application/octet-stream",
                         grace_after_probed,
                         superseded,
-                        |_| {},
+                        move |_| {
+                            let _ = &relay;
+                        },
                     )
                     .await;
                     if head {
@@ -3804,26 +3807,29 @@ mod tests {
         state.scan_local_libraries().await.unwrap();
         let files = state.db.local_inventory().await.unwrap();
         assert_eq!(files.len(), 2);
-        // Make only the picture available at rank time. The real MP4 probe
-        // will be the first evidence of the language of either soundtrack.
-        for file in &files {
-            let key = (file.uid.clone(), 0);
-            let mut row = state
-                .db
-                .release_facts(std::slice::from_ref(&key))
-                .await
-                .unwrap()
-                .remove(&key)
-                .unwrap();
-            if file.rel_path.contains("1080p") {
-                row.height = Some(1080);
-                row.width = Some(1920);
+        // Start each choice with only the picture available at rank time.
+        // The real MP4 probe supplies the first evidence of each soundtrack.
+        let picture_only = async || {
+            for file in &files {
+                let key = (file.uid.clone(), 0);
+                let mut row = state
+                    .db
+                    .release_facts(std::slice::from_ref(&key))
+                    .await
+                    .unwrap()
+                    .remove(&key)
+                    .unwrap();
+                if file.rel_path.contains("1080p") {
+                    row.height = Some(1080);
+                    row.width = Some(1920);
+                }
+                row.evidence &= !crate::preflight::EVIDENCE_TRACKS_COMPLETE;
+                row.audio_tracks_json = "[]".into();
+                row.probed_at = chrono::Utc::now();
+                state.db.upsert_release_facts(&row).await.unwrap();
             }
-            row.evidence &= !crate::preflight::EVIDENCE_TRACKS_COMPLETE;
-            row.audio_tracks_json = "[]".into();
-            row.probed_at = chrono::Utc::now();
-            state.db.upsert_release_facts(&row).await.unwrap();
-        }
+        };
+        picture_only().await;
         let profile = StoredProfile {
             profile: Profile::everyone(),
             playback: PlaybackPrefs::default(),
@@ -3883,6 +3889,18 @@ mod tests {
         assert_eq!(state.watch.session_count(), 0);
         assert_eq!(start(Some(first.id)).await.status(), StatusCode::OK);
 
+        // Playback persisted the fixture's actual picture and language.
+        // Restore the synthetic evidence for the independent subtitle choice.
+        let key = (first.info_hash.unwrap(), 0);
+        let rows = state
+            .db
+            .release_facts(std::slice::from_ref(&key))
+            .await
+            .unwrap();
+        assert_eq!(rows[&key].height, Some(720));
+        assert!(rows[&key].audio_tracks_json.contains("eng"));
+        assert!(rows[&key].os_file_hash.is_some());
+        picture_only().await;
         // The higher-ranked print has only forced signs. The next print's
         // French sidecar covers full dialogue, so the queue can use it.
         state

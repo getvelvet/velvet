@@ -23,7 +23,7 @@ use super::{
     LibraryLease, LocalLibraryConfig, fadvise, filename, fs_safe, preflight, probe, valid_id,
 };
 use crate::BrainState;
-use crate::preflight::{ProbeReport, sniff};
+use crate::preflight::{CuesState, ProbeReport, facts_row, sniff};
 use crate::watch::proxy::{self, ByteRange, RelayCtx};
 
 pub(crate) const TICKET_TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -34,6 +34,7 @@ const CHUNK: u64 = 1024 * 1024;
 /// A server-owned origin. Neither host paths nor an HTTP URL supplied by the
 /// client can create one. The root and file revisions travel with a session.
 pub(crate) struct LocalSource {
+    pub(super) relays: tokio::sync::watch::Sender<()>,
     pub cfg: LocalLibraryConfig,
     pub lease: Arc<LibraryLease>,
     pub root: (i64, i64),
@@ -65,16 +66,81 @@ impl LocalSource {
             .unwrap_or(Err(StatusCode::GONE))
     }
 
-    pub async fn probe(self: &Arc<Self>) -> Option<ProbeReport> {
+    /// Range requests and Watch Here can race on the first play. Share the
+    /// in-flight read even when they resolved different LocalSource snapshots.
+    pub async fn probe(self: &Arc<Self>, state: &BrainState) -> Option<ProbeReport> {
+        let flight = {
+            let mut probes = state.local.playback_probes.lock().expect("local probes");
+            probes.retain(|_, cell| cell.strong_count() > 0);
+            let slot = probes
+                .entry((self.file.uid.clone(), self.file.revision))
+                .or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let cell = Arc::new(tokio::sync::OnceCell::new());
+                *slot = Arc::downgrade(&cell);
+                cell
+            })
+        };
+        flight.get_or_init(|| self.probe_once(state)).await.clone()
+    }
+
+    async fn probe_once(self: &Arc<Self>, state: &BrainState) -> Option<ProbeReport> {
+        // Alongside the single inventory walker, allow one deferred probe.
+        // The blocking read keeps its permit even if its caller goes away.
+        let slot = state
+            .local
+            .playback_probe_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .ok()?;
+        let current = state.db.local_file(&self.file.file_id).await.ok()??;
+        if current.revision != self.file.revision || current.uid != self.file.uid {
+            return None;
+        }
+        let mut cues = CuesState::Unknown;
+        if current.os_hash.is_some() {
+            let key = (current.uid.clone(), 0);
+            if let Ok(rows) = state.db.release_facts(std::slice::from_ref(&key)).await
+                && let Some(row) = rows.get(&key)
+                && row.os_file_hash == current.os_hash
+            {
+                cues = CuesState::from_db(row.has_cues);
+            }
+        }
+        let hash = current.os_hash.clone();
         let source = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let file = source.open().ok()?;
-            let report = probe::probe(&file, source.file.revision.size_bytes as u64).ok()??;
-            (fs_safe::stat(&file).ok()?.revision() == source.file.revision).then_some(report)
+        let report = tokio::task::spawn_blocking(move || {
+            crate::process::background_io(|| {
+                let _slot = slot;
+                let file = source.open().ok()?;
+                let report = probe::probe(
+                    source.file.revision.size_bytes as u64,
+                    hash,
+                    cues,
+                    |at, len| {
+                        if source.lease.is_revoked() {
+                            return Err(io::ErrorKind::BrokenPipe.into());
+                        }
+                        probe::read_at(&file, at, len)
+                    },
+                )
+                .ok()??;
+                (fs_safe::stat(&file).ok()?.revision() == source.file.revision).then_some(report)
+            })
         })
         .await
-        .ok()
-        .flatten()
+        .ok()??;
+        if self.lease.is_revoked() {
+            return None;
+        }
+        if current.os_hash.is_none() || cues == CuesState::Unknown {
+            let facts = facts_row(&current.uid, 0, &report);
+            if let Err(error) = state.db.store_local_probe(&self.file, &facts).await {
+                tracing::warn!(%error, "could not persist local playback facts");
+            }
+        }
+        Some(report)
     }
 
     pub async fn read_range(self: &Arc<Self>, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -568,7 +634,14 @@ async fn media(
         Ok(range) => range,
         Err(_) => return proxy::unsatisfiable(Some(source.file.revision.size_bytes as u64)),
     };
-    relay(source, range, method == Method::HEAD, None, |_| {}).await
+    let head = method == Method::HEAD;
+    let response = relay(source.clone(), range, head, None, |_| {}).await;
+    // A direct TV play bypasses Watch Here planning. Keep its first byte
+    // independent of the optional hash and seek index.
+    if !head && response.status().is_success() && source.file.os_hash.is_none() {
+        tokio::spawn(async move { source.probe(&state).await });
+    }
+    response
 }
 
 pub(crate) fn request_range(headers: &HeaderMap) -> Result<ByteRange, proxy::Unsatisfiable> {
@@ -705,6 +778,7 @@ async fn load_sidecar(
 /// Each response owns its file cursor. Only read on demand: a paused body
 /// must check the revision again before it can give Hyper any more bytes.
 struct Reader {
+    _relay: tokio::sync::watch::Receiver<()>,
     file: Arc<File>,
     residency: fadvise::Residency,
     revision: FileRevision,
@@ -835,6 +909,7 @@ pub(crate) async fn relay(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let lease = source.lease.clone();
+    let relay = source.relays.subscribe();
     let opened = tokio::task::spawn_blocking(move || {
         let mut file = source.open()?;
         let signature = probe::read_at(&file, 0, 384).map_err(|_| StatusCode::GONE)?;
@@ -867,6 +942,7 @@ pub(crate) async fn relay(
         let lease_rx = lease.subscribe();
         let file = Arc::new(file);
         let reader = Reader {
+            _relay: relay,
             residency: fadvise::Residency::new(&file, revision, &lease, start, sample),
             file,
             revision,
