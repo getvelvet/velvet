@@ -58,15 +58,22 @@ class MemoryTrimTest {
 
         /** False stands for a release that has to wait for the surface. */
         var releasesAtOnce = true
+        private var waiting: (() -> Unit)? = null
+
+        /** The surface went: the waiting release happens. */
+        fun finishRelease() {
+            waiting?.invoke()
+            waiting = null
+        }
 
         override fun dropStagedArt(keepPriority: Boolean): List<String> {
             stagedDrops += keepPriority
             return emptyList()
         }
 
-        override fun releaseGpu(): Boolean {
+        override fun releaseGpu(onReleased: (() -> Unit)?) {
             gpuReleases++
-            return releasesAtOnce
+            if (releasesAtOnce) onReleased?.invoke() else waiting = onReleased
         }
 
         override fun sendDpad(action: DpadAction) = Unit
@@ -232,7 +239,7 @@ class MemoryTrimTest {
         assertEquals("textures stay for an instant return", 0, engine.gpuReleases)
 
         activity.onTrimMemory(TRIM_MEMORY_BACKGROUND)
-        assertEquals(listOf(true, false), engine.stagedDrops)
+        assertEquals(listOf(true, true, false), engine.stagedDrops)
         assertEquals(1, engine.gpuReleases)
     }
 
@@ -240,19 +247,32 @@ class MemoryTrimTest {
     fun artForTheScreenStaysUntilTheTexturesAreReallyGone() {
         controller.pause().stop()
         val loader = field(activity, "artwork") as ArtworkLoader
-        val waiting = field(loader, "demanded") as Collection<*>
+        val queued = field(loader, "demanded") as Collection<*>
         loader.setPaused(true)
         loader.request(plan("visible").single())
 
         engine.releasesAtOnce = false
         activity.onTrimMemory(TRIM_MEMORY_BACKGROUND)
         assertEquals("priority art stays staged", listOf(true), engine.stagedDrops)
-        assertEquals("and the demand stays queued", 1, waiting.size)
+        assertEquals("and the demand stays queued", 1, queued.size)
+        bufferPool.release(bufferPool.acquire(1024)) // a buffer handed back after the trim
 
-        engine.releasesAtOnce = true
-        activity.onTrimMemory(TRIM_MEMORY_COMPLETE)
+        engine.finishRelease() // no second trim
         assertEquals(listOf(true, false), engine.stagedDrops)
-        assertEquals(0, waiting.size)
+        assertEquals(0, queued.size)
+        assertEquals(0, bufferPool.pooledCount)
+    }
+
+    @Test
+    fun aReleaseThatFinishesAfterTheActivityRestartsLeavesItsArtAlone() {
+        controller.pause().stop()
+        engine.releasesAtOnce = false
+        activity.onTrimMemory(TRIM_MEMORY_BACKGROUND)
+
+        controller.restart().start()
+        engine.finishRelease()
+
+        assertEquals(listOf(true), engine.stagedDrops)
     }
 
     /** A first home answer schedules the post-boot warm-up. */
@@ -496,45 +516,72 @@ class MemoryTrimTest {
     @Test
     fun repeatedReleasesDropTheContextOnce() {
         val (view, bounces) = recordingView()
-        assertFalse(view.releaseGpu())
+        var released = 0
+        view.releaseGpu { released++ }
         assertEquals("never pause a GL thread that was not paused", emptyList<Boolean>(), bounces)
+        assertEquals(0, released)
 
         view.onPause()
-        repeat(3) { assertTrue("gone, and still gone", view.releaseGpu()) }
+        repeat(3) { view.releaseGpu { released++ } }
 
         assertEquals("once, with preserving off", listOf(false), bounces)
+        assertEquals("gone, and still gone", 3, released)
         assertTrue(view.preserveEGLContextOnPause)
     }
 
     @Test
     fun aReleaseWaitsForTheSurfaceToGo() {
         val (view, bounces) = recordingView()
+        var released = 0
         view.onPause()
         view.surfaceCreated(view.holder)
 
-        assertFalse(view.releaseGpu())
-        assertFalse(view.releaseGpu())
+        view.releaseGpu { released++ }
+        view.releaseGpu { released++ }
         assertEquals(emptyList<Boolean>(), bounces)
+        assertEquals(0, released)
 
         view.surfaceDestroyed(view.holder)
         assertEquals(listOf(false), bounces)
-        assertTrue(view.releaseGpu())
+        assertEquals("told once, with no second ask", 1, released)
+
+        view.surfaceCreated(view.holder)
+        view.surfaceDestroyed(view.holder)
+        assertEquals(1, released)
     }
 
     @Test
     fun resumingCancelsADeferredRelease() {
         val (view, bounces) = recordingView()
+        var released = 0
         view.onPause()
         view.surfaceCreated(view.holder)
-        view.releaseGpu()
+        view.releaseGpu { released++ }
 
         view.onResume()
         view.onPause()
         view.surfaceDestroyed(view.holder)
         assertEquals(emptyList<Boolean>(), bounces)
+        assertEquals(0, released)
 
-        view.releaseGpu() // a later trim still releases
+        view.releaseGpu { released++ } // a later trim still releases
         assertEquals(listOf(false), bounces)
+        assertEquals(1, released)
+    }
+
+    @Test
+    fun tearingDownCancelsADeferredRelease() {
+        val (view, bounces) = recordingView()
+        var released = 0
+        view.onPause()
+        view.surfaceCreated(view.holder)
+        view.releaseGpu { released++ }
+
+        view.destroyEngine()
+        view.surfaceDestroyed(view.holder)
+
+        assertEquals(emptyList<Boolean>(), bounces)
+        assertEquals(0, released)
     }
 
     /** The release itself needs a real GPU; this runs the real pause cycle to completion. */

@@ -187,9 +187,10 @@ interface EngineLink {
 
     /**
      * Main thread, only while nothing is on screen. Frees every GPU texture until the next resume.
-     * True once they are gone; false if they stay for now.
+     * [onReleased] runs on the main thread once they are gone: at once, later if the release has
+     * to wait, or never if a resume or teardown gets there first.
      */
-    fun releaseGpu(): Boolean = false
+    fun releaseGpu(onReleased: (() -> Unit)? = null) = Unit
 }
 
 /**
@@ -246,6 +247,7 @@ class VelvetEngineView(
     private var glPaused = false
     private var gpuReleased = false
     private var pendingGpuRelease = false
+    private var pendingOnReleased: (() -> Unit)? = null
 
     @Volatile private var failed = false
     @Volatile private var transparentIdle = false
@@ -439,8 +441,9 @@ class VelvetEngineView(
         resetSurfaceHideState()
         super.surfaceDestroyed(holder)
         if (pendingGpuRelease) {
-            pendingGpuRelease = false
-            releaseGpu()
+            val onReleased = pendingOnReleased
+            cancelPendingGpuRelease()
+            releaseGpu(onReleased)
         }
     }
 
@@ -458,11 +461,16 @@ class VelvetEngineView(
     }
 
     override fun onResume() {
-        pendingGpuRelease = false
+        cancelPendingGpuRelease()
         glPaused = false
         gpuReleased = false
         super.onResume()
         scheduleRender()
+    }
+
+    private fun cancelPendingGpuRelease() {
+        pendingGpuRelease = false
+        pendingOnReleased = null
     }
 
     override fun sendDpad(action: DpadAction) = sendDpad(action, repeat = false)
@@ -709,27 +717,30 @@ class VelvetEngineView(
      * A stopped view can still have its surface (API 25 destroys it later, or keeps it), and a
      * resumed GL thread would draw on it, so the release waits for [surfaceDestroyed].
      */
-    override fun releaseGpu(): Boolean {
-        if (destroyed || !glPaused) return false
-        if (gpuReleased) return true
-        if (surfaceAvailable) {
-            pendingGpuRelease = true
-            return false
+    override fun releaseGpu(onReleased: (() -> Unit)?) {
+        if (destroyed || !glPaused) return
+        if (!gpuReleased) {
+            if (surfaceAvailable) {
+                pendingGpuRelease = true
+                pendingOnReleased = onReleased
+                return
+            }
+            try {
+                preserveEGLContextOnPause = false
+                contextBouncer()
+                gpuReleased = true
+            } finally {
+                preserveEGLContextOnPause = true
+            }
         }
-        try {
-            preserveEGLContextOnPause = false
-            contextBouncer()
-            gpuReleased = true
-        } finally {
-            preserveEGLContextOnPause = true
-        }
-        return true
+        onReleased?.invoke()
     }
 
     /** Releases the engine on its own thread. Call before the view goes away. */
     fun destroyEngine() {
         if (destroyed) return
         destroyed = true
+        cancelPendingGpuRelease()
         main.removeCallbacks(lowRateTick)
         ensureSurfaceVisible()
         val done = CountDownLatch(1)

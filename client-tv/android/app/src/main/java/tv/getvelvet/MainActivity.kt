@@ -853,9 +853,18 @@ class MainActivity :
     private fun trimHiddenArt(release: Boolean) {
         // While the textures survive, including a release still waiting on the surface, art for
         // the screen is kept: the engine would not ask for a dropped tile again for seconds.
-        val texturesGone = release && engine?.releaseGpu() == true
-        artwork.trim(keepDemanded = !texturesGone)
-        engine?.dropStagedArt(keepPriority = !texturesGone)?.forEach { artwork.forget(it) }
+        dropHiddenArt(keepScreenArt = true)
+        if (!release) return
+        engine?.releaseGpu {
+            if (started) return@releaseGpu
+            dropHiddenArt(keepScreenArt = false)
+            artwork.trimBufferPool()
+        }
+    }
+
+    private fun dropHiddenArt(keepScreenArt: Boolean) {
+        artwork.trim(keepDemanded = keepScreenArt)
+        engine?.dropStagedArt(keepPriority = keepScreenArt)?.forEach { artwork.forget(it) }
     }
 
     override fun onDestroy() {
