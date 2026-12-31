@@ -153,23 +153,26 @@ internal class DeferredCuesSeekMap(
     private val initialDurationUs: Long,
     private val firstClusterOffset: Long,
     initialIndex: MkvSeekIndex? = null,
+    private val resumePoint: SeekPoint? = null,
+    private val resumeTargetUs: Long = 0L,
+    private val onSeekWithoutIndex: (() -> Unit)? = null,
 ) : SeekMap {
     @Volatile
     private var resolved: SeekMap? = initialIndex?.toSeekMap(initialDurationUs)
 
-    @Volatile
-    private var resolvedDurationUs: Long = initialIndex?.durationUs?.takeIf { it > 0L && it != C.TIME_UNSET }
-        ?: initialDurationUs
-
     private val latch = CountDownLatch(if (initialIndex != null) 0 else 1)
 
+    @Synchronized
     fun install(index: MkvSeekIndex) {
-        if (index.size > 0) {
-            resolved = index.toSeekMap(initialDurationUs)
-            if (index.durationUs > 0L && index.durationUs != C.TIME_UNSET) {
-                resolvedDurationUs = index.durationUs
-            }
-        }
+        if (latch.count == 0L) return // A late fetch cannot restore an invalidated index.
+        if (index.size > 0) resolved = index.toSeekMap(initialDurationUs)
+        latch.countDown()
+    }
+
+    /** Media3 can retain the published map across a load retry. */
+    @Synchronized
+    fun invalidate() {
+        resolved = null
         latch.countDown()
     }
 
@@ -181,17 +184,25 @@ internal class DeferredCuesSeekMap(
 
     override fun isSeekable(): Boolean = true
 
-    override fun getDurationUs(): Long = resolvedDurationUs
+    override fun getDurationUs(): Long = resolved?.durationUs ?: initialDurationUs
 
     override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
         resolved?.let { return it.getSeekPoints(timeUs) }
+        // Media3 may clamp the launch time or adjust it to PREVIOUS_SYNC.
+        if (resumePoint != null && timeUs in resumePoint.timeUs..resumeTargetUs) {
+            return SeekMap.SeekPoints(resumePoint)
+        }
         if (timeUs <= 0L) {
             return SeekMap.SeekPoints(SeekPoint(0L, firstClusterOffset.coerceAtLeast(0L)))
         }
         // Early scrub before background Cues finish: wait briefly for the real keyframe table so
         // the seek lands on a real Cluster boundary instead of falling back to Cluster 1.
-        runCatching { latch.await(EARLY_SCRUB_WAIT_MS, TimeUnit.MILLISECONDS) }
+        if (latch.count > 0L) {
+            onSeekWithoutIndex?.invoke()
+            runCatching { latch.await(EARLY_SCRUB_WAIT_MS, TimeUnit.MILLISECONDS) }
+        }
         resolved?.let { return it.getSeekPoints(timeUs) }
+        if (resumePoint != null && timeUs >= resumePoint.timeUs) return SeekMap.SeekPoints(resumePoint)
         return SeekMap.SeekPoints(SeekPoint(0L, firstClusterOffset.coerceAtLeast(0L)))
     }
 
@@ -306,6 +317,14 @@ internal object MkvEbmlParser {
         )
     }
 
+    private fun Cursor.readCuesEnd(): Long? {
+        if (readId() != ID_CUES) return null
+        val size = readSize()?.takeIf { it >= 0L } ?: return null
+        return pos + size
+    }
+
+    fun cuesElementLength(prefix: ByteArray): Long? = Cursor(prefix, 0, prefix.size).readCuesEnd()
+
     fun parseCues(
         cuesBytes: ByteArray,
         segmentDataOffset: Long,
@@ -316,14 +335,8 @@ internal object MkvEbmlParser {
     ): MkvSeekIndex? {
         if (cuesBytes.size < 8) return null
         val c = Cursor(cuesBytes, 0, cuesBytes.size)
-        val id = c.readId() ?: return null
-        if (id != ID_CUES) return null
-        val cuesSize = c.readSize() ?: return null
-        val end = if (cuesSize >= 0L) {
-            minOf(cuesBytes.size.toLong(), c.pos.toLong() + cuesSize).toInt()
-        } else {
-            cuesBytes.size
-        }
+        // A valid prefix is not a complete seek index. Never cache it as one.
+        val end = c.readCuesEnd()?.takeIf { it <= cuesBytes.size }?.toInt() ?: return null
 
         val times = LongArrayList(2048)
         val offs = LongArrayList(2048)
@@ -331,12 +344,10 @@ internal object MkvEbmlParser {
 
         val inner = Cursor(cuesBytes, c.pos, end)
         while (inner.remaining() > 0) {
-            val pid = inner.readId() ?: break
-            val psize = inner.readSize() ?: break
-            if (psize < 0L) break
-            val pEnd = (inner.pos.toLong() + psize)
-            if (pEnd > end.toLong()) break // truncated final CuePoint in window; keep parsed prefix
-            val pEndInt = pEnd.toInt()
+            val pid = inner.readId() ?: return null
+            val psize = inner.readSize() ?: return null
+            if (psize < 0L || psize > inner.remaining()) return null
+            val pEndInt = inner.pos + psize.toInt()
             if (pid == ID_CUE_POINT) {
                 parseCuePoint(
                     bytes = cuesBytes,

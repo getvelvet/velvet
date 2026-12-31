@@ -5283,6 +5283,7 @@ class MainActivity :
                 streamRoute = StreamPayloads.streamRoute(playResponse),
             ).apply {
                 this.protectedSkipOffsetSecs = protectedSkipOffsetSecs
+                mkvResume = StreamPayloads.mkvResume(playResponse)
                 supplierHeaders = headers
             }
             if (startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip, pick = candidate.takeIf { manual })) {
@@ -7086,6 +7087,7 @@ class MainActivity :
                 lease = lease,
                 streamRoute = StreamPayloads.streamRoute(response),
             ).apply {
+                mkvResume = StreamPayloads.mkvResume(response)
                 protectedSkipOffsetSecs = previous.session.protectedSkipOffsetSecs
                 supplierHeaders = response?.let { CreditsPin.headers(it, url) }
                     ?: previous.session.supplierHeaders?.takeIf { url == previous.session.url }
@@ -7526,6 +7528,7 @@ class MainActivity :
                         streamRoute = StreamPayloads.streamRoute(playResponse),
                     ).apply {
                         viewer = brain.viewer
+                        mkvResume = StreamPayloads.mkvResume(playResponse)
                         protectedSkipOffsetSecs = hold.session.protectedSkipOffsetSecs
                         supplierHeaders = headers
                     }

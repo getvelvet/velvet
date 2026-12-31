@@ -2765,6 +2765,8 @@ struct StreamPlayRequest {
     /// directly instead of wasting WAN bandwidth on Cluster 1.
     #[serde(default)]
     start_secs: Option<f64>,
+    /// Opt into a server-resolved MKV seek point. Older TVs send only start_secs.
+    start_position_ms: Option<i64>,
     /// Optional bytes already cached on the client (e.g., disk capsule covering `0..512 KiB`)
     /// so LAN ignition starts streaming immediately at the first missing byte.
     #[serde(default)]
@@ -2786,6 +2788,51 @@ struct StreamPlayRequest {
     /// replace an earlier one from the same play that never reported.
     #[serde(default)]
     switch_seq: Option<u64>,
+}
+
+impl StreamPlayRequest {
+    fn mkv_resume_target(&self, filename: Option<&str>) -> Option<i64> {
+        let (_, ext) = filename?.rsplit_once('.')?;
+        self.start_position_ms.filter(|&ms| {
+            ms > 0 && self.resume_byte_offset.is_none() && ext.eq_ignore_ascii_case("mkv")
+        })
+    }
+
+    fn ignition_hint(&self) -> crate::lan_ignition::IgnitionHint {
+        crate::lan_ignition::IgnitionHint {
+            start_secs: self
+                .start_position_ms
+                .map(|ms| ms as f64 / 1000.0)
+                .or(self.start_secs),
+            skip_head_bytes: self.skip_head_bytes,
+            resume_byte_offset: self.resume_byte_offset,
+        }
+    }
+}
+
+/// Only a server-resolved URL may consult the Watch Here probe cache. A miss never
+/// triggers a remote probe. LAN ignition and the TV must request the same Cluster.
+fn apply_cached_resume(
+    state: &BrainState,
+    url: &str,
+    size: Option<u64>,
+    target_ms: Option<i64>,
+    body: &mut serde_json::Value,
+    hint: &mut crate::lan_ignition::IgnitionHint,
+) {
+    if let (Some(target), Some(size)) = (target_ms, size)
+        && let Some((probe, _)) = state.watch.probed_by_content(url, Some(size))
+        && probe.facts.verified
+        && probe.facts.container == crate::preflight::model::Container::Mkv
+        && probe.facts.size_bytes == Some(size)
+        && let Some(point) = probe
+            .cue_index
+            .as_ref()
+            .and_then(|idx| idx.resume_point(target, size))
+    {
+        body["mkv_resume"] = json!(point);
+        hint.resume_byte_offset = Some(point.cluster_offset);
+    }
 }
 
 /// Media kind implied by a media id (`movie:`, `anime:`, `al:`, `work:`, `series:`/`tv:`).
@@ -3805,9 +3852,19 @@ async fn play_stream_inner(
                 .preflight
                 .register_attempt_for(&local.file.uid, 0, &model, owner.as_deref())
         });
+        let mut body = json!({ "direct_url": url, "filename": name, "size_bytes": size, "headers": [],
+                               "playback_id": attempt });
+        if let Some(target) = request.mkv_resume_target(Some(name))
+            && let Ok(Some(point)) = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                local.resume_point(&state, target),
+            )
+            .await
+        {
+            body["mkv_resume"] = json!(point);
+        }
         return Ok(PlayOutcome {
-            body: json!({ "direct_url": url, "filename": name, "size_bytes": size, "headers": [],
-                          "playback_id": attempt }),
+            body,
             source: Some(local_resolved_source(local)),
             addon_lease: None,
         });
@@ -3851,14 +3908,16 @@ async fn play_stream_inner(
             state.preflight.note_adapter_attempt(&id, &adapter_src);
             id
         });
+        let mut body = json!({ "direct_url": url, "filename": name, "size_bytes": size, "headers": [],
+                               "playback_id": attempt });
+        if let Some(target) = request.mkv_resume_target(Some(&name))
+            && let Some(index) = state.adapters.byte_truth.cached_cues(&adapter_src)
+            && let Some(point) = index.resume_point(target, size)
+        {
+            body["mkv_resume"] = json!(point);
+        }
         return Ok(PlayOutcome {
-            body: json!({
-                "direct_url": url,
-                "filename": name,
-                "size_bytes": size,
-                "headers": [],
-                "playback_id": attempt,
-            }),
+            body,
             source: Some(adapter_resolved_source(&state, adapter_src)),
             addon_lease: None,
         });
@@ -3949,6 +4008,15 @@ async fn play_stream_inner(
             "size_bytes": playback.size_bytes,
             "headers": [],
         });
+        let mut hint = request.ignition_hint();
+        apply_cached_resume(
+            &state,
+            &direct_url,
+            playback.size_bytes,
+            request.mkv_resume_target(playback.filename.as_deref()),
+            &mut body,
+            &mut hint,
+        );
         if state.lan_ignition.eligible(lan, unforwarded_loopback)
             // A ticket can redirect to a CDN without naming a verified
             // debrid account. Never infer a provider from the TV's label.
@@ -3958,11 +4026,7 @@ async fn play_stream_inner(
                 playback.filename.as_deref(),
                 playback.size_bytes,
                 state.preflight.prober().allows_private(),
-                crate::lan_ignition::IgnitionHint {
-                    start_secs: request.start_secs,
-                    skip_head_bytes: request.skip_head_bytes,
-                    resume_byte_offset: request.resume_byte_offset,
-                },
+                hint,
             )
         {
             body["lan_stream_url"] =
@@ -4271,6 +4335,8 @@ async fn finish_debrid_play(
     } else {
         file_idx
     };
+    let mut ignition_hint = request.ignition_hint();
+    let resume_target = request.mkv_resume_target(playback.filename.as_deref());
     let candidate = request.candidate;
     let (file_key, playback_id, binding) = after_debrid_play(
         &state,
@@ -4387,11 +4453,14 @@ async fn finish_debrid_play(
             }
             let unforwarded_loopback =
                 !forwarded(&headers) && peer.is_some_and(|ip| ip.is_loopback());
-            let ignition_hint = crate::lan_ignition::IgnitionHint {
-                start_secs: request.start_secs,
-                skip_head_bytes: request.skip_head_bytes,
-                resume_byte_offset: request.resume_byte_offset,
-            };
+            apply_cached_resume(
+                &state,
+                &direct_url,
+                playback.size_bytes,
+                resume_target,
+                &mut body,
+                &mut ignition_hint,
+            );
             let ignition_options = crate::lan_ignition::IgnitionOptions {
                 hint: ignition_hint,
                 provider: Some(resolved_provider),

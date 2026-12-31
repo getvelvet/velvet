@@ -7174,6 +7174,13 @@ components:
           type: [number, "null"]
           format: double
           description: "Resume position, so the Brain can prefetch from there."
+        start_position_ms:
+          type: [integer, "null"]
+          format: int64
+          minimum: 0
+          description: >-
+            Resume time in milliseconds. A positive value requests an MKV seek point unless
+            resume_byte_offset is already known. Takes precedence over start_secs for prefetch.
         skip_head_bytes:
           type: [integer, "null"]
           format: uint64
@@ -7209,6 +7216,16 @@ components:
       properties:
         direct_url: {type: string, description: Playable URL. A secret.}
         lan_stream_url: {type: string, description: LAN-accelerated URL. Prefer it when present.}
+        mkv_resume:
+          type: object
+          description: >-
+            Optional video keyframe at or before start_position_ms for this play only.
+            Available from local or cached remote Matroska cues. Read the original header
+            before seeking. Ignore the hint if the range or size does not match.
+          required: [time_ms, cluster_offset]
+          properties:
+            time_ms: {type: integer, format: int64, minimum: 0, description: Video keyframe timestamp in milliseconds.}
+            cluster_offset: {type: integer, format: uint64, minimum: 1, description: Absolute byte offset of its Cluster.}
         filename: {type: [string, "null"]}
         size_bytes: {type: [integer, "null"], minimum: 0}
         headers:

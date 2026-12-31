@@ -24,8 +24,9 @@ use super::{
 };
 use crate::BrainState;
 use crate::preflight::{
-    CuesState, EVIDENCE_LOCAL_EXTENDED, EVIDENCE_TRACKS_COMPLETE, ProbeReport, cues::CueIndex,
-    facts_row, sniff,
+    CuesState, EVIDENCE_LOCAL_EXTENDED, EVIDENCE_TRACKS_COMPLETE, ProbeReport,
+    cues::{CueIndex, ResumePoint},
+    facts_row, mkv, sniff,
 };
 use crate::watch::proxy::{self, ByteRange, RelayCtx};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit};
@@ -111,7 +112,11 @@ impl LocalSource {
         {
             flight
                 .cues
-                .get_or_init(|| async { self.read_cue_index().await.map(Arc::new) })
+                .get_or_init(|| async {
+                    self.read_cue_index(None)
+                        .await
+                        .map(|(index, _)| Arc::new(index))
+                })
                 .await
                 .clone()
         } else {
@@ -273,8 +278,39 @@ impl LocalSource {
         .flatten()
     }
 
-    /// Read a local MKV's `Cues` index (bounded by the same caps as remote preflight).
-    async fn read_cue_index(self: &Arc<Self>) -> Option<CueIndex> {
+    /// Share only the revision's Cues with Watch Here. A resume must not
+    /// wait for the background probe slot or trigger a full facts/hash probe.
+    pub(crate) async fn resume_point(
+        self: &Arc<Self>,
+        state: &BrainState,
+        target_ms: i64,
+    ) -> Option<ResumePoint> {
+        let flight = self.flight(state);
+        let mut checked = None;
+        let index = flight
+            .cues
+            .get_or_init(|| async {
+                // The first reader can validate its Cluster on the same descriptor.
+                let (index, point) = self.read_cue_index(Some(target_ms)).await?;
+                checked = Some(point);
+                Some(Arc::new(index))
+            })
+            .await
+            .as_ref()?;
+        if let Some(point) = checked {
+            return point;
+        }
+        // A concurrent reader may have requested a different keyframe.
+        let point = index.resume_point(target_ms, self.file.revision.size_bytes as u64)?;
+        let id = self.read_range(point.cluster_offset, 4).await.ok()?;
+        (!self.lease.is_revoked() && id == mkv::ID_CLUSTER.to_be_bytes()).then_some(point)
+    }
+
+    /// Read a local MKV's Cues under the same caps as remote preflight.
+    async fn read_cue_index(
+        self: &Arc<Self>,
+        target_ms: Option<i64>,
+    ) -> Option<(CueIndex, Option<ResumePoint>)> {
         let source = self.clone();
         tokio::task::spawn_blocking(move || {
             let file = source.open().ok()?;
@@ -290,9 +326,14 @@ impl LocalSource {
             for _ in 0..16 {
                 let needs = match crate::preflight::cues::read_cues(&sparse) {
                     crate::preflight::cues::CueStep::Done(index) => {
-                        return (fs_safe::stat(&file).map(|s| s.revision()).ok()
-                            == Some(source.file.revision))
-                        .then_some(index);
+                        let point = target_ms.and_then(|ms| {
+                            let point = index.resume_point(ms, total)?;
+                            let id = probe::read_at(&file, point.cluster_offset, 4).ok()?;
+                            (id == mkv::ID_CLUSTER.to_be_bytes()).then_some(point)
+                        });
+                        return (!source.lease.is_revoked()
+                            && fs_safe::stat(&file).ok()?.revision() == source.file.revision)
+                            .then_some((index, point));
                     }
                     crate::preflight::cues::CueStep::Fail(_) => return None,
                     crate::preflight::cues::CueStep::Need { offset, len } => vec![(offset, len)],
@@ -1082,6 +1123,49 @@ pub(crate) async fn relay(
         *response.status_mut() = StatusCode::PARTIAL_CONTENT;
     }
     response
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn mkv_resume_shares_watch_cues_without_starting_a_facts_probe() {
+    use super::tests::{config, state};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    std::fs::create_dir(&cfg.path).unwrap();
+    std::fs::write(cfg.path.join(".mounted"), "").unwrap();
+    let path = cfg.path.join("Film.mkv");
+    let (bytes, second) = mkv::cues::resume_fixture();
+    std::fs::write(&path, bytes).unwrap();
+    let brain = state(&dir, cfg, false).await;
+    let file = brain.db.local_inventory().await.unwrap().pop().unwrap();
+    let source = brain
+        .local_source(None, Some(&file.uid))
+        .await
+        .unwrap()
+        .unwrap();
+    let flight = source.flight(&brain);
+    let _slot = brain.local.playback_probe_slot.acquire().await.unwrap();
+    let point = tokio::time::timeout(Duration::from_secs(5), source.resume_point(&brain, 65_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(point.cluster_offset, second as u64);
+    assert!(!flight.attempt.initialized());
+    assert!(!flight.background.initialized());
+
+    let shared = flight.cues.get().unwrap().as_ref().unwrap();
+    let other = brain
+        .local_source(None, Some(&file.uid))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, watch) = other.probe_for_watch(&brain).await.unwrap();
+    assert!(Arc::ptr_eq(shared, &watch.unwrap()));
+    let earlier = other.resume_point(&brain, 1_000).await.unwrap();
+    assert!(earlier.cluster_offset < point.cluster_offset);
+    std::fs::write(&path, b"changed revision").unwrap();
+    assert!(other.resume_point(&brain, 65_000).await.is_none());
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

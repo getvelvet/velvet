@@ -146,6 +146,22 @@ class ProtocolTest {
     }
 
     @Test
+    fun mkvResumeOptInKeepsLegacySecondsAndExactByteOffsets() {
+        fun request(start: Double, offset: Long? = null) = StreamPayloads.playRequest(
+            JSONObject(), PlayContext.of("movie:42", null, null, null), "tv", start, resumeByteOffset = offset,
+        )
+        assertEquals(12_345L, request(12.345).getLong("start_position_ms"))
+        assertEquals(12.345, request(12.345).getDouble("start_secs"), 0.0)
+        assertFalse(request(0.0).has("start_position_ms"))
+        assertFalse(request(12.345, 42).has("start_position_ms"))
+        assertNull(StreamPayloads.mkvResume(JSONObject()))
+        val reply = JSONObject("""{"size_bytes":90000000000,"mkv_resume":{"time_ms":12000,"cluster_offset":50000000001}}""")
+        assertEquals(StreamPayloads.MkvResume(12000, 50000000001, 90000000000), StreamPayloads.mkvResume(reply))
+        reply.getJSONObject("mkv_resume").put("cluster_offset", 1.5)
+        assertNull(StreamPayloads.mkvResume(reply))
+    }
+
+    @Test
     fun playableUrlNeverAcceptsNonHttpSchemes() {
         assertEquals("https://cdn/x", StreamPayloads.playableUrl(JSONObject("""{"url":null,"direct_url":"https://cdn/x"}""")))
         assertNull(StreamPayloads.playableUrl(JSONObject("""{"url":"file:///data/data/x"}""")))

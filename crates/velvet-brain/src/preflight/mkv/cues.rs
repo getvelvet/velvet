@@ -107,6 +107,12 @@ pub struct CueIndex {
     pub timestamp_scale_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct ResumePoint {
+    pub time_ms: i64,
+    pub cluster_offset: u64,
+}
+
 impl CueIndex {
     /// Absolute file byte offset of the Matroska Cluster containing `secs` (or the nearest
     /// cued video keyframe at or before `secs`).
@@ -115,6 +121,10 @@ impl CueIndex {
             return None;
         }
         let target_ms = (secs * 1000.0).round() as i64;
+        self.keyframe_at(target_ms).map(|(_, offset)| offset)
+    }
+
+    fn keyframe_at(&self, target_ms: i64) -> Option<(i64, u64)> {
         let idx = match self
             .keyframe_positions
             .binary_search_by_key(&target_ms, |(ms, _)| *ms)
@@ -123,7 +133,20 @@ impl CueIndex {
             Err(0) => 0,
             Err(i) => i - 1,
         };
-        self.keyframe_positions.get(idx).map(|&(_, pos)| pos)
+        self.keyframe_positions.get(idx).copied()
+    }
+
+    /// A seek point for this file only. Never clamp a corrupt byte address into the file.
+    pub(crate) fn resume_point(&self, target_ms: i64, size: u64) -> Option<ResumePoint> {
+        let (time_ms, cluster_offset) = self.keyframe_at(target_ms)?;
+        (target_ms > 0
+            && (0..=target_ms).contains(&time_ms)
+            && cluster_offset > self.seg_data
+            && cluster_offset.checked_add(5)? <= size)
+            .then_some(ResumePoint {
+                time_ms,
+                cluster_offset,
+            })
     }
 }
 
@@ -454,7 +477,7 @@ fn to_ms(ticks: u64, scale_ns: u64) -> Option<i64> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::indexed_fixture;
+pub(crate) use tests::{indexed_fixture, resume_fixture};
 
 #[cfg(test)]
 mod tests {
@@ -594,6 +617,77 @@ mod tests {
 
     pub(crate) fn indexed_fixture() -> Vec<u8> {
         remux(1_000_000, &standard_points(), 1 << 20).bytes
+    }
+
+    // Two actual Cluster boundaries, with Cues after the video and outside the head window.
+    pub(crate) fn resume_fixture() -> (Vec<u8>, usize) {
+        let info = el(ID_INFO, &uint_el(ID_TIMESTAMP_SCALE, 1_000_000));
+        let tracks = el(ID_TRACKS, &track(1, 1, "V_VP9", "und", &[]));
+        let seek = |at| el(0x114D_9B74, &seek(ID_CUES, at));
+        let first = seek(0).len() + info.len() + tracks.len();
+        let cluster = el(super::super::ID_CLUSTER, &vec![0; 1 << 20]);
+        let second = first + cluster.len();
+        let cues_at = second + cluster.len();
+        let point = |time, offset: usize| {
+            el(
+                ID_CUE_POINT,
+                &[
+                    uint_el(ID_CUE_TIME, time),
+                    el(
+                        ID_CUE_TRACK_POSITIONS,
+                        &[
+                            uint_el(ID_CUE_TRACK, 1),
+                            uint_el(ID_CUE_CLUSTER_POSITION, offset as u64),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            )
+        };
+        let cues = el(ID_CUES, &[point(0, first), point(64_000, second)].concat());
+        let seg = el(
+            0x1853_8067,
+            &[
+                seek(cues_at as u64),
+                info,
+                tracks,
+                cluster.clone(),
+                cluster,
+                cues,
+            ]
+            .concat(),
+        );
+        let head = ebml_header();
+        let offset = head.len() + 12 + second;
+        ([head, seg].concat(), offset)
+    }
+
+    #[test]
+    fn mkv_resume_floors_by_video_time_and_rejects_invalid_addresses() {
+        let mut index = CueIndex {
+            seg_data: 40,
+            keyframe_positions: vec![(0, 300), (1_005, 900), (4_000, 1_400)],
+            ..Default::default()
+        };
+        for ms in [0, 1, 1_004, 1_005, 1_006, 3_999, 4_000, i64::MAX] {
+            let expected = index
+                .keyframe_positions
+                .iter()
+                .rev()
+                .find(|(t, _)| ms > 0 && *t <= ms)
+                .copied();
+            assert_eq!(
+                index
+                    .resume_point(ms, 2000)
+                    .map(|p| (p.time_ms, p.cluster_offset)),
+                expected
+            );
+        }
+        for invalid in [0, 40, 1996, 2000, u64::MAX] {
+            index.keyframe_positions[1].1 = invalid;
+            assert!(index.resume_point(1005, 2000).is_none());
+        }
     }
 
     fn standard_points() -> Vec<Vec<u8>> {

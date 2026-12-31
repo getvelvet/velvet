@@ -1219,12 +1219,23 @@ that takes a lease. If the Brain had to supply the ID, it checks them after it r
     debrid_id?: string | null, debrid_provider?: string | null, info_hash?: string | null,
     file_idx?: number | null, season?: number | null, episode?: number | null, unit?: number | null,
     direct_url?: string | null, candidate?: StreamCandidate | null, device_id?: string | null,
-    start_secs?: number | null, skip_head_bytes?: number | null, resume_byte_offset?: number | null,
+    start_secs?: number | null, start_position_ms?: number | null, skip_head_bytes?: number | null,
+    resume_byte_offset?: number | null,
     expected_playback_id?: string | null, strict_expected_playback_id?: boolean, switch_seq?: number | null
   }
   ```
 
 - **Returns:** `200` `StreamPlayResponse`.
+
+  To resume an MKV without a cached seek index, send a positive `start_position_ms`. Also send
+  `start_secs` for older Brains. If you already know the Cluster, send `resume_byte_offset` instead.
+
+  For local files and remote files with cached cues, the Brain can return
+  `mkv_resume: { time_ms, cluster_offset }`. This is the last cued video keyframe at or before
+  the requested time, even if the request falls past the end. The offset counts bytes from the
+  start of this file. Read the header at byte zero and seek to that Cluster for this play only.
+  Use normal seeking if the hint is absent or the range or file size disagrees.
+
 - **Errors:**
   - `400` No playable reference, or `episode` and `unit` disagree.
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title.

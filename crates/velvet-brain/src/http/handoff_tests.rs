@@ -57,6 +57,76 @@ async fn server_with(secrets: SecretConfig) -> (String, Arc<BrainState>, PathBuf
     (format!("http://{addr}"), state, dir)
 }
 
+#[tokio::test]
+async fn mkv_resume_reuses_only_the_resolved_remote_files_cached_cues() {
+    use crate::preflight::{
+        cues,
+        model::{Container, ContainerFacts, SparseBytes},
+    };
+    use crate::watch::{ProbedSource, lanes::SourceFacts};
+
+    let (base, state, dir) = server().await;
+    let url = "https://cdn.invalid/movie.mkv";
+    let hash = "ab".repeat(20);
+    let (file, offset) = cues::resume_fixture();
+    let size = file.len() as u64;
+    let mut bytes = SparseBytes::new(Some(size));
+    bytes.insert(0, file);
+    let cues::CueStep::Done(index) = cues::read_cues(&bytes) else {
+        panic!("fixture lacks cues")
+    };
+    let facts = ContainerFacts {
+        container: Container::Mkv,
+        size_bytes: Some(size),
+        ..Default::default()
+    };
+    let probe = Arc::new(ProbedSource {
+        facts: SourceFacts::from_container(&facts, None),
+        keyframes_ms: None,
+        cue_index: Some(Arc::new(index)),
+    });
+    let client = reqwest::Client::new();
+    for (cached_size, expected) in [(size + 1, false), (size, true)] {
+        state
+            .watch
+            .remember_probed_content(url, Some(cached_size), probe.clone(), None);
+        state.preflight.memo.publish(
+            (
+                Some("fixture".into()),
+                hash.clone(),
+                velvet_plugins::FileSelector::Best(None),
+                true,
+                state.plugins.provider_generation(),
+            ),
+            velvet_plugins::ResolvedPlayback::direct(
+                url.into(),
+                vec![],
+                Some("movie.mkv".into()),
+                Some(size),
+                None,
+                None,
+                false,
+            ),
+        );
+        let (status, reply) = post(
+            &client,
+            format!("{base}/api/v1/streams/play"),
+            json!({"debrid_id":"fixture","info_hash":hash,"start_position_ms":75000}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        if expected {
+            assert_eq!(
+                reply["mkv_resume"],
+                json!({"time_ms":64000, "cluster_offset":offset})
+            );
+        } else {
+            assert!(reply.get("mkv_resume").is_none());
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 256 KiB of known bytes behind a ranged server (the "CDN").
 async fn cdn() -> (String, Vec<u8>) {
     let bytes: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 251) as u8).collect();
