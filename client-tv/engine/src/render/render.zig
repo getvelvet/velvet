@@ -244,11 +244,9 @@ pub const GlesRenderer = struct {
     current_elapsed_secs: f32 = 0.0,
     frame_index: u64 = 0,
 
-    // Retained-replay contract for the last `render()` (Velvet-side shim for Kiln `v1.0.0-rc.1`,
-    // mirroring upstream `0xBreadguy/kiln#48`): rc.1 `replay()` always clears opaque, and its
-    // `retainedFrameValid()` ignores textures sampled by Velvet `CustomPass.draw` (cards, logos).
-    has_retained_frame: bool = false,
-    retained_transparent_clear: bool = false,
+    // Texture revision after the last `render()`. Kiln's `retainedFrameValid()` tracks textures only
+    // for built-in images and `CustomPass.draw`; the `GpuViewport` backdrop and the `AppCustomDraw`
+    // glass panels sample art too, so Velvet compares the revision for every frame.
     retained_tex_revision: u32 = 0,
 
     // Revision-keyed endpoint blur cache and one ping-pong scratch surface.
@@ -567,31 +565,26 @@ pub const GlesRenderer = struct {
         self.draws = self.kiln.draws;
         self.text_draws = self.kiln.text_draws;
         // Snapshot after the walk: placeholder uploads made while emitting belong to this frame.
-        self.has_retained_frame = true;
-        self.retained_transparent_clear = transparent_clear;
         self.retained_tex_revision = self.textures.revisionCounter();
     }
 
-    /// True only when `replayStable()` would reproduce the last `render()` exactly: a frame was
-    /// built, Kiln reports it valid (no dynamic content, no stale built-in images), and no texture
-    /// was uploaded, replaced, or evicted since (Velvet card/logo passes sample GL names directly).
+    /// True only when `replayStable()` would reproduce the last `render()` exactly: Kiln reports the
+    /// frame valid (built, no dynamic content, no stale images or passes), and no texture was
+    /// uploaded, replaced, or evicted since (the backdrop and glass panels sample GL names directly).
     pub fn canReplayRetained(self: *const GlesRenderer) bool {
-        return self.has_retained_frame and self.kiln.retainedFrameValid() and
-            self.textures.revisionCounter() == self.retained_tex_revision;
+        return self.kiln.retainedFrameValid() and self.textures.revisionCounter() == self.retained_tex_revision;
     }
 
-    /// Replays retained GPU geometry and paint list with zero layout or VBO re-upload.
+    /// Replays retained GPU geometry and paint list with zero layout or VBO re-upload. Kiln repeats
+    /// the last `render()`'s `transparent_clear`, so overlays never paint over the video.
     /// Callers gate on `canReplayRetained()`.
     pub fn replayStable(self: *GlesRenderer, elapsed_secs: f32) void {
-        std.debug.assert(self.has_retained_frame);
         const halo = self.animated_halo;
         self.current_elapsed_secs = elapsed_secs;
         self.textures.setClock(elapsed_secs);
         self.card_draw_cursor = 0;
         self.logo_draw_cursor = 0;
-        // Kiln rc.1 `replay()` drops `transparent_clear` (kiln#38, fixed upstream in #48): a
-        // transparent overlay must replay with a zero clear colour or it paints over the video.
-        self.kiln.replayStable(if (self.retained_transparent_clear) .{ 0, 0, 0, 0 } else OBSIDIAN_CLEAR);
+        self.kiln.replayStable(OBSIDIAN_CLEAR);
         std.debug.assert(self.card_draw_cursor == self.card_tex_entries.items.len);
         std.debug.assert(self.logo_draw_cursor == self.logo_draws.items.len);
         self.animated_halo = halo;
@@ -1585,22 +1578,14 @@ fn bindInstanceBuffer(comptime Instance: type, vbo: gl.GLuint, offset: usize, se
 }
 
 /// `glInvalidateFramebuffer` (GLES 3.0 core) lets Mali/PowerVR tilers skip reloading the stale blur
-/// tile from DRAM before each pass. Prefer Kiln's binding; when it lacks the symbol (Kiln
-/// `v1.0.0-rc.1` replaces `@cImport` with hand-written bindings) bind the GLES 3.0 entry point
-/// directly on Android/Linux (`libGLESv3` and `libGLESv2` both export it), so the discard can never
-/// silently drop out. Other targets never link this renderer; `null` keeps them compiling.
-const invalidateFramebuffer = if (@hasDecl(gl, "glInvalidateFramebuffer"))
-    gl.glInvalidateFramebuffer
-else if (builtin.os.tag == .linux)
-    @extern(*const fn (target: c_uint, num_attachments: c_int, attachments: [*]const c_uint) callconv(.c) void, .{ .name = "glInvalidateFramebuffer" })
-else
-    null;
-
+/// tile from DRAM before each pass. Kiln binds it on every GLES target; only macOS desktop GL, which
+/// never links this renderer, lacks it. Referencing it unconditionally on Linux/Android makes a
+/// missing binding a compile error instead of a silently dropped discard.
 fn bindBlurTarget(fbo: gl.GLuint) void {
     gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
-    if (@TypeOf(invalidateFramebuffer) != @TypeOf(null)) {
+    if (comptime builtin.os.tag != .macos) {
         const attachments = [1]gl.GLenum{gl.GL_COLOR_ATTACHMENT0};
-        invalidateFramebuffer(gl.GL_FRAMEBUFFER, attachments.len, &attachments);
+        gl.glInvalidateFramebuffer(gl.GL_FRAMEBUFFER, attachments.len, &attachments);
     }
 }
 
