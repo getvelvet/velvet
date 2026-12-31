@@ -45,6 +45,7 @@ import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -1147,7 +1148,9 @@ class VelvetPlaybackController(
 
     /** Called just before an actual window mode change, including restoring the UI mode. */
     fun onDisplayModeSwitchRequested() {
-        if (isMeantToPlay) ignoreNoisyUntilMs = SystemClock.elapsedRealtime() + 5_000L
+        // Playing or not: the next item may select its tracks while HDMI is still coming back.
+        player?.let { audioSinkWrapper?.holdRoute(Handler(it.playbackLooper)) }
+        if (isMeantToPlay) ignoreNoisyUntilMs = SystemClock.elapsedRealtime() + RouteHoldingOutputProvider.HOLD_MS
         if (mode == Mode.MEDIA && !isHoldingMediaForFallback) notifyDropDiscontinuity()
     }
 
@@ -2635,7 +2638,12 @@ class VelvetPlaybackController(
         companionSelector = selector
         // Language outranks codec in Media3, so an optical-friendly dub can never win over
         // the viewer's language.
-        selector.setParameters(applyPreferenceParams(selector.buildUponParameters()).build())
+        selector.setParameters(
+            applyPreferenceParams(
+                // [RouteHoldingOutputProvider] reports a change only when reselecting would help.
+                selector.buildUponParameters().setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true),
+            ).build(),
+        )
 
         // TV boxes have little RAM (and AFTDCT31 is 32-bit / 1.7 GB): cap buffer at 40 MiB there.
         val maxBufferBytes = resolveMaxBufferBytes()
@@ -2741,12 +2749,18 @@ class VelvetPlaybackController(
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink {
+                val route = RouteHoldingOutputProvider(
+                    AudioTrackAudioOutputProvider.Builder(context)
+                        .setAudioTrackBufferSizeProvider(VelvetAudioTrackBufferSizes)
+                        .build(),
+                )
                 val baseSink = DefaultAudioSink.Builder(context)
+                    .setAudioOutputProvider(route)
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
                     .setAudioProcessors(arrayOf(levelingProcessor))
                     .build()
-                return PcmPreferringAudioSink(context, baseSink).also {
+                return PcmPreferringAudioSink(context, baseSink, route).also {
                     playerAudioSink = it
                     audioSinkWrapper = it
                     syncAudioPipelineState()
