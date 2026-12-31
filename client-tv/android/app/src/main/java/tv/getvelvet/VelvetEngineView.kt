@@ -178,6 +178,9 @@ interface EngineLink {
 
     /** Thread-safe. Returns the keys of pending uploads dropped to make room. */
     fun uploadTexture(key: String, art: DecodedArt, priority: Boolean): List<String>
+
+    /** Thread-safe. Drops decoded art still waiting for upload; GPU textures are not touched. */
+    fun dropStagedArt() = Unit
 }
 
 /**
@@ -664,6 +667,10 @@ class VelvetEngineView(
             scheduleRender()
         }
         return dropped
+    }
+
+    override fun dropStagedArt() {
+        textures.clear()
     }
 
     /** Releases the engine on its own thread. Call before the view goes away. */

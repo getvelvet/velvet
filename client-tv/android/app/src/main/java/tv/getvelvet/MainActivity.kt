@@ -430,6 +430,7 @@ class MainActivity :
     private var playClickAtMs = 0L
     private var brainPlayReplyAtMs = 0L
     private var postBootWarmScheduled = false
+    private var postBootWarmDone = false
     private var engineGlReady = false
     private var pendingInitialArtPlan: List<ArtRequest>? = null
     private var playbackOutcomeReported = false
@@ -768,6 +769,8 @@ class MainActivity :
         artwork.clearTransientFailures()
         engineView?.onResume()
         hideSystemBars()
+        // onStop frees the player, so a return earns the same warm start as boot.
+        if (postBootWarmDone) prewarmPlayerWhenIdle()
         deferredRevert?.let {
             deferredRevert = null
             it()
@@ -809,6 +812,38 @@ class MainActivity :
         resetHistoryInFlight()
         interruptPendingDiscovery()
         super.onStop()
+    }
+
+    /**
+     * Gives memory back in tiers ([MemoryTrim]) so Android has less reason to kill Velvet on a
+     * 2 GB box. `onStop` already frees the player and `GLSurfaceView.onPause` the textures; this
+     * covers what outlives them, and pressure that arrives while Velvet is on screen.
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val trim = MemoryTrim.of(level)
+        if (trim == MemoryTrim.NONE) return
+        trimStagingCaches()
+        if (trim == MemoryTrim.RELEASE) playback.releaseIdlePlayer()
+    }
+
+    private fun trimStagingCaches() {
+        if (!started) {
+            // Nothing is on screen, and the engine asks again for what it draws on return.
+            artwork.cancelPending()
+            engine?.dropStagedArt()
+        }
+        artwork.trimBufferPool()
+        responses.clear()
+        recentFocusPrefetchAtMs.clear()
+        // An open title keeps its stream sockets for the next seek.
+        brain.evictIdleConnections(
+            if (playback.mode == VelvetPlaybackController.Mode.IDLE) {
+                { PlaybackHttp.sharedBaseClient.connectionPool }
+            } else {
+                null
+            },
+        )
     }
 
     override fun onDestroy() {
@@ -2962,16 +2997,21 @@ class MainActivity :
                 if (isDestroyed) return@postDelayed
                 navSounds?.preload(loadNavSound())
                 VelvetPlaybackController.warmCodecCacheAsync()
-                Looper.myQueue().addIdleHandler {
-                    if (!isDestroyed && resumed) playback.prewarmPlayer()
-                    false
-                }
+                postBootWarmDone = true
+                prewarmPlayerWhenIdle()
             }, POST_BOOT_WARM_DELAY_MS)
         }
         updateFallback {
             val source = if (cached) " (cached)" else ""
             fun count(n: Int, noun: String) = "$n $noun${if (n == 1) "" else "s"}"
             it.copy(library = "${count(rails.size, "rail")} · ${count(items.size, "title")}$source")
+        }
+    }
+
+    private fun prewarmPlayerWhenIdle() {
+        Looper.myQueue().addIdleHandler {
+            if (!isDestroyed && resumed) playback.prewarmPlayer()
+            false
         }
     }
 

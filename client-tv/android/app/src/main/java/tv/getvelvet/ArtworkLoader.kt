@@ -266,6 +266,11 @@ class ArtworkLoader(
             failures.clearTransient()
         }
         base = brainBase
+        cancelPending()
+    }
+
+    /** Cancels every queued and in-flight load. Whatever is still wanted gets asked for again. */
+    fun cancelPending() {
         generation++
         cancelActiveCalls { true }
         queue.clear()
@@ -350,6 +355,11 @@ class ArtworkLoader(
         val known = variants[request.key]?.let { ArtRequest(request.key, it) } ?: request
         claimed.add(known.key)
         enqueue(listOf(Ticket(known, generation, null, false, true)), demanded, front = false)
+    }
+
+    /** Frees the idle decode buffers; the next decode allocates afresh. */
+    fun trimBufferPool() {
+        bufferPool.clear()
     }
 
     fun shutdown() {
