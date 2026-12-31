@@ -317,6 +317,14 @@ internal object MkvEbmlParser {
         )
     }
 
+    private fun Cursor.readCuesEnd(): Long? {
+        if (readId() != ID_CUES) return null
+        val size = readSize()?.takeIf { it >= 0L } ?: return null
+        return pos + size
+    }
+
+    fun cuesElementLength(prefix: ByteArray): Long? = Cursor(prefix, 0, prefix.size).readCuesEnd()
+
     fun parseCues(
         cuesBytes: ByteArray,
         segmentDataOffset: Long,
@@ -327,12 +335,8 @@ internal object MkvEbmlParser {
     ): MkvSeekIndex? {
         if (cuesBytes.size < 8) return null
         val c = Cursor(cuesBytes, 0, cuesBytes.size)
-        val id = c.readId() ?: return null
-        if (id != ID_CUES) return null
-        val cuesSize = c.readSize() ?: return null
         // A valid prefix is not a complete seek index. Never cache it as one.
-        if (cuesSize < 0L || cuesSize > c.remaining()) return null
-        val end = c.pos + cuesSize.toInt()
+        val end = c.readCuesEnd()?.takeIf { it <= cuesBytes.size }?.toInt() ?: return null
 
         val times = LongArrayList(2048)
         val offs = LongArrayList(2048)

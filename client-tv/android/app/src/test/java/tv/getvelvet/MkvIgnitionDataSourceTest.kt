@@ -33,9 +33,10 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -64,6 +65,7 @@ class MkvIgnitionDataSourceTest {
         recorded: CopyOnWriteArrayList<RecordedRequest>,
         contentType: String = "application/octet-stream",
         supportRange: Boolean = true,
+        contentRange: (Int, Int, Int) -> String = { start, end, total -> "bytes $start-$end/$total" },
     ): MockWebServer = MockWebServer().apply {
         dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -80,7 +82,7 @@ class MkvIgnitionDataSourceTest {
                     return MockResponse()
                         .setResponseCode(206)
                         .setHeader("Content-Type", contentType)
-                        .setHeader("Content-Range", "bytes $start-$end/$total")
+                        .setHeader("Content-Range", contentRange(start, end, total))
                         .setHeader("Content-Length", len.toString())
                         .setBody(buf)
                 }
@@ -155,9 +157,9 @@ class MkvIgnitionDataSourceTest {
             var extractors = 0
             fun source() = ProgressiveMediaSource.Factory(factory, ExtractorsFactory {
                 extractors++
-                check(controller.shouldUseFastStart())
+                val createMap = checkNotNull(controller.captureSeekMapFactory())
                 arrayOf(FastStartMatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED) { duration, firstCluster ->
-                    controller.createDeferredSeekMap(duration, firstCluster).also { map = it }
+                    createMap(duration, firstCluster).also { map = it }
                 })
             }).setContinueLoadingCheckIntervalBytes(128 * 1024).createMediaSource(MediaItem.fromUri(url))
             player.setSeekParameters(SeekParameters.PREVIOUS_SYNC)
@@ -187,7 +189,10 @@ class MkvIgnitionDataSourceTest {
             assertEquals(2, extractors)
             assertSame(original, map)
             seekToMiddle()
-            assertEquals(1, requests.count { it.getHeader("Range") == "bytes=$cuesOffset-${file.lastIndex}" })
+            val split = cuesOffset + 2 * 1024 * 1024
+            val cueReads = requests.mapNotNull { it.getHeader("Range") }
+                .filter { it.removePrefix("bytes=").substringBefore('-').toLong() >= cuesOffset }
+            assertEquals(listOf("bytes=$cuesOffset-${split - 1}", "bytes=$split-${file.lastIndex}"), cueReads)
         } finally {
             player.release()
             controller.release()
@@ -231,6 +236,77 @@ class MkvIgnitionDataSourceTest {
             ds.close()
             controller.release()
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun oversizedHeaderSwitchesToStreamingAfterFourContinuations() {
+        val target = 3_000_000
+        val file = syntheticFile(target + 1024)
+        byteArrayOf(0x1f, 0x43, 0xb6.toByte(), 0x75).copyInto(file, target)
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val server = rangeServer(file, requests)
+        val url = server.url("/movie.mkv").toString()
+        val controller = MkvIgnitionController(tempFolder.newFolder())
+        val ds = controller.wrapFactory(MkvIgnitionController.HttpSources(OkHttpClient())).createDataSource()
+        try {
+            controller.armSession(url, null, true, 6000, enableFastStart = true,
+                brainResume = StreamPayloads.MkvResume(5000, target.toLong(), file.size.toLong()))
+            ds.open(DataSpec(Uri.parse(url)))
+            assertArrayEquals(file, readFully(ds, file.size))
+            val window = 512 * 1024
+            val bounded = List(5) { "bytes=${it * window}-${(it + 1) * window - 1}" }
+            assertEquals(listOf("bytes=$target-") + bounded + "bytes=${5 * window}-",
+                requests.map { it.getHeader("Range") })
+            assertTrue(controller.currentSummary().contains("preopen=0"))
+        } finally {
+            ds.close()
+            controller.release()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun headerContinuationRejectsWrongStartOrEndEvenWhenTotalMatches() {
+        val target = 1_200_000
+        val file = syntheticFile(target + 1024)
+        byteArrayOf(0x1f, 0x43, 0xb6.toByte(), 0x75).copyInto(file, target)
+        for (badSpan in listOf("524287-1048574", "524288-1048574")) {
+            val server = rangeServer(file, CopyOnWriteArrayList()) { start, end, total ->
+                if (start == 524288) "bytes $badSpan/$total" else "bytes $start-$end/$total"
+            }
+            val url = server.url("/movie.mkv").toString()
+            val controller = MkvIgnitionController(tempFolder.newFolder())
+            val ds = controller.wrapFactory(MkvIgnitionController.HttpSources(OkHttpClient())).createDataSource()
+            try {
+                controller.armSession(url, null, true, 6000, enableFastStart = true,
+                    brainResume = StreamPayloads.MkvResume(5000, target.toLong(), file.size.toLong()))
+                ds.open(DataSpec(Uri.parse(url)))
+                assertEquals(524288, readFully(ds, 524288).size)
+                val error = assertThrows(IOException::class.java) { ds.read(ByteArray(1), 0, 1) }
+                assertEquals("MKV range mismatch", error.message)
+            } finally {
+                ds.close()
+                controller.release()
+                server.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun lateExtractorCannotSeedTheNextSessionEvenForTheSameUrl() {
+        val controller = MkvIgnitionController(tempFolder.newFolder())
+        val url = "https://cdn.example/movie.mkv"
+        try {
+            controller.armSession(url, null, true, enableFastStart = true)
+            val oldExtractor = checkNotNull(controller.captureSeekMapFactory())
+            controller.armSession(url, null, true, enableFastStart = true)
+            oldExtractor(10_000_000L, 123L)
+            val current = checkNotNull(controller.captureSeekMapFactory())(20_000_000L, 456L)
+            assertEquals(20_000_000L, current.durationUs)
+            assertEquals(456L, current.getSeekPoints(0L).first.position)
+        } finally {
+            controller.release()
         }
     }
 
@@ -281,18 +357,18 @@ class MkvIgnitionDataSourceTest {
                 point.copy(timeMs = 6001), point.copy(totalLength = -1),
                 point.copy(clusterOffset = 100, totalLength = MkvIgnitionController.HEAD_WINDOW_BYTES))) {
                 assertEquals(6000L, controller.armSession(url, null, true, 6000, enableFastStart = true, brainResume = bad))
-                assertFalse(controller.shouldUseFastStart())
+                assertNull(controller.captureSeekMapFactory())
             }
             controller.armSession(url, null, false, 6000, enableFastStart = true, brainResume = point)
-            assertFalse(controller.shouldUseFastStart())
+            assertNull(controller.captureSeekMapFactory())
             controller.armSession(url, null, true, 0, enableFastStart = true, brainResume = point)
-            assertTrue(controller.shouldUseFastStart())
+            assertNotNull(controller.captureSeekMapFactory())
             assertTrue(requests.isEmpty())
             assertEquals(6000L, controller.armSession(url, null, true, 6000, enableFastStart = true, brainResume = point))
             val ds = factory.createDataSource()
             try {
                 assertEquals(bytes.size.toLong(), ds.open(DataSpec(Uri.parse(url))))
-                assertFalse(controller.shouldUseFastStart())
+                assertNull(controller.captureSeekMapFactory())
                 assertArrayEquals(bytes.copyOf(128), readFully(ds, 128))
             } finally {
                 ds.close()
@@ -560,36 +636,40 @@ class MkvIgnitionDataSourceTest {
         val server = rangeServer(newPayload, requests)
         val cacheDir = tempFolder.newFolder("cache-stale")
         val client = OkHttpClient.Builder().build()
-        val key = MkvIgnitionController.buildCapsuleKey("abcdef0123456789abcdef0123456789abcdef01", 2)!!
-
-        // Pre-seed stale capsule with oldSize.
-        MkvIgnitionCache(cacheDir.resolve("mkv-capsules")).saveBlocking(
-            MkvIgnitionCapsule(
-                key = key,
-                totalLength = oldSize.toLong(),
-                headBytes = syntheticFile(64 * 1024),
-                cuesOffset = (oldSize - 64 * 1024).toLong(),
-                cuesBytes = syntheticFile(64 * 1024),
-            ),
-        )
-
+        val url = server.url("/changed.mkv").toString()
+        val seed = MkvIgnitionCache(cacheDir.resolve("mkv-capsules"))
         try {
-            val url = server.url("/changed.mkv").toString()
-            val controller = MkvIgnitionController(cacheDir)
-            controller.armSession(url, key, isMkv = true)
-            val ds = controller.wrapFactory(MkvIgnitionController.HttpSources(client)).createDataSource()
-
-            // Cluster open sees Content-Range total=5 MiB != cached 4 MiB -> invalidates & throws.
-            try {
-                ds.open(DataSpec.Builder().setUri(url).setPosition(1024L * 1024L).build())
-                fail("Expected IOException on capsule total-length mismatch")
-            } catch (_: IOException) {
-                // Expected.
-            } finally {
-                ds.close()
+            // Exercise an unbounded Cluster request and a bounded EOF probe.
+            for ((idx, position) in listOf(1024L * 1024L, oldSize - 128L * 1024L).withIndex()) {
+                val key = MkvIgnitionController.buildCapsuleKey("abcdef0123456789abcdef0123456789abcdef01", idx)!!
+                seed.saveBlocking(MkvIgnitionCapsule(
+                    key = key,
+                    totalLength = oldSize.toLong(),
+                    headBytes = syntheticFile(64 * 1024),
+                    cuesOffset = -1L,
+                    cuesBytes = ByteArray(0),
+                    seekIndex = MkvSeekIndex(longArrayOf(0L), longArrayOf(123L), 123L, 60_000_000L),
+                ))
+                val controller = MkvIgnitionController(cacheDir)
+                controller.armSession(url, key, isMkv = true, enableFastStart = true)
+                val createMap = checkNotNull(controller.captureSeekMapFactory())
+                assertTrue(createMap(60_000_000L, 123L).isResolved())
+                val ds = controller.wrapFactory(MkvIgnitionController.HttpSources(client)).createDataSource()
+                try {
+                    val error = assertThrows(IOException::class.java) {
+                        ds.open(DataSpec.Builder().setUri(url).setPosition(position).build())
+                    }
+                    assertTrue(error.message.orEmpty().contains("capsule size mismatch"))
+                    assertTrue(controller.currentSummary().contains("capsule=invalidated"))
+                    assertNull(controller.captureSeekMapFactory())
+                    assertFalse(createMap(60_000_000L, 456L).isResolved())
+                } finally {
+                    ds.close()
+                    controller.release()
+                }
             }
-            assertTrue(controller.currentSummary().contains("capsule=invalidated"))
         } finally {
+            seed.release()
             server.shutdown()
             client.dispatcher.executorService.shutdown()
             client.connectionPool.evictAll()

@@ -2601,14 +2601,14 @@ class VelvetPlaybackController(
             override fun createExtractors(): Array<Extractor> = createExtractors(Uri.EMPTY, emptyMap())
 
             override fun createExtractors(uri: Uri, responseHeaders: Map<String, List<String>>): Array<Extractor> {
-                if (mkvIgnition.shouldUseFastStart() && !hasMergedSubtitles) {
+                val seekMapFactory = if (hasMergedSubtitles) null else mkvIgnition.captureSeekMapFactory()
+                if (seekMapFactory != null) {
                     return arrayOf(
                         FastStartMatroskaExtractor(
                             subtitleParserFactory = subtitleParserFactory,
                             allowDolbyVision = { itemPreparedAllowDolbyVision },
-                        ) { durUs, firstClusterOff ->
-                            mkvIgnition.createDeferredSeekMap(durUs, firstClusterOff)
-                        },
+                            createDeferredSeekMap = seekMapFactory,
+                        ),
                     )
                 }
                 // Without container hints Media3 can sniff an AVI's MP3 track before its RIFF header.

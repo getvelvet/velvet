@@ -465,7 +465,7 @@ class MkvFastStartTest {
             val controller = MkvIgnitionController(cacheDir)
             val wrapped = controller.wrapFactory(upstreamFactory)
             controller.armSession(url, capsuleKey = "hash1:0", isMkv = true, startPositionMs = 0L, enableFastStart = true)
-            assertTrue(controller.shouldUseFastStart())
+            assertNotNull(controller.captureSeekMapFactory())
 
             // Cold fast-start reads 700 KiB past HEAD_WINDOW_BYTES in ONE single continuous GET!
             val ds = wrapped.createDataSource()
