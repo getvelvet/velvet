@@ -520,6 +520,8 @@ internal class VelvetAudioRenderer(
     eventHandler: Handler?,
     eventListener: AudioRendererEventListener?,
     private val sink: PcmPreferringAudioSink,
+    /** Called on the playback thread each time playback starts or resumes. */
+    private val onPlaybackStarted: () -> Unit = {},
 ) : MediaCodecAudioRenderer(
     context,
     codecAdapterFactory,
@@ -531,6 +533,11 @@ internal class VelvetAudioRenderer(
 ) {
     override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int =
         super.supportsFormat(mediaCodecSelector, sink.playableFormat(format))
+
+    override fun onStarted() {
+        super.onStarted()
+        onPlaybackStarted()
+    }
 
     override fun onInputFormatChanged(formatHolder: FormatHolder): DecoderReuseEvaluation? {
         formatHolder.format = formatHolder.format?.let(sink::playableFormat)

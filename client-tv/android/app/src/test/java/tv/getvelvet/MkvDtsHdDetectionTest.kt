@@ -862,16 +862,9 @@ class MkvDtsHdDetectionTest {
     /** What the production audio renderer did with a track: the format it consumed and the sink's input. */
     private class RenderedAudio(val support: Int, val consumed: Format, val sinkInput: Format, val decoder: String?)
 
-    private fun renderAudio(
-        mkv: SparseBytes,
-        caps: AudioCapabilities,
-        leveling: Boolean = false,
-        hasPcmDecoder: (Format) -> Boolean = { false },
-    ): RenderedAudio {
-        val context = RuntimeEnvironment.getApplication()
-        val recording = RecordingSink(caps)
-        val sink = PcmPreferringAudioSink(recording, hasPcmDecoder).apply { preferPcmForLeveling = leveling }
-        val renderersFactory = object : DefaultRenderersFactory(context) {
+    /** The production audio renderer, playing to [sink]. */
+    private fun audioRenderersFactory(sink: PcmPreferringAudioSink, onPlaybackStarted: () -> Unit = {}) =
+        object : DefaultRenderersFactory(RuntimeEnvironment.getApplication()) {
             override fun buildAudioRenderers(
                 context: Context,
                 extensionRendererMode: Int,
@@ -885,14 +878,24 @@ class MkvDtsHdDetectionTest {
                 out.add(
                     VelvetAudioRenderer(
                         context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback,
-                        eventHandler, eventListener, sink,
+                        eventHandler, eventListener, sink, onPlaybackStarted,
                     ),
                 )
             }
         }
+
+    private fun renderAudio(
+        mkv: SparseBytes,
+        caps: AudioCapabilities,
+        leveling: Boolean = false,
+        hasPcmDecoder: (Format) -> Boolean = { false },
+    ): RenderedAudio {
+        val context = RuntimeEnvironment.getApplication()
+        val recording = RecordingSink(caps)
+        val sink = PcmPreferringAudioSink(recording, hasPcmDecoder).apply { preferPcmForLeveling = leveling }
         var consumed: Format? = null
         var decoder: String? = null
-        val player = ExoPlayer.Builder(context, renderersFactory).setClock(FakeClock(true)).build()
+        val player = ExoPlayer.Builder(context, audioRenderersFactory(sink)).setClock(FakeClock(true)).build()
         try {
             player.addAnalyticsListener(object : AnalyticsListener {
                 override fun onAudioInputFormatChanged(
@@ -982,34 +985,17 @@ class MkvDtsHdDetectionTest {
 
     /**
      * Plays DTS-HD through the production renderer and sink with the connection stalled after
-     * [bufferedMs], and returns whether playback became ready.
+     * [bufferedMs], and returns whether playback became ready. With [afterShortItem], first plays an
+     * item too short to fill any runway, which starts only because nothing is left to load.
      */
     private fun startsWithBuffered(
         bufferedMs: Int,
         caps: AudioCapabilities,
         hasPcmDecoder: (Format) -> Boolean = { false },
+        afterShortItem: Boolean = false,
     ): Boolean {
         val context = RuntimeEnvironment.getApplication()
         val sink = PcmPreferringAudioSink(RecordingSink(caps), hasPcmDecoder)
-        val renderersFactory = object : DefaultRenderersFactory(context) {
-            override fun buildAudioRenderers(
-                context: Context,
-                extensionRendererMode: Int,
-                mediaCodecSelector: MediaCodecSelector,
-                enableDecoderFallback: Boolean,
-                audioSink: AudioSink,
-                eventHandler: Handler,
-                eventListener: AudioRendererEventListener,
-                out: ArrayList<Renderer>,
-            ) {
-                out.add(
-                    VelvetAudioRenderer(
-                        context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback,
-                        eventHandler, eventListener, sink,
-                    ),
-                )
-            }
-        }
         val startChecks = AtomicInteger()
         val loadControl = IgnitionLoadControl(
             DefaultLoadControl.Builder().setBufferDurationsMs(15_000, 50_000, 350, 3_000).build(),
@@ -1022,14 +1008,28 @@ class MkvDtsHdDetectionTest {
         val tracks = listOf(TestTrack(1, "A_DTS", channels = 6))
         val clusters = (0L..1_000L step 10L).map { TestCluster(it, TestBlock(1, sample)) }
         val stallAt = buildMkv(tracks, clusters.filter { it.timecodeMs <= bufferedMs }).size
-        val player = ExoPlayer.Builder(context, renderersFactory)
+        val player = ExoPlayer.Builder(context, audioRenderersFactory(sink, loadControl::onPlaybackStarted))
             .setClock(FakeClock(true))
             .setLoadControl(loadControl)
             .build()
         try {
-            // Left paused: Media3 fails a playing player that stays stuck.
-            player.setMediaSource(mkvSource(buildMkv(tracks, clusters), ::fastStartExtractor, stallAt = stallAt))
-            player.prepare()
+            val stalled = mkvSource(buildMkv(tracks, clusters), ::fastStartExtractor, stallAt = stallAt)
+            if (afterShortItem) {
+                player.setMediaSource(mkvSource(buildMkv(tracks, clusters.take(10)), ::fastStartExtractor))
+                player.prepare()
+                player.play()
+                RobolectricUtil.runMainLooperUntil {
+                    player.playerError?.let { throw AssertionError("Playback failed", it) }
+                    player.isPlaying || player.playbackState == Player.STATE_ENDED
+                }
+                player.pause()
+                player.addMediaSource(stalled)
+                player.seekTo(/* mediaItemIndex = */ 1, /* positionMs = */ 0L)
+            } else {
+                player.setMediaSource(stalled)
+                player.prepare()
+            }
+            // Paused from here on: Media3 fails a playing player that stays stuck.
             var checksWhenBuffered = -1
             RobolectricUtil.runMainLooperUntil {
                 player.playerError?.let { throw AssertionError("Playback failed", it) }
@@ -1056,6 +1056,13 @@ class MkvDtsHdDetectionTest {
             format.sampleMimeType == MimeTypes.AUDIO_DTS && format.channelCount <= 6
         }
         assertTrue("Decoded to PCM, 150 ms buffered", startsWithBuffered(150, pcmCaps, coreDecoderOnly))
+    }
+
+    @Test
+    fun seekAfterAFullyBufferedBitstreamStartWaitsForTheUsualBuffer() {
+        ShadowAudioTrack.addAllowedNonPcmEncoding(C.ENCODING_DTS_HD)
+        assertFalse("300 ms buffered", startsWithBuffered(300, earcCaps, afterShortItem = true))
+        assertTrue("400 ms buffered", startsWithBuffered(400, earcCaps, afterShortItem = true))
     }
 
     @Test

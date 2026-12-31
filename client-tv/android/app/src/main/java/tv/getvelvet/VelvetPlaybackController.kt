@@ -1658,12 +1658,9 @@ class VelvetPlaybackController(
             mkvIgnition.onFirstFrameRendered()
             val nowMs = SystemClock.elapsedRealtime()
             val prepareToFrameMs = (nowMs - itemStartedAtMs).coerceAtLeast(0L)
-            val prepareToReadyMs = if (mediaReadyAtMs >= itemStartedAtMs) {
-                (mediaReadyAtMs - itemStartedAtMs).coerceAtLeast(0L)
-            } else {
-                prepareToFrameMs
-            }
+            // -1 for a stage not reached yet. Frame 0 can show before the player is ready.
             fun stageMs(at: Long): Long = if (at >= itemStartedAtMs) (at - itemStartedAtMs).coerceAtLeast(0L) else -1L
+            val prepareToReadyMs = stageMs(mediaReadyAtMs)
             val src = if (currentMediaUrl?.contains("/api/v1/streams/lan/") == true) "lan" else "cdn"
             val stageSummary = "src=$src " +
                 "load=${stageMs(firstLoadStartAtMs)}ms " +
@@ -2666,6 +2663,7 @@ class VelvetPlaybackController(
                         eventHandler,
                         eventListener,
                         audioSink as PcmPreferringAudioSink,
+                        onPlaybackStarted = loadControl::onPlaybackStarted,
                     ),
                 )
             }

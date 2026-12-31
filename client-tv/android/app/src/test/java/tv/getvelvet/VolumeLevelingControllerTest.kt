@@ -306,6 +306,18 @@ class VolumeLevelingControllerTest {
                     )
                 }
             }
+
+            // The audio renderer reports every start, including those the load control wasn't asked about.
+            controller.updateTrackPreferences(audioOutput = AudioOutput.HDMI_EARC)
+            sinkBitstream.setBoolean(sink, true)
+            loadControl.onPrepared(PlayerId.UNSET)
+            val renderer = (0 until player.rendererCount).map(player::getRenderer).single { it is VelvetAudioRenderer }
+            VelvetAudioRenderer::class.java.getDeclaredMethod("onStarted").apply { isAccessible = true }.invoke(renderer)
+            val runway = LoadControl.Parameters(
+                PlayerId.UNSET, timeline, oneFrame.mediaPeriodId, 0L, IgnitionLoadControl.INITIAL_BITSTREAM_BUFFER_US,
+                1f, true, false, C.TIME_UNSET, C.TIME_UNSET,
+            )
+            assertFalse("The runway is only for the first start", loadControl.shouldStartPlayback(runway))
         } finally {
             player.release()
         }

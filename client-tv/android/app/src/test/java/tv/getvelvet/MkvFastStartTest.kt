@@ -288,6 +288,12 @@ class MkvFastStartTest {
         bitstream = true
         assertFalse("Switching before the start takes effect at once", starts(249))
         assertTrue(starts(250))
+
+        // Media3 starts without asking when nothing is left to load.
+        ctrl.onPrepared(PlayerId.UNSET)
+        ctrl.onPlaybackStarted()
+        assertFalse("Seek after a start that never asked", starts(349))
+        assertTrue("Seek after a start that never asked", starts(350))
     }
 
     @Test

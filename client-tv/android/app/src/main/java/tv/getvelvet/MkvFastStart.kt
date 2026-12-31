@@ -873,14 +873,14 @@ internal class FastStartMatroskaExtractor(
  * On initial playback start (`!firstFrameRendered && !rebuffering`), allows ExoPlayer to enter
  * `STATE_READY` and decode/render Frame 0 as soon as [initialPlaybackUs] (~1 frame = 42 ms) is
  * buffered instead of stalling for 350–600 ms (~3.5–5.5 MiB) of 4K Dolby Vision bitstream.
- * When the audio is itself an HDMI bitstream, the start waits for [initialBitstreamPlaybackUs].
- * Once Frame 0 renders — or on any rebuffer — delegates strictly to [DefaultLoadControl]
+ * That head start ends once Frame 0 renders. When the audio is an HDMI bitstream, the first start
+ * waits for [INITIAL_BITSTREAM_BUFFER_US] instead, whether or not Frame 0 already shows, and that
+ * ends once playback may start. After that, and on any rebuffer, delegates to [DefaultLoadControl]
  * (`BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 3_000`, `MIN_BUFFER_MS = 15_000`, 40 MiB cap).
  */
 internal class IgnitionLoadControl(
     private val delegate: DefaultLoadControl,
     private val initialPlaybackUs: Long = INITIAL_FIRST_FRAME_BUFFER_US,
-    private val initialBitstreamPlaybackUs: Long = INITIAL_BITSTREAM_BUFFER_US,
     /**
      * Whether the playing audio track goes to an HDMI receiver as a bitstream. Asked on the playback
      * thread for each start decision, so it needs no reset on track switches, seeks or new items.
@@ -892,7 +892,7 @@ internal class IgnitionLoadControl(
     @Volatile
     private var firstFrameRendered: Boolean = false
 
-    /** Whether playback was allowed to start since the last prepare. Playback thread only. */
+    /** Whether playback started, or was allowed to, since the last prepare. Playback thread only. */
     private var startAllowed: Boolean = false
 
     /** The last period to finish preparing. Playback thread only. */
@@ -904,6 +904,14 @@ internal class IgnitionLoadControl(
 
     fun onFirstFrameRendered() {
         firstFrameRendered = true
+    }
+
+    /**
+     * Playback started. Media3 doesn't ask [shouldStartPlayback] first when nothing is left to load,
+     * or when loading has stopped. Playback thread only.
+     */
+    fun onPlaybackStarted() {
+        startAllowed = true
     }
 
     override fun onPrepared(playerId: PlayerId) {
@@ -975,7 +983,7 @@ internal class IgnitionLoadControl(
         if (isHdmiBitstream()) {
             // Media3 shows frame 0 while still buffering, so [firstFrameRendered] usually flips during
             // this longer wait. Ending the runway there would make it the delegate's 350 ms.
-            return !startAllowed && parameters.bufferedDurationUs >= initialBitstreamPlaybackUs
+            return !startAllowed && parameters.bufferedDurationUs >= INITIAL_BITSTREAM_BUFFER_US
         }
         return !firstFrameRendered && parameters.bufferedDurationUs >= initialPlaybackUs
     }
