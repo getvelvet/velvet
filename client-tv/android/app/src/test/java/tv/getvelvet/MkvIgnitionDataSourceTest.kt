@@ -168,7 +168,23 @@ class MkvIgnitionDataSourceTest {
             TestPlayerRunHelper.runUntilPlaybackState(player, Player.STATE_READY)
             assertEquals(start, player.currentPosition)
             assertTrue(controller.currentSummary(), controller.currentSummary().contains("preopen=1"))
-            assertEquals(listOf("bytes=$offset-", "bytes=0-524287"), requests.map { it.getHeader("Range") })
+            // On a busy runner the localhost loader thread can read past the 512 KiB head window
+            // into the 1 MiB Void before ExoPlayer's playback thread cancels the initial load to
+            // seek; bounded header continuations preserve the pre-open, so allow those while still
+            // requiring exactly one target pre-open, one head probe, and zero Cues reads.
+            val initialRanges = requests.mapNotNull { it.getHeader("Range") }
+            assertEquals("Expected one target pre-open in $initialRanges", 1, initialRanges.count { it == "bytes=$offset-" })
+            assertEquals("Expected one bounded head probe in $initialRanges", 1, initialRanges.count { it == "bytes=0-524287" })
+            val extraInitial = initialRanges.filter { it != "bytes=$offset-" && it != "bytes=0-524287" }
+            assertTrue(
+                "Unexpected non-continuation requests before STATE_READY: $initialRanges",
+                extraInitial.all { range ->
+                    val spec = range.removePrefix("bytes=")
+                    val startPos = spec.substringBefore('-').toLong()
+                    val endStr = spec.substringAfter('-')
+                    endStr.isNotEmpty() && startPos >= MkvIgnitionController.HEAD_WINDOW_BYTES && endStr.toLong() < offset
+                },
+            )
             assertEquals(offset, map.getSeekPoints(60_250_000L).first.position)
             assertFalse(map.isResolved())
             val original = map
