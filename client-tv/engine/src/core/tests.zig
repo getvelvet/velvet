@@ -8047,6 +8047,35 @@ test "inline specials use canonical coordinates for Home, focus, play, and seaso
     try expectCmd(&app, "\"season\":0,\"episode\":1,\"display_season\":2");
 }
 
+test "Home resumes an unhinted special while the Specials list explicitly selects zero" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    app.section = .tv_shows;
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"continue-tv","section":"tv","card_style":"landscape","items":[
+        \\{"id":"series:7","kind":"series","title":"Show","progress":{"season":0,"episode":1,"position_secs":100,"duration_secs":1000,"percent":10}}]}]}
+    );
+    app.focus_zone = .content_grid;
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(app.resume_prompt.open);
+    try std.testing.expect(app.resume_prompt.display_season == null);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"season\":0,\"episode\":1,\"resume_confirmed\":true}");
+    try app.setResumePromptJson("{\"close\":true}");
+    app.openSeries(app.gridItem(0).?, .browse);
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:7","kind":"series","title":"Show"},
+        \\"seasons":[{"season_number":0,"name":"Specials","episode_count":1}],
+        \\"active_season":0,"episodes":[{"season":0,"episode":1,"title":"Bridge"}]}
+    );
+    app.series_ep_focus = .row;
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"season\":0,\"episode\":1,\"display_season\":0");
+}
+
 test "tray distinguishes an inline special from the playing regular episode with the same number" {
     var app = state.AppState.init(std.testing.allocator);
     defer app.deinit();

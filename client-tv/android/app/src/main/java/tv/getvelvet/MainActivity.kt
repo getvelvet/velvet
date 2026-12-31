@@ -3988,7 +3988,7 @@ class MainActivity :
     ): PlayContext {
         val base = PlayContext.of(mediaId, item, season, episode)
         if (!base.isNativeWork) return episodeProgress.apply(
-            if (base.season == 0 && displaySeason != null && displaySeason > 0) base.copy(displaySeason = displaySeason) else base,
+            if (base.season == 0 && displaySeason != null && displaySeason >= 0) base.copy(displaySeason = displaySeason) else base,
         )
         val detail = workDetailCache[mediaId]
         val bound = WorkDetailAdapter.bindSpinePart(base, detail, seasonIsSpineIndex = seasonIsSpine)

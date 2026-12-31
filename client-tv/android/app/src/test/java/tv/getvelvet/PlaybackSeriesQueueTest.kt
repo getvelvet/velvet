@@ -120,15 +120,38 @@ class PlaybackSeriesQueueTest {
     }
 
     @Test
+    fun homeResumeInfersTheHostButExplicitSpecialsKeepsZeroWithTheSameCachedEpisode() {
+        val resume = PlayContext.of("series:77001", JSONObject("""{"progress":{"season":0,"episode":1,"percent":50}}"""), null, null)
+        assertNull(resume.displaySeason)
+        val q = PlaybackSeriesQueue(resume, 77001L)
+        q.mergeSeries(JSONObject("""{"active_season":2,"episodes":[
+            {"season":0,"episode":1,"display_season":2},{"season":2,"episode":1}]}"""))
+        assertEquals(0, q.currentSeason)
+        assertEquals(2, q.containerSeason)
+        assertEquals(2, q.loadedSeason)
+        assertEquals(2, q.nextEpisode()!!.season)
+
+        val explicit = resume.copy(displaySeason = 0)
+        assertEquals(0, JSONObject(EnginePayloads.resumePrompt(explicit)).getInt("display_season"))
+        q.advanceTo(explicit)
+        q.mergeSeason(0, JSONObject("""{"episodes":[{"season":0,"episode":1}]}"""))
+        assertEquals(0, q.containerSeason)
+        assertEquals(0, q.loadedSeason)
+        assertNull(q.nextEpisode())
+        q.advanceTo(resume)
+        assertEquals(2, q.containerSeason)
+    }
+
+    @Test
     fun canonicalSpecialStopsAndInlineSpecialNeverReplaysAcrossSeasons() {
-        val q = PlaybackSeriesQueue(showContext(season = 0, episode = 1), 77001L)
+        val canonical = showContext(season = 0, episode = 1).copy(displaySeason = 0)
+        val q = PlaybackSeriesQueue(canonical, 77001L)
         q.mergeSeries(JSONObject("""{"active_season":0,"seasons":[{"season_number":0},{"season_number":1},{"season_number":2}],
             "episodes":[{"season":0,"episode":1}]}"""))
         assertNull(q.nextSeasonToPreload())
         assertNull(q.nextEpisode())
         q.mergeSeason(1, JSONObject("""{"episodes":[{"season":0,"episode":1,"display_season":1}]}"""))
         assertEquals(0, q.containerSeason)
-        val canonical = showContext(season = 0, episode = 1)
         assertEquals("Special · E1", canonical.subtitle)
         assertTrue(canonical.pickerTitle.endsWith("SP1"))
         assertEquals("Special · E1", JSONObject(EnginePayloads.resumePrompt(canonical)).getString("subtitle"))

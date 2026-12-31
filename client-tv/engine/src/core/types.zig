@@ -1322,11 +1322,12 @@ pub const EpisodeItem = struct {
         if (self.still_path) |s| allocator.free(s);
     }
 
-    /// Score worth showing on an episode card (`★ 8.6`): 0.05 < r <= 10, else null.
+    /// An explicit pick in Specials carries zero. Home resumes without a list omit the hint.
     pub fn displaySeason(self: *const EpisodeItem, loaded: u16) ?u16 {
-        return self.display_season orelse if (self.season == 0 and loaded > 0) loaded else null;
+        return self.display_season orelse if (self.season == 0) loaded else null;
     }
 
+    /// Score worth showing on an episode card (`★ 8.6`): 0.05 < r <= 10, else null.
     pub fn displayRating(self: *const EpisodeItem) ?f32 {
         const r = self.rating orelse return null;
         if (!(r > 0.05 and r <= 10.0)) return null;

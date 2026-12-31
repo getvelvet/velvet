@@ -370,7 +370,7 @@
       };
       if (p.playbackId) nowPlaying.playback_id = p.playbackId;
       if (p.season != null) nowPlaying.season = p.season;
-      if (p.season === 0 && opts.containerSeason > 0) nowPlaying.display_season = opts.containerSeason;
+      if (p.season === 0 && opts.containerSeason != null && opts.containerSeason >= 0) nowPlaying.display_season = opts.containerSeason;
       if (p.episode != null) nowPlaying.episode = p.episode;
     }
     var payload = {
@@ -1139,7 +1139,14 @@
           }
         }
       }
-      containerSeason = !nativeWork && season === 0 && displaySeason > 0 ? displaySeason : season;
+      containerSeason = season;
+      if (!nativeWork && season === 0) {
+        if (displaySeason != null && displaySeason >= 0) containerSeason = displaySeason;
+        else if (displaySeason == null && ser.active_season > 0 && Array.isArray(ser.episodes) &&
+          ser.episodes.some(function (ep) { return ep.season === 0 && ep.episode === episode; })) {
+          containerSeason = ser.active_season;
+        }
+      }
       var target = resolvePlaybackSeasonTarget({ media_id: mediaId, season: containerSeason }, ser);
       if (!target) return;
       var episodes = ser.active_season === containerSeason && Array.isArray(ser.episodes)
@@ -1203,7 +1210,7 @@
           episodes: eps,
           next_episode: nextEp ? {
             season: nextEp.season,
-            display_season: nextEp.display_season,
+            display_season: containerSeason === 0 ? 0 : nextEp.display_season,
             episode: nextEp.episode,
             title: nextEp.title || ("Episode " + nextEp.episode),
             overview: nextEp.overview || "",
@@ -2493,7 +2500,7 @@
       mediaId: mediaId,
       kind: kind,
       season: season,
-      displaySeason: (src && src.displaySeason) || cmd.display_season,
+      displaySeason: src && src.displaySeason != null ? src.displaySeason : cmd.display_season,
       episode: episode,
       title: title,
       badge: cmd.badge || (cand && cand.print) || "",

@@ -697,7 +697,7 @@ test("a special cannot replay itself on season rollover", async () => {
   assert.equal(state.playbackQueueCtx.next_episode.season, 2);
 });
 
-test("a canonical special stops at the end", async () => {
+test("explicit Specials stops at the end while an unhinted Home resume recovers its host", async () => {
   const { state, brain, loadPlaybackQueueForEpisode } = shell();
   brain.getSegments = async () => null;
   const calls = [];
@@ -708,10 +708,18 @@ test("a canonical special stops at the end", async () => {
     } : { media_id: series, active_season: 2, seasons: [{ season_number: 0 }, { season_number: 2 }],
       episodes: [{ season: 0, episode: 5, display_season: 2 }, { season: 2, episode: 1 }] });
   };
-  loadPlaybackQueueForEpisode(series, 0, 5, "last");
+  loadPlaybackQueueForEpisode(series, 0, 5, "last", null, 0);
   await flush();
   assert.equal(state.playbackQueueCtx.container_season, 0);
   assert.equal(state.playbackQueueCtx.next_episode, null);
   assert.equal(calls.length, 2);
   assert.match(calls[1], /\/season\/0\?inline_specials=1/);
+
+  for (const hint of [undefined, null]) {
+    loadPlaybackQueueForEpisode(series, 0, 5, "resume", null, hint);
+    await flush();
+    assert.equal(state.playbackQueueCtx.current_season, 0);
+    assert.equal(state.playbackQueueCtx.container_season, 2);
+    assert.equal(state.playbackQueueCtx.next_episode.season, 2);
+  }
 });

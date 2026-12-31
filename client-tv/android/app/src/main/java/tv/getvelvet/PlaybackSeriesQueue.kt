@@ -138,6 +138,8 @@ class PlaybackSeriesQueue(
     private val seasons: MutableList<JSONObject> = mutableListOf()
     private val episodesBySeason: MutableMap<Int, List<JSONObject>> = HashMap()
     private var requestedSeason: Int? = null
+    // Zero explicitly selects Specials. Only an unhinted resume can adopt an inline host.
+    private var inferSpecialHost = initialContext.displaySeason == null
     var containerSeason: Int = initialContext.displaySeason ?: currentSeason
         private set
     var loadedSeason: Int = containerSeason
@@ -173,6 +175,7 @@ class PlaybackSeriesQueue(
         }
         currentEpisode = context.episode ?: currentEpisode
         requestedSeason = null
+        inferSpecialHost = context.displaySeason == null
         containerSeason = context.displaySeason ?: currentSeason
         loadedSeason = containerSeason
         ended = false
@@ -469,6 +472,14 @@ class PlaybackSeriesQueue(
     }
 
     private fun refreshCurrentEpisodeMetadata() {
+        if (inferSpecialHost && currentSeason == 0 && containerSeason == 0) {
+            episodesBySeason.keys.filter { bucket ->
+                bucket > 0 && episodesFor(bucket).any { it.matches(bucket, currentSeason, currentEpisode) }
+            }.minOrNull()?.let { host ->
+                containerSeason = host
+                if (requestedSeason == null) loadedSeason = host
+            }
+        }
         val host = containerSeason
         val ep = episodesFor(host).firstOrNull { it.matches(host, currentSeason, currentEpisode) }
             ?: episodesBySeason.firstNotNullOfOrNull { (bucket, list) ->
@@ -529,7 +540,7 @@ class PlaybackSeriesQueue(
         val s = ep.optInt("season", bucket)
         val e = ep.intOrNull("episode") ?: return null
         return NextEpisode(
-            season = s, episode = e, displaySeason = bucket.takeIf { it != s },
+            season = s, episode = e, displaySeason = bucket.takeIf { s == 0 },
             title = ep.str("title") ?: "Episode $e",
             overview = ep.str("overview").orEmpty(),
             stillPath = ep.str("still_path"),
