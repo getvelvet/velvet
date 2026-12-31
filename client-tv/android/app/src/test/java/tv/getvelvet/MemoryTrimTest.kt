@@ -36,10 +36,14 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 import java.nio.ByteBuffer
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -52,13 +56,17 @@ class MemoryTrimTest {
         val stagedDrops = mutableListOf<Boolean>()
         var gpuReleases = 0
 
+        /** False stands for a release that has to wait for the surface. */
+        var releasesAtOnce = true
+
         override fun dropStagedArt(keepPriority: Boolean): List<String> {
             stagedDrops += keepPriority
             return emptyList()
         }
 
-        override fun releaseGpu() {
+        override fun releaseGpu(): Boolean {
             gpuReleases++
+            return releasesAtOnce
         }
 
         override fun sendDpad(action: DpadAction) = Unit
@@ -228,6 +236,25 @@ class MemoryTrimTest {
         assertEquals(1, engine.gpuReleases)
     }
 
+    @Test
+    fun artForTheScreenStaysUntilTheTexturesAreReallyGone() {
+        controller.pause().stop()
+        val loader = field(activity, "artwork") as ArtworkLoader
+        val waiting = field(loader, "demanded") as Collection<*>
+        loader.setPaused(true)
+        loader.request(plan("visible").single())
+
+        engine.releasesAtOnce = false
+        activity.onTrimMemory(TRIM_MEMORY_BACKGROUND)
+        assertEquals("priority art stays staged", listOf(true), engine.stagedDrops)
+        assertEquals("and the demand stays queued", 1, waiting.size)
+
+        engine.releasesAtOnce = true
+        activity.onTrimMemory(TRIM_MEMORY_COMPLETE)
+        assertEquals(listOf(true, false), engine.stagedDrops)
+        assertEquals(0, waiting.size)
+    }
+
     /** A first home answer schedules the post-boot warm-up. */
     private fun answerHome() =
         activity.onHome("""{"rails":[]}""", JSONObject("""{"rails":[]}"""), cached = true)
@@ -394,6 +421,47 @@ class MemoryTrimTest {
         }
     }
 
+    @Test
+    fun twoLoadsFailingTogetherStillGiveUpTheClaim() {
+        val bothDecoding = CyclicBarrier(2)
+        val bothFailed = CyclicBarrier(2)
+        val decodes = AtomicInteger()
+        // Each load logs its failure after giving up its claim and before its worker is done, so
+        // meeting there holds both in that window.
+        ShadowLog.stream = object : PrintStream(ByteArrayOutputStream()) {
+            override fun println(x: String?) {
+                if (x != null && "Artwork /art/shared.jpg" in x) bothFailed.await(10, TimeUnit.SECONDS)
+            }
+        }
+        try {
+            val loader = ArtworkLoader(
+                OkHttpClient(),
+                { _, _ ->
+                    if (decodes.incrementAndGet() > 2) {
+                        DecodedArt(1, 1, ByteArray(4))
+                    } else {
+                        bothDecoding.await(10, TimeUnit.SECONDS)
+                        null
+                    }
+                },
+            ) { _, art, _ -> art.release() }
+            try {
+                loader.reset(server.url("/").toString().trimEnd('/'))
+                loader.prefetch(plan("shared"))
+                await("the prefetch") { decodes.get() == 1 }
+                loader.request(plan("shared").single())
+                await("both failures") { decodes.get() == 2 && loader.isIdle }
+
+                loader.prefetch(plan("shared"))
+                await("a third ask") { fetches("shared") == 3 }
+            } finally {
+                loader.shutdown()
+            }
+        } finally {
+            ShadowLog.stream = null
+        }
+    }
+
     private fun engineView() = VelvetEngineView(
         RuntimeEnvironment.getApplication(),
         object : VelvetEngineView.Listener {
@@ -428,11 +496,11 @@ class MemoryTrimTest {
     @Test
     fun repeatedReleasesDropTheContextOnce() {
         val (view, bounces) = recordingView()
-        view.releaseGpu()
+        assertFalse(view.releaseGpu())
         assertEquals("never pause a GL thread that was not paused", emptyList<Boolean>(), bounces)
 
         view.onPause()
-        repeat(3) { view.releaseGpu() }
+        repeat(3) { assertTrue("gone, and still gone", view.releaseGpu()) }
 
         assertEquals("once, with preserving off", listOf(false), bounces)
         assertTrue(view.preserveEGLContextOnPause)
@@ -444,12 +512,13 @@ class MemoryTrimTest {
         view.onPause()
         view.surfaceCreated(view.holder)
 
-        view.releaseGpu()
-        view.releaseGpu()
+        assertFalse(view.releaseGpu())
+        assertFalse(view.releaseGpu())
         assertEquals(emptyList<Boolean>(), bounces)
 
         view.surfaceDestroyed(view.holder)
         assertEquals(listOf(false), bounces)
+        assertTrue(view.releaseGpu())
     }
 
     @Test

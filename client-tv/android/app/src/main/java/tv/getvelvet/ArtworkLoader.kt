@@ -387,7 +387,7 @@ class ArtworkLoader(
                 ticket.cancelled = true
                 queued.remove(ticket.request.key, ticket)
             }
-            for (ticket in doomed) releaseClaim(ticket.request.key, ticket)
+            for (ticket in doomed) releaseClaim(ticket.request.key)
         }
         cancelActiveCalls { it.cancelled }
     }
@@ -432,19 +432,19 @@ class ArtworkLoader(
     /** A cancelled or outdated ticket no longer owns its claim; a newer one may. */
     private fun unclaim(ticket: Ticket) {
         synchronized(delivery) {
-            if (!ticket.cancelled && ticket.generation == generation) releaseClaim(ticket.request.key, ticket)
+            // Out first, or two tickets failing together would each leave the claim to the other.
+            loading.remove(ticket)
+            if (!ticket.cancelled && ticket.generation == generation) releaseClaim(ticket.request.key)
         }
     }
 
     /**
-     * Gives up [ticket]'s claim on [key], unless the art was delivered or another live ticket
-     * still wants it. Hold [delivery].
+     * Gives up the claim on [key], unless the art was delivered or a live ticket still wants it.
+     * Hold [delivery].
      */
-    private fun releaseClaim(key: String, ticket: Ticket) {
+    private fun releaseClaim(key: String) {
         if (key in delivered || queued.containsKey(key)) return
-        val owned = loading.any {
-            it !== ticket && !it.cancelled && it.generation == generation && it.request.key == key
-        }
+        val owned = loading.any { !it.cancelled && it.generation == generation && it.request.key == key }
         if (!owned) claimed.remove(key)
     }
 
@@ -462,7 +462,10 @@ class ArtworkLoader(
 
     private fun fetch(ticket: Ticket) {
         val key = ticket.request.key
-        if (failures.isBlocked(key)) return
+        if (failures.isBlocked(key)) {
+            unclaim(ticket) // another ticket may have left the claim to this one
+            return
+        }
         val stale = ticket.screen != null && ticket.screen != screenGeneration
         if (stale || (ticket.budgeted && prefetchedBytes.get() >= PREFETCH_BUDGET_BYTES)) {
             unclaim(ticket)

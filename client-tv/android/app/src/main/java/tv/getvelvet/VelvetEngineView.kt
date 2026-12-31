@@ -185,8 +185,11 @@ interface EngineLink {
      */
     fun dropStagedArt(keepPriority: Boolean): List<String> = emptyList()
 
-    /** Main thread, only while nothing is on screen. Frees every GPU texture until the next resume. */
-    fun releaseGpu() = Unit
+    /**
+     * Main thread, only while nothing is on screen. Frees every GPU texture until the next resume.
+     * True once they are gone; false if they stay for now.
+     */
+    fun releaseGpu(): Boolean = false
 }
 
 /**
@@ -706,11 +709,12 @@ class VelvetEngineView(
      * A stopped view can still have its surface (API 25 destroys it later, or keeps it), and a
      * resumed GL thread would draw on it, so the release waits for [surfaceDestroyed].
      */
-    override fun releaseGpu() {
-        if (destroyed || !glPaused || gpuReleased) return
+    override fun releaseGpu(): Boolean {
+        if (destroyed || !glPaused) return false
+        if (gpuReleased) return true
         if (surfaceAvailable) {
             pendingGpuRelease = true
-            return
+            return false
         }
         try {
             preserveEGLContextOnPause = false
@@ -719,6 +723,7 @@ class VelvetEngineView(
         } finally {
             preserveEGLContextOnPause = true
         }
+        return true
     }
 
     /** Releases the engine on its own thread. Call before the view goes away. */
