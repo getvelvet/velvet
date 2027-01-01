@@ -157,8 +157,9 @@ fn seriesRun(r: *Cursor) Error!?types.SeriesRun {
     return if (out.episodes != 0) out else null;
 }
 
-fn endedStatus(r: *Cursor) Error!bool {
+fn endedStatus(r: *Cursor) Error!?bool {
     const value = try r.text();
+    if (value.len == 0) return null;
     var buf: [16]u8 = undefined;
     if (value.len > buf.len) return false;
     const status = try value.view(&buf);
@@ -174,7 +175,7 @@ fn airing(r: *Cursor) Error!?types.AnimeAiringInfo {
     defer obj.deinit(r.a);
     var out = types.AnimeAiringInfo{};
     while (try r.field(enum { next_episode, next_airing_at, episode_count, status }, &obj)) |key| switch (key) {
-        .status => out.ended = try endedStatus(r),
+        .status => out.ended = (try endedStatus(r)) orelse false,
         .next_episode => out.next_episode = try r.uint(u32, std.math.maxInt(u32)),
         .next_airing_at => out.next_airing_at = try r.signed(i64),
         .episode_count => out.episode_count = try r.uint(u32, std.math.maxInt(u32)),

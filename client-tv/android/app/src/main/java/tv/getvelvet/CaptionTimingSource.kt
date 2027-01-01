@@ -19,16 +19,14 @@ internal fun captionPositionMs(positionMs: Long, audioDelayMs: Int): Long =
 // Media3 checks for a concrete TextRenderer when ending a stream. Shift only the
 // selected text samples so both stock renderers retain those hooks and share the
 // video clock. A cue at T is due when the audio playhead reaches T - delay.
-internal class CaptionTimingSource(source: MediaSource, audioDelayMs: Int) : WrappingMediaSource(source) {
-    private val delayUs = audioDelay(audioDelayMs) * 1_000L
-
+internal class CaptionTimingSource(source: MediaSource, private val audioDelayMs: () -> Int) : WrappingMediaSource(source) {
     override fun createPeriod(id: MediaSource.MediaPeriodId, allocator: Allocator, startPositionUs: Long): MediaPeriod =
-        CaptionPeriod(super.createPeriod(id, allocator, startPositionUs), delayUs)
+        CaptionPeriod(super.createPeriod(id, allocator, startPositionUs), audioDelayMs)
 
     override fun releasePeriod(mediaPeriod: MediaPeriod) = super.releasePeriod((mediaPeriod as CaptionPeriod).child)
 }
 
-private class CaptionPeriod(val child: MediaPeriod, private val delayUs: Long) : MediaPeriod by child {
+private class CaptionPeriod(val child: MediaPeriod, private val audioDelayMs: () -> Int) : MediaPeriod by child {
     override fun prepare(callback: MediaPeriod.Callback, positionUs: Long) {
         child.prepare(object : MediaPeriod.Callback {
             override fun onPrepared(mediaPeriod: MediaPeriod) = callback.onPrepared(this@CaptionPeriod)
@@ -52,14 +50,16 @@ private class CaptionPeriod(val child: MediaPeriod, private val delayUs: Long) :
             streams[i] = when {
                 stream == null || selections[i]?.trackGroup?.type != C.TRACK_TYPE_TEXT -> stream
                 previous?.child === stream -> previous
-                else -> CaptionStream(stream, delayUs)
+                else -> CaptionStream(stream, audioDelayMs)
             }
         }
         return selected
     }
 }
 
-internal class CaptionStream(val child: SampleStream, private val delayUs: Long) : SampleStream by child {
+internal class CaptionStream(val child: SampleStream, private val audioDelayMs: () -> Int) : SampleStream by child {
+    private val delayUs: Long get() = audioDelay(audioDelayMs()) * 1_000L
+
     override fun readData(holder: FormatHolder, buffer: DecoderInputBuffer, flags: Int): Int {
         val result = child.readData(holder, buffer, flags)
         if (result == C.RESULT_BUFFER_READ && !buffer.isEndOfStream) {
@@ -67,8 +67,9 @@ internal class CaptionStream(val child: SampleStream, private val delayUs: Long)
         } else if (result == C.RESULT_FORMAT_READ) {
             // Relative subsamples already follow the shifted sample timestamp.
             holder.format?.let { format ->
-                if (format.subsampleOffsetUs != Format.OFFSET_SAMPLE_RELATIVE && format.subsampleOffsetUs != C.TIME_UNSET) {
-                    holder.format = format.buildUpon().setSubsampleOffsetUs(format.subsampleOffsetUs - delayUs).build()
+                val shift = delayUs
+                if (shift != 0L && format.subsampleOffsetUs != Format.OFFSET_SAMPLE_RELATIVE && format.subsampleOffsetUs != C.TIME_UNSET) {
+                    holder.format = format.buildUpon().setSubsampleOffsetUs(format.subsampleOffsetUs - shift).build()
                 }
             }
         }

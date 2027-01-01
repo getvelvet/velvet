@@ -2868,7 +2868,7 @@ class VelvetPlaybackController(
                 } else {
                     defaultMediaSourceFactory.createMediaSource(mediaItem)
                 }
-                return if (audioDelayMs == 0) source else CaptionTimingSource(source, audioDelayMs)
+                return CaptionTimingSource(source) { audioDelayMs }
             }
         }
         return ExoPlayer.Builder(context, renderers)

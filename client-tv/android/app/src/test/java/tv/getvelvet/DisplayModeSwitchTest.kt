@@ -157,8 +157,10 @@ class DisplayModeSwitchTest {
                 return C.RESULT_BUFFER_READ
             }
         }
-        for (delay in listOf(-500, 0, 125, 500)) {
-            val stream = CaptionStream(raw, delay * 1_000L)
+        var delay = 0
+        val stream = CaptionStream(raw) { delay }
+        for (setting in listOf(0, -500, 125, 500, 0)) {
+            delay = setting
             val buffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL)
             stream.readData(FormatHolder(), buffer, 0)
             assertEquals(3_000_000L, videoReleasePositionUs(buffer.timeUs, delay))

@@ -1085,9 +1085,9 @@ test "Radar keeps ongoing, discovery and monitored shows, hides ended Library sh
     try app.setHistoryActionJson(EVERYONE);
     var page = try @import("json_parse.zig").parseFeedPage(t.allocator,
         \\{"feed":"library:tv","items":[
-        \\{"id":"series:4","kind":"series","title":"Night","run":{"episodes":12}},
+        \\{"id":"series:4","kind":"series","title":"Night","status":null,"run":{"episodes":12}},
         \\{"id":"series:5","kind":"series","watched":true,"status":"Returning Series"},
-        \\{"id":"anime:6","kind":"anime","airing":{"status":"finished"}},
+        \\{"id":"anime:6","kind":"anime","status":"","airing":{"status":"finished"}},
         \\{"id":"series:7","kind":"series","status":"Canceled"},
         \\{"id":"local:file","kind":"series"},
         \\{"id":"series:lshow_0123456789abcdef","kind":"series"}]}
@@ -1130,6 +1130,10 @@ test "Radar reads explicit ownership and completion on cards and series, includi
     defer page.deinit(t.allocator);
     app.openSeries(&page.items[0], .browse);
     try app.setSeriesJson(SHOW);
+    try t.expect(!app.canMonitorSeries());
+    try app.setSeriesJson(
+        \\{"status":null,"item":{"id":"series:4","kind":"series","status":""},"active_season":2}
+    );
     try t.expect(!app.canMonitorSeries());
     try app.setSeriesJson(
         \\{"ended":false,"owned":true,"item":{"id":"series:4","kind":"series"},"active_season":2}

@@ -595,7 +595,12 @@ class MainActivity :
     private var resumed = false
 
     /** The series screen the engine last asked for, so it can be refreshed after playback. */
-    private data class ShownSeries(val tmdbId: Long, val mediaId: String?, val season: Int?)
+    private data class ShownSeries(
+        val tmdbId: Long,
+        val mediaId: String?,
+        val season: Int?,
+        val pendingRequest: EngineCommand? = null,
+    )
 
     private var shownSeries: ShownSeries? = null
     private var backPressSeen = false
@@ -2899,6 +2904,14 @@ class MainActivity :
         workSpineByMediaId.clear()
         workDetailCache.clear()
         workSeasonEpisodesCache.clear()
+        // Before the first response, a legacy anime id has no resolved spine. Replay
+        // the original lookup with its TMDb/IMDb fallback and normal error handling.
+        when (val request = shown?.pendingRequest) {
+            is EngineCommand.LoadWork -> return loadWork(request)
+            is EngineCommand.LoadSeries -> return loadSeries(request)
+            is EngineCommand.LoadSeriesByShowId -> return loadSeriesByShowId(request)
+            else -> Unit
+        }
         // Keep the selected season even when the new filter changes the default season.
         when {
             shown == null -> return
@@ -3949,7 +3962,7 @@ class MainActivity :
         if (shownSeries?.tmdbId != command.tmdbId) detailNavGeneration++
         val generation = ++seriesGeneration
         seasonGeneration++ // a season still loading belongs to the previous show
-        shownSeries = ShownSeries(command.tmdbId, command.mediaId, null)
+        shownSeries = ShownSeries(command.tmdbId, command.mediaId, null, command)
         cachedFetch(
             key = ResponseCache.seriesKey(command.tmdbId),
             fetch = { brain.fetchSeries(command.tmdbId, onResult = it) },
@@ -3961,7 +3974,7 @@ class MainActivity :
             result.onSuccess { payload ->
                 indexSeries(command.tmdbId, command.mediaId, payload.json)
                 shownSeries?.takeIf { it.tmdbId == command.tmdbId && it.season == null }?.let {
-                    shownSeries = it.copy(season = payload.json.intOrNull("active_season"))
+                    shownSeries = it.copy(season = payload.json.intOrNull("active_season"), pendingRequest = null)
                 }
                 engine?.setSeriesJson(payload.raw)
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
@@ -4008,7 +4021,7 @@ class MainActivity :
         if (shownSeries?.mediaId != command.mediaId) detailNavGeneration++
         val generation = ++seriesGeneration
         seasonGeneration++
-        shownSeries = ShownSeries(0L, command.mediaId, null)
+        shownSeries = ShownSeries(0L, command.mediaId, null, command)
         fun tmdbIdOf(json: JSONObject) =
             json.optJSONObject("item")?.optJSONObject("ids")?.longOrNull("tmdb")?.takeIf { it > 0L }
         cachedFetch(
@@ -4056,7 +4069,7 @@ class MainActivity :
 
     private fun loadSeasonByShowId(command: EngineCommand.LoadSeasonByShowId) {
         val generation = ++seasonGeneration
-        shownSeries = shownSeries?.copy(season = command.season)
+        shownSeries = shownSeries?.copy(season = command.season, pendingRequest = null)
         brain.fetchSeason(command.showId, command.season) { result ->
             if (generation != seasonGeneration) return@fetchSeason
             result.onSuccess { payload ->
@@ -4248,7 +4261,7 @@ class MainActivity :
         if (shownSeries?.mediaId != command.mediaId) detailNavGeneration++
         val generation = ++seriesGeneration
         seasonGeneration++
-        shownSeries = ShownSeries(0L, command.mediaId, null)
+        shownSeries = ShownSeries(0L, command.mediaId, null, command)
         cachedFetch(
             key = ResponseCache.workKey(command.mediaId),
             fetch = { brain.fetchWorkDetail(command.mediaId, command.workId, onResult = it) },
@@ -4266,7 +4279,7 @@ class MainActivity :
                 if (nativeId != null) rememberWorkSpine(nativeId, payload.json)
                 val shownId = nativeId ?: command.mediaId
                 shownSeries?.takeIf { it.mediaId == command.mediaId && it.season == null }?.let {
-                    shownSeries = it.copy(mediaId = shownId, season = payload.json.intOrNull("active_season"))
+                    shownSeries = it.copy(mediaId = shownId, season = payload.json.intOrNull("active_season"), pendingRequest = null)
                 }
                 engine?.setSeriesJson(payload.raw)
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
