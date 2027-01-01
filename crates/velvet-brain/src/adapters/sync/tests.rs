@@ -5,6 +5,7 @@ use crate::season::radar::{
     self as evidence,
     tests::{brain, disk, publish, request},
 };
+use std::collections::BTreeMap;
 use velvet_db::adapters::AdapterUnit;
 use velvet_plugins::AdapterSecret;
 use velvet_proto::{
@@ -2266,6 +2267,7 @@ async fn a_passing_failure_in_the_background_keeps_the_library() {
         config.allow_private_network = true;
         config.token = Some("fixture".into());
         scope.scope_key = crate::adapters::compute_scope_key(&config);
+        scope.server_id = Some("fixture".into());
         state
             .adapters
             .replace_configs(&[(ADAPTER.into(), config)].into());
@@ -2310,6 +2312,11 @@ async fn a_passing_failure_in_the_background_keeps_the_library() {
             assert!(!runtime.can_retry(), "{case}");
             fail_catalog(&state).await;
             assert!(runtime.can_retry(), "{case}");
+            // And it still does after the schedule found the server away.
+            let _ = sync_locked(&state, ADAPTER, trigger, &mut Default::default()).await;
+            assert!(runtime.can_retry(), "{case}");
+            let chosen = state.adapters.load_selection(&state.db, uid, true).await;
+            assert!(chosen.unwrap().is_some(), "{case}");
         }
     }
     served.abort();
@@ -2414,5 +2421,140 @@ async fn parts_on_a_server_are_joined_only_within_a_folder_or_library() {
         let r = state.resolve_streams(request(8)).await.unwrap();
         assert_eq!(r.candidates.len(), 2);
         assert_eq!(!r.episode_parts.is_empty(), joined, "{kind:?} {places:?}");
+    }
+}
+
+/// Answers a probe as some server, and then the path that fails.
+async fn flaky_server(
+    kind: AdapterKind,
+    id: Option<&'static str>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{Json, http::StatusCode, response::IntoResponse};
+    use serde_json::json;
+
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+        match (kind, uri.path()) {
+            (AdapterKind::Jellyfin, path) if path.starts_with("/System/Info") => {
+                Json(json!({"Id": id})).into_response()
+            }
+            (AdapterKind::Plex, "/") => {
+                Json(json!({"MediaContainer": {"machineIdentifier": id}})).into_response()
+            }
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, task)
+}
+
+/// Index one episode from the server `fixture` at this address.
+async fn index_from(state: &BrainState, kind: AdapterKind, url: &str) -> (AdapterSecret, String) {
+    let (mut config, mut scope) = configure_as(state, kind);
+    config.url = url.into();
+    config.allow_private_network = true;
+    config.token = Some("fixture".into());
+    scope.scope_key = crate::adapters::compute_scope_key(&config);
+    scope.server_id = Some("fixture".into());
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), config.clone())].into());
+    let row = item(state, "episode", 8);
+    let uid = row.variants[0].variant.variant_uid.clone();
+    index(state, &scope, &[row]).await.unwrap();
+    (config, uid)
+}
+
+/// What a restart does to the adapters: same secrets, nothing in memory.
+fn restart(state: &BrainState, config: &AdapterSecret) {
+    state.adapters.replace_configs(&BTreeMap::new());
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), config.clone())].into());
+}
+
+async fn sync_in_background(state: &BrainState, uid: &str) -> bool {
+    let result = sync_locked(state, ADAPTER, Trigger::Background, &mut Default::default()).await;
+    assert!(result.unwrap_err().is_transient());
+    let source = state.adapters.load_source(&state.db, uid).await.unwrap();
+    source.is_some()
+}
+
+#[tokio::test]
+async fn after_a_restart_another_server_is_noticed_before_the_probe_ends() {
+    for kind in [AdapterKind::Jellyfin, AdapterKind::Plex] {
+        for (id, kept) in [
+            (Some("fixture"), true),
+            (Some("other"), false),
+            (Some(" "), false),
+            (None, false),
+        ] {
+            let (_dir, state) = brain().await;
+            let (url, server) = flaky_server(kind, id).await;
+            let (config, uid) = index_from(&state, kind, &url).await;
+            restart(&state, &config);
+            let runtime = state.adapters.enabled_runtime(ADAPTER).unwrap();
+            assert!(runtime.retry().published.is_none());
+            assert_eq!(
+                sync_in_background(&state, &uid).await,
+                kept,
+                "{kind:?} {id:?}"
+            );
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_passing_failure_after_new_credentials_withdraws_the_old_library() {
+    // Nothing listens here any more.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+    for kind in [
+        AdapterKind::Jellyfin,
+        AdapterKind::Plex,
+        AdapterKind::Webdav,
+    ] {
+        // Changed in the running Brain, and while it was off.
+        for restarted in [false, true] {
+            let (_dir, state) = brain().await;
+            let (mut config, uid) = index_from(&state, kind, &url).await;
+            restart(&state, &config);
+            assert!(sync_in_background(&state, &uid).await, "same credentials");
+
+            let old = config.clone();
+            config.token = Some("rotated".into());
+            assert_eq!(
+                crate::adapters::compute_scope_key(&old),
+                crate::adapters::compute_scope_key(&config)
+            );
+            if restarted {
+                restart(&state, &config);
+            } else {
+                state
+                    .adapters
+                    .replace_configs(&[(ADAPTER.into(), config.clone())].into());
+            }
+            assert!(!sync_in_background(&state, &uid).await, "{kind:?}");
+
+            // A good sync with the new token is trusted from then on.
+            let mut scope = state.db.adapter_scope(ADAPTER).await.unwrap().unwrap();
+            scope.status = "ok".into();
+            index(&state, &scope, &[item(&state, "episode", 8)])
+                .await
+                .unwrap();
+            assert!(sync_in_background(&state, &uid).await, "{kind:?}");
+            restart(&state, &config);
+            assert!(sync_in_background(&state, &uid).await, "{kind:?}");
+            // The old token is the changed one now.
+            restart(&state, &old);
+            assert!(!sync_in_background(&state, &uid).await, "{kind:?}");
+
+            let mark = state.db.kv_get("adapter:den:synced-config").await;
+            let mark = mark.unwrap().unwrap();
+            assert!(!mark.contains("rotated") && mark.len() == 64);
+        }
     }
 }

@@ -381,13 +381,15 @@ impl AdapterRuntime {
 
     /// The server ID precedes the Jellyfin user, views and catalog pages.
     /// Withdraw a mismatched copy as soon as each fact arrives, even if the
-    /// caller is cancelled while waiting for the very next response.
+    /// caller is cancelled while waiting for the very next response. `seen`
+    /// hears which server answered, or that it didn't say.
     async fn probe_current(
         &self,
         http: &AdapterHttp,
         device_id: &str,
         generation: u64,
         trigger: sync::Trigger,
+        seen: impl Fn(Option<&str>),
     ) -> Result<AdapterProbeResult, AdapterError> {
         // A diagnostic can overlap a successful sync without changing the
         // configuration generation. Its reply belongs to the old snapshot.
@@ -399,6 +401,7 @@ impl AdapterRuntime {
             .then_some(retry)
         };
         let observe = |server: Option<&str>, user: Option<&str>| {
+            seen(server);
             if let Some(mut retry) = current() {
                 retry.observe(server, user);
             }
@@ -699,6 +702,11 @@ impl AdaptersService {
         Some((rt.secret.clone(), rt.generation.load(Ordering::Acquire)))
     }
 
+    /// Identifies a configuration, credentials included, without revealing it.
+    fn config_mark(&self, runtime: &AdapterRuntime) -> String {
+        hex::encode(hmac::sign(&self.uid_key, &runtime.fingerprint))
+    }
+
     /// When this generation of the configuration last synced successfully.
     fn synced_at(&self, id: &str, generation: u64) -> Option<tokio::time::Instant> {
         let runtime = self.enabled_runtime(id)?;
@@ -897,7 +905,13 @@ impl AdaptersService {
             if probe && secret.enabled && secret.problem.is_none() && url_valid {
                 let device_id = self.device_id_for(&id);
                 let probe = runtime
-                    .probe_current(&self.http, &device_id, generation, sync::Trigger::Requested)
+                    .probe_current(
+                        &self.http,
+                        &device_id,
+                        generation,
+                        sync::Trigger::Requested,
+                        |_| {},
+                    )
                     .await;
                 match probe {
                     Ok(res) => {
@@ -1973,6 +1987,7 @@ async fn validate_adapter(
                     &device_id,
                     generation,
                     sync::Trigger::Requested,
+                    |_| {},
                 )
                 .await;
             (Some(id), probe)

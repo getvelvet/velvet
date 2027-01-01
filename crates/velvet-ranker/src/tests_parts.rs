@@ -552,11 +552,100 @@ fn an_episode_titled_part_two_survives_next_to_a_split_copy() {
     assert_eq!(later, [two]);
     assert_eq!(names(&rows), [whole, one, two]);
     assert!(!labelled(&rows[0]));
+}
 
-    // Every part can have a title of its own in front.
-    let titled = [
-        "Show S01E08 The Start Part 1.mkv",
-        "Show S01E08 The End Part 2.mkv",
+#[test]
+fn another_title_in_front_of_the_number_is_another_episode() {
+    let (one, two) = (
+        "Show S01E08 Pilot Part 1 1080p.mkv",
+        "Show S01E08 Pilot Part 2 1080p.mkv",
+    );
+    let whole = "Show S01E08 Finale Part 2 2160p.mkv";
+    for order in [[whole, one, two], [two, whole, one], [one, two, whole]] {
+        let mut rows = scored(&order);
+        let (copies, later) = split(&mut rows);
+        assert_eq!(copies, [[one, two]], "{order:?}");
+        assert_eq!(later, [two], "{order:?}");
+        assert!(!rows.iter().any(|c| c.raw_title == whole && labelled(c)));
+        // It keeps its place among the others.
+        let first = if order[0] == whole { whole } else { one };
+        assert_eq!(names(&rows)[0], first, "{order:?}");
+    }
+    let (copies, later) = split(&mut scored(&[whole, one]));
+    assert!(copies.is_empty() && later.is_empty());
+
+    // The same title from another group is still no beginning.
+    let [a1, a2, b2] = [
+        "Show.S01E08.Pilot.Part.1.1080p.x264-GRP1.mkv",
+        "Show.S01E08.Pilot.Part.2.1080p.x264-GRP1.mkv",
+        "Show.S01E08.Pilot.Part.2.1080p.x264-GRP2.mkv",
     ];
-    assert_eq!(split(&mut scored(&titled)).0, [titled]);
+    let mut rows = scored(&[b2, a2, a1]);
+    let (copies, later) = split(&mut rows);
+    assert_eq!(copies, [[a1, a2]]);
+    assert_eq!(later, [a2, b2]);
+    assert_eq!(names(&rows), [a1, a2, b2]);
+}
+
+#[test]
+fn a_group_in_front_of_the_part_number_counts() {
+    for (name, group, title, heading) in [
+        ("Show.S01E08.1080p.x264-GRP1.pt1.mkv", "grp1", "", ""),
+        (
+            "Show.S01E08.1080p.WEB-DL.DDP5.1.H.264-Ntb.pt1.mkv",
+            "ntb",
+            "",
+            "",
+        ),
+        (
+            "Show.S01E08.1080p.WEB-GRP1.Part.1.Title.One.mkv",
+            "grp1",
+            "Title One",
+            "",
+        ),
+        ("Show S01E08 1080p x264-GRP1 - Part 1.mkv", "grp1", "", ""),
+        ("Show S01E08 [GRP1] Part 1.mkv", "grp1", "", ""),
+        ("Show.S01E08-GRP1.pt1.mkv", "grp1", "", ""),
+        (
+            "Show.S01E08.Pilot.1080p.BluRay.x264-GRP1.pt1.mkv",
+            "grp1",
+            "",
+            "pilot",
+        ),
+        // Not groups.
+        ("Show.S01E08.1080p.WEB-DL.H.264.pt1.mkv", "", "", ""),
+        ("Show S01E08 Spider-Man Part 1.mkv", "", "", "spider man"),
+        ("Show.S01E08.1080p.Spider-Man.pt1.mkv", "", "", "spider man"),
+    ] {
+        let label = parse_part(name).unwrap_or_else(|| panic!("no part in {name}"));
+        let text = |s: Option<String>| s.unwrap_or_default();
+        assert_eq!(
+            (label.base.as_str(), label.number),
+            ("show s01e08", 1),
+            "{name}"
+        );
+        assert_eq!(
+            (text(label.group), text(label.title), label.heading),
+            (group.to_owned(), title.to_owned(), heading.to_owned()),
+            "{name}"
+        );
+    }
+
+    let name = |n, group| format!("Show.S01E08.1080p.x264-{group}.pt{n}.mkv");
+    let (a1, a2) = (name(1, "GRP1"), name(2, "GRP1"));
+    let (b1, b2) = (name(1, "GRP2"), name(2, "GRP2"));
+    // Two releases, each without its other half.
+    let mut rows = scored(&[&b2, &a1]);
+    let (copies, later) = split(&mut rows);
+    assert!(copies.is_empty());
+    assert_eq!(later, [b2.as_str()]);
+    assert_eq!(names(&rows), [&a1, &b2]);
+    // Both of them whole.
+    let (mut copies, _) = split(&mut scored(&[&b2, &a1, &a2, &b1]));
+    copies.sort();
+    assert_eq!(copies, [[a1.as_str(), &a2], [&b1, &b2]]);
+    // The same group on either side of the number is one release.
+    let behind = "Show.S01E08.pt2.1080p.x264-GRP1.mkv";
+    let (copies, _) = split(&mut scored(&[&a1, behind]));
+    assert_eq!(copies, [[a1.as_str(), behind]]);
 }

@@ -1,7 +1,10 @@
 //! The effective inventory is empty while a server is unreachable, even
 //! though the last successful crawl stays in the database for recovery.
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use super::*;
 use crate::{adapters::AdapterRuntime, local::InventoryChanges};
@@ -36,13 +39,24 @@ impl Snapshot {
     }
 }
 
+/// Which configuration the stored inventory was indexed with.
+fn config_key(id: &str) -> String {
+    format!("adapter:{id}:synced-config")
+}
+
 pub(super) struct Publication<'a> {
     state: &'a BrainState,
     id: &'a str,
     trigger: Trigger,
     /// The catalog is being offered from a sync of this very server.
     available: bool,
+    /// It was indexed with the very configuration that is in use now. A new
+    /// token can belong to an account that may see less.
+    same_config: bool,
+    /// The server it was indexed from.
     server_id: Option<String>,
+    /// This sync reached some other server, even if it got no further.
+    strayed: bool,
     published: Option<Arc<CatalogIdentity>>,
     pub(super) runtime: Arc<AdapterRuntime>,
     generation: u64,
@@ -70,8 +84,15 @@ impl<'a> Publication<'a> {
             .adapter_scope(id)
             .await
             .map_err(|_| AdapterError::InvalidResponse)?
-            .filter(|s| s.status == "ok" && s.scope_key == runtime.scope_key);
-        let available = scope.is_some();
+            .filter(|s| s.scope_key == runtime.scope_key);
+        let available = scope.as_ref().is_some_and(|s| s.status == "ok");
+        // In the database, since credentials can also change while the Brain
+        // is off.
+        let same_config = state
+            .db
+            .kv_get(&config_key(id))
+            .await
+            .is_ok_and(|mark| mark == Some(state.adapters.config_mark(&runtime)));
         let previous = if available {
             runtime
                 .inventory
@@ -109,7 +130,11 @@ impl<'a> Publication<'a> {
             id,
             trigger,
             available,
-            server_id: scope.and_then(|s| s.server_id),
+            same_config,
+            server_id: scope
+                .and_then(|s| s.server_id)
+                .filter(|id| !id.trim().is_empty()),
+            strayed: false,
             published,
             runtime,
             generation,
@@ -123,6 +148,7 @@ impl<'a> Publication<'a> {
         &mut self,
         device_id: &str,
     ) -> Result<AdapterProbeResult, AdapterError> {
+        let strayed = AtomicBool::new(false);
         let probe = self
             .runtime
             .probe_current(
@@ -130,8 +156,17 @@ impl<'a> Publication<'a> {
                 device_id,
                 self.generation,
                 self.trigger,
+                |server| {
+                    let server = server.filter(|id| !id.trim().is_empty());
+                    if server != self.server_id.as_deref() {
+                        strayed.store(true, Ordering::Relaxed);
+                    }
+                },
             )
-            .await?;
+            .await;
+        // The next request can fail before the probe has a result.
+        self.strayed = strayed.into_inner();
+        let probe = probe?;
         self.catalog = CatalogIdentity::from_probe(self.runtime.secret.kind, &probe);
         Ok(probe)
     }
@@ -159,6 +194,9 @@ impl<'a> Publication<'a> {
     /// Nothing seen in this sync says the catalog belongs to another server
     /// or account than the one it was indexed from.
     fn same_catalog(&self) -> bool {
+        if !self.same_config || self.strayed {
+            return false;
+        }
         if let Some(before) = &self.published {
             return self
                 .runtime
@@ -184,11 +222,12 @@ impl<'a> Publication<'a> {
         transient: bool,
     ) {
         // Nobody asked for a background sync, so a dropped packet during one
-        // must not take a working library away. Health and the receipt show
-        // the failure, and the scheduler tries again.
+        // must not take a working library away, or the copies offered for a
+        // manual try since an earlier failure. Health and the receipt show
+        // this one, and the scheduler tries again.
         if self.trigger == Trigger::Background
             && transient
-            && self.available
+            && (self.available || self.runtime.can_retry())
             && self.live()
             && self.same_catalog()
         {
@@ -251,6 +290,18 @@ impl<'a> Publication<'a> {
             })
             .await
             .map_err(|_| AdapterError::InvalidResponse)?;
+        if !self.same_config
+            && let Err(error) = self
+                .state
+                .db
+                .kv_set(
+                    &config_key(self.id),
+                    &self.state.adapters.config_mark(&self.runtime),
+                )
+                .await
+        {
+            tracing::debug!(adapter = %self.id, %error, "could not note the synced configuration");
+        }
         let next = if rebuilt {
             Arc::new(next)
         } else {

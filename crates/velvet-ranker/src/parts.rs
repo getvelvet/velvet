@@ -36,7 +36,8 @@ pub struct PartLabel {
     pub total: Option<u16>,
     /// The segment title behind the number.
     pub title: Option<String>,
-    /// The episode title in front of the number, in lowercase words.
+    /// The episode title in front of the number, in lowercase words. `Pilot
+    /// Part 1` and `Finale Part 2` are two episodes, not two parts.
     pub heading: String,
     /// Who released the file, in lowercase.
     pub group: Option<String>,
@@ -217,6 +218,51 @@ fn is_tag(tokens: &[Token], i: usize) -> bool {
         || ((token.is("h") || token.is("x")) && next(&["264", "265"]))
 }
 
+/// Which tokens only describe the release: tags, and what belongs to one,
+/// such as the second half of `WEB-DL`, `H.264` and `DDP5.1`.
+fn release_words(all: &[Token]) -> Vec<bool> {
+    const ENDINGS: &[&str] = &["dl", "rip", "ray", "hd", "ma", "264", "265"];
+    let mut words: Vec<bool> = Vec::with_capacity(all.len());
+    for (i, token) in all.iter().enumerate() {
+        let after = i > 0 && words[i - 1];
+        let digit = token.text.len() == 1 && token.text.as_bytes()[0].is_ascii_digit();
+        words.push(
+            is_tag(all, i)
+                || (after && (digit || ENDINGS.iter().any(|w| token.is(w))))
+                || (token.is("web") && (after || (i + 1 < all.len() && is_tag(all, i + 1)))),
+        );
+    }
+    words
+}
+
+/// The group in front of a part number: `1080p.x264-GRP.pt1` or `[GRP] pt1`.
+/// A hyphen inside a title doesn't follow a release tag.
+fn leading_group(
+    stem: &str,
+    all: &[Token],
+    release: &[bool],
+    mut range: std::ops::Range<usize>,
+) -> Option<usize> {
+    range.find(|&i| {
+        let Some(previous) = i.checked_sub(1) else {
+            return false;
+        };
+        let token = &all[i];
+        let before = &stem[all[previous].end()..token.start];
+        !release[i]
+            && !token.text.bytes().all(|b| b.is_ascii_digit())
+            && ((before.ends_with('[') && stem[token.end()..].starts_with(']'))
+                || (before == "-" && (release[previous] || written_like_group(stem, token))))
+    })
+}
+
+/// `NTb` or `GRP1` in a name that isn't written in plain words.
+fn written_like_group(stem: &str, token: &Token) -> bool {
+    !stem.contains(' ')
+        && (token.text.chars().filter(|c| c.is_uppercase()).count() > 1
+            || token.text.bytes().any(|b| b.is_ascii_digit()))
+}
+
 /// The group at the end of a name, as the token it is: `1080p.x264-GRP` or
 /// `[GRP]`. A dash can also lead into a title, so without a release tag in
 /// front only what is written like a group (`NTb`, `GRP1`) counts as one.
@@ -238,10 +284,8 @@ fn trailing_group(stem: &str, all: &[Token], last: usize) -> Option<usize> {
         .iter()
         .any(|w| token.is(w));
     let tagged = (last + 1..i).any(|k| is_tag(all, k));
-    let written_like_one = !stem.contains(' ')
-        && (token.text.chars().filter(|c| c.is_uppercase()).count() > 1
-            || token.text.bytes().any(|b| b.is_ascii_digit()));
-    (before == "-" && after.is_empty() && !word && (tagged || written_like_one)).then_some(i)
+    (before == "-" && after.is_empty() && !word && (tagged || written_like_group(stem, token)))
+        .then_some(i)
 }
 
 /// Read the part number of a file name. It counts right after the episode
@@ -276,6 +320,7 @@ pub fn parse_part(filename: &str) -> Option<PartLabel> {
         }
     }
     let first = episode.map_or(0, |end| all.iter().take_while(|t| t.start < end).count());
+    let release = release_words(&all);
     let mut found = None;
     for i in first..all.len() {
         let Some((number, last)) = part_at(stem, &all, i) else {
@@ -295,7 +340,8 @@ pub fn parse_part(filename: &str) -> Option<PartLabel> {
             // One file with both parts is a whole episode.
             return None;
         }
-        let after_label = episode.is_some() && (first..i).all(|k| is_tag(&all, k));
+        let group = leading_group(stem, &all, &release, first..i);
+        let after_label = episode.is_some() && (first..i).all(|k| release[k] || Some(k) == group);
         let at_end = last + 1 == all.len()
             || is_tag(&all, last + 1)
             || trailing_group(stem, &all, last) == Some(last + 1);
@@ -307,9 +353,10 @@ pub fn parse_part(filename: &str) -> Option<PartLabel> {
         }
     }
     let (marker, number, total, last) = found?;
-    let words = |range: std::ops::Range<usize>, tags: bool| {
+    let in_front = leading_group(stem, &all, &release, first..marker);
+    let words = |range: std::ops::Range<usize>, everything: bool| {
         range
-            .filter(|&k| tags || !is_tag(&all, k))
+            .filter(|&k| everything || !(release[k] || Some(k) == in_front))
             .map(|k| all[k].text.to_lowercase())
             .collect::<Vec<_>>()
             .join(" ")
@@ -326,6 +373,7 @@ pub fn parse_part(filename: &str) -> Option<PartLabel> {
             String::new()
         },
         group: group
+            .or(in_front)
             .map(|i| all[i].text)
             .or(leading)
             .map(|g| g.trim().to_lowercase()),
@@ -385,7 +433,6 @@ struct Release {
     source: u8,
     codec: u8,
     hdr: u8,
-    heading: String,
 }
 
 impl Release {
@@ -405,14 +452,7 @@ impl Release {
             },
             codec: name.codec,
             hdr: name.hdr,
-            heading: label.heading.clone(),
         }
-    }
-
-    /// `pt2` continues `pt1`, and `The End Part 2` continues `The Start Part 1`.
-    /// Next to a `pt1`, `The End Part 2` is an episode with that title.
-    fn same_style(&self, other: &Self) -> bool {
-        self.heading.is_empty() == other.heading.is_empty()
     }
 
     /// Nothing in the two names rules out that they are one release.
@@ -420,18 +460,16 @@ impl Release {
         fn agree<T: PartialEq + Default>(a: &T, b: &T) -> bool {
             a == b || *a == T::default() || *b == T::default()
         }
-        self.same_style(other)
-            && agree(&self.group, &other.group)
+        agree(&self.group, &other.group)
             && agree(&self.height, &other.height)
             && agree(&self.source, &other.source)
             && agree(&self.codec, &other.codec)
     }
 
     /// How alike two names are, the strongest evidence first.
-    fn likeness(&self, other: &Self) -> [bool; 6] {
+    fn likeness(&self, other: &Self) -> [bool; 5] {
         [
             self.group == other.group,
-            self.heading == other.heading,
             self.height == other.height,
             self.source == other.source,
             self.codec == other.codec,
@@ -531,13 +569,13 @@ pub fn order_episode_parts(
     candidates: &mut Vec<StreamCandidate>,
     scope: impl Fn(&StreamCandidate) -> Option<String>,
 ) -> SplitEpisodes {
-    let mut sets: Vec<((String, String), Vec<Member>)> = Vec::new();
+    let mut sets: Vec<([String; 3], Vec<Member>)> = Vec::new();
     for (index, c) in candidates.iter().enumerate() {
         let Some(scope) = scope(c) else { continue };
         let Some(label) = parse_part(c.filename.as_deref().unwrap_or(&c.raw_title)) else {
             continue;
         };
-        let key = (scope, label.base.clone());
+        let key = [scope, label.base.clone(), label.heading.clone()];
         let member = Member {
             index,
             release: Release::of(c, &label),
@@ -621,7 +659,6 @@ pub fn order_episode_parts(
             }
             let Some((anchor, first)) = starts
                 .iter()
-                .filter(|(_, copy)| copy.release.same_style(&m.release))
                 .map(|(anchor, copy)| (*anchor, members[copy.parts[0]].index))
                 .min()
             else {
