@@ -826,40 +826,66 @@ fn caught(
 }
 
 /// A file that was being opened when its lease ended is not served.
-#[tokio::test]
-async fn a_file_opened_while_its_lease_ends_is_gone() {
+#[test]
+fn a_file_opened_while_its_lease_ends_is_gone() {
+    // With one blocking thread, the test decides when the file is opened.
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for method in [Method::GET, Method::HEAD] {
+                lease_ends_while_the_file_is_opened(method).await;
+            }
+        });
+}
+
+async fn lease_ends_while_the_file_is_opened(method: Method) {
     use crate::watch::routes::original_file;
     use axum::extract::{Path, RawQuery, State};
     use axum::http::{HeaderMap, StatusCode};
 
-    for method in [Method::GET, Method::HEAD] {
-        let lib = Library::new(LocalLibraryKind::Movies);
-        let at = "Dune (2021) {tmdb-5}/Dune (2021).mp4";
-        lib.video(at);
-        let brain = lib.open().await;
-        let id = file_at(&brain, at).await.file_id;
-        let source = brain.local_source(Some(&id), None).await.unwrap().unwrap();
-        let session = caught(&brain, &source, "phone");
-        let held = Arc::strong_count(&source);
-        let mut reply = Box::pin(original_file(
-            State(brain.clone()),
-            method.clone(),
-            Path(session.sid.clone()),
-            RawQuery(Some(format!("c={}", session.capability()))),
-            HeaderMap::new(),
-        ));
-        assert!(futures::poll!(reply.as_mut()).is_pending());
-        // The blocking open lets go of the source once it has the file.
-        let opened = async {
-            while Arc::strong_count(&source) > held {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        };
-        let opened = tokio::time::timeout(Duration::from_secs(5), opened).await;
-        opened.expect("the file must open");
-        source.lease.revoke();
-        assert_eq!(reply.await.status(), StatusCode::GONE, "{method}");
-    }
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let at = "Dune (2021) {tmdb-5}/Dune (2021).mp4";
+    lib.video(at);
+    let brain = lib.open().await;
+    let id = file_at(&brain, at).await.file_id;
+    let source = brain.local_source(Some(&id), None).await.unwrap().unwrap();
+    let session = caught(&brain, &source, "phone");
+    let held = Arc::strong_count(&source);
+
+    // Keep the blocking thread busy, so that the open has to queue. A failed
+    // assertion drops `release`, which frees the thread too.
+    let (entered, busy) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || {
+        entered.send(()).unwrap();
+        let _ = gate.recv();
+    });
+    busy.await.unwrap();
+
+    let mut reply = Box::pin(original_file(
+        State(brain.clone()),
+        method.clone(),
+        Path(session.sid.clone()),
+        RawQuery(Some(format!("c={}", session.capability()))),
+        HeaderMap::new(),
+    ));
+    assert!(futures::poll!(reply.as_mut()).is_pending());
+    assert!(Arc::strong_count(&source) > held, "the open must be queued");
+    drop(release);
+    blocker.await.unwrap();
+    // The blocking open lets go of the source once it has the file.
+    let opened = async {
+        while Arc::strong_count(&source) > held {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let opened = tokio::time::timeout(Duration::from_secs(5), opened).await;
+    opened.expect("the file must open");
+    source.lease.revoke();
+    assert_eq!(reply.await.status(), StatusCode::GONE, "{method}");
 }
 
 /// Nor does a claim that was under way, or an undo, move the playhead or touch the TV.
