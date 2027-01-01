@@ -4276,18 +4276,16 @@ async fn resolve_heuristic(
         .media
         .is_some_and(|m| crate::parse_work_id(m).is_some() || crate::parse_anilist_id(m).is_some());
     let req_episode = request.episode;
-    // Native episodes are work-relative. Never let a spine part index
-    // such as S02E01 miss the cour-relative S01E01 inside a pack.
-    let req_season = if is_native_media {
-        req_episode.map(|_| 1)
-    } else {
-        request.season
-    };
     // Native cours linked to a TMDb show: a torrent's files follow either the
     // show's numbering (found by an IMDb/TMDb-numbered scraper, e.g. Frieren
     // cour 2 E2 = S01E30 in a S01E01..S01E38 pack) or the cour's own (a SeaDex
     // or Nyaa find). The resolve recorded which; try that first, then the other.
     let native_plan: Vec<FileCoords> = match (request.media, req_episode) {
+        // A special already uses the show's coordinates. Neither a recorded
+        // regular unit nor the cour-local S01 fallback can identify it.
+        (Some(_), Some(unit)) if is_native_media && request.season == Some(0) => {
+            vec![(Some(0), Some(unit))]
+        }
         (Some(media_id), Some(unit)) if is_native_media => {
             let local = (Some(1u16), Some(unit));
             let (primary_show, tmdb_span) = match state.native_show_coords(media_id, unit).await {
@@ -4307,7 +4305,7 @@ async fn resolve_heuristic(
     };
     let lan = origin.is_lan();
     let mapped_fut = async {
-        match (request.media, req_season, req_episode) {
+        match (request.media, request.season, req_episode) {
             // Native `al:` / `work:` episodes follow `native_plan` instead.
             _ if is_native_media => None,
             // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
@@ -4340,7 +4338,7 @@ async fn resolve_heuristic(
     let (play_season, play_episode) = match (mapped, native_plan.first()) {
         (Some(m), _) => (Some(m.season), Some(m.episode)),
         (None, Some(&first)) => first,
-        (None, None) => (req_season, req_episode),
+        (None, None) => (request.season, req_episode),
     };
     let play = DebridPlay {
         providers,
@@ -6822,6 +6820,65 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use velvet_plugins::SecretConfig;
     use velvet_proto::{MediaKind, WatchProgress};
+
+    #[tokio::test]
+    async fn native_special_plays_s00_from_a_pack_with_regular_and_crosswalk_episodes() {
+        let (_, state, dir) = test_server().await;
+        let (work, req) = crate::anime_crosswalk::test_cour::setup(&state).await;
+        let hash = "a".repeat(40);
+        // One pack, three distinct file selectors. Regular cour E1 maps to S01E13.
+        for (season, episode) in [(1, 1), (1, 13), (0, 1)] {
+            let filename = format!("Story.S{season:02}E{episode:02}.mkv");
+            state.preflight.memo.publish(
+                (
+                    Some("fixture".into()),
+                    hash.clone(),
+                    velvet_plugins::FileSelector::heuristic(None, Some(season), Some(episode)),
+                    true,
+                    state.plugins.provider_generation(),
+                ),
+                ResolvedPlayback::direct(
+                    format!("https://example.invalid/{filename}"),
+                    vec![],
+                    Some(filename),
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+            );
+        }
+        for media in [format!("work:{work}"), req.media_id] {
+            state.preflight.note_native_numbering(
+                &media,
+                1,
+                &hash,
+                crate::preflight::NativeNumbering {
+                    season: 1,
+                    episode: 13,
+                    show_first: true,
+                },
+            );
+            let selection = crate::season::Selection {
+                media: Some(&media),
+                season: Some(0),
+                episode: Some(1),
+                unit: Some(1),
+                providers: [Some("fixture"), None],
+                ..Default::default()
+            };
+            let (playback, ..) = resolve_heuristic(
+                &state,
+                &selection,
+                &hash,
+                crate::debrid_play::RouteOrigin::Lan,
+            )
+            .await
+            .unwrap();
+            assert_eq!(playback.filename.as_deref(), Some("Story.S00E01.mkv"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn native_file_order_only_uses_current_show_coordinates() {
