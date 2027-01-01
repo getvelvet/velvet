@@ -7,7 +7,7 @@
 //! - Franchise Spine & Work-Native detail / units / timeline / audio-mode prefs APIs
 //!   with unaired-episode clamping and Latin-safe TV display titles.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ use velvet_proto::{
 };
 
 use crate::BrainState;
+use crate::library::EpisodeScope;
 
 /// Rolling rate-limit budget for public AniList GraphQL calls (paced below
 /// AniList's degraded 30/min threshold, honoring explicit `Retry-After`).
@@ -1079,6 +1080,8 @@ pub(crate) async fn work_to_media_item(
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: false,
         watched: false,
     }
@@ -1195,6 +1198,8 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: false,
         watched: false,
     };
@@ -1496,8 +1501,12 @@ fn regular_unit_count(work: &WorkRecord, schedule: Option<&WorkSchedule>) -> u32
 /// Only the page offset counts both kinds.
 #[derive(Default)]
 struct LocalWorkUnits {
+    owned: BTreeSet<u32>,
     copies: HashMap<u32, Vec<(velvet_db::local::LocalFile, velvet_db::local::LocalUnit)>>,
     specials: Vec<(u32, WorkUnitItem)>,
+    /// Specials an `.nfo` describes or places. A stray S00 number in a
+    /// filename is owned, but adds nothing to the full catalog.
+    described: HashSet<u32>,
 }
 
 impl LocalWorkUnits {
@@ -1506,39 +1515,72 @@ impl LocalWorkUnits {
         work: &WorkRecord,
         schedule: Option<&WorkSchedule>,
         receipts: &[velvet_proto::WatchReceipt],
-        inline: bool,
     ) -> Result<Self> {
         use crate::anime_crosswalk::{span_unit, tmdb_spans_for_work};
-        use velvet_db::local::LocalShowKey;
         let mut local = Self::default();
-        if !state.has_local_libraries() || !is_main_cour(work.entity_kind) {
+        if !state.has_local_libraries() && !state.adapters.has_enabled_adapters() {
             return Ok(local);
         }
-        let Some((tmdb, mut spans)) = tmdb_spans_for_work(state, work.work_id).await else {
+        let ext = work_external_ids(state, work.work_id).await;
+        if work.entity_kind == EntityKind::Movie {
+            let profile = state
+                .content_profile()
+                .await
+                .map_err(|_| anyhow!("content profile unavailable"))?;
+            // The same coordinates and agreement checks as playback. A TV
+            // alias shares TMDb's number space but never names a film.
+            let mut film = crate::local::OwnedLookup::default();
+            film.work_id = Some(work.work_id);
+            film.imdb_id = ext.imdb;
+            film.tmdb_id = state
+                .db
+                .get_aliases_for_work(work.work_id)
+                .await?
+                .into_iter()
+                .find(|a| {
+                    a.namespace == "tmdb"
+                        && a.entity_kind == "movie"
+                        && a.state == AliasState::Confirmed
+                })
+                .and_then(|a| a.external_id.parse().ok());
+            let files = film.local_files(state, MediaKind::Movie).await?;
+            let servers = film.adapter_rows(state, MediaKind::Movie).await?;
+            let online = state.adapters.available_inventory(&state.db).await?;
+            if files
+                .iter()
+                .any(|f| crate::parental::local_library_allowed(&profile, &f.library_id))
+                || servers.iter().any(|r| {
+                    online.contains_key(&r.item.adapter_id)
+                        && crate::parental::adapter_library_allowed(
+                            &profile,
+                            &r.item.adapter_id,
+                            &r.item.library_keys,
+                        )
+                })
+            {
+                local.owned.insert(1);
+            }
             return Ok(local);
+        }
+        let link = if is_main_cour(work.entity_kind) {
+            tmdb_spans_for_work(state, work.work_id).await
+        } else {
+            None
         };
+        let (tmdb, mut spans) = link.map_or((None, vec![None]), |(id, spans)| (Some(id), spans));
         let spanned = spans.iter().any(Option::is_some);
         if spanned {
             spans.retain(Option::is_some);
         }
-        let profile = state
-            .content_profile()
-            .await
-            .map_err(|_| anyhow!("content profile unavailable"))?;
-        let rows = crate::series::permitted_local_units(
-            state,
-            &profile,
-            LocalShowKey::Tmdb(i64::try_from(tmdb)?),
-            None,
-        )
-        .await?;
-        let links = if rows
-            .iter()
-            .any(|(_, u)| (inline && u.season == 0) || (spanned && u.abs_episode.is_some()))
-        {
+        let imdb = is_main_cour(work.entity_kind)
+            .then_some(ext.imdb.as_deref())
+            .flatten();
+        let rows =
+            crate::series::EpisodeRows::load(state, tmdb, imdb, Some(work.work_id), None).await?;
+        let links = if let Some(id) = tmdb {
             state
                 .db
-                .aliases_for_external("tmdb", "tv", &tmdb.to_string())
+                .aliases_for_external("tmdb", "tv", &id.to_string())
                 .await?
         } else {
             Vec::new()
@@ -1551,30 +1593,54 @@ impl LocalWorkUnits {
                     .iter()
                     .all(|a| a.state != AliasState::Confirmed || a.work_id == work.work_id)
                 && span_unit(spans[0].as_ref(), 1, 1) == Some(1));
-        let mut extras = Vec::new();
-        for (file, unit) in rows {
-            if unit.abs_episode.is_some() && !absolute_ok {
-                continue;
+        let mapped = |season: i64, episode: i64, absolute: bool| {
+            if absolute && !absolute_ok {
+                return None;
             }
-            let (Ok(season), Ok(episode)) =
-                (u16::try_from(unit.season), u16::try_from(unit.episode))
-            else {
-                continue;
-            };
-            if season == 0 {
-                if inline {
-                    extras.push((file, unit));
-                }
-                continue;
+            let (season, episode) = (u16::try_from(season).ok()?, u16::try_from(episode).ok()?);
+            if season == 0 || episode == 0 {
+                return None;
             }
-            if let Some(number) = spans
+            let number = spans
                 .iter()
-                .find_map(|span| span_unit(span.as_ref(), season, episode))
+                .find_map(|span| span_unit(span.as_ref(), season, episode))?;
+            if work.status == Some(WorkStatus::Finished)
+                && work.episode_count.is_some_and(|n| number > n)
             {
+                return None;
+            }
+            Some(number)
+        };
+        let mut extras = Vec::new();
+        for (file, unit) in rows.local {
+            if unit.season == 0 {
+                if (unit.has_nfo() || unit.placement().is_some())
+                    && let Ok(n) = u32::try_from(unit.episode)
+                {
+                    local.described.insert(n);
+                }
+                extras.push((file, unit));
+            } else if let Some(number) =
+                mapped(unit.season, unit.episode, unit.abs_episode.is_some())
+            {
+                local.owned.insert(number);
                 local.copies.entry(number).or_default().push((file, unit));
             }
         }
-        if extras.is_empty() {
+        let mut adapter_extras = std::collections::BTreeMap::new();
+        for (item, unit) in rows.adapters {
+            if unit.season == 0
+                && let Ok(n @ 1..) = u16::try_from(unit.episode)
+            {
+                adapter_extras.entry(n).or_insert(item);
+            } else if let Some(number) =
+                mapped(unit.season, unit.episode, unit.abs_episode.is_some())
+            {
+                local.owned.insert(number);
+            }
+        }
+        let Some(tmdb) = tmdb else { return Ok(local) };
+        if extras.is_empty() && adapter_extras.is_empty() {
             return Ok(local);
         }
         let mut positions = HashMap::new();
@@ -1584,14 +1650,20 @@ impl LocalWorkUnits {
             }
         }
         let progress = crate::series::series_progress(state, tmdb, Some(MediaKind::Anime)).await?;
-        let mut specials = Vec::new();
+        let mut by_episode = crate::series::build_progress_map(&progress);
+        let mut specials: Vec<_> = adapter_extras
+            .into_iter()
+            .map(|(n, item)| {
+                crate::series::adapter_episode(&item, 0, n, by_episode.remove(&(0, n)))
+            })
+            .collect();
         crate::local::overlay::merge_episodes(
             state,
             &mut specials,
             &extras,
             0,
-            &mut crate::series::build_progress_map(&progress),
-            |u| u.has_nfo() || u.placement().is_some(),
+            &mut by_episode,
+            |_| true,
         );
         let total = regular_unit_count(work, schedule);
         // The same TMDb season can be split across several cours.
@@ -1672,6 +1744,41 @@ impl LocalWorkUnits {
             *at += index as u32;
         }
         Ok(local)
+    }
+
+    fn has_owned(&self) -> bool {
+        !self.owned.is_empty() || !self.specials.is_empty()
+    }
+
+    /// Translate full-catalog placement offsets to offsets in the sparse
+    /// owned list. The episode and special identities never change.
+    fn prepare(&mut self, restrict: bool, inline: bool) {
+        if !inline && (!restrict || !self.owned.is_empty()) {
+            self.specials.clear();
+        }
+        if !restrict {
+            let (mut index, mut kept) = (0, 0);
+            self.specials.retain_mut(|(at, special)| {
+                let before = *at - index;
+                index += 1;
+                let keep = self.described.contains(&special.unit);
+                if keep {
+                    *at = before + kept;
+                    kept += 1;
+                }
+                keep
+            });
+        } else {
+            let mut regular = self.owned.iter().peekable();
+            let mut preceding = 0;
+            for (i, (at, _)) in self.specials.iter_mut().enumerate() {
+                let before = *at - i as u32;
+                while regular.next_if(|&&n| n < before).is_some() {
+                    preceding += 1;
+                }
+                *at = preceding + i as u32 + 1;
+            }
+        }
     }
 
     fn regular_from(&self, from: u32) -> u32 {
@@ -1755,9 +1862,13 @@ fn build_units_slice(
     media_id: &str,
     receipts: &[velvet_proto::WatchReceipt],
     overlay: Option<&HashMap<u32, velvet_proto::WatchProgress>>,
-    from: u32,
-    limit: u32,
+    page: (u32, u32),
+    owned: Option<&BTreeSet<u32>>,
 ) -> (Vec<WorkUnitItem>, u32) {
+    let (from, limit) = page;
+    if owned.is_some_and(BTreeSet::is_empty) {
+        return (Vec::new(), 0);
+    }
     let is_single = matches!(work.entity_kind, EntityKind::Movie | EntityKind::Special)
         && work.episode_count.unwrap_or(1) <= 1;
     let kind = if work.entity_kind == EntityKind::Movie {
@@ -1814,7 +1925,7 @@ fn build_units_slice(
         return (vec![unit], 1);
     }
 
-    let total = regular_unit_count(work, schedule);
+    let total = owned.map_or_else(|| regular_unit_count(work, schedule), |v| v.len() as u32);
     let aired_cap = max_aired_episode(work, schedule).unwrap_or(total);
     let start = from.max(1);
     if start > total {
@@ -1830,7 +1941,13 @@ fn build_units_slice(
         UnitKind::Episode
     };
     let mut out = Vec::with_capacity((end - start + 1) as usize);
-    for ep in start..=end {
+    let mut selected = owned.map(|numbers| numbers.iter().skip((start - 1) as usize));
+    for offset in start..=end {
+        let ep = selected
+            .as_mut()
+            .and_then(Iterator::next)
+            .copied()
+            .unwrap_or(offset);
         // Legacy TMDb progress mapped through the crosswalk span: whichever is newer wins.
         let legacy = overlay
             .and_then(|o| o.get(&ep))
@@ -1852,7 +1969,8 @@ fn build_units_slice(
             rating: None,
             // No still path for pure AniList Day-0 episodes → TV renders typographic numeral slate.
             still_path: None,
-            is_aired: ep <= aired_cap && work.status != Some(WorkStatus::Upcoming),
+            is_aired: owned.is_some()
+                || (ep <= aired_cap && work.status != Some(WorkStatus::Upcoming)),
             progress,
         });
     }
@@ -2180,18 +2298,38 @@ fn legacy_frontier(
     Some(next_unit(&next.work, 1, false))
 }
 
+/// A finished opening cour cannot close a franchise with a releasing or
+/// announced sequel, even if the viewer only owns the opening cour.
+fn franchise_ended(work: &WorkRecord, spine: &velvet_db::FranchiseSpine) -> Option<bool> {
+    if work.entity_kind == EntityKind::Movie {
+        return None;
+    }
+    if spine
+        .entries
+        .iter()
+        .map(|e| &e.work)
+        .chain(spine.franchise.iter())
+        .any(|w| matches!(w.status, Some(WorkStatus::Releasing | WorkStatus::Upcoming)))
+    {
+        return Some(false);
+    }
+    work.status
+        .map(|status| matches!(status, WorkStatus::Finished | WorkStatus::Cancelled))
+}
+
 /// Build the full Franchise Spine detail response for `GET /api/v1/works/{work_id}`.
 pub async fn fetch_work_detail(
     state: &Arc<BrainState>,
     work_id: i64,
 ) -> Result<WorkDetailResponse> {
-    work_detail_with_specials(state, work_id, false).await
+    work_detail_scoped(state, work_id, false, EpisodeScope::Catalog).await
 }
 
-pub(crate) async fn work_detail_with_specials(
+pub(crate) async fn work_detail_scoped(
     state: &Arc<BrainState>,
     work_id: i64,
     inline: bool,
+    scope: EpisodeScope,
 ) -> Result<WorkDetailResponse> {
     let (candidate, matched) = tokio::sync::oneshot::channel();
     let (season_tx, first_season) = tokio::sync::oneshot::channel();
@@ -2213,6 +2351,7 @@ pub(crate) async fn work_detail_with_specials(
         state,
         work_id,
         inline,
+        scope,
         candidate,
         first_season,
         art
@@ -2227,6 +2366,7 @@ async fn fetch_work_detail_inner(
     state: &Arc<BrainState>,
     work_id: i64,
     inline: bool,
+    scope: EpisodeScope,
     candidate: tokio::sync::oneshot::Sender<u64>,
     first_season: tokio::sync::oneshot::Receiver<crate::anime_enrich::PrefetchedSeason>,
     early_art: tokio::sync::oneshot::Receiver<(u64, Option<crate::anime_enrich::TmdbArt>)>,
@@ -2328,6 +2468,7 @@ async fn fetch_work_detail_inner(
     let mut states_by_work: HashMap<i64, std::collections::BTreeMap<u32, UnitState>> =
         HashMap::new();
 
+    let mut inventory = HashMap::new();
     let mut spine: Vec<FranchiseSpineEntry> = Vec::with_capacity(spine_raw.entries.len());
     let mut kind_by_work: HashMap<i64, EntityKind> = HashMap::new();
     let mut title_by_work: HashMap<i64, String> = HashMap::new();
@@ -2364,6 +2505,8 @@ async fn fetch_work_detail_inner(
             .watch_receipts_for_work(&viewer_id, wid)
             .await
             .unwrap_or_default();
+        let local = LocalWorkUnits::load(state, w, sched.as_ref(), &receipts).await?;
+        inventory.insert(wid, local);
         // Specials neither advance the main run nor supersede its newest
         // legacy bookmark. Standalone specials and OVAs keep their receipts.
         if crate::anime_crosswalk::is_episodic(w.entity_kind) {
@@ -2431,6 +2574,30 @@ async fn fetch_work_detail_inner(
         entry.label = label;
     }
 
+    let owned = inventory.values().any(LocalWorkUnits::has_owned);
+    let restrict = scope.restrict(owned);
+    for local in inventory.values_mut() {
+        local.prepare(restrict, inline);
+    }
+    if restrict {
+        spine.retain(|entry| inventory[&entry.work_id].has_owned());
+        states_by_work.retain(|wid, states| {
+            let local = &inventory[wid];
+            states.retain(|n, _| local.owned.contains(n));
+            local.has_owned()
+        });
+        for entry in &mut spine {
+            let local = &inventory[&entry.work_id];
+            let states = &states_by_work[&entry.work_id];
+            entry.episode_count = Some(local.owned.len() as u32);
+            entry.watched_count = states.values().filter(|u| u.watched).count() as u32;
+            entry.in_progress_unit = states
+                .iter()
+                .filter(|(_, u)| u.in_progress())
+                .max_by_key(|(_, u)| u.last_played)
+                .map(|(n, _)| *n);
+        }
+    }
     // Compute franchise Next Up via Foundation 1, clamped to aired episodes!
     // When the newest activity is a legacy TMDb row (crosswalk overlay), the
     // frontier comes from it instead, so a TMDb-era bookmark keeps its place.
@@ -2439,7 +2606,7 @@ async fn fetch_work_detail_inner(
     // 2. Else the newest finished activity's frontier: legacy when the legacy
     //    row is newest, native receipts otherwise.
     let resume_next = newest_partial(&spine_raw.entries, &states_by_work, &optional_ids);
-    let legacy_next = if resume_next.is_some() {
+    let legacy_next = if restrict || resume_next.is_some() {
         None
     } else {
         legacy_frontier(&spine_raw.entries, &overlay, newest_native, &optional_ids).filter(|nu| {
@@ -2457,7 +2624,7 @@ async fn fetch_work_detail_inner(
     };
     // 3. Native receipts with mapped legacy watches merged in: an episode
     //    already watched under the TMDb id is never offered again.
-    let native_next = if resume_next.is_some() || legacy_next.is_some() {
+    let native_next = if restrict || resume_next.is_some() || legacy_next.is_some() {
         None
     } else {
         let legacy_watched = velvet_db::overlay_watched_receipts(&overlay);
@@ -2477,7 +2644,7 @@ async fn fetch_work_detail_inner(
             let unit_num = nu.unit.unwrap_or(1);
             let is_aired =
                 velvet_db::unit_has_aired(&nu.work, sched.and_then(|s| s.next_episode), unit_num);
-            if is_aired && !optional_ids.contains(&nu.work.work_id) {
+            if (restrict || is_aired) && !optional_ids.contains(&nu.work.work_id) {
                 let target_title = title_by_work
                     .get(&nu.work.work_id)
                     .cloned()
@@ -2508,7 +2675,87 @@ async fn fetch_work_detail_inner(
         None => None,
     };
 
-    let active_work_id = next_up.as_ref().map_or(work_id, |nu| nu.work_id);
+    let next_up = next_up.or_else(|| {
+        if !restrict {
+            return None;
+        }
+        // Advance over the actual display order, including placed specials.
+        // A special and a regular episode can have the same canonical number.
+        let mut next = None;
+        for entry in spine.iter().filter(|e| !e.is_optional) {
+            let local = &inventory[&entry.work_id];
+            let states = &states_by_work[&entry.work_id];
+            let mut regular = local.owned.iter();
+            let mut specials = local.specials.iter().peekable();
+            for offset in 1..=local.owned.len() + local.specials.len() {
+                let (unit, kind, season, title, watched, resume) = if let Some((_, special)) =
+                    specials.next_if(|(at, _)| *at as usize == offset)
+                {
+                    let progress = special.progress.as_ref();
+                    (
+                        special.unit,
+                        UnitKind::Special,
+                        Some(0),
+                        Some(&special.title),
+                        progress.is_some_and(|p| p.watched),
+                        progress.filter(|p| velvet_db::has_resume_point(p)),
+                    )
+                } else {
+                    let &n = regular.next()?;
+                    let (kind, title) = match entry.entity_kind {
+                        EntityKind::Movie => (UnitKind::Film, Some(&entry.title)),
+                        EntityKind::Special => (UnitKind::Special, None),
+                        _ => (UnitKind::Episode, None),
+                    };
+                    (
+                        n,
+                        kind,
+                        None,
+                        title,
+                        states.get(&n).is_some_and(|u| u.watched),
+                        None,
+                    )
+                };
+                if watched {
+                    next = None;
+                } else if next.is_none() || resume.is_some() {
+                    next = Some(WorkNextUp {
+                        work_id: entry.work_id,
+                        unit,
+                        unit_kind: kind,
+                        season,
+                        title: title.cloned().unwrap_or_else(|| format!("Episode {unit}")),
+                        work_title: entry.title.clone(),
+                        resume_secs: resume.map_or(0., |p| p.position_secs),
+                        is_resume: resume.is_some(),
+                        crosses_format: entry.entity_kind != work.entity_kind,
+                    });
+                }
+            }
+        }
+        next
+    });
+    let active_work_id = next_up
+        .as_ref()
+        .map(|nu| nu.work_id)
+        .or_else(|| {
+            if !restrict {
+                return None;
+            }
+            spine
+                .iter()
+                .filter_map(|e| {
+                    states_by_work[&e.work_id]
+                        .values()
+                        .map(|u| u.last_played)
+                        .max()
+                        .map(|t| (t, e.work_id))
+                })
+                .max()
+                .map(|(_, id)| id)
+                .or_else(|| spine.first().map(|e| e.work_id))
+        })
+        .unwrap_or(work_id);
     let active_work = state
         .db
         .get_work(active_work_id)
@@ -2525,14 +2772,15 @@ async fn fetch_work_detail_inner(
         .watch_receipts_for_work(&viewer_id, active_work_id)
         .await
         .unwrap_or_default();
+    let local = inventory.remove(&active_work_id).unwrap_or_default();
     let (mut units, total_units) = build_units_slice(
         &active_work,
         active_sched,
         &active_media_id,
         &active_receipts,
         overlay.get(&active_work_id),
-        1,
-        100,
+        (1, 100),
+        restrict.then_some(&local.owned),
     );
     // The hero's art and the active cour's episode data are independent.
     let art = async {
@@ -2551,7 +2799,7 @@ async fn fetch_work_detail_inner(
         }
         crate::anime_enrich::tmdb_art(state, tmdb).await
     };
-    let ((), art, local) = tokio::join!(
+    let ((), art) = tokio::join!(
         crate::anime_enrich::enrich_units_with_first_season(
             state,
             &active_work,
@@ -2559,9 +2807,7 @@ async fn fetch_work_detail_inner(
             async { first_season.await.ok() }
         ),
         art,
-        LocalWorkUnits::load(state, &active_work, active_sched, &active_receipts, inline),
     );
-    let local = local?;
     let total_units = total_units + local.specials.len() as u32;
     local.apply(state, &mut units, 1, 100);
 
@@ -2636,6 +2882,8 @@ async fn fetch_work_detail_inner(
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: false,
         watched: false,
     };
@@ -2648,6 +2896,8 @@ async fn fetch_work_detail_inner(
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("failed to materialize work item"))?;
+    item.owned = Some(owned);
+    item.ended = franchise_ended(&work, &spine_raw);
     state.db.stamp_saved_item(&mut item);
     state
         .db
@@ -2687,6 +2937,17 @@ pub(crate) async fn work_units_with_specials(
     limit: u32,
     inline: bool,
 ) -> Result<WorkUnitsResponse> {
+    work_units_scoped(state, work_id, from, limit, inline, EpisodeScope::Catalog).await
+}
+
+pub(crate) async fn work_units_scoped(
+    state: &Arc<BrainState>,
+    work_id: i64,
+    from: u32,
+    limit: u32,
+    inline: bool,
+    scope: EpisodeScope,
+) -> Result<WorkUnitsResponse> {
     let work = state
         .db
         .get_work(work_id)
@@ -2715,15 +2976,30 @@ pub(crate) async fn work_units_with_specials(
         crate::anime_crosswalk::spawn_reverse_link_warm(state, vec![work_id]);
     }
     let overlay = crate::anime_crosswalk::legacy_overlay(state, &[work_id]).await;
-    let local = LocalWorkUnits::load(state, &work, sched.as_ref(), &receipts, inline).await?;
+    let mut local = LocalWorkUnits::load(state, &work, sched.as_ref(), &receipts).await?;
+    let mut restrict = scope.restrict(local.has_owned());
+    if scope == EpisodeScope::PreferOwned && !restrict {
+        for entry in state.db.franchise_spine(work_id).await?.entries {
+            if entry.work.work_id != work_id
+                && entry.work.entity_kind != EntityKind::Franchise
+                && LocalWorkUnits::load(state, &entry.work, None, &[])
+                    .await?
+                    .has_owned()
+            {
+                restrict = true;
+                break;
+            }
+        }
+    }
+    local.prepare(restrict, inline);
     let (mut units, total) = build_units_slice(
         &work,
         sched.as_ref(),
         &media_id,
         &receipts,
         overlay.get(&work_id),
-        local.regular_from(from),
-        limit,
+        (local.regular_from(from), limit),
+        restrict.then_some(&local.owned),
     );
     crate::anime_enrich::enrich_units(state, &work, &mut units).await;
     let total = total + local.specials.len() as u32;
@@ -2900,6 +3176,25 @@ mod tests {
         // A Retry-After pause stops background work too.
         limiter.pause_for(later, Duration::from_secs(30));
         assert!(!limiter.try_acquire_reserving(later, ANILIST_INTERACTIVE_RESERVE));
+    }
+
+    #[test]
+    fn owned_only_franchise_status_includes_unowned_sequels() {
+        let mut work = WorkRecord::new(EntityKind::Cour, velvet_proto::WorkDomain::Anime, "Story");
+        let mut spine = velvet_db::FranchiseSpine::default();
+        assert_eq!(franchise_ended(&work, &spine), None);
+        work.status = Some(WorkStatus::Finished);
+        assert_eq!(franchise_ended(&work, &spine), Some(true));
+        spine.entries.push(velvet_db::SpineEntry {
+            work: work.clone(),
+            ordinal: None,
+        });
+        for status in [WorkStatus::Releasing, WorkStatus::Upcoming] {
+            spine.entries[0].work.status = Some(status);
+            assert_eq!(franchise_ended(&work, &spine), Some(false));
+        }
+        spine.entries[0].work.status = Some(WorkStatus::Cancelled);
+        assert_eq!(franchise_ended(&work, &spine), Some(true));
     }
 
     #[test]

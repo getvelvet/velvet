@@ -16,7 +16,9 @@ use velvet_proto::{
 };
 
 use crate::BrainState;
+use crate::library::EpisodeScope;
 use crate::local::overlay::merge_episodes;
+use velvet_db::adapters::{AdapterItem, AdapterShowKey, AdapterUnit};
 
 pub(crate) const TMDB_IMG: &str = "https://image.tmdb.org/t/p";
 
@@ -47,6 +49,7 @@ pub(crate) struct CachedFeedPage {
 
 #[derive(Debug, Deserialize)]
 struct TmdbShowSummary {
+    status: Option<String>,
     #[serde(default)]
     original_language: Option<String>,
     #[serde(default)]
@@ -54,6 +57,15 @@ struct TmdbShowSummary {
 }
 
 impl TmdbShowSummary {
+    fn ended(&self) -> Option<bool> {
+        self.status.as_deref().map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "ended" | "canceled" | "cancelled" | "finished" | "completed"
+            )
+        })
+    }
+
     fn episode_count(&self, season: u16) -> u16 {
         self.seasons
             .iter()
@@ -1495,8 +1507,227 @@ pub(crate) async fn permitted_local_units(
         return Ok(Vec::new());
     }
     let mut rows = state.db.local_series_units(show, season).await?;
-    rows.retain(|(file, _)| crate::parental::local_library_allowed(profile, &file.library_id));
+    rows.retain(|(file, _)| {
+        state.local_config(&file.library_id).is_some()
+            && crate::parental::local_library_allowed(profile, &file.library_id)
+    });
     Ok(rows)
+}
+
+/// Each indexed unit is a coordinate, including every episode of a combined file.
+/// Permissions apply to copies before coordinates are deduplicated.
+#[derive(Default)]
+pub(crate) struct EpisodeRows {
+    pub local: Vec<(LocalFile, LocalUnit)>,
+    pub adapters: Vec<(AdapterItem, AdapterUnit)>,
+    /// Indexed on an enabled server that can't play them right now.
+    offline: Vec<(AdapterItem, AdapterUnit)>,
+}
+
+impl EpisodeRows {
+    /// Every copy indexed under any of these identities. A copy that also names
+    /// a different show or cour is not this one, as in `OwnedLookup::accepts`.
+    pub(crate) async fn load(
+        state: &BrainState,
+        tmdb: Option<u64>,
+        imdb: Option<&str>,
+        work: Option<i64>,
+        season: Option<u16>,
+    ) -> Result<Self> {
+        let profile = state
+            .content_profile()
+            .await
+            .map_err(|_| anyhow!("content profile unavailable"))?;
+        let tmdb = tmdb.map(i64::try_from).transpose()?;
+        let agrees = |row_tmdb: Option<i64>, row_work: Option<i64>| {
+            (tmdb.is_none() || row_tmdb.is_none() || row_tmdb == tmdb)
+                && (work.is_none() || row_work.is_none() || row_work == work)
+        };
+        let mut result = Self::default();
+        let mut seen = HashSet::new();
+        for key in [
+            tmdb.map(LocalShowKey::Tmdb),
+            imdb.map(LocalShowKey::Imdb),
+            work.map(LocalShowKey::Work),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (file, unit) in permitted_local_units(state, &profile, key, season).await? {
+                if agrees(file.tmdb_id, file.work_id)
+                    && seen.insert((file.file_id.clone(), unit.season, unit.episode))
+                {
+                    result.local.push((file, unit));
+                }
+            }
+        }
+        let enabled = state.adapters.enabled_adapter_ids();
+        if enabled.is_empty() {
+            return Ok(result);
+        }
+        let online = state.adapters.available_inventory(&state.db).await?;
+        let mut seen = HashSet::new();
+        for key in [
+            tmdb.map(AdapterShowKey::Tmdb),
+            imdb.map(AdapterShowKey::Imdb),
+            work.map(AdapterShowKey::Work),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (item, unit) in state.db.adapter_series_units(key, &enabled, season).await? {
+                if item.media_kind == "movie"
+                    || !agrees(item.tmdb_id, item.work_id)
+                    || !crate::parental::adapter_library_allowed(
+                        &profile,
+                        &item.adapter_id,
+                        &item.library_keys,
+                    )
+                    || !seen.insert((item.item_uid.clone(), unit.season, unit.episode))
+                {
+                    continue;
+                }
+                if online.contains_key(&item.adapter_id) {
+                    result.adapters.push((item, unit));
+                } else {
+                    result.offline.push((item, unit));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// The full catalog keeps listing an unreachable server's episodes.
+    /// They never count as owned.
+    fn with_offline(mut self) -> Self {
+        self.adapters.append(&mut self.offline);
+        self
+    }
+
+    async fn for_show(state: &BrainState, asked: &ShowId, show: &ShowId) -> Result<Self> {
+        let imdb = match asked {
+            ShowId::Imdb(id) => Some(id.clone()),
+            _ => None,
+        };
+        match show {
+            ShowId::Tmdb(id) => {
+                let mut imdb = imdb;
+                if imdb.is_none()
+                    && (state.has_local_libraries() || state.adapters.has_enabled_adapters())
+                {
+                    for prefix in ["series", "anime"] {
+                        if let Some(card) =
+                            state.db.get_catalog_item(&format!("{prefix}:{id}")).await?
+                            && card.ids.imdb.is_some()
+                        {
+                            imdb = card.ids.imdb;
+                            break;
+                        }
+                    }
+                }
+                Self::load(state, Some(*id), imdb.as_deref(), None, None).await
+            }
+            ShowId::Imdb(id) => {
+                let tmdb = state
+                    .db
+                    .tmdb_ids_for_imdb(&[(velvet_db::imdb::ImdbKind::Show, id)])
+                    .await?
+                    .first()
+                    .copied()
+                    .flatten();
+                Self::load(state, tmdb, Some(id), None, None).await
+            }
+            ShowId::Local(id) => {
+                let profile = state
+                    .content_profile()
+                    .await
+                    .map_err(|_| anyhow!("content profile unavailable"))?;
+                Ok(Self {
+                    local: permitted_local_units(state, &profile, LocalShowKey::Local(id), None)
+                        .await?,
+                    ..Self::default()
+                })
+            }
+        }
+    }
+
+    fn coordinates(&self) -> BTreeMap<u16, BTreeSet<u16>> {
+        let mut out = BTreeMap::<u16, BTreeSet<u16>>::new();
+        for (season, episode) in self
+            .local
+            .iter()
+            .map(|(_, u)| (u.season, u.episode))
+            .chain(self.adapters.iter().map(|(_, u)| (u.season, u.episode)))
+        {
+            if let (Ok(s), Ok(e @ 1..)) = (u16::try_from(season), u16::try_from(episode)) {
+                out.entry(s).or_default().insert(e);
+            }
+        }
+        out
+    }
+
+    /// Metadata can be incomplete. Keep provider fields when available and
+    /// supply missing owned episodes from the index, including sparse seasons.
+    fn owned_season(
+        &self,
+        state: &BrainState,
+        season: u16,
+        episodes: &mut Vec<EpisodeItem>,
+        numbers: Option<&BTreeSet<u16>>,
+        progress: &[WatchProgress],
+    ) {
+        let Some(numbers) = numbers else {
+            episodes.clear();
+            return;
+        };
+        let mut seen = HashSet::new();
+        episodes.retain(|ep| {
+            ep.season == season && numbers.contains(&ep.episode) && seen.insert(ep.episode)
+        });
+        let mut by_episode = build_progress_map(progress);
+        for (row, unit) in &self.adapters {
+            if unit.season == i64::from(season)
+                && let Ok(episode) = u16::try_from(unit.episode)
+                && numbers.contains(&episode)
+                && seen.insert(episode)
+            {
+                episodes.push(adapter_episode(
+                    row,
+                    season,
+                    episode,
+                    by_episode.remove(&(season, episode)),
+                ));
+            }
+        }
+        merge_episodes(
+            state,
+            episodes,
+            &self.local,
+            season,
+            &mut by_episode,
+            |unit| u16::try_from(unit.episode).is_ok_and(|n| numbers.contains(&n)),
+        );
+    }
+}
+
+pub(crate) fn adapter_episode(
+    row: &AdapterItem,
+    season: u16,
+    episode: u16,
+    progress: Option<WatchProgress>,
+) -> EpisodeItem {
+    EpisodeItem {
+        display_season: None,
+        season,
+        episode,
+        title: format!("Episode {episode}"),
+        overview: row.overview.clone(),
+        air_date: None,
+        runtime_mins: row.runtime_mins.and_then(|r| u16::try_from(r).ok()),
+        rating: None,
+        still_path: row.backdrop_path.clone(),
+        progress,
+    }
 }
 
 /// The season is a navigation hint only. Every copy keeps the same progress key.
@@ -1507,25 +1738,19 @@ struct Specials {
 }
 
 impl Specials {
-    async fn load(state: &BrainState, show: &ShowId, inline: bool) -> Result<Self> {
-        if !inline || !state.has_local_libraries() {
-            return Ok(Self::default());
+    fn from_rows(
+        state: &BrainState,
+        show: &ShowId,
+        inline: bool,
+        rows: &[(LocalFile, LocalUnit)],
+    ) -> Self {
+        if !inline
+            || matches!(show, ShowId::Tmdb(id) if crate::wrestling::weekly_show_by_tmdb(*id).is_some())
+        {
+            return Self::default();
         }
-        let key = match show {
-            ShowId::Tmdb(id) if crate::wrestling::weekly_show_by_tmdb(*id).is_some() => {
-                return Ok(Self::default());
-            }
-            ShowId::Tmdb(id) => LocalShowKey::Tmdb(i64::try_from(*id)?),
-            ShowId::Local(id) => LocalShowKey::Local(id),
-            ShowId::Imdb(id) => LocalShowKey::Imdb(id),
-        };
-        let profile = state
-            .content_profile()
-            .await
-            .map_err(|_| anyhow!("content profile unavailable"))?;
-        let rows = permitted_local_units(state, &profile, key, Some(0)).await?;
         let mut specials = Self::default();
-        for (_, unit) in &rows {
+        for (_, unit) in rows.iter().filter(|(_, u)| u.season == 0) {
             if let (Ok(n), Some(position)) = (u16::try_from(unit.episode), unit.placement()) {
                 specials.positions.entry(n).or_insert(position);
             }
@@ -1534,13 +1759,13 @@ impl Specials {
             merge_episodes(
                 state,
                 &mut specials.episodes,
-                &rows,
+                rows,
                 0,
                 &mut HashMap::new(),
                 |u| u.placement().is_some(),
             );
         }
-        Ok(specials)
+        specials
     }
 
     fn host(&self, progress: &WatchProgress) -> Option<u16> {
@@ -1574,60 +1799,26 @@ impl Specials {
     }
 }
 
-/// A show the household's own files and media servers can list.
-#[derive(Clone, Copy)]
-enum OwnedShow<'a> {
-    Tmdb(u64),
-    Local(&'a str),
-}
-
 struct AdapterSeries {
     item: MediaItem,
     seasons: BTreeMap<u16, Vec<EpisodeItem>>,
     progress: Vec<WatchProgress>,
 }
 
-/// Use the same normalized progress and episode coordinates on both endpoints.
-/// A season-only request need not retrieve the rest of the inventory.
-/// Combines permitted media-server adapter units and online local library units
-/// so TMDb-key-free Brains can open seasons and episodes for any owned show.
-async fn adapter_series(
+async fn indexed_series(
     state: &Arc<BrainState>,
-    show: OwnedShow<'_>,
-    filter: Option<u16>,
+    show: &ShowId,
+    rows: &EpisodeRows,
 ) -> Result<Option<AdapterSeries>> {
-    let profile = state
-        .content_profile()
-        .await
-        .map_err(|_| anyhow!("content profile unavailable"))?;
-    let (adapter_rows, key) = match show {
-        OwnedShow::Tmdb(tmdb_id) => {
-            let tmdb_id = i64::try_from(tmdb_id)?;
-            let enabled = state.adapters.enabled_adapter_ids();
-            let mut rows = state
-                .db
-                .adapter_series_units_by_tmdb(tmdb_id, &enabled, filter)
-                .await?;
-            rows.retain(|(row, _)| {
-                crate::parental::adapter_library_allowed(
-                    &profile,
-                    &row.adapter_id,
-                    &row.library_keys,
-                )
-            });
-            (rows, LocalShowKey::Tmdb(tmdb_id))
-        }
-        OwnedShow::Local(id) => (Vec::new(), LocalShowKey::Local(id)),
-    };
-    let local_rows = permitted_local_units(state, &profile, key, filter).await?;
-
+    let adapter_rows = &rows.adapters;
+    let local_rows = &rows.local;
     let item = if let Some((first, _)) = adapter_rows.first() {
         crate::adapters::media_item_from_adapter(first, AdaptivePalette::default())
     } else if let Some((first, _)) = local_rows.first() {
         let Some(mut card) = state.local_file_card(first.clone()) else {
             return Ok(None);
         };
-        if matches!(show, OwnedShow::Tmdb(_))
+        if matches!(show, ShowId::Tmdb(_))
             && let Ok(Some(cached)) = state.db.get_catalog_item(&card.id).await
         {
             card = cached;
@@ -1637,9 +1828,15 @@ async fn adapter_series(
         return Ok(None);
     };
 
+    let mut item = item;
+
+    if let ShowId::Imdb(id) = show {
+        item.id = format!("{}:{id}", item.kind.as_str());
+        item.ids.imdb = Some(id.clone());
+    }
     let progress = match show {
-        OwnedShow::Tmdb(id) => series_progress(state, id, Some(item.kind)).await?,
-        OwnedShow::Local(id) => {
+        ShowId::Tmdb(id) => series_progress(state, *id, Some(item.kind)).await?,
+        ShowId::Local(id) | ShowId::Imdb(id) => {
             let mut rows = state.db.show_watch_progress(id).await?;
             for row in &mut rows {
                 state.db.normalize_watched(row, Some(item.kind));
@@ -1647,48 +1844,17 @@ async fn adapter_series(
             rows
         }
     };
-    let mut by_episode = build_progress_map(&progress);
-    let mut seasons: BTreeMap<u16, Vec<EpisodeItem>> = BTreeMap::new();
-    for (row, unit) in adapter_rows {
-        let (Ok(season), Ok(episode)) = (u16::try_from(unit.season), u16::try_from(unit.episode))
-        else {
-            continue;
-        };
-        // The query puts the newest copy of each coordinate first.
-        let episodes = seasons.entry(season).or_default();
-        if episodes.last().is_some_and(|last| last.episode == episode) {
-            continue;
-        }
-        episodes.push(EpisodeItem {
-            display_season: None,
-            season,
-            episode,
-            title: format!("Episode {episode}"),
-            overview: row.overview,
-            air_date: None,
-            runtime_mins: row.runtime_mins.and_then(|r| u16::try_from(r).ok()),
-            rating: None,
-            still_path: row.backdrop_path,
-            progress: by_episode.remove(&(season, episode)),
-        });
-    }
-    for season in local_seasons(&local_rows) {
-        let episodes = seasons.entry(season).or_default();
-        merge_episodes(
-            state,
-            episodes,
-            &local_rows,
-            season,
-            &mut by_episode,
-            |_| true,
-        );
-        for ep in episodes {
+    let mut seasons = BTreeMap::new();
+    for (season, numbers) in rows.coordinates() {
+        let mut episodes = Vec::new();
+        rows.owned_season(state, season, &mut episodes, Some(&numbers), &progress);
+        for ep in &mut episodes {
             if ep.still_path.is_none() {
                 ep.still_path.clone_from(&item.backdrop_path);
             }
         }
+        seasons.insert(season, episodes);
     }
-    seasons.retain(|_, episodes| !episodes.is_empty());
     Ok((!seasons.is_empty()).then_some(AdapterSeries {
         item,
         seasons,
@@ -1700,17 +1866,6 @@ fn local_seasons(rows: &[(LocalFile, LocalUnit)]) -> BTreeSet<u16> {
     rows.iter()
         .filter_map(|(_, unit)| u16::try_from(unit.season).ok())
         .collect()
-}
-
-async fn adapter_series_detail(
-    state: &Arc<BrainState>,
-    tmdb_id: u64,
-    specials: &Specials,
-) -> Result<SeriesDetailResponse> {
-    let Some(series) = adapter_series(state, OwnedShow::Tmdb(tmdb_id), None).await? else {
-        bail!("TMDb API key is required for series seasons");
-    };
-    listed_series_detail(state, series, specials).await
 }
 
 /// The detail of a show whose episodes come from a complete list, not from
@@ -1754,7 +1909,8 @@ async fn listed_series_detail(
         }))
         .max_by_key(|p| (p.last_played, specials.host(p)))
         .and_then(|p| specials.host(p))
-        .unwrap_or(seasons[0].season_number);
+        .or_else(|| seasons.first().map(|s| s.season_number))
+        .unwrap_or(0);
     let mut episodes = available.remove(&active_season).unwrap_or_default();
     specials.place(active_season, &mut episodes, &progress);
     let next = season_after(active_season, &seasons)
@@ -1880,69 +2036,93 @@ async fn imdb_seasons(
     Ok((!seasons.is_empty()).then_some((seasons, progress)))
 }
 
-/// [`fetch_series_detail`] for either kind of id. A show that was asked for by
-/// IMDb id always answers with that id among its `ids`, so a client can tell
-/// which request it answers.
+#[cfg(test)]
 pub(crate) async fn fetch_show_detail(
     state: &Arc<BrainState>,
     asked: &ShowId,
     show: &ShowId,
     inline: bool,
 ) -> Result<SeriesDetailResponse> {
-    let specials = &Specials::load(state, show, inline).await?;
+    show_detail_scoped(state, asked, show, inline, EpisodeScope::Catalog).await
+}
+
+pub(crate) async fn show_detail_scoped(
+    state: &Arc<BrainState>,
+    asked: &ShowId,
+    show: &ShowId,
+    inline: bool,
+    scope: EpisodeScope,
+) -> Result<SeriesDetailResponse> {
+    let mut rows = EpisodeRows::for_show(state, asked, show).await?;
+    let owned = !rows.coordinates().is_empty();
+    let restrict = scope.restrict(owned);
+    if !restrict {
+        rows = rows.with_offline();
+    }
+    let specials = &Specials::from_rows(state, show, inline, &rows.local);
     let mut detail = match show {
-        ShowId::Tmdb(id) => series_with_specials(state, *id, specials).await?,
-        ShowId::Imdb(imdb) => imdb_series_detail(state, imdb, specials).await?,
-        ShowId::Local(id) => {
-            let series = adapter_series(state, OwnedShow::Local(id), None)
+        ShowId::Tmdb(id) if state.has_secret("tmdb") => {
+            match tmdb_series_detail(state, *id, specials, &rows, restrict).await {
+                Ok(detail) => detail,
+                Err(err) => {
+                    let series = indexed_series(state, show, &rows).await?.ok_or(err)?;
+                    listed_series_detail(state, series, specials).await?
+                }
+            }
+        }
+        ShowId::Imdb(imdb) => {
+            let mut card = None;
+            for prefix in ["series", "anime"] {
+                card = state
+                    .db
+                    .get_catalog_item(&format!("{prefix}:{imdb}"))
+                    .await?;
+                if card.is_some() {
+                    break;
+                }
+            }
+            let indexed = indexed_series(state, show, &rows).await?;
+            let series = if restrict {
+                match (indexed, card) {
+                    (Some(mut series), card) => {
+                        if let Some(item) = card {
+                            series.item = item;
+                        }
+                        series
+                    }
+                    (None, Some(item)) => AdapterSeries {
+                        item,
+                        seasons: BTreeMap::new(),
+                        progress: vec![],
+                    },
+                    _ => return Err(NoEpisodeList.into()),
+                }
+            } else if let Some(item) = card
+                && let Some((seasons, progress)) = imdb_seasons(state, imdb).await?
+            {
+                AdapterSeries {
+                    item,
+                    seasons,
+                    progress,
+                }
+            } else {
+                indexed.ok_or(NoEpisodeList)?
+            };
+            listed_series_detail(state, series, specials).await?
+        }
+        _ => {
+            let series = indexed_series(state, show, &rows)
                 .await?
                 .ok_or(NoEpisodeList)?;
             listed_series_detail(state, series, specials).await?
         }
     };
+    // Stamp after all catalog writes so one viewer never seeds another's card.
+    detail.item.owned = Some(owned);
     if let ShowId::Imdb(imdb) = asked {
         detail.item.ids.imdb = Some(imdb.clone());
     }
     Ok(detail)
-}
-
-async fn imdb_series_detail(
-    state: &Arc<BrainState>,
-    imdb: &str,
-    specials: &Specials,
-) -> Result<SeriesDetailResponse> {
-    // The card came from an addon's shelf, which left its row behind.
-    let mut card = None;
-    for prefix in ["series", "anime"] {
-        if card.is_none() {
-            card = state
-                .db
-                .get_catalog_item(&format!("{prefix}:{imdb}"))
-                .await?;
-        }
-    }
-    if let Some(item) = card
-        && let Some((seasons, progress)) = imdb_seasons(state, imdb).await?
-    {
-        return listed_series_detail(
-            state,
-            AdapterSeries {
-                item,
-                seasons,
-                progress,
-            },
-            specials,
-        )
-        .await;
-    }
-    // A show in the house can be listed from its own files.
-    let kind = velvet_db::imdb::ImdbKind::Show;
-    if let Some(Some(tmdb_id)) = state.db.tmdb_ids_for_imdb(&[(kind, imdb)]).await?.first()
-        && let Some(series) = adapter_series(state, OwnedShow::Tmdb(*tmdb_id), None).await?
-    {
-        return listed_series_detail(state, series, specials).await;
-    }
-    Err(NoEpisodeList.into())
 }
 
 /// No source lists the episodes of an IMDb-only show.
@@ -1964,8 +2144,97 @@ pub(crate) async fn fetch_show_season(
     season: u16,
     inline: bool,
 ) -> Result<SeasonEpisodesResponse> {
-    let specials = Specials::load(state, show, inline).await?;
-    let mut response = canonical_season(state, show, season).await?;
+    show_season_scoped(state, show, show, season, inline, EpisodeScope::Catalog).await
+}
+
+pub(crate) async fn show_season_scoped(
+    state: &Arc<BrainState>,
+    asked: &ShowId,
+    show: &ShowId,
+    season: u16,
+    inline: bool,
+    scope: EpisodeScope,
+) -> Result<SeasonEpisodesResponse> {
+    if !inline
+        && scope == EpisodeScope::Catalog
+        && state.has_secret("tmdb")
+        && let ShowId::Tmdb(id) = show
+    {
+        return fetch_season_episodes(state, *id, season).await;
+    }
+    let rows = EpisodeRows::for_show(state, asked, show).await?;
+    let specials = Specials::from_rows(state, show, inline, &rows.local);
+    let coords = rows.coordinates();
+    let mut response = if matches!(show, ShowId::Local(_)) {
+        let mut series = indexed_series(state, show, &rows)
+            .await?
+            .ok_or(NoEpisodeList)?;
+        SeasonEpisodesResponse {
+            media_id: series.item.id,
+            tmdb_id: 0,
+            season,
+            name: season_name(season),
+            episodes: series.seasons.remove(&season).ok_or(NoEpisodeList)?,
+        }
+    } else if scope.restrict(!coords.is_empty()) {
+        let mut response = SeasonEpisodesResponse {
+            media_id: show.media_id(),
+            tmdb_id: match show {
+                ShowId::Tmdb(id) => *id,
+                _ => 0,
+            },
+            season,
+            name: season_name(season),
+            episodes: Vec::new(),
+        };
+        if let Some(numbers) = coords.get(&season) {
+            let progress = match show {
+                ShowId::Tmdb(id) => {
+                    series_progress(state, *id, show_kind_hint(state, *id).await).await?
+                }
+                ShowId::Imdb(id) | ShowId::Local(id) => state.db.show_watch_progress(id).await?,
+            };
+            if let ShowId::Tmdb(id) = show
+                && state.has_secret("tmdb")
+                && let Ok(mut detail) = load_season_detail(state, *id, season).await
+            {
+                detail
+                    .episodes
+                    .retain(|ep| numbers.contains(&ep.episode_number));
+                response =
+                    season_episodes_with_progress(state, *id, season, &progress, detail).await;
+            }
+            rows.owned_season(
+                state,
+                season,
+                &mut response.episodes,
+                Some(numbers),
+                &progress,
+            );
+        }
+        response
+    } else if let ShowId::Tmdb(id) = show {
+        if state.has_secret("tmdb") {
+            fetch_season_episodes(state, *id, season).await?
+        } else {
+            indexed_season(state, *id, season, &rows.with_offline()).await?
+        }
+    } else {
+        let ShowId::Imdb(imdb) = show else {
+            unreachable!()
+        };
+        let episodes = imdb_seasons(state, imdb)
+            .await?
+            .and_then(|(mut seasons, _)| seasons.remove(&season))
+            .ok_or(NoEpisodeList)?;
+        SeasonEpisodesResponse {
+            media_id: show.media_id(),
+            tmdb_id: 0,
+            season,
+            name: season_name(season),
+            episodes,
+        }
+    };
     if season > 0 && !specials.positions.is_empty() {
         let mut progress = match show {
             ShowId::Tmdb(id) => {
@@ -1983,75 +2252,41 @@ pub(crate) async fn fetch_show_season(
     Ok(response)
 }
 
-async fn canonical_season(
-    state: &Arc<BrainState>,
-    show: &ShowId,
-    season: u16,
-) -> Result<SeasonEpisodesResponse> {
-    let mut media_id = show.media_id();
-    let listed = match show {
-        ShowId::Tmdb(id) => return fetch_season_episodes(state, *id, season).await,
-        ShowId::Imdb(imdb) => imdb_seasons(state, imdb).await?.map(|(seasons, _)| seasons),
-        ShowId::Local(id) => adapter_series(state, OwnedShow::Local(id), Some(season))
-            .await?
-            .map(|series| {
-                // The card's own spelling: `anime:lshow_…` in an anime library.
-                media_id = series.item.id;
-                series.seasons
-            }),
-    };
-    let episodes = listed
-        .and_then(|mut seasons| seasons.remove(&season))
-        .ok_or(NoEpisodeList)?;
-    Ok(SeasonEpisodesResponse {
-        media_id,
-        tmdb_id: 0,
-        season,
-        name: season_name(season),
-        episodes,
-    })
-}
-
 pub async fn fetch_series_detail(
     state: &Arc<BrainState>,
     tmdb_id: u64,
 ) -> Result<SeriesDetailResponse> {
-    series_with_specials(state, tmdb_id, &Specials::default()).await
-}
-
-async fn series_with_specials(
-    state: &Arc<BrainState>,
-    tmdb_id: u64,
-    specials: &Specials,
-) -> Result<SeriesDetailResponse> {
-    if !state.has_secret("tmdb") {
-        return adapter_series_detail(state, tmdb_id, specials).await;
-    }
-    match tmdb_series_detail(state, tmdb_id, specials).await {
-        Ok(detail) => Ok(detail),
-        // TMDb doesn't have the show, or can't be reached: its files can.
-        Err(err) => match adapter_series(state, OwnedShow::Tmdb(tmdb_id), None).await {
-            Ok(Some(series)) => listed_series_detail(state, series, specials).await,
-            _ => Err(err),
-        },
-    }
+    let show = ShowId::Tmdb(tmdb_id);
+    show_detail_scoped(state, &show, &show, false, EpisodeScope::Catalog).await
 }
 
 async fn tmdb_series_detail(
     state: &Arc<BrainState>,
     tmdb_id: u64,
     specials: &Specials,
+    rows: &EpisodeRows,
+    restrict: bool,
 ) -> Result<SeriesDetailResponse> {
+    let coords = rows.coordinates();
     // Season choice depends on playback recency, not hydrated metadata. Use
     // local progress to start the likely season in the same wave as the show.
     let raw_progress = state.db.series_watch_progress(tmdb_id).await?;
     let mut all_progress: Vec<_> = build_progress_map(&raw_progress).into_values().collect();
+    if restrict {
+        all_progress.retain(|p| {
+            p.season
+                .and_then(|s| coords.get(&s))
+                .is_some_and(|eps| p.episode.is_some_and(|e| eps.contains(&e)))
+        });
+    }
     let last_season = all_progress
         .iter()
         .filter(|p| p.season.is_some_and(|s| s > 0))
         .max_by_key(|p| (p.last_played, p.season))
         .and_then(|p| p.season);
-    let predicted = last_season.unwrap_or(1);
+    let predicted = last_season
+        .or_else(|| restrict.then(|| coords.keys().copied().find(|s| *s > 0).unwrap_or(0)))
+        .unwrap_or(1);
     let predicted_progress = || all_progress.iter().filter(|p| p.season == Some(predicted));
     let predicted_next = predicted.checked_add(1).filter(|_| {
         predicted_progress().any(|p| p.watched)
@@ -2071,19 +2306,23 @@ async fn tmdb_series_detail(
 
     // Start speculative season reads concurrently without letting an unused or
     // nonexistent prediction delay the show metadata or valid response.
-    let spec_active = AbortOnDrop(tokio::spawn({
-        let state = state.clone();
-        async move { load_season_detail(&state, tmdb_id, predicted).await }
-    }));
-    let spec_next = predicted_next.map(|season| {
-        let state = state.clone();
-        (
-            season,
-            AbortOnDrop(tokio::spawn(async move {
-                load_season_detail(&state, tmdb_id, season).await
-            })),
-        )
+    let spec_active = (!restrict || !coords.is_empty()).then(|| {
+        AbortOnDrop(tokio::spawn({
+            let state = state.clone();
+            async move { load_season_detail(&state, tmdb_id, predicted).await }
+        }))
     });
+    let spec_next = predicted_next
+        .filter(|n| !restrict || coords.contains_key(n))
+        .map(|season| {
+            let state = state.clone();
+            (
+                season,
+                AbortOnDrop(tokio::spawn(async move {
+                    load_season_detail(&state, tmdb_id, season).await
+                })),
+            )
+        });
 
     let (item, show_raw) = tokio::join!(
         load_or_fetch_show_item(state, tmdb_id),
@@ -2106,6 +2345,8 @@ async fn tmdb_series_detail(
         let _ = state.db.upsert_catalog_item(&lang_patch).await;
     }
 
+    item.ended = show.ended();
+
     // Apply the anime completion threshold once the real kind is known.
     for row in &mut all_progress {
         state.db.normalize_watched(row, Some(item.kind));
@@ -2124,22 +2365,33 @@ async fn tmdb_series_detail(
         .content_profile()
         .await
         .map_err(|_| anyhow!("content profile unavailable"))?;
-    let local_rows = permitted_local_units(
-        state,
-        &profile,
-        LocalShowKey::Tmdb(i64::try_from(tmdb_id)?),
-        None,
-    )
-    .await?;
+    let local_rows = &rows.local;
     let mut local_only = BTreeSet::new();
     // A wrestling weekly show is newest-first (its newest year is what
     // anyone watches) and always opens on its newest season.
     let wrestling_show = crate::wrestling::weekly_show_by_tmdb(tmdb_id);
-    if wrestling_show.is_some() {
+    if restrict {
+        raw_seasons
+            .retain(|s| u16::try_from(s.season_number).is_ok_and(|n| coords.contains_key(&n)));
+        for &n in coords.keys() {
+            if !raw_seasons.iter().any(|s| s.season_number == i32::from(n)) {
+                local_only.insert(n);
+                raw_seasons.push(TmdbSeasonEntry {
+                    season_number: i32::from(n),
+                    name: None,
+                    overview: None,
+                    air_date: None,
+                    episode_count: None,
+                    poster_path: None,
+                });
+            }
+        }
+        raw_seasons.sort_by_key(|s| (s.season_number == 0, s.season_number));
+    } else if wrestling_show.is_some() {
         crate::wrestling::sort_seasons_newest_first(&mut raw_seasons, |s| s.season_number as u16);
     } else {
         // Seasons TMDb doesn't list, but the household owns.
-        for season in local_seasons(&local_rows) {
+        for season in local_seasons(local_rows) {
             if raw_seasons
                 .iter()
                 .any(|s| s.season_number == i32::from(season))
@@ -2189,10 +2441,10 @@ async fn tmdb_series_detail(
             .and_then(|p| specials.host(p))
     };
     let active_season = last_season
-        .filter(|_| wrestling_show.is_none())
+        .filter(|_| restrict || wrestling_show.is_none())
         .filter(|s| raw_seasons.iter().any(|x| x.season_number as u16 == *s))
         .or_else(|| raw_seasons.first().map(|s| s.season_number as u16))
-        .unwrap_or(1);
+        .unwrap_or(if restrict { 0 } else { 1 });
     let poster_sources = raw_seasons
         .iter()
         .map(|s| s.poster_path.clone())
@@ -2213,13 +2465,13 @@ async fn tmdb_series_detail(
     }))
     .buffered(STILL_CONCURRENCY)
     .collect::<Vec<_>>();
-    let mut spec_active = Some(spec_active);
+    let mut spec_active = spec_active;
     if active_season != predicted {
         // Drop immediately to abort an unneeded speculative fetch.
         drop(spec_active.take());
     }
     let active_episodes = async {
-        if local_only.contains(&active_season) {
+        if local_only.contains(&active_season) || (restrict && coords.is_empty()) {
             return Ok(SeasonEpisodesResponse {
                 media_id: format!("series:{tmdb_id}"),
                 tmdb_id,
@@ -2230,12 +2482,25 @@ async fn tmdb_series_detail(
         }
         let detail = if let Some(handle) = spec_active.take() {
             match handle.join().await {
-                Ok(res) => res?,
-                Err(_) => load_season_detail(state, tmdb_id, active_season).await?,
+                Ok(res) => res,
+                Err(_) => load_season_detail(state, tmdb_id, active_season).await,
             }
         } else {
-            load_season_detail(state, tmdb_id, active_season).await?
+            load_season_detail(state, tmdb_id, active_season).await
         };
+        let mut detail = match detail {
+            Ok(detail) => detail,
+            Err(_) if restrict => TmdbSeasonDetail {
+                name: None,
+                episodes: vec![],
+            },
+            Err(err) => return Err(err),
+        };
+        if restrict {
+            detail
+                .episodes
+                .retain(|ep| coords[&active_season].contains(&ep.episode_number));
+        }
         Ok::<_, anyhow::Error>(
             season_episodes_with_progress(state, tmdb_id, active_season, &all_progress, detail)
                 .await,
@@ -2244,31 +2509,28 @@ async fn tmdb_series_detail(
     let (season_posters, season_resp) = tokio::join!(season_posters, active_episodes);
     let mut season_resp = season_resp?;
     let merge_local = |season: u16, episodes: &mut Vec<EpisodeItem>| {
+        if restrict {
+            rows.owned_season(state, season, episodes, coords.get(&season), &all_progress);
+            return;
+        }
         if wrestling_show.is_some() {
             return;
         }
         let mut progress = build_progress_map(&all_progress);
         let whole = local_only.contains(&season);
-        merge_episodes(
-            state,
-            episodes,
-            &local_rows,
-            season,
-            &mut progress,
-            |unit| {
-                if whole {
-                    adds_season(unit)
-                } else {
-                    adds_episode(unit)
-                }
-            },
-        );
+        merge_episodes(state, episodes, local_rows, season, &mut progress, |unit| {
+            if whole {
+                adds_season(unit)
+            } else {
+                adds_episode(unit)
+            }
+        });
     };
     merge_local(active_season, &mut season_resp.episodes);
 
     let mut additions: HashMap<u16, HashSet<u16>> = HashMap::new();
-    if wrestling_show.is_none() {
-        for (_, unit) in &local_rows {
+    if !restrict && wrestling_show.is_none() {
+        for (_, unit) in local_rows {
             if adds_episode(unit)
                 && let (Ok(season), Ok(ep)) =
                     (u16::try_from(unit.season), u16::try_from(unit.episode))
@@ -2285,7 +2547,9 @@ async fn tmdb_series_detail(
         let (watched_count, in_progress_episode) =
             season_activity(all_progress.iter().filter(|p| p.season == Some(snum)));
         let count = s.episode_count.unwrap_or(0);
-        let episode_count = if snum == active_season {
+        let episode_count = if restrict {
+            u16::try_from(coords[&snum].len()).unwrap_or(u16::MAX)
+        } else if snum == active_season {
             count.max(u16::try_from(season_resp.episodes.len()).unwrap_or(u16::MAX))
         } else if let Some(local) = additions.get(&snum) {
             // Don't fetch every season to populate the rail. A complete cached
@@ -2457,10 +2721,9 @@ pub(crate) async fn aired_season_episodes(
             .collect();
         episodes
     } else {
-        let episodes = adapter_series(state, OwnedShow::Tmdb(tmdb_id), Some(season))
+        let episodes = fetch_season_episodes(state, tmdb_id, season)
             .await?
-            .and_then(|mut series| series.seasons.remove(&season))
-            .ok_or_else(|| anyhow!("TMDb API key is required to resolve a season"))?;
+            .episodes;
         owned = episodes.iter().map(|ep| ep.episode).collect();
         episodes
     };
@@ -2477,23 +2740,36 @@ pub(crate) async fn aired_season_episodes(
     Ok(episodes)
 }
 
+/// A season only the household's own index can list, without a TMDb key.
+async fn indexed_season(
+    state: &Arc<BrainState>,
+    tmdb_id: u64,
+    season: u16,
+    rows: &EpisodeRows,
+) -> Result<SeasonEpisodesResponse> {
+    let episodes = indexed_series(state, &ShowId::Tmdb(tmdb_id), rows)
+        .await?
+        .and_then(|mut series| series.seasons.remove(&season))
+        .ok_or_else(|| anyhow!("TMDb API key is required for season episodes"))?;
+    Ok(SeasonEpisodesResponse {
+        media_id: format!("series:{tmdb_id}"),
+        tmdb_id,
+        season,
+        name: season_name(season),
+        episodes,
+    })
+}
+
 pub async fn fetch_season_episodes(
     state: &Arc<BrainState>,
     tmdb_id: u64,
     season: u16,
 ) -> Result<SeasonEpisodesResponse> {
     if !state.has_secret("tmdb") {
-        let episodes = adapter_series(state, OwnedShow::Tmdb(tmdb_id), Some(season))
+        let rows = EpisodeRows::load(state, Some(tmdb_id), None, None, Some(season))
             .await?
-            .and_then(|mut series| series.seasons.remove(&season))
-            .ok_or_else(|| anyhow!("TMDb API key is required for season episodes"))?;
-        return Ok(SeasonEpisodesResponse {
-            media_id: format!("series:{tmdb_id}"),
-            tmdb_id,
-            season,
-            name: season_name(season),
-            episodes,
-        });
+            .with_offline();
+        return indexed_season(state, tmdb_id, season, &rows).await;
     }
     let kind_hint = show_kind_hint(state, tmdb_id).await;
     let all_progress = series_progress(state, tmdb_id, kind_hint).await?;
@@ -3871,6 +4147,20 @@ mod tests {
     use chrono::Utc;
 
     #[test]
+    fn owned_only_tmdb_status_preserves_unknown_and_explicit_false() {
+        let ended = |status: Option<&str>| {
+            serde_json::from_value::<TmdbShowSummary>(serde_json::json!({"status":status}))
+                .unwrap()
+                .ended()
+        };
+        for status in ["Ended", "Canceled", " CANCELLED ", "finished", "Completed"] {
+            assert_eq!(ended(Some(status)), Some(true));
+        }
+        assert_eq!(ended(Some("Returning Series")), Some(false));
+        assert_eq!(ended(None), None);
+    }
+
+    #[test]
     fn up_next_respects_air_dates_and_episode_order() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         for (label, anchor, tail, later, watched, expected) in [
@@ -5000,6 +5290,8 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            owned: None,
+            ended: None,
             saved: false,
             watched: false,
         };
@@ -5140,6 +5432,8 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            owned: None,
+            ended: None,
             saved: false,
             watched: false,
         };
@@ -5199,6 +5493,8 @@ mod tests {
                 connections: Vec::new(),
                 run: None,
                 print_ready: None,
+                owned: None,
+                ended: None,
                 saved: false,
                 watched: false,
             }],

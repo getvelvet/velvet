@@ -342,6 +342,8 @@ impl LocalShow {
             connections: vec![],
             run: None,
             print_ready: None,
+            owned: None,
+            ended: None,
             saved: false,
             watched: false,
         }
@@ -421,6 +423,7 @@ pub enum LocalShowKey<'a> {
     Tmdb(i64),
     Local(&'a str),
     Imdb(&'a str),
+    Work(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -886,6 +889,7 @@ impl VelvetDb {
         let (column, id) = match show {
             LocalShowKey::Tmdb(id) => ("f.tmdb_id", crate::sqlite::Value::Integer(id)),
             LocalShowKey::Imdb(id) => ("f.imdb_id", crate::sqlite::Value::Text(id.to_owned())),
+            LocalShowKey::Work(id) => ("f.work_id", crate::sqlite::Value::Integer(id)),
             LocalShowKey::Local(id) => {
                 ("f.local_show_id", crate::sqlite::Value::Text(id.to_owned()))
             }

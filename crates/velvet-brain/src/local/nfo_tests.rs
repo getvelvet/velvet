@@ -92,6 +92,15 @@ impl Library {
         state(&self.dir, self.cfg.clone(), false).await
     }
 
+    /// Add a streaming source. With only a library, episodes nobody owns are
+    /// left out of every list.
+    fn stream(brain: &BrainState) {
+        brain
+            .update_secret_slot("realdebrid", Some("fixture".into()), false)
+            .unwrap();
+        assert!(brain.has_external_streaming_source());
+    }
+
     /// A Brain on the same database, configured with these libraries. It has
     /// not scanned anything yet.
     async fn restart(
@@ -1438,6 +1447,7 @@ async fn work_pages_overlay_local_sessions_and_page_through_canonical_specials()
     let tmdb = Tmdb::start().await;
     let brain = tmdb.open(&lib).await;
     brain.scan_local_libraries().await.unwrap();
+    Library::stream(&brain);
     let mut work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Cowboy Bebop");
     work.episode_count = Some(26);
     let id = brain.db.create_work(&work).await.unwrap();
@@ -1543,6 +1553,7 @@ async fn native_special_progress_is_independent_of_regular_episode_one() {
         "<title>Movie</title><season>0</season><episode>1</episode>",
     );
     let brain = lib.open().await;
+    Library::stream(&brain);
     let mut record = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Bebop");
     record.episode_count = Some(2);
     record.status = Some(WorkStatus::Finished);

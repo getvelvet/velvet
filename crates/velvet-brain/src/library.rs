@@ -348,6 +348,36 @@ fn adapter_id_potentially_allowed(profile: &Profile, adapter_id: &str) -> bool {
         })
 }
 
+/// Policy for a single title. A hybrid viewer's preference must never empty
+/// an unowned Discovery title, even on a direct request for a later page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EpisodeScope {
+    Catalog,
+    PreferOwned,
+    Owned,
+}
+
+impl EpisodeScope {
+    pub(crate) fn for_viewer(state: &BrainState, profile: &Profile, requested: bool) -> Self {
+        if !state.has_local_libraries() && !state.adapters.has_enabled_adapters() {
+            return Self::Catalog;
+        }
+        if !crate::parental::external_sources_allowed(profile)
+            || !state.has_external_streaming_source()
+        {
+            Self::Owned
+        } else if requested {
+            Self::PreferOwned
+        } else {
+            Self::Catalog
+        }
+    }
+
+    pub(crate) fn restrict(self, owns_any: bool) -> bool {
+        self == Self::Owned || (self == Self::PreferOwned && owns_any)
+    }
+}
+
 /// Returns `Some(summary)` when the current viewer has at least one permitted local
 /// library or enabled media-server adapter. Returns `None` on streaming-only Brains
 /// (or restricted profiles with zero permitted libraries).
@@ -389,8 +419,7 @@ pub(crate) async fn discovery_summary(
     .map(|section| section.as_str().to_owned())
     .collect();
 
-    let library_only = !crate::parental::external_sources_allowed(profile)
-        || !state.has_external_streaming_source();
+    let library_only = EpisodeScope::for_viewer(state, profile, false) == EpisodeScope::Owned;
 
     Some(LibraryDiscoverySummary {
         enabled: true,
@@ -581,6 +610,11 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
                 }
             }
         }
+    }
+
+    // Stamp after replacing cards from the shared catalog.
+    for entry in &mut all {
+        entry.card.owned = Some(true);
     }
 
     // A scan can predate the AniList crosswalk. Use confirmed TV
@@ -777,6 +811,7 @@ pub(crate) async fn fetch_library_feed_page(
                     if fresh.backdrop_path.is_none() {
                         fresh.backdrop_path = prev.backdrop_path.clone();
                     }
+                    fresh.owned = prev.owned;
                     items[idx] = fresh;
                 }
             }
@@ -830,6 +865,7 @@ pub(crate) async fn fetch_library_feed_page(
                     items[idx].certification.clone(),
                     unified.certification.clone(),
                 );
+                unified.owned = items[idx].owned;
                 items[idx] = unified;
             }
         }
@@ -861,7 +897,6 @@ pub(crate) async fn fetch_library_feed_page(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use axum::http::StatusCode;
     use velvet_db::adapters::{AdapterItem, AdapterItemUpdate, AdapterScope};
@@ -882,15 +917,13 @@ mod tests {
         locals: Vec<LocalLibraryConfig>,
         secrets: SecretConfig,
     ) -> (String, Arc<BrainState>, std::path::PathBuf) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        // Never name this by the clock: parallel tests can read the same
+        // microsecond, then share one database.
+        let dir = tempfile::Builder::new()
+            .prefix("velvet-brain-library-test-")
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "velvet-brain-library-test-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+            .keep();
         let mut config = BrainConfig {
             bind_addr: "127.0.0.1:0".into(),
             data_dir: dir.clone(),
@@ -994,6 +1027,784 @@ mod tests {
     fn with_cert(mut file: LocalFile, cert: &str) -> LocalFile {
         file.certification = Some(cert.into());
         file
+    }
+
+    fn jellyfin_scope() -> AdapterScope {
+        AdapterScope {
+            adapter_id: "jf-home".into(),
+            kind: "jellyfin".into(),
+            server_id: Some("srv-1".into()),
+            server_name: Some("Home JF".into()),
+            server_version: Some("10.9".into()),
+            status: "online".into(),
+            last_sync_at: Some("2026-12-28T00:00:00Z".into()),
+            sync_ms: Some(5),
+            item_count: 1,
+            matched_count: 1,
+            unmatched_count: 0,
+            libraries: vec!["Movies".into()],
+            library_entries: vec![],
+            last_error: None,
+            scope_key: "jf-home".into(),
+        }
+    }
+
+    fn jellyfin_item() -> AdapterItem {
+        AdapterItem {
+            item_uid: "jf-dune".into(),
+            adapter_id: "jf-home".into(),
+            upstream_id: "up-dune".into(),
+            parent_upstream_id: None,
+            media_kind: "movie".into(),
+            title: "Dune".into(),
+            norm_title: "dune".into(),
+            year: Some(2021),
+            overview: "From Jellyfin.".into(),
+            genres: vec!["Sci-Fi".into()],
+            runtime_mins: Some(155),
+            tmdb_id: Some(438631),
+            imdb_id: None,
+            tvdb_id: None,
+            work_id: None,
+            match_state: 1,
+            poster_path: Some("/api/v1/artwork/poster/jf-dune.jpg".into()),
+            backdrop_path: None,
+            landscape_path: None,
+            clearlogo_path: None,
+            poster_has_title: true,
+            art_tag: None,
+            date_added: Some("2025-05-01T12:00:00Z".into()),
+            missing_since: None,
+            certification: Some("PG-13".into()),
+            library_keys: vec!["movies".into()],
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_only_jellyfin_and_parental_isolation() {
+        use crate::series::{ShowId, show_detail_scoped};
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "adults", LocalLibraryKind::Series);
+        let (base, state, dir) = test_server(
+            vec![cfg.clone()],
+            SecretConfig {
+                tmdb_api_key: Some("test-key".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        seed_series(&state, 91, "Ended").await;
+        let episode = |e: i64, key: &str| {
+            let item = AdapterItem {
+                tmdb_id: Some(91),
+                library_keys: vec![key.into()],
+                ..jellyfin_item()
+            };
+            (item, 3, e, format!("Story.S03E0{e}.mkv"))
+        };
+        seed_jellyfin(&state, "ok", vec![episode(2, "kids"), episode(4, "adults")]).await;
+        let detail = get_json(&base, "series/91").await;
+        assert_eq!(detail["item"]["owned"], true);
+        assert_eq!(numbers(&detail, "seasons", "season_number"), [3]);
+        assert_eq!(detail["active_season"], 3);
+        assert_eq!(detail["seasons"][0]["episode_count"], 2);
+        assert_eq!(numbers(&detail, "episodes", "episode"), [2, 4]);
+        assert_eq!(
+            get_json(&base, "series/91/season/3").await["episodes"],
+            detail["episodes"]
+        );
+        seed_episodes(&state, &cfg, &[(1, 1), (3, 1)]).await;
+        let mut profile = Profile::everyone();
+        profile.id = "profile:kids".into();
+        profile.name = "Kids".into();
+        profile.is_kids = true;
+        profile.source_policy.allow_external_sources = false;
+        profile.source_policy.allowed_local_libraries = Some(vec![]);
+        profile.source_policy.allowed_adapter_libraries = Some(vec!["jf-home/kids".into()]);
+        state
+            .db
+            .store_profile(&StoredProfile {
+                profile: profile.clone(),
+                playback: Default::default(),
+            })
+            .await
+            .unwrap();
+        let show = ShowId::Tmdb(91);
+        let scope = EpisodeScope::for_viewer(&state, &profile, false);
+        let kids = velvet_db::viewer::scope(
+            profile.id,
+            show_detail_scoped(&state, &show, &show, false, scope),
+        )
+        .await
+        .unwrap();
+        assert_eq!(kids.active_season, 3);
+        assert_eq!(kids.seasons.len(), 1);
+        assert_eq!(kids.seasons[0].episode_count, 1);
+        assert_eq!(kids.episodes[0].episode, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Publish one server file per `(identity, season, episode, filename)`.
+    async fn seed_jellyfin(
+        state: &BrainState,
+        status: &str,
+        episodes: Vec<(AdapterItem, i64, i64, String)>,
+    ) {
+        use velvet_db::adapters::{AdapterUnit, AdapterVariant, AdapterVariantUpdate};
+        let config = velvet_plugins::AdapterSecret {
+            url: "https://fixture.invalid".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let scope = AdapterScope {
+            status: status.into(),
+            scope_key: crate::adapters::compute_scope_key(&config),
+            ..jellyfin_scope()
+        };
+        state
+            .adapters
+            .replace_configs(&[(scope.adapter_id.clone(), config)].into());
+        let updates: Vec<_> = episodes
+            .into_iter()
+            .enumerate()
+            .map(|(n, (item, season, episode, filename))| {
+                let uid = format!("adp:jf-home:{n}");
+                AdapterItemUpdate {
+                    item: AdapterItem {
+                        item_uid: uid.clone(),
+                        upstream_id: n.to_string(),
+                        media_kind: "series".into(),
+                        ..item
+                    },
+                    units: vec![AdapterUnit {
+                        season,
+                        episode,
+                        abs_episode: None,
+                    }],
+                    variants: vec![AdapterVariantUpdate {
+                        variant: AdapterVariant {
+                            variant_uid: format!("variant-{n}"),
+                            item_uid: uid,
+                            adapter_id: scope.adapter_id.clone(),
+                            locator_kind: "jf".into(),
+                            locator_value: n.to_string(),
+                            filename,
+                            container: None,
+                            size_bytes: 1000,
+                            duration_ms: None,
+                            bitrate_bps: None,
+                            revision: "1".into(),
+                            facts_hash: format!("hash-{n}"),
+                            missing_since: None,
+                        },
+                        sidecars: vec![],
+                        facts: None,
+                    }],
+                }
+            })
+            .collect();
+        let items = updates.iter().map(|u| u.item.item_uid.clone()).collect();
+        let variants = updates
+            .iter()
+            .map(|u| u.variants[0].variant.variant_uid.clone())
+            .collect();
+        state
+            .db
+            .publish_adapter_sync(&scope, &updates, &items, &variants, true)
+            .await
+            .unwrap();
+    }
+
+    /// A server knows its episodes by metadata, whatever the files are called.
+    #[tokio::test]
+    async fn owned_only_server_episodes_need_no_tmdb_id_or_numbered_filename() {
+        use velvet_proto::{EntityKind, WorkDomain, WorkRecord};
+        let (base, state, dir) = test_server(
+            vec![],
+            SecretConfig {
+                tmdb_api_key: Some("test-key".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        seed_series(&state, 91, "Ended").await;
+        let mut work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Other");
+        work.episode_count = Some(5);
+        let id = state.db.create_work(&work).await.unwrap();
+        let unmatched = || AdapterItem {
+            tmdb_id: None,
+            ..jellyfin_item()
+        };
+        let imdb = |imdb: &str| AdapterItem {
+            imdb_id: Some(imdb.into()),
+            ..unmatched()
+        };
+        let native = AdapterItem {
+            work_id: Some(id),
+            ..unmatched()
+        };
+        let another_show = AdapterItem {
+            tmdb_id: Some(92),
+            ..imdb("tt0000091")
+        };
+        seed_jellyfin(
+            &state,
+            "ok",
+            vec![
+                (imdb("tt0000091"), 2, 3, "The Long Way Home.mkv".into()),
+                (another_show, 2, 4, "Elsewhere.mkv".into()),
+                (native, 1, 4, "Finale.mkv".into()),
+            ],
+        )
+        .await;
+        let detail = get_json(&base, "series/91").await;
+        assert_eq!(detail["item"]["owned"], true);
+        assert_eq!(numbers(&detail, "seasons", "season_number"), [2]);
+        assert_eq!(numbers(&detail, "episodes", "episode"), [3]);
+        let native = get_json(&base, &format!("works/{id}")).await;
+        assert_eq!(native["item"]["owned"], true);
+        assert_eq!(numbers(&native, "units", "unit"), [4]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Owned-only lists follow playback. The full catalog without a TMDb key
+    /// has nothing but the index, so an outage must not empty it.
+    #[tokio::test]
+    async fn an_offline_server_keeps_its_episodes_in_the_full_catalog_only() {
+        for hybrid in [false, true] {
+            let (base, state, dir) = test_server(
+                vec![],
+                SecretConfig {
+                    realdebrid_api_key: hybrid.then(|| "fixture".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let item = AdapterItem {
+                tmdb_id: Some(91),
+                ..jellyfin_item()
+            };
+            let file = (item, 3, 2, "Story.S03E02.mkv".into());
+            seed_jellyfin(&state, "unreachable", vec![file]).await;
+            let status = async |route: &str| {
+                reqwest::get(format!("{base}/api/v1/{route}"))
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            };
+            if hybrid {
+                let detail = get_json(&base, "series/91").await;
+                assert_eq!(detail["item"]["owned"], false);
+                assert_eq!(numbers(&detail, "episodes", "episode"), [2]);
+                let season = get_json(&base, "series/91/season/3").await;
+                assert_eq!(season["episodes"], detail["episodes"]);
+                // Nothing lists this season: an error, not an empty season.
+                assert_eq!(status("series/91/season/1").await, 502);
+            } else {
+                assert_eq!(status("series/91").await, 404);
+                let season = get_json(&base, "series/91/season/3").await;
+                assert_eq!(season["episodes"], serde_json::json!([]));
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A stray S00 number is an owned file, but no episode of the catalog.
+    #[tokio::test]
+    async fn undescribed_specials_join_only_the_owned_list() {
+        use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "anime", LocalLibraryKind::Anime);
+        let (base, state, dir) = test_server(
+            vec![cfg.clone()],
+            SecretConfig {
+                realdebrid_api_key: Some("fixture".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+        work.episode_count = Some(3);
+        let id = state.db.create_work(&work).await.unwrap();
+        state
+            .db
+            .upsert_alias(&EntityAlias::new("tmdb", "tv", "91", id))
+            .await
+            .unwrap();
+        seed_episodes(&state, &cfg, &[(0, 1), (0, 2), (1, 2)]).await;
+        let placed = LocalFileUpdate {
+            file: local_file("placed", &cfg.id, "anime", "Story", None, Some(91), 1),
+            units: vec![LocalUnit {
+                season: 0,
+                episode: 2,
+                airs_before_season: Some(1),
+                airs_before_episode: Some(3),
+                ..Default::default()
+            }],
+            sidecars: vec![],
+            facts: None,
+        };
+        state
+            .db
+            .apply_local_scan(&[], &[placed], &[])
+            .await
+            .unwrap();
+        for (query, want) in [
+            ("", vec![1, 2, 3]),
+            ("inline_specials=1", vec![1, 2, 2, 3]),
+            ("owned_only=1", vec![2]),
+            ("owned_only=1&inline_specials=1", vec![2, 2, 1]),
+        ] {
+            let detail = get_json(&base, &format!("works/{id}?{query}")).await;
+            assert_eq!(numbers(&detail, "units", "unit"), want, "{query}");
+            assert_eq!(detail["total_units"], want.len(), "{query}");
+            assert_eq!(detail["item"]["owned"], true);
+            let page = get_json(&base, &format!("works/{id}/units?{query}")).await;
+            assert_eq!(page["units"], detail["units"], "{query}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn owned_only_film_never_matches_a_show_s_tmdb_number() {
+        use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "films", LocalLibraryKind::Movies);
+        let (base, state, dir) = test_server(vec![cfg.clone()], SecretConfig::default()).await;
+        let film = async |namespace: &str, kind: &str, external: &str| {
+            let work = WorkRecord::new(EntityKind::Movie, WorkDomain::Anime, "Film");
+            let id = state.db.create_work(&work).await.unwrap();
+            state
+                .db
+                .upsert_alias(&EntityAlias::new(namespace, kind, external, id))
+                .await
+                .unwrap();
+            id
+        };
+        let owned = film("tmdb", "movie", "500").await;
+        // TMDb numbers films and shows separately.
+        let show_id = film("tmdb", "tv", "501").await;
+        let updates: Vec<_> = [500, 501]
+            .into_iter()
+            .map(|tmdb| LocalFileUpdate {
+                file: local_file(
+                    &format!("film-{tmdb}"),
+                    &cfg.id,
+                    "movie",
+                    "Film",
+                    None,
+                    Some(tmdb),
+                    1,
+                ),
+                units: vec![],
+                sidecars: vec![],
+                facts: None,
+            })
+            .collect();
+        state
+            .db
+            .apply_local_scan(&[online_lib(&cfg)], &updates, &[])
+            .await
+            .unwrap();
+        for (id, want) in [(owned, true), (show_id, false)] {
+            let detail = get_json(&base, &format!("works/{id}")).await;
+            assert_eq!(detail["item"]["owned"], want);
+            assert_eq!(detail["total_units"], u32::from(want));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn get_json(base: &str, route: &str) -> serde_json::Value {
+        reqwest::get(format!("{base}/api/v1/{route}"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn seed_series(state: &BrainState, id: u64, status: &str) {
+        use serde_json::json;
+        let card: MediaItem = serde_json::from_value(json!({
+            "id":format!("series:{id}"), "kind":"series", "title":"Story", "overview":"Story",
+            "genres":[], "palette":AdaptivePalette::default(), "ids":{"tmdb":id,"imdb":format!("tt{id:07}")},
+            "poster_path":format!("/api/v1/artwork/poster/{}.webp","a".repeat(64)),
+        })).unwrap();
+        state.db.upsert_catalog_item(&card).await.unwrap();
+        state
+            .db
+            .kv_set(&format!("hydrated:series:{id}"), "v2:imdb")
+            .await
+            .unwrap();
+        state.db.kv_set(&format!("tmdb:tv:{id}"), &json!({
+            "id":id, "status":status, "seasons":(1..=3).map(|s| json!({"season_number":s,"episode_count":5})).collect::<Vec<_>>()
+        }).to_string()).await.unwrap();
+        for season in 1..=3 {
+            state.db.kv_set(&format!("tmdb:tv:{id}:s:{season}"), &json!({
+                "episodes":(1..=5).map(|e| json!({"season_number":season,"episode_number":e,"name":format!("Part {e}"),"air_date":"2020-01-01"})).collect::<Vec<_>>()
+            }).to_string()).await.unwrap();
+        }
+    }
+
+    async fn seed_episodes(state: &BrainState, cfg: &LocalLibraryConfig, episodes: &[(i64, i64)]) {
+        let updates: Vec<_> = episodes
+            .iter()
+            .map(|&(season, episode)| LocalFileUpdate {
+                file: local_file(
+                    &format!("{}-{season}-{episode}", cfg.id),
+                    &cfg.id,
+                    "series",
+                    "Story",
+                    None,
+                    Some(91),
+                    1_700_000_000 + episode,
+                ),
+                units: vec![LocalUnit {
+                    season,
+                    episode,
+                    ..Default::default()
+                }],
+                sidecars: vec![],
+                facts: None,
+            })
+            .collect();
+        state
+            .db
+            .apply_local_scan(&[online_lib(cfg)], &updates, &[])
+            .await
+            .unwrap();
+    }
+
+    fn numbers(body: &serde_json::Value, key: &str, field: &str) -> Vec<u64> {
+        body[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v[field].as_u64().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn owned_only_requires_an_enabled_library() {
+        let root = library_scratch();
+        let mut cfg = make_local_cfg(root.path(), "tv", LocalLibraryKind::Series);
+        cfg.enabled = false;
+        let (base, state, dir) = test_server(
+            vec![cfg],
+            SecretConfig {
+                tmdb_api_key: Some("test-key".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            discovery_summary(&state, &Profile::everyone())
+                .await
+                .is_none()
+        );
+        seed_series(&state, 91, "Ended").await;
+        for flag in ["", "?owned_only=true"] {
+            let detail = get_json(&base, &format!("series/91{flag}")).await;
+            assert_eq!(numbers(&detail, "seasons", "season_number"), [1, 2, 3]);
+            assert_eq!(detail["item"]["owned"], false);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn owned_only_sparse_season_and_discovery_fallback() {
+        for hybrid in [false, true] {
+            let root = library_scratch();
+            let cfg = make_local_cfg(root.path(), "tv", LocalLibraryKind::Series);
+            let (base, state, dir) = test_server(
+                vec![cfg.clone()],
+                SecretConfig {
+                    tmdb_api_key: Some("test-key".into()),
+                    realdebrid_api_key: hybrid.then(|| "fixture".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            seed_series(&state, 91, "Ended").await;
+            seed_series(&state, 92, "Returning Series").await;
+            seed_episodes(&state, &cfg, &[(3, 2), (3, 4)]).await;
+            let default = get_json(&base, "series/91").await;
+            assert_eq!(default["item"]["owned"], true);
+            assert_eq!(default["item"]["ended"], true);
+            let page = fetch_library_feed_page(&state, "library:tv", 1, None)
+                .await
+                .unwrap();
+            assert_eq!(page.items[0].owned, Some(true));
+            assert_eq!(
+                numbers(&default, "seasons", "season_number"),
+                if hybrid { vec![1, 2, 3] } else { vec![3] }
+            );
+            if hybrid {
+                assert_eq!(
+                    numbers(
+                        &get_json(&base, "series/91/season/3").await,
+                        "episodes",
+                        "episode"
+                    ),
+                    [1, 2, 3, 4, 5]
+                );
+            }
+            for flag in ["1", "true"] {
+                let detail = get_json(&base, &format!("series/91?owned_only={flag}")).await;
+                assert_eq!(numbers(&detail, "seasons", "season_number"), [3]);
+                assert_eq!(detail["active_season"], 3);
+                assert_eq!(detail["seasons"][0]["episode_count"], 2);
+                assert_eq!(numbers(&detail, "episodes", "episode"), [2, 4]);
+                assert_eq!(detail["next_up"]["episode"], 2);
+                let season =
+                    get_json(&base, &format!("series/91/season/3?owned_only={flag}")).await;
+                assert_eq!(season["episodes"], detail["episodes"]);
+                assert_eq!(
+                    get_json(&base, &format!("series/91/season/1?owned_only={flag}")).await["episodes"],
+                    serde_json::json!([])
+                );
+            }
+            for (s, e, percent) in [(3, 2, 100.), (3, 4, 45.), (3, 3, 32.), (1, 1, 33.)] {
+                state
+                    .db
+                    .upsert_watch_progress(&velvet_proto::WatchProgress {
+                        media_id: "series:91".into(),
+                        kind: MediaKind::Series,
+                        title: "Story".into(),
+                        season: Some(s),
+                        episode: Some(e),
+                        watched: percent == 100.,
+                        percent,
+                        position_secs: f64::from(percent) * 10.,
+                        duration_secs: Some(1000.),
+                        last_played: chrono::Utc::now(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let watched = get_json(&base, "series/91?owned_only=1").await;
+            assert_eq!(watched["active_season"], 3);
+            assert_eq!(watched["seasons"][0]["watched_count"], 1);
+            assert_eq!(watched["seasons"][0]["in_progress_episode"], 4);
+            assert_eq!(watched["next_up"]["episode"], 4);
+            assert_eq!(watched["next_up"]["is_resume"], true);
+            let discovery = get_json(&base, "series/92?owned_only=1").await;
+            assert_eq!(discovery["item"]["owned"], false);
+            assert_eq!(discovery["item"]["ended"], false);
+            assert_eq!(
+                numbers(&discovery, "seasons", "season_number").len(),
+                if hybrid { 3 } else { 0 }
+            );
+            assert_eq!(
+                numbers(
+                    &get_json(&base, "series/92/season/1?owned_only=true").await,
+                    "episodes",
+                    "episode"
+                )
+                .len(),
+                if hybrid { 5 } else { 0 }
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_only_specials_and_combined_files_keep_canonical_coordinates() {
+        use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "anime", LocalLibraryKind::Anime);
+        let (base, state, dir) = test_server(vec![cfg.clone()], SecretConfig::default()).await;
+        let mut work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+        work.episode_count = Some(8);
+        let id = state.db.create_work(&work).await.unwrap();
+        state
+            .db
+            .upsert_alias(&EntityAlias::new("tmdb", "tv", "91", id))
+            .await
+            .unwrap();
+        let special = LocalFileUpdate {
+            file: local_file("special", &cfg.id, "anime", "Story", None, Some(91), 1),
+            units: vec![LocalUnit {
+                season: 0,
+                episode: 2,
+                airs_before_season: Some(1),
+                airs_before_episode: Some(5),
+                title: Some("Interlude".into()),
+                ..Default::default()
+            }],
+            sidecars: vec![],
+            facts: None,
+        };
+        state
+            .db
+            .apply_local_scan(&[online_lib(&cfg)], &[special], &[])
+            .await
+            .unwrap();
+        let only = get_json(&base, "series/91").await;
+        assert_eq!(only["active_season"], 0);
+        assert_eq!(numbers(&only, "episodes", "episode"), [2]);
+        let combined = LocalFileUpdate {
+            file: local_file(
+                "story-S01E04-E05",
+                &cfg.id,
+                "anime",
+                "Story",
+                None,
+                Some(91),
+                2,
+            ),
+            units: [4, 5]
+                .into_iter()
+                .map(|episode| LocalUnit {
+                    season: 1,
+                    episode,
+                    ..Default::default()
+                })
+                .collect(),
+            sidecars: vec![],
+            facts: None,
+        };
+        state
+            .db
+            .apply_local_scan(&[], &[combined], &[])
+            .await
+            .unwrap();
+        let detail = get_json(&base, "series/91?inline_specials=1").await;
+        assert_eq!(numbers(&detail, "seasons", "season_number"), [1, 0]);
+        assert_eq!(detail["seasons"][0]["episode_count"], 2);
+        assert_eq!(numbers(&detail, "episodes", "episode"), [4, 2, 5]);
+        assert_eq!(detail["episodes"][1]["season"], 0);
+        let native = get_json(&base, &format!("works/{id}?inline_specials=true")).await;
+        assert_eq!(native["total_units"], 3);
+        assert_eq!(numbers(&native, "units", "unit"), [4, 2, 5]);
+        assert_eq!(native["units"][1]["unit_kind"], "special");
+        for from in 1..=4 {
+            let page = get_json(
+                &base,
+                &format!("works/{id}/units?from={from}&limit=1&inline_specials=1"),
+            )
+            .await;
+            assert_eq!(page["total"], 3);
+            assert_eq!(
+                page["units"].as_array().unwrap(),
+                &native["units"].as_array().unwrap()[from - 1..from.min(3)]
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn owned_only_cour_and_sparse_unit_pages() {
+        use velvet_proto::{
+            AliasSpan, EdgeKind, EntityAlias, EntityEdge, EntityKind, WorkDomain, WorkRecord,
+            WorkStatus,
+        };
+        for hybrid in [false, true] {
+            let root = library_scratch();
+            let cfg = make_local_cfg(root.path(), "anime", LocalLibraryKind::Anime);
+            let (base, state, dir) = test_server(
+                vec![cfg.clone()],
+                SecretConfig {
+                    realdebrid_api_key: hybrid.then(|| "fixture".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+            work.episode_count = Some(5);
+            work.status = Some(WorkStatus::Finished);
+            let first = state.db.create_work(&work).await.unwrap();
+            let empty = get_json(&base, &format!("works/{first}?owned_only=true")).await;
+            assert_eq!(empty["item"]["owned"], false);
+            assert_eq!(empty["item"]["ended"], true);
+            assert_eq!(empty["total_units"], if hybrid { 5 } else { 0 });
+            assert_eq!(
+                empty["spine"].as_array().unwrap().len(),
+                usize::from(hybrid)
+            );
+            assert_eq!(
+                get_json(&base, &format!("works/{first}/units?owned_only=1")).await["total"],
+                if hybrid { 5 } else { 0 }
+            );
+            work.canonical_title = "Story Season 2".into();
+            work.status = Some(WorkStatus::Releasing);
+            let second = state.db.create_work(&work).await.unwrap();
+            state
+                .db
+                .upsert_edge(&EntityEdge::between_works(
+                    second,
+                    EdgeKind::SequelTo,
+                    first,
+                ))
+                .await
+                .unwrap();
+            for (wid, start) in [(first, 1), (second, 6)] {
+                let mut alias = EntityAlias::new("tmdb", "tv", "91", wid);
+                alias.span = Some(AliasSpan {
+                    season: Some(1),
+                    ep_start: Some(start),
+                    ep_end: Some(start + 4),
+                    work_ep_start: Some(1),
+                });
+                state.db.upsert_alias(&alias).await.unwrap();
+            }
+            seed_episodes(&state, &cfg, &[(1, 7), (1, 9)]).await;
+            let flag = if hybrid { "?owned_only=1" } else { "" };
+            let detail = get_json(&base, &format!("works/{first}{flag}")).await;
+            assert_eq!(
+                numbers(&detail, "spine", "work_id"),
+                [second as u64],
+                "{detail}"
+            );
+            assert_eq!(detail["item"]["owned"], true);
+            assert_eq!(detail["item"]["ended"], false);
+            assert_eq!(detail["active_work_id"], second);
+            assert_eq!(detail["total_units"], 2);
+            assert_eq!(detail["spine"][0]["episode_count"], 2);
+            assert_eq!(detail["next_up"]["unit"], 2);
+            assert_eq!(numbers(&detail, "units", "unit"), [2, 4]);
+            for from in 1..=3 {
+                let page = get_json(
+                    &base,
+                    &format!("works/{second}/units?from={from}&limit=1&owned_only=true"),
+                )
+                .await;
+                assert_eq!(page["total"], 2);
+                assert_eq!(
+                    page["units"].as_array().unwrap(),
+                    &detail["units"].as_array().unwrap()[from - 1..from.min(2)]
+                );
+            }
+            assert_eq!(
+                get_json(&base, &format!("works/{first}/units?owned_only=1")).await["total"],
+                0
+            );
+            let receipt = serde_json::from_value(serde_json::json!({
+                "work_id":second,"unit_kind":"episode","unit_start":1,"unit_end":3,"position_secs":1000.0,
+                "percent":100.0,"watched":true,"last_played":chrono::Utc::now(),
+            })).unwrap();
+            state.db.upsert_watch_receipt(&receipt).await.unwrap();
+            let watched = get_json(&base, &format!("works/{first}{flag}")).await;
+            assert_eq!(watched["spine"][0]["watched_count"], 1);
+            assert_eq!(watched["next_up"]["unit"], 4);
+            if hybrid {
+                assert_eq!(
+                    get_json(&base, &format!("works/{second}/units")).await["total"],
+                    5
+                );
+                assert_eq!(
+                    get_json(&base, &format!("works/{first}")).await["spine"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    2
+                );
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
@@ -1271,23 +2082,7 @@ mod tests {
             .unwrap();
 
         // Also seed a Jellyfin adapter item in DB to verify adapter_browse_rows & dedup.
-        let scope = AdapterScope {
-            adapter_id: "jf-home".into(),
-            kind: "jellyfin".into(),
-            server_id: Some("srv-1".into()),
-            server_name: Some("Home JF".into()),
-            server_version: Some("10.9".into()),
-            status: "online".into(),
-            last_sync_at: Some("2026-12-28T00:00:00Z".into()),
-            sync_ms: Some(5),
-            item_count: 1,
-            matched_count: 1,
-            unmatched_count: 0,
-            libraries: vec!["Movies".into()],
-            library_entries: vec![],
-            last_error: None,
-            scope_key: "jf-home".into(),
-        };
+        let scope = jellyfin_scope();
         let seen_items: HashSet<String> = ["jf-dune".to_string()].into_iter().collect();
         let seen_variants: HashSet<String> = HashSet::new();
         state
@@ -1295,34 +2090,7 @@ mod tests {
             .publish_adapter_sync(
                 &scope,
                 &[AdapterItemUpdate {
-                    item: AdapterItem {
-                        item_uid: "jf-dune".into(),
-                        adapter_id: "jf-home".into(),
-                        upstream_id: "up-dune".into(),
-                        parent_upstream_id: None,
-                        media_kind: "movie".into(),
-                        title: "Dune".into(),
-                        norm_title: "dune".into(),
-                        year: Some(2021),
-                        overview: "From Jellyfin.".into(),
-                        genres: vec!["Sci-Fi".into()],
-                        runtime_mins: Some(155),
-                        tmdb_id: Some(438631),
-                        imdb_id: None,
-                        tvdb_id: None,
-                        work_id: None,
-                        match_state: 1,
-                        poster_path: Some("/api/v1/artwork/poster/jf-dune.jpg".into()),
-                        backdrop_path: None,
-                        landscape_path: None,
-                        clearlogo_path: None,
-                        poster_has_title: true,
-                        art_tag: None,
-                        date_added: Some("2025-05-01T12:00:00Z".into()),
-                        missing_since: None,
-                        certification: Some("PG-13".into()),
-                        library_keys: vec!["movies".into()],
-                    },
+                    item: jellyfin_item(),
                     units: vec![],
                     variants: vec![],
                 }],

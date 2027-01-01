@@ -4995,6 +4995,8 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: false,
         watched: false,
     }
@@ -5042,6 +5044,8 @@ fn native_fallback_item(media_id: &str, work: &velvet_proto::works::WorkRecord) 
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: false,
         watched: false,
     }
@@ -5784,6 +5788,8 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            owned: None,
+            ended: None,
             saved: false,
             watched: false,
         };
@@ -6939,6 +6945,8 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            owned: None,
+            ended: None,
             saved: false,
             watched: false,
         };
@@ -7004,6 +7012,8 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            owned: None,
+            ended: None,
             saved: false,
             watched: false,
         };
@@ -7046,6 +7056,8 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            owned: None,
+            ended: None,
             saved: false,
             watched: false,
         };
@@ -7180,6 +7192,8 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            owned: None,
+            ended: None,
             saved: false,
             watched: false,
         }

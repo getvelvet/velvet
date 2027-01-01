@@ -1451,6 +1451,8 @@ pub(crate) fn bare_item(id: String, kind: MediaKind, title: String) -> MediaItem
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: false,
         watched: false,
     }

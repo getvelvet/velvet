@@ -885,6 +885,23 @@ For a `series:lshow_…` card, `{tmdb_id}` is the local show ID: `lshow_` and 16
 only in a local library, as a folder whose `tvshow.nfo` has a title and no catalog ID. Its seasons, episodes and artwork
 come from `.nfo` files and images on disk. No catalog or online source is asked about it.
 
+With no enabled local library or media server, the Brain shows the full catalog. Once a library or server
+is enabled, both series endpoints automatically filter episodes if the profile disallows external sources
+or the Brain has no external playback source. The viewer sees only episodes available to them from online
+local libraries, Jellyfin, Plex or WebDAV, even if that leaves the list empty.
+
+With external playback, the default is the full catalog.
+Pass `?owned_only=1` or `?owned_only=true` to filter a show with at least one owned episode. A Discovery
+title with no owned episodes keeps its full catalog in this mode.
+
+On series and work detail, `item.owned` reports whether the viewer has a copy and `item.ended` reports
+whether the show has ended. An airing or upcoming sequel keeps the anime franchise open. An omitted
+field means unknown. An explicit `false` replaces any previous value on the card.
+
+The filtered list opens on the most recently played owned season, otherwise the first regular season,
+or Specials if that's all the viewer owns. Counts, resume points and `next_up` follow the filtered list.
+Episode numbers stay the same, so the first two entries can be Season 3 episodes 2 and 4.
+
 Add `?inline_specials=1` or `?inline_specials=true` to include local specials in viewing order. Omit the option
 or set it to `0` or `false` to list only each season’s own episodes. The same option applies to the season endpoint.
 
@@ -921,6 +938,8 @@ that number, or follows the last episode if none qualifies. A missing target sea
 **Episodes of one season.** Season `0` is specials. `{tmdb_id}` may be an IMDb ID or a local show ID, as above;
 `tmdb_id` in the reply is `0` while the show has none.
 
+Use the same `owned_only=1` or `owned_only=true` setting as series detail. The Brain checks ownership
+across the whole show. A season with no owned episodes returns an empty list when filtering applies.
 Use `?inline_specials=1` or `?inline_specials=true` to request the same viewing order as series detail.
 Season 0 always returns the canonical list without a `display_season` hint.
 
@@ -990,6 +1009,7 @@ this reply only. Body limit 256 KiB.
 ### `GET /api/v1/works/by-media/{media_id}`
 
 **Work detail and franchise order by media ID.** Accepts [speculative requests](#speculative-requests).
+Supports the same `owned_only` and `inline_specials` options as work detail by work ID.
 
 - **Auth:** Household.
 - **Returns:** `200` `WorkDetailResponse`. Work detail; `204` speculative request declined
@@ -1010,6 +1030,17 @@ this reply only. Body limit 256 KiB.
 ### `GET /api/v1/works/{work_id}`
 
 **Work detail and franchise order.** Accepts [speculative requests](#speculative-requests).
+
+The same automatic library filtering as series detail applies here and on the units endpoint. With
+external playback, `?owned_only=1` or `?owned_only=true` limits the franchise to owned parts and episodes
+unless the viewer owns nothing in the franchise. The Brain chooses `active_work_id` and `next_up` from
+the filtered order. Use `active_work_id` for subsequent pages of the open part.
+
+Pass `?inline_specials=1` or `?inline_specials=true` to include owned Season 0 extras in viewing order.
+Their `unit_kind` is `special` and their `unit` is the original special number. They count toward
+`total_units` but leave regular episode counts unchanged. If a filtered part contains only specials,
+the Brain shows them even when the option is off. The full catalog adds only extras that an
+`.nfo` file describes or places.
 
 - **Auth:** Household.
 - **Returns:** `200` `WorkDetailResponse`. Work detail; `204` speculative request declined
@@ -1034,7 +1065,10 @@ this reply only. Body limit 256 KiB.
 
 - **Auth:** Household.
 - **Query:**
-  - `from` (number): First unit. Default `1`.
+  - `owned_only=1` or `owned_only=true` applies the franchise ownership rule above.
+  - `inline_specials=1` or `inline_specials=true` includes specials as on work detail.
+  - `from` is the one-based position after filtering and inserting specials. Default `1`.
+    Keep both options unchanged across pages. `total` counts entries in that order.
   - `limit` (number): 1 to 100. Default `24`.
 - **Returns:** `200` `WorkUnitsResponse`.
 
@@ -2652,6 +2686,9 @@ Local folders, media servers and addon streams.
 
 **Playable files without a catalog match.** Pass `next` back as `after` until it is `null`.
 
+Each file includes a `hint` for correcting its title or year. `candidates` lists cached TMDb suggestions
+and can be empty. Reading this page does not start a new TMDb search.
+
 - **Auth:** Household.
 - **Query:**
   - `after` (string): `next` from the previous page.
@@ -2661,7 +2698,11 @@ Local folders, media servers and addon streams.
 
   ```ts
   {
-    items: { media_id: string, file_id: string, uid: string, library_id: string, title: string, year: number | null, kind: string, filename: string, size_bytes: number, units: LocalUnit[] }[],
+    items: {
+      media_id: string, file_id: string, uid: string, library_id: string, title: string, year: number | null,
+      kind: string, filename: string, size_bytes: number, units: LocalUnit[], hint: string,
+      candidates: { tmdb_id: number, title: string, year: number | null }[]
+    }[],
     next: string | null
   }
   ```
@@ -3671,7 +3712,11 @@ type MediaItem = {
   backdrop_path: string | null, clearlogo_path: string | null, trailer_youtube_key: string | null,
   original_language?: string, palette: AdaptivePalette, progress: WatchProgress | null, up_next?: UpNextRef,
   work_id?: number, airing?: AnimeAiringInfo, poster_has_title?: boolean, backdrop_is_composed?: boolean,
-  connections?: WorkConnection[], run?: SeriesRun, print_ready?: string, saved?: boolean, watched?: boolean
+  connections?: WorkConnection[], run?: SeriesRun, print_ready?: string, saved?: boolean, watched?: boolean,
+  // A permitted copy exists for this viewer. Library cards set this to true.
+  owned?: boolean,
+  // The series or anime franchise has finished or been cancelled.
+  ended?: boolean
 }
 type NowPlayingState = {
   media_id: string, title: string, subtitle?: string | null, position_secs: number, duration_secs: number,
