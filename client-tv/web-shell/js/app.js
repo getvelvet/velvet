@@ -1042,23 +1042,28 @@
     return { startSecs: startFromBeginning ? 0 : resumable, hadBookmark: resumable > 0 };
   }
 
-  // The part of a split episode that the unit's saved position is in, if this TV saved it.
-  function partBookmark(unit) {
+  function partBookmark(unit, res) {
+    var brain = state.brain;
+    if (brain.viewer && brain.viewer.id === "guest") return null;
+    var remote = root.VelvetBrain.resumePart(res);
+    if ((remote || (res && res.resume_from_start)) && !brain._pendingProgress[brain._progressTitle(unit.media_id)]) return remote;
     var p = unitProgress(unit.media_id, unit.season, unit.episode);
     var player = state.player;
-    return p && !p.watched && player && player.partBookmark
+    var local = p && !p.watched && player && player.partBookmark
       ? player.partBookmark(state.brain.viewer, unit.media_id, unit.season, unit.episode, p.position_secs) : null;
+    return local || remote;
   }
 
-  // Where a source starts. A place in one part means nothing in another part or copy.
-  function partStart(unit, part, bookmarkSecs) {
-    var saved = partBookmark(unit);
+  // A validated file seek also works before the ordinary 30-second resume threshold.
+  function partStart(part, bookmarkSecs, saved, res) {
     if (saved) return part && saved.id === part.candidate.id ? saved.startSecs : 0;
+    if (res && (res.resume_from_start || res.resume_part)) return 0;
     return part && part.number > 1 ? 0 : bookmarkSecs;
   }
 
   function samePart(a, b) {
-    return (a ? a.number : 1) === (b ? b.number : 1);
+    if ((a && a.number > 1) || (b && b.number > 1)) return a && b && a.candidate.id === b.candidate.id;
+    return true;
   }
 
   function pauseRecoveryHold() {
@@ -2340,6 +2345,8 @@
       overVideo: !!cmd.over_video,
       candidates: Array.isArray(parsed.candidates) ? parsed.candidates : [],
       episode_parts: parsed.episode_parts,
+      resume_part: parsed.resume_part,
+      resume_from_start: parsed.resume_from_start,
       autoPlay: parsed.auto_play || null
     };
     return {
@@ -2405,8 +2412,6 @@
     var unit = wireUnit(cmd.media_id, cmd.season, cmd.episode, partId);
     var resumeInfo = computeResumeSecs(unit.media_id, unit.season, unit.episode, fresh);
     var exactStart = typeof cmd.start_secs === "number" && isFinite(cmd.start_secs) && cmd.start_secs >= 0;
-    if (exactStart) resumeInfo.startSecs = cmd.start_secs;
-    var protectBookmark = resumeInfo.startSecs === 0 && resumeInfo.hadBookmark;
     var title = (meta && meta.title) || cmd.title || "";
     var kind = (meta && meta.kind) || (/^(?:al|work):/.test(cmd.media_id) ? "anime" : (cmd.season != null ? "series" : "movie"));
 
@@ -2415,6 +2420,16 @@
       if (!currentStart(gen, cmd.stream_id) || !isCurrentStreamResolve(state, token)) return;
       var res = JSON.parse(raw);
       seasonEvidence(res);
+      var saved = partBookmark(unit, res);
+      // Phone Resume and takeover send the episode position, which can name a different file.
+      if (exactStart && cmd.start_secs > 0 && !fresh) {
+        var progress = res.resume_from_start && unitProgress(unit.media_id, unit.season, unit.episode);
+        var at = saved ? saved.at : progress && !progress.watched && progress.position_secs;
+        if (typeof at === "number" && Math.abs(cmd.start_secs - at) <= 1) exactStart = false;
+      }
+      if (exactStart) resumeInfo.startSecs = cmd.start_secs;
+      var protectBookmark = resumeInfo.startSecs === 0 && resumeInfo.hadBookmark;
+      if ((fresh || exactStart) && !resumeInfo.startSecs && (saved || res.resume_from_start)) protectBookmark = true;
       // A named source is an explicit choice, just like picking a row.
       var named = cmd.stream_id && namedCandidate(res.candidates || [], cmd.stream_id);
       var queue = cmd.stream_id ? (named ? [named] : []) : pickAutoPlayCandidates(res);
@@ -2453,14 +2468,13 @@
       if (!fresh && !exactStart) {
         // The saved position can be in another file than the one automatic playback starts at:
         // a later part, or one of another copy. No backup can stand in for that one.
-        var saved = cmd.stream_id ? null : partBookmark(unit);
-        var resumed = saved && root.VelvetBrain.episodePart(res, saved.id);
-        if (resumed && saved.id !== first.id && pickAutoPlayCandidates({ auto_play: resumed.candidate }).length) {
+        var resumed = !cmd.stream_id && saved && root.VelvetBrain.episodePart(res, saved.id);
+        if (resumed && pickAutoPlayCandidates({ auto_play: resumed.candidate }).length) {
           queue = [];
           first = resumed.candidate;
           part = resumed;
         }
-        startSecs = partStart(unit, part, startSecs);
+        startSecs = partStart(part, startSecs, saved, res);
       }
       var fallbackParts = {};
       queue.forEach(function (c) { fallbackParts[c.id] = root.VelvetBrain.episodePart(res, c.id); });
@@ -2531,13 +2545,14 @@
     var kind = (src && src.kind) || (state.player && state.player.kind) || (season != null ? "series" : "movie");
     var unit = wireUnit(mediaId, season, episode, partId);
     var part = cand && root.VelvetBrain.episodePart(src, cand.id);
+    var saved = partBookmark(unit, src);
 
     // Preserve live playhead when switching source mid-playback; otherwise use resume/start_fresh
     var startSecs = 0;
     var protectBookmark = false;
     var player = state.player;
-    if (src && src.startSecs != null) {
-      startSecs = src.exactStart ? src.startSecs : partStart(unit, part, src.startSecs);
+    if (!cmd.start_from_beginning && src && src.startSecs != null) {
+      startSecs = src.exactStart ? src.startSecs : partStart(part, src.startSecs, saved, src);
       protectBookmark = src.protectBookmark;
     } else if (!cmd.start_from_beginning && interrupted && interrupted.unit.media_id === unit.media_id &&
         interrupted.unit.season == unit.season && interrupted.unit.episode == unit.episode) {
@@ -2548,8 +2563,8 @@
       if (!samePart(state.lastLaunchOpts && state.lastLaunchOpts.part, part)) startSecs = 0;
     } else {
       var resInfo = computeResumeSecs(unit.media_id, unit.season, unit.episode, !!cmd.start_from_beginning);
-      startSecs = cmd.start_from_beginning ? 0 : partStart(unit, part, resInfo.startSecs);
-      protectBookmark = !!cmd.start_from_beginning && resInfo.hadBookmark;
+      startSecs = cmd.start_from_beginning ? 0 : partStart(part, resInfo.startSecs, saved, src);
+      protectBookmark = !!cmd.start_from_beginning && !!(resInfo.hadBookmark || saved || (src && src.resume_from_start));
     }
 
     state.fallbackQueue = [];
@@ -2583,9 +2598,9 @@
   }
 
   // The player reached the end of its file. True keeps playback on screen.
-  function playbackEnded() {
+  function playbackEnded(receipt) {
     cancelRollback();
-    if (state.player.part && state.player.part.next) return playNextPart();
+    if (state.player.part && state.player.part.next) return playNextPart(receipt);
     if (state.playbackQueueCtx) {
       updatePlaybackQueueFlag({ ended: true });
       return true;
@@ -2594,7 +2609,7 @@
   }
 
   // Opens the next file of a split episode from its start, with playback still on screen.
-  function playNextPart() {
+  function playNextPart(receipt) {
     var launch = state.lastLaunchOpts;
     var next = launch && root.VelvetBrain.nextPart(launch.part);
     // Something else the viewer asked for is already on its way.
@@ -2606,18 +2621,22 @@
     state.fallbackMeta = null;
     state.fallbackBestPos = 0;
     state.player.detachForNextPart();
-    launchStreamCandidate(Object.assign({}, launch, {
-      gen: gen,
-      continues: true,
-      candidate: next.candidate,
-      streamId: next.candidate.id,
-      directUrl: next.candidate.direct_url,
-      badge: next.candidate.print || "",
-      part: next,
-      startSecs: 0,
-      protectBookmark: false,
-      isFallback: true
-    }));
+    // Replacing the lease first would fence out the final report for the preceding file.
+    Promise.resolve(receipt).then(function () {
+      if (gen !== state.playGen || !state.player.betweenParts || state.player.viewer !== state.brain.viewer) return;
+      launchStreamCandidate(Object.assign({}, launch, {
+        gen: gen,
+        continues: true,
+        candidate: next.candidate,
+        streamId: next.candidate.id,
+        directUrl: next.candidate.direct_url,
+        badge: next.candidate.print || "",
+        part: next,
+        startSecs: 0,
+        protectBookmark: false,
+        isFallback: true
+      }));
+    });
     return true;
   }
 
@@ -2698,7 +2717,7 @@
       title: opts.title || (reply && reply.title) || "",
       badge: [opts.part && "Part " + opts.part.number + " of " + opts.part.total,
         opts.badge || (opts.candidate && opts.candidate.print)].filter(Boolean).join(" \u00b7 "),
-      part: opts.part ? { next: nextPartId(opts.part) } : null,
+      part: opts.part ? { number: opts.part.number, next: nextPartId(opts.part) } : null,
       startSecs: opts.startSecs || 0,
       protectBookmark: !!opts.protectBookmark,
       isFallback: !!opts.isFallback

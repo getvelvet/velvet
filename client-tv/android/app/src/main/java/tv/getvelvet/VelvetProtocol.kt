@@ -2760,6 +2760,21 @@ object ProgressReports {
     }
 }
 
+/** The episode position and the seek within its file can differ at a part boundary. */
+class PartBookmark(val bookmarkSecs: Double, val candidateId: String, val startSecs: Double) {
+    fun report() = JSONObject().put("candidate_id", candidateId).put("start_secs", startSecs)
+
+    companion object {
+        fun from(response: JSONObject?): PartBookmark? {
+            val part = response?.optJSONObject("resume_part") ?: return null
+            val id = (part.opt("candidate_id") as? String)?.takeIf { it.isNotBlank() } ?: return null
+            val at = part.doubleOrNull("bookmark_secs")?.takeIf { it >= 0 } ?: return null
+            val start = part.doubleOrNull("start_secs")?.takeIf { it >= 0 } ?: return null
+            return PartBookmark(at, id, start)
+        }
+    }
+}
+
 /**
  * One household copy of an episode stored as several files
  * (`StreamResolveResponse.episode_parts`), at the file that plays.

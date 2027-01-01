@@ -879,6 +879,42 @@ pub struct StreamResolveResponse {
     pub original_language: Option<String>,
 }
 
+/// File-local resume point sent with a single progress report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartBookmark {
+    pub candidate_id: String,
+    pub start_secs: f64,
+}
+
+impl PartBookmark {
+    pub fn is_valid(&self) -> bool {
+        !self.candidate_id.trim().is_empty()
+            && self.candidate_id.chars().count() <= 256
+            && self.start_secs.is_finite()
+            && self.start_secs >= 0.0
+    }
+}
+
+/// A file-local seek paired with the episode position of the accepted report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumePart {
+    pub candidate_id: String,
+    pub start_secs: f64,
+    pub bookmark_secs: f64,
+}
+
+/// HTTP resolve response. Only the flattened ranking can enter the shared cache.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewerStreamResolveResponse {
+    #[serde(flatten)]
+    pub streams: StreamResolveResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_part: Option<ResumePart>,
+    /// A file-local position exists but its file is absent from this ranking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_from_start: bool,
+}
+
 /// One copy of an episode that is split across several files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodeParts {

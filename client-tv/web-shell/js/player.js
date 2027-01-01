@@ -424,8 +424,8 @@
       if (!self._live() || self.yielded) return;
       if (!self._hasVideoFrame()) return self.stop(false);
       // The end of an earlier part is not the end of the episode.
-      self._reportProgress(true, !(self.part && self.part.next));
-      if (typeof self.onEnded === "function" && self.onEnded()) {
+      var receipt = self._reportProgress(true, !(self.part && self.part.next));
+      if (typeof self.onEnded === "function" && self.onEnded(receipt)) {
         // Caller kept playback/post-episode slate alive.
         return;
       }
@@ -1083,9 +1083,11 @@
     var nextPart = this.part && this.part.next;
     if (nextPart && dur) pos = Math.min(pos, Math.max(0, dur - EARLIER_PART_TAIL_SECS));
     var pct = dur ? Math.min(nextPart ? EARLIER_PART_MAX_PERCENT : 100, (pos / dur) * 100) : (force ? 100 : 0);
+    // Keep the episode above the Continue Watching cutoff (1%) as the next file starts.
+    if (this.part && this.part.number > 1) pct = Math.max(2, pct);
     var watchedThreshold = this.kind === "anime" ? 88 : 90;
     var watched = !guest && (force || pct >= watchedThreshold);
-    if (!guest) this._rememberPart(pos, watched);
+    var bookmark = guest ? undefined : this._rememberPart(pos, watched);
     this._eventSeq += 1;
     var self = this;
     var session = this.sessionGen;
@@ -1097,6 +1099,7 @@
       season: this.season,
       episode: this.episode,
       position_secs: pos,
+      part_bookmark: bookmark,
       duration_secs: dur,
       percent: guest ? 0 : pct,
       watched: watched,
@@ -1111,19 +1114,22 @@
       if (!self.active || self.sessionGen !== session || self._ownershipGen !== ownership) return;
       if (ack && ack.applied === false && ack.reason === "superseded") self.setYielded(true);
     });
+    return receipt;
   };
 
   function partKey(viewer, mediaId, season, episode) {
     return [viewer && viewer.id, mediaId, season, episode].join("|");
   }
 
-  // The Brain keeps one position per episode, not which part it belongs to.
+  // Keep the same file seek locally while the report is in flight or when playing on an older Brain.
   StarfishPlayer.prototype._rememberPart = function (pos, watched) {
     var key = partKey(this.viewer, this.mediaId, this.season, this.episode);
     delete this._partBookmarks[key];
     if (!this.part || watched) return;
     var done = this.video.ended && this.part.next;
-    this._partBookmarks[key] = { at: pos, id: done || this.streamId, startSecs: done ? 0 : pos };
+    var saved = { at: pos, id: done || this.streamId, startSecs: done ? 0 : pos };
+    this._partBookmarks[key] = saved;
+    return { candidate_id: saved.id, start_secs: saved.startSecs };
   };
 
   // Where the saved position `at` really is: { id, startSecs }, or null when this TV did not save it.

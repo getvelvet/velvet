@@ -46,6 +46,7 @@ fn episode(pos: f64) -> WatchProgress {
 
 fn play(viewer: &str, pos: f64, number: i64) -> FencedProgress {
     FencedProgress {
+        part_bookmark: None,
         viewer_id: viewer.into(),
         progress: episode(pos),
         fence: ProgressFence::Lease {
@@ -991,4 +992,289 @@ async fn shared_catalog_clears_private_card_data_and_keeps_imports_with_everyone
         })
         .await;
     }
+}
+
+fn split(viewer: &str, number: i64) -> FencedProgress {
+    let mut write = play(viewer, 115.0, number);
+    write.part_bookmark = Some(velvet_proto::PartBookmark {
+        candidate_id: "local:second".into(),
+        start_secs: 0.0,
+    });
+    write
+}
+
+async fn bookmark_count(db: &VelvetDb) -> i64 {
+    db.lock_conn()
+        .await
+        .unwrap()
+        .query("SELECT count(*) FROM part_bookmarks", ())
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn split_bookmark_survives_restart_and_only_an_accepted_write_can_replace_it() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    db.apply_fenced_progress(split(A, 2)).await?;
+    drop(db);
+    let db = dir.open().await;
+    assert!(matches!(
+        db.apply_fenced_progress(play(A, 80.0, 1)).await?,
+        FenceOutcome::OutOfOrder
+    ));
+    let mut late = play(A, 80.0, 3);
+    late.writer.device = Some("other".into());
+    assert!(matches!(
+        db.apply_fenced_progress(late).await?,
+        FenceOutcome::Superseded { .. }
+    ));
+    assert!(db.apply_fenced_progress(split(GUEST, 1)).await.is_err());
+    for viewer in [GUEST, B, HOUSEHOLD_VIEWER] {
+        assert!(
+            scope(viewer.into(), db.resume_part(MEDIA, Some(1), 4))
+                .await?
+                .is_none()
+        );
+    }
+    let saved = scope(A.into(), db.resume_part("anime:41", Some(1), 4))
+        .await?
+        .unwrap();
+    assert_eq!(saved.candidate_id, "local:second");
+    assert_eq!((saved.bookmark_secs, saved.start_secs), (115.0, 0.0));
+    assert!(
+        scope(A.into(), db.resume_part(MEDIA, Some(1), 5))
+            .await?
+            .is_none()
+    );
+
+    // A failed bookmark write rolls back both the position and the sequence floor.
+    let mut bad = split(A, 3);
+    bad.progress.position_secs = 90.0;
+    bad.part_bookmark.as_mut().unwrap().start_secs = f64::INFINITY;
+    assert!(db.apply_fenced_progress(bad).await.is_err());
+    assert_eq!(scope(A.into(), position(&db)).await, Some(115.0));
+    db.apply_fenced_progress(play(A, 115.0, 3)).await?;
+    assert_eq!(bookmark_count(&db).await, 0);
+    db.apply_fenced_progress(split(A, 4)).await?;
+    let mut done = split(A, 5);
+    done.progress.watched = true;
+    db.apply_fenced_progress(done).await?;
+    assert_eq!(bookmark_count(&db).await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_bookmarks_follow_edits_history_and_viewer_deletion() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    db.apply_fenced_progress(split(B, 1)).await?;
+    for operation in 1..=5 {
+        db.apply_fenced_progress(split(A, operation)).await?;
+        assert_eq!(bookmark_count(&db).await, 2);
+        scope(A.into(), async {
+            let mut row = episode(115.0);
+            row.media_id = "tv:41".into();
+            match operation {
+                1 => {
+                    db.upsert_watch_progress(&row).await?;
+                }
+                2 => {
+                    assert_eq!(db.upsert_watch_progress_batch(&[row]).await?, 1);
+                }
+                3 => {
+                    db.delete_watch_progress_units("anime:41", &[(Some(1), Some(4))])
+                        .await?;
+                }
+                4 => {
+                    let removal = db.remove_history("tv:41").await?;
+                    assert_eq!(bookmark_count(&db).await, 1);
+                    db.restore_history(&removal.removal_id).await?;
+                    assert_eq!(
+                        db.resume_part(MEDIA, Some(1), 4).await?.unwrap().start_secs,
+                        0.0
+                    );
+                    db.remove_history("tv:41").await?;
+                }
+                _ => db.delete_viewer_data(A, "brain").await?,
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+        assert_eq!(bookmark_count(&db).await, 1, "operation {operation}");
+    }
+    assert!(
+        scope(B.into(), db.resume_part(MEDIA, Some(1), 4))
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+async fn native_split(db: &VelvetDb) -> Result<(i64, FencedProgress)> {
+    use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
+    let work = db
+        .create_work(&WorkRecord::new(
+            EntityKind::Cour,
+            WorkDomain::Anime,
+            "Cour",
+        ))
+        .await?;
+    db.upsert_alias(&EntityAlias::new("anilist", "anime", "123", work))
+        .await?;
+    let mut write = split(HOUSEHOLD_VIEWER, 1);
+    write.progress.media_id = "al:123".into();
+    write.progress.kind = MediaKind::Anime;
+    Ok((work, write))
+}
+
+#[tokio::test]
+async fn removing_work_history_keeps_anilist_progress_and_its_part_together() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let (work, write) = native_split(&db).await?;
+    db.apply_fenced_progress(write).await?;
+    db.remove_history(&format!("work:{work}")).await?;
+    assert!(
+        db.watch_progress("al:123", Some(1), Some(4))
+            .await?
+            .is_some()
+    );
+    assert!(db.resume_part("al:123", Some(1), 4).await?.is_some());
+    db.remove_history("al:123").await?;
+    assert_eq!(bookmark_count(&db).await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_timer_stop_past_the_watched_cutoff_keeps_the_native_part() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let (work, mut write) = native_split(&db).await?;
+    write.progress.position_secs = 900.0;
+    write.progress.percent = 90.0;
+    write.timer_bookmark_secs = Some(900.0);
+    db.apply_fenced_progress(write).await?;
+    let work_id = format!("work:{work}");
+    assert!(db.resume_part(&work_id, Some(1), 4).await?.is_some());
+    db.lock_write_conn()
+        .await?
+        .execute("UPDATE watch_receipts SET timer_stopped=0", ())
+        .await?;
+    assert!(db.resume_part(&work_id, Some(1), 4).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_split_shares_one_bookmark_with_or_without_season_one() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let (work, mut write) = native_split(&db).await?;
+    let work_id = format!("work:{work}");
+    write.progress.season = None;
+    db.apply_fenced_progress(write).await?;
+    assert!(db.resume_part(&work_id, Some(1), 4).await?.is_some());
+    assert!(db.resume_part(&work_id, Some(2), 4).await?.is_none());
+    let mut replacement = split(HOUSEHOLD_VIEWER, 2);
+    replacement.progress.media_id = work_id.clone();
+    replacement.progress.kind = MediaKind::Anime;
+    replacement.part_bookmark.as_mut().unwrap().start_secs = 12.0;
+    db.apply_fenced_progress(replacement).await?;
+    assert_eq!(bookmark_count(&db).await, 1);
+    assert_eq!(
+        db.resume_part("al:123", None, 4).await?.unwrap().start_secs,
+        12.0
+    );
+    db.delete_watch_progress_units(&work_id, &[(None, Some(4))])
+        .await?;
+    assert_eq!(bookmark_count(&db).await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_bookmarks_share_native_work_aliases_and_check_the_current_receipt() -> Result<()> {
+    use velvet_proto::EntityAlias;
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let (work, write) = native_split(&db).await?;
+    let work_id = format!("work:{work}");
+    db.apply_fenced_progress(write).await?;
+    drop(db);
+    let db = dir.open().await;
+    assert!(db.resume_part(&work_id, Some(1), 4).await?.is_some());
+    for (position, watched, want) in [(116.0, 0, true), (116.1, 0, false), (115.0, 1, false)] {
+        db.lock_write_conn()
+            .await?
+            .execute(
+                "UPDATE watch_receipts SET position_secs=?1, watched=?2 WHERE work_id=?3",
+                (position, watched as i64, work),
+            )
+            .await?;
+        assert_eq!(db.resume_part("al:123", Some(1), 4).await?.is_some(), want);
+    }
+    let mut crosswalk = EntityAlias::new("tmdb", "tv", "41", work);
+    crosswalk.provenance = "crosswalk".into();
+    db.upsert_alias(&crosswalk).await?;
+    db.lock_write_conn()
+        .await?
+        .execute("UPDATE watch_receipts SET watched=0", ())
+        .await?;
+    assert!(db.resume_part(&work_id, Some(1), 4).await?.is_some());
+    db.upsert_watch_progress(&episode(90.0)).await?;
+    assert!(db.resume_part(&work_id, Some(1), 4).await?.is_none());
+    let mut row = episode(115.0);
+    row.media_id = work_id;
+    row.kind = MediaKind::Anime;
+    db.upsert_watch_progress(&row).await?;
+    assert_eq!(bookmark_count(&db).await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_bookmark_can_advance_at_the_same_position_but_not_on_a_stale_clock() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let mut report = split(HOUSEHOLD_VIEWER, 1);
+    report.fence = ProgressFence::Legacy;
+    let mut first = report.clone();
+    first.part_bookmark = None;
+    db.apply_fenced_progress(first.clone()).await?;
+    db.apply_fenced_progress(report).await?;
+    let mut stale = first.clone();
+    stale.progress.last_played -= Duration::seconds(1);
+    db.apply_fenced_progress(stale).await?;
+    assert!(db.resume_part(MEDIA, Some(1), 4).await?.is_some());
+    db.lock_write_conn()
+        .await?
+        .execute("UPDATE watch_progress SET position_secs = 80", ())
+        .await?;
+    assert!(db.resume_part(MEDIA, Some(1), 4).await?.is_none());
+    db.apply_fenced_progress(first).await?;
+    assert_eq!(bookmark_count(&db).await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_bookmark_migration_preserves_560e_progress_and_backs_up_before_ddl() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    db.apply_fenced_progress(play(A, 55.0, 1)).await?;
+    db.lock_write_conn()
+        .await?
+        .execute_batch("DROP TABLE part_bookmarks; PRAGMA user_version=0x560e0000;")
+        .await?;
+    drop(db);
+    let db = dir.open().await;
+    assert!(dir.0.join("velvet.db.pre-560e").is_file());
+    assert_eq!(scope(A.into(), position(&db)).await, Some(55.0));
+    assert_eq!(bookmark_count(&db).await, 0);
+    db.apply_fenced_progress(split(A, 2)).await?;
+    assert_eq!(bookmark_count(&db).await, 1);
+    Ok(())
 }

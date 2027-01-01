@@ -380,7 +380,7 @@ impl VelvetDb {
                      (id, chrono::Utc::now().to_rfc3339())).await?;
             }
             for table in ["watch_progress", "watch_receipts", "history_tombstones",
-                          "history_removals", "saved_items", "playheads", "playhead_retired"] {
+                          "history_removals", "saved_items", "part_bookmarks", "playheads", "playhead_retired"] {
                 if let Some(new) = replacement {
                     let mut present = conn.query(format!("SELECT 1 FROM {table} WHERE viewer_id = ?1 LIMIT 1"), (new,)).await?;
                     ensure!(present.next().await?.is_none(), "profile already has personal data");

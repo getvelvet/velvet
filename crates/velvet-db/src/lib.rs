@@ -164,7 +164,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// going back to an older build stays possible.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x560E;
+const SCHEMA_EPOCH: i64 = 0x560F;
 const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 
 /// Number of pre-migration database snapshots (`<db>.pre-<epoch>`) retained
@@ -230,7 +230,7 @@ struct DbCache {
     progress: RwLock<ByViewer<HashMap<String, Vec<WatchProgress>>>>,
     // A timer decision belongs to a specific receipt, independent of the
     // disposable playback lease. Acquire after progress when both are held.
-    timer_stops: RwLock<ByViewer<HashSet<TimerStop>>>,
+    timer_stops: RwLock<ByViewer<HashSet<ProgressVersion>>>,
     /// `catalog_rails` payloads in `position, id` order.
     rails: RwLock<Option<Arc<Vec<HomeRail>>>>,
     rail_count: RwLock<Option<u64>>,
@@ -314,9 +314,9 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct TimerStop(String, Option<u16>, Option<u16>, DateTime<Utc>);
+struct ProgressVersion(String, Option<u16>, Option<u16>, DateTime<Utc>);
 
-impl From<&WatchProgress> for TimerStop {
+impl From<&WatchProgress> for ProgressVersion {
     fn from(p: &WatchProgress) -> Self {
         Self(p.media_id.clone(), p.season, p.episode, p.last_played)
     }
@@ -328,12 +328,14 @@ struct HistorySnapshotRow {
     progress: WatchProgress,
     #[serde(default)]
     timer_stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part_bookmark: Option<velvet_proto::PartBookmark>,
 }
 
 impl DbCache {
     fn timer_stopped(&self, row: &WatchProgress) -> bool {
         let stops = read(&self.timer_stops);
-        !stops.is_empty() && stops.contains(&TimerStop::from(row))
+        !stops.is_empty() && stops.contains(&ProgressVersion::from(row))
     }
 
     fn normalize_watched(&self, row: &mut WatchProgress, kind: Option<MediaKind>) {
@@ -365,14 +367,14 @@ impl DbCache {
             {
                 Some(row) => {
                     if !stops.is_empty() {
-                        stops.remove(&TimerStop::from(&*row));
+                        stops.remove(&ProgressVersion::from(&*row));
                     }
                     *row = (*progress).clone();
                 }
                 None => rows.push((*progress).clone()),
             }
             if bridge.timer_stopped(progress) {
-                stops.insert(TimerStop::from(*progress));
+                stops.insert(ProgressVersion::from(*progress));
             }
         }
     }
@@ -865,14 +867,14 @@ impl VelvetDb {
             )
             .await
             .context("failed to load watch progress")?;
-        let mut timers = ByViewer::<HashSet<TimerStop>>::default();
+        let mut timers = ByViewer::<HashSet<ProgressVersion>>::default();
         let mut progress = ByViewer::<HashMap<String, Vec<WatchProgress>>>::default();
         while let Some(row) = rows.next().await? {
             match raw_row_to_progress(&row) {
                 Ok(p) => {
                     let id: String = row.get(11)?;
                     if row.get::<i64>(10)? != 0 {
-                        timers.for_id(id.clone()).insert(TimerStop::from(&p));
+                        timers.for_id(id.clone()).insert(ProgressVersion::from(&p));
                     }
                     progress
                         .for_id(id)
@@ -1275,6 +1277,8 @@ impl VelvetDb {
             if changed > 0 {
                 bridge.note_written(progress);
                 bridge.flush(conn, &self.cache).await?;
+                self.write_part_bookmark(conn, &bridge, progress, None)
+                    .await?;
             }
             Ok(changed)
         }
@@ -1371,6 +1375,9 @@ impl VelvetDb {
                 changed += n;
             }
             bridge.flush(&conn, &self.cache).await?;
+            for row in &written {
+                self.write_part_bookmark(&conn, &bridge, row, None).await?;
+            }
             Ok((changed, written))
         }
         .await;
@@ -1604,8 +1611,14 @@ impl VelvetDb {
                 for spelling in &spellings {
                     let spelling_targets = targets_by_spelling.get(spelling);
                     for row in map.get(spelling).into_iter().flatten() {
-                        if spelling_targets.is_some_and(|t| t.contains(&(row.season, row.episode)))
-                        {
+                        if spelling_targets.is_some_and(|t| {
+                            t.contains(&(row.season, row.episode))
+                                || (is_native_media_id(spelling)
+                                    && row.episode.is_some()
+                                    && matches!(row.season, None | Some(1))
+                                    && (t.contains(&(None, row.episode))
+                                        || t.contains(&(Some(1), row.episode))))
+                        }) {
                             deleted.push(row.clone());
                             title_deleted = true;
                         } else {
@@ -1628,6 +1641,7 @@ impl VelvetDb {
         let mut bridge = works::LegacyBridge::new();
         let result: Result<()> = async {
             for row in &deleted {
+                self.write_part_bookmark(&conn, &bridge, row, None).await?;
                 conn.prepare_cached(
                     "DELETE FROM watch_progress WHERE media_id = ?1 AND season = ?2 AND episode = ?3 AND viewer_id = ?4",
                 )
@@ -1665,7 +1679,7 @@ impl VelvetDb {
                         let mut map = write(&self.cache.progress);
                         let mut timers = write(&self.cache.timer_stops);
                         for row in &deleted {
-                            timers.remove(&TimerStop::from(row));
+                            timers.remove(&ProgressVersion::from(row));
                             if let Some(rows) = map.get_mut(&row.media_id) {
                                 rows.retain(|r| {
                                     !(r.season == row.season && r.episode == row.episode)
@@ -4222,16 +4236,33 @@ impl VelvetDb {
             .context("failed to begin history removal transaction")?;
         let mut bridge = works::LegacyBridge::new();
         let result: Result<()> = async {
-            let del_sql = format!(
-                "DELETE FROM watch_progress WHERE media_id {} AND viewer_id = ?{}",
+            // Undo must never restore a file-local time without its file.
+            let mut parts = HashMap::new();
+            let scope = format!(
+                "media_id {} AND viewer_id = ?{}",
                 in_clause(aliases.len()), aliases.len() + 1
             );
+            let mut removed = conn.query(
+                &format!("DELETE FROM part_bookmarks WHERE {scope}
+                 RETURNING season_num, unit_num, updated_at, candidate_id, start_secs, media_id"),
+                params.clone(),
+            ).await?;
+            while let Some(row) = removed.next().await? {
+                let coord = ProgressVersion(row.get(5)?, non_negative_u16(row.get(0)?), non_negative_u16(row.get(1)?),
+                    parse_timestamp(&row.get::<String>(2)?));
+                parts.insert(coord, velvet_proto::PartBookmark {
+                    candidate_id: row.get(3)?, start_secs: row.get(4)?,
+                });
+            }
+            drop(removed);
+            let del_sql = format!("DELETE FROM watch_progress WHERE {scope}");
             conn.execute(&del_sql, params)
                 .await
                 .context("failed to delete watch progress rows")?;
             if !rows.is_empty() {
                 let snapshot: Vec<_> = rows.iter().map(|row| HistorySnapshotRow {
                     timer_stopped: self.cache.timer_stopped(row),
+                    part_bookmark: parts.remove(&ProgressVersion::from(row)),
                     progress: row.clone(),
                 }).collect();
                 let rows_json = serde_json::to_string(&snapshot)
@@ -4432,7 +4463,11 @@ impl VelvetDb {
         let timers: HashSet<_> = snapshot
             .iter()
             .filter(|r| r.timer_stopped)
-            .map(|r| TimerStop::from(&r.progress))
+            .map(|r| ProgressVersion::from(&r.progress))
+            .collect();
+        let parts: HashMap<_, _> = snapshot
+            .iter()
+            .filter_map(|r| Some((ProgressVersion::from(&r.progress), r.part_bookmark.clone()?)))
             .collect();
         let rows: Vec<_> = snapshot.into_iter().map(|r| r.progress).collect();
         let kind_hint = kind_hint_for_title(&conn, &title_key, &media_id, &rows).await;
@@ -4441,7 +4476,7 @@ impl VelvetDb {
             .max_by(|a, b| progress_recency_cmp(a, b))
             .cloned()
             .map(|mut p| {
-                if !timers.contains(&TimerStop::from(&p)) {
+                if !timers.contains(&ProgressVersion::from(&p)) {
                     normalize_watched(&mut p, kind_hint);
                 }
                 p
@@ -4499,7 +4534,7 @@ impl VelvetDb {
             }
             let mut written = Vec::with_capacity(rows.len());
             for progress in &rows {
-                let timed = timers.contains(&TimerStop::from(progress));
+                let timed = timers.contains(&ProgressVersion::from(progress));
                 let changed = upsert_watch_progress_conn(&conn, progress, timed).await?;
                 if changed > 0 {
                     written.push(progress.clone());
@@ -4519,6 +4554,11 @@ impl VelvetDb {
             .await
             .context("failed to prune expired history removals")?;
             bridge.flush(&conn, &self.cache).await?;
+            for row in &written {
+                if let Some(part) = parts.get(&ProgressVersion::from(row)) {
+                    self.write_part_bookmark(&conn, &bridge, row, Some(part)).await?;
+                }
+            }
             Ok(written)
         }
         .await;

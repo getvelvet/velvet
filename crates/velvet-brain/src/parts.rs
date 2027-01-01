@@ -78,6 +78,45 @@ pub(crate) async fn arrange(
     order_episode_parts(candidates, |c| scopes.get(&c.id).cloned())
 }
 
+/// Attach personal progress only after the shared ranking has been filtered for this room.
+/// Even a whole-file-only result needs to know when the old position belonged to a missing file.
+pub(crate) async fn for_viewer(
+    state: &BrainState,
+    media_id: &str,
+    season: Option<u16>,
+    episode: Option<u16>,
+    streams: StreamResolveResponse,
+) -> anyhow::Result<velvet_proto::ViewerStreamResolveResponse> {
+    let mut response = velvet_proto::ViewerStreamResolveResponse {
+        streams,
+        resume_part: None,
+        resume_from_start: false,
+    };
+    let season = season.or_else(|| velvet_db::is_native_media_id(media_id).then_some(1));
+    if let Some(episode) = episode
+        && let Some(saved) = state.db.resume_part(media_id, season, episode).await?
+    {
+        let listed = response
+            .streams
+            .episode_parts
+            .iter()
+            .flat_map(|copy| &copy.parts)
+            .any(|part| part.candidate_id == saved.candidate_id);
+        if listed
+            && response
+                .streams
+                .candidates
+                .iter()
+                .any(|c| c.id == saved.candidate_id)
+        {
+            response.resume_part = Some(saved);
+        } else {
+            response.resume_from_start = true;
+        }
+    }
+    Ok(response)
+}
+
 /// Part 1 of the copy that this later part belongs to.
 pub(crate) fn start_of<'a>(response: &'a StreamResolveResponse, id: &str) -> Option<&'a str> {
     response
@@ -167,6 +206,73 @@ mod tests {
 
     fn ids(r: &StreamResolveResponse) -> Vec<String> {
         r.candidates.iter().map(|c| c.id.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn split_resume_is_personal_even_on_a_cached_resolve() -> anyhow::Result<()> {
+        use serde_json::{Value, json};
+        use velvet_db::viewer;
+
+        let (_dir, state) = brain().await;
+        let files = [
+            file(1, "Story/Story s01e08 Part 1.mkv", 1),
+            file(2, "Story/Story s01e08 Part 2.mkv", 2),
+        ];
+        publish(&state, &files).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}/api/v1", listener.local_addr()?);
+        let server = tokio::spawn(crate::http::serve(listener, state.clone()));
+        let client = reqwest::Client::new();
+        let resolve = || {
+            client
+                .post(format!("{base}/streams/resolve"))
+                .json(&request(8))
+        };
+        let report = |candidate: &str| {
+            client.post(format!("{base}/progress")).json(&json!({
+                "viewer_id": "household", "media_id": "series:4321", "kind": "series", "title": "Story",
+                "season": 1, "episode": 8, "position_secs": 115.0, "duration_secs": 120.0, "percent": 85,
+                "watched": false, "last_played": chrono::Utc::now(),
+                "part_bookmark": {"candidate_id": candidate, "start_secs": 0}
+            }))
+        };
+        let initial: Value = resolve().send().await?.error_for_status()?.json().await?;
+        assert!(initial.get("resume_part").is_none());
+        for invalid in [" ".to_string(), "x".repeat(257)] {
+            assert_eq!(
+                report(&invalid).send().await?.status(),
+                reqwest::StatusCode::BAD_REQUEST
+            );
+        }
+        let ack: Value = report(&id(&files[1]))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(ack["applied"], true);
+        let resumed: Value = resolve().send().await?.error_for_status()?.json().await?;
+        assert_eq!(
+            resumed["resume_part"],
+            json!({"candidate_id":id(&files[1]),"start_secs":0.0,"bookmark_secs":115.0})
+        );
+        assert_eq!(resumed["auto_play"]["id"], id(&files[0]));
+        for other in [viewer::GUEST, "viewer:sam"] {
+            let cached = state.resolve_streams(request(8)).await?;
+            let response = viewer::scope(
+                other.into(),
+                for_viewer(&state, "series:4321", Some(1), Some(8), cached),
+            )
+            .await?;
+            assert!(response.resume_part.is_none() && !response.resume_from_start);
+        }
+        report("local:removed").send().await?.error_for_status()?;
+        let missing: Value = resolve().send().await?.error_for_status()?.json().await?;
+        assert!(missing.get("resume_part").is_none());
+        assert_eq!(missing["resume_from_start"], true);
+        assert!(!missing.to_string().contains("local:removed"));
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]

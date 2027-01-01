@@ -14,6 +14,8 @@
 //! * The legacy `watch_progress` row (and its receipt projection) is written one way from an
 //!   accepted receipt, inside the same `BEGIN IMMEDIATE` transaction.
 
+mod bookmarks;
+
 use crate::sqlite::{Connection, Value as TursoValue};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -35,6 +37,18 @@ pub(crate) const RETIRED_TTL_DAYS: i64 = 30;
 const SWITCH_GRACE_SECS: i64 = 60;
 
 pub(crate) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS part_bookmarks (
+    viewer_id TEXT NOT NULL,
+    title_key TEXT NOT NULL,
+    season_num INTEGER NOT NULL,
+    unit_num INTEGER NOT NULL,
+    media_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL CHECK(length(candidate_id) BETWEEN 1 AND 256),
+    start_secs REAL NOT NULL CHECK(start_secs >= 0),
+    bookmark_secs REAL NOT NULL CHECK(bookmark_secs >= 0),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (viewer_id, title_key, season_num, unit_num)
+);
 CREATE TABLE IF NOT EXISTS playheads (
     viewer_id           TEXT NOT NULL DEFAULT 'household',
     title_key           TEXT NOT NULL,
@@ -325,6 +339,7 @@ pub enum ProgressFence {
 pub struct FencedProgress {
     pub viewer_id: String,
     pub progress: WatchProgress,
+    pub part_bookmark: Option<velvet_proto::PartBookmark>,
     pub fence: ProgressFence,
     pub writer: LeaseOwner,
     pub timer_bookmark_secs: Option<f64>,
@@ -1566,6 +1581,22 @@ impl VelvetDb {
                 stored = Some(progress.clone());
             }
         }
+        // An unsequenced player can send the same position and clock twice at
+        // EOF, changing only the file. An older or tombstoned row never qualifies.
+        if changed > 0
+            || (!tombstoned
+                && progress.episode.is_some()
+                && self
+                    .cache
+                    .exact_progress(&progress.media_id, progress.season, progress.episode)
+                    .is_some_and(|row| {
+                        row.last_played == progress.last_played
+                            && row.position_secs == progress.position_secs
+                    }))
+        {
+            self.write_part_bookmark(conn, bridge, &progress, write.part_bookmark.as_ref())
+                .await?;
+        }
         if let Some(lease) = lease.as_mut() {
             if let ProgressFence::Lease {
                 event_seq: Some(seq),
@@ -1696,6 +1727,7 @@ mod tests {
 
     fn write(progress: WatchProgress, fence: ProgressFence, writer: LeaseOwner) -> FencedProgress {
         FencedProgress {
+            part_bookmark: None,
             viewer_id: HOUSEHOLD_VIEWER.into(),
             progress,
             fence,

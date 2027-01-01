@@ -822,6 +822,8 @@ pub(crate) struct ProgressReport {
     #[serde(flatten)]
     pub progress: WatchProgress,
     #[serde(default)]
+    pub part_bookmark: Option<velvet_proto::PartBookmark>,
+    #[serde(default)]
     pub playback_id: Option<String>,
     #[serde(default)]
     pub event_seq: Option<i64>,
@@ -1204,6 +1206,14 @@ pub(crate) async fn progress(
         )
         .into_response();
     }
+    if report
+        .part_bookmark
+        .as_ref()
+        .is_some_and(|part| !part.is_valid())
+    {
+        return crate::http::api_error(StatusCode::BAD_REQUEST, "invalid part_bookmark")
+            .into_response();
+    }
     progress.percent = progress.percent.clamp(0.0, 100.0);
     let playback_id = report
         .playback_id
@@ -1375,6 +1385,7 @@ pub(crate) async fn progress(
     }
     let household = viewer_id == HOUSEHOLD_VIEWER;
     let write = FencedProgress {
+        part_bookmark: report.part_bookmark,
         viewer_id: viewer_id.clone(),
         progress,
         fence,

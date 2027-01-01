@@ -2192,6 +2192,15 @@
     }
   };
 
+  // The Brain validated this against the viewer's progress, which may not be indexed on this TV yet.
+  function resumePart(res) {
+    var saved = res && res.resume_part;
+    if (!saved || typeof saved.candidate_id !== "string" || !saved.candidate_id.trim() ||
+        !Number.isFinite(saved.bookmark_secs) || saved.bookmark_secs < 0 ||
+        !Number.isFinite(saved.start_secs) || saved.start_secs < 0) return null;
+    return { at: saved.bookmark_secs, id: saved.candidate_id, startSecs: saved.start_secs };
+  }
+
   // The split copy of an episode (`episode_parts`) that candidate `id` belongs to, at that file.
   // Null for an ordinary source.
   function episodePart(res, id) {
@@ -2231,6 +2240,7 @@
 
   var exported = {
     episodePart: episodePart,
+    resumePart: resumePart,
     partAt: partAt,
     nextPart: nextPart,
     BrainClient: BrainClient,

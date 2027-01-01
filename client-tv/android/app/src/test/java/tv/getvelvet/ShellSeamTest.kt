@@ -314,6 +314,7 @@ class ShellSeamTest {
                     path.startsWith("/split.mp4") -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                     path == "/api/v1/media/movie:444" -> staleMediaReply()
                     path == "/api/v1/progress" -> progressReply()
+                    path == "/api/v1/watched" -> json("""{"ok":true,"watched":${JSONObject(bodyText).getBoolean("watched")},"updated":1}""")
                     path == "/api/v1/history/remove" -> historyRemoveReply(bodyText)
                     path == "/api/v1/history/restore" -> historyRestoreReply(bodyText)
                     path == "/api/v1/media/series:1" -> json(
@@ -580,13 +581,18 @@ class ShellSeamTest {
         assertNull(session.context?.item?.optJSONObject("progress"))
     }
 
-    private fun withProgressClock(firstFrameRendered: Boolean = true, run: ((Long) -> Unit) -> Unit) {
+    private fun withProgressClock(
+        firstFrameRendered: Boolean = true,
+        atMs: Long = 40_000L,
+        durationMs: Long = 120_000L,
+        run: ((Long) -> Unit) -> Unit,
+    ) {
         // Keep the real registered item, but drive its clock without a codec or network video.
         val original = exoPlayer
-        var positionMs = 40_000L
+        var positionMs = atMs
         val player = object : androidx.media3.exoplayer.ExoPlayer by original {
             override fun getCurrentPosition() = positionMs
-            override fun getDuration() = 120_000L
+            override fun getDuration() = durationMs
             override fun getPlaybackState() = Player.STATE_READY
             override fun getPlayWhenReady() = true
             override fun isPlaying() = true
@@ -3561,7 +3567,7 @@ class ShellSeamTest {
     private val splitPlays = CopyOnWriteArrayList<JSONObject>()
 
     /** The next lookup's [files], of which [auto] leads, and the split [copies] among them. */
-    private fun offerFiles(auto: String?, files: String, vararg copies: String) {
+    private fun offerFiles(auto: String?, files: String, vararg copies: String, resume: String = "") {
         fun file(id: String) = """{"id":"local:$id","provider":"local","cached":true,"score":900}"""
         val parts = copies.joinToString(",") { copy ->
             val ids = copy.split(" ")
@@ -3569,7 +3575,7 @@ class ShellSeamTest {
             """{"total":${ids.size},"parts":[$rows]}"""
         }
         val reply = """{"auto_play":${auto?.let(::file)},"candidates":[${files.split(" ").joinToString(",", transform = ::file)}],
-            "auto_fallback_indices":[1],"episode_parts":[$parts]}"""
+            "auto_fallback_indices":[1],"episode_parts":[$parts]$resume}"""
         resolveReply = { json(reply) }
     }
 
@@ -3654,6 +3660,16 @@ class ShellSeamTest {
         awaitSplitPlay("local:p3")
         assertTrue("the picked copy stays an explicit choice", splitPlays.last().getBoolean("manual_choice"))
         assertEquals(0, watchedReports())
+    }
+
+    @Test
+    fun switchingBetweenSecondPartsOfDifferentCopiesStartsAtZero() {
+        playSplitEpisode()
+        endFile()
+        awaitSplitPlay("local:p2")
+        offerFiles("p1", "p1 q1 p2 q2", "p1 p2", "q1 q2")
+        withProgressClock { pickSplit("local:q2") }
+        assertEquals(0.0, splitPlays.last().getDouble("start_secs"), 0.0)
     }
 
     @Test
@@ -3800,6 +3816,147 @@ class ShellSeamTest {
         awaitSplitPlay("local:p2")
         withProgressClock { command("""{"cmd":"stop"}""") }
         settle()
+    }
+
+    @Test
+    fun anotherTvCanResumeBeforeThirtySecondsWithoutCopyingTheSeek() {
+        playStreamReply = { body ->
+            splitPlays += JSONObject(body)
+            json("""{"url":"${server.url("/split.mp4")}","playback_id":"split-${splitPlays.size}"}""")
+        }
+        fun open(id: String, start: Double, resume: String, intent: String = "") {
+            offerFiles("p1", "p1 whole p2", "p1 p2", resume = resume)
+            command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5,"resume_confirmed":true$intent}""")
+            awaitSplitPlay("local:$id")
+            assertEquals(start, splitPlays.last().getDouble("start_secs"), 0.0)
+            command("""{"cmd":"stop"}""")
+            settle()
+        }
+        val early = ""","resume_part":{"candidate_id":"local:p2","start_secs":10,"bookmark_secs":10}"""
+        open("p2", 10.0, early)
+        open("p1", 0.0, early, ""","start_from_beginning":true""")
+        open("whole", 0.0, early, ""","stream_id":"local:whole"""")
+        open("p2", 0.0, ""","resume_part":{"candidate_id":"local:p2","start_secs":0,"bookmark_secs":115}""")
+        open("p1", 0.0, ""","resume_from_start":true""")
+    }
+
+    @Test
+    fun phoneResumeUsesTheBrainsNewerFileEvenWhenTheLocalPartHasTheSamePosition() {
+        stopInPartTwo()
+        fun phone(start: Double?, file: String, seek: Double, missing: Boolean = false) {
+            val resume = if (missing) ""","resume_from_start":true""" else
+                ""","resume_part":{"candidate_id":"local:p3","start_secs":7,"bookmark_secs":40}"""
+            offerFiles("p1", "p1 p2 p3", "p1 p2 p3", resume = resume)
+            activity.onRemoteCommand(RemoteCommand.PlayMedia("series:1", 3, 5, null, startSecs = start))
+            awaitSplitPlay("local:$file")
+            assertEquals(seek, splitPlays.last().getDouble("start_secs"), 0.0)
+            command("""{"cmd":"stop"}""")
+            settle()
+        }
+        phone(null, "p3", 7.0)
+        phone(41.0, "p3", 7.0)
+        phone(40.0, "p1", 0.0, missing = true)
+        phone(0.0, "p1", 0.0)
+        phone(42.0, "p1", 42.0)
+    }
+
+    @Test
+    fun watchedChangedForEpisodeFourRetriesAdoptedEpisodeFive() {
+        assertWatchedRetry("series:1", 3) {
+            remoteWire("""{"type":"watched_changed","media_id":"series:1","kind":"series","scope":"episode","season":3,"episode":4,"watched":true}""")
+        }
+    }
+
+    @Test
+    fun localWatchedAckRetriesAdoptedEpisodeFive() {
+        assertWatchedRetry("series:1", 3) {
+            command("""{"cmd":"mark_watched","media_id":"series:1","kind":"series","scope":"episode","season":3,"episode":4,"watched":true}""")
+        }
+    }
+
+    @Test
+    fun courWireIdInvalidatesCachedAndAdoptedFranchisePrepares() {
+        command("""{"cmd":"load_work","media_id":"work:71","work_id":71}""")
+        await("franchise spine loaded") { engine.series.isNotEmpty() }
+        fun markCour() = remoteWire(
+            """{"type":"watched_changed","media_id":"work:72","kind":"anime","scope":"episode","season":1,"episode":4,"watched":true}""",
+        )
+        resolveReply = ::playableResolve
+        command("""{"cmd":"prepare_play","media_id":"work:71","season":2,"season_is_spine":true,"episode":5}""")
+        await("second cour prepared") { activity.hasPreparedPlay }
+        assertEquals("work:72", resolveBodies().single().getString("media_id"))
+        markCour()
+        assertFalse(activity.hasPreparedPlay)
+
+        assertWatchedRetry("work:71", 2, ::markCour)
+        assertEquals("work:72", playback.session?.context?.effectiveWireMediaId)
+    }
+
+    private fun assertWatchedRetry(mediaId: String, season: Int, update: () -> Unit) {
+        val target = """"media_id":"$mediaId","season":$season,"episode":5,"season_is_spine":true"""
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val before = resolveBodies().size
+        resolveReply = {
+            entered.countDown()
+            release.await(20, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            command("""{"cmd":"prepare_play",$target}""")
+            await("episode 5 prepare in flight") { entered.count == 0L }
+            command("""{"cmd":"play_media",$target,"resume_confirmed":true}""")
+            resolveReply = ::playableResolve
+            update()
+            await("episode 5 starts from fresh resolve") { playback.session?.context?.episode == 5 }
+            assertEquals(before + 2, resolveBodies().size)
+            assertEquals(5, resolveBodies().last().getInt("episode"))
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun markingWatchedThenUnwatchedDiscardsPreparedPartBeforePlay() {
+        offerFiles("p1", "p1 p2", "p1 p2", resume =
+            ""","resume_part":{"candidate_id":"local:p2","start_secs":7,"bookmark_secs":40}""")
+        command("""{"cmd":"prepare_play","media_id":"series:1","season":3,"episode":5}""")
+        await("part 2 prepared") { activity.hasPreparedPlay }
+        for (watched in listOf(true, false)) {
+            command("""{"cmd":"mark_watched","media_id":"series:1","kind":"series","scope":"episode","season":3,"episode":5,"watched":$watched}""")
+            await("watched=$watched saved") {
+                engine.historyActions.any { it.optString("action") == "mark_watched" && it.optBoolean("ok") && it.optBoolean("watched") == watched }
+            }
+            assertFalse(activity.hasPreparedPlay)
+        }
+        offerFiles("p1", "p1 p2", "p1 p2")
+        playStreamReply = { body ->
+            splitPlays += JSONObject(body)
+            json("""{"url":"${server.url("/split.mp4")}","playback_id":"split-1"}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5,"resume_confirmed":true}""")
+        awaitSplitPlay("local:p1")
+        assertEquals(0.0, splitPlays.single().getDouble("start_secs"), 0.0)
+        assertEquals(2, resolveBodies().size)
+    }
+
+    @Test
+    fun partReportsPairTheCappedEpisodePositionWithTheNextFileThenItsOwnSeek() {
+        playSplitEpisode()
+        endFile()
+        awaitSplitPlay("local:p2")
+        withProgressClock(atMs = 10_000L, durationMs = 1_200_000L) { command("""{"cmd":"stop"}""") }
+        await("both parts reported") { progressReports().count { it.optBoolean("playback_stopped") } == 2 }
+        val stops = progressReports().filter { it.optBoolean("playback_stopped") }
+        assertEquals(2, stops.size)
+        assertEquals(115.0, stops.first().getDouble("position_secs"), 0.0)
+        assertEquals(10.0, stops.last().getDouble("position_secs"), 0.0)
+        assertTrue(stops.last().getDouble("percent") > 1.0)
+        for ((index, report) in stops.withIndex()) {
+            val part = report.getJSONObject("part_bookmark")
+            assertEquals("local:p2", part.getString("candidate_id"))
+            assertEquals(if (index == 0) 0.0 else 10.0, part.getDouble("start_secs"), 0.0)
+        }
     }
 
     @Test

@@ -2506,7 +2506,7 @@ mod tests {
         let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version")
             .await
             .unwrap();
-        assert_eq!(stamp >> 16, 0x560E);
+        assert_eq!(stamp >> 16, crate::SCHEMA_EPOCH);
     }
 
     #[tokio::test]
