@@ -6117,8 +6117,8 @@ test("Stage 2 (#77): brand, motion, desktop theater stage, and PR #70 pull-to-re
   assert.equal((css.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)/g) || []).length, 1, "single consolidated prefers-reduced-motion block");
   assert.match(css, /html\[data-input="key"\]/, "keyboard-never-animates invariant present");
 
-  // Desktop Watch Here Cinema Instrument replaces the old 560px postage stamp.
-  assert.match(css, /\.app\[data-here="true"\]\s*\{\s*max-width:\s*clamp\(680px,/);
+  // Desktop Watch Here Cinema Instrument replaces the old 560px postage stamp and scales above 1240px.
+  assert.match(css, /\.app\[data-here="true"\] \.watch\s*\{\s*width:\s*min\(100%,\s*clamp\(632px,\s*calc\(\(100dvh/);
   assert.match(css, /#watch-rotate\s*\{\s*display:\s*none;\s*\}/);
 
   // PR #70 pull-to-refresh rules survive verbatim.
@@ -12705,8 +12705,10 @@ test("desktop Remote and Browse keep the same horizontal layout across tabs", ()
   };
   const remote = '.app[data-mode="remote"]:not([data-here="true"])';
   const browse = '.app[data-mode="browse"]';
-  assert.equal(value(remote, "max-width"), "1200px");
+  const here = '.app[data-here="true"]';
+  assert.equal(value(remote, "max-width"), "2800px");
   assert.equal(value(remote, "max-width"), value(browse, "max-width"));
+  assert.equal(value(here, "max-width"), value(browse, "max-width"));
   assert.equal(value(remote, "padding"), undefined);
   assert.equal(value(browse, "padding"), undefined);
   assert.equal(value("html", "scrollbar-gutter"), "stable");

@@ -378,8 +378,8 @@ if [[ -n "$EXPECTED_SHA256" ]] && command -v sha256sum >/dev/null 2>&1; then
     exit 1
   fi
 fi
-# Close any running instance BEFORE replacing files / rescanning so `handlesRelaunch: true`
-# does not keep serving stale JS/CSS/Wasm from an old WebAppMgr renderer in memory.
+# Close any running instance BEFORE replacing files / rescanning so a lingering
+# WebAppMgr renderer in memory cannot keep serving stale JS/CSS/Wasm across the update.
 # Always bind stdin to /dev/null because `luna-send` can consume stdin inside `bash -s`.
 if command -v luna-send >/dev/null 2>&1; then
   luna-send -n 1 luna://com.webos.applicationManager/closeByAppId "{\"id\":\"${APP_ID}\"}" </dev/null >/dev/null 2>&1 || true

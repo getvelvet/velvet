@@ -5470,9 +5470,9 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .app {
     padding:
       calc(env(safe-area-inset-top, 0px) + 18px)
-      calc(env(safe-area-inset-right, 0px) + 24px)
+      calc(env(safe-area-inset-right, 0px) + clamp(24px, 3vw, 56px))
       calc(env(safe-area-inset-bottom, 0px) + var(--modebar) + 16px)
-      calc(env(safe-area-inset-left, 0px) + 24px);
+      calc(env(safe-area-inset-left, 0px) + clamp(24px, 3vw, 56px));
   }
 
   html {
@@ -5482,12 +5482,34 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
      Two rules: a browser that doesn't know the prefixed selector would drop a shared one. */
   html:has(:fullscreen) { scrollbar-gutter: auto; }
   html:has(:-webkit-full-screen) { scrollbar-gutter: auto; }
-  /* Browse expands into a calm editorial gallery wall. */
+  /* Browse expands into a calm editorial gallery wall across wide and ultrawide screens. */
   .app[data-mode="browse"] {
-    max-width: 1200px;
+    max-width: 2800px;
+  }
+  .app[data-mode="browse"] .devices {
+    margin: -4px 0 0;
+    padding: 0;
+    max-width: 720px;
+  }
+  .app[data-mode="browse"] .search-open {
+    max-width: 560px;
   }
   .app[data-mode="browse"] .segmented {
-    max-width: 480px;
+    max-width: 520px;
+  }
+  .app[data-mode="browse"] .shelf-groups {
+    margin: 0;
+    padding: 0;
+    max-width: 720px;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+  }
+  .app[data-mode="browse"] .tuning-band-wrap {
+    margin: -6px 0 0;
+    max-width: 720px;
+  }
+  .app[data-mode="browse"] .browse-status {
+    max-width: 65ch;
   }
   .app[data-mode="browse"] .rail-track {
     margin: 0;
@@ -5495,66 +5517,123 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     gap: 16px;
   }
   .app[data-mode="browse"] .rail-item {
-    width: 136px;
+    width: clamp(136px, 8.5vw, 172px);
   }
   .app[data-mode="browse"] .poster-grid {
-    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-    gap: 22px 16px;
+    grid-template-columns: repeat(auto-fill, minmax(clamp(156px, 9vw, 192px), 1fr));
+    gap: clamp(20px, 1.4vw, 28px) clamp(16px, 1.1vw, 22px);
+  }
+  :root[data-poster-size="compact"] .app[data-mode="browse"] .poster-grid {
+    grid-template-columns: repeat(auto-fill, minmax(clamp(118px, 6.8vw, 144px), 1fr));
+    gap: clamp(16px, 1.1vw, 22px) clamp(12px, 0.8vw, 16px);
   }
 
-  /* Watch Here: full theater stage + 2-row horizontal Cinema Control Deck sized to fit 1280x800 above the fold. */
+  /* Watch Here: shares the desktop outer shell so the header stays locked across tabs, while
+     the centered theater stage + Cinema Control Deck scale to fill available width and height above the fold. */
   .app[data-here="true"] {
-    max-width: clamp(680px, calc((100dvh - 388px) * 16 / 9 + 48px), 1240px);
+    max-width: 2800px;
     gap: 10px;
     padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
   }
   .app[data-here="true"] .devices { min-height: 38px; }
   .app[data-here="true"] .device { min-height: 38px; font-size: 13.5px; }
-  .app[data-here="true"] .watch { padding-bottom: 8px; }
+  .app[data-here="true"] .watch {
+    width: min(100%, clamp(632px, calc((100dvh - 388px) * 16 / 9), 2400px));
+    margin-inline: auto;
+    padding-bottom: 8px;
+  }
+  .app[data-here="true"]:has(.room-bar:not([hidden])) .watch {
+    width: min(100%, clamp(632px, calc((100dvh - 432px) * 16 / 9), 2400px));
+  }
+  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage {
+    width: 100%;
+    margin: 0;
+    border-radius: 12px;
+    box-shadow: 0 0 0 1px var(--hairline);
+  }
+  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage:fullscreen { border-radius: 0; box-shadow: none; }
+  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage:-webkit-full-screen { border-radius: 0; box-shadow: none; }
+  .app[data-here="true"] .watch[data-rotate="90"] .watch-stage,
+  .app[data-here="true"] .watch[data-rotate="270"] .watch-stage {
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
   .app[data-here="true"] .watch-body {
     max-width: none;
     margin: 0;
-    padding: 12px 20px 4px;
+    padding: 12px 0 4px;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
-    column-gap: 16px;
+    column-gap: 10px;
     row-gap: 4px;
   }
   .app[data-here="true"] .watch-head { grid-column: 1 / -1; }
   /* The seek ruler sits between the head and the scrubber; span the deck like they do. */
   .app[data-here="true"] .watch-body > .seek-ruler-band { grid-column: 1 / -1; }
+  .app[data-here="true"] .seek-ruler-band { margin: 8px 0 6px; }
   .app[data-here="true"] .watch .scrub { grid-column: 1 / -1; margin-top: 2px; height: 34px; }
   .app[data-here="true"] .watch .times { grid-column: 1 / -1; margin-bottom: 6px; }
-  .app[data-here="true"] .watch-transport { grid-column: 2; grid-row: 4; margin-top: 0; gap: 14px; }
+  .app[data-here="true"] .watch-transport { grid-column: 2; grid-row: 4; margin-top: 0; gap: 8px; }
+  .app[data-here="true"] .watch-transport .round-button { width: 44px; height: 44px; }
   .app[data-here="true"] .watch-transport .watch-ring { width: 52px; height: 52px; }
   .app[data-here="true"] .watch-bedside {
     grid-column: 1 / -1;
     grid-row: 5;
     flex-direction: row;
-    align-items: stretch;
-    margin-top: 8px;
+    align-items: center;
+    gap: 24px;
+    margin: 8px 0 0;
+    border-bottom: 1px solid var(--hairline);
   }
-  .app[data-here="true"] .watch-night-inline { flex: 1 1 240px; }
-  .app[data-here="true"] .watch-sleep-bar { flex: 1 1 280px; }
+  .app[data-here="true"] .watch-night-inline {
+    flex: 1 1 240px;
+    min-height: 46px;
+    padding: 8px 0;
+    border-bottom: 0;
+  }
+  .app[data-here="true"] .watch-sleep-bar {
+    flex: 1 1 320px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 8px 0;
+    border-bottom: 0;
+  }
+  .app[data-here="true"] .watch-sleep-pills {
+    flex: 0 1 340px;
+    width: 100%;
+    max-width: 340px;
+  }
   .app[data-here="true"] .watch-chips {
     grid-column: 3;
     grid-row: 4;
+    display: flex;
     justify-content: flex-end;
-    margin-top: 0;
-    gap: 6px;
+    margin: 0;
+    border-bottom: 0;
+    gap: 4px;
     flex-wrap: nowrap;
   }
   .app[data-here="true"] .watch-chips .chip-button {
     flex-direction: row;
-    gap: 5px;
+    gap: 4px;
     min-height: 40px;
     min-width: auto;
-    padding: 0 11px;
+    padding: 0 8px;
     border-radius: 999px;
-    font-size: 12.5px;
+    border: 1px solid var(--divider);
+    font-size: 12px;
   }
+  .app[data-here="true"] .watch-chips .chip-button .icon { width: 15px; height: 15px; }
+  .app[data-here="true"] .watch-chips .chip-button + .chip-button::before { display: none; }
   .app[data-here="true"] .watch-chips .chip-value { display: none; }
+  /* Share the outer shell width on Remote starting at 768px so the header stays rock-steady across tabs. */
+  .app[data-mode="remote"]:not([data-here="true"]) {
+    max-width: 2800px;
+  }
   .app[data-here="true"] .watch-resume { grid-column: 1 / -1; margin-top: 4px; }
   .app[data-here="true"] .watch-actions {
     grid-column: 1;
@@ -5726,9 +5805,30 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   }
 }
 
+@media (min-width: 768px) and (max-width: 899px) and (min-height: 540px) {
+  /* Portrait tablets share the full shell width so .top never jumps across tabs,
+     while centering the single-column Remote controls at a comfortable pocket measure. */
+  .app[data-mode="remote"]:not([data-here="true"]) > :not(.top):not(.ptr-indicator) {
+    width: min(100%, 520px);
+    align-self: center;
+  }
+  .app[data-mode="remote"]:not([data-here="true"]) .devices {
+    margin: -4px 0 0;
+    padding: 0;
+  }
+}
+
 @media (min-width: 768px) and (hover: hover) and (pointer: fine) {
   /* Bedside portrait-to-landscape rotation is a phone-only affordance. */
   #watch-rotate { display: none; }
+  /* With Rotate hidden on pointer-fine desktops, give Subs and Audio roomier pill padding. */
+  .app[data-here="true"] .watch-chips { gap: 6px; }
+  .app[data-here="true"] .watch-chips .chip-button {
+    gap: 5px;
+    padding: 0 11px;
+    font-size: 12.5px;
+  }
+  .app[data-here="true"] .watch-chips .chip-button .icon { width: 17px; height: 17px; }
 }
 
 /* Desktop Remote Console & Top-Center Floating Capsule (>=900px wide AND >=540px tall so landscape phones stay clean). */
@@ -5793,14 +5893,20 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     min-height: 40px;
     border-radius: 999px;
   }
-  /* Same outer width as Browse keeps the page and room pill in place between tabs. */
+  /* Same outer width as Browse and Watch Here keeps the header and room pill rock-steady between tabs,
+     while the two-column console expands gracefully up to a calm centered measure. */
   .app[data-mode="remote"]:not([data-here="true"]) {
-    max-width: 1200px;
+    max-width: 2800px;
     --dpad: 248px;
     display: grid;
-    grid-template-columns: minmax(0, 1.18fr) minmax(300px, 340px);
-    grid-template-rows: auto auto auto 1fr;
-    column-gap: 32px;
+    grid-template-columns:
+      minmax(0, 1fr)
+      minmax(0, 1080px)
+      clamp(32px, 3vw, 56px)
+      minmax(300px, 352px)
+      minmax(0, 1fr);
+    grid-template-rows: auto auto auto auto 1fr;
+    column-gap: 0;
     row-gap: 14px;
     align-content: start;
   }
@@ -5808,11 +5914,13 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .app[data-mode="remote"]:not([data-here="true"]) .away-recovery-hint,
   .app[data-mode="remote"]:not([data-here="true"]) .setup-banner,
   .app[data-mode="remote"]:not([data-here="true"]) .devices,
-  .app[data-mode="remote"]:not([data-here="true"]) .now { grid-column: 1; }
-  .app[data-mode="remote"]:not([data-here="true"]) .now { align-self: start; }
+  .app[data-mode="remote"]:not([data-here="true"]) .now { grid-column: 2; align-self: start; }
+  .app[data-mode="remote"]:not([data-here="true"]) .devices { margin: -4px 0 0; padding: 0; }
+  .app[data-mode="remote"]:not([data-here="true"]) .now-idle-detail { max-width: 52ch; }
+  .app[data-mode="remote"]:not([data-here="true"]) .transport { max-width: 520px; }
   .app[data-mode="remote"]:not([data-here="true"]) .thumb-zone {
-    grid-column: 2;
-    grid-row: 2 / span 3;
+    grid-column: 4;
+    grid-row: 2 / -1;
     margin-top: 0;
     justify-content: flex-start;
     align-self: start;
