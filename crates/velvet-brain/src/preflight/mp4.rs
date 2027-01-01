@@ -1083,7 +1083,7 @@ fn be64(b: &[u8], at: usize) -> Option<u64> {
 // ---------------------------------------------------------------------------------------
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
-pub(crate) use tests::local_fixture;
+pub(crate) use tests::{local_fixture, subtitled_fixture};
 
 #[cfg(test)]
 mod tests {
@@ -1093,6 +1093,17 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn local_fixture() -> Vec<u8> {
+        film_fixture(&[])
+    }
+
+    /// The same film with full English dialogue subtitles.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn subtitled_fixture() -> Vec<u8> {
+        film_fixture(&[trak(3, false, b"sbtl", "eng", tx3g(false), &[], None)])
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn film_fixture(subtitles: &[Vec<u8>]) -> Vec<u8> {
         let video = trak(
             1,
             true,
@@ -1114,7 +1125,7 @@ mod tests {
         [
             ftyp(),
             bx(b"mdat", &vec![0; 1 << 20]),
-            movie_box(&[video, audio]),
+            movie_box(&[&[video, audio], subtitles].concat()),
             bx(b"free", &vec![0; 256 * 1024]),
         ]
         .concat()

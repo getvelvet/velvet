@@ -124,7 +124,7 @@ fn size(unit: u16) -> u64 {
     1_000_000_000 + u64::from(unit)
 }
 
-fn facts(hash: &str, index: i64, unit: u16) -> ReleaseFactsRow {
+pub(crate) fn facts(hash: &str, index: i64, unit: u16) -> ReleaseFactsRow {
     ReleaseFactsRow {
         info_hash: hash.into(),
         file_idx: index,

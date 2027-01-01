@@ -274,6 +274,10 @@ pub struct CandidateSignals {
     pub lang_fit: u8,
     /// Verified complete container with neither understood/original audio nor a viewer subtitle.
     pub lang_unfit: bool,
+    /// The viewer has full subtitles off, and nothing known about the audio
+    /// rules the file out. An anime without dialogue subtitles is then a
+    /// neutral fit. A dub still needs its own soundtrack.
+    pub dialogue_optional: bool,
     /// Cross-candidate signal: unmarked 2160p+ release with no recognized source tag in a
     /// movie pool that has real 1080p masters and no real 4K master.
     pub suspected_upscale: bool,
@@ -302,6 +306,7 @@ impl Default for CandidateSignals {
             identity: IdentityTier::Plausible,
             lang_fit: 2,
             lang_unfit: false,
+            dialogue_optional: false,
             suspected_upscale: false,
             curation: CurationTier::None,
             pin_lineage_match: false,

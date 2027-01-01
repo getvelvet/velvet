@@ -34,6 +34,9 @@ const MAX_RANK_RETRIES: usize = 2;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolveKey {
     pub(crate) policy_rev: u64,
+    /// The viewer's `Default subtitles` mode doesn't need full dialogue, so a
+    /// ranking made before they changed it can't answer for the new one.
+    pub(crate) dialogue_optional: bool,
     viewer: String,
     media_id: String,
     kind: MediaKind,
@@ -60,6 +63,7 @@ impl ResolveKey {
             .and_then(|s| serde_json::to_string(s).ok());
         Self {
             policy_rev: 0,
+            dialogue_optional: false,
             viewer: velvet_db::viewer::current(),
             media_id: req.media_id.trim().to_ascii_lowercase(),
             kind: req.kind,
@@ -88,11 +92,13 @@ impl ResolveKey {
         }
     }
 
-    /// Season reports omit the bitrate cap but retain the policy that ranked
-    /// the sources, even if the viewer is edited during inspection.
+    /// Season reports omit the bitrate cap and subtitle mode but retain the
+    /// policy that ranked the sources, even if the viewer is edited during
+    /// inspection.
     pub(crate) fn season_query(&self) -> Self {
         Self {
             screen_bitrate_mbps: None,
+            dialogue_optional: false,
             ..self.clone()
         }
     }

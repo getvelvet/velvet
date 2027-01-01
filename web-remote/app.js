@@ -1165,9 +1165,28 @@
     return cleanString(err?.detail) || CONTENT_BLOCKED_DEFAULT_MESSAGE;
   }
 
+  /** Why no source could start, and what to change, in the Brain's own words. */
+  function noSourceMessage(err) {
+    if (err?.status !== 404 || err?.code !== "NO_SOURCE") return null;
+    const sentence = (raw) => {
+      const text = cleanString(raw);
+      if (!text) return null;
+      return text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? "" : ".");
+    };
+    const reason = sentence(err.detail);
+    return reason && [reason, sentence(err.hint)].filter(Boolean).join(" ");
+  }
+
+  /** A reason and a remedy take longer to read than the default toast lasts. */
+  function watchErrorMs(err) {
+    return noSourceMessage(err) ? 8000 : undefined;
+  }
+
   function codedPlaybackMessage(error) {
     if (error?.code === "TORBOX_MONTHLY_LIMIT") return TORBOX_MONTHLY_LIMIT_MESSAGE;
     if (isContentBlockedError(error)) return contentBlockedMessage(error);
+    const noSource = noSourceMessage(error);
+    if (noSource) return noSource;
     return cleanString(error?.codedMessage) || null;
   }
 
@@ -19850,7 +19869,7 @@
       watch.busy = false; // before render, so the row is tappable again at once
       detachMedia();
       setHold("");
-      toast(codedPlaybackMessage(err) || err?.friendly || (err?.code === "STALE" ? `${device.name} changed what it’s showing — try again` : "Couldn’t start it here"));
+      toast(codedPlaybackMessage(err) || err?.friendly || (err?.code === "STALE" ? `${device.name} changed what it’s showing — try again` : "Couldn’t start it here"), { ms: watchErrorMs(err) });
       render();
     } finally {
       if (watch.startGen === startGen) watch.busy = false;
@@ -19983,7 +20002,7 @@
           ms: 8000,
         } : undefined);
       } else {
-        toast(codedPlaybackMessage(err) || err?.friendly || "Couldn’t start it here");
+        toast(codedPlaybackMessage(err) || err?.friendly || "Couldn’t start it here", { ms: watchErrorMs(err) });
       }
       render();
       return false;

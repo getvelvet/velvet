@@ -1148,3 +1148,374 @@ async fn a_relayed_source_prints_no_name_and_nothing_of_the_addons() {
     }
     assert!(source.http().is_none() && source.addon_relay().is_some());
 }
+
+// ---------------------------------------------------------------------------
+// The automatic queue, when the viewer's languages rule a source out (#197)
+// ---------------------------------------------------------------------------
+
+/// What a scripted source does when it is opened.
+#[derive(Clone)]
+enum Opens {
+    /// Relay this stream's file, as the plugin host does for a TorBox link.
+    File(&'static str),
+    /// The account's monthly allowance is gone.
+    MonthlyLimit,
+    /// Some other failure, of this one source.
+    Broken,
+    /// This long passes, and then it is `File`.
+    After(Duration, &'static str),
+}
+
+/// A brain whose viewer wants full English subtitles. `plain` has none and
+/// `subbed` has them, both behind the same addon.
+struct Queue {
+    aio: Aio,
+    state: Arc<crate::BrainState>,
+    title: String,
+    opened: Arc<Mutex<Vec<String>>>,
+    /// How long the last start took, without the test's own preparations.
+    took: Mutex<Duration>,
+    _dir: tempfile::TempDir,
+}
+
+impl Queue {
+    async fn new() -> Self {
+        let aio = Aio::new(vec![
+            ("plain", mp4()),
+            ("subbed", crate::preflight::mp4::subtitled_fixture()),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::BrainConfig {
+            data_dir: dir.path().join("data"),
+            plugins_dir: dir.path().join("plugins"),
+            secrets_path: dir.path().join("no-config"),
+            enable_mdns: Some(false),
+            prewarm_artwork: false,
+            update_check: false,
+            ..Default::default()
+        };
+        let secrets = SecretConfig {
+            addons: [("aio".to_string(), aio.secret())].into_iter().collect(),
+            ..Default::default()
+        };
+        let state =
+            crate::BrainState::new_with_plugin_transport(config, secrets, Arc::new(aio.clone()))
+                .await
+                .unwrap();
+        let state = Arc::new(state);
+        crate::household::apply_playback_prefs_patch(
+            &state,
+            velvet_proto::PlaybackPrefsPatch {
+                subtitle_lang: Some("en".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        Self {
+            aio,
+            state,
+            title: fresh_title(),
+            opened: Arc::default(),
+            took: Mutex::default(),
+            _dir: dir,
+        }
+    }
+
+    /// The addon's own ticket for stream `name`.
+    async fn ticket(&self, name: &str) -> String {
+        let ids = ExternalIds {
+            imdb: Some(self.title.clone()),
+            ..Default::default()
+        };
+        let streams = self
+            .state
+            .plugins
+            .scrape_all(&ids, MediaKind::Movie, "Memory Film", None, None, None)
+            .await;
+        let named =
+            |s: &&velvet_proto::StreamCandidate| s.raw_title.contains(&format!("Film.{name}."));
+        streams.iter().find(named).unwrap().id.clone()
+    }
+
+    /// Start with these sources in this order. One without `Opens` is a
+    /// custom addon's ticket, and goes through the real resolve.
+    async fn start(
+        &self,
+        ranking: Duration,
+        sources: &[(&str, &str, Option<Opens>)],
+    ) -> (StatusCode, serde_json::Value) {
+        self.opened.lock().unwrap().clear();
+        let parsed = velvet_proto::ParsedRelease {
+            resolution: 1080,
+            codec: "AVC".into(),
+            hdr: "SDR".into(),
+            audio: "AAC".into(),
+            channels: "2.0".into(),
+            ..Default::default()
+        };
+        let candidates: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .map(|(n, (id, provider, opens))| {
+                serde_json::json!({
+                    "id": id, "provider": "fixture", "cached": true, "score": 100 - n,
+                    "debrid_provider": opens.as_ref().map(|_| provider),
+                    "info_hash": opens.as_ref().map(|_| format!("{n:040x}")),
+                    "raw_title": "Film.1080p.WEB-DL.H264.mp4", "size_bytes": 1_000_000,
+                    "seeders": 1, "filename": null, "file_idx": null, "direct_url": null,
+                    "parsed": &parsed,
+                    "optical_badge": "unknown",
+                })
+            })
+            .collect();
+        let ranked = serde_json::from_value(serde_json::json!({
+            "elapsed_ms": 1, "original_language": "en", "candidates": candidates,
+        }))
+        .unwrap();
+        let mut script = HashMap::new();
+        for (id, _, opens) in sources {
+            if let Some(opens) = opens {
+                let file = match opens {
+                    Opens::File(name) | Opens::After(_, name) => Some(self.ticket(name).await),
+                    Opens::MonthlyLimit | Opens::Broken => None,
+                };
+                script.insert(id.to_string(), (opens.clone(), file));
+            }
+        }
+        let (state, opened) = (self.state.clone(), self.opened.clone());
+        let open = move |c: &velvet_proto::StreamCandidate| {
+            opened.lock().unwrap().push(c.id.clone());
+            let (state, hash) = (state.clone(), c.info_hash.clone());
+            let (opens, file) = script[&c.id].clone();
+            let out: BoxFuture<'static, _> = Box::pin(async move {
+                match opens {
+                    Opens::File(_) => {}
+                    Opens::After(wait, _) => tokio::time::sleep(wait).await,
+                    Opens::MonthlyLimit => {
+                        return Err(crate::http::torbox_monthly_limit().into());
+                    }
+                    Opens::Broken => {
+                        return Err(
+                            crate::http::api_error(StatusCode::BAD_GATEWAY, "broken").into()
+                        );
+                    }
+                }
+                let opened = state.plugins.resolve_playback(&file.unwrap()).await;
+                let Ok(AddonPlayback::Relay(relay, hold)) = opened else {
+                    panic!("expected a relay");
+                };
+                // As `http::resolve_candidate_for_watch` returns TorBox.
+                Ok(crate::http::WatchResolvedSource {
+                    admission: Default::default(),
+                    source: crate::playhead::ResolvedSource {
+                        filename: relay.filename().map(str::to_owned),
+                        size_bytes: Some(relay.size().get()),
+                        origin: SourceOrigin::Addon {
+                            relay,
+                            addons: state.addon_sources.clone(),
+                        },
+                        info_hash: hash,
+                        file_key: Some(-1),
+                    },
+                    reservation: None,
+                    addon_hold: Some(hold),
+                })
+            });
+            out
+        };
+        let script = routes::Script {
+            ranked,
+            ranking,
+            open: Box::new(open),
+        };
+        let started = tokio::time::Instant::now();
+        let answer = routes::scripted_start(&self.state, script).await;
+        *self.took.lock().unwrap() = started.elapsed();
+        answer
+    }
+
+    fn opened(&self) -> Vec<String> {
+        self.opened.lock().unwrap().clone()
+    }
+
+    /// The file the session plays.
+    fn played(&self, body: &serde_json::Value) -> String {
+        let id = body["playback_id"].as_str().expect("a session");
+        let source = self.state.watch.session_source_by_playback_id(id).unwrap();
+        source.filename.unwrap()
+    }
+}
+
+const SOON: Duration = Duration::ZERO;
+const TORBOX: &str = "torbox";
+
+/// The report itself: TorBox files are relayed too, and the first without
+/// English subtitles ended the queue.
+#[tokio::test]
+async fn a_refused_torbox_copy_makes_way_for_the_next_one() {
+    let q = Queue::new().await;
+    let plain = || Some(Opens::File("plain"));
+    let (status, body) = q
+        .start(
+            SOON,
+            &[
+                ("tb1", TORBOX, plain()),
+                ("tb2", TORBOX, Some(Opens::File("subbed"))),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(q.played(&body), "Film.subbed.1080p.mp4");
+    assert_eq!(q.opened(), ["tb1", "tb2"]);
+
+    // None has them: each ready copy is looked at, past the usual three.
+    let ids = ["a", "b", "c", "d", "e"];
+    let sources: Vec<_> = ids.iter().map(|id| (*id, TORBOX, plain())).collect();
+    let (status, body) = q.start(SOON, &sources).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "No source has English subtitles.");
+    assert_eq!(q.opened(), ids);
+}
+
+/// A custom addon's ticket can cost an indexer download. A refusal never
+/// leads to another one, from any addon, but free sources go on.
+#[tokio::test]
+async fn a_refusal_never_opens_another_ticket() {
+    let q = Queue::new().await;
+    let (first, second) = (q.ticket("plain").await, q.ticket("subbed").await);
+    let other = second.replacen("aio", "other", 1);
+    assert_eq!(
+        PluginHost::playback_stream_addon(&other),
+        Some("other"),
+        "a ticket of another addon"
+    );
+    let subbed = || Some(Opens::File("subbed"));
+    let plain = || Some(Opens::File("plain"));
+
+    let tickets = [
+        (first.as_str(), "", None),
+        (second.as_str(), "", None),
+        (other.as_str(), "", None),
+    ];
+    let (status, body) = q.start(SOON, &tickets).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body["error"], "None of the sources checked has English subtitles.",
+        "two were never opened"
+    );
+    assert_eq!((q.aio.asked("plain"), q.aio.asked("subbed")), (1, 0));
+
+    // The same, with a copy on the viewer's own account behind them.
+    let mut sources = tickets.to_vec();
+    sources.push(("tb", TORBOX, subbed()));
+    let before = q.aio.asked("plain");
+    let (status, body) = q.start(SOON, &sources).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(q.played(&body), "Film.subbed.1080p.mp4");
+    assert_eq!(q.opened(), ["tb"]);
+    assert!(q.aio.asked("plain") <= before + 1);
+
+    // A ticket behind the shortlist only comes up because others were
+    // refused, so it stays shut even as the first of the tap.
+    let sources = [
+        ("a", TORBOX, plain()),
+        ("b", TORBOX, plain()),
+        ("c", TORBOX, plain()),
+        (other.as_str(), "", None),
+    ];
+    let (status, body) = q.start(SOON, &sources).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body["error"],
+        "None of the sources checked has English subtitles."
+    );
+
+    // One that was in the shortlist anyway is still the tap's one ticket.
+    let sources = [("a", TORBOX, plain()), (second.as_str(), "", None)];
+    let (status, body) = q.start(SOON, &sources).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(q.played(&body), "Film.subbed.1080p.mp4");
+}
+
+/// Web Remote gives up at 45 seconds. Ranking, the refused source and its
+/// replacements share one deadline well inside that.
+#[tokio::test]
+async fn replacements_share_the_taps_deadline() {
+    let q = Queue::new().await;
+    // Looks for a real program, which a paused clock would not wait for.
+    q.state.watch.ffmpeg().await;
+    tokio::time::pause();
+    for (ranking, hang) in [(1, 3600), (19, 3600), (1, 33)] {
+        let (status, body) = q
+            .start(
+                ranking * SECOND,
+                &[
+                    ("tb1", TORBOX, Some(Opens::After(SECOND, "plain"))),
+                    ("tb2", TORBOX, Some(Opens::After(hang * SECOND, "subbed"))),
+                    ("tb3", TORBOX, Some(Opens::File("subbed"))),
+                ],
+            )
+            .await;
+        let took = *q.took.lock().unwrap();
+        assert!(
+            took <= 36 * SECOND,
+            "ranking {ranking}, hang {hang}: {took:?} {:?} {body}",
+            q.opened()
+        );
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(
+            body["error"],
+            "None of the sources checked has English subtitles."
+        );
+        assert_eq!(q.opened(), ["tb1", "tb2"]);
+    }
+    // Ranking and the refused source took all of it: nothing more is opened.
+    let sources = [
+        ("tb1", TORBOX, Some(Opens::After(15 * SECOND, "plain"))),
+        ("tb2", TORBOX, Some(Opens::File("subbed"))),
+    ];
+    let (status, _) = q.start(20 * SECOND, &sources).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(q.opened(), ["tb1"]);
+}
+
+/// What the viewer has to act on isn't hidden behind a refusal, or behind a
+/// lesser failure after it.
+#[tokio::test]
+async fn a_failure_to_open_is_reported_ahead_of_a_refusal() {
+    let q = Queue::new().await;
+    let sources = [
+        ("tb1", TORBOX, Some(Opens::File("plain"))),
+        ("tb2", TORBOX, Some(Opens::MonthlyLimit)),
+        ("tb3", TORBOX, Some(Opens::File("subbed"))),
+        ("rd1", "realdebrid", Some(Opens::Broken)),
+    ];
+    let (status, body) = q.start(SOON, &sources).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["code"], "TORBOX_MONTHLY_LIMIT", "{body}");
+    assert_eq!(q.opened(), ["tb1", "tb2", "rd1"], "TorBox is out");
+
+    let (status, body) = q
+        .start(SOON, &[sources[0].clone(), sources[3].clone()])
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"], "broken");
+}
+
+/// A provider that is out, however many copies it lists, doesn't use up the
+/// places of those behind it.
+#[tokio::test]
+async fn excluded_sources_do_not_hide_a_playable_one_behind_them() {
+    let q = Queue::new().await;
+    let ids: Vec<_> = (0..20).map(|n| format!("tb{n}")).collect();
+    let mut sources: Vec<_> = ids
+        .iter()
+        .map(|id| (id.as_str(), TORBOX, Some(Opens::MonthlyLimit)))
+        .collect();
+    sources.push(("rd", "realdebrid", Some(Opens::File("subbed"))));
+    let (status, body) = q.start(SOON, &sources).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(q.opened(), ["tb0", "rd"]);
+}
