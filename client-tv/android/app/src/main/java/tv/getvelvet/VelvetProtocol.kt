@@ -3886,15 +3886,23 @@ internal class RemoteWatchStates {
         return units.put(progress.intOrNull("season") to progress.intOrNull("episode"), state) != state
     }
 
-    /** The last report on each folder video and extra, and the [ResponseCache.revision] it came at. */
+    /** The last report on each folder video and extra, and the [clipRevision] it brought. */
     private val clipReports = HashMap<String, Pair<JSONObject, Long>>()
 
-    fun noteClip(mediaId: String, progress: JSONObject, revision: Long) {
-        clipReports[MediaIds.normalize(mediaId)] = progress to revision
+    /** Counts the reports in [noteClip]. Read it before asking the Brain for a list of clips. */
+    var clipRevision = 0L
+        private set
+
+    fun noteClip(mediaId: String, progress: JSONObject) {
+        clipReports[MediaIds.normalize(mediaId)] = progress to ++clipRevision
     }
 
+    /** True when [progress] was sent before the last report on the clip [mediaId]. */
+    fun isOutdatedClip(mediaId: String, progress: JSONObject): Boolean =
+        clipReports[MediaIds.normalize(mediaId)]?.let { (last, _) -> isLater(last, progress) } == true
+
     /**
-     * Brings the clips of [body] up to the reports that came after it was asked for, at revision
+     * Brings the clips of [body] up to the reports that came after it was asked for, at [clipRevision]
      * [asked]: the Brain may have answered before it heard of them. True when that changed any.
      */
     fun freshenClips(body: JSONObject, asked: Long): Boolean {
@@ -3912,6 +3920,7 @@ internal class RemoteWatchStates {
         return changed
     }
 
+    /** Both dated, and [progress] after [report]. */
     private fun isLater(progress: JSONObject?, report: JSONObject): Boolean {
         fun at(o: JSONObject?) = o?.str("last_played")?.let { runCatching { Instant.parse(it) }.getOrNull() }
         return (at(progress) ?: return false) > (at(report) ?: return false)

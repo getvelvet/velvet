@@ -4880,6 +4880,120 @@ class ShellSeamTest {
     }
 
     @Test
+    fun aRefreshThatReadsAnotherSeasonKeepsThePlaceReportedMeanwhile() {
+        series7Reply = {
+            json(JSONObject(SERIES).put("extras", JSONArray("""[{"id":"local:x","title":"Bloopers"}]""")).toString())
+        }
+        engine.series.clear()
+        command("""{"cmd":"load_series","tmdb_id":7,"media_id":"series:7"}""")
+        await("show") { engine.series.size == 1 }
+        command("""{"cmd":"load_season","tmdb_id":7,"season":2}""")
+        await("season 2") { engine.series.size == 2 }
+
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        seasonTwoReply = {
+            arrived.countDown()
+            gate.await(15, TimeUnit.SECONDS)
+            json(SEASON_TWO)
+        }
+        try {
+            remoteWire("""{"type":"watched_changed","media_id":"series:7","kind":"series","scope":"episode","season":2,"episode":1,"watched":true}""")
+            await("season 2 asked for again") { arrived.count == 0L }
+            clipReport("local:x", 720.0, 1)
+        } finally {
+            gate.countDown()
+        }
+        await("refresh") { engine.series.size == 3 }
+        val shown = JSONObject(engine.series.last())
+        assertEquals(2, shown.getInt("active_season"))
+        val clip = shown.getJSONArray("extras").getJSONObject(0)
+        assertEquals(720.0, clip.getJSONObject("progress").getDouble("position_secs"), 0.0)
+    }
+
+    @Test
+    fun aClipReportSentBeforeTheLastOneChangesNothing() {
+        command(openFolder.format(1))
+        await("folder") { engine.collections.size == 1 }
+        clipReport("local:a", 720.0, 5)
+        settle()
+        engine.historyActions.clear()
+        clipReport("local:a", 6.0, 3)
+        settle()
+        assertEquals(emptyList<String>(), engine.historyActions.map { it.getString("action") })
+
+        // Nor is it what a list already on its way is brought up to.
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        folderReply = {
+            arrived.countDown()
+            gate.await(15, TimeUnit.SECONDS)
+            json(FOLDER)
+        }
+        try {
+            command(openFolder.format(2))
+            await("folder asked for again") { arrived.count == 0L }
+            clipReport("local:a", 840.0, 7)
+            clipReport("local:a", 400.0, 6)
+        } finally {
+            gate.countDown()
+        }
+        await("folder again") { engine.collections.size == 2 }
+        val clip = JSONObject(engine.collections.last().first).getJSONArray("items").getJSONObject(0)
+        assertEquals(840.0, clip.getJSONObject("progress").getDouble("position_secs"), 0.0)
+
+        resolveReply = ::playableResolve
+        command("""{"cmd":"play_media","media_id":"local:a","resume_confirmed":true}""")
+        await("video playing") { playback.session != null }
+        assertEquals(840.0, playback.snapshot().positionSecs, 0.5)
+    }
+
+    @Test
+    fun aFilmPlayingElsewhereDoesNotKeepAnswersOutOfTheResponseCache() {
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(2)
+        fun held(body: String): MockResponse {
+            arrived.countDown()
+            gate.await(15, TimeUnit.SECONDS)
+            return json(body)
+        }
+        val show = JSONObject(SERIES).put("extras", JSONArray("""[{"id":"local:x","title":"Bloopers"}]""")).toString()
+        feedReply = { held("""{"items":[{"id":"series:7","kind":"series","title":"The Show","ids":{"tmdb":7}}]}""") }
+        series7Reply = { held(show) }
+        val open = """{"cmd":"load_series","tmdb_id":7,"media_id":"series:7"}"""
+        engine.series.clear()
+        requests.clear()
+        try {
+            command("""{"cmd":"load_feed","feed":"popular_tv","page":1,"append":false}""")
+            command(open)
+            await("both asked") { arrived.count == 0L }
+            clipReport("local:film", 400.0, 1)
+            clipReport("adapter:film", 400.0, 2)
+            // No list has named this one yet, so it could be a film too.
+            clipReport("local:x", 720.0, 3)
+        } finally {
+            gate.countDown()
+        }
+        await("both answered") { engine.feeds.isNotEmpty() && engine.series.size == 1 }
+        assertTrue(activity.hasCachedResponse(ResponseCache.feedKey("popular_tv")))
+        assertTrue(activity.hasCachedResponse(ResponseCache.seriesKey(7)))
+
+        // What was kept has the place reported while it was on its way.
+        command(open)
+        await("opened from the cache") { engine.series.size == 2 }
+        assertEquals(1, requests.count { it.first == "GET /api/v1/series/7" })
+        for (body in engine.series) {
+            val clip = JSONObject(body).getJSONArray("extras").getJSONObject(0)
+            assertEquals(720.0, clip.getJSONObject("progress").getDouble("position_secs"), 0.0)
+        }
+
+        clipReport("local:film", 500.0, 4)
+        assertTrue(activity.hasCachedResponse(ResponseCache.seriesKey(7)))
+        clipReport("local:x", 840.0, 5)
+        assertFalse(activity.hasCachedResponse(ResponseCache.seriesKey(7)))
+    }
+
+    @Test
     fun customTabsReachTheEngineAsTheBrainSentThem() {
         val library = """{"enabled":true,"sections":["movies"],"has_collections":true,"custom_tabs":[{"id":"kids","label":"Kids"}]}"""
         val anime = JSONArray("""[{"id":"anime_season:now","section":"anime","group":"anime_season","label":"This Season"}]""")

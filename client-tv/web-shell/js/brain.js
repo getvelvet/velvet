@@ -271,7 +271,7 @@
     this._progressWrites = [];
     this._historyRemovals = Object.create(null);
     this._liveProgress = Object.create(null);
-    // Ids of folder videos and extras seen so far.
+    // Folder videos and extras seen so far, each with the revision of the newest read that listed it.
     this._clips = Object.create(null);
     this._nativeParts = Object.create(null);
     this.ws = null;
@@ -857,7 +857,16 @@
   // An extra, or a video of a folder card: it plays and reports under its own id, as a film.
   BrainClient.prototype._indexClip = function (id, clip, read) {
     if (!id) return false;
-    this._clips[id] = true;
+    // Folders, extras, shows and works all list clips. Whichever was asked for last knows best, and
+    // an older answer that comes after it takes the bookmark already known.
+    if (this._clips[id] > read.revision) {
+      var live = this._liveProgress[this._progressTitle(id)];
+      var known = live && live.progress || null;
+      if (known === (clip.progress || null)) return false;
+      clip.progress = known;
+      return true;
+    }
+    this._clips[id] = read.revision;
     var item = {
       id: id, kind: "movie", title: clip.title || clip.filename,
       runtime_mins: clip.duration_secs > 0 ? Math.ceil(clip.duration_secs / 60) : null,

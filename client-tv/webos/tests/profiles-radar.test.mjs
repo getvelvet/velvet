@@ -4556,6 +4556,45 @@ test("an older answer for a folder or extras never puts back the bookmark a newe
   }
 });
 
+test("the newest read of a clip keeps its bookmark, whichever of extras, show or work asked", async () => {
+  const at = secs => secs ? { progress: { position_secs: secs, percent: 20, watched: false } } : {};
+  const extras = { cmd: "load_extras", media_id: "series:42", show_id: "95396", gen: 1 };
+  const show = { cmd: "load_series", tmdb_id: 95396 };
+  const work = { cmd: "load_work", work_id: 77, media_id: "work:77" };
+  const body = secs => ({ item: { id: "series:95396", kind: "series", title: "Show" }, seasons: [], episodes: [],
+    work_id: 77, units: [], extras: [{ id: "local:x", title: "Making of", ...at(secs) }] });
+  for (const [older, newer] of [[extras, show], [extras, work], [show, extras], [work, extras]]) {
+    for (const [oldSecs, newSecs] of [[0, 100], [300, 100], [300, 0]]) {
+      const { start, server, feeds, brain, executeCommand } = shell(sam);
+      await start();
+      const waiting = [];
+      server.route = req => {
+        if (!/^(series|works)\//.test(req.path)) return;
+        waiting.push(Promise.withResolvers());
+        return waiting.at(-1).promise;
+      };
+      executeCommand(older);
+      await flush();
+      executeCommand(newer);
+      await flush();
+      const name = `${older.cmd} ${oldSecs}, then ${newer.cmd} ${newSecs}`;
+      assert.equal(waiting.length, 2, name);
+      const place = progress => progress?.position_secs ?? 0;
+      const before = feeds.length;
+      waiting[1].resolve(response(body(newSecs)));
+      await flush();
+      assert.equal(place(brain.getIndexedMedia("local:x").progress), newSecs, name);
+      waiting[0].resolve(response(body(oldSecs)));
+      await flush();
+      assert.equal(place(brain.getIndexedMedia("local:x").progress), newSecs, name);
+      // The older answer still reaches the screen that asked, with the same place.
+      const shown = feeds.slice(before).filter(f => f.data?.extras);
+      assert.equal(shown.length, 2, name);
+      for (const f of shown) assert.equal(place(f.data.extras[0].progress), newSecs, name);
+    }
+  }
+});
+
 test("another screen's place in a known clip reaches the engine with every report, older ones left out", async () => {
   const { start, server, actions, brain, handleWsEvent, executeCommand } = shell(sam);
   await start();
