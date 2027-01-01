@@ -33,6 +33,8 @@ use super::{
 };
 use crate::local::LocalLibraryKind;
 
+/// `locator_value` is the path below the root.
+pub(crate) const LOCATOR_KIND: &str = "webdav_path";
 const DAV_NS: &str = "DAV:";
 const MAX_PROPFIND_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DEPTH: usize = 12;
@@ -573,7 +575,7 @@ pub(super) async fn crawl(
                 tvdb_id: None,
                 units,
                 variants: vec![RawAdapterVariant {
-                    locator_kind: "webdav_path".into(),
+                    locator_kind: LOCATOR_KIND.into(),
                     locator_value: rel_path,
                     filename: clamp_str(&filename, 512),
                     container: Some(container),

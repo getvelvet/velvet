@@ -865,6 +865,10 @@ pub struct StreamResolveResponse {
     /// Automatic playback starts at the first part; play the rest in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub episode_parts: Vec<EpisodeParts>,
+    /// Brain only, never sent: the ids of all files that continue a split
+    /// episode, including those that belong to no copy in `episode_parts`.
+    #[serde(skip)]
+    pub continuations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_language: Option<String>,
 }

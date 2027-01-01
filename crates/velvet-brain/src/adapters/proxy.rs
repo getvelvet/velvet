@@ -238,6 +238,15 @@ impl std::fmt::Display for AdapterError {
 impl std::error::Error for AdapterError {}
 
 impl AdapterError {
+    /// Says nothing about the library or the credentials, only that the
+    /// server could not answer right now.
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Network | Self::Status(429 | 502..=504)
+        )
+    }
+
     /// Collapse DNS/private-network/TLS errors for remote HTTP callers so setup
     /// probes cannot be used as an internal port or DNS oracle.
     pub fn for_remote(self) -> Self {

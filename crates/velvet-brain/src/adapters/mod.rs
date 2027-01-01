@@ -366,6 +366,8 @@ struct AdapterRuntime {
     /// An otherwise empty picker can offer the previous snapshot after a
     /// catalog-only failure. Never survives a new server/account runtime.
     manual_retry: Mutex<sync::ManualRetry>,
+    /// The generation and time of the last successful sync.
+    synced: Mutex<Option<(u64, tokio::time::Instant)>>,
 }
 
 impl AdapterRuntime {
@@ -385,6 +387,7 @@ impl AdapterRuntime {
         http: &AdapterHttp,
         device_id: &str,
         generation: u64,
+        trigger: sync::Trigger,
     ) -> Result<AdapterProbeResult, AdapterError> {
         // A diagnostic can overlap a successful sync without changing the
         // configuration generation. Its reply belongs to the old snapshot.
@@ -407,7 +410,10 @@ impl AdapterRuntime {
             AdapterKind::Plex => plex::probe_observed(http, &self.secret, device_id, observe).await,
             AdapterKind::Webdav => webdav::probe(http, &self.secret).await,
         };
-        if result.is_err()
+        let unasked = trigger == sync::Trigger::Background;
+        if result
+            .as_ref()
+            .is_err_and(|e| !(unasked && e.is_transient()))
             && let Some(mut retry) = current()
         {
             retry.verify(None);
@@ -579,6 +585,7 @@ impl AdaptersService {
                         generation: AtomicU64::new(self.alloc_generation()),
                         inventory: Mutex::default(),
                         manual_retry: Mutex::default(),
+                        synced: Mutex::default(),
                     })
                 }
             } else {
@@ -589,6 +596,7 @@ impl AdaptersService {
                     generation: AtomicU64::new(self.alloc_generation()),
                     inventory: Mutex::default(),
                     manual_retry: Mutex::default(),
+                    synced: Mutex::default(),
                 })
             };
             next.insert(id.clone(), runtime);
@@ -689,6 +697,13 @@ impl AdaptersService {
     pub fn active_runtime(&self, id: &str) -> Option<(AdapterSecret, u64)> {
         let rt = self.enabled_runtime(id)?;
         Some((rt.secret.clone(), rt.generation.load(Ordering::Acquire)))
+    }
+
+    /// When this generation of the configuration last synced successfully.
+    fn synced_at(&self, id: &str, generation: u64) -> Option<tokio::time::Instant> {
+        let runtime = self.enabled_runtime(id)?;
+        let synced = *runtime.synced.lock().unwrap_or_else(|e| e.into_inner());
+        synced.filter(|(g, _)| *g == generation).map(|(_, at)| at)
     }
 
     pub fn is_generation_live(&self, id: &str, expected: u64) -> bool {
@@ -882,7 +897,7 @@ impl AdaptersService {
             if probe && secret.enabled && secret.problem.is_none() && url_valid {
                 let device_id = self.device_id_for(&id);
                 let probe = runtime
-                    .probe_current(&self.http, &device_id, generation)
+                    .probe_current(&self.http, &device_id, generation, sync::Trigger::Requested)
                     .await;
                 match probe {
                     Ok(res) => {
@@ -1953,7 +1968,12 @@ async fn validate_adapter(
             let device_id = state.adapters.device_id_for(&id);
             let generation = existing.generation.load(Ordering::Acquire);
             let probe = existing
-                .probe_current(&state.adapters.http, &device_id, generation)
+                .probe_current(
+                    &state.adapters.http,
+                    &device_id,
+                    generation,
+                    sync::Trigger::Requested,
+                )
                 .await;
             (Some(id), probe)
         }

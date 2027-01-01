@@ -138,7 +138,7 @@ async fn index(
         .flat_map(|r| &r.variants)
         .map(|v| v.variant.variant_uid.clone())
         .collect();
-    let mut publication = Publication::begin(state, ADAPTER).await?;
+    let mut publication = Publication::begin(state, ADAPTER, Trigger::Requested).await?;
     publication.catalog = Some(fixture_catalog(publication.runtime.secret.kind));
     let lock = state.adapters.publish_lock(ADAPTER);
     let _guard = lock.lock().await;
@@ -156,13 +156,16 @@ fn fixture_catalog(kind: AdapterKind) -> CatalogIdentity {
 }
 
 async fn fail_catalog(state: &BrainState) {
-    let mut publication = Publication::begin(state, ADAPTER).await.unwrap();
+    let mut publication = Publication::begin(state, ADAPTER, Trigger::Requested)
+        .await
+        .unwrap();
     publication.catalog = Some(fixture_catalog(publication.runtime.secret.kind));
     publication
         .failure(
             "unreachable",
             "catalog unavailable",
             &AdapterError::Status(503),
+            true,
         )
         .await;
 }
@@ -517,19 +520,28 @@ async fn changed_credentials_or_server_require_a_fresh_publication_before_retry(
     fail_catalog(&state).await;
     assert!(can_choose().await);
     // A late failure from an older generation cannot revoke the current one.
-    let stale = Publication::begin(&state, ADAPTER).await.unwrap();
+    let stale = Publication::begin(&state, ADAPTER, Trigger::Requested)
+        .await
+        .unwrap();
     state.adapters.bump_generation(ADAPTER);
     stale
-        .failure("invalid", "oversized probe", &AdapterError::TooLarge)
+        .failure("invalid", "oversized probe", &AdapterError::TooLarge, false)
         .await;
     assert!(can_choose().await);
-    let mut changed = Publication::begin(&state, ADAPTER).await.unwrap();
+    let mut changed = Publication::begin(&state, ADAPTER, Trigger::Requested)
+        .await
+        .unwrap();
     changed.catalog = Some(CatalogIdentity::Server {
         id: "replacement".into(),
         user: Some("viewer".into()),
     });
     changed
-        .failure("invalid", "catalog too large", &AdapterError::TooLarge)
+        .failure(
+            "invalid",
+            "catalog too large",
+            &AdapterError::TooLarge,
+            false,
+        )
         .await;
     assert!(!can_choose().await);
     fail_catalog(&state).await;
@@ -567,10 +579,10 @@ async fn server_inventory_invalidates_only_changed_titles_after_commit() {
     // Failure retains both files. Only the transition out of "ok" changes
     // availability. The same files must wake both monitors on recovery.
     for status in ["unreachable", "invalid"] {
-        Publication::begin(&state, ADAPTER)
+        Publication::begin(&state, ADAPTER, Trigger::Requested)
             .await
             .unwrap()
-            .failure(status, "offline", &AdapterError::Network)
+            .failure(status, "offline", &AdapterError::Network, false)
             .await;
         assert_eq!(generations(&state, ids).await, [2, 2, 0, 0]);
     }
@@ -592,10 +604,10 @@ async fn server_inventory_invalidates_only_changed_titles_after_commit() {
     // Simulate a restart with existing rows and no in-memory snapshot.
     state.adapters.replace_configs(&Default::default());
     configure(&state);
-    Publication::begin(&state, ADAPTER)
+    Publication::begin(&state, ADAPTER, Trigger::Requested)
         .await
         .unwrap()
-        .failure("invalid", "partial", &AdapterError::InvalidResponse)
+        .failure("invalid", "partial", &AdapterError::InvalidResponse, false)
         .await;
     assert_eq!(generations(&state, ids).await, [4, 4, 2, 0]);
     index(&state, &scope, &rows[..1]).await.unwrap();
@@ -2121,5 +2133,286 @@ async fn parts_of_one_episode_on_a_server_play_in_order() {
         let parts = r.episode_parts[0].parts.iter();
         let listed: Vec<_> = parts.map(|p| p.candidate_id.clone()).collect();
         assert_eq!(listed, want);
+    }
+}
+
+/// Nobody asked for a background sync, so a server that is briefly away
+/// during one must not take its library from the household.
+#[tokio::test]
+async fn a_passing_failure_in_the_background_keeps_the_library() {
+    use axum::{Json, http::StatusCode, response::IntoResponse};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    // The path that fails, its status, and the server and user who answer.
+    type Answer = (&'static str, StatusCode, &'static str, &'static str);
+    let answer: Arc<Mutex<Answer>> =
+        Arc::new(Mutex::new(("", StatusCode::OK, "fixture", "viewer")));
+    let shared = answer.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let (path, status, server, user) = *shared.lock().unwrap();
+        async move {
+            if uri.path().contains(path) && !path.is_empty() {
+                return status.into_response();
+            }
+            match uri.path() {
+                "/System/Info" => Json(json!({"Id": server})),
+                "/Users/Me" => Json(json!({"Id": user})),
+                _ => Json(json!({"Items": [], "TotalRecordCount": 0})),
+            }
+            .into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let online = format!("http://{}/", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // Nothing listens here any more.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let offline = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+
+    let (probe, catalog) = ("/System/Info", "/Items");
+    for (url, failing, background, kept) in [
+        (
+            &offline,
+            ("", StatusCode::OK, "fixture", "viewer"),
+            true,
+            true,
+        ),
+        (
+            &online,
+            (probe, StatusCode::BAD_GATEWAY, "fixture", "viewer"),
+            true,
+            true,
+        ),
+        (
+            &online,
+            (probe, StatusCode::SERVICE_UNAVAILABLE, "fixture", "viewer"),
+            true,
+            true,
+        ),
+        (
+            &online,
+            (catalog, StatusCode::GATEWAY_TIMEOUT, "fixture", "viewer"),
+            true,
+            true,
+        ),
+        (
+            &online,
+            (catalog, StatusCode::TOO_MANY_REQUESTS, "fixture", "viewer"),
+            true,
+            true,
+        ),
+        // A person asked, and sees why it failed.
+        (
+            &online,
+            (
+                catalog,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "fixture",
+                "viewer",
+            ),
+            false,
+            false,
+        ),
+        (
+            &offline,
+            ("", StatusCode::OK, "fixture", "viewer"),
+            false,
+            false,
+        ),
+        // The account or the server is no longer the one that was indexed.
+        (
+            &online,
+            (probe, StatusCode::UNAUTHORIZED, "fixture", "viewer"),
+            true,
+            false,
+        ),
+        (
+            &online,
+            (catalog, StatusCode::FORBIDDEN, "fixture", "viewer"),
+            true,
+            false,
+        ),
+        (
+            &online,
+            (catalog, StatusCode::SERVICE_UNAVAILABLE, "other", "viewer"),
+            true,
+            false,
+        ),
+        (
+            &online,
+            (catalog, StatusCode::SERVICE_UNAVAILABLE, "fixture", "other"),
+            true,
+            false,
+        ),
+        (
+            &online,
+            (
+                "/Users/Me",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "other",
+                "viewer",
+            ),
+            true,
+            false,
+        ),
+    ] {
+        let case = format!("{failing:?} background={background}");
+        *answer.lock().unwrap() = failing;
+        let (_dir, state) = brain().await;
+        let (mut config, mut scope) = configure(&state);
+        config.url.clone_from(url);
+        config.allow_private_network = true;
+        config.token = Some("fixture".into());
+        scope.scope_key = crate::adapters::compute_scope_key(&config);
+        state
+            .adapters
+            .replace_configs(&[(ADAPTER.into(), config)].into());
+        let rows = [item(&state, "episode", 8)];
+        let uid = &rows[0].variants[0].variant.variant_uid;
+        index(&state, &scope, &rows).await.unwrap();
+        let runtime = state.adapters.enabled_runtime(ADAPTER).unwrap();
+        let snapshot = runtime.inventory.lock().unwrap().clone().unwrap();
+
+        let trigger = if background {
+            Trigger::Background
+        } else {
+            Trigger::Requested
+        };
+        let result = sync_locked(&state, ADAPTER, trigger, &mut Default::default()).await;
+        assert!(result.is_err(), "{case}");
+
+        // The failure is on record either way.
+        let receipt = state.adapters.sync_receipt(ADAPTER).unwrap();
+        assert_eq!(receipt.state, AdapterSyncState::Error, "{case}");
+        let (health, _) = state.health.snapshot("server:den");
+        assert_ne!(health.state, velvet_proto::HealthState::Healthy, "{case}");
+        assert!(health.observed_at.is_some(), "{case}");
+
+        let status = state
+            .db
+            .adapter_scope(ADAPTER)
+            .await
+            .unwrap()
+            .unwrap()
+            .status;
+        assert_eq!(status == "ok", kept, "{case}");
+        let now = runtime.inventory.lock().unwrap().clone().unwrap();
+        assert_eq!(Arc::ptr_eq(&now, &snapshot), kept, "{case}");
+        let r = state.resolve_streams(request(8)).await.unwrap();
+        let pick = r.auto_play.map(|c| c.id);
+        assert_eq!(pick, kept.then(|| format!("adapter:{uid}")), "{case}");
+        let source = state.adapters.load_source(&state.db, uid).await.unwrap();
+        assert_eq!(source.is_some(), kept, "{case}");
+        if kept {
+            // A later outage can still offer the copy for a manual try.
+            assert!(!runtime.can_retry(), "{case}");
+            fail_catalog(&state).await;
+            assert!(runtime.can_retry(), "{case}");
+        }
+    }
+    served.abort();
+}
+
+#[tokio::test]
+async fn an_incomplete_scan_in_the_background_keeps_the_library() {
+    for (trigger, kept) in [(Trigger::Background, true), (Trigger::Requested, false)] {
+        let (_dir, state) = brain().await;
+        let (_, mut scope) = configure(&state);
+        scope.server_id = Some("fixture".into());
+        index(&state, &scope, &[item(&state, "episode", 8)])
+            .await
+            .unwrap();
+        let fail = async |server: &str| {
+            let mut scan = Publication::begin(&state, ADAPTER, trigger).await.unwrap();
+            scan.catalog = Some(CatalogIdentity::Server {
+                id: server.into(),
+                user: Some("viewer".into()),
+            });
+            scan.failure("invalid", "partial", &AdapterError::InvalidResponse, true)
+                .await;
+            state
+                .db
+                .adapter_scope(ADAPTER)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                == "ok"
+        };
+        assert_eq!(fail("fixture").await, kept);
+        if kept {
+            // After a restart only the database knows which server it was.
+            let runtime = state.adapters.enabled_runtime(ADAPTER).unwrap();
+            *runtime.retry() = ManualRetry::default();
+            assert!(fail("fixture").await);
+            assert!(!fail("other").await);
+        }
+    }
+}
+
+/// One server holds many folders and libraries.
+#[tokio::test]
+async fn parts_on_a_server_are_joined_only_within_a_folder_or_library() {
+    // The upstream key, which is the path on WebDAV, the show and the library.
+    type Place = (&'static str, &'static str, &'static str);
+    let cases: [(AdapterKind, [Place; 2], bool); 7] = [
+        (
+            AdapterKind::Webdav,
+            [("TV/Story/1.mkv", "", "TV"), ("TV/Story/2.mkv", "", "TV")],
+            true,
+        ),
+        (
+            AdapterKind::Webdav,
+            [("TV/A/1.mkv", "", "TV"), ("TV/B/2.mkv", "", "TV")],
+            false,
+        ),
+        (
+            AdapterKind::Webdav,
+            [("1.mkv", "", ""), ("2.mkv", "", "")],
+            true,
+        ),
+        (
+            AdapterKind::Jellyfin,
+            [("1", "show", "tv"), ("2", "show", "tv")],
+            true,
+        ),
+        (
+            AdapterKind::Jellyfin,
+            [("1", "show", "tv"), ("2", "show", "archive")],
+            false,
+        ),
+        (
+            AdapterKind::Plex,
+            [("1", "show", "1"), ("2", "other", "1")],
+            false,
+        ),
+        (
+            AdapterKind::Plex,
+            [("1", "show", "1"), ("2", "show", "2")],
+            false,
+        ),
+    ];
+    for (kind, places, joined) in cases {
+        let (_dir, state) = brain().await;
+        let (_, scope) = configure_as(&state, kind);
+        let rows = [1, 2].map(|part: usize| {
+            let (key, show, library) = places[part - 1];
+            let mut row = item(&state, key, 8);
+            row.item.parent_upstream_id = Some(show.into()).filter(|s: &String| !s.is_empty());
+            row.item.library_keys = vec![library.into()];
+            let variant = &mut row.variants[0].variant;
+            variant.filename = format!("Story - S01E08 - pt{part}.mkv");
+            variant.size_bytes = part as i64 * 2_000_000_000;
+            if kind == AdapterKind::Webdav {
+                variant.locator_kind = webdav::LOCATOR_KIND.into();
+            }
+            row
+        });
+        index(&state, &scope, &rows).await.unwrap();
+        let r = state.resolve_streams(request(8)).await.unwrap();
+        assert_eq!(r.candidates.len(), 2);
+        assert_eq!(!r.episode_parts.is_empty(), joined, "{kind:?} {places:?}");
     }
 }

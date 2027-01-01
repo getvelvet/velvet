@@ -1,4 +1,4 @@
-use super::parts::{order_episode_parts, parse_part};
+use super::parts::{SplitEpisodes, order_episode_parts, parse_part};
 use super::*;
 use velvet_proto::EpisodeParts;
 
@@ -128,6 +128,12 @@ fn lookalikes_have_no_part_number() {
         "Show S01E08 Part 1 and 2 1080p.mkv",
         "Show S01E08 pt1-pt2.mkv",
         "Show S01E08 Part 1 & Part 2.mkv",
+        "Show S01E08 Part 1-3.mkv",
+        "Show S01E08 Part 1 - 3 1080p.mkv",
+        "Show S01E08 pt1-pt3.mkv",
+        "Show.S01E08.Part.1-3.1080p.WEB-DL.x264-GRP.mkv",
+        "Show.S01E08.pt1-pt4-GRP1.mkv",
+        "Show S01E08 Part 1 & 3.mkv",
         "Show S01E08 Part 3 of 2.mkv",
         "Part 1.mkv",
         "part.mkv",
@@ -183,8 +189,17 @@ fn rank(rows: &[StreamCandidate]) -> (Vec<StreamCandidate>, Vec<EpisodeParts>) {
     };
     let device = DeviceProfile::fire_tv_aftdct31("tv");
     rank_candidates_v2_for_profile(&mut rows, &device, &room, &signals);
-    let parts = order_episode_parts(&mut rows, |_| Some("folder".into()));
-    (rows, parts)
+    let split = order_episode_parts(&mut rows, |_| Some("folder".into()));
+    for copy in &split.copies {
+        assert!(copy.parts.len() > 1 && copy.parts[0].part == 1);
+        let later = &copy.parts[1..];
+        assert!(
+            later
+                .iter()
+                .all(|p| split.continuations.contains(&p.candidate_id))
+        );
+    }
+    (rows, split.copies)
 }
 
 fn names(rows: &[StreamCandidate]) -> Vec<&str> {
@@ -309,8 +324,12 @@ fn parts_from_different_places_are_never_joined() {
         row("Show S01E08 pt2.mkv", GB),
         row("Show S01E08 pt1.mkv", GB),
     ];
-    assert!(order_episode_parts(&mut rows, |c| Some(c.raw_title.clone())).is_empty());
-    assert!(order_episode_parts(&mut rows, |_| None).is_empty());
+    let none = SplitEpisodes::default();
+    assert_eq!(
+        order_episode_parts(&mut rows, |c| Some(c.raw_title.clone())),
+        none
+    );
+    assert_eq!(order_episode_parts(&mut rows, |_| None), none);
     assert_eq!(names(&rows), ["Show S01E08 pt2.mkv", "Show S01E08 pt1.mkv"]);
 }
 
@@ -368,4 +387,176 @@ fn a_copy_whose_start_cannot_play_drops_behind_one_that_can() {
             "Show S01E08 pt2.mkv"
         ]
     );
+}
+
+/// The file names of every copy, and of all files that can't start an episode.
+fn split(rows: &mut Vec<StreamCandidate>) -> (Vec<Vec<String>>, Vec<String>) {
+    let split = order_episode_parts(rows, |_| Some("folder".into()));
+    let name = |id: &String| id.strip_prefix("local:").unwrap().to_owned();
+    (
+        split
+            .copies
+            .iter()
+            .map(|c| c.parts.iter().map(|p| name(&p.candidate_id)).collect())
+            .collect(),
+        split.continuations.iter().map(name).collect(),
+    )
+}
+
+/// Already ranked, the best first.
+fn scored(names: &[&str]) -> Vec<StreamCandidate> {
+    names
+        .iter()
+        .zip((1..).step_by(10))
+        .map(|(name, below)| {
+            let mut c = row(name, GB);
+            c.score = 1000 - below;
+            c
+        })
+        .collect()
+}
+
+#[test]
+fn release_groups_are_read_but_titles_and_tags_are_not() {
+    for (name, group, title) in [
+        ("Show.S01E08.Part.1.1080p.WEB-DL.x264-GRP1.mkv", "grp1", ""),
+        ("Show.S01E08.pt1.1080p.WEB-DL.x264-Ntb.mkv", "ntb", ""),
+        ("Show.S01E08.Part.1.Title.One-NTb.mkv", "ntb", "Title One"),
+        (
+            "Show S01E08 Part 1 Title One 1080p x264-GRP.mkv",
+            "grp",
+            "Title One",
+        ),
+        ("Show S01E08 Part 1 Title One [GRP].mkv", "grp", "Title One"),
+        (
+            "[Some Subs] Show - 08 - Part 1 [1080p][ABCD1234].mkv",
+            "some subs",
+            "",
+        ),
+        ("Show.S01E08.Part.1-Opening.mkv", "", "Opening"),
+        ("Show S01E08 Part 1 - Spider-Man.mkv", "", "Spider-Man"),
+        ("Show S01E08 Part 1 1080p WEB-DL.mkv", "", ""),
+        ("Show.S01E08.Part.1.1080p.BluRay.DTS-HD.mkv", "", ""),
+        ("Show S01E08 Part 1 [1080p].mkv", "", ""),
+    ] {
+        let label = parse_part(name).unwrap_or_else(|| panic!("no part in {name}"));
+        assert_eq!(
+            (label.group.as_deref(), label.title.as_deref()),
+            (
+                Some(group).filter(|g| !g.is_empty()),
+                Some(title).filter(|t| !t.is_empty())
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn parts_of_two_release_groups_are_never_cross_wired() {
+    let [a1, a2, b1, b2] = [
+        "Show.S01E08.pt1.1080p.WEB-DL.x264-GRP1.mkv",
+        "Show.S01E08.pt2.1080p.WEB-DL.x264-GRP1.mkv",
+        "Show.S01E08.pt1.1080p.WEB-DL.x264-GRP2.mkv",
+        "Show.S01E08.pt2.1080p.WEB-DL.x264-GRP2.mkv",
+    ];
+    for order in [
+        [a1, a2, b1, b2],
+        [b2, a1, b1, a2],
+        [a2, b2, a1, b1],
+        [b2, a2, b1, a1],
+    ] {
+        let mut rows = scored(&order);
+        let (mut copies, _) = split(&mut rows);
+        // Whole copies, one after the other.
+        assert_eq!(names(&rows), copies.concat(), "{order:?}");
+        copies.sort();
+        assert_eq!(copies, [[a1, a2], [b1, b2]], "{order:?}");
+    }
+
+    // Each copy counts its own parts and keeps its own rank.
+    let b3 = "Show.S01E08.pt3.1080p.WEB-DL.x264-GRP2.mkv";
+    let whole = "Show.S01E08.1080p.WEB-DL.x264-GRP3.mkv";
+    let mut rows = scored(&[b3, whole, a1, a2, b1, b2]);
+    let copies = order_episode_parts(&mut rows, |_| Some("folder".into())).copies;
+    assert_eq!(names(&rows), [b1, b2, b3, whole, a1, a2]);
+    assert_eq!([copies[0].total, copies[1].total], [3, 2]);
+    assert_eq!([rows[0].score, rows[4].score], [999, 979]);
+    assert!(
+        rows[4]
+            .provenance
+            .as_deref()
+            .unwrap()
+            .starts_with("Part 1 of 2")
+    );
+}
+
+#[test]
+fn a_part_without_its_own_start_joins_nothing_and_starts_nothing() {
+    let [one, two, other] = [
+        "Show.S01E08.pt1.1080p.WEB-DL.x264-GRP1.mkv",
+        "Show.S01E08.pt2.1080p.WEB-DL.x264-GRP1.mkv",
+        "Show.S01E08.pt2.1080p.WEB-DL.x264-GRP2.mkv",
+    ];
+    let whole = "Show.S01E08.720p.mkv";
+    // A complete copy. The stray neither lifts nor scores it.
+    let mut rows = scored(&[other, whole, one, two]);
+    let (copies, later) = split(&mut rows);
+    assert_eq!(copies, [[one, two]]);
+    assert_eq!(later, [two, other]);
+    assert_eq!(names(&rows), [whole, one, two, other]);
+    assert_eq!(
+        rows.iter().map(|c| c.score).collect::<Vec<_>>(),
+        [989, 979, 979, 979]
+    );
+
+    // No complete copy at all.
+    let mut rows = scored(&[other, whole, one]);
+    let (copies, later) = split(&mut rows);
+    assert!(copies.is_empty());
+    assert_eq!(later, [other]);
+    assert_eq!(names(&rows), [whole, one, other]);
+}
+
+#[test]
+fn a_later_part_belongs_to_one_copy_and_the_closest_one() {
+    let [plain1, plain2, hd1, hd2] = [
+        "Show S01E08 pt1.mkv",
+        "Show S01E08 pt2.mkv",
+        "Show S01E08 pt1 1080p BluRay.mkv",
+        "Show S01E08 pt2 1080p BluRay.mkv",
+    ];
+    for order in [[plain1, hd2, plain2, hd1], [hd1, plain2, hd2, plain1]] {
+        let (mut copies, _) = split(&mut scored(&order));
+        copies.sort();
+        assert_eq!(copies, [[hd1, hd2], [plain1, plain2]]);
+    }
+    // One part 2 can't continue both.
+    let (copies, later) = split(&mut scored(&[plain1, hd1, hd2]));
+    assert_eq!(copies, [[hd1, hd2]]);
+    assert_eq!(later, [hd2]);
+    // What part 2 says about the release holds for part 3.
+    let group = |n, g| format!("Show.S01E08.pt{n}.1080p.x264-{g}.mkv");
+    let (two, three) = (group(2, "GRP1"), group(3, "GRP2"));
+    let (copies, later) = split(&mut scored(&["Show.S01E08.pt1.mkv", &two, &three]));
+    assert_eq!(copies, [["Show.S01E08.pt1.mkv", &two]]);
+    assert_eq!(later, [two, three]);
+}
+
+#[test]
+fn an_episode_titled_part_two_survives_next_to_a_split_copy() {
+    let whole = "Show S01E08 - Finale Part 2 2160p.mkv";
+    let (one, two) = ("Show S01E08 pt1.mkv", "Show S01E08 pt2.mkv");
+    let mut rows = scored(&[whole, two, one]);
+    let (copies, later) = split(&mut rows);
+    assert_eq!(copies, [[one, two]]);
+    assert_eq!(later, [two]);
+    assert_eq!(names(&rows), [whole, one, two]);
+    assert!(!labelled(&rows[0]));
+
+    // Every part can have a title of its own in front.
+    let titled = [
+        "Show S01E08 The Start Part 1.mkv",
+        "Show S01E08 The End Part 2.mkv",
+    ];
+    assert_eq!(split(&mut scored(&titled)).0, [titled]);
 }

@@ -3,7 +3,11 @@
 //! A part number in one name proves nothing, since titles have them too. Only a
 //! file called part 1 next to another part of the same episode makes a split.
 
+use std::cmp::Reverse;
+
 use velvet_proto::{EpisodePart, EpisodeParts, StreamCandidate};
+
+use crate::{KernelRelease, codes::TAG_HDTV};
 
 /// A higher number is a year, a resolution or part of a title.
 const MAX_PART: u16 = 30;
@@ -30,7 +34,12 @@ pub struct PartLabel {
     pub number: u16,
     /// From `Part 1 of 3`.
     pub total: Option<u16>,
+    /// The segment title behind the number.
     pub title: Option<String>,
+    /// The episode title in front of the number, in lowercase words.
+    pub heading: String,
+    /// Who released the file, in lowercase.
+    pub group: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -208,6 +217,33 @@ fn is_tag(tokens: &[Token], i: usize) -> bool {
         || ((token.is("h") || token.is("x")) && next(&["264", "265"]))
 }
 
+/// The group at the end of a name, as the token it is: `1080p.x264-GRP` or
+/// `[GRP]`. A dash can also lead into a title, so without a release tag in
+/// front only what is written like a group (`NTb`, `GRP1`) counts as one.
+fn trailing_group(stem: &str, all: &[Token], last: usize) -> Option<usize> {
+    let i = all.len().checked_sub(1).filter(|&i| i > last)?;
+    let token = &all[i];
+    let (before, after) = (&stem[all[i - 1].end()..token.start], &stem[token.end()..]);
+    let numeric = token.text.bytes().all(|b| b.is_ascii_digit());
+    if numeric || is_tag(all, i) {
+        return None;
+    }
+    if before.ends_with('[') && after.trim() == "]" {
+        // Fansubs close with the checksum of this one file.
+        let crc = token.text.len() == 8 && token.text.bytes().all(|b| b.is_ascii_hexdigit());
+        return (!crc).then_some(i);
+    }
+    // WEB-DL, Blu-ray and DTS-HD end in a dash and a word too.
+    let word = ["dl", "rip", "ray", "hd", "ma", "x"]
+        .iter()
+        .any(|w| token.is(w));
+    let tagged = (last + 1..i).any(|k| is_tag(all, k));
+    let written_like_one = !stem.contains(' ')
+        && (token.text.chars().filter(|c| c.is_uppercase()).count() > 1
+            || token.text.bytes().any(|b| b.is_ascii_digit()));
+    (before == "-" && after.is_empty() && !word && (tagged || written_like_one)).then_some(i)
+}
+
 /// Read the part number of a file name. It counts right after the episode
 /// label, or at the end of the name; release tags may surround it.
 pub fn parse_part(filename: &str) -> Option<PartLabel> {
@@ -215,6 +251,14 @@ pub fn parse_part(filename: &str) -> Option<PartLabel> {
         Some((stem, ext)) if EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)) => stem,
         _ => filename,
     };
+    // [GRP] Show - 08 - Part 1
+    let (leading, stem) = stem
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .filter(|(group, rest)| {
+            group.contains(char::is_alphanumeric) && rest.contains(char::is_alphanumeric)
+        })
+        .map_or((None, stem), |(group, rest)| (Some(group), rest));
     let mut all = tokens(stem);
     let episode = episode_end(stem, &all);
     if let Some(end) = episode {
@@ -254,10 +298,7 @@ pub fn parse_part(filename: &str) -> Option<PartLabel> {
         let after_label = episode.is_some() && (first..i).all(|k| is_tag(&all, k));
         let at_end = last + 1 == all.len()
             || is_tag(&all, last + 1)
-            // Show.S01E08.Title.Part.1-GRP
-            || (last + 2 == all.len()
-                && !stem.contains(' ')
-                && stem[all[last].end()..].starts_with('-'));
+            || trailing_group(stem, &all, last) == Some(last + 1);
         if after_label || (at_end && i > 0) {
             found = Some((i, number, total, last));
             if after_label {
@@ -266,20 +307,33 @@ pub fn parse_part(filename: &str) -> Option<PartLabel> {
         }
     }
     let (marker, number, total, last) = found?;
-    let base: Vec<_> = all[..if episode.is_some() { first } else { marker }]
-        .iter()
-        .map(|t| t.text.to_lowercase())
-        .collect();
+    let words = |range: std::ops::Range<usize>, tags: bool| {
+        range
+            .filter(|&k| tags || !is_tag(&all, k))
+            .map(|k| all[k].text.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let group = trailing_group(stem, &all, last);
     Some(PartLabel {
-        base: base.join(" "),
+        base: words(0..if episode.is_some() { first } else { marker }, true),
         number,
         total,
-        title: title(stem, &all, last),
+        title: title(stem, &all, last, group),
+        heading: if episode.is_some() {
+            words(first..marker, false)
+        } else {
+            String::new()
+        },
+        group: group
+            .map(|i| all[i].text)
+            .or(leading)
+            .map(|g| g.trim().to_lowercase()),
     })
 }
 
-/// `Part 1-2`, `Part 1 & 2` and `Part 1 and Part 2`. A title may also start
-/// with a number, so a dash needs the very next one and only tags behind it.
+/// `Part 1-3`, `Part 1 & 2` and `Part 1 and Part 2`. A title may also start
+/// with a number, so behind a dash and a number only tags make it a range.
 fn is_range(stem: &str, all: &[Token], last: usize, number: u16) -> bool {
     let Some(next) = all.get(last + 1) else {
         return false;
@@ -292,34 +346,21 @@ fn is_range(stem: &str, all: &[Token], last: usize, number: u16) -> bool {
     else {
         return false;
     };
-    if and || joint == "&" || joint == "+" {
-        return other > number;
-    }
-    matches!(joint, "-" | "–")
-        && other == number + 1
-        && (end + 1 == all.len() || is_tag(all, end + 1))
+    other > number
+        && (and
+            || joint == "&"
+            || joint == "+"
+            || (matches!(joint, "-" | "–")
+                && (end + 1 == all.len()
+                    || is_tag(all, end + 1)
+                    || trailing_group(stem, all, end) == Some(end + 1))))
 }
 
-fn title(stem: &str, all: &[Token], last: usize) -> Option<String> {
-    let rest = last + 1..all.len();
-    let end = rest
-        .clone()
-        .find(|&i| is_tag(all, i))
+fn title(stem: &str, all: &[Token], last: usize, group: Option<usize>) -> Option<String> {
+    let end = (last + 1..all.len())
+        .find(|&i| is_tag(all, i) || Some(i) == group)
         .map_or(stem.len(), |i| all[i].start);
-    let mut text = &stem[all[last].end()..end];
-    if !stem.contains(' ') {
-        // Show.S01E08.Part.1-GRP
-        if rest.len() == 1 && text.starts_with('-') {
-            return None;
-        }
-        if let Some((head, group)) = text.rsplit_once('-')
-            && end == stem.len()
-            && !head.is_empty()
-            && !group.contains('.')
-        {
-            text = head;
-        }
-    }
+    let text = &stem[all[last].end()..end];
     let text = text
         .trim_start_matches(|c: char| c.is_whitespace() || "._-–—:,)]".contains(c))
         .trim_end_matches(|c: char| c.is_whitespace() || "._-–—:,([".contains(c));
@@ -335,9 +376,148 @@ fn title(stem: &str, all: &[Token], last: usize) -> Option<String> {
         .then(|| text.to_owned())
 }
 
+/// What a file name says about the release a part comes from. An empty field
+/// is silence, not a difference.
+#[derive(Clone)]
+struct Release {
+    group: Option<String>,
+    height: u16,
+    source: u8,
+    codec: u8,
+    hdr: u8,
+    heading: String,
+}
+
+impl Release {
+    fn of(c: &StreamCandidate, label: &PartLabel) -> Self {
+        let name = KernelRelease::parse(&c.raw_title, c.filename.as_deref());
+        Self {
+            group: c
+                .release_group
+                .as_ref()
+                .map(|g| g.to_lowercase())
+                .or_else(|| label.group.clone()),
+            height: name.height,
+            source: if name.source == 0 && name.tags & TAG_HDTV != 0 {
+                u8::MAX
+            } else {
+                name.source
+            },
+            codec: name.codec,
+            hdr: name.hdr,
+            heading: label.heading.clone(),
+        }
+    }
+
+    /// `pt2` continues `pt1`, and `The End Part 2` continues `The Start Part 1`.
+    /// Next to a `pt1`, `The End Part 2` is an episode with that title.
+    fn same_style(&self, other: &Self) -> bool {
+        self.heading.is_empty() == other.heading.is_empty()
+    }
+
+    /// Nothing in the two names rules out that they are one release.
+    fn fits(&self, other: &Self) -> bool {
+        fn agree<T: PartialEq + Default>(a: &T, b: &T) -> bool {
+            a == b || *a == T::default() || *b == T::default()
+        }
+        self.same_style(other)
+            && agree(&self.group, &other.group)
+            && agree(&self.height, &other.height)
+            && agree(&self.source, &other.source)
+            && agree(&self.codec, &other.codec)
+    }
+
+    /// How alike two names are, the strongest evidence first.
+    fn likeness(&self, other: &Self) -> [bool; 6] {
+        [
+            self.group == other.group,
+            self.heading == other.heading,
+            self.height == other.height,
+            self.source == other.source,
+            self.codec == other.codec,
+            self.hdr == other.hdr,
+        ]
+    }
+
+    /// Learn from a part what the others didn't say.
+    fn merge(&mut self, other: &Self) {
+        fn fill<T: PartialEq + Default + Clone>(a: &mut T, b: &T) {
+            if *a == T::default() {
+                a.clone_from(b);
+            }
+        }
+        fill(&mut self.group, &other.group);
+        fill(&mut self.height, &other.height);
+        fill(&mut self.source, &other.source);
+        fill(&mut self.codec, &other.codec);
+    }
+}
+
 struct Member {
     index: usize,
     label: PartLabel,
+    release: Release,
+}
+
+/// One copy of an episode, as positions in its set. Starts with part 1.
+struct Copy {
+    parts: Vec<usize>,
+    release: Release,
+}
+
+/// Give each later part to at most one part 1, the most alike pairs first.
+/// Ties go to the better ranked file.
+fn match_copies(members: &[Member]) -> Vec<Copy> {
+    let mut copies: Vec<Copy> = members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.label.number == 1)
+        .map(|(i, m)| Copy {
+            parts: vec![i],
+            release: m.release.clone(),
+        })
+        .collect();
+    let mut pairs: Vec<_> = copies
+        .iter()
+        .enumerate()
+        .flat_map(|(at, copy)| {
+            members
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.label.number > 1 && copy.release.fits(&m.release))
+                .map(move |(i, m)| (Reverse(copy.release.likeness(&m.release)), at, i))
+        })
+        .collect();
+    pairs.sort_unstable();
+    let mut claimed = vec![false; members.len()];
+    for (_, at, i) in pairs {
+        let copy = &mut copies[at];
+        let number = members[i].label.number;
+        if claimed[i]
+            || copy.parts.iter().any(|&p| members[p].label.number == number)
+            // Another part may have settled the release since.
+            || !copy.release.fits(&members[i].release)
+        {
+            continue;
+        }
+        claimed[i] = true;
+        copy.parts.push(i);
+        copy.release.merge(&members[i].release);
+    }
+    for copy in &mut copies {
+        copy.parts.sort_by_key(|&i| members[i].label.number);
+    }
+    copies
+}
+
+/// The split episodes in a ranked list.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SplitEpisodes {
+    /// Every copy with at least two parts, the best ranked first.
+    pub copies: Vec<EpisodeParts>,
+    /// The ids of all files that continue an episode and can't start it. That
+    /// includes parts whose own beginning is missing.
+    pub continuations: Vec<String>,
 }
 
 /// Put the parts of every split episode in playback order within an already
@@ -345,12 +525,12 @@ struct Member {
 /// so an automatic pick can only ever start at part 1. Without a part 1 and
 /// another part of the same episode, nothing changes.
 ///
-/// `scope` names the folder or server a file is in. Files for which it is
+/// `scope` names the folder or library a file is in. Files for which it is
 /// `None` are never grouped.
 pub fn order_episode_parts(
     candidates: &mut Vec<StreamCandidate>,
     scope: impl Fn(&StreamCandidate) -> Option<String>,
-) -> Vec<EpisodeParts> {
+) -> SplitEpisodes {
     let mut sets: Vec<((String, String), Vec<Member>)> = Vec::new();
     for (index, c) in candidates.iter().enumerate() {
         let Some(scope) = scope(c) else { continue };
@@ -358,85 +538,70 @@ pub fn order_episode_parts(
             continue;
         };
         let key = (scope, label.base.clone());
-        let member = Member { index, label };
+        let member = Member {
+            index,
+            release: Release::of(c, &label),
+            label,
+        };
         match sets.iter_mut().find(|(k, _)| *k == key) {
             Some((_, members)) => members.push(member),
             None => sets.push((key, vec![member])),
         }
     }
-    sets.retain(|(_, members)| {
-        members.iter().any(|m| m.label.number == 1) && members.iter().any(|m| m.label.number > 1)
-    });
-    if sets.is_empty() {
-        return Vec::new();
-    }
 
-    let mut blocks: Vec<(usize, Vec<usize>)> = Vec::new();
+    // Rows that move together, by the rank they take. The second number puts
+    // what has to follow a row behind it.
+    let mut blocks: Vec<((usize, usize), Vec<usize>)> = Vec::new();
     let mut placed = vec![false; candidates.len()];
-    let mut copies = Vec::new();
-    for (_, mut members) in sets {
-        // Stable, so the copies of one part keep their rank.
-        members.sort_by_key(|m| m.label.number);
-        let total = members
-            .iter()
-            .map(|m| m.label.number.max(m.label.total.unwrap_or(0)))
-            .max()
-            .unwrap_or(1);
-        for m in &members {
-            let c = &mut candidates[m.index];
-            let line = format!("Part {} of {total}", m.label.number);
-            c.provenance = Some(match c.provenance.take() {
-                Some(rest) => format!("{line} · {rest}"),
-                None => line,
-            });
-        }
-        // A folder can hold the same episode in 1080p and in 4K. Every part 1
-        // starts a copy, and continues in its own resolution when it can.
-        let mut chains: Vec<Vec<&Member>> = Vec::new();
-        for first in members.iter().filter(|m| m.label.number == 1) {
-            let height = candidates[first.index].parsed.resolution;
-            let mut chain = vec![first];
-            for part in members.chunk_by(|a, b| a.label.number == b.label.number) {
-                if part[0].label.number > 1 {
-                    chain.extend(part.iter().min_by_key(|m| {
-                        let c = &candidates[m.index];
-                        (c.veto != 0, c.parsed.resolution != height, m.index)
-                    }));
-                }
+    let mut ranked = Vec::new();
+    let mut continuations = Vec::new();
+    for (_, members) in sets {
+        let mut starts = Vec::new();
+        let mut claimed = vec![false; members.len()];
+        for copy in match_copies(&members) {
+            let first = members[copy.parts[0]].index;
+            if copy.parts.len() == 1 {
+                starts.push((first, copy));
+                continue;
             }
-            chains.push(chain);
-        }
-        // Copies of a later part that no part 1 continues with.
-        let mut spare: Vec<usize> = members
-            .iter()
-            .map(|m| m.index)
-            .filter(|i| !chains.iter().flatten().any(|m| m.index == *i))
-            .collect();
-        for chain in chains {
-            let first = chain[0].index;
-            let mut block: Vec<usize> = chain.iter().map(|m| m.index).collect();
-            block.append(&mut spare);
-            block.retain(|&i| !std::mem::replace(&mut placed[i], true));
-            // If this screen can't play the start, the copy is no choice.
+            for &i in &copy.parts {
+                claimed[i] = true;
+                placed[members[i].index] = true;
+            }
+            let parts: Vec<&Member> = copy.parts.iter().map(|&i| &members[i]).collect();
+            let total = parts
+                .iter()
+                .map(|m| m.label.number.max(m.label.total.unwrap_or(0)))
+                .max()
+                .unwrap_or(1);
             let mut anchor = first;
+            // If this screen can't play the start, the copy is no choice.
             if candidates[first].score > 0 {
-                let playable = block.iter().filter(|&&i| candidates[i].score > 0);
-                anchor = playable.clone().min().copied().unwrap_or(first);
-                let best = playable.map(|&i| candidates[i].score).max();
+                let playable = || {
+                    parts
+                        .iter()
+                        .map(|m| m.index)
+                        .filter(|&i| candidates[i].score > 0)
+                };
+                anchor = playable().min().unwrap_or(first);
                 // One copy has one score, or a client that sorts by it would
                 // put the largest part first again.
-                for &i in &block {
-                    if candidates[i].score > 0 {
-                        candidates[i].score = best.unwrap_or(candidates[i].score);
-                    }
+                let best = playable().map(|i| candidates[i].score).max();
+                for i in playable().collect::<Vec<_>>() {
+                    candidates[i].score = best.unwrap_or(candidates[i].score);
                 }
             }
-            blocks.push((anchor, block));
-            copies.push((
+            for m in &parts {
+                let line = format!("Part {} of {total}", m.label.number);
+                describe(&mut candidates[m.index], line);
+            }
+            continuations.extend(parts[1..].iter().map(|m| candidates[m.index].id.clone()));
+            blocks.push(((anchor, 0), parts.iter().map(|m| m.index).collect()));
+            ranked.push((
                 anchor,
                 EpisodeParts {
                     total,
-                    parts: chain
+                    parts: parts
                         .iter()
                         .map(|m| EpisodePart {
                             candidate_id: candidates[m.index].id.clone(),
@@ -446,15 +611,44 @@ pub fn order_episode_parts(
                         .collect(),
                 },
             ));
+            starts.push((anchor, copy));
         }
+        // A later part that no copy continues with still isn't the beginning.
+        // It stays out of every copy and behind the best part 1.
+        for (i, m) in members.iter().enumerate() {
+            if m.label.number == 1 || claimed[i] {
+                continue;
+            }
+            let Some((anchor, first)) = starts
+                .iter()
+                .filter(|(_, copy)| copy.release.same_style(&m.release))
+                .map(|(anchor, copy)| (*anchor, members[copy.parts[0]].index))
+                .min()
+            else {
+                continue;
+            };
+            continuations.push(candidates[m.index].id.clone());
+            describe(&mut candidates[m.index], format!("Part {}", m.label.number));
+            if m.index < anchor {
+                placed[m.index] = true;
+                blocks.push(((anchor, m.index + 1), vec![m.index]));
+                if candidates[first].score > 0 {
+                    candidates[m.index].score =
+                        candidates[m.index].score.min(candidates[first].score);
+                }
+            }
+        }
+    }
+    if continuations.is_empty() {
+        return SplitEpisodes::default();
     }
 
     blocks.extend(
         (0..candidates.len())
             .filter(|&i| !placed[i])
-            .map(|i| (i, vec![i])),
+            .map(|i| ((i, 0), vec![i])),
     );
-    blocks.sort_by_key(|(anchor, _)| *anchor);
+    blocks.sort_by_key(|(at, _)| *at);
     let mut rows: Vec<_> = candidates.drain(..).map(Some).collect();
     candidates.extend(
         blocks
@@ -462,6 +656,18 @@ pub fn order_episode_parts(
             .flat_map(|(_, block)| block)
             .filter_map(|i| rows[i].take()),
     );
-    copies.sort_by_key(|(anchor, _)| *anchor);
-    copies.into_iter().map(|(_, parts)| parts).collect()
+    ranked.sort_by_key(|(anchor, _)| *anchor);
+    SplitEpisodes {
+        copies: ranked.into_iter().map(|(_, copy)| copy).collect(),
+        continuations,
+    }
+}
+
+/// Say which part a row is in front of its line of hardware truth.
+fn describe(c: &mut StreamCandidate, mut line: String) {
+    if let Some(rest) = &c.provenance {
+        line.push_str(" · ");
+        line.push_str(rest);
+    }
+    c.provenance = Some(line);
 }

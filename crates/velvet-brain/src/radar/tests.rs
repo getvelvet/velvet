@@ -824,6 +824,7 @@ fn use_a_fresh_matching_file_for_next_and_preserve_pins_manual_order_and_vetoes(
         season_plan: None,
         auto_play: Some(first.clone()),
         episode_parts: Vec::new(),
+        continuations: Vec::new(),
         auto_fallback_indices: None,
         candidates: vec![first.clone(), next.clone()],
         original_language: None,

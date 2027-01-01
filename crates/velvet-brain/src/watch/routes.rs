@@ -1057,12 +1057,12 @@ pub(crate) fn automatic_shortlist(
                 .collect::<Vec<_>>();
             return browser_shortlist(&reordered, screen, ffmpeg);
         }
-        if !resolved.episode_parts.is_empty() {
+        if !resolved.continuations.is_empty() {
             // Without a pick the browser may still try an over-cap file.
             let starts: Vec<_> = resolved
                 .candidates
                 .iter()
-                .filter(|c| crate::parts::can_start(resolved, c))
+                .filter(|c| !resolved.continuations.contains(&c.id))
                 .cloned()
                 .collect();
             return browser_shortlist(&starts, screen, ffmpeg);
@@ -3775,6 +3775,7 @@ mod tests {
             preferred_subtitle_lang: None,
             auto_play: Some(candidate("chosen")),
             episode_parts: Vec::new(),
+            continuations: Vec::new(),
             auto_fallback_indices: Some(vec![]),
             candidates: vec![
                 candidate("other"),

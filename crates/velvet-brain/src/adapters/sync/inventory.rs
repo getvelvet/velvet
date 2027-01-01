@@ -39,6 +39,11 @@ impl Snapshot {
 pub(super) struct Publication<'a> {
     state: &'a BrainState,
     id: &'a str,
+    trigger: Trigger,
+    /// The catalog is being offered from a sync of this very server.
+    available: bool,
+    server_id: Option<String>,
+    published: Option<Arc<CatalogIdentity>>,
     pub(super) runtime: Arc<AdapterRuntime>,
     generation: u64,
     previous: Arc<Snapshot>,
@@ -47,7 +52,11 @@ pub(super) struct Publication<'a> {
 }
 
 impl<'a> Publication<'a> {
-    pub(super) async fn begin(state: &'a BrainState, id: &'a str) -> Result<Self, AdapterError> {
+    pub(super) async fn begin(
+        state: &'a BrainState,
+        id: &'a str,
+        trigger: Trigger,
+    ) -> Result<Self, AdapterError> {
         let runtime = state
             .adapters
             .enabled_runtime(id)
@@ -55,12 +64,14 @@ impl<'a> Publication<'a> {
                 "adapter is not configured or is disabled",
             ))?;
         let generation = runtime.generation.load(Ordering::Acquire);
-        let available = state
+        let published = runtime.retry().published.clone();
+        let scope = state
             .db
             .adapter_scope(id)
             .await
             .map_err(|_| AdapterError::InvalidResponse)?
-            .is_some_and(|s| s.status == "ok" && s.scope_key == runtime.scope_key);
+            .filter(|s| s.status == "ok" && s.scope_key == runtime.scope_key);
+        let available = scope.is_some();
         let previous = if available {
             runtime
                 .inventory
@@ -96,6 +107,10 @@ impl<'a> Publication<'a> {
         Ok(Self {
             state,
             id,
+            trigger,
+            available,
+            server_id: scope.and_then(|s| s.server_id),
+            published,
             runtime,
             generation,
             previous,
@@ -110,7 +125,12 @@ impl<'a> Publication<'a> {
     ) -> Result<AdapterProbeResult, AdapterError> {
         let probe = self
             .runtime
-            .probe_current(&self.state.adapters.http, device_id, self.generation)
+            .probe_current(
+                &self.state.adapters.http,
+                device_id,
+                self.generation,
+                self.trigger,
+            )
             .await?;
         self.catalog = CatalogIdentity::from_probe(self.runtime.secret.kind, &probe);
         Ok(probe)
@@ -136,7 +156,44 @@ impl<'a> Publication<'a> {
         }
     }
 
-    pub(super) async fn failure(self, status: &str, message: &str, error: &AdapterError) {
+    /// Nothing seen in this sync says the catalog belongs to another server
+    /// or account than the one it was indexed from.
+    fn same_catalog(&self) -> bool {
+        if let Some(before) = &self.published {
+            return self
+                .runtime
+                .retry()
+                .published
+                .as_ref()
+                .is_some_and(|now| Arc::ptr_eq(now, before))
+                && self.catalog.as_ref().is_none_or(|c| c == before.as_ref());
+        }
+        // Since a restart only the database knows the server.
+        match (&self.catalog, &self.server_id) {
+            (Some(CatalogIdentity::Server { id, .. }), Some(before)) => id == before,
+            _ => true,
+        }
+    }
+
+    /// `transient`: the crawl may well succeed the next time.
+    pub(super) async fn failure(
+        self,
+        status: &str,
+        message: &str,
+        error: &AdapterError,
+        transient: bool,
+    ) {
+        // Nobody asked for a background sync, so a dropped packet during one
+        // must not take a working library away. Health and the receipt show
+        // the failure, and the scheduler tries again.
+        if self.trigger == Trigger::Background
+            && transient
+            && self.available
+            && self.live()
+            && self.same_catalog()
+        {
+            return;
+        }
         // An identity, configuration or reachability failure revokes a prior
         // opportunity to retry. Later failed scans cannot bring it back.
         let identity = self.catalog.as_ref().filter(|_| {
@@ -199,6 +256,12 @@ impl<'a> Publication<'a> {
         } else {
             Arc::clone(&self.previous)
         };
+        *self
+            .runtime
+            .synced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((self.generation, tokio::time::Instant::now()));
         *self.runtime.retry() = ManualRetry {
             published: self
                 .catalog

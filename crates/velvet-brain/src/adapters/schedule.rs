@@ -6,17 +6,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
-use velvet_proto::{AdapterSyncReceipt, AdapterSyncState};
 
-use super::{AdapterError, sync};
+use super::AdapterError;
+use super::sync::{self, SyncPhaseTimes, Trigger};
 use crate::BrainState;
 
 /// Leave a cold boot to the TV that is waiting for it.
 const STARTUP_GRACE: Duration = Duration::from_secs(60);
 /// How soon a new, changed or overdue adapter is noticed. Only reads memory.
 const TICK: Duration = Duration::from_secs(30);
-/// A failed sync takes the server's titles out of the library until the next
-/// good one, so the first retry after a restart or a dropped packet is early.
+/// A server that restarted or dropped a packet is back soon. Until the next
+/// good sync its library is old, or even missing if it never had one.
 const FIRST_RETRY: Duration = Duration::from_secs(60);
 /// The slowest retry for a failure that only a person is likely to fix.
 const SLOWEST_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -27,20 +27,13 @@ struct Entry {
     generation: u64,
     due: Instant,
     failures: u32,
-    /// The last successful sync taken into account, by its finish time.
-    synced: Option<String>,
+    /// The last successful sync taken into account, whoever asked for it.
+    synced: Option<Instant>,
 }
 
 struct Schedule {
     interval: Duration,
     entries: HashMap<String, Entry>,
-}
-
-/// The finish time of a successful sync, whoever asked for it.
-fn finished(receipt: Option<AdapterSyncReceipt>) -> Option<String> {
-    receipt
-        .filter(|r| r.state == AdapterSyncState::Ok)?
-        .finished_at
 }
 
 impl Schedule {
@@ -63,25 +56,14 @@ impl Schedule {
         self.entries
             .retain(|id, entry| enabled.get(id) == Some(&entry.generation));
         for (id, generation) in enabled {
-            let synced = finished(adapters.sync_receipt(&id));
+            let synced = adapters.synced_at(&id, generation);
             let known = self.entries.get(&id);
-            // Somebody just synced it by hand. Count from there.
-            if synced.is_some() && known.is_some_and(|e| e.synced != synced) {
+            if known.is_none() || (synced.is_some() && known.is_some_and(|e| e.synced != synced)) {
                 self.entries.insert(
                     id,
                     Entry {
                         generation,
-                        due: now + self.interval,
-                        failures: 0,
-                        synced,
-                    },
-                );
-            } else if known.is_none() {
-                self.entries.insert(
-                    id,
-                    Entry {
-                        generation,
-                        due: now,
+                        due: synced.map_or(now, |at| at + self.interval),
                         failures: 0,
                         synced,
                     },
@@ -96,14 +78,6 @@ impl Schedule {
             .collect();
         due.sort();
         due.into_iter().map(|(_, id)| id).collect()
-    }
-
-    fn succeeded(&mut self, id: &str, receipt: AdapterSyncReceipt, now: Instant) {
-        if let Some(entry) = self.entries.get_mut(id) {
-            entry.due = now + self.interval;
-            entry.failures = 0;
-            entry.synced = finished(Some(receipt));
-        }
     }
 
     /// Double the wait with every failure. A server that is away returns by
@@ -144,23 +118,28 @@ impl Schedule {
     /// Sync what is due, one server at a time.
     async fn run(&mut self, state: &BrainState) {
         for id in self.due(state, Instant::now()) {
-            match sync::try_sync_adapter(state, &id).await {
-                // A manual sync is at it. Its receipt sets the next turn, and
-                // if it fails the next tick tries again.
-                None => tracing::debug!(adapter = %id, "adapter is already syncing"),
-                Some(Ok(receipt)) => {
+            let lock = state.adapters.sync_lock(&id);
+            let Ok(_guard) = lock.try_lock() else {
+                // A manual sync is at it. If it fails, the next tick tries.
+                tracing::debug!(adapter = %id, "adapter is already syncing");
+                continue;
+            };
+            // The servers before this one can take minutes. In the meantime
+            // it may have been synced by hand, changed or turned off.
+            if !self.due(state, Instant::now()).contains(&id) {
+                continue;
+            }
+            let mut times = SyncPhaseTimes::default();
+            match sync::sync_locked(state, &id, Trigger::Background, &mut times).await {
+                Ok(receipt) => {
                     tracing::debug!(adapter = %id, scanned = receipt.scanned, "adapter synced");
-                    self.succeeded(&id, receipt, Instant::now());
                 }
-                Some(Err(error)) => {
-                    let error_text = error.to_string();
-                    match self.failed(&id, &error, Instant::now()) {
-                        1 => {
-                            tracing::warn!(adapter = %id, error = %error_text, "adapter sync failed; retrying in the background")
-                        }
-                        failures => {
-                            tracing::debug!(adapter = %id, error = %error_text, failures, "adapter sync failed again")
-                        }
+                Err(error) => {
+                    let failures = self.failed(&id, &error, Instant::now());
+                    if failures == 1 {
+                        tracing::warn!(adapter = %id, %error, "background adapter sync failed; retrying");
+                    } else {
+                        tracing::debug!(adapter = %id, %error, failures, "background adapter sync failed again");
                     }
                 }
             }
@@ -198,12 +177,11 @@ mod tests {
     use axum::http::StatusCode;
     use tokio::sync::Semaphore;
     use velvet_plugins::AdapterSecret;
-    use velvet_proto::AdapterKind;
+    use velvet_proto::{AdapterKind, AdapterSyncState};
 
     use super::*;
     use crate::season::radar::tests::brain;
 
-    const MINUTE: Duration = Duration::from_secs(60);
     const INTERVAL: Duration = Duration::from_secs(15 * 60);
 
     /// An empty Jellyfin library on loopback that counts its crawls.
@@ -291,19 +269,6 @@ mod tests {
         );
     }
 
-    fn ok(finished_at: &str) -> AdapterSyncReceipt {
-        AdapterSyncReceipt {
-            id: "den".into(),
-            state: AdapterSyncState::Ok,
-            scanned: 0,
-            matched: 0,
-            unmatched: 0,
-            started_at: String::new(),
-            finished_at: Some(finished_at.into()),
-            error: None,
-        }
-    }
-
     #[tokio::test]
     async fn only_enabled_adapters_are_synced() {
         let (_dir, state) = brain().await;
@@ -334,7 +299,11 @@ mod tests {
         assert_eq!(scope.status, "ok");
 
         let now = Instant::now();
-        assert!(schedule.due(&state, now + INTERVAL - MINUTE).is_empty());
+        assert!(
+            schedule
+                .due(&state, now + INTERVAL - Duration::from_secs(60))
+                .is_empty()
+        );
         assert_eq!(schedule.due(&state, now + INTERVAL), ["den"]);
         // Turned off in the meantime.
         configure(&state, &[]);
@@ -421,38 +390,88 @@ mod tests {
     #[tokio::test]
     async fn a_fix_ends_the_backoff() {
         let (_dir, state) = brain().await;
-        let secret = AdapterSecret {
-            kind: AdapterKind::Jellyfin,
-            url: "https://fixture.invalid".into(),
-            enabled: true,
-            ..Default::default()
-        };
-        configure(&state, &[("den", secret.clone())]);
+        let server = Server::start().await;
+        configure(&state, &[("den", server.secret())]);
         let mut schedule = Schedule::new(INTERVAL);
-        let now = Instant::now();
         let fail = |schedule: &mut Schedule| {
             for _ in 0..8 {
-                schedule.failed("den", &AdapterError::Unauthorized, now);
+                schedule.failed("den", &AdapterError::Unauthorized, Instant::now());
             }
         };
-        assert_eq!(schedule.due(&state, now), ["den"]);
+        let later = || Instant::now() + INTERVAL;
+        assert_eq!(schedule.due(&state, Instant::now()), ["den"]);
         fail(&mut schedule);
-        assert!(schedule.due(&state, now + INTERVAL).is_empty());
+        assert!(schedule.due(&state, later()).is_empty());
 
         // A manual sync works again.
-        state.adapters.set_sync_receipt(ok("first"));
-        assert!(schedule.due(&state, now).is_empty());
-        assert_eq!(schedule.due(&state, now + INTERVAL), ["den"]);
+        sync::sync_adapter(&state, "den").await.unwrap();
+        assert!(schedule.due(&state, Instant::now()).is_empty());
+        assert_eq!(schedule.due(&state, later()), ["den"]);
 
-        // The same receipt is old news for a later failure, but a new token isn't.
+        // That sync is old news for a later failure, and for a new token.
         fail(&mut schedule);
-        assert!(schedule.due(&state, now + INTERVAL).is_empty());
+        assert!(schedule.due(&state, later()).is_empty());
         let rotated = AdapterSecret {
             token: Some("new".into()),
-            ..secret
+            ..server.secret()
         };
         configure(&state, &[("den", rotated)]);
-        assert_eq!(schedule.due(&state, now), ["den"]);
+        assert_eq!(schedule.due(&state, Instant::now()), ["den"]);
+    }
+
+    #[tokio::test]
+    async fn a_sync_during_the_startup_grace_counts() {
+        let (_dir, state) = brain().await;
+        let server = Server::start().await;
+        configure(&state, &[("den", server.secret())]);
+        sync::sync_adapter(&state, "den").await.unwrap();
+        let mut schedule = Schedule::new(INTERVAL);
+        schedule.run(&state).await;
+        assert_eq!(server.crawls(), 1);
+        assert_eq!(schedule.due(&state, Instant::now() + INTERVAL), ["den"]);
+    }
+
+    /// Everything is due when the round starts, and the first server is slow.
+    #[tokio::test]
+    async fn each_server_is_checked_again_when_its_turn_comes() {
+        let (_dir, state) = brain().await;
+        let slow = Server::start().await;
+        let (synced, disabled, due) = (
+            Server::start().await,
+            Server::start().await,
+            Server::start().await,
+        );
+        let adapters = |enabled| {
+            [
+                ("a-slow", slow.secret()),
+                ("b-synced", synced.secret()),
+                (
+                    "c-disabled",
+                    AdapterSecret {
+                        enabled,
+                        ..disabled.secret()
+                    },
+                ),
+                ("d-due", due.secret()),
+            ]
+        };
+        configure(&state, &adapters(true));
+        slow.gate.forget_permits(1000);
+        let round = tokio::spawn({
+            let state = state.clone();
+            async move { Schedule::new(INTERVAL).run(&state).await }
+        });
+        while slow.crawls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        sync::sync_adapter(&state, "b-synced").await.unwrap();
+        configure(&state, &adapters(false));
+        slow.gate.add_permits(1000);
+        round.await.unwrap();
+        assert_eq!(slow.crawls(), 1);
+        assert_eq!(synced.crawls(), 1, "only the manual sync");
+        assert_eq!(disabled.crawls(), 0);
+        assert_eq!(due.crawls(), 1);
     }
 
     #[tokio::test]
