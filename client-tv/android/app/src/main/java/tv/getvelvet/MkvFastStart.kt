@@ -24,6 +24,7 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.SeekPoint
 import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.avi.AviExtractor
 import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.SubtitleParser
 import java.io.ByteArrayInputStream
@@ -804,7 +805,7 @@ internal class BoundedDtsMatroskaExtractor(
             return format.buildUpon().setFrameRate(1_000_000_000f / durationNs).build()
         }
 
-        /** Media3's default extractors, with the Matroska one bounded. */
+        /** Keep Media3's hint ordering and configured delegates for both container fixes. */
         fun createDefaultExtractors(
             subtitleParserFactory: SubtitleParser.Factory,
             allowDolbyVision: () -> Boolean = { true },
@@ -814,10 +815,11 @@ internal class BoundedDtsMatroskaExtractor(
             val factory = DefaultExtractorsFactory().setSubtitleParserFactory(subtitleParserFactory)
             val extractors = if (uri == null) factory.createExtractors() else factory.createExtractors(uri, responseHeaders)
             return extractors.map {
-                if (it is MatroskaExtractor) {
-                    BoundedDtsMatroskaExtractor(subtitleParserFactory, allowDolbyVision = allowDolbyVision)
-                } else {
-                    it
+                when (it) {
+                    is MatroskaExtractor ->
+                        BoundedDtsMatroskaExtractor(subtitleParserFactory, allowDolbyVision = allowDolbyVision)
+                    is AviExtractor -> VelvetAviExtractor(it)
+                    else -> it
                 }
             }.toTypedArray()
         }

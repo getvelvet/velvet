@@ -24,6 +24,7 @@ import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import androidx.media3.extractor.FlacStreamMetadata
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
@@ -585,6 +586,31 @@ internal class PcmPreferringAudioSink(
 }
 
 /**
+ * Media3 1.9.5 passes A_FLAC CodecPrivate through without a maximum input size (androidx/media#3586).
+ * Shield otherwise allocates only 32 KiB. Require the marker and a complete first STREAMINFO block.
+ */
+internal fun withFlacInputSize(format: Format): Format {
+    if (format.sampleMimeType != MimeTypes.AUDIO_FLAC || format.maxInputSize != Format.NO_VALUE) return format
+    val header = format.initializationData.firstOrNull() ?: return format
+    if (header.size < 8 + 34) return format
+    val prefix = ByteBuffer.wrap(header)
+    // Ignore the last-metadata-block flag. STREAMINFO has type 0 and length 34.
+    if (prefix.int != 0x664C6143 || (prefix.int and Int.MAX_VALUE) != 34) return format
+    val info = FlacStreamMetadata(header, 8)
+    if (info.minBlockSizeSamples < 16 || info.maxBlockSizeSamples < info.minBlockSizeSamples ||
+        info.sampleRate == 0 || info.bitsPerSample < 4
+    ) return format
+    // Encoders writing to a pipe can't backfill the maximum. Allow a verbatim block plus framing.
+    val size = if (info.maxFrameSize == 0) {
+        val decoded = info.maxDecodedFrameSize
+        if (decoded !in 1..(Int.MAX_VALUE - 64)) return format
+        decoded + 64
+    } else info.maxFrameSize
+    if (size < info.minFrameSize) return format
+    return format.buildUpon().setMaxInputSize(size).build()
+}
+
+/**
  * Stock audio renderer that renders every track as [PcmPreferringAudioSink.playableFormat], both when
  * reporting support to the track selector and when choosing passthrough or a decoder for playback.
  */
@@ -634,7 +660,7 @@ internal class VelvetAudioRenderer(
     }
 
     override fun onInputFormatChanged(formatHolder: FormatHolder): DecoderReuseEvaluation? {
-        trackFormat = formatHolder.format
+        trackFormat = formatHolder.format?.let(::withFlacInputSize)
         renderedFormat = trackFormat?.let(sink::playableFormat)
         formatHolder.format = renderedFormat
         return super.onInputFormatChanged(formatHolder)

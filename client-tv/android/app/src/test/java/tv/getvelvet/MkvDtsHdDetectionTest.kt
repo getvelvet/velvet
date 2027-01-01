@@ -90,16 +90,18 @@ class MkvDtsHdDetectionTest {
     val codecs: ShadowMediaCodecConfig = ShadowMediaCodecConfig.withNoDefaultSupportedCodecs()
 
     /** Makes a 5.1 core DTS decoder, and no DTS-HD one, available to Media3. */
-    private fun addCoreDtsDecoder() {
+    private fun addCoreDtsDecoder() = addDecoder(CORE_DTS_DECODER, MimeTypes.AUDIO_DTS, 20_000)
+
+    private fun addDecoder(name: String, mime: String, capacity: Int) {
         ShadowMediaCodecList.addCodec(
             MediaCodecInfoBuilder.newBuilder()
-                .setName(CORE_DTS_DECODER)
+                .setName(name)
                 .setCapabilities(
                     MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
                         .setMediaFormat(
                             // Keys as in media_codecs.xml, since the platform has no DTS defaults.
                             MediaFormat().apply {
-                                setString(MediaFormat.KEY_MIME, MimeTypes.AUDIO_DTS)
+                                setString(MediaFormat.KEY_MIME, mime)
                                 setString("max-channel-count", "6")
                                 setString("sample-rate-ranges", "48000")
                             },
@@ -109,8 +111,8 @@ class MkvDtsHdDetectionTest {
                 .build(),
         )
         ShadowMediaCodec.addDecoder(
-            CORE_DTS_DECODER,
-            ShadowMediaCodec.CodecConfig(20_000, 20_000) { input, output -> output.put(input) },
+            name,
+            ShadowMediaCodec.CodecConfig(capacity, capacity) { input, output -> output.put(input) },
         )
         MediaCodecUtil.clearDecoderInfoCache()
     }
@@ -311,6 +313,7 @@ class MkvDtsHdDetectionTest {
         val channels: Int = 0,
         val language: String = "eng",
         val defaultDurationNs: Long? = null,
+        val codecPrivate: ByteArray? = null,
     ) {
         val isAudio get() = channels > 0
     }
@@ -342,6 +345,7 @@ class MkvDtsHdDetectionTest {
                 elem(byteArrayOf(0x83.toByte()), uintBytes(if (track.isAudio) 2L else 1L)) + // TrackType
                 elem(byteArrayOf(0x86.toByte()), track.codecId.toByteArray(StandardCharsets.US_ASCII)) + // CodecID
                 elem(byteArrayOf(0x22, 0xB5.toByte(), 0x9C.toByte()), track.language.toByteArray(StandardCharsets.US_ASCII)) +
+                (track.codecPrivate?.let { elem(byteArrayOf(0x63, 0xA2.toByte()), it) } ?: byteArrayOf()) +
                 settings + (track.defaultDurationNs?.let {
                     elem(byteArrayOf(0x23, 0xE3.toByte(), 0x83.toByte()), uintBytes(it))
                 } ?: byteArrayOf()),
@@ -889,6 +893,7 @@ class MkvDtsHdDetectionTest {
         caps: AudioCapabilities,
         leveling: Boolean = false,
         hasPcmDecoder: (Format) -> Boolean = { false },
+        expectedTrackMime: String = MimeTypes.AUDIO_DTS_HD,
     ): RenderedAudio {
         val context = RuntimeEnvironment.getApplication()
         val recording = RecordingSink(caps)
@@ -922,11 +927,64 @@ class MkvDtsHdDetectionTest {
                 consumed != null && recording.configured != null && !player.currentTracks.isEmpty
             }
             val group = player.currentTracks.groups.single()
-            // The track itself stays DTS-HD for the track list, whatever it renders as.
-            assertEquals(MimeTypes.AUDIO_DTS_HD, group.getTrackFormat(0).sampleMimeType)
+            // The track list keeps its original format, whatever it renders as.
+            assertEquals(expectedTrackMime, group.getTrackFormat(0).sampleMimeType)
             return RenderedAudio(group.getTrackSupport(0), consumed!!, recording.configured!!, decoder)
         } finally {
             player.release()
+        }
+    }
+
+    private fun flacHeader(maxFrame: Int) = ByteBuffer.allocate(42).apply {
+        put("fLaC".toByteArray())
+        putInt(Int.MIN_VALUE or 34) // last metadata block, STREAMINFO
+        putShort(4096)
+        putShort(4096)
+        put(byteArrayOf(0, 0, 0)) // unknown minimum frame size
+        put((maxFrame ushr 16).toByte())
+        putShort(maxFrame.toShort())
+        putLong((48_000L shl 44) or (5L shl 41) or (23L shl 36) or 4096L) // 48 kHz, 5.1, 24-bit
+    }.array()
+
+    @Test
+    fun shieldFlacRendererReceivesTheMaximumFrameSizeFromMkvCodecPrivate() {
+        addDecoder("OMX.test.flac.decoder", MimeTypes.AUDIO_FLAC, 56_000)
+        val mkv = buildMkv(
+            listOf(TestTrack(1, "A_FLAC", channels = 6, codecPrivate = flacHeader(56_000))),
+            listOf(TestCluster(0, TestBlock(1, ByteArray(37_229)))),
+        )
+        val rendered = renderAudio(mkv, pcmCaps, expectedTrackMime = MimeTypes.AUDIO_FLAC)
+        assertEquals(56_000, rendered.consumed.maxInputSize)
+        assertEquals("OMX.test.flac.decoder", rendered.decoder)
+    }
+
+    @Test
+    fun streamedFlacWithUnknownFrameSizeAllowsAVerbatim51BlockAndOverhead() {
+        val flac = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_FLAC)
+            .setInitializationData(listOf(flacHeader(0))).build()
+        assertEquals(4096 * 6 * 3 + 64, withFlacInputSize(flac).maxInputSize)
+    }
+
+    @Test
+    fun flacSizeRequiresCompleteStreamInfoAndNeverOverridesAnExplicitSize() {
+        val header = flacHeader(56_000)
+        val flac = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_FLAC)
+            .setInitializationData(listOf(header)).build()
+        assertEquals(56_000, withFlacInputSize(flac).maxInputSize)
+        for (format in listOf(
+            flac.buildUpon().setMaxInputSize(16_384).build(),
+            flac.buildUpon().setSampleMimeType(MimeTypes.AUDIO_AAC).build(),
+            flac.buildUpon().setInitializationData(emptyList()).build(),
+        )) assertSame(format, withFlacInputSize(format))
+        for (bad in listOf(
+            header.copyOf(41), header.copyOfRange(8, 42), flacHeader(0).apply { fill(0, 8, 12) },
+            header.clone().apply { this[0] = 0 },
+            header.clone().apply { this[4] = 1 },
+            header.clone().apply { this[7] = 33 },
+            header.clone().apply { fill(0, 8, 12) },
+        )) {
+            val format = flac.buildUpon().setInitializationData(listOf(bad)).build()
+            assertSame(format, withFlacInputSize(format))
         }
     }
 
