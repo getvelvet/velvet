@@ -12,12 +12,12 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
-use std::fs::{Metadata, OpenOptions};
+use std::ffi::OsStr;
+use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use chrono::{DateTime, Days, Months, NaiveDate, Utc};
 use velvet_proto::MediaKind;
@@ -25,6 +25,7 @@ use velvet_proto::MediaKind;
 use super::{BrowseEntry, LibrarySort, sort_entries};
 use crate::BrainState;
 use crate::adapters::xml::{XmlNode, parse_xml};
+use crate::local::fs_safe::{self, EntryKind, Stat};
 
 const FOLDER: &str = "playlists";
 const MAX_BYTES: u64 = 64 * 1024;
@@ -51,31 +52,58 @@ struct Cache {
 }
 
 struct Cached {
-    /// `None` after a failed read, which is tried again every time.
-    stamp: Option<Stamp>,
-    /// `None` for a file that is skipped.
-    playlist: Option<Arc<Playlist>>,
+    /// The file this was read from. `None` when it has to be read again anyway.
+    stamp: Option<Stat>,
+    found: Result<Arc<Playlist>, Skipped>,
 }
 
-/// Changes whenever the file does.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    bytes: u64,
-    modified: Option<SystemTime>,
-    /// Inode and change time, which a copied modification time can't hide.
-    #[cfg(unix)]
-    unix: (u64, i64, i64),
+/// Why a file is no shelf. This is all the log says about one: what is in a file,
+/// and what it is called, is the household's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Skipped {
+    Unreadable,
+    NotAFile,
+    TooLarge,
+    Xml,
+    Root,
+    Type,
+    Element,
+    Repeated,
+    StrayText,
+    Match,
+    Limit,
+    Order,
+    Direction,
+    Field,
+    Operator,
+    NoValue,
+    Number,
+    Date,
+    Period,
 }
 
-impl Stamp {
-    fn of(meta: &Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            bytes: meta.len(),
-            modified: meta.modified().ok(),
-            #[cfg(unix)]
-            unix: (meta.ino(), meta.ctime(), meta.ctime_nsec()),
+impl Skipped {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable",
+            Self::NotAFile => "not-a-regular-file",
+            Self::TooLarge => "larger-than-64-kib",
+            Self::Xml => "invalid-xml",
+            Self::Root => "not-a-smartplaylist",
+            Self::Type => "unsupported-type",
+            Self::Element => "unsupported-element",
+            Self::Repeated => "repeated-element",
+            Self::StrayText => "text-outside-a-value",
+            Self::Match => "unsupported-match",
+            Self::Limit => "invalid-limit",
+            Self::Order => "unsupported-order",
+            Self::Direction => "unsupported-direction",
+            Self::Field => "unsupported-field",
+            Self::Operator => "unsupported-operator",
+            Self::NoValue => "missing-value",
+            Self::Number => "invalid-number",
+            Self::Date => "invalid-date",
+            Self::Period => "invalid-period",
         }
     }
 }
@@ -86,21 +114,22 @@ impl BrainState {
         let Some(config) = self.config.config_path.as_deref() else {
             return Vec::new();
         };
-        let dir = crate::config::parent_dir(config).join(FOLDER);
+        let config_dir = crate::config::parent_dir(config).to_owned();
         let playlists = self.playlists.clone();
-        tokio::task::spawn_blocking(move || playlists.read(&dir))
+        tokio::task::spawn_blocking(move || playlists.read(&config_dir))
             .await
             .unwrap_or_default()
     }
 }
 
 impl Playlists {
-    fn read(&self, dir: &Path) -> Vec<Shelf> {
+    fn read(&self, config_dir: &Path) -> Vec<Shelf> {
         let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut names, mut problem) = match list(dir) {
-            Ok(names) => (names, None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
-            Err(_) => (Vec::new(), Some("the playlists folder can't be read")),
+        let listed = open_folder(config_dir).and_then(|dir| Ok((list(&dir)?, dir)));
+        let (mut names, dir, mut problem) = match listed {
+            Ok((names, dir)) => (names, Some(dir), None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), None, None),
+            Err(_) => (Vec::new(), None, Some("the playlists folder can't be read")),
         };
         if names.len() > MAX_FILES {
             names.truncate(MAX_FILES);
@@ -111,11 +140,16 @@ impl Playlists {
         }
         cache.problem = problem;
         cache.files.retain(|name, _| names.contains(name));
+        let Some(dir) = dir else {
+            return Vec::new();
+        };
+        // Elsewhere an edit can leave every time and number of a file as it was.
+        let stamped = fs_safe::dir_cache_reliable(&dir) && fs_safe::stable_inodes(&dir);
         ids(&names)
             .into_iter()
             .zip(&names)
             .filter_map(|(id, name)| {
-                let playlist = cache.playlist(dir, name)?;
+                let playlist = cache.playlist(&dir, name, stamped)?;
                 Some(Shelf { id, playlist })
             })
             .collect()
@@ -123,53 +157,54 @@ impl Playlists {
 }
 
 impl Cache {
-    fn playlist(&mut self, dir: &Path, name: &str) -> Option<Arc<Playlist>> {
-        let path = dir.join(name);
-        // Never of what a link points to.
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        let stamp = Stamp::of(&meta);
+    fn playlist(&mut self, dir: &File, name: &str, stamped: bool) -> Option<Arc<Playlist>> {
+        let pin = match fs_safe::inspect(dir, OsStr::new(name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            pin => pin,
+        };
+        let now = pin.as_ref().ok().and_then(|pin| fs_safe::stat(pin).ok());
         let before = self.files.get(name);
-        if let Some(known) = before.filter(|known| known.stamp == Some(stamp)) {
-            return known.playlist.clone();
+        if let Some(known) = before.filter(|known| stamped && now.is_some() && known.stamp == now) {
+            return known.found.clone().ok();
         }
-        let failed_before = before.is_some_and(|known| known.stamp.is_none());
-        let (stamp, found) = if !meta.is_file() {
-            (Some(stamp), Err("it isn't a regular file".to_owned()))
-        } else if meta.len() > MAX_BYTES {
-            (Some(stamp), Err("it is larger than 64 KiB".to_owned()))
-        } else {
-            match read_file(&path) {
-                Ok(bytes) => (Some(stamp), Playlist::parse(&bytes, stem(name))),
-                Err(_) => (None, Err("it can't be read".to_owned())),
+        let (stamp, found) = match pin {
+            Ok(pin) => read_file(&pin),
+            // macOS doesn't open a link or a pipe at all.
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                (None, Err(Skipped::NotAFile))
             }
+            Err(_) => (None, Err(Skipped::Unreadable)),
         };
-        let playlist = match found {
-            Ok(playlist) => Some(Arc::new(playlist)),
-            Err(reason) => {
-                // A file that stays unreadable is no news on every request.
-                if stamp.is_some() || !failed_before {
-                    tracing::warn!(playlist = ?stem(name), "smart playlist skipped: {reason}");
-                }
-                None
-            }
-        };
-        let cached = Cached {
-            stamp,
-            playlist: playlist.clone(),
-        };
-        self.files.insert(name.to_owned(), cached);
+        let found = found
+            .and_then(|bytes| Playlist::parse(&bytes, stem(name)))
+            .map(Arc::new);
+        // A file that stays as it is is no news on every request.
+        let news = before.is_none_or(|known| {
+            known.stamp != stamp || known.found.as_ref().err() != found.as_ref().err()
+        });
+        if let Some(reason) = found.as_ref().err().filter(|_| news) {
+            let file = file_code(name);
+            tracing::warn!(file, reason = reason.code(), "smart playlist skipped");
+        }
+        let playlist = found.clone().ok();
+        self.files.insert(name.to_owned(), Cached { stamp, found });
         playlist
     }
 }
 
-/// The `.xsp` files of a folder, sorted. A linked folder counts as unreadable.
-fn list(dir: &Path) -> io::Result<Vec<String>> {
-    if !std::fs::symlink_metadata(dir)?.is_dir() {
-        return Err(io::ErrorKind::NotADirectory.into());
-    }
+/// The folder itself, held open: whatever takes its place later is not looked
+/// into. The household chose where its configuration is, and may have linked it
+/// there. A linked `playlists` counts as unreadable.
+fn open_folder(config_dir: &Path) -> io::Result<File> {
+    let config_dir = fs_safe::open_trusted_dir(config_dir)?;
+    fs_safe::open_dir(&config_dir, OsStr::new(FOLDER))
+}
+
+/// The `.xsp` files of a folder, sorted.
+fn list(dir: &File) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let Ok(name) = entry?.file_name().into_string() else {
+    for name in fs_safe::read_names(dir)? {
+        let Ok(name) = name?.into_string() else {
             continue;
         };
         let playlist = Path::new(&name)
@@ -188,36 +223,42 @@ fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
-/// Opens the entry itself, never what a link put in its place points to.
-fn read_file(path: &Path) -> io::Result<Vec<u8>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+/// Names a file where its name has no place.
+fn file_code(name: &str) -> String {
+    let mut code = velvet_artwork::sha256_hex(name.as_bytes());
+    code.truncate(8);
+    code
+}
+
+/// What is in a file, with the stamp it had all the while it was read.
+fn read_file(pin: &File) -> (Option<Stat>, Result<Vec<u8>, Skipped>) {
+    let Ok(before) = fs_safe::stat(pin) else {
+        return (None, Err(Skipped::Unreadable));
+    };
+    // On Windows a link of any kind is no file either.
+    if before.kind != EntryKind::File {
+        return (Some(before), Err(Skipped::NotAFile));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    let read = || -> io::Result<(Vec<u8>, Stat)> {
+        let file = fs_safe::read_regular(pin)?;
+        let mut bytes = Vec::new();
+        (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        Ok((bytes, fs_safe::stat(&file)?))
+    };
+    let Ok((bytes, after)) = read() else {
+        return (None, Err(Skipped::Unreadable));
+    };
+    let stamp = (after == before).then_some(before);
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(io::ErrorKind::FileTooLarge.into());
+        return (stamp, Err(Skipped::TooLarge));
     }
-    Ok(bytes)
+    (stamp, Ok(bytes))
 }
 
 /// One id per file. It depends on the names alone, not on what is in the files,
 /// so a broken playlist doesn't rename the others. The first of several names with
-/// the same letters has the plain id.
+/// the same letters has the plain id. The others get one that stays when files next
+/// to them go, as far as it is free.
 fn ids(names: &[String]) -> Vec<String> {
     let mut taken = HashSet::new();
     names
@@ -235,15 +276,16 @@ fn ids(names: &[String]) -> Vec<String> {
                 "" => "playlist",
                 slug => slug,
             };
-            let hash = velvet_artwork::sha256_hex(name.as_bytes());
-            [
-                slug.to_owned(),
-                format!("{slug}-{}", &hash[..8]),
-                format!("{slug}-{hash}"),
-            ]
-            .into_iter()
-            .find(|id| taken.insert(id.clone()))
-            .expect("no two names have the same hash")
+            let mut id = slug.to_owned();
+            let mut tries = 0;
+            while !taken.insert(id.clone()) {
+                tries += 1;
+                id = format!("{slug}-{}", file_code(name));
+                if tries > 1 {
+                    id = format!("{id}-{tries}");
+                }
+            }
+            id
         })
         .collect()
 }
@@ -312,7 +354,10 @@ enum NumberField {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Order {
+    /// As the title is shown.
     Title,
+    /// By `<sorttitle>` where there is one, like A–Z elsewhere.
+    SortTitle,
     Year,
     Added,
     Rating,
@@ -355,18 +400,17 @@ fn part_key(path: &str) -> String {
 }
 
 impl Playlist {
-    /// An error says why the playlist is skipped, without any path.
-    fn parse(bytes: &[u8], stem: &str) -> Result<Self, String> {
+    fn parse(bytes: &[u8], stem: &str) -> Result<Self, Skipped> {
         // No DOCTYPE, no entities but the five of XML, and every tag closed.
-        let root = parse_xml(bytes).map_err(|error| error.to_string())?;
+        let root = parse_xml(bytes).map_err(|_| Skipped::Xml)?;
         if root.local_name != "smartplaylist" {
-            return Err("it isn't a <smartplaylist>".into());
+            return Err(Skipped::Root);
         }
         no_text(&root)?;
         let shows = match word(root.attr("type")).as_str() {
             "movies" => false,
             "tvshows" => true,
-            other => return Err(format!("type {other:?} isn't supported")),
+            _ => return Err(Skipped::Type),
         };
         let mut rules = Vec::new();
         let (mut name, mut combine, mut order, mut limit) = (None, None, None, None);
@@ -376,31 +420,30 @@ impl Playlist {
                     rules.push(Rule::parse(child)?);
                     continue;
                 }
-                // How Kodi spells a playlist that isn't grouped.
-                "group" if matches!(word(Some(&child.text)).as_str(), "" | "none") => continue,
+                // How Kodi spells a playlist that isn't grouped. Rules nested in a
+                // group would go unnoticed.
+                "group" if matches!(word(Some(scalar(child)?)).as_str(), "" | "none") => continue,
                 "name" => &mut name,
                 "match" => &mut combine,
                 "order" => &mut order,
                 "limit" => &mut limit,
-                other => return Err(format!("<{other}> isn't supported")),
+                _ => return Err(Skipped::Element),
             };
+            scalar(child)?;
             if slot.replace(child).is_some() {
-                return Err(format!("it has more than one <{}>", child.local_name));
+                return Err(Skipped::Repeated);
             }
         }
         let any = match combine.map(|node| word(Some(&node.text))).as_deref() {
             None | Some("all") => false,
             Some("one") => true,
-            Some(other) => return Err(format!("<match> {other:?} isn't supported")),
+            Some(_) => return Err(Skipped::Match),
         };
-        let limit = match limit.map(XmlNode::trimmed_text) {
-            None => None,
-            Some(raw) => match raw.parse::<u32>() {
-                // Kodi's "no limit".
-                Ok(0) => None,
-                Ok(limit) => Some(limit as usize),
-                Err(_) => return Err(format!("<limit> {raw:?} isn't a number")),
-            },
+        let limit = match limit.map(|node| node.trimmed_text().parse::<u32>()) {
+            // 0 is Kodi's "no limit".
+            None | Some(Ok(0)) => None,
+            Some(Ok(limit)) => Some(limit as usize),
+            Some(Err(_)) => return Err(Skipped::Limit),
         };
         let named = |raw: &str| {
             let words: Vec<&str> = raw.split_whitespace().collect();
@@ -435,6 +478,11 @@ impl Playlist {
             .any(|rule| matches!(rule.test, Test::Text { field, .. } if field == path))
     }
 
+    /// Whether anime need the score they are shown with.
+    pub(super) fn needs_scores(&self) -> bool {
+        matches!(self.order, Some((Order::Rating, _)))
+    }
+
     /// A playlist without rules has every title of its type.
     pub(super) fn matches(&self, title: &BrowseEntry, now: &Now) -> bool {
         if (title.card.kind != MediaKind::Movie) != self.shows {
@@ -464,7 +512,7 @@ impl Playlist {
         // Titles that tie stay in this order.
         sort_entries(&mut titles, LibrarySort::Az);
         let key = |title: &BrowseEntry| match order {
-            Order::Title => 0,
+            Order::Title | Order::SortTitle => 0,
             Order::Year => year(title),
             Order::Added => title.added_epoch,
             Order::Rating => (title.card.rating.unwrap_or(0.) * 1000.) as i64,
@@ -472,6 +520,16 @@ impl Playlist {
             Order::Random => shuffled(id, title, now),
         };
         if order == Order::Title {
+            titles.sort_by_cached_key(|title| {
+                let card = &title.card;
+                (
+                    card.title.to_lowercase(),
+                    Reverse(card.year),
+                    card.id.clone(),
+                )
+            });
+        }
+        if matches!(order, Order::Title | Order::SortTitle) {
             if descending {
                 titles.reverse();
             }
@@ -506,30 +564,34 @@ fn play_count(title: &BrowseEntry) -> i64 {
 }
 
 impl Rule {
-    fn parse(node: &XmlNode) -> Result<Self, String> {
+    fn parse(node: &XmlNode) -> Result<Self, Skipped> {
         let field = word(node.attr("field"));
         let operator = word(node.attr("operator"));
         no_text(node)?;
-        if let Some(other) = node.children.iter().find(|c| c.local_name != "value") {
-            return Err(format!("<{}> in a rule isn't supported", other.local_name));
+        if node.children.iter().any(|c| c.local_name != "value") {
+            return Err(Skipped::Element);
         }
-        let values: Vec<&str> = node.children.iter().map(XmlNode::trimmed_text).collect();
+        let values: Vec<&str> = (node.children.iter())
+            .map(|value| Ok(scalar(value)?.trim()))
+            .collect::<Result<_, Skipped>>()?;
         // An empty text is part of every other one.
         if values.is_empty() || values.contains(&"") {
-            return Err(format!("the rule for {field:?} has no <value>"));
+            return Err(Skipped::NoValue);
         }
         let (positive, negated) = match operator.as_str() {
             "isnot" => ("is", true),
             "doesnotcontain" => ("contains", true),
             "notinthelast" => ("inthelast", true),
+            // What Kodi calls them for dates.
+            "after" if field == "dateadded" => ("greaterthan", false),
+            "before" if field == "dateadded" => ("lessthan", false),
             other => (other, false),
         };
-        let unsupported = || format!("operator {operator:?} isn't supported for {field:?}");
         let compare = || match positive {
             "is" => Ok(Ordering::Equal),
             "greaterthan" => Ok(Ordering::Greater),
             "lessthan" => Ok(Ordering::Less),
-            _ => Err(unsupported()),
+            _ => Err(Skipped::Operator),
         };
         let text = |field: TextField| {
             let op = match positive {
@@ -537,7 +599,7 @@ impl Rule {
                 "contains" => TextOp::Contains,
                 "startswith" => TextOp::StartsWith,
                 "endswith" => TextOp::EndsWith,
-                _ => return Err(unsupported()),
+                _ => return Err(Skipped::Operator),
             };
             let values = values
                 .iter()
@@ -551,13 +613,10 @@ impl Rule {
         };
         let number = |field: NumberField| {
             let op = compare()?;
-            let parse = |raw: &&str| {
-                raw.parse::<u32>()
-                    .map(i64::from)
-                    .map_err(|_| format!("{raw:?} isn't a number"))
-            };
-            let values = values.iter().map(parse).collect::<Result<_, String>>()?;
-            Ok::<_, String>(Test::Number { field, op, values })
+            let parse = |raw: &&str| raw.parse::<u32>().map(i64::from);
+            let values = values.iter().map(parse).collect::<Result<_, _>>();
+            let values = values.map_err(|_| Skipped::Number)?;
+            Ok::<_, Skipped>(Test::Number { field, op, values })
         };
         let test = match field.as_str() {
             "tag" => text(TextField::Tag)?,
@@ -568,20 +627,16 @@ impl Rule {
             "year" => number(NumberField::Year)?,
             "playcount" => number(NumberField::PlayCount)?,
             "dateadded" if positive == "inthelast" => {
-                let parse = |raw: &&str| {
-                    Period::parse(raw).ok_or_else(|| format!("{raw:?} isn't a period of time"))
-                };
-                let periods = values.iter().map(parse).collect::<Result<_, String>>()?;
-                Test::AddedInTheLast(periods)
+                let periods: Option<_> = values.iter().map(|raw| Period::parse(raw)).collect();
+                Test::AddedInTheLast(periods.ok_or(Skipped::Period)?)
             }
             "dateadded" => {
                 let op = compare()?;
-                let parse =
-                    |raw: &&str| parse_date(raw).ok_or_else(|| format!("{raw:?} isn't a date"));
-                let values = values.iter().map(parse).collect::<Result<_, String>>()?;
+                let dates: Option<_> = values.iter().map(|raw| parse_date(raw)).collect();
+                let values = dates.ok_or(Skipped::Date)?;
                 Test::AddedOn { op, values }
             }
-            other => return Err(format!("field {other:?} isn't supported")),
+            _ => return Err(Skipped::Field),
         };
         Ok(Self { test, negated })
     }
@@ -593,6 +648,11 @@ impl Rule {
                 .date_naive()
         };
         let found = match &self.test {
+            // Nobody knows where it is, so no rule about that can say it fits.
+            Test::Text {
+                field: TextField::Path,
+                ..
+            } if title.paths.is_empty() => return false,
             Test::Text { field, op, values } => {
                 let holds = |have: &str| {
                     values.iter().any(|want| match op {
@@ -667,20 +727,21 @@ fn parse_date(raw: &str) -> Option<NaiveDate> {
     })
 }
 
-fn parse_order(node: &XmlNode) -> Result<(Order, bool), String> {
+fn parse_order(node: &XmlNode) -> Result<(Order, bool), Skipped> {
     let order = match word(Some(&node.text)).as_str() {
-        "title" | "sorttitle" => Order::Title,
+        "title" => Order::Title,
+        "sorttitle" => Order::SortTitle,
         "year" => Order::Year,
         "dateadded" => Order::Added,
         "rating" => Order::Rating,
         "playcount" => Order::PlayCount,
         "random" => Order::Random,
-        other => return Err(format!("<order> {other:?} isn't supported")),
+        _ => return Err(Skipped::Order),
     };
     match word(node.attr("direction")).as_str() {
         "" | "ascending" => Ok((order, false)),
         "descending" => Ok((order, true)),
-        other => Err(format!("direction {other:?} isn't supported")),
+        _ => Err(Skipped::Direction),
     }
 }
 
@@ -689,11 +750,19 @@ fn word(raw: Option<&str>) -> String {
     raw.unwrap_or_default().trim().to_lowercase()
 }
 
-fn no_text(node: &XmlNode) -> Result<(), String> {
+/// The text of an element that holds nothing else.
+fn scalar(node: &XmlNode) -> Result<&str, Skipped> {
+    if node.children.is_empty() {
+        return Ok(&node.text);
+    }
+    Err(Skipped::Element)
+}
+
+fn no_text(node: &XmlNode) -> Result<(), Skipped> {
     if node.trimmed_text().is_empty() {
         return Ok(());
     }
-    Err(format!("there is text directly in <{}>", node.local_name))
+    Err(Skipped::StrayText)
 }
 
 #[cfg(test)]

@@ -28,7 +28,7 @@ fn rule(field: &str, operator: &str, values: &[&str]) -> String {
     format!("<rule field=\"{field}\" operator=\"{operator}\">{values}</rule>")
 }
 
-fn parse(text: &str) -> Result<Playlist, String> {
+fn parse(text: &str) -> Result<Playlist, Skipped> {
     Playlist::parse(text.as_bytes(), "File name")
 }
 
@@ -96,7 +96,7 @@ fn names(titles: &[BrowseEntry]) -> Vec<&str> {
 
 /// What a playlist with this body has, by title.
 fn picked(body: &str) -> Vec<String> {
-    let playlist = parse(&xsp("movies", body)).unwrap_or_else(|why| panic!("{body}: {why}"));
+    let playlist = parse(&xsp("movies", body)).unwrap_or_else(|why| panic!("{body}: {why:?}"));
     let mut found = playlist.select("x", shelf_films(), &now());
     found.sort_by_key(|t| t.card.title.clone());
     words(&names(&found))
@@ -133,89 +133,88 @@ fn whatever_is_not_understood_skips_the_playlist() {
     let bomb = "<!DOCTYPE smartplaylist [<!ENTITY a SYSTEM \"file:///etc/passwd\">]>\
                 <smartplaylist type=\"movies\"><name>&a;</name></smartplaylist>";
     let good = rule("tag", "is", &["a"]);
+    let film = |body: &str| xsp("movies", body);
+    let ruled = |field: &str, operator: &str, values: &[&str]| film(&rule(field, operator, values));
     let cases = [
-        (bomb.to_owned(), "DOCTYPE"),
-        (xsp("movies", "<name>&a;</name>"), "entity"),
-        (xsp("movies", "<name>a"), "mismatched"),
-        (String::new(), "empty"),
-        ("<playlist type=\"movies\"/>".into(), "smartplaylist"),
-        (xsp("episodes", &good), "\"episodes\""),
-        (xsp("mixed", &good), "\"mixed\""),
-        ("<smartplaylist/>".into(), "type \"\""),
-        (xsp("movies", &rule("actor", "is", &["a"])), "\"actor\""),
-        (xsp("movies", &rule("", "is", &["a"])), "field \"\""),
+        (bomb.to_owned(), Skipped::Xml),
+        (film("<name>&a;</name>"), Skipped::Xml),
+        (film("<name>a"), Skipped::Xml),
+        (String::new(), Skipped::Xml),
+        ("<playlist type=\"movies\"/>".into(), Skipped::Root),
+        (xsp("episodes", &good), Skipped::Type),
+        (xsp("mixed", &good), Skipped::Type),
+        ("<smartplaylist/>".into(), Skipped::Type),
+        (ruled("actor", "is", &["a"]), Skipped::Field),
+        (ruled("", "is", &["a"]), Skipped::Field),
+        (ruled("tag", "between", &["a"]), Skipped::Operator),
+        (ruled("tag", "greaterthan", &["a"]), Skipped::Operator),
+        (ruled("tag", "", &["a"]), Skipped::Operator),
+        (ruled("year", "contains", &["19"]), Skipped::Operator),
+        (ruled("year", "inthelast", &["2"]), Skipped::Operator),
+        // Only dates have these.
+        (ruled("year", "after", &["1979"]), Skipped::Operator),
+        (ruled("playcount", "before", &["1"]), Skipped::Operator),
+        (ruled("title", "after", &["a"]), Skipped::Operator),
+        (ruled("playcount", "startswith", &["1"]), Skipped::Operator),
+        (ruled("dateadded", "contains", &["2026"]), Skipped::Operator),
+        (ruled("year", "is", &["soon"]), Skipped::Number),
+        (ruled("playcount", "is", &["-1"]), Skipped::Number),
+        (ruled("dateadded", "is", &["2026-02-30"]), Skipped::Date),
+        (ruled("dateadded", "after", &["soon"]), Skipped::Date),
         (
-            xsp("movies", &rule("tag", "between", &["a"])),
-            "\"between\"",
+            ruled("dateadded", "inthelast", &["2 moons"]),
+            Skipped::Period,
         ),
-        (
-            xsp("movies", &rule("tag", "greaterthan", &["a"])),
-            "\"greaterthan\"",
-        ),
-        (xsp("movies", &rule("tag", "", &["a"])), "operator \"\""),
-        (
-            xsp("movies", &rule("year", "contains", &["19"])),
-            "\"contains\"",
-        ),
-        (
-            xsp("movies", &rule("year", "inthelast", &["2"])),
-            "\"inthelast\"",
-        ),
-        (
-            xsp("movies", &rule("playcount", "startswith", &["1"])),
-            "\"startswith\"",
-        ),
-        (
-            xsp("movies", &rule("dateadded", "contains", &["2026"])),
-            "\"contains\"",
-        ),
-        (xsp("movies", &rule("year", "is", &["soon"])), "\"soon\""),
-        (xsp("movies", &rule("playcount", "is", &["-1"])), "\"-1\""),
-        (
-            xsp("movies", &rule("dateadded", "is", &["2026-02-30"])),
-            "\"2026-02-30\"",
-        ),
-        (
-            xsp("movies", &rule("dateadded", "inthelast", &["2 moons"])),
-            "\"2 moons\"",
-        ),
-        (
-            xsp("movies", &rule("dateadded", "inthelast", &["days"])),
-            "\"days\"",
-        ),
+        (ruled("dateadded", "inthelast", &["days"]), Skipped::Period),
         // An empty text is in every title.
+        (ruled("tag", "contains", &["a", " "]), Skipped::NoValue),
+        (ruled("tag", "contains", &[]), Skipped::NoValue),
         (
-            xsp("movies", &rule("tag", "contains", &["a", " "])),
-            "no <value>",
-        ),
-        (xsp("movies", &rule("tag", "contains", &[])), "no <value>"),
-        (
-            xsp("movies", "<rule field=\"tag\" operator=\"is\">a</rule>"),
-            "text",
+            film("<rule field=\"tag\" operator=\"is\">a</rule>"),
+            Skipped::StrayText,
         ),
         (
-            xsp("movies", "<rule field=\"tag\" operator=\"is\"><or/></rule>"),
-            "<or>",
+            film("<rule field=\"tag\" operator=\"is\"><or/></rule>"),
+            Skipped::Element,
         ),
-        (xsp("movies", "<match>any</match>"), "\"any\""),
-        (xsp("movies", "<match></match>"), "<match>"),
+        (film("<match>any</match>"), Skipped::Match),
+        (film("<match></match>"), Skipped::Match),
         (
-            xsp("movies", "<match>all</match><match>one</match>"),
-            "more than one <match>",
+            film("<match>all</match><match>one</match>"),
+            Skipped::Repeated,
         ),
-        (xsp("movies", "<rules></rules>"), "<rules>"),
-        (xsp("movies", "<group>sets</group>"), "<group>"),
-        (xsp("movies", "tag is a"), "text"),
-        (xsp("movies", "<limit>ten</limit>"), "\"ten\""),
-        (xsp("movies", "<order>votes</order>"), "\"votes\""),
+        (film("<rules></rules>"), Skipped::Element),
+        (film("<group>sets</group>"), Skipped::Element),
+        (film("tag is a"), Skipped::StrayText),
+        (film("<limit>ten</limit>"), Skipped::Limit),
+        (film("<order>votes</order>"), Skipped::Order),
         (
-            xsp("movies", "<order direction=\"up\">year</order>"),
-            "\"up\"",
+            film("<order direction=\"up\">year</order>"),
+            Skipped::Direction,
         ),
     ];
     for (text, why) in cases {
-        let error = parse(&text).err().unwrap_or_else(|| panic!("read: {text}"));
-        assert!(error.contains(why), "{text}: {error}");
+        assert_eq!(parse(&text).err(), Some(why), "{text}");
+    }
+}
+
+/// What is nested where nothing belongs could be the rules someone relies on.
+#[test]
+fn nested_elements_skip_the_playlist() {
+    let inner = rule("tag", "is", &["a"]);
+    for body in [
+        format!("<group>{inner}</group>"),
+        format!("<group>none{inner}</group>"),
+        format!("<group><group>none</group></group>{inner}"),
+        format!("<name>Kids{inner}</name>"),
+        format!("<match>all{inner}</match>"),
+        format!("<order>title{inner}</order>"),
+        format!("<limit>5{inner}</limit>"),
+        "<rule field=\"tag\" operator=\"is\"><value>a<b>c</b></value></rule>".into(),
+        format!("<rule field=\"tag\" operator=\"is\"><value>a</value>{inner}</rule>"),
+    ] {
+        let found = parse(&xsp("movies", &body)).err();
+        assert_eq!(found, Some(Skipped::Element), "{body}");
     }
 }
 
@@ -257,7 +256,9 @@ fn text_rules_compare_every_label_in_any_case() {
         ("path", "contains", &["(1979)\\"], &["Alien"]),
         ("path", "is", &["world/amélie.mkv"], &["Amélie"]),
         ("path", "endswith", &["alien.MKV"], &["Alien"]),
-        ("path", "doesnotcontain", &["World"], &["Alien", "Zero"]),
+        // Nobody knows where Zero is, so it is not known to be elsewhere either.
+        ("path", "doesnotcontain", &["World"], &["Alien"]),
+        ("path", "isnot", &["nowhere"], &["Alien", "Amélie"]),
     ] {
         assert_eq!(
             picked(&rule(field, operator, values)),
@@ -290,6 +291,9 @@ fn number_and_date_rules_compare_values() {
         ("dateadded", "isnot", &["2026-12-01"], &["Alien", "Zero"]),
         ("dateadded", "greaterthan", &["2026-12-01"], &["Alien"]),
         ("dateadded", "lessthan", &["2026-12-01"], &["Zero"]),
+        ("dateadded", "after", &["2026-12-01"], &["Alien"]),
+        ("dateadded", "Before", &["2026-12-01"], &["Zero"]),
+        ("dateadded", "before", &["2026-12-02"], &["Amélie", "Zero"]),
         ("dateadded", "is", &["2026-12-30T23:30:00-02:00"], &[]),
         ("dateadded", "inthelast", &["1"], &["Alien"]),
         ("dateadded", "inthelast", &["30 days"], &["Alien", "Amélie"]),
@@ -359,7 +363,7 @@ fn a_shelf_has_its_own_order_and_is_cut_in_it() {
         listed(&format!("<order direction=\"{direction}\">{order}</order>"))
     };
     for (order, up) in [
-        ("title", ["Zero", "Alien", "Amélie"]),
+        ("title", ["Alien", "Amélie", "Zero"]),
         ("sorttitle", ["Zero", "Alien", "Amélie"]),
         ("Year", ["Zero", "Alien", "Amélie"]),
         ("dateadded", ["Zero", "Amélie", "Alien"]),
@@ -385,6 +389,24 @@ fn a_shelf_has_its_own_order_and_is_cut_in_it() {
     titles_are(listed(""), ["Alien", "Amélie", "Zero"], "newest first");
     let newest = "<limit>1</limit><order direction=\"descending\">dateadded</order>";
     assert_eq!(listed(newest), ["Alien"]);
+}
+
+#[test]
+fn equal_titles_go_by_year_and_id() {
+    let mut titles = vec![
+        film("Heat", 1986, "2026-01-01"),
+        film("Heat", 1995, "2026-01-01"),
+        film("heat", 1995, "2026-01-01"),
+    ];
+    for (title, id) in titles.iter_mut().zip(["a", "c", "b"]) {
+        title.card.id = id.into();
+    }
+    // Not by this: it has an order of its own.
+    titles[2].sort_title = Some("Zzz".into());
+    let playlist = parse(&xsp("movies", "<order>title</order>")).unwrap();
+    let found = playlist.select("x", titles, &now());
+    let ids: Vec<_> = found.iter().map(|t| t.card.id.as_str()).collect();
+    assert_eq!(ids, ["b", "c", "a"]);
 }
 
 fn titles_are(found: Vec<String>, want: [&str; 3], what: &str) {
@@ -462,6 +484,25 @@ fn ids_come_from_file_names_and_never_clash() {
     assert!(found.iter().all(safe), "{found:?}");
 }
 
+#[test]
+fn any_number_of_names_can_clash() {
+    let same = ["a b.xsp", "a-b.xsp", "a.b.xsp", "a_b.xsp"];
+    let plain = ids(&words(&same));
+    assert_eq!(plain.iter().collect::<HashSet<_>>().len(), 4, "{plain:?}");
+    assert_eq!(plain[0], "a-b");
+
+    // Files that are called what the last one would be.
+    let code = file_code("a_b.xsp");
+    let mut names = words(&["a b.xsp"]);
+    names.push(format!("a-b-{code}.xsp"));
+    names.extend((2..5).map(|n| format!("a-b-{code}-{n}.xsp")));
+    names.push("a_b.xsp".into());
+    let found = ids(&names);
+    assert_eq!(found.last().unwrap(), &format!("a-b-{code}-5"));
+    assert_eq!(found.iter().collect::<HashSet<_>>().len(), names.len());
+    assert_eq!(found, ids(&names));
+}
+
 struct Folder {
     dir: TempDir,
     playlists: Playlists,
@@ -486,7 +527,7 @@ impl Folder {
     }
 
     fn read(&self) -> Vec<Shelf> {
-        self.playlists.read(&self.dir.path().join(FOLDER))
+        self.playlists.read(self.dir.path())
     }
 
     fn labels(&self) -> Vec<String> {
@@ -571,12 +612,116 @@ fn links_are_not_followed() {
     folder.write("in.xsp", named("In"));
     symlink(folder.path("in.xsp"), folder.path("link.xsp")).unwrap();
     assert_eq!(folder.labels(), ["In"]);
-    // Nor by a file that becomes a link after it was looked at.
-    assert!(read_file(&folder.path("out.xsp")).is_err());
 
-    let linked = folder.dir.path().join("linked");
-    symlink(folder.dir.path().join(FOLDER), &linked).unwrap();
-    assert!(Playlists::default().read(&linked).is_empty());
+    let linked = tempfile::tempdir().unwrap();
+    symlink(folder.dir.path().join(FOLDER), linked.path().join(FOLDER)).unwrap();
+    let playlists = Playlists::default();
+    assert!(playlists.read(linked.path()).is_empty());
+    assert!(playlists.0.lock().unwrap().problem.is_some());
+    // Where the configuration is, is up to the household.
+    let home = linked.path().join("home");
+    symlink(folder.dir.path(), &home).unwrap();
+    assert_eq!(Playlists::default().read(&home).len(), 1);
+}
+
+/// A link that takes the place of the folder, once that was looked at, is not
+/// followed.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_is_swapped_is_still_the_one_that_was_opened() {
+    let folder = Folder::new();
+    folder.write("in.xsp", named("In"));
+    let opened = open_folder(folder.dir.path()).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    for name in ["in.xsp", "secret.xsp"] {
+        fs::write(outside.path().join(name), named("Secret")).unwrap();
+    }
+    let place = folder.dir.path().join(FOLDER);
+    fs::rename(&place, folder.dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &place).unwrap();
+    assert_eq!(list(&opened).unwrap(), ["in.xsp"]);
+    let mut cache = Cache::default();
+    let found = cache.playlist(&opened, "in.xsp", true).unwrap();
+    assert_eq!(found.label, "In");
+    assert!(cache.playlist(&opened, "secret.xsp", true).is_none());
+    assert!(open_folder(folder.dir.path()).is_err());
+}
+
+/// Junctions need no privilege to make, and are directories to `Metadata`.
+#[cfg(windows)]
+#[test]
+fn junctions_are_not_followed() {
+    let junction = |at: &Path, to: &Path| {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([at, to])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    };
+    let folder = Folder::new();
+    folder.write("in.xsp", named("In"));
+    junction(&folder.path("out.xsp"), folder.dir.path());
+    assert_eq!(folder.labels(), ["In"]);
+    let linked = tempfile::tempdir().unwrap();
+    junction(&linked.path().join(FOLDER), &folder.dir.path().join(FOLDER));
+    let playlists = Playlists::default();
+    assert!(playlists.read(linked.path()).is_empty());
+    assert!(playlists.0.lock().unwrap().problem.is_some());
+}
+
+/// Where a file system can't tell that a file changed, it is read every time.
+#[test]
+fn files_without_reliable_stamps_are_read_again() {
+    let folder = Folder::new();
+    folder.write("a.xsp", named("Aaa"));
+    let opened = open_folder(folder.dir.path()).unwrap();
+    let mut cache = Cache::default();
+    let first = cache.playlist(&opened, "a.xsp", true).unwrap();
+    let kept = cache.playlist(&opened, "a.xsp", true).unwrap();
+    assert!(Arc::ptr_eq(&first, &kept));
+    let again = cache.playlist(&opened, "a.xsp", false).unwrap();
+    assert!(!Arc::ptr_eq(&first, &again));
+    assert_eq!(again.label, "Aaa");
+}
+
+/// The log is no place for what a household calls its files or has in them.
+#[test]
+fn a_skipped_file_is_logged_without_its_name_or_text() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let folder = Folder::new();
+    let name = "Private stuff.xsp";
+    folder.write(
+        name,
+        xsp("movies", &rule("hidden-field", "is", &["hidden-value"])),
+    );
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        assert!(folder.read().is_empty());
+        assert!(folder.read().is_empty());
+    });
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains(&file_code(name)), "{log}");
+    assert!(log.contains("unsupported-field"), "{log}");
+    assert_eq!(log.lines().count(), 1, "{log}");
+    for secret in ["Private", "hidden", ".xsp"] {
+        assert!(!log.contains(secret), "{log}");
+    }
 }
 
 /* ---------- On a Brain ---------- */
@@ -908,6 +1053,133 @@ async fn shelves_hide_what_the_viewer_may_not_see() {
     assert_eq!(hidden, wire(unknown));
 }
 
+/// How mature a title is can first be learned while its page is made. A shelf then
+/// is what it would have been, had that been known before.
+#[tokio::test]
+async fn a_title_blocked_as_its_page_is_made_was_never_on_the_shelf() {
+    let film = |n: i64, title: &str, tags: &[&str]| {
+        let file = local_file(title, "films", "movie", title, None, Some(n), n);
+        update(labelled(file, tags, &[]), &[])
+    };
+    let files = vec![
+        film(1, "tame", &["Shared"]),
+        film(2, "mild", &["Shared"]),
+        film(3, "gore", &["Shared"]),
+        film(4, "horror", &["Night"]),
+    ];
+    let cinema = Cinema::open(&[("films", LocalLibraryKind::Movies)], files).await;
+    for (n, title) in [(3, "gore"), (4, "horror")] {
+        let item = AdapterItem {
+            title: title.into(),
+            tmdb_id: Some(n),
+            ..jellyfin_item()
+        };
+        let mut card = crate::adapters::media_item_from_adapter(&item, AdaptivePalette::default());
+        card.certification = Some("R".into());
+        let feed = format!("details:movie:{n}");
+        let mut feeds = cinema.state.details_test_feeds.lock().unwrap();
+        feeds.insert(feed, card);
+    }
+    let order = "<order direction=\"descending\">dateadded</order>";
+    let newest = |limit: u32| {
+        let shared = rule("tag", "is", &["Shared"]);
+        format!("<name>Newest</name><limit>{limit}</limit>{order}{shared}")
+    };
+    cinema.shelf("one", "movies", &newest(1));
+    cinema.shelf("two", "movies", &newest(2));
+    let night = rule("tag", "is", &["Night"]);
+    let night = format!("<name>After dark</name>{night}");
+    cinema.shelf("night", "movies", &night);
+    let mut kid = Profile::everyone();
+    kid.id = "profile:kid".into();
+    kid.max_maturity = Some(MaturityCeiling::Pg);
+    kid.unrated_policy = UnratedPolicy::Allow;
+    save_profile(&cinema.state, &kid).await;
+
+    let hidden = cinema.page(&kid, "library:shelf:night").await;
+    assert_eq!(hidden.title, "Library");
+    assert_eq!((hidden.total_results, hidden.has_more), (Some(0), false));
+    assert!(hidden.items.is_empty());
+
+    let one = cinema.page(&kid, "library:shelf:one").await;
+    let titles = |page: &velvet_proto::FeedPageResponse| -> Vec<String> {
+        page.items.iter().map(|item| item.title.clone()).collect()
+    };
+    assert_eq!(titles(&one), ["mild"], "the limit counts what is left");
+    assert_eq!((one.title.as_str(), one.total_results), ("Newest", Some(1)));
+    let two = cinema.page(&kid, "library:shelf:two").await;
+    assert_eq!(titles(&two), ["mild", "tame"]);
+    assert_eq!(two.total_results, Some(2));
+    let labels: Vec<_> = (cinema.summary(&kid).await.shelves.into_iter())
+        .map(|shelf| shelf.label)
+        .collect();
+    assert_eq!(labels, ["Newest", "Newest"]);
+}
+
+/// A limit keeps the best by the score that is on the cards, which for anime is
+/// the one of AniList.
+#[tokio::test]
+async fn anime_are_ordered_by_the_score_they_are_shown_with() {
+    use velvet_proto::EntityAlias;
+    use velvet_proto::lenses::WorkEvidence;
+    let files = [31, 32, 33]
+        .into_iter()
+        .map(|n| {
+            let id = format!("a{n}");
+            let file = local_file(&id, "anime", "anime", &id, None, Some(n), n);
+            update(file, &[(1, 1)])
+        })
+        .collect();
+    let cinema = Cinema::open(&[("anime", LocalLibraryKind::Anime)], files).await;
+    let db = &cinema.state.db;
+    // By TMDb, and by AniList where it is linked.
+    for (n, tmdb, anilist) in [(31, 9., Some(5.)), (32, 6., Some(8.8)), (33, 9.9, None)] {
+        let item = AdapterItem {
+            title: format!("a{n}"),
+            tmdb_id: Some(n),
+            ..jellyfin_item()
+        };
+        let mut card = crate::adapters::media_item_from_adapter(&item, AdaptivePalette::default());
+        card.id = format!("anime:{n}");
+        card.kind = MediaKind::Anime;
+        card.rating = Some(tmdb);
+        card.rating_source = Some(velvet_proto::RatingSource::Tmdb);
+        card.poster_path = Some("/api/v1/artwork/poster/a.jpg".into());
+        db.upsert_catalog_item(&card).await.unwrap();
+        let Some(score) = anilist else { continue };
+        let work: WorkEvidence = serde_json::from_value(json!({
+            "ids": { "anilist": n * 10 }, "kind": "cour", "domain": "anime",
+            "title": format!("a{n}"), "rating": score, "confidence": 1.0
+        }))
+        .unwrap();
+        db.import_evidence("anilist", &[work], &[], &[])
+            .await
+            .unwrap();
+        let work = db
+            .resolve_work_id("anilist", "anime", &(n * 10).to_string(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut alias = EntityAlias::new("tmdb", "tv", n.to_string(), work);
+        alias.provenance = crate::anime_crosswalk::CROSSWALK_PROVENANCE.into();
+        db.upsert_alias(&alias).await.unwrap();
+    }
+    let best = "<order direction=\"descending\">rating</order>";
+    cinema.shelf("best", "tvshows", best);
+    cinema.shelf("top", "tvshows", &format!("<limit>1</limit>{best}"));
+    let page = cinema
+        .page(&Profile::everyone(), "library:shelf:best")
+        .await;
+    let shown: Vec<_> = (page.items.iter())
+        .map(|item| (item.title.as_str(), item.rating))
+        .collect();
+    assert_eq!(
+        shown,
+        [("a32", Some(8.8)), ("a31", Some(5.)), ("a33", None)]
+    );
+    assert_eq!(cinema.titles("shelf:top").await, ["a32"]);
+}
+
 /// `playcount` is the viewer's own, and a show counts once all of it is watched.
 #[tokio::test]
 async fn play_counts_follow_each_viewer() {
@@ -973,8 +1245,8 @@ async fn play_counts_follow_each_viewer() {
     assert_eq!(ids, ["new-films", "new-shows"], "nothing was watched yet");
 }
 
-/// A WebDAV server says where its files are. The others don't, so a title of theirs
-/// is at no path.
+/// A WebDAV server says where its files are. The others don't, so no rule about
+/// paths fits a title of theirs, not even one about where it isn't.
 #[tokio::test]
 async fn titles_of_media_servers_are_on_shelves_too() {
     let (base, state, dir) = test_server(vec![], SecretConfig::default()).await;
@@ -1029,7 +1301,9 @@ async fn titles_of_media_servers_are_on_shelves_too() {
     cinema.shelf("all", "movies", &rule("genre", "is", &["sci-fi"]));
     cinema.shelf("kids", "movies", &rule("path", "contains", &["kids"]));
     cinema.shelf("rest", "movies", &rule("path", "doesnotcontain", &["kids"]));
+    cinema.shelf("adults", "movies", &rule("path", "isnot", &["adults"]));
     assert_eq!(cinema.titles("shelf:all:az").await, ["On jf", "On nas"]);
     assert_eq!(cinema.titles("shelf:kids").await, ["On nas"]);
-    assert_eq!(cinema.titles("shelf:rest").await, ["On jf"]);
+    assert!(cinema.titles("shelf:rest").await.is_empty());
+    assert_eq!(cinema.titles("shelf:adults").await, ["On nas"]);
 }

@@ -22,7 +22,7 @@
 pub(crate) mod playlists;
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -122,6 +122,11 @@ impl LibrarySection {
             Self::Tv => kind == MediaKind::Series,
             Self::Anime => kind == MediaKind::Anime,
         }
+    }
+
+    /// Whether [`browse_entries`] has put its titles through [`settle_titles`].
+    fn is_settled(&self) -> bool {
+        matches!(self, Self::Playlist(_))
     }
 
     fn shelf(&self) -> Shelf {
@@ -1350,13 +1355,17 @@ async fn retain_permitted(
 /// see in it right now. Never cached: a blocked title must not show through as a
 /// genre, tag or source of its own.
 pub(crate) async fn facets(
-    state: &BrainState,
+    state: &Arc<BrainState>,
     profile: &Profile,
     section: LibrarySection,
 ) -> Result<LibraryFacetsResponse> {
-    let (mut entries, _) = browse_entries(state, profile, &section, Needs::default()).await?;
+    let blocked = HashSet::new();
+    let needs = Needs::default();
+    let (mut entries, _) = browse_entries(state, profile, &section, needs, &blocked).await?;
     entries.retain(|entry| section.matches_kind(entry.card.kind));
-    retain_permitted(state, profile, &mut entries).await?;
+    if !section.is_settled() {
+        retain_permitted(state, profile, &mut entries).await?;
+    }
     fn distinct<'a>(labels: impl Iterator<Item = &'a String>) -> Vec<String> {
         let mut found: HashMap<String, &String> = HashMap::new();
         for label in labels {
@@ -1419,12 +1428,14 @@ async fn settle_titles(
 }
 
 /// The titles of a smart playlist, with its name. One that has nothing for this
-/// viewer is nameless, just like one that doesn't exist.
+/// viewer is nameless, just like one that doesn't exist. Its titles are settled
+/// already ([`settle_titles`]). `blocked` has the media ids of titles to do without.
 async fn playlist_entries(
-    state: &BrainState,
+    state: &Arc<BrainState>,
     profile: &Profile,
     id: &str,
     needs: Needs,
+    blocked: &HashSet<String>,
 ) -> Result<(Vec<BrowseEntry>, Option<String>)> {
     let shelves = state.library_shelves().await;
     let Some(shelf) = shelves.into_iter().find(|shelf| shelf.id == id) else {
@@ -1439,22 +1450,47 @@ async fn playlist_entries(
     let wanted = [Shelf::Titles];
     let mut found = browse_shelves(state, profile, &places, &wanted, needs).await?;
     let mut titles = found.pop().unwrap_or_default();
+    titles.retain(|title| !title.copies.keys().any(|id| blocked.contains(id)));
     settle_titles(state, profile, &mut titles, needs).await?;
     let now = playlists::Now::current();
+    if shelf.playlist.needs_scores() {
+        titles.retain(|title| shelf.playlist.matches(title, &now));
+        resolve_scores(state, &mut titles).await;
+    }
     let titles = shelf.playlist.select(&shelf.id, titles, &now);
     let label = (!titles.is_empty()).then(|| shelf.playlist.label.clone());
     Ok((titles, label))
 }
 
+/// Rate anime the way a page shows them, by the AniList work this viewer is at.
+/// One that isn't linked yet has no score, and linking it starts here: it may
+/// never get onto a page without one.
+async fn resolve_scores(state: &Arc<BrainState>, titles: &mut [BrowseEntry]) {
+    let (shown, mut cards): (Vec<_>, Vec<_>) = titles
+        .iter_mut()
+        .filter(|title| title.card.kind == MediaKind::Anime)
+        .map(|title| {
+            let card = title.card.clone();
+            (&mut title.card, card)
+        })
+        .unzip();
+    crate::anime_enrich::refresh_crosswalk_ratings(state, &mut cards, Some(state)).await;
+    for (shown, card) in shown.into_iter().zip(cards) {
+        (shown.rating, shown.rating_source) = (card.rating, card.rating_source);
+    }
+}
+
 /// The titles on the shelf of one section, with what the section is called.
+/// Only a smart playlist goes by `blocked` ([`playlist_entries`]).
 async fn browse_entries(
-    state: &BrainState,
+    state: &Arc<BrainState>,
     profile: &Profile,
     section: &LibrarySection,
     needs: Needs,
+    blocked: &HashSet<String>,
 ) -> Result<(Vec<BrowseEntry>, String)> {
     if let LibrarySection::Playlist(id) = section {
-        let (entries, label) = playlist_entries(state, profile, id, needs).await?;
+        let (entries, label) = playlist_entries(state, profile, id, needs, blocked).await?;
         return Ok((entries, label.unwrap_or_else(|| section.title().to_owned())));
     }
     let shelves = Shelves::load(state, profile).await?;
@@ -1955,13 +1991,60 @@ pub(crate) async fn fetch_library_feed_page(
         .await
         .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
 
+    // What a title is rated can first come to light as its page is put together. One
+    // that is blocked then must not have counted on a shelf, named it or used up its
+    // limit, so the shelf is made again without it.
+    let wanted = WantedPage {
+        feed,
+        section,
+        sort,
+        page,
+        page_size,
+        filter,
+    };
+    let mut blocked = HashSet::new();
+    loop {
+        let (response, newly) = library_feed_page(state, &profile, &wanted, &blocked).await?;
+        if newly.is_empty() {
+            return Ok(response);
+        }
+        blocked.extend(newly);
+    }
+}
+
+struct WantedPage<'a> {
+    feed: &'a str,
+    section: LibrarySection,
+    sort: LibrarySort,
+    page: u32,
+    page_size: usize,
+    filter: &'a LibraryFilter,
+}
+
+/// A page, with the media ids of the titles that turned out to be blocked on it.
+/// Those are only told for a smart playlist, and the page is of no use then.
+async fn library_feed_page(
+    state: &Arc<BrainState>,
+    profile: &Profile,
+    wanted: &WantedPage<'_>,
+    blocked: &HashSet<String>,
+) -> Result<(FeedPageResponse, Vec<String>)> {
+    let WantedPage {
+        feed,
+        ref section,
+        sort,
+        page,
+        page_size,
+        filter,
+    } = *wanted;
+    let settled = section.is_settled();
     let needs = Needs {
         watch: filter.needs_watch_state(),
         paths: false,
     };
-    let (mut all, title) = browse_entries(state, &profile, &section, needs).await?;
+    let (mut all, title) = browse_entries(state, profile, section, needs, blocked).await?;
     all.retain(|entry| section.matches_kind(entry.card.kind));
-    if filter.needs_watch_state() {
+    if filter.needs_watch_state() && !settled {
         resolve_watch_states(state, &mut all).await?;
     }
     // Before anything is counted: pages hold only what matches.
@@ -1973,19 +2056,22 @@ pub(crate) async fn fetch_library_feed_page(
         .filter(|entry| entry.unposted)
         .map(|entry| entry.card.id.clone())
         .collect();
-    state
-        .overlay_local_nfo(&profile, all.iter_mut().map(|entry| &mut entry.card))
-        .await;
+    if !settled {
+        state
+            .overlay_local_nfo(profile, all.iter_mut().map(|entry| &mut entry.card))
+            .await;
+    }
 
     // 4. Deterministic sort before parental filtering & pagination.
     sort_entries(&mut all, sort);
 
     // 5. Apply household wrestling visibility & profile parental filtering BEFORE slicing
     //    so restricted/non-wrestling views never see short pages while `has_more` is true.
-    retain_permitted(state, &profile, &mut all).await?;
+    if !settled {
+        retain_permitted(state, profile, &mut all).await?;
+    }
 
-    let total_results = matches!(section, LibrarySection::Playlist(_))
-        .then(|| u32::try_from(all.len()).unwrap_or(u32::MAX));
+    let total_results = settled.then(|| u32::try_from(all.len()).unwrap_or(u32::MAX));
     let start = (page as usize - 1).saturating_mul(page_size);
     let has_more = all.len() > start.saturating_add(page_size);
     let mut all: Vec<_> = all.into_iter().skip(start).take(page_size).collect();
@@ -1997,6 +2083,10 @@ pub(crate) async fn fetch_library_feed_page(
     if !filter.needs_watch_state() {
         resolve_watch_states(state, &mut folders).await?;
     }
+    // Under every id a copy has, as hydration can change the one of the card.
+    let copies: Vec<Vec<String>> = (all.iter().filter(|_| settled))
+        .map(|entry| entry.copies.keys().cloned().collect())
+        .collect();
     let mut items: Vec<MediaItem> = all.drain(..).map(|entry| entry.card).collect();
 
     // 6. Bounded inline + background hydration for matched cards still missing artwork
@@ -2019,7 +2109,9 @@ pub(crate) async fn fetch_library_feed_page(
         .collect();
 
     let mut attempted_hydrate = false;
-    if !unhydrated.is_empty() {
+    // Once is enough to learn what is blocked. What takes its place has its turn on the
+    // next request.
+    if !unhydrated.is_empty() && blocked.is_empty() {
         attempted_hydrate = true;
         let sync_count = unhydrated.len().min(LIBRARY_SYNC_HYDRATE_LIMIT);
         let remainder: Vec<(String, MediaKind, Option<u64>)> = unhydrated
@@ -2090,7 +2182,7 @@ pub(crate) async fn fetch_library_feed_page(
     }
 
     if attempted_hydrate {
-        state.overlay_local_nfo(&profile, &mut items).await;
+        state.overlay_local_nfo(profile, &mut items).await;
     }
 
     // 7. Attach per-viewer progress, saved state, watched badges, and anime unification.
@@ -2137,17 +2229,24 @@ pub(crate) async fn fetch_library_feed_page(
     // 8. Re-check wrestling visibility and parental eligibility whenever inline hydration
     //    was attempted (even if the batch timed out after persisting a single lookup) or
     //    anime enrichment ran, so stricter certifications or hidden wrestling titles never leak.
-    if attempted_hydrate || enriched_anime {
+    let mut newly_blocked = Vec::new();
+    if attempted_hydrate || enriched_anime || !blocked.is_empty() {
+        let shown: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
         crate::wrestling::retain_visible_works(state, &mut items).await;
         if profile.is_restricted() {
             state
-                .filter_cards(&profile, vec![&mut items])
+                .filter_cards(profile, vec![&mut items])
                 .await
                 .map_err(|_| anyhow::anyhow!("library eligibility unavailable"))?;
         }
+        let left: HashSet<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        newly_blocked = (shown.iter().zip(copies))
+            .filter(|(id, _)| !left.contains(id.as_str()))
+            .flat_map(|(_, copies)| copies)
+            .collect();
     }
 
-    Ok(FeedPageResponse {
+    let response = FeedPageResponse {
         feed: feed.into(),
         title,
         section: section.as_str().into(),
@@ -2155,7 +2254,8 @@ pub(crate) async fn fetch_library_feed_page(
         has_more,
         total_results,
         items,
-    })
+    };
+    Ok((response, newly_blocked))
 }
 
 /// What is behind a folder card: the videos this viewer may see, with where they
@@ -2388,8 +2488,6 @@ pub(crate) async fn title_extras(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use axum::http::StatusCode;
     use velvet_db::adapters::{AdapterItem, AdapterItemUpdate, AdapterScope};
     use velvet_db::local::{FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalUnit};

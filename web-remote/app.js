@@ -7960,10 +7960,10 @@
     librarySort: "recent",
     shelf: "", // the smart playlist open under Collections, or its folders
     shelfSort: "", // what follows the shelf in its feed: nothing for its own order
-    sawShelves: false, // this viewer has had one, so watching something can bring one back
     filters: anyTitle(), // what the Library shelf is narrowed to
     facets: noFacets(), // what it can be narrowed by
     facetsScope: "", // the section those lists are for
+    facetsStale: false, // they are being asked for again, and may lose what is picked
     facetsGen: 0,
     facetsAbort: null,
     facetsLoad: null, // settles once the newest facets request has
@@ -7982,6 +7982,7 @@
     chipsPlace: "", // section, group and chip the chip row is scrolled for
     loads: 0,
     settled: 0, // the last of those loads that has been answered
+    watchedSince: false, // something was watched while a load was under way
     warmTimer: 0,
     warmTries: 0,
   };
@@ -8097,6 +8098,7 @@
       if (!browse.loaded) loadBrowse();
       else {
         loadContinue();
+        refreshOpenShelf();
         // Shelves can come and go without this page hearing of it: an addon that took long to
         // answer, or was set up elsewhere. A load that is still under way will tell anyway.
         if (browse.settled === browse.loads) {
@@ -8163,11 +8165,21 @@
   }
 
   /**
+   * Load the shelves, see [loadShelves]. Whatever was watched meanwhile may not be in the
+   * answer, so it is asked for once more then, however much that was.
+   */
+  async function loadBrowse(how) {
+    browse.watchedSince = false;
+    await loadShelves(how);
+    if (browse.watchedSince && browse.settled === browse.loads) refreshShelvesAfterWatching();
+  }
+
+  /**
    * `quiet` refreshes the shelf list only: the open grid stays unless its shelf is gone. The
    * Library's own grid is asked for again when titles moved between its tabs. A `visit` just
    * checks what is still good, so no answer changes nothing.
    */
-  async function loadBrowse({ quiet = false, visit = false } = {}) {
+  async function loadShelves({ quiet = false, visit = false } = {}) {
     // Set now so a tab hop can't start a second load; reset below on failure.
     browse.loaded = true;
     clearTimeout(browse.warmTimer);
@@ -8231,7 +8243,6 @@
         collections: libEnabled && libRaw?.has_collections === true,
         shelves: libEnabled ? libraryPlacesFrom(libRaw?.shelves) : [],
       };
-      browse.sawShelves ||= browse.library.shelves.length > 0;
       const libBtn = $("browse-section-library");
       if (libBtn) libBtn.hidden = !browse.library.enabled;
       if (!browse.library.enabled && browse.section === "library") {
@@ -8245,6 +8256,10 @@
       browse.library = { enabled: false, libraryOnly: false, sections: [] };
       const libBtn = $("browse-section-library");
       if (libBtn) libBtn.hidden = true;
+    }
+    // One that is back later must not take the viewer away from what they opened since.
+    if (!browse.library.shelves?.some(({ id }) => id === browse.shelf)) {
+      Object.assign(browse, { shelf: "", shelfSort: "" });
     }
     if (!browse.categories.length) {
       browse.loaded = false;
@@ -8558,27 +8573,44 @@
   }
 
   /**
-   * What was picked on one Library shelf may not exist on the next. Wait until that shelf's
-   * lists have dropped it, so the first page asked for is the one that will be shown.
+   * What was picked on one Library shelf may not exist on the next, or on the same one once its
+   * titles changed. Wait until the lists have dropped it, so the first page asked for is the one
+   * that will be shown.
    */
   async function libraryPicksSettled(gen) {
+    const unsettled = () => browse.facetsStale || browse.facets.scope !== browse.facetsScope;
     let load = null;
-    while (gen === browse.gen && libraryPicked() && browse.facets.scope !== browse.facetsScope && load !== browse.facetsLoad) {
+    while (gen === browse.gen && libraryPicked() && unsettled() && load !== browse.facetsLoad) {
       load = browse.facetsLoad;
       await load;
     }
   }
 
+  /** Ask again for the titles of the smart playlist that is open, and for what they can be narrowed by. */
+  function refreshOpenShelf() {
+    if (!browse.feed?.startsWith("library:shelf:")) return false;
+    browse.facetsStale = true;
+    browse.facetsLoad = loadLibraryFacets(browse.facetsScope);
+    loadFeed(browse.feed, { refresh: true });
+    return true;
+  }
+
   /**
    * Watching something moves titles between watch states, and with them every page of the shelf.
    * A smart playlist can go by the watch state too. Which ones do, only the brain knows, and
-   * one can run empty or have something again.
+   * one can run empty or have something for the first time.
    */
   function refreshLibraryAfterWatching() {
     const filtered = browse.filters.watch !== "all" && browse.feed?.startsWith("library:");
-    if (filtered || browse.feed?.startsWith("library:shelf:")) loadFeed(browse.feed);
-    // A load that is still under way will tell anyway.
-    if (browse.sawShelves && browse.loaded && browse.settled === browse.loads) loadBrowse({ quiet: true, visit: true });
+    if (!refreshOpenShelf() && filtered) loadFeed(browse.feed);
+    refreshShelvesAfterWatching();
+  }
+
+  function refreshShelvesAfterWatching() {
+    // The next visit loads them.
+    if (!browse.loaded) return;
+    if (browse.settled !== browse.loads) browse.watchedSince = true;
+    else if (browse.library.enabled) loadBrowse({ quiet: true, visit: true });
   }
 
   /** Forget the filters and what they were picked from: another viewer may not see either. */
@@ -8587,6 +8619,7 @@
     browse.facetsGen++;
     browse.filters = anyTitle();
     browse.facets = noFacets();
+    browse.facetsStale = false;
   }
 
   function facetsFrom(scope, raw) {
@@ -8643,6 +8676,7 @@
     const gen = ++browse.facetsGen;
     const res = await getJson(`/api/v1/library/facets?section=${encodeURIComponent(scope)}`, abort.signal).catch(() => null);
     if (gen !== browse.facetsGen) return;
+    browse.facetsStale = false;
     // No answer says nothing new about the same shelf.
     const sameShelf = browse.facets.scope === scope;
     if (!res && sameShelf) return;
@@ -8876,14 +8910,17 @@
     browseView: () => ({ section: browse.section, loaded: browse.loaded, sections: [...new Set(browse.categories.map((c) => c.section))], shelves: browse.categories.map((c) => c.id) }),
   };
 
-  async function loadFeed(feed, { append = false, reconnect = false } = {}) {
+  /** `refresh` asks again for every page that is on screen, so the place in the grid stays. */
+  async function loadFeed(feed, { append = false, reconnect = false, refresh = false } = {}) {
     browse.abort?.abort();
     const abort = new AbortController();
     browse.abort = abort;
     const gen = ++browse.gen;
     const removed = (feed.startsWith("saved_") || feed.startsWith("radar_")) ? [] : null;
     browse.savedRemovals = removed;
-    const page = append ? browse.page + 1 : 1;
+    if (!append && !refresh) browse.page = 0;
+    const first = append ? browse.page + 1 : 1;
+    const page = refresh ? Math.max(1, browse.page) : first;
     browse.feed = feed;
     const grid = $("browse-grid");
     const more = $("browse-more");
@@ -8906,7 +8943,7 @@
     } else {
       more.disabled = true;
     }
-    const params = new URLSearchParams({ page: String(page) });
+    const params = new URLSearchParams({ page: String(first) });
     // "4K ready" and similar per-TV facts on Tonight shelves are for the TV you're browsing for.
     if (feed.startsWith("tonight:") && activeDevice()?.id) params.set("device", activeDevice().id);
     let filtered = false;
@@ -8921,8 +8958,12 @@
           if (value && !(key === "watch" && value === "all")) params.set(key, value);
         }
       }
-      const res = await getJson(`/api/v1/feed/${encodeURIComponent(feed)}?${params}`, abort.signal);
+      const pages = await Promise.all(Array.from({ length: page - first + 1 }, (_, n) => {
+        params.set("page", String(first + n));
+        return getJson(`/api/v1/feed/${encodeURIComponent(feed)}?${params}`, abort.signal);
+      }));
       if (gen !== browse.gen) return;
+      const res = pages.at(-1);
       const seen = new Set(append ? [...grid.children].map((li) => li.dataset.id) : []);
       const nowMins = minutesOfDay(new Date());
       const filterWatched = hideWatched
@@ -8930,7 +8971,7 @@
         && !feed.startsWith("saved_")
         && !feed.startsWith("radar_")
         && !feed.startsWith("library:");
-      const rawItems = (Array.isArray(res?.items) ? res.items : [])
+      const rawItems = pages.flatMap((each) => (Array.isArray(each?.items) ? each.items : []))
         .map((item) => ({ item, title: titleFromItem(item) }))
         .filter(({ title }) => title && !removed?.some((matches) => matches(title.mediaId, title.workId))
           && !seen.has(title.mediaId) && seen.add(title.mediaId));
@@ -8967,6 +9008,11 @@
       else setText($("browse-status"), "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
     } catch (error) {
       if (gen !== browse.gen || abort.signal.aborted) return;
+      // No answer changes nothing about what this feed shows already, unless it may not be seen.
+      if (refresh && browse.page > 0 && !isContentBlockedError(error)) {
+        more.hidden = !browse.hasMore;
+        return;
+      }
       if (!append) grid.replaceChildren();
       if (isContentBlockedError(error)) {
         setText($("browse-status"), contentBlockedMessage(error));
@@ -8980,7 +9026,7 @@
       $("browse-retry").hidden = false;
       $("browse-retry").onclick = () => {
         haptic();
-        loadFeed(feed, { append });
+        loadFeed(feed, { append, refresh });
       };
     } finally {
       if (gen === browse.gen) {
@@ -22032,13 +22078,23 @@
     browse.gen++;
     browse.savedRemovals = null;
     browse.loaded = false;
+    // Nor may an answer that is still on its way bring back what is forgotten here.
+    browse.loads++;
     resetLibraryFilters();
     browse.categories = [];
     browse.anime = [];
     browse.feed = null;
     browse.groupKey = null;
-    Object.assign(browse, { shelf: "", shelfSort: "", sawShelves: false });
+    // What the household calls its tabs and playlists is not for every viewer. Until the next
+    // one's own have loaded there is nothing to tap, and nothing to hear.
+    browse.library = { enabled: false, libraryOnly: false, sections: [] };
+    Object.assign(browse, { shelf: "", shelfSort: "", facetsScope: "", chipsPlace: "" });
+    renderShelfGroups([]);
     renderLibraryShelves();
+    $("shelf-chips").replaceChildren();
+    $("shelf-chips").hidden = true;
+    $("shelf-chips").setAttribute("aria-label", "Shelf picks");
+    $("browse-grid").setAttribute("aria-label", "Titles");
     browse.selection.clear();
     browse.scrollY = 0;
     $("browse-grid").replaceChildren();

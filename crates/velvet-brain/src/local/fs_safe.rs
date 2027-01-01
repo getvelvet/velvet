@@ -218,6 +218,16 @@ pub fn open_absolute_dir(path: &Path) -> io::Result<File> {
     darwin::open_absolute_dir(path)
 }
 
+/// A directory of Velvet's own, like the one its configuration is in. Links on
+/// the way to it are followed, and the rules for library roots don't apply.
+pub fn open_trusted_dir(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)
+}
+
 pub fn read_sentinel_stamp(root: &File, sentinel_name: &str) -> io::Result<String> {
     let marker = open_regular_anchored(root, Path::new(sentinel_name))?;
     let before = revision(&marker.metadata()?);

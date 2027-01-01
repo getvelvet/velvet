@@ -139,17 +139,17 @@ Each file is one shelf under **Collections** in your Library, in the order of th
 | `path` | Where the file is in its library, like `Kids/Bambi (1942).mkv` | the same |
 | `year` | Release year. An unknown one counts as 0 | `is`, `isnot`, `greaterthan`, `lessthan` |
 | `playcount` | `1` once you have watched the film, or every episode you have of the show, and `0` before | the same as `year` |
-| `dateadded` | The day a title was added, in UTC, like `2026-12-31` | the same as `year`, and `inthelast`, `notinthelast` with `30 days`, `2 weeks`, `6 months` or `1 year` |
+| `dateadded` | The day a title was added, in UTC, like `2026-12-31` | the same as `year`, Kodi's `after` and `before` (the same as `greaterthan` and `lessthan`), and `inthelast`, `notinthelast` with `30 days`, `2 weeks`, `6 months` or `1 year` |
 
-Text is compared in any case. A `path` starts below the library's own folder, or below the address of a WebDAV server, and takes `/` or `\`. Jellyfin and Plex don't tell Velvet where their files are, so no path fits their titles.
+Text is compared in any case. A `path` starts below the library's own folder, or below the address of a WebDAV server, and takes `/` or `\`. Jellyfin and Plex don't tell Velvet where their files are, so no `path` rule fits a title that only they have. That includes `isnot` and `doesnotcontain`.
 
-`<order>` takes `title`, `sorttitle`, `year`, `dateadded`, `rating`, `playcount` or `random`, with `direction` `ascending` (the default) or `descending`. Without an order, the newest titles come first. A random order is different for each viewer and changes at midnight UTC.
+`<order>` takes `title`, `sorttitle`, `year`, `dateadded`, `rating`, `playcount` or `random`, with `direction` `ascending` (the default) or `descending`. `title` goes by the title as Velvet shows it, and `sorttitle` by the `<sorttitle>` of `.nfo` files where there is one. `rating` goes by the score on the card, which for anime linked to AniList is AniList's. Without an order, the newest titles come first. A random order is different for each viewer and changes at midnight UTC.
 
 **What is on a shelf stays where it was.** A playlist only looks into your libraries: its titles are still under Movies and TV Shows. It also finds films and shows in libraries with a tab of their own. Home videos, folders of clips and extras are never on one.
 
 **Every viewer gets their own.** Age limits and the libraries a profile may use come before the rules, and `playcount` goes by what that viewer has watched. A shelf with nothing for a viewer isn't shown to them, not even its name.
 
-**A playlist Velvet doesn't fully understand is skipped.** That goes for any other type, field, operator or element, because leaving out one rule would show more than you asked for. Kodi writes `after` and `before` for dates: change them to `greaterthan` and `lessthan`. The Brain's log says which file was skipped and why. Files have to be UTF-8 and no larger than 64 KiB, links aren't followed, and the first 64 files count.
+**A playlist Velvet doesn't fully understand is skipped.** That goes for any other type, field, operator or element, and for elements nested where they don't belong, because leaving out one rule would show more than you asked for. The Brain's log says why, like `reason="unsupported-field"`. It doesn't name the file, only a code made from its name: the first 8 characters of `printf '%s' 'Date Night.xsp' | shasum -a 256`. Files have to be UTF-8 and no larger than 64 KiB, links aren't followed, and the first 64 files count.
 
 ## What needs setup
 

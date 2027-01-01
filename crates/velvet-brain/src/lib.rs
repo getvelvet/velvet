@@ -207,6 +207,9 @@ pub struct BrainState {
     /// source URL).
     #[cfg(test)]
     pub(crate) artwork_test_origin: Mutex<Option<String>>,
+    /// What catalog plugins would answer to `details:` feeds, by feed.
+    #[cfg(test)]
+    pub(crate) details_test_feeds: Mutex<HashMap<String, MediaItem>>,
     /// Keys of background jobs in flight (feed refreshes, still prewarms) so
     /// repeated requests never stack duplicate work. Always released via
     /// [`BackgroundJobGuard`] on drop.
@@ -863,6 +866,8 @@ impl BrainState {
             artwork_sources_persisted: Mutex::new(HashSet::new()),
             #[cfg(test)]
             artwork_test_origin: Mutex::new(None),
+            #[cfg(test)]
+            details_test_feeds: Mutex::default(),
             background_jobs: Arc::new(Mutex::new(HashSet::new())),
             anilist_limiter: Mutex::new(crate::anime::AniListLimiter::new()),
             single_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -5850,7 +5855,13 @@ impl BrainState {
             (kind.tmdb_path(), kind)
         };
         let feed = format!("details:{feed_path}:{tmdb_id}");
-        let detailed = match self.plugins.fetch_feed(&feed, 1).await {
+        let fetched = self.plugins.fetch_feed(&feed, 1).await;
+        #[cfg(test)]
+        let fetched = match self.details_test_feeds.lock().unwrap().get(&feed) {
+            Some(item) => Ok(vec![item.clone()]),
+            None => fetched,
+        };
+        let detailed = match fetched {
             Ok(mut items) => items.drain(..).next(),
             Err(err) => {
                 tracing::debug!(media_id, error = %err, "metadata hydration failed");
