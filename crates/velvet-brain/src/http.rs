@@ -6,7 +6,7 @@ mod drain;
 mod handoff_tests;
 pub(crate) mod payload;
 mod setup_addon_import;
-mod setup_libraries;
+pub(crate) mod setup_libraries;
 mod setup_plugins;
 pub(crate) use admin::{ADMIN_HEADER, SETUP_HEADER};
 

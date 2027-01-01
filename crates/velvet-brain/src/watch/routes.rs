@@ -130,6 +130,32 @@ fn not_found() -> Response {
     (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response()
 }
 
+fn gone() -> Response {
+    (StatusCode::GONE, Json(json!({"error": "gone"}))).into_response()
+}
+
+/// Whether `session` may still serve media of `revision`. Ask again after every wait:
+/// its local lease can be revoked, or its media change, in the meantime.
+#[allow(clippy::result_large_err)]
+fn still_current(session: &Session, revision: u32) -> Result<(), Response> {
+    if session.lease_revoked() {
+        return Err(gone());
+    }
+    if revision != session.revision() {
+        return Err(not_found());
+    }
+    Ok(())
+}
+
+/// Why `session` has no media: a revoked lease explains any error.
+fn media_error(session: &Session, err: WatchError) -> Response {
+    if session.lease_revoked() {
+        gone()
+    } else {
+        error_reply(err)
+    }
+}
+
 fn error_reply(err: WatchError) -> Response {
     match err {
         WatchError::NotFound => not_found(),
@@ -197,6 +223,7 @@ fn media_session(
         return Err(not_found());
     }
     let revision = session.revision();
+    still_current(&session, revision)?;
     let requested = query
         .into_iter()
         .flat_map(|q| q.split('&'))
@@ -249,11 +276,11 @@ async fn index_playlist(
             .event_playlist_at_revision(&session, revision)
             .await
         {
-            Ok((generation, raw)) if revision == session.revision() => {
-                playlist_reply(hls::rewrite_event_playlist(&raw, generation, &q))
-            }
-            Ok(_) => not_found(),
-            Err(err) => error_reply(err),
+            Ok((generation, raw)) => match still_current(&session, revision) {
+                Ok(()) => playlist_reply(hls::rewrite_event_playlist(&raw, generation, &q)),
+                Err(reply) => reply,
+            },
+            Err(err) => media_error(&session, err),
         },
         _ => not_found(),
     }
@@ -288,8 +315,8 @@ async fn master_playlist(
     };
     let q = session.media_query_for(revision);
     let plan = session.plan();
-    if revision != session.revision() {
-        return not_found();
+    if let Err(reply) = still_current(&session, revision) {
+        return reply;
     }
     playlist_reply(hls::master_playlist(
         "index.m3u8",
@@ -307,12 +334,13 @@ async fn serve_scratch(
     content_type: &'static str,
     revision: u32,
 ) -> Response {
-    let Ok(body) = read_scratch(path).await else {
+    let body = read_scratch(path).await;
+    if let Err(reply) = still_current(session, revision) {
+        return reply;
+    }
+    let Ok(body) = body else {
         return not_found();
     };
-    if revision != session.revision() {
-        return not_found();
-    }
     session.touch_media(body.len() as u64);
     (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response()
 }
@@ -323,12 +351,13 @@ async fn serve_init_scratch(
     path: std::path::PathBuf,
     revision: u32,
 ) -> Response {
-    let Ok(body) = super::read_init_segment(session, path).await else {
+    let body = super::read_init_segment(session, path).await;
+    if let Err(reply) = still_current(session, revision) {
+        return reply;
+    }
+    let Ok(body) = body else {
         return not_found();
     };
-    if revision != session.revision() {
-        return not_found();
-    }
     session.touch_media(body.len() as u64);
     (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp4")], body).into_response()
 }
@@ -356,7 +385,7 @@ async fn vod_init(
         .await
     {
         Ok(path) => serve_init_scratch(&session, path, revision).await,
-        Err(err) => error_reply(err),
+        Err(err) => media_error(&session, err),
     }
 }
 
@@ -383,7 +412,7 @@ async fn vod_segment(
             state.watch.maybe_prewarm_auto_embedded_subtitle(&session);
             reply
         }
-        Err(err) => error_reply(err),
+        Err(err) => media_error(&session, err),
     }
 }
 
@@ -424,7 +453,7 @@ async fn event_segment(
             }
             reply
         }
-        Err(err) => error_reply(err),
+        Err(err) => media_error(&session, err),
     }
 }
 
@@ -455,8 +484,8 @@ pub(crate) fn screen_prefers_mse_stream(screen: &ScreenCaps) -> bool {
 }
 
 /// The body of `/stream.mp4`. It ends cleanly only once `ffmpeg` finished the title and every
-/// fragment went out. Anything else that stops it (idle teardown, a cancel, a newer revision,
-/// a stalled source) is an error, so hyper aborts the chunked reply and the player knows to
+/// fragment went out. Anything else that stops it (idle teardown, a cancel, a revoked lease, a
+/// newer revision, a stalled source) is an error, so hyper aborts the chunked reply and the player knows to
 /// reconnect instead of taking a clean end for the end of the title.
 fn pipe_body_stream(
     pipe: Arc<super::stream::StreamPipe>,
@@ -506,6 +535,7 @@ fn pipe_body_stream(
             if *st.shutdown.borrow()
                 || *st.cancel.borrow()
                 || st.session.is_closed()
+                || st.session.lease_revoked()
                 || st.session.revision() != st.revision
             {
                 return cancelled(&st);
@@ -677,8 +707,11 @@ async fn remux_stream(
         .filter(|v| v.is_finite() && *v >= 0.0);
     let pipe = match state.watch.open_stream(&session, from_secs, revision).await {
         Ok(pipe) => pipe,
-        Err(err) => return error_reply(err),
+        Err(err) => return media_error(&session, err),
     };
+    if let Err(reply) = still_current(&session, revision) {
+        return reply;
+    }
     let body_stream = pipe_body_stream(pipe, state.watch.clone(), session, revision);
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
@@ -815,7 +848,7 @@ async fn subtitle_file(
         .subtitle_vtt(&state, id, from_secs, hls_seg, variant)
         .await
     {
-        Some(vtt) if !session.is_closed() && revision == session.revision() => (
+        Some(vtt) if !session.is_closed() && still_current(&session, revision).is_ok() => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "text/vtt; charset=utf-8"),
@@ -824,7 +857,7 @@ async fn subtitle_file(
             vtt,
         )
             .into_response(),
-        _ => not_found(),
+        _ => media_error(&session, WatchError::NotFound),
     }
 }
 
@@ -854,6 +887,10 @@ async fn session_context(
     let cleanup = ["/end", "/release", "/handoff/revoke"]
         .into_iter()
         .any(|path| request.uri().path().ends_with(path));
+    // Nothing can be claimed, resumed or handed off once its local file is off limits.
+    if !cleanup && session.lease_revoked() {
+        return gone();
+    }
     if !cleanup && id != viewer::GUEST && id != velvet_db::HOUSEHOLD_VIEWER {
         match state.db.viewer_retired(&id).await {
             Ok(false) => {}

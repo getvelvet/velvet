@@ -504,7 +504,7 @@ fn normalize_imdb_input(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed)
 }
 
-async fn set_file_match(
+pub(crate) async fn set_file_match(
     State(state): State<Arc<BrainState>>,
     AxumPath(file_id): AxumPath<String>,
     payload: Result<Json<SetFileMatchRequest>, JsonRejection>,
@@ -555,6 +555,28 @@ async fn set_file_match(
         ));
     }
 
+    // A task of its own: a client that hangs up must not leave the match changed
+    // but what it unlinked still playing.
+    let apply = apply_file_match(state, file_id, request.clear, tmdb_id, imdb_id);
+    let viewer = velvet_db::viewer::current();
+    tokio::spawn(velvet_db::viewer::scope(viewer, apply))
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not persist local file match",
+            )
+        })?
+}
+
+/// Write a validated match and end what it unlinked, both under the publish gate.
+async fn apply_file_match(
+    state: Arc<BrainState>,
+    file_id: String,
+    clear: bool,
+    tmdb_id: Option<i64>,
+    imdb_id: Option<String>,
+) -> Result<Json<SetFileMatchResponse>, ApiError> {
     let mut gate = state.local.publish_gate.lock().await;
     let file = state
         .db
@@ -585,7 +607,7 @@ async fn set_file_match(
         ));
     }
 
-    let updated = if request.clear {
+    let updated = if clear {
         state
             .db
             .local_set_match(&file_id, None, None, None, MATCH_STATE_UNMATCHED)

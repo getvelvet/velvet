@@ -610,6 +610,8 @@ async fn what_plays_an_extra_ends_with_its_link_to_a_title() {
     brain.scan_local_libraries().await.unwrap();
     assert!(source(extra).await.is_none());
     assert_eq!(watch().await, 410);
+    let handoff = format!("watch/{}/handoff", session["sid"].as_str().unwrap());
+    assert_eq!(tv.call(Method::POST, &handoff, None).await.0, 410);
     assert_eq!(range(&held).await, StatusCode::GONE);
     assert_eq!(range(&beside).await, StatusCode::PARTIAL_CONTENT);
 
@@ -643,6 +645,182 @@ async fn what_plays_an_extra_ends_with_its_link_to_a_title() {
         .1
         .revoke();
     assert_eq!(range(&last).await, StatusCode::GONE);
+}
+
+/// Nor may Watch Here serve what `ffmpeg` already made of it, or go on making more.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_remux_ends_with_the_lease_of_its_file() {
+    use crate::watch::lanes::{AudioPlan, Lane, LanePlan, PlaylistKind, VideoCopy};
+    use crate::watch::{NewSession, SessionMeta, SourceOrigin, SourceRecord, supervisor};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Starts an event playlist or a fragmented MP4, whichever is asked for, and idles.
+    const FFMPEG: &str = r#"#!/bin/sh
+for last; do :; done
+if [ "$last" = pipe:1 ]; then
+    for name in ftyp moov moof mdat; do printf "\\000\\000\\000\\014${name}\\000\\000\\000\\000"; done
+else
+    d=$(dirname "$last")
+    printf i > "$d/init.mp4"
+    printf s > "$d/0.m4s"
+    printf '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4.0,\n0.m4s\n' > "$last"
+fi
+exec sleep 30
+"#;
+
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let film = "Dune (2021) {tmdb-5}";
+    lib.video(&format!("{film}/Dune (2021).mp4"));
+    lib.video(&format!("{film}/Extras/Making of.mp4"));
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let ffmpeg = lib.dir.path().join("ffmpeg");
+    fs::write(&ffmpeg, FFMPEG).unwrap();
+    fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+    brain
+        .watch
+        .set_ffmpeg_for_tests(Some(supervisor::FfmpegInfo {
+            path: ffmpeg,
+            version: "fake".into(),
+            supports_readrate_initial_burst: true,
+        }));
+
+    let extras = tv.get("media/movie:5").await["extras"].clone();
+    let id = extras[0]["id"].as_str().unwrap().to_owned();
+    let extra = brain.local_source(Some(file_id(&id).unwrap()), None).await;
+    let extra = extra.unwrap().unwrap();
+    let start = |playback_id: &str| {
+        let source = SourceRecord::from_origin(
+            playback_id.into(),
+            SourceOrigin::Local(extra.clone()),
+            Some("Making of.mp4".into()),
+            None,
+            None,
+            None,
+            (Some(id.clone()), None, None),
+        );
+        let new = NewSession {
+            source,
+            plan: LanePlan {
+                lane: Lane::Remux {
+                    video: VideoCopy {
+                        tag_hvc1: false,
+                        strip_dv: false,
+                    },
+                    audio: AudioPlan::Aac { night: false },
+                    playlist: PlaylistKind::Event,
+                },
+                handoff_reason: None,
+                truth: String::new(),
+                print: String::new(),
+                mime: None,
+            },
+            keyframes_ms: None,
+            cue_index: None,
+            start_secs: 0.0,
+            meta: SessionMeta::default(),
+            owner_principal: "test".into(),
+            playback_id: playback_id.into(),
+            audio_channels: None,
+            debrid_lease: None,
+            addon_hold: None,
+        };
+        brain.watch.create_session(new).unwrap()
+    };
+    let (hls, mp4) = (start("hls"), start("mp4"));
+    let get = async |session: &crate::watch::Session, file: &str, capability: &str| {
+        let url = format!(
+            "{}/api/v1/watch/{}/{file}?c={capability}",
+            tv.base, session.sid
+        );
+        tv.http.get(url).send().await.unwrap()
+    };
+    let status = async |session: &crate::watch::Session, file: &str| {
+        let reply = get(session, file, session.capability()).await;
+        reply.status().as_u16()
+    };
+    let buffered = ["index.m3u8", "master.m3u8", "ev/1/init.mp4", "ev/1/0.m4s"];
+    for file in buffered {
+        assert_eq!(status(&hls, file).await, 200, "{file}");
+    }
+    let mut stream = get(&mp4, "stream.mp4", mp4.capability()).await;
+    assert_eq!(stream.status(), 200);
+    assert!(stream.chunk().await.unwrap().is_some());
+    assert_eq!(brain.watch.running_children().await, 2);
+
+    extra.lease.revoke();
+    for file in buffered {
+        assert_eq!(status(&hls, file).await, 410, "{file}");
+    }
+    for file in ["stream.mp4", "subs/0.vtt", "file"] {
+        assert_eq!(status(&mp4, file).await, 410, "{file}");
+    }
+    // Only for who could watch it: to others the session does not exist.
+    assert_eq!(get(&hls, "index.m3u8", "wrong").await.status(), 404);
+    // The open body fails, and does not end like a title that is over.
+    let wait = Duration::from_secs(5);
+    let rest = async {
+        while stream.chunk().await?.is_some() {}
+        Ok::<_, reqwest::Error>(())
+    };
+    let rest = tokio::time::timeout(wait, rest).await;
+    assert!(rest.expect("the stream must stop").is_err());
+    let stopped = async {
+        for session in [&hls, &mp4] {
+            while session.generation_for_tests().await.1.is_some()
+                || brain.watch.running_children().await > 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    let stopped = tokio::time::timeout(wait, stopped).await;
+    stopped.expect("ffmpeg and its output must go");
+}
+
+/// A client that hangs up does not keep what its match unlinked playing.
+#[tokio::test]
+async fn a_match_by_hand_completes_without_its_client() {
+    use crate::http::setup_libraries::{SetFileMatchRequest, set_file_match};
+    use axum::{Json, extract};
+
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let film = "Dune (2021) {tmdb-5}";
+    let at = format!("{film}/Dune (2021).mp4");
+    lib.video(&at);
+    lib.video(&format!("{film}/Dune (2021) - 4K.mp4"));
+    lib.video(&format!("{film}/Extras/Making of.mp4"));
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let extras = tv.get("media/movie:5").await["extras"].clone();
+    let extra = file_id(extras[0]["id"].as_str().unwrap()).unwrap();
+    let extra = brain.local_source(Some(extra), None).await;
+    let extra = extra.unwrap().unwrap();
+    let main = file_at(&brain, &at).await.file_id;
+
+    let gate = brain.local.publish_gate.lock().await;
+    let request = SetFileMatchRequest {
+        tmdb_id: Some(7),
+        imdb_id: None,
+        clear: false,
+    };
+    let mut request = Box::pin(set_file_match(
+        extract::State(brain.clone()),
+        extract::Path(main),
+        Ok(Json(request)),
+    ));
+    assert!(futures::poll!(request.as_mut()).is_pending());
+    // Now it waits for the gate, and its client is gone.
+    tokio::task::yield_now().await;
+    drop(request);
+    assert!(!extra.lease.is_revoked());
+    drop(gate);
+
+    // The gate is fair, and not free again before both are done.
+    let _gate = brain.local.publish_gate.lock().await;
+    assert_eq!(file_at(&brain, &at).await.tmdb_id, Some(7));
+    assert!(extra.lease.is_revoked());
 }
 
 /// Renamed it is the same extra. Gone it is gone, and back it is back.
