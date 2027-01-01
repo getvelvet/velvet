@@ -211,6 +211,68 @@ class ProtocolV2Test {
     }
 
     @Test
+    fun nativeSpecialKeepsSeasonZeroAcrossSpineBindingResolvePlayAndHistory() {
+        val detail = WorkDetailAdapter.toSeriesDetailJson(JSONObject(
+            """{"work_id":71,"active_work_id":72,"spine":[{"work_id":71},{"work_id":72}],
+                "units":[{"unit":1,"unit_kind":"episode","progress":{"position_secs":315}},
+                         {"unit":1,"unit_kind":"special","display_season":2,"progress":{"position_secs":95}}],
+                "next_up":{"work_id":72,"unit_kind":"special","unit":1}}""",
+        ))
+        val rows = detail.getJSONArray("episodes")
+        assertEquals(2, rows.getJSONObject(0).getInt("season"))
+        assertEquals(0, detail.getJSONObject("next_up").getInt("season"))
+        val special = rows.getJSONObject(1)
+        assertEquals(0, special.getInt("season"))
+        assertEquals(2, special.getInt("display_season"))
+        val context = WorkDetailAdapter.bindSpinePart(
+            PlayContext.of("work:71", detail.getJSONObject("item"), 0, 1).copy(displaySeason = 2),
+            detail, seasonIsSpineIndex = true,
+        )
+        assertEquals(72L, context.effectiveWireWorkId)
+        assertEquals(95.0, context.resumeSecs(), 0.0)
+        assertEquals(0, context.resolveRequest("tv").getInt("season"))
+        assertEquals(0, StreamPayloads.playRequest(JSONObject(), context, "tv").getInt("season"))
+        assertEquals(0 to 1, ProgressReports.wireUnit(context))
+        val queue = PlaybackSeriesQueue(context.copy(season = 2, displaySeason = null), tmdbId = 0L)
+        queue.mergeSeries(detail)
+        val next = requireNotNull(queue.nextEpisode())
+        val queued = queue.buildContextFor(next.season, next.episode, next.displaySeason)
+        assertEquals(0 to 1, ProgressReports.wireUnit(queued))
+        assertEquals(72L, queued.effectiveWireWorkId)
+        assertEquals(2, queued.displaySeason)
+        assertTrue(MediaIds.namesSpinePart("work:71", 0, 2))
+        assertFalse(MediaIds.namesSpinePart("work:71", 0))
+        val first = JSONObject("""{"episodes":[{"season":0,"episode":1}]}""")
+        queue.mergeSeason(1, first)
+        assertTrue(queue.applyWatchedChanged("work:72", "episode", true, 0, 1, 72L))
+        assertTrue(special.getJSONObject("progress").getBoolean("watched"))
+        assertFalse(rows.getJSONObject(0).getJSONObject("progress").optBoolean("watched"))
+        assertFalse(queue.episodesFor(1).single().has("progress"))
+        assertTrue(queue.applyWatchedChanged("work:72", "episode", false, 0, 1, 72L))
+        val cache = EpisodeProgress()
+        cache.remember(context, context.item!!.getJSONObject("progress"))
+        assertEquals(0.0, cache.apply(context.copy(season = 2, displaySeason = null, item = null)).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun standaloneSpecialUsesTheWorkLocalSeasonForDetailPagesAndNextUp() {
+        val raw = JSONObject("""{"work_id":74,"spine":[{"work_id":74,"entity_kind":"special"}],
+            "units":[{"unit":1,"unit_kind":"special","progress":{"position_secs":110}}],
+            "next_up":{"unit_kind":"special","unit":1}}""")
+        val detail = WorkDetailAdapter.toSeriesDetailJson(raw)
+        val page = WorkDetailAdapter.toSeasonEpisodesJson(raw, 1, "work:74")
+        for (payload in listOf(detail, page)) {
+            val row = payload.getJSONArray("episodes").getJSONObject(0)
+            assertEquals(1, row.getInt("season"))
+            assertEquals(1, row.getJSONObject("progress").getInt("season"))
+        }
+        assertEquals(1, detail.getJSONObject("next_up").getInt("season"))
+        val play = WorkDetailAdapter.bindSpinePart(PlayContext.of("work:74", detail.getJSONObject("item"), 1, 1), detail)
+        assertEquals(1 to 1, ProgressReports.wireUnit(play))
+        assertEquals(110.0, play.resumeSecs(), 0.0)
+    }
+
+    @Test
     fun arrivalFollowsTheBoundWorkNotTheSpineIndexOrTmdbAlias() {
         val cache = EpisodeProgress()
         val rail = JSONObject(

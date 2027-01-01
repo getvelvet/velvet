@@ -113,6 +113,7 @@ pub fn episodeTag(buf: []u8, season: u16, episode: u16) []const u8 {
 pub const UpNextRef = struct { season: u16, episode: u16, display_season: ?u16 = null };
 
 pub const AnimeAiringInfo = struct {
+    ended: bool = false,
     next_episode: ?u32 = null,
     next_airing_at: ?i64 = null,
     episode_count: ?u32 = null,
@@ -300,6 +301,9 @@ pub const MediaItem = struct {
     backdrop_is_composed: bool = false,
     /// Ended-series run (`velvet_proto::SeriesRun`): the One-Weekend Miniseries lens leads with it.
     run: ?SeriesRun = null,
+    /// Provenance follows the card through Detail and Seasons, including after feed eviction.
+    owned: ?bool = null,
+    ended: ?bool = null,
     /// `print_ready == "4K ready"`: a verified cached 4K print exists for THIS TV.
     print_ready: bool = false,
     /// Whether this title is in the household Saved ("save for later") list.
@@ -352,6 +356,8 @@ pub const MediaItem = struct {
             .poster_has_title = self.poster_has_title,
             .backdrop_is_composed = self.backdrop_is_composed,
             .run = self.run,
+            .owned = self.owned,
+            .ended = self.ended,
             .print_ready = self.print_ready,
             .saved = self.saved,
             .watched = self.watched,
@@ -959,11 +965,18 @@ pub const PosterSize = enum {
     }
 };
 
+pub const frame_rate_delays = [_]u8{ 0, 2, 4, 5, 6, 8, 10 };
+
+pub fn audioDelayAt(idx: usize) i16 {
+    return @as(i16, @intCast(@min(idx, 40))) * 25 - 500;
+}
+
 pub const SettingsRowId = enum {
     // Audio
     audio_output,
     volume_leveling,
     audio_lang,
+    audio_delay_ms,
     nav_sound,
     // Playback
     seek_step,
@@ -971,6 +984,7 @@ pub const SettingsRowId = enum {
     skip_segments,
     chapters,
     match_frame_rate,
+    frame_rate_delay_secs,
     instant_trailer,
     trailer_sound,
     reduced_motion,
@@ -998,6 +1012,7 @@ pub const SettingsRowId = enum {
     device_codecs,
     about_velvet,
     hide_watched,
+    owned_only,
     blur_unwatched,
     wrestling_section,
     clear_cache,
@@ -1034,7 +1049,7 @@ pub const SettingsRowId = enum {
 
     pub fn isToggle(self: SettingsRowId) bool {
         return switch (self) {
-            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .blur_unwatched, .wrestling_section => true,
+            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .owned_only, .blur_unwatched, .wrestling_section => true,
             else => false,
         };
     }
@@ -1051,6 +1066,8 @@ pub const SettingsRowId = enum {
             .default_felt => 5,
             .poster_size => PosterSize.ALL.len,
             .seek_step => 3,
+            .audio_delay_ms => 41,
+            .frame_rate_delay_secs => frame_rate_delays.len,
             .skip_segments => 4,
             .lights_out => LightsOut.LADDER_LEN,
             .sub_default => 3,

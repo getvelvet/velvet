@@ -43,6 +43,13 @@ class VelvetBrainClient(
     @Volatile private var profile: VelvetDeviceProfile,
     private val listener: Listener,
 ) {
+    var ownedOnly: Boolean = false
+
+    private fun HttpUrl.episodes(owned: Boolean = ownedOnly): HttpUrl = newBuilder()
+        .addQueryParameter("inline_specials", "1")
+        .apply { if (owned) addQueryParameter("owned_only", "1") }
+        .build()
+
     /** Worker-thread-parsed catalog response along with its precomputed artwork plan. */
     data class ParsedPayload(
         val raw: String,
@@ -1219,7 +1226,7 @@ class VelvetBrainClient(
         prefetch: Boolean = false,
         onResult: (Result<ParsedPayload>) -> Unit,
     ): Call? {
-        val url = apiUrl("series", showId)?.newBuilder()?.addQueryParameter("inline_specials", "1")?.build()
+        val url = apiUrl("series", showId)?.episodes()
         if (url == null) {
             onResult(Result.failure(IOException("Bad brain URL")))
             return null
@@ -1241,7 +1248,7 @@ class VelvetBrainClient(
         fetchSeason(tmdbId.toString(), season, onResult)
 
     fun fetchSeason(showId: String, season: Int, onResult: (Result<ParsedPayload>) -> Unit) {
-        val url = apiUrl("series", showId, "season", season.toString())?.newBuilder()?.addQueryParameter("inline_specials", "1")?.build()
+        val url = apiUrl("series", showId, "season", season.toString())?.episodes()
             ?: return onResult(Result.failure(IOException("Bad brain URL")))
         execute(
             slow,
@@ -1264,6 +1271,7 @@ class VelvetBrainClient(
         token: String?,
         expectedTotal: Int,
         scope: ViewerScope,
+        owned: Boolean,
     ): JSONArray {
         val all = JSONArray()
         var from = 1
@@ -1274,7 +1282,7 @@ class VelvetBrainClient(
             if (scope !== viewer) throw SupersededSession()
             val base = "${scope.baseUrl}/api/v1/works/$workId/units".toHttpUrlOrNull()
                 ?: throw IOException("Bad brain URL")
-            val url = base.newBuilder()
+            val url = base.episodes(owned).newBuilder()
                 .addQueryParameter("from", from.toString())
                 .addQueryParameter("limit", pageLimit.toString())
                 .build()
@@ -1318,11 +1326,12 @@ class VelvetBrainClient(
         prefetch: Boolean = false,
         onResult: (Result<ParsedPayload>) -> Unit,
     ): Call? {
+        val owned = ownedOnly
         val url = if (workId != null && workId > 0L) {
             apiUrl("works", workId.toString())
         } else {
             apiUrl("works", "by-media", mediaId)
-        }
+        }?.episodes(owned)
         if (url == null) {
             onResult(Result.failure(IOException("Bad brain URL")))
             return null
@@ -1338,7 +1347,7 @@ class VelvetBrainClient(
                 val totalUnits = workJson.optInt("total_units", 0)
                 val inlineCount = workJson.optJSONArray("units")?.length() ?: 0
                 val fullUnits = if (activeWorkId > 0L && totalUnits > inlineCount) {
-                    fetchAllWorkUnitsSync(activeWorkId, token, totalUnits, scope ?: throw SupersededSession())
+                    fetchAllWorkUnitsSync(activeWorkId, token, totalUnits, scope ?: throw SupersededSession(), owned)
                 } else {
                     null
                 }
@@ -1364,10 +1373,11 @@ class VelvetBrainClient(
         seasonNumber: Int,
         rootMediaId: String,
         partName: String? = null,
+        entityKind: String? = null,
         onResult: (Result<ParsedPayload>) -> Unit,
     ) {
         if (workId <= 0L) return onResult(Result.failure(IOException("Invalid work id")))
-        val base = apiUrl("works", workId.toString(), "units")
+        val base = apiUrl("works", workId.toString(), "units")?.episodes()
             ?: return onResult(Result.failure(IOException("Bad brain URL")))
         val url = base.newBuilder()
             .addQueryParameter("from", "1")
@@ -1423,6 +1433,7 @@ class VelvetBrainClient(
                     seasonNumber = seasonNumber,
                     rootMediaId = rootMediaId,
                     name = partName,
+                    entityKind = entityKind,
                 )
                 ParsedPayload(
                     raw = adapted.toString(),

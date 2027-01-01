@@ -102,6 +102,7 @@ pub const MediaCard = struct {
     fallback_title_size: u16, // 0 = never draw fallback title
     seed: u32,
     is_landscape: bool,
+    portrait_matte: bool = false,
     scale: f32,
     luminance: f32,
     halo: f32, // 0..1 focus ring + warm lamp bloom
@@ -122,6 +123,10 @@ pub const MediaCard = struct {
     watched: bool = false,
     /// Spoiler veil: heavy GPU Gaussian blur on unwatched episode thumbnails.
     blur: bool = false,
+
+    pub fn artWidth(self: MediaCard, w: f32, h: f32) f32 {
+        return if (self.portrait_matte) @min(w, h * (2.0 / 3.0)) else w;
+    }
 };
 
 pub const ScaleAnchor = enum(u8) { left, center, right };

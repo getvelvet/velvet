@@ -219,8 +219,11 @@ object DeviceProfiles {
         // Connected devices can include passive HAL endpoints and, on HDMI source
         // boxes such as Shield, a permanent DummySpeaker. Keep active routes intact.
         val hasHdmi = connected.any { it.kind == AudioSinkKind.HDMI }
+        val hasEarc = connected.any { it.kind == AudioSinkKind.HDMI_EARC }
         val sinks = routed ?: connected.filterNot {
-            it.kind == AudioSinkKind.OTHER || (hasHdmi && it.kind == AudioSinkKind.BUILTIN_SPEAKER)
+            it.kind == AudioSinkKind.OTHER ||
+                ((hasHdmi || hasEarc) && it.kind == AudioSinkKind.BUILTIN_SPEAKER) ||
+                (hasEarc && it.kind == AudioSinkKind.OPTICAL_SPDIF)
         }
         if (sinks.isEmpty()) return AudioOutput.STEREO_PCM
 

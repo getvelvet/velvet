@@ -142,7 +142,7 @@ pub const CardInstance = extern struct {
     light: [4]f32,
     accent: [3]f32,
     decor: [4]f32,
-    texture: [2]f32, // slot, watched badge
+    texture: [3]f32, // slot, watched badge, centered artwork width
 };
 
 const CardTexEntry = struct {
@@ -445,10 +445,10 @@ pub const GlesRenderer = struct {
     pub fn deinitEx(self: *GlesRenderer, gl_valid: bool) void {
         if (gl_valid) {
             const progs = [_]gl.GLuint{
-                self.prog_felt,      self.prog_blur, self.prog_backdrop,
-                self.prog_card,      self.prog_card_blur, self.prog_pie,
-                self.prog_scrub,     self.prog_icon, self.prog_logo,
-                self.prog_glass,     self.prog_swatch,
+                self.prog_felt,  self.prog_blur,      self.prog_backdrop,
+                self.prog_card,  self.prog_card_blur, self.prog_pie,
+                self.prog_scrub, self.prog_icon,      self.prog_logo,
+                self.prog_glass, self.prog_swatch,
             };
             for (progs) |p| {
                 if (p != 0) gl.glDeleteProgram(p);
@@ -846,7 +846,7 @@ pub const GlesRenderer = struct {
 
         const breathing = !card.reduced_motion and card.halo > 0.01;
         if (breathing) self.animated_halo = true;
-        const tex = self.textures.getOrGenerateRef(card.art_key, card.seed, card.is_landscape, card.focus_rgb, card.ambient_rgb);
+        const tex = self.textures.getOrGenerateRef(card.art_key, card.seed, card.is_landscape and !card.portrait_matte, card.focus_rgb, card.ambient_rgb);
         const show_title = !tex.is_uploaded and card.fallback_title_size > 0 and card.fallback_title.len > 0;
         const scrim = if (show_title and !card.slate) @max(card.bottom_scrim, 0.62) else card.bottom_scrim;
 
@@ -878,7 +878,7 @@ pub const GlesRenderer = struct {
             .light = .{ card.luminance, card.halo, if (breathing) 1.0 else 0.0, scrim },
             .accent = .{ card.focus_rgb.r, card.focus_rgb.g, card.focus_rgb.b },
             .decor = .{ card.progress, if (card.hairline) 1.0 else 0.0, card.bar_inset, card.alpha },
-            .texture = .{ @floatFromInt(slot), if (card.watched) 1.0 else 0.0 },
+            .texture = .{ @floatFromInt(slot), if (card.watched) 1.0 else 0.0, card.artWidth(sw, sh) },
         };
 
         // Pre-reserve before queueing so an OOM can never desync `card_draw_cursor` from `PassRun`.

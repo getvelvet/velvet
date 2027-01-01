@@ -722,6 +722,12 @@ body.playing .app {
   display: block;
 }
 
+.card-landscape .card-portrait {
+  background: var(--obsidian);
+  object-fit: contain;
+  object-position: center;
+}
+
 .card-title-scrim {
   position: absolute;
   left: 0;

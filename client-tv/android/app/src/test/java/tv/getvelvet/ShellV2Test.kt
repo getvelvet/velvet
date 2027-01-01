@@ -47,8 +47,14 @@ class ShellV2Test {
                     return identity.challenge(request.body.readUtf8(), requireAuth = false)
                 }
                 requests += "${request.method} $path" to request.body.readUtf8()
-                if (path == "/api/v1/works/by-media/anime:tt0944947") return MockResponse().setResponseCode(404)
+                if (path == "/api/v1/works/by-media/anime:tt0944947?inline_specials=1") return MockResponse().setResponseCode(404)
                 val body = when (path) {
+                    "/api/v1/works/by-media/anime:105248?inline_specials=1&owned_only=1",
+                    "/api/v1/works/by-media/anime:tt0944947?inline_specials=1&owned_only=1",
+                    "/api/v1/works/42?inline_specials=1&owned_only=1" ->
+                        """{"work_id":42,"total_units":1,"units":[],"item":{"id":"al:42","kind":"anime","title":"Show"}}"""
+                    "/api/v1/works/42/units?inline_specials=1&owned_only=1&from=1&limit=100" ->
+                        """{"units":[{"unit":1}],"total":1}"""
                     "/api/v1/discovery" -> discoveryBody
                     "/api/v1/anime/discovery" -> animeBody
                     "/api/v1/series/105248?inline_specials=1" -> SERIES
@@ -236,7 +242,81 @@ class ShellV2Test {
         // An anime card tries the franchise spine first.
         requests.clear()
         activity.onEngineCommand("""{"cmd":"load_work","media_id":"anime:tt0944947","imdb_id":"tt0944947"}""")
-        await("the fallback") { saw("GET /api/v1/works/by-media/anime:tt0944947") && engine.series.size >= 4 }
+        await("the fallback") { saw("GET /api/v1/works/by-media/anime:tt0944947?inline_specials=1") && engine.series.size >= 4 }
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun perTvEpisodeFilterReachesSeriesSeasonAndPagedWork() {
+        discoveryBody = """{"categories":[],"library":{"enabled":true,"library_only":false}}"""
+        val controller = boot()
+        await("hybrid discovery") { saw("GET /api/v1/anime/discovery") }
+        val activity = controller.get()
+        activity.onEngineCommand("""{"cmd":"set_playback_settings","owned_only":true,"audio_delay_ms":-125,"frame_rate_delay_secs":8}""")
+        activity.onEngineCommand("""{"cmd":"load_series","tmdb_id":105248,"media_id":"series:105248"}""")
+        activity.onEngineCommand("""{"cmd":"load_season","tmdb_id":105248,"season":2}""")
+        activity.onEngineCommand("""{"cmd":"load_work","media_id":"al:42","work_id":42}""")
+        val prefs = activity.getSharedPreferences(MainActivity.PREFS, 0)
+        assertEquals(-125, prefs.getInt("audio_delay_ms", 0))
+        assertEquals(8, prefs.getInt("frame_rate_delay_secs", 0))
+        assertTrue(prefs.getBoolean("owned_only", false))
+        await("filtered episodes") {
+            saw("GET /api/v1/series/105248?inline_specials=1&owned_only=1") &&
+                saw("GET /api/v1/series/105248/season/2?inline_specials=1&owned_only=1") &&
+                saw("GET /api/v1/works/42?inline_specials=1&owned_only=1") &&
+                saw("GET /api/v1/works/42/units?inline_specials=1&owned_only=1&from=1&limit=100")
+        }
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun ownedOnlyReplaysPendingAnimeLookupsBeforeTheSpineResolves() {
+        discoveryBody = """{"categories":[],"library":{"enabled":true,"library_only":false}}"""
+        val controller = boot()
+        await("hybrid discovery") { saw("GET /api/v1/anime/discovery") }
+        val activity = controller.get()
+        val engine = Recorder().also { activity.engine = it }
+        val commands = listOf(
+            "105248" to """{"cmd":"load_work","media_id":"anime:105248","tmdb_id":105248}""",
+            "tt0944947" to """{"cmd":"load_work","media_id":"anime:tt0944947","imdb_id":"tt0944947"}""",
+        )
+        for ((id, command) in commands) {
+            activity.onEngineCommand("""{"cmd":"set_playback_settings","owned_only":false}""")
+            engine.series.clear()
+            activity.onEngineCommand(command)
+            // Change the filter before the main looper can deliver the first answer.
+            activity.onEngineCommand("""{"cmd":"set_playback_settings","owned_only":true}""")
+            val lookup = "GET /api/v1/works/by-media/anime:$id?inline_specials=1"
+            await("filtered anime lookup") {
+                saw(lookup) && saw("$lookup&owned_only=1") && engine.series.isNotEmpty()
+            }
+            assertEquals("al:42", JSONObject(engine.series.single()).getJSONObject("item").getString("id"))
+        }
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun ownedOnlyReloadsTheOpenSeriesAndFollowsDiscoveryWithoutForgettingThePreference() {
+        val controller = boot()
+        val activity = controller.get()
+        val engine = Recorder().also { activity.engine = it }
+        val all = "GET /api/v1/series/105248?inline_specials=1"
+        val filtered = "$all&owned_only=1"
+        activity.onEngineCommand("""{"cmd":"set_playback_settings","owned_only":true}""")
+        activity.onEngineCommand("""{"cmd":"load_series","tmdb_id":105248,"media_id":"series:105248"}""")
+        await("no library") { saw(all) && engine.series.isNotEmpty() }
+        fun discovery(only: Boolean) {
+            requests.clear()
+            discoveryBody = """{"categories":[],"library":{"enabled":true,"library_only":$only}}"""
+            activity.onBrainVerified()
+            await("filter refreshed") { saw(if (only) all else filtered) }
+        }
+        discovery(false)
+        discovery(true)
+        discovery(false)
+        requests.clear()
+        activity.onEngineCommand("""{"cmd":"set_playback_settings","owned_only":false}""")
+        await("open series refreshed") { saw(all) }
         controller.pause().stop().destroy()
     }
 

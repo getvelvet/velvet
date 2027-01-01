@@ -747,6 +747,18 @@ class SourceRollbackSeamTest {
     }
 
     @Test
+    fun aHandoffDuringDisplayResyncCancelsAutomaticResume() {
+        start()
+        playA()
+        playback.onDisplayModeSwitchRequested(2)
+        assertTrue(playback.snapshot().paused)
+        movedTo("phone", "pb-1")
+        assertEquals("Playing on iPhone now", notice)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3))
+        assertTrue(playback.snapshot().paused)
+    }
+
+    @Test
     fun aHandoffDuringTheTrialPausesAndDropsTheWayBack() {
         switchToB()
         movedTo("phone", "pb-2")

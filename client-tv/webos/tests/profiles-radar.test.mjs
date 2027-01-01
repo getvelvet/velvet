@@ -55,7 +55,7 @@ function shell(active = "household", language, WebSocket) {
   const elements = new Map([...read("../../web-shell/index.html").matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], element()]));
   const el = id => elements.get(id);
   const document = {
-    ...element(), body: element(), documentElement: element(), createElement: element, getElementById: el,
+    ...element(), body: element(), documentElement: element(), createElement: element, createDocumentFragment: element, getElementById: el,
     createTextNode: textContent => ({ textContent }),
   };
   const storage = new Map(), calls = [], feeds = [], pointers = [], intervals = [], timers = new Map();
@@ -1267,6 +1267,92 @@ test("Undo's delayed HTTP response cannot revive a newer history removal or watc
   }
 });
 
+test("wide cards center a poster on the matte until landscape art arrives", async () => {
+  const { start, applySnapshots, state } = shell();
+  await start();
+  const item = { title: "Show", poster: "/poster.jpg" };
+  const update = () => applySnapshots({ grid: { landscape: true, items: [item] } });
+  update();
+  const card = state.gridCards[0];
+  assert.ok(card.querySelector(".card-portrait"));
+  item.backdrop = "/backdrop.jpg";
+  update();
+  assert.equal(card.querySelector(".card-portrait"), null);
+  assert.ok(card.querySelector(".card-img"));
+});
+
+test("standalone AniList special keeps its season-one unit across detail, pagination and playback", async () => {
+  const { start, server, executeCommand, requests, feeds } = shell(sam);
+  const units = [{ unit: 1, unit_kind: "special", progress: episodeReceipt(1, {
+    media_id: "al:123", season: 1, episode: 1, duration_secs: 1200, position_secs: 120, percent: 10, watched: false,
+  }) }];
+  server.route = req => req.path === "works/41" ? response({
+    work_id: 41, item: { id: "al:123", title: "Special" }, spine: [{ work_id: 41, media_id: "al:123", entity_kind: "special" }],
+    units, next_up: { unit: 1, unit_kind: "special" },
+  }) : req.path === "works/41/units" && response({ units, total: 1 });
+  await start();
+  executeCommand({ cmd: "load_work", media_id: "al:123", work_id: 41 });
+  await flush();
+  const detail = () => feeds.filter(f => f.kind === ABI.FeedKind.series).at(-1).data;
+  assert.equal(detail().episodes[0].season, 1);
+  assert.equal(detail().next_up.season, 1);
+  executeCommand({ cmd: "load_work_season", media_id: "al:123", season: 1, work_id: 41 });
+  await flush();
+  assert.equal(detail().episodes[0].season, 1);
+  executeCommand({ cmd: "play_media", media_id: "al:123", season: 1, episode: 1, season_is_spine: true });
+  await flush();
+  const play = requests("streams/play")[0].body;
+  assert.deepEqual([play.season, play.episode, play.start_secs], [1, 1, 120]);
+});
+
+test("a special watched event updates only its own cour, including Up Next", async () => {
+  const { start, state, handleWsEvent } = shell(sam);
+  await start();
+  const q = state.playbackQueueCtx = {
+    series_id: "al:123", loaded_season: 1, container_season: 2,
+    seasons: [{ season_number: 1, work_id: 41, media_id: "al:123" }, { season_number: 2, work_id: 59, media_id: "al:456" }],
+    episodes: [{ season: 1, episode: 1 }, { season: 0, episode: 1 }],
+    next_episode: { season: 0, episode: 1, display_season: 2, watched: false },
+  };
+  const mark = (work_id, media_id) => handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id,
+    work_id, kind: "anime", scope: "episode", season: 0, episode: 1, watched: true });
+  mark(41, "al:123");
+  assert.equal(q.episodes[0].progress, undefined);
+  assert.equal(q.episodes[1].progress.watched, true);
+  assert.equal(q.next_episode.watched, false);
+  mark(59, "al:456");
+  assert.equal(q.next_episode.watched, true);
+});
+
+test("an inline special plays with its own season-zero bookmark on the selected work", async () => {
+  const { start, server, brain, executeCommand, requests } = shell(sam);
+  const spine = [{ work_id: 41, media_id: "al:123" }, { work_id: 59, media_id: "al:456" }];
+  const unit = (season, position_secs) => ({ unit: 1, unit_kind: season ? "episode" : "special",
+    progress: episodeReceipt(1, { media_id: "al:123", kind: "anime", season, duration_secs: 1200,
+      position_secs, percent: position_secs / 12, watched: false }) });
+  server.route = req => req.path === "works/59" && response({
+    work_id: 59, item: { id: "al:456", title: "Show" }, active_work_id: 41,
+    spine, total_units: 2, units: [unit(1, 540), unit(0, 120)],
+  });
+  await start();
+  executeCommand({ cmd: "load_work", media_id: "al:456", work_id: 59 });
+  await flush();
+  const rows = brain.getIndexedMedia("al:123").episodes;
+  assert.equal(rows[1][1].position_secs, 540);
+  assert.equal(rows[0][1].position_secs, 120);
+  executeCommand({ cmd: "play_media", media_id: "al:456", season: 0, episode: 1, display_season: 1, season_is_spine: true });
+  await flush();
+  for (const path of ["streams/resolve", "streams/play"]) {
+    const { media_id, season, episode } = requests(path)[0].body;
+    assert.deepEqual([media_id, season, episode], ["al:123", 0, 1]);
+  }
+  assert.equal(requests("streams/play")[0].body.start_secs, 120);
+  await executeCommand({ cmd: "mark_watched", media_id: "al:456", title: "Show", kind: "anime", work_id: 59,
+    scope: "episode", watched: true, season: 0, episode: 1, display_season: 1 });
+  const mark = requests("watched")[0].body;
+  assert.deepEqual([mark.media_id, mark.work_id, mark.season, mark.episode], ["al:123", 41, 0, 1]);
+});
+
 test("editing the second native work cannot erase another part occupying display season one", async () => {
   for (const edited of ["al:456", "work:59"]) for (const watched of [true, false]) {
     const { start, server, requests, handleWsEvent, executeCommand } = shell(sam);
@@ -1445,12 +1531,37 @@ test("a delayed accepted LG stop cannot displace newer Home or socket progress",
   }
 });
 
+test("Owned only follows hybrid discovery and refreshes an open work season without losing the preference", async () => {
+  const { start, server, requests, state, frame, executeCommand, storage } = shell(sam);
+  let library = { enabled: false };
+  server.route = req => req.path === "discovery" ? response({ categories: [], library }) :
+    req.path === "works/41/units" && response({ units: [], total: 0 });
+  await start();
+  frame.screen_mode = ABI.ScreenMode.series_detail;
+  const setFilter = owned_only => executeCommand({ cmd: "set_playback_settings", owned_only });
+  setFilter(true);
+  assert.equal(state.brain.ownedOnly, false);
+  executeCommand({ cmd: "load_work_season", media_id: "al:123", season: 2, work_id: 41 });
+  await flush();
+  for (const only of [false, true, false]) {
+    library = { enabled: true, library_only: only };
+    executeCommand({ cmd: "load_discovery" });
+    await flush();
+    assert.equal(state.brain.ownedOnly, !only);
+    assert.equal(JSON.parse(storage.get("velvet_tv_prefs_v1")).owned_only, true);
+  }
+  setFilter(false);
+  await flush();
+  assert.deepEqual(requests("works/41/units").map(req => req.search.includes("owned_only=1")), [false, true, false, true, false]);
+});
+
 test("playback and caption edits follow the viewer, coalesce repeats and retain newer socket fields", async () => {
   const { start, server, requests, state, feeds, player, storage, handleWsEvent, executeCommand } = shell(sam);
   const pending = Promise.withResolvers();
   const writes = () => requests("playback/prefs").filter(req => req.method === "POST");
   let prefs = { rev: 5, subtitle_lang: "ja", audio_lang: "es" };
   server.route = req => {
+    if (req.path === "discovery") return response({ categories: [], library: { enabled: true, library_only: false } });
     if (req.path !== "playback/prefs") return null;
     if (req.method === "POST") {
       if (writes().length === 1) return pending.promise;
@@ -1460,7 +1571,7 @@ test("playback and caption edits follow the viewer, coalesce repeats and retain 
   };
   await start();
   assert.equal(state.playbackPrefs.audio_lang, "es");
-  executeCommand({ cmd: "set_playback_settings", audio_output: "optical_spdif", audio_lang: "ja",
+  executeCommand({ cmd: "set_playback_settings", audio_output: "optical_spdif", audio_lang: "ja", owned_only: true,
     auto_play_next: false, volume_leveling: true, seek_step_secs: 30, skip_segments: "auto_all", chapters_enabled: true });
   assert.deepEqual(writes()[0].body, { audio_lang: "ja", volume_leveling: true, seek_step_secs: 30,
     auto_play_next: false, skip_segments: "auto_all", chapters: true });
@@ -1489,11 +1600,14 @@ test("playback and caption edits follow the viewer, coalesce repeats and retain 
   assert.equal(last.sub_style, "cinema");
   const hardware = JSON.parse(storage.get("velvet_tv_prefs_v1"));
   assert.equal(hardware.audio_output, "optical_spdif");
+  assert.equal(hardware.owned_only, true);
+  assert.equal(state.brain.ownedOnly, true);
   assert.ok(!Object.keys(last).some(k => k in hardware));
   handleWsEvent({ type: "playback_prefs", viewer_id: sam, rev: 9, subtitle_translate_foreign: true });
   assert.equal(feeds.at(-1).data.translate_foreign, true);
   executeCommand({ cmd: "reset_settings" });
   await flush();
+  assert.equal(state.brain.ownedOnly, false);
   assert.equal(Object.keys(writes().at(-1).body).length, 17);
   assert.equal(writes().at(-1).body.blur_unwatched_episodes, false);
   assert.equal(state.playbackPrefs.audio_lang, "original");

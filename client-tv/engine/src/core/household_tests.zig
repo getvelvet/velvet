@@ -1078,3 +1078,73 @@ test "silent and manual dismiss of Source found send milestone found" {
     }
     try t.expect(saw_found);
 }
+
+test "Radar keeps ongoing, discovery and monitored shows, hides ended Library shows and local-only ids" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(EVERYONE);
+    var page = try @import("json_parse.zig").parseFeedPage(t.allocator,
+        \\{"feed":"library:tv","items":[
+        \\{"id":"series:4","kind":"series","title":"Night","status":null,"run":{"episodes":12}},
+        \\{"id":"series:5","kind":"series","watched":true,"status":"Returning Series"},
+        \\{"id":"anime:6","kind":"anime","status":"","airing":{"status":"finished"}},
+        \\{"id":"series:7","kind":"series","status":"Canceled"},
+        \\{"id":"local:file","kind":"series"},
+        \\{"id":"series:lshow_0123456789abcdef","kind":"series"}]}
+    );
+    defer page.deinit(t.allocator);
+    var actions: types.DetailActions = undefined;
+    for (page.items, 0..) |*card, i| {
+        app.openDetail(card);
+        const shown = std.mem.findScalar(types.DetailAction, app.detailActions(&actions), .radar) != null;
+        try t.expectEqual(i == 1, shown);
+        app.closeDetail();
+    }
+    var discovery = page.items[0];
+    discovery.owned = false;
+    app.openDetail(&discovery);
+    try t.expect(std.mem.findScalar(types.DetailAction, app.detailActions(&actions), .radar) != null);
+    app.closeDetail();
+    app.openSeries(&page.items[0], .browse);
+    try app.setSeriesJson(SHOW);
+    try t.expect(!app.canMonitorSeries());
+    try t.expect(!pointer.handle(&app, .click, .series_episodes, 65533));
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"items":[{"media_id":"series:4","mode":"season","season":2,"summary":"Ready"}]}
+    );
+    try t.expect(app.canMonitorSeries());
+    try t.expect(pointer.handle(&app, .hover, .series_episodes, 65533));
+    try app.setHistoryActionJson(
+        \\{"action":"radar","ok":true,"items":[]}
+    );
+    try t.expectEqual(.save_title, app.series_ep_focus);
+}
+
+test "Radar reads explicit ownership and completion on cards and series, including false corrections" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(EVERYONE);
+    var page = try @import("json_parse.zig").parseFeedPage(t.allocator,
+        \\{"feed":"search","items":[{"id":"series:4","kind":"series","ended":true,"owned":true}]}
+    );
+    defer page.deinit(t.allocator);
+    app.openSeries(&page.items[0], .browse);
+    try app.setSeriesJson(SHOW);
+    try t.expect(!app.canMonitorSeries());
+    try app.setSeriesJson(
+        \\{"status":null,"item":{"id":"series:4","kind":"series","status":""},"active_season":2}
+    );
+    try t.expect(!app.canMonitorSeries());
+    try app.setSeriesJson(
+        \\{"ended":false,"owned":true,"item":{"id":"series:4","kind":"series"},"active_season":2}
+    );
+    try t.expect(app.canMonitorSeries());
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:4","kind":"series","ended":true,"owned":true},"active_season":2}
+    );
+    try t.expect(!app.canMonitorSeries());
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:4","kind":"series"},"owned":false,"ended":true,"active_season":2}
+    );
+    try t.expect(app.canMonitorSeries());
+}

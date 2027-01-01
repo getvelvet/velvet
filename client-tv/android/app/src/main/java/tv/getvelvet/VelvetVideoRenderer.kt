@@ -22,6 +22,18 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import java.nio.ByteBuffer
+
+// A positive delay presents video earlier relative to audio. Keep the source timestamps,
+// audio master clock (PCM or encoded HDMI) and cadence probe unchanged. The first frame
+// after a stream change must reach the stream start before the player clock can advance.
+internal fun videoReleasePositionUs(positionUs: Long, audioDelayMs: Int, ready: Boolean = true): Long =
+    if (ready) positionUs + audioDelay(audioDelayMs) * 1_000L else positionUs
+
+// A configured lead can make on-time video look up to 500 ms late. Keep normal frame
+// catch-up, but only flush to a keyframe for real lateness beyond that lead.
+internal fun keyframeEarlyUs(earlyUs: Long, audioDelayMs: Int): Long =
+    earlyUs + audioDelay(audioDelayMs).coerceAtLeast(0) * 1_000L
 
 /**
  * Pure Dolby Vision base-layer compatibility rules shared between the MKV extractor seam and
@@ -179,7 +191,31 @@ internal class VelvetVideoCodecSelector(
 internal open class VelvetVideoRenderer(
     builder: Builder,
     private val allowDolbyVision: () -> Boolean,
+    private val audioDelayMs: () -> Int = { 0 },
 ) : MediaCodecVideoRenderer(builder) {
+    // Media3 1.9.5 compares PTS to positionUs in VideoFrameReleaseControl on our direct
+    // Surface path. Apply the offset here only, after codec input and seek bookkeeping.
+    override fun processOutputBuffer(
+        positionUs: Long,
+        elapsedRealtimeUs: Long,
+        codec: MediaCodecAdapter?,
+        buffer: ByteBuffer?,
+        bufferIndex: Int,
+        bufferFlags: Int,
+        sampleCount: Int,
+        bufferPresentationTimeUs: Long,
+        isDecodeOnlyBuffer: Boolean,
+        isLastBuffer: Boolean,
+        format: Format,
+    ): Boolean = super.processOutputBuffer(
+        videoReleasePositionUs(positionUs, audioDelayMs(), isReady), elapsedRealtimeUs, codec, buffer,
+        bufferIndex, bufferFlags, sampleCount, bufferPresentationTimeUs, isDecodeOnlyBuffer,
+        isLastBuffer, format,
+    )
+
+    override fun shouldDropBuffersToKeyframe(earlyUs: Long, elapsedRealtimeUs: Long, isLastBuffer: Boolean): Boolean =
+        super.shouldDropBuffersToKeyframe(keyframeEarlyUs(earlyUs, audioDelayMs()), elapsedRealtimeUs, isLastBuffer)
+
     override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int {
         val allowDv = allowDolbyVision()
         if (DolbyVisionCompat.isResidualMatroskaDolbyVision(format, allowDv)) {
@@ -265,6 +301,7 @@ internal open class VelvetVideoRenderer(
             eventHandler: Handler,
             eventListener: VideoRendererEventListener,
             allowDolbyVision: () -> Boolean,
+            audioDelayMs: () -> Int,
         ): VelvetVideoRenderer {
             val selector = VelvetVideoCodecSelector(mediaCodecSelector, allowDolbyVision)
             val builder = Builder(context)
@@ -275,7 +312,7 @@ internal open class VelvetVideoRenderer(
                 .setEventHandler(eventHandler)
                 .setEventListener(eventListener)
                 .setMaxDroppedFramesToNotify(DefaultRenderersFactory.MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
-            return VelvetVideoRenderer(builder, allowDolbyVision)
+            return VelvetVideoRenderer(builder, allowDolbyVision, audioDelayMs)
         }
     }
 }

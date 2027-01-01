@@ -64,9 +64,9 @@ class PlaybackSeriesQueue(
             null
         }
     private var needsInitialSpineAnchor: Boolean =
-        isNativeWorkSeries && initialContext.wireWorkId == null && initialContext.wireMediaId == null
+        isNativeWorkSeries && initialContext.season != 0 && initialContext.wireWorkId == null && initialContext.wireMediaId == null
     val workId: Long?
-        get() = if (isNativeWorkSeries) (workIdForSeason(currentSeason) ?: initialWorkId) else null
+        get() = if (isNativeWorkSeries) (workIdForSeason(containerSeason) ?: initialWorkId) else null
     var showTitle: String = initialContext.item?.str("title")?.takeIf { it.isNotEmpty() } ?: initialContext.title
         private set
     var isAnime: Boolean = initialContext.kind == "anime" ||
@@ -165,7 +165,7 @@ class PlaybackSeriesQueue(
      * [streamUrl] matches the prefetched URL) and then cleared.
      */
     fun advanceTo(context: PlayContext, streamUrl: String? = null): PlaybackSeriesQueue {
-        if (isNativeWorkSeries && context.wireWorkId == null && context.wireMediaId == null) {
+        if (isNativeWorkSeries && context.season != 0 && context.wireWorkId == null && context.wireMediaId == null) {
             val anchored = anchorSeasonForNative()
             currentSeason = anchored ?: (context.season ?: currentSeason)
             needsInitialSpineAnchor = anchored == null
@@ -465,6 +465,7 @@ class PlaybackSeriesQueue(
 
     fun markEpisodeWatchedLocal(season: Int, episode: Int) {
         for ((bucket, list) in episodesBySeason) for (ep in list) {
+            if (isNativeWorkSeries && season == 0 && bucket != containerSeason) continue
             if (!ep.matches(bucket, season, episode)) continue
             ep.put("progress", JSONObject().put("season", season).put("episode", episode)
                 .put("percent", 100.0).put("watched", true))
@@ -666,16 +667,16 @@ class PlaybackSeriesQueue(
             ?.longOrNull("work_id")
             ?.takeIf { it > 0L }
 
-    fun seasonNameFor(season: Int): String? =
+    fun workPartFor(season: Int): JSONObject? =
         seasons.firstOrNull { it.optInt("season_number", -1) == season }
-            ?.str("name")
 
     fun buildContextFor(season: Int, episode: Int, displaySeason: Int? = null): PlayContext {
         val base = PlayContext.of(seriesId, seriesItem, season, episode).withOriginalLanguage(originalLanguage)
         if (!isNativeWorkSeries) return base.copy(displaySeason = displaySeason)
-        val seasonObj = seasons.firstOrNull { it.optInt("season_number", -1) == season }
+        val part = if (season == 0) displaySeason ?: containerSeason else season
+        val seasonObj = seasons.firstOrNull { it.optInt("season_number", -1) == part }
         return WorkDetailAdapter.bindSpinePart(
-            base,
+            base.copy(displaySeason = displaySeason),
             adaptedDetail = null,
             seasonObjOverride = seasonObj,
             seasonIsSpineIndex = true,
@@ -861,14 +862,18 @@ class PlaybackSeriesQueue(
                 mediaSeason != null ||
                 (isNativeWorkSeries && workId != null && workId == initialWorkId)
             if (!matchesShow) return false
-            targetSeason = (if (isNativeWorkSeries) (workSeason ?: mediaSeason ?: season) else season) ?: return false
+            targetSeason = (if (isNativeWorkSeries && season != 0) (workSeason ?: mediaSeason ?: season) else season) ?: return false
             effectiveScope = scope ?: if (episode != null) "episode" else "season"
             if (effectiveScope != "episode" && effectiveScope != "season") return false
             targetEpisode = episode
         }
 
+        val specialHost = if (isNativeWorkSeries && targetSeason == 0) {
+            workSeason ?: mediaSeason ?: return false
+        } else null
         var changed = false
         for ((bucket, eps) in episodesBySeason) for (ep in eps) {
+            if (specialHost != null && bucket != specialHost) continue
             if (ep.optInt("season", bucket) != targetSeason) continue
             if (effectiveScope == "episode" && (targetEpisode == null || ep.optInt("episode", -1) != targetEpisode)) continue
             if (effectiveScope == "season" && watched && !isAired(ep, todayIso)) continue

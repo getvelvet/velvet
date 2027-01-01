@@ -20,6 +20,14 @@ class ArtworkPlanV2Test {
     private fun List<ArtRequest>.keys(variant: ArtVariant) = filter { it.variant == variant }.map { it.key }
 
     @Test
+    fun wideCardsPrefetchPortraitWhenNoWiderArtExists() {
+        val plan = ArtworkPlan.forHome(JSONObject(
+            """{"rails":[{"card_style":"landscape","items":[{"poster_path":"portrait"}]}]}""",
+        ))
+        assertEquals(listOf(ArtRequest("portrait", ArtVariant.POSTER)), plan)
+    }
+
+    @Test
     fun feedPageLoadsPostersLogosAndThreeBackdrops() {
         val plan = ArtworkPlan.forFeedPage(JSONObject().put("items", array((0 until 10).map { title(it) })))
         assertEquals(listOf(art("backdrop", "b0"), art("clearlogo", "c0")), plan.take(2).map { it.key })

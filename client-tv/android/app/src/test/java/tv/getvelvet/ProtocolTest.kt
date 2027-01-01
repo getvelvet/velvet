@@ -591,6 +591,15 @@ class ProtocolTest {
         val command = """{"cmd":"set_playback_settings"}"""
         val legacy = EngineCommand.parse(command) as EngineCommand.SetPlaybackSettings
         assertNull(legacy.matchFrameRate)
+        assertNull(legacy.frameRateDelaySecs)
+        assertNull(legacy.audioDelayMs)
+        assertNull(legacy.ownedOnly)
+        val timing = EngineCommand.parse(
+            """{"cmd":"set_playback_settings","frame_rate_delay_secs":8,"audio_delay_ms":-125,"owned_only":true}""",
+        ) as EngineCommand.SetPlaybackSettings
+        assertEquals(8, timing.frameRateDelaySecs)
+        assertEquals(-125, timing.audioDelayMs)
+        assertEquals(true, timing.ownedOnly)
         for (enabled in listOf(false, true)) {
             val json = JSONObject(command).put("match_frame_rate", enabled)
             val parsed = EngineCommand.parse(json.toString()) as EngineCommand.SetPlaybackSettings

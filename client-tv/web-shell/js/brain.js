@@ -415,13 +415,23 @@
     });
   }
 
-  function mapWorkUnitsToEpisodes(rawEps, defaultSeason, forceSeason) {
+  // Standalone AniList SPECIAL parts have their own season-one history. Only attached
+  // specials use season zero inside a cour.
+  function isAttachedSpecial(unit, entityKind) {
+    return unit.season === 0 || (unit.unit_kind === "special" &&
+      (entityKind !== "special" || unit.display_season != null));
+  }
+
+  function mapWorkUnitsToEpisodes(rawEps, defaultSeason, forceSeason, entityKind) {
     var episodes = [];
     for (var i = 0; i < rawEps.length; i++) {
       var ep = rawEps[i];
       var epNum = ep.unit != null ? ep.unit : (ep.episode != null ? ep.episode : (ep.number != null ? ep.number : (i + 1)));
+      var special = isAttachedSpecial(ep, entityKind);
       episodes.push({
-        season: (!forceSeason && ep.season != null) ? ep.season : defaultSeason,
+        season: special ? 0 : ((!forceSeason && ep.season != null && ep.unit_kind !== "special") ? ep.season : defaultSeason),
+        unit_kind: ep.unit_kind,
+        display_season: ep.display_season != null ? ep.display_season : (special ? defaultSeason : undefined),
         episode: epNum,
         title: ep.title || ("Episode " + epNum),
         overview: ep.overview || "",
@@ -429,7 +439,8 @@
         runtime_mins: ep.runtime_mins != null ? ep.runtime_mins : null,
         rating: ep.rating != null ? ep.rating : null,
         still_path: ep.still_path || null,
-        progress: ep.progress || null
+        progress: special && ep.progress
+          ? Object.assign({}, ep.progress, { season: 0, episode: epNum }) : ep.progress || null
       });
     }
     return episodes;
@@ -508,7 +519,7 @@
         season_number: 1,
         work_id: activeWorkId,
         media_id: item.id,
-        entity_kind: item.kind === "movie" ? "movie" : "cour",
+        entity_kind: work.entity_kind || (item.kind === "movie" ? "movie" : "cour"),
         name: item.title || "Season 1",
         overview: "",
         episode_count: work.total_units != null ? work.total_units : fallbackEps,
@@ -522,7 +533,8 @@
       : ((units && Array.isArray(units.episodes)) ? units.episodes
       : ((units && Array.isArray(units.units)) ? units.units
       : (Array.isArray(work.units) ? work.units : (Array.isArray(work.episodes) ? work.episodes : []))));
-    var episodes = mapWorkUnitsToEpisodes(rawEps, activeSeason, false);
+    var activePart = seasons[activeSeason - 1];
+    var episodes = mapWorkUnitsToEpisodes(rawEps, activeSeason, false, activePart && activePart.entity_kind);
 
     var out = {
       item: item,
@@ -537,8 +549,11 @@
       var nuWorkId = nu.work_id != null ? nu.work_id : activeWorkId;
       var nuSeason = seasonIndexByWorkId[String(nuWorkId)] || activeSeason;
       var nuUnit = Math.max(1, nu.unit || 1);
+      var nextPart = seasons[nuSeason - 1];
+      var special = isAttachedSpecial(nu, nextPart && nextPart.entity_kind);
       out.next_up = {
-        season: nuSeason,
+        season: special ? 0 : nuSeason,
+        display_season: nu.display_season != null ? nu.display_season : (special ? nuSeason : undefined),
         episode: nuUnit,
         title: nu.title || ("Episode " + nuUnit),
         resume_secs: nu.resume_secs != null ? nu.resume_secs : 0,
@@ -549,7 +564,7 @@
   }
 
   // Adapt paginated `/api/v1/works/{work_id}/units` rows into the canonical `SeasonEpisodesResponse` shape.
-  function adaptWorkUnitsToSeason(unitsJson, seasonNumber, rootMediaId, partName) {
+  function adaptWorkUnitsToSeason(unitsJson, seasonNumber, rootMediaId, partName, entityKind) {
     var parsed = null;
     try { parsed = typeof unitsJson === "string" ? JSON.parse(unitsJson) : unitsJson; } catch (_) { parsed = null; }
     var rawEps = Array.isArray(parsed) ? parsed
@@ -563,7 +578,7 @@
       season_number: sn,
       name: partName || ("Part " + sn),
       overview: "",
-      episodes: mapWorkUnitsToEpisodes(rawEps, sn, true)
+      episodes: mapWorkUnitsToEpisodes(rawEps, sn, true, entityKind)
     });
   }
 
@@ -653,7 +668,7 @@
     var previous = this._nativeParts[work];
     if (previous && id === work) return;
     var key = previous ? previous.key : (this._liveProgress[work] ? work : id);
-    this._nativeParts[work] = this._nativeParts[id] = { key: key, media_id: id, film: part.entity_kind === "movie" };
+    this._nativeParts[work] = this._nativeParts[id] = { key: key, media_id: id, film: part.entity_kind === "movie", entity_kind: part.entity_kind };
   };
 
   function indexedPosition(live, season, episode) {
@@ -996,9 +1011,9 @@
           var ep = data.episodes[e];
           if (!ep) continue;
           // Keep the display season for Zig. History belongs to the selected
-          // work at local season 1, even when another part owns the hero.
+          // work at local season 1 (season 0 for specials), even under another hero.
           var owner = activePart ? activePart.media_id : mediaId;
-          var season = activePart ? (activePart.film ? null : 1) : ep.season;
+          var season = activePart ? (activePart.film ? null : (ep.season === 0 ? 0 : 1)) : ep.season;
           var episode = activePart && activePart.film ? null : ep.episode;
           var progress = this._snapshotProgress(owner, season, episode, ep.progress, read);
           if (progress !== ep.progress) {
@@ -1622,18 +1637,22 @@
   };
 
   // `showId` is a TMDb id, or the `tt…` of a show no TMDb id is known for.
+  BrainClient.prototype.episodeQuery = function () {
+    return "?inline_specials=1" + (this.ownedOnly ? "&owned_only=1" : "");
+  };
+
   BrainClient.prototype.getSeriesRaw = function (showId) {
     var index = this._progressRead("detail");
-    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(showId)) + "?inline_specials=1").then(index);
+    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(showId)) + this.episodeQuery()).then(index);
   };
 
   BrainClient.prototype.getSeasonRaw = function (showId, season) {
     var index = this._progressRead("detail");
     return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(showId)) + "/season/" +
-      encodeURIComponent(String(season)) + "?inline_specials=1").then(index);
+      encodeURIComponent(String(season)) + this.episodeQuery()).then(index);
   };
 
-  BrainClient.prototype._fetchAllWorkUnits = function (workId, expectedTotal) {
+  BrainClient.prototype._fetchAllWorkUnits = function (workId, expectedTotal, query) {
     var self = this;
     var all = [];
     var pageLimit = 100;
@@ -1643,7 +1662,7 @@
     function fetchPage(from, pageNum) {
       if (pageNum >= maxPages) return Promise.resolve(all);
       var url = "/api/v1/works/" + encodeURIComponent(String(workId)) +
-        "/units?from=" + encodeURIComponent(String(from)) +
+        "/units" + query + "&from=" + encodeURIComponent(String(from)) +
         "&limit=" + encodeURIComponent(String(pageLimit));
       return self.requestJson(url).then(self.forViewer(function (pageJson) {
         var units = pageJson && Array.isArray(pageJson.units) ? pageJson.units : [];
@@ -1681,7 +1700,8 @@
     } else {
       return Promise.reject(new Error("Missing work_id and media_id"));
     }
-    return this.requestRaw(path).then(this.forViewer(function (workTxt) {
+    var query = this.episodeQuery();
+    return this.requestRaw(path + query).then(this.forViewer(function (workTxt) {
       var revision = self.savedRevision;
       workTxt = index(workTxt);
       var parsed = null;
@@ -1690,7 +1710,7 @@
       var totalUnits = parsed && typeof parsed.total_units === "number" ? parsed.total_units : 0;
       var inlineCount = parsed && Array.isArray(parsed.units) ? parsed.units.length : 0;
       var unitsPromise = (activeWorkId > 0 && totalUnits > inlineCount)
-        ? self._fetchAllWorkUnits(activeWorkId, totalUnits).catch(function () { return null; })
+        ? self._fetchAllWorkUnits(activeWorkId, totalUnits, query).catch(function () { return null; })
         : Promise.resolve(null);
       return unitsPromise.then(self.forViewer(function (fullUnits) {
         if (revision !== self.savedRevision) return self.getWorkRaw(workIdOrOpts, fallbackMediaId);
@@ -1707,9 +1727,10 @@
     if (wid <= 0) return Promise.reject(new Error("Invalid work_id"));
     var sn = Number(seasonNumber) > 0 ? Number(seasonNumber) : 1;
     var revision = this.savedRevision;
-    return this._fetchAllWorkUnits(wid, 0).then(this.forViewer(function (allUnits) {
+    return this._fetchAllWorkUnits(wid, 0, this.episodeQuery()).then(this.forViewer(function (allUnits) {
       if (revision !== self.savedRevision) return self.getWorkSeasonRaw(workId, seasonNumber, rootMediaId, partName);
-      var adapted = adaptWorkUnitsToSeason(allUnits, sn, rootMediaId || ("work:" + wid), partName);
+      var part = self._nativeParts["work:" + wid];
+      var adapted = adaptWorkUnitsToSeason(allUnits, sn, rootMediaId || ("work:" + wid), partName, part && part.entity_kind);
       return index(adapted);
     }));
   };
@@ -1823,6 +1844,8 @@
   BrainClient.prototype.getSegments = function (mediaId, season, episode, workId) {
     var sn = Number(season || 0);
     var ep = Number(episode || 0);
+    // Work timelines are keyed by unit number alone. Avoid regular episode N for special N.
+    if (season === 0) return Promise.resolve(null);
     if (workId && Number(workId) > 0 && ep > 0) {
       return this.requestJson(
         "/api/v1/works/" + encodeURIComponent(String(workId)) +

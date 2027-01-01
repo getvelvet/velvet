@@ -284,6 +284,7 @@ class MainActivity :
     private var wrestlingCategories: JSONArray? = null
     private var wrestlingDiscoveryGeneration = 0
     private var lastDiscoveryJson: String? = null
+    private var hybridLibrary = false
 
     private data class ResolvedSourceSet(
         val resolveId: Long,
@@ -305,6 +306,7 @@ class MainActivity :
     private val autoFallbackPosition = AutoFallbackPosition()
     private var autoFallbackSession: VelvetPlaybackController.Session? = null
     private var matchFrameRate = false
+    private var frameRateDelaySecs = 0
     private var cadenceFrameRate = 0f
     private var originalDisplayModeId: Int? = null
     private var autoPlayProtectedBookmarkSecs = 0.0
@@ -593,7 +595,12 @@ class MainActivity :
     private var resumed = false
 
     /** The series screen the engine last asked for, so it can be refreshed after playback. */
-    private data class ShownSeries(val tmdbId: Long, val mediaId: String?, val season: Int?)
+    private data class ShownSeries(
+        val tmdbId: Long,
+        val mediaId: String?,
+        val season: Int?,
+        val pendingRequest: EngineCommand? = null,
+    )
 
     private var shownSeries: ShownSeries? = null
     private var backPressSeen = false
@@ -711,6 +718,7 @@ class MainActivity :
         val videoSurface = videoFrame.getChildAt(0) as SurfaceView
         val playbackPrefs = loadPlaybackSettings()
         matchFrameRate = playbackPrefs.matchFrameRate
+        frameRateDelaySecs = playbackPrefs.frameRateDelaySecs
         val captionPrefs = captionSettings
         seekStepSecs = playbackPrefs.seekStep.secs.toDouble()
         skipSegmentsMode = playbackPrefs.skipSegments
@@ -720,6 +728,7 @@ class MainActivity :
             manualResolver = { brainHostResolver(it) },
             supportsDolbyVision = allowDolbyVisionDecoder,
         ).also {
+            it.audioDelayMs = playbackPrefs.audioDelayMs
             it.updateTrackPreferences(
                 audioOutput = profile.audioOutput,
                 volumeLeveling = playbackPrefs.volumeLeveling,
@@ -992,6 +1001,9 @@ class MainActivity :
             autoPlayNext = prefs.getBoolean(PREF_AUTO_PLAY_NEXT, true),
             reducedMotion = prefs.getBoolean(PREF_REDUCED_MOTION, false),
             skipSegments = SkipSegmentsMode.fromWire(prefs.getString(PREF_SKIP_SEGMENTS, null)),
+            frameRateDelaySecs = frameRateDelay(prefs.getInt(PREF_FRAME_RATE_DELAY, 0)),
+            audioDelayMs = audioDelay(prefs.getInt(PREF_AUDIO_DELAY, 0)),
+            ownedOnly = prefs.getBoolean(PREF_OWNED_ONLY, false),
             matchFrameRate = prefs.getBoolean(PREF_MATCH_FRAME_RATE, false),
             chaptersEnabled = prefs.getBoolean(PREF_CHAPTERS_ENABLED, false),
             defaultFelt = FeltDye.fromWire(prefs.getString(PREF_DEFAULT_FELT, null)),
@@ -1009,6 +1021,9 @@ class MainActivity :
             .putBoolean(PREF_INSTANT_TRAILER, settings.instantTrailer)
             .putBoolean(PREF_TRAILER_SOUND, settings.trailerSound)
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
+            .putInt(PREF_FRAME_RATE_DELAY, settings.frameRateDelaySecs)
+            .putInt(PREF_AUDIO_DELAY, settings.audioDelayMs)
+            .putBoolean(PREF_OWNED_ONLY, settings.ownedOnly)
             .putBoolean(PREF_MATCH_FRAME_RATE, settings.matchFrameRate)
             .putString(PREF_DEFAULT_FELT, settings.defaultFelt.wire)
             .putBoolean(PREF_ADAPTIVE_COLOR, settings.adaptiveColor)
@@ -1246,6 +1261,9 @@ class MainActivity :
             .put("auto_play_next", pb.autoPlayNext)
             .put("skip_segments", pb.skipSegments.wire)
             .put("match_frame_rate", pb.matchFrameRate)
+            .put("frame_rate_delay_secs", pb.frameRateDelaySecs)
+            .put("audio_delay_ms", pb.audioDelayMs)
+            .put("owned_only", pb.ownedOnly)
             .put("chapters_enabled", pb.chaptersEnabled)
             .put("default_felt", pb.defaultFelt.wire)
             .put("adaptive_color", pb.adaptiveColor)
@@ -1591,7 +1609,9 @@ class MainActivity :
             if (target.id != active.modeId || originalDisplayModeId != null) {
                 if (target.id != attrs.preferredDisplayModeId) {
                     if (originalDisplayModeId == null) originalDisplayModeId = attrs.preferredDisplayModeId
-                    playback.onDisplayModeSwitchRequested()
+                    playback.onDisplayModeSwitchRequested(
+                        if (target.id != active.modeId) frameRateDelaySecs else 0,
+                    )
                     attrs.preferredDisplayModeId = target.id
                     window.attributes = attrs
                 }
@@ -1884,6 +1904,9 @@ class MainActivity :
             if (checkGen != discoveryCheckGeneration) return@fetchDiscovery
             result.onSuccess { (raw, catalog) ->
                 if (catalog.optJSONArray("categories") == null) return@onSuccess
+                val library = catalog.optJSONObject("library")
+                hybridLibrary = library?.optBoolean("enabled") == true && !library.optBoolean("library_only")
+                syncEpisodeFilter(preferences().getBoolean(PREF_OWNED_ONLY, false))
                 retryWhileAddonsWarm(catalog.optBoolean("addon_catalogs_warming"))
                 // A reconnect re-checks the catalog (TMDb may have been added or removed, which
                 // decides the Studios / Networks tabs) but leaves an unchanged one alone, so the
@@ -2082,6 +2105,8 @@ class MainActivity :
         baseDiscoveryRaw = null
         animeDiscoveryInterrupted = false
         lastDiscoveryJson = null
+        hybridLibrary = false
+        brain.ownedOnly = false
         wrestlingDiscoveryGeneration++
         wrestlingCategories = null
         feedGeneration++
@@ -2776,6 +2801,9 @@ class MainActivity :
                         autoPlayNext = command.autoPlayNext,
                         reducedMotion = command.reducedMotion,
                         skipSegments = command.skipSegments,
+                        frameRateDelaySecs = command.frameRateDelaySecs ?: existing.frameRateDelaySecs,
+                        audioDelayMs = command.audioDelayMs ?: existing.audioDelayMs,
+                        ownedOnly = command.ownedOnly ?: existing.ownedOnly,
                         matchFrameRate = command.matchFrameRate ?: matchFrameRate,
                         chaptersEnabled = command.chaptersEnabled ?: existing.chaptersEnabled,
                         defaultFelt = command.defaultFelt ?: existing.defaultFelt,
@@ -2860,10 +2888,47 @@ class MainActivity :
         }
     }
 
+    private fun syncEpisodeFilter(preference: Boolean) {
+        val effective = preference && hybridLibrary
+        if (brain.ownedOnly == effective) return
+        brain.ownedOnly = effective
+        cancelFocusPrefetch()
+        recentFocusPrefetchAtMs.clear()
+        seriesGeneration++
+        seasonGeneration++
+        seriesRefreshGeneration++
+        responses.clear()
+        val shown = shownSeries
+        val id = shown?.mediaId
+        val workId = id?.let { workDetailCache[it]?.optJSONObject("item")?.longOrNull("work_id") }
+        workSpineByMediaId.clear()
+        workDetailCache.clear()
+        workSeasonEpisodesCache.clear()
+        // Before the first response, a legacy anime id has no resolved spine. Replay
+        // the original lookup with its TMDb/IMDb fallback and normal error handling.
+        when (val request = shown?.pendingRequest) {
+            is EngineCommand.LoadWork -> return loadWork(request)
+            is EngineCommand.LoadSeries -> return loadSeries(request)
+            is EngineCommand.LoadSeriesByShowId -> return loadSeriesByShowId(request)
+            else -> Unit
+        }
+        // Keep the selected season even when the new filter changes the default season.
+        when {
+            shown == null -> return
+            shown.tmdbId > 0 -> refreshShown(shown.tmdbId.toString(), shown)
+            id == null -> return
+            MediaIds.isNativeWork(id) || workId != null -> refreshShownWorkSeries(id, workId)
+            else -> MediaIds.showWithoutTmdb(id)?.let { refreshShown(it, shown) }
+        }
+    }
+
     private fun applyPlaybackSettings(updated: PlaybackSettings) {
         val previousAudioSetting = loadPlaybackSettings().audioOutput
         savePlaybackSettings(updated)
         matchFrameRate = updated.matchFrameRate
+        frameRateDelaySecs = updated.frameRateDelaySecs
+        playback.audioDelayMs = updated.audioDelayMs
+        syncEpisodeFilter(updated.ownedOnly)
         syncDisplayCadence(playback.snapshot())
         seekStepSecs = updated.seekStep.secs.toDouble()
         val skipModeChanged = skipSegmentsMode != updated.skipSegments
@@ -3404,7 +3469,7 @@ class MainActivity :
             is RemoteCommand.PlayMedia ->
                 playMedia(
                     command.mediaId, command.season, command.episode, command.streamId,
-                    seasonIsSpine = MediaIds.namesSpinePart(command.mediaId, command.season),
+                    seasonIsSpine = MediaIds.namesSpinePart(command.mediaId, command.season, command.displaySeason),
                     // The phone either picked an exact start (Resume / Start over) or quick-played
                     // from a card without asking; either way the TV must not raise its own Resume
                     // modal, which strands someone holding only the phone. Quick-play auto-resumes.
@@ -3499,7 +3564,7 @@ class MainActivity :
         clearRecoveryHold()
         playback.abandonRecoveryHold()
         yieldPlayback(session, context, moved.positionSecs, moved.ownerName, snapshot.durationSecs)
-        if (!snapshot.paused) playback.pause()
+        playback.pause()
         showNotice("Playing on ${moved.ownerName} now")
         syncPlayback()
     }
@@ -3655,6 +3720,7 @@ class MainActivity :
             null,
             resumeConfirmed = true,
             seasonIsSpine = context.isNativeWork,
+            displaySeason = context.displaySeason,
             startAtOverride = start,
         )
         return true
@@ -3896,7 +3962,7 @@ class MainActivity :
         if (shownSeries?.tmdbId != command.tmdbId) detailNavGeneration++
         val generation = ++seriesGeneration
         seasonGeneration++ // a season still loading belongs to the previous show
-        shownSeries = ShownSeries(command.tmdbId, command.mediaId, null)
+        shownSeries = ShownSeries(command.tmdbId, command.mediaId, null, command)
         cachedFetch(
             key = ResponseCache.seriesKey(command.tmdbId),
             fetch = { brain.fetchSeries(command.tmdbId, onResult = it) },
@@ -3908,7 +3974,7 @@ class MainActivity :
             result.onSuccess { payload ->
                 indexSeries(command.tmdbId, command.mediaId, payload.json)
                 shownSeries?.takeIf { it.tmdbId == command.tmdbId && it.season == null }?.let {
-                    shownSeries = it.copy(season = payload.json.intOrNull("active_season"))
+                    shownSeries = it.copy(season = payload.json.intOrNull("active_season"), pendingRequest = null)
                 }
                 engine?.setSeriesJson(payload.raw)
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
@@ -3955,7 +4021,7 @@ class MainActivity :
         if (shownSeries?.mediaId != command.mediaId) detailNavGeneration++
         val generation = ++seriesGeneration
         seasonGeneration++
-        shownSeries = ShownSeries(0L, command.mediaId, null)
+        shownSeries = ShownSeries(0L, command.mediaId, null, command)
         fun tmdbIdOf(json: JSONObject) =
             json.optJSONObject("item")?.optJSONObject("ids")?.longOrNull("tmdb")?.takeIf { it > 0L }
         cachedFetch(
@@ -4003,7 +4069,7 @@ class MainActivity :
 
     private fun loadSeasonByShowId(command: EngineCommand.LoadSeasonByShowId) {
         val generation = ++seasonGeneration
-        shownSeries = shownSeries?.copy(season = command.season)
+        shownSeries = shownSeries?.copy(season = command.season, pendingRequest = null)
         brain.fetchSeason(command.showId, command.season) { result ->
             if (generation != seasonGeneration) return@fetchSeason
             result.onSuccess { payload ->
@@ -4043,12 +4109,11 @@ class MainActivity :
         }
     }
 
-    private fun workPartName(mediaId: String, season: Int): String? =
+    private fun workPart(mediaId: String, season: Int): JSONObject? =
         workDetailCache[mediaId]
             ?.optJSONArray("seasons")
             ?.objects()
             ?.firstOrNull { it.optInt("season_number", -1) == season }
-            ?.str("name")
 
     /**
      * Unified PlayContext builder across cold play, detail play, Continue Watching, warm
@@ -4063,23 +4128,22 @@ class MainActivity :
         seasonIsSpine: Boolean = false,
         displaySeason: Int? = null,
     ): PlayContext {
-        val base = PlayContext.of(mediaId, item, season, episode)
-        if (!base.isNativeWork) return episodeProgress.apply(
-            if (base.season == 0 && displaySeason != null && displaySeason >= 0) base.copy(displaySeason = displaySeason) else base,
-        )
+        val raw = PlayContext.of(mediaId, item, season, episode)
+        val base = if (raw.season == 0 && displaySeason != null && displaySeason >= 0) raw.copy(displaySeason = displaySeason) else raw
+        if (!base.isNativeWork) return episodeProgress.apply(base)
         val detail = workDetailCache[mediaId]
         val bound = WorkDetailAdapter.bindSpinePart(base, detail, seasonIsSpineIndex = seasonIsSpine)
         val targetSeason = bound.season ?: 1
         val targetEpisode = bound.episode
         if (targetEpisode != null) {
-            val epProgress = workSeasonEpisodesCache[mediaId to targetSeason]
+            val epProgress = workSeasonEpisodesCache[mediaId to (bound.displaySeason ?: targetSeason)]
                 ?.objects()
-                ?.firstOrNull { it.optInt("episode", -1) == targetEpisode }
+                ?.firstOrNull { it.optInt("season", -1) == targetSeason && it.optInt("episode", -1) == targetEpisode }
                 ?.optJSONObject("progress")
             if (epProgress != null) {
                 val existing = bound.item?.optJSONObject("progress")?.takeIf {
                     it.intOrNull("episode") == targetEpisode &&
-                        (it.intOrNull("season") == targetSeason || (!seasonIsSpine && it.intOrNull("season") == 1))
+                        (it.intOrNull("season") == targetSeason || (targetSeason != 0 && !seasonIsSpine && it.intOrNull("season") == 1))
                 }
                 val existingAt = existing?.str("last_played")?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() }
                 val cachedAt = epProgress.str("last_played")?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() }
@@ -4197,7 +4261,7 @@ class MainActivity :
         if (shownSeries?.mediaId != command.mediaId) detailNavGeneration++
         val generation = ++seriesGeneration
         seasonGeneration++
-        shownSeries = ShownSeries(0L, command.mediaId, null)
+        shownSeries = ShownSeries(0L, command.mediaId, null, command)
         cachedFetch(
             key = ResponseCache.workKey(command.mediaId),
             fetch = { brain.fetchWorkDetail(command.mediaId, command.workId, onResult = it) },
@@ -4215,7 +4279,7 @@ class MainActivity :
                 if (nativeId != null) rememberWorkSpine(nativeId, payload.json)
                 val shownId = nativeId ?: command.mediaId
                 shownSeries?.takeIf { it.mediaId == command.mediaId && it.season == null }?.let {
-                    shownSeries = it.copy(mediaId = shownId, season = payload.json.intOrNull("active_season"))
+                    shownSeries = it.copy(mediaId = shownId, season = payload.json.intOrNull("active_season"), pendingRequest = null)
                 }
                 engine?.setSeriesJson(payload.raw)
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
@@ -4246,10 +4310,10 @@ class MainActivity :
             engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
             return
         }
-        val partName = workPartName(command.mediaId, command.season)
+        val part = workPart(command.mediaId, command.season)
         cachedFetch(
             key = null,
-            fetch = { brain.fetchWorkSeason(seasonWorkId, command.season, command.mediaId, partName, it) },
+            fetch = { brain.fetchWorkSeason(seasonWorkId, command.season, command.mediaId, part?.str("name"), part?.str("entity_kind"), it) },
             titles = { null },
             artPlanForHit = ArtworkPlan::forSeason,
             isCurrent = { generation == seasonGeneration },
@@ -4317,8 +4381,8 @@ class MainActivity :
                 return@fetchWorkDetail
             }
             val partWorkId = workSpineByMediaId[mediaId]?.get(onScreen) ?: return@fetchWorkDetail
-            val partName = workPartName(mediaId, onScreen)
-            brain.fetchWorkSeason(partWorkId, onScreen, mediaId, partName) { seasonRes ->
+            val part = workPart(mediaId, onScreen)
+            brain.fetchWorkSeason(partWorkId, onScreen, mediaId, part?.str("name"), part?.str("entity_kind")) { seasonRes ->
                 if (!isCurrent()) return@fetchWorkSeason
                 seasonRes.getOrNull()?.let { sp ->
                     sp.json.optJSONArray("episodes")?.let { eps ->
@@ -4507,9 +4571,10 @@ class MainActivity :
                 command.season,
                 command.episode,
                 seasonIsSpine = true,
+                displaySeason = command.displaySeason,
             )
             val partWorkId = bound.effectiveWireWorkId
-                ?: command.season?.let { workSpineByMediaId[command.mediaId]?.get(it) }
+                ?: (command.displaySeason ?: command.season)?.let { workSpineByMediaId[command.mediaId]?.get(it) }
                 ?: command.workId
             val wireKind = bound.effectiveWireKind
             val isFilm = wireKind == "movie"
@@ -4518,7 +4583,7 @@ class MainActivity :
                 kind = wireKind,
                 title = bound.effectiveWireTitle.ifEmpty { command.title },
                 scope = if (isFilm) "title" else command.scope,
-                season = if (isFilm) null else 1,
+                season = ProgressReports.wireUnit(bound).first,
                 episode = if (isFilm || command.scope != "episode") null else command.episode,
                 workId = partWorkId,
             )
@@ -4610,12 +4675,12 @@ class MainActivity :
                 episodeProgress.remember(tmdbId, command.season, command.episode, echo, command.mediaId)
                 if (MediaIds.isNativeWork(command.mediaId) && command.season != null) {
                     if (wire.episode != null) {
-                        val report = JSONObject(echo.toString()).put("season", 1)
+                        val report = JSONObject(echo.toString()).put("season", wire.season)
                         episodeProgress.rememberWork(wire.mediaId, wire.workId, wire.episode, report)
                     }
-                    workSeasonEpisodesCache[command.mediaId to command.season]
+                    workSeasonEpisodesCache[command.mediaId to (command.displaySeason ?: command.season)]
                         ?.objects()
-                        ?.firstOrNull { it.optInt("episode", -1) == command.episode }
+                        ?.firstOrNull { it.optInt("season", -1) == command.season && it.optInt("episode", -1) == command.episode }
                         ?.let { if (command.watched) it.put("progress", echo) else it.remove("progress") }
                 }
             }
@@ -4886,7 +4951,7 @@ class MainActivity :
         brainPlayReplyAtMs = 0L
         fun matchesEpisode(context: PlayContext): Boolean {
             val item = MediaIds.lookup(mediaIndex, mediaId) ?: context.item
-            val effective = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine)
+            val effective = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine, displaySeason = displaySeason)
             return prepareKey(context.mediaId, context.season, context.episode) ==
                 prepareKey(mediaId, effective.season, effective.episode) &&
                 context.effectiveWireMediaId == effective.effectiveWireMediaId &&
@@ -4899,7 +4964,7 @@ class MainActivity :
         }
         val inFlightKeyMatch = prepareInFlightKey?.canShareResolveWith(key) == true
         val knownItem = MediaIds.lookup(mediaIndex, mediaId) ?: preparedMatch?.context?.item
-        val knownContext = knownItem?.let { buildPlayContext(mediaId, it, season, episode, seasonIsSpine = seasonIsSpine) }
+        val knownContext = knownItem?.let { buildPlayContext(mediaId, it, season, episode, seasonIsSpine = seasonIsSpine, displaySeason = displaySeason) }
         val needsResumePrompt = canPrompt && (knownContext == null || knownContext.resumeSecs() > 0.0)
         val readyPrepared = if (!needsResumePrompt) preparedMatch else null
         val inFlightMatches = !needsResumePrompt && inFlightKeyMatch
@@ -5860,7 +5925,8 @@ class MainActivity :
         val season = queue.currentSeason
         val episode = queue.currentEpisode
         val workId = queue.workId
-        if ((workId == null || workId <= 0L) && (queue.tmdbId <= 0L || season <= 0 || episode <= 0)) return
+        // Work timeline URLs only name the unit number and would collide with a regular episode.
+        if (season <= 0 || episode <= 0 || ((workId == null || workId <= 0L) && queue.tmdbId <= 0L)) return
         queue.timelineRefinedSent = true
         val chapters = queue.streamChaptersSnapshot()
         val body = TimelinePayloads.buildBody(chapters, durationSecs)
@@ -5888,7 +5954,7 @@ class MainActivity :
         val dur = playback.snapshot().durationSecs
         val actualDurationMs = if (dur >= 120.0) (dur * 1000.0).roundToLong() else null
         val rank = if (actualDurationMs != null) 2 else 1
-        if (workId != null && workId > 0L && episode > 0) {
+        if (workId != null && workId > 0L && season > 0 && episode > 0) {
             brain.fetchWorkUnitTimeline(workId, episode, actualDurationMs = actualDurationMs) { segments ->
                 if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@fetchWorkUnitTimeline
                 if (queue.workId != workId || queue.currentEpisode != episode) return@fetchWorkUnitTimeline
@@ -5924,7 +5990,7 @@ class MainActivity :
         @Suppress("UNUSED_PARAMETER") resolved: VelvetBrainClient.ResolvedStreams,
         generation: Int,
     ) {
-        if (queue.hasSegmentPrefetch(season, episode)) return
+        if (season <= 0 || queue.hasSegmentPrefetch(season, episode)) return
         queue.beginSegmentPrefetch(season, episode, null)
         fun current() = !isDestroyed && generation == playbackQueueGeneration && playbackQueue === queue
         val seasonWorkId = queue.workIdForSeason(season) ?: queue.workId
@@ -6220,10 +6286,10 @@ class MainActivity :
         requestArt: Boolean,
         onDone: (() -> Unit)? = null,
     ) {
-        val partName = queue.seasonNameFor(season) ?: workPartName(queue.seriesId, season)
+        val part = queue.workPartFor(season) ?: workPart(queue.seriesId, season)
         cachedFetch(
             key = null,
-            fetch = { brain.fetchWorkSeason(workId, season, queue.seriesId, partName, it) },
+            fetch = { brain.fetchWorkSeason(workId, season, queue.seriesId, part?.str("name"), part?.str("entity_kind"), it) },
             titles = { null },
             artPlanForHit = ArtworkPlan::forSeason,
             isCurrent = { generation == playbackQueueGeneration && playbackQueue === queue },
@@ -7781,7 +7847,7 @@ class MainActivity :
         if (yielded.isYielded(yieldKey(session))) return
         cancelRollback()
         yieldPlayback(session, context, null, ack.ownerName, snapshot.durationSecs)
-        if (!snapshot.paused) playback.pause()
+        playback.pause()
         showNotice("Playing on ${ack.ownerName ?: "another screen"} now")
         syncPlayback()
     }
@@ -7792,7 +7858,7 @@ class MainActivity :
      */
     private fun echoProgressLocally(context: PlayContext, report: JSONObject, localWrite: Boolean = false) {
         // Keep the on-screen spine season on local UI echoes while sending wire season = 1 to Brain.
-        val spineSeason = if (context.isNativeWork) {
+        val spineSeason = if (context.isNativeWork && context.season != 0) {
             if (context.wireWorkId != null || context.wireMediaId != null) {
                 context.season
             } else {
@@ -7831,9 +7897,9 @@ class MainActivity :
             }
         }
         if (context.isNativeWork && spineSeason != null && context.episode != null) {
-            workSeasonEpisodesCache[context.mediaId to spineSeason]
+            workSeasonEpisodesCache[context.mediaId to (context.displaySeason ?: spineSeason)]
                 ?.objects()
-                ?.firstOrNull { it.optInt("episode", -1) == context.episode }
+                ?.firstOrNull { it.optInt("season", -1) == spineSeason && it.optInt("episode", -1) == context.episode }
                 ?.put("progress", localEcho)
         }
         val tmdbId = EpisodeProgress.tmdbIdOf(context)
@@ -8184,6 +8250,9 @@ class MainActivity :
         internal const val PREF_SUB_TRANSLATE_FOREIGN = "sub_translate_foreign"
         private const val PREF_REDUCED_MOTION = "reduced_motion"
         private const val PREF_SKIP_SEGMENTS = "skip_segments"
+        private const val PREF_FRAME_RATE_DELAY = "frame_rate_delay_secs"
+        private const val PREF_AUDIO_DELAY = "audio_delay_ms"
+        private const val PREF_OWNED_ONLY = "owned_only"
         private const val PREF_MATCH_FRAME_RATE = "match_frame_rate"
         private const val PREF_CHAPTERS_ENABLED = "chapters_enabled"
         private const val PREF_DEFAULT_FELT = "default_felt"

@@ -414,16 +414,23 @@ test("D4-05 / V3-01 / V4-01: BrainClient REST calls match Brain routes and serde
     await client.getSubtitleSync("sync-cap-123");
     assert.equal(calls.at(-1).url, "http://192.168.1.50:7420/api/v1/subtitles/sync?id=sync-cap-123");
 
-    // 6. getWorkRaw without work_id uses /api/v1/works/by-media/{media_id}, and getWorkSeasonRaw uses /units?from=1&limit=100
+    // 6. getWorkRaw without work_id uses /api/v1/works/by-media/{media_id}, and getWorkSeasonRaw pages the units endpoint
     const workRaw = await client.getWorkRaw({ mediaId: "al:154587" });
-    assert.equal(calls.at(-1).url, "http://192.168.1.50:7420/api/v1/works/by-media/al%3A154587");
+    assert.equal(calls.at(-1).url, "http://192.168.1.50:7420/api/v1/works/by-media/al%3A154587?inline_specials=1");
     const workObj = JSON.parse(workRaw);
     assert.equal(workObj.work_native, true);
     assert.equal(workObj.item.id, "al:154587");
     assert.equal(workObj.seasons.length, 2);
 
+    client.ownedOnly = true;
+    await client.getSeriesRaw(77);
+    assert.ok(calls.at(-1).url.endsWith("/series/77?inline_specials=1&owned_only=1"));
+    await client.getSeasonRaw(77, 2);
+    assert.ok(calls.at(-1).url.endsWith("/series/77/season/2?inline_specials=1&owned_only=1"));
+    await client.getWorkRaw(42);
+    assert.ok(calls.at(-1).url.endsWith("/works/42?inline_specials=1&owned_only=1"));
     const seasonRaw = await client.getWorkSeasonRaw(43, 2, "al:154587", "Season 2");
-    assert.equal(calls.at(-1).url, "http://192.168.1.50:7420/api/v1/works/43/units?from=1&limit=100");
+    assert.equal(calls.at(-1).url, "http://192.168.1.50:7420/api/v1/works/43/units?inline_specials=1&owned_only=1&from=1&limit=100");
     const seasonObj = JSON.parse(seasonRaw);
     assert.equal(seasonObj.media_id, "al:154587");
     assert.equal(seasonObj.tmdb_id, 0);
@@ -437,6 +444,10 @@ test("D4-05 / V3-01 / V4-01: BrainClient REST calls match Brain routes and serde
   const adaptedSeason = JSON.parse(adaptWorkUnitsToSeason([{ unit: 4, title: "Part 2 Ep 4" }], 2, "al:10", "Cour 2"));
   assert.equal(adaptedSeason.episodes[0].season, 2);
   assert.equal(adaptedSeason.episodes[0].episode, 4);
+  const special = JSON.parse(adaptWorkUnitsToSeason([
+    { unit: 4, unit_kind: "special", display_season: 2 },
+  ], 2, "al:10", "Cour 2")).episodes[0];
+  assert.deepEqual([special.unit_kind, special.season, special.episode, special.display_season], ["special", 0, 4, 2]);
 });
 
 // ---------------- D4-06 (Zig core contracts) ----------------
