@@ -445,6 +445,11 @@ impl BrainState {
                 let card = card.borrow();
                 let mut e =
                     TitleEvidence::from(evidence.next().expect("one evidence row per card"));
+                // A folder is made of files that each passed on their own. It
+                // has no rating or library of its own to go by.
+                if crate::library::is_collection(&card.id) {
+                    return true;
+                }
                 e.certification = strictest(card.certification.as_deref(), e.certification);
                 permitted(p, &card.id, &e)
             });
@@ -584,6 +589,15 @@ impl BrainState {
                 return Ok(false);
             };
             if !parental::local_library_allowed(p, &file.library_id) {
+                return Ok(false);
+            }
+            // An extra is as mature as the title it comes with, whatever title
+            // the request names.
+            if file.media_kind == velvet_db::local::VIDEO_KIND
+                && !self
+                    .title_mask(p, &[(&format!("local:{id}"), None)])
+                    .await?[0]
+            {
                 return Ok(false);
             }
             (file.certification, vec![file.library_id], Vec::new())

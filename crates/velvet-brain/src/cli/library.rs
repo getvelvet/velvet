@@ -37,6 +37,7 @@ pub enum LibraryAction {
         removable: bool,
         sentinel: Option<String>,
         nfo_precedence: NfoPrecedence,
+        own_tab: bool,
     },
     Update {
         id: String,
@@ -47,6 +48,7 @@ pub enum LibraryAction {
         removable: Option<bool>,
         sentinel: Option<Option<String>>,
         nfo_precedence: Option<NfoPrecedence>,
+        own_tab: Option<bool>,
     },
     Remove {
         id: String,
@@ -84,6 +86,7 @@ pub(super) async fn run(
             removable,
             sentinel,
             nfo_precedence,
+            own_tab,
         } => {
             add(
                 &client,
@@ -98,6 +101,7 @@ pub(super) async fn run(
                 removable,
                 sentinel,
                 nfo_precedence,
+                own_tab,
             )
             .await
         }
@@ -110,6 +114,7 @@ pub(super) async fn run(
             removable,
             sentinel,
             nfo_precedence,
+            own_tab,
         } => {
             update(
                 &client,
@@ -124,6 +129,7 @@ pub(super) async fn run(
                 removable,
                 sentinel,
                 nfo_precedence,
+                own_tab,
             )
             .await
         }
@@ -173,6 +179,7 @@ async fn list(
                 "removable": l.removable,
                 "sentinel": l.sentinel,
                 "nfo_precedence": l.nfo_precedence.as_str(),
+                "own_tab": l.own_tab,
                 "status": if l.enabled { "offline" } else { "disabled" },
             })
         })
@@ -263,6 +270,7 @@ async fn add(
     removable: bool,
     sentinel: Option<String>,
     nfo_precedence: NfoPrecedence,
+    own_tab: bool,
 ) -> Result<Output> {
     let mut body = json!({
         "id": id,
@@ -276,6 +284,9 @@ async fn add(
     // Older Brains refuse unknown keys, so the default is not sent.
     if !nfo_precedence.is_default() {
         body["nfo_precedence"] = json!(nfo_precedence);
+    }
+    if own_tab {
+        body["own_tab"] = json!(true);
     }
     if let Some(resp) = try_send(
         client
@@ -318,6 +329,7 @@ async fn add(
         removable,
         sentinel,
         nfo_precedence,
+        own_tab,
     };
     let snap = apply_offline_edit(&target, &protected, TomlOp::Add(entry))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -347,6 +359,7 @@ async fn update(
     removable: Option<bool>,
     sentinel: Option<Option<String>>,
     nfo_precedence: Option<NfoPrecedence>,
+    own_tab: Option<bool>,
 ) -> Result<Output> {
     let id = validate_existing_library_id(&id)
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -372,6 +385,9 @@ async fn update(
     }
     if let Some(v) = nfo_precedence {
         body.insert("nfo_precedence".into(), json!(v));
+    }
+    if let Some(v) = own_tab {
+        body.insert("own_tab".into(), json!(v));
     }
     if body.is_empty() {
         bail!("library update requires at least one change flag");
@@ -414,6 +430,7 @@ async fn update(
             }
         },
         nfo_precedence,
+        own_tab,
     };
     let target = config::client_config_path(cli)?;
     let protected = cfg.protected_paths(target.parent())?;
@@ -521,11 +538,12 @@ async fn rescan(client: &BrainClient, id: Option<String>) -> Result<Output> {
     Ok(Output::new(out)?.human(human))
 }
 
-/// A library as the setup API shows it. `velvet.toml` leaves out the default
-/// `nfo_precedence`; output always names it.
+/// A library as the setup API shows it. `velvet.toml` leaves out
+/// defaults of `nfo_precedence` and `own_tab`; output always names them.
 fn library_json(library: &LocalLibraryConfig) -> Result<Value> {
     let mut value = serde_json::to_value(library)?;
     value["nfo_precedence"] = json!(library.nfo_precedence);
+    value["own_tab"] = json!(library.own_tab);
     Ok(value)
 }
 
@@ -549,8 +567,13 @@ fn format_library_list(body: &Value) -> String {
             .as_str()
             .map(|value| format!("  [nfo: {value}]"))
             .unwrap_or_default();
+        let tab = if item["own_tab"] == true {
+            "  [own tab]"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "{id}  [{kind}]{nfo}  {status}  ({count} files)  {name} -> {path}"
+            "{id}  [{kind}]{nfo}{tab}  {status}  ({count} files)  {name} -> {path}"
         ));
         if let Some(issue) = item["diagnostic"]["issue"].as_object() {
             let code = issue.get("code").and_then(Value::as_str).unwrap_or("issue");

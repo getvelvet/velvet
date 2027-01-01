@@ -69,6 +69,7 @@ fn library_fixture() -> (tempfile::TempDir, BrainConfig) {
             removable: false,
             sentinel: None,
             nfo_precedence: Default::default(),
+            own_tab: false,
         }],
         ..Default::default()
     };
@@ -1823,6 +1824,7 @@ async fn adapter_candidates_use_the_variant_revision_not_the_item_or_a_display_n
     };
     let update = AdapterItemUpdate {
         item: AdapterItem {
+            videos: Vec::new(),
             certification: None,
             library_keys: vec![],
             item_uid: item.clone(),

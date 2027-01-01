@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
-use velvet_db::local::{LocalFile, LocalNfo, LocalUnit, push_label};
+use velvet_db::local::{LocalFile, LocalNfo, LocalUnit, VIDEO_KIND, push_label};
 use velvet_db::{EpisodeHint, IdentityMatch, IdentityQuery};
 use velvet_proto::MediaKind;
 
@@ -55,6 +55,19 @@ pub struct Parsed {
     pub certification: Option<String>,
     pub units: Vec<LocalUnit>,
     pub nfo: LocalNfo,
+    /// Out of a `videos` library: its own title, whatever it is called.
+    pub video: bool,
+}
+
+impl Parsed {
+    /// The `media_kind` of its inventory row.
+    pub fn stored_kind(&self) -> &'static str {
+        if self.video {
+            VIDEO_KIND
+        } else {
+            self.kind.as_str()
+        }
+    }
 }
 
 fn field(raw: &str, re: &Regex) -> Option<String> {
@@ -252,7 +265,38 @@ pub(crate) fn parse_with_nfo(
     parse(path, effective)
 }
 
+/// A video's own name, as its maker wrote it. Dots and underscores only stand
+/// for spaces in a name without any.
+pub(crate) fn video_title(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let stem = fs_safe::normalize_display_text(stem);
+    let name = if stem.contains(' ') {
+        stem.trim().to_owned()
+    } else {
+        stem.replace(['.', '_'], " ").trim().to_owned()
+    };
+    if name.is_empty() { stem } else { name }
+}
+
 pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
+    if configured == LocalLibraryKind::Videos {
+        // A date or "S01E02" in a clip's name must not send it anywhere.
+        return Parsed {
+            kind: MediaKind::Movie,
+            title: video_title(path),
+            year: None,
+            tmdb: None,
+            imdb: None,
+            tvdb: None,
+            certification: None,
+            units: Vec::new(),
+            nfo: LocalNfo::default(),
+            video: true,
+        };
+    }
     let raw_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -402,6 +446,7 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
         certification: None,
         units,
         nfo: LocalNfo::default(),
+        video: false,
     }
 }
 
@@ -427,7 +472,7 @@ pub(crate) fn apply_nfo<'a>(
     parsed: &mut Parsed,
     candidates: &'a nfo::FileNfoCandidates,
 ) -> AppliedNfo<'a> {
-    let ids = if parsed.tmdb.is_none() && parsed.imdb.is_none() {
+    let ids = if !parsed.video && parsed.tmdb.is_none() && parsed.imdb.is_none() {
         let chosen = match parsed.kind {
             MediaKind::Movie => candidates
                 .stem

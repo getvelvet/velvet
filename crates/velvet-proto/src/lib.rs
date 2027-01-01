@@ -458,7 +458,7 @@ pub struct LibrarySourceFacet {
 /// nothing in it means the filter has no use there.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryFacetsResponse {
-    /// `all`, `movies`, `tv` or `anime`.
+    /// `all`, `movies`, `tv`, `anime`, `collections` or `custom:<id>`.
     pub section: String,
     #[serde(default)]
     pub genres: Vec<String>,
@@ -494,6 +494,86 @@ pub struct LibraryDiscoverySummary {
     /// Browsable sections (`"movies"`, `"tv"`, `"anime"`) currently holding live permitted items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<String>,
+    /// Libraries the household gave a tab of their own. What is in one is in no
+    /// other section. A tab without anything the viewer may see is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_tabs: Vec<LibraryCustomTab>,
+    /// True when `library:collections` has something for the viewer: home videos
+    /// without a tab of their own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_collections: bool,
+}
+
+/// A library with a tab of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryCustomTab {
+    /// Names the tab in `section=custom:<id>` of `GET /api/v1/library/facets`.
+    pub id: String,
+    pub label: String,
+    /// `library:custom:<id>`, for `GET /api/v1/feed/{feed}`.
+    pub feed: String,
+}
+
+/// A folder of videos that belong to no film or show, returned by
+/// `GET /api/v1/library/collection/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionDetail {
+    /// The id of its Library card (`collection:…`).
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_path: Option<String>,
+    /// How many videos the viewer may see, the length of `items`.
+    pub count: u32,
+    pub items: Vec<CollectionEntry>,
+}
+
+/// One playable video of a [`CollectionDetail`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionEntry {
+    /// `local:<file id>` or `adapter:<item uid>`. Plays like any other title.
+    pub media_id: String,
+    pub title: String,
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u32>,
+    pub added_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_path: Option<String>,
+    /// The viewer's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<WatchProgress>,
+}
+
+/// A featurette, deleted scene or other bonus video found in an extras folder
+/// of a film or show.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtraItem {
+    /// `local:<file id>`. Plays like any other title.
+    pub id: String,
+    pub title: String,
+    /// `featurette`, `deleted_scene`, `behind_the_scenes`, `interview`,
+    /// `scene`, `short`, `trailer` or `extra`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_path: Option<String>,
+    /// The viewer's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<WatchProgress>,
+}
+
+/// A title as `GET /api/v1/media/{id}` returns it: the card itself, with the
+/// extras the library has for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaDetailResponse {
+    #[serde(flatten)]
+    pub item: MediaItem,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extras: Vec<ExtraItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,6 +636,9 @@ pub struct SeriesDetailResponse {
     pub active_season: u16,
     pub episodes: Vec<EpisodeItem>,
     pub next_up: Option<NextUpEpisode>,
+    /// Bonus videos next to the show's files, for this viewer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extras: Vec<ExtraItem>,
 }
 
 /// Episode list for a specific season returned by `GET /api/v1/series/{tmdb_id}/season/{season}`.
@@ -1836,6 +1919,12 @@ pub struct AdapterInfo {
     pub server_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub libraries: Vec<String>,
+    /// The same libraries with the keys the server knows them by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_entries: Vec<profiles::AdapterLibraryEntry>,
+    /// Libraries (by key or name) with a Library tab of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_libraries: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1867,6 +1956,9 @@ pub struct SetupAdapterUpdateRequest {
     pub user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub libraries: Option<Vec<String>>,
+    /// Replaces the libraries (by key or name) with a Library tab of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_libraries: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_private_network: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2201,6 +2293,54 @@ mod tests {
         let item: MediaItem = serde_json::from_str(LEGACY_MEDIA_ITEM).unwrap();
         assert_eq!(item.up_next, None);
         assert!(serde_json::to_value(item).unwrap().get("up_next").is_none());
+    }
+
+    /// Clients that only know a card read a title's detail as one.
+    #[test]
+    fn media_detail_is_a_card_with_extras_beside_it() {
+        let item: MediaItem = serde_json::from_str(LEGACY_MEDIA_ITEM).unwrap();
+        let card = serde_json::to_value(&item).unwrap();
+        let mut detail = MediaDetailResponse {
+            item,
+            extras: vec![],
+        };
+        assert_eq!(serde_json::to_value(&detail).unwrap(), card);
+        detail.extras.push(ExtraItem {
+            id: "local:00".into(),
+            title: "Making of".into(),
+            kind: "featurette".into(),
+            duration_secs: None,
+            still_path: None,
+            progress: None,
+        });
+        let mut wire = serde_json::to_value(&detail).unwrap();
+        serde_json::from_value::<MediaItem>(wire.clone()).unwrap();
+        let back: MediaDetailResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(back.extras.len(), 1);
+        let extras = wire.as_object_mut().unwrap().remove("extras").unwrap();
+        assert_eq!(wire, card);
+        assert_eq!(
+            extras,
+            serde_json::json!([{ "id": "local:00", "title": "Making of", "kind": "featurette" }])
+        );
+    }
+
+    /// A library without tabs or collections is described as it always was.
+    #[test]
+    fn library_summary_leaves_out_tabs_and_collections_it_has_none_of() {
+        let old = serde_json::json!({ "enabled": true, "sections": ["movies"] });
+        let mut summary: LibraryDiscoverySummary = serde_json::from_value(old.clone()).unwrap();
+        assert!(summary.custom_tabs.is_empty() && !summary.has_collections);
+        assert_eq!(serde_json::to_value(&summary).unwrap(), old);
+        summary.has_collections = true;
+        summary.custom_tabs.push(LibraryCustomTab {
+            id: "kids".into(),
+            label: "Kids".into(),
+            feed: "library:custom:kids".into(),
+        });
+        let wire = serde_json::to_value(&summary).unwrap();
+        assert_eq!(wire["has_collections"], true);
+        assert_eq!(wire["custom_tabs"][0]["feed"], "library:custom:kids");
     }
 
     #[test]

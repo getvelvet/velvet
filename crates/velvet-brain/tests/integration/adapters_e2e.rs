@@ -1795,6 +1795,52 @@ async fn security_ssrf_redirects_http_policy_and_secret_redaction() {
         .unwrap();
     assert_eq!(url_change_no_creds.status(), StatusCode::CONFLICT);
 
+    // Library tabs are display settings: saved and listed, but no reason to
+    // retire the tickets of what is playing.
+    let set_tabs = async |id: &str| {
+        brain
+            .client
+            .post(format!("{}/api/v1/setup/adapters", brain.base_url))
+            .header("x-velvet-admin-token", &brain.admin_token)
+            .json(&json!({
+                "id": id,
+                "tab_libraries": ["Home Videos"],
+                "validate": false,
+                "persist": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(set_tabs("pub-jf").await, StatusCode::OK);
+    let listed = brain.state.adapters.describe_all(&brain.state.db, false);
+    let listed = listed.await;
+    let info = listed.iter().find(|info| info.id == "pub-jf").unwrap();
+    assert_eq!(info.tab_libraries, ["Home Videos"]);
+    let (_, generation) = brain.state.adapters.active_runtime("pub-jf").unwrap();
+    assert_eq!(generation, gen_before_remove);
+    let saved = load_secrets(&brain.state.config.secrets_path).unwrap();
+    assert_eq!(saved.adapters["pub-jf"].tab_libraries, ["Home Videos"]);
+    assert_eq!(set_tabs("lan-jf").await, StatusCode::CONFLICT);
+    // The folders of a WebDAV server are no libraries.
+    let webdav_tabs = brain
+        .client
+        .post(format!("{}/api/v1/setup/adapters", brain.base_url))
+        .header("x-velvet-admin-token", &brain.admin_token)
+        .json(&json!({
+            "id": "pub-dav",
+            "kind": "webdav",
+            "url": "https://dav.example.com/media",
+            "tab_libraries": ["Concerts"],
+            "validate": false,
+            "persist": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(webdav_tabs.status(), StatusCode::BAD_REQUEST);
+
     // E3. Remove and re-add the same adapter ID: generation MUST strictly increase so
     //     any ticket minted before removal can never verify again.
     let remove_pub = brain

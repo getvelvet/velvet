@@ -215,6 +215,7 @@ pub(crate) async fn test_candidate(
         removable: candidate.removable,
         sentinel: candidate.sentinel.clone(),
         nfo_precedence: Default::default(),
+        own_tab: false,
     };
 
     // Step 1: Pure lexical policy validation BEFORE any syscall.

@@ -209,7 +209,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "library",
-        usage: "library list [--brain URL]\n       velvet-brain library test PATH [--id ID] [--removable] [--sentinel NAME] [--brain URL]\n       velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--nfo-precedence <fallback|prefer-nfo>] [--brain URL]\n       velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--nfo-precedence <fallback|prefer-nfo>] [--brain URL]\n       velvet-brain library remove ID [--brain URL]\n       velvet-brain library rescan [ID] [--brain URL]",
+        usage: "library list [--brain URL]\n       velvet-brain library test PATH [--id ID] [--removable] [--sentinel NAME] [--brain URL]\n       velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed|videos> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--nfo-precedence <fallback|prefer-nfo>] [--own-tab] [--brain URL]\n       velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--nfo-precedence <fallback|prefer-nfo>] [--own-tab|--no-own-tab] [--brain URL]\n       velvet-brain library remove ID [--brain URL]\n       velvet-brain library rescan [ID] [--brain URL]",
         options: &[
             "--brain",
             "--id",
@@ -226,17 +226,20 @@ const SPECS: &[Spec] = &[
             "--removable",
             "--fixed",
             "--clear-sentinel",
+            "--own-tab",
+            "--no-own-tab",
         ],
     },
     Spec {
         name: "adapter",
-        usage: "adapter list [--probe]\n       velvet-brain adapter add ID --kind jellyfin|plex|webdav --url URL [--name NAME] [--username USER] [--user-id UID] [--allow-private-network] [--sync-watch-state] [--import-watch-state] [--timeout-ms N] [--no-validate] < token.txt\n       velvet-brain adapter test ID\n       velvet-brain adapter sync ID [--brain URL]\n       velvet-brain adapter remove ID\n       Credentials (token/password) are read from stdin (hidden prompt on a terminal), never from arguments.",
+        usage: "adapter list [--probe]\n       velvet-brain adapter add ID --kind jellyfin|plex|webdav --url URL [--name NAME] [--username USER] [--user-id UID] [--allow-private-network] [--sync-watch-state] [--import-watch-state] [--tab-libraries NAME,...] [--timeout-ms N] [--no-validate] < token.txt\n       velvet-brain adapter test ID\n       velvet-brain adapter sync ID [--brain URL]\n       velvet-brain adapter remove ID\n       Credentials (token/password) are read from stdin (hidden prompt on a terminal), never from arguments.",
         options: &[
             "--kind",
             "--url",
             "--name",
             "--username",
             "--user-id",
+            "--tab-libraries",
             "--timeout-ms",
             "--brain",
         ],
@@ -520,16 +523,17 @@ impl Invocation {
                     let name = options
                         .remove("--name")
                         .context("library add requires --name NAME")?;
-                    let kind_raw = options
-                        .remove("--kind")
-                        .context("library add requires --kind <movies|series|anime|mixed>")?;
+                    let kind_raw = options.remove("--kind").context(
+                        "library add requires --kind <movies|series|anime|mixed|videos>",
+                    )?;
                     let kind = crate::local::LocalLibraryKind::parse(&kind_raw)
-                        .context("--kind must be movies, series, anime, or mixed")?;
+                        .context("--kind must be movies, series, anime, mixed, or videos")?;
                     let id = options.remove("--id");
                     let sentinel = options.remove("--sentinel");
                     let enabled = options.remove("--disabled").is_none();
                     let removable = options.remove("--removable").is_some();
                     let nfo_precedence = take_nfo_precedence(&mut options)?.unwrap_or_default();
+                    let own_tab = options.remove("--own-tab").is_some();
                     if !options.is_empty() {
                         bail!("unexpected option for library add");
                     }
@@ -544,6 +548,7 @@ impl Invocation {
                             removable,
                             sentinel,
                             nfo_precedence,
+                            own_tab,
                         },
                     }
                 }
@@ -555,7 +560,7 @@ impl Invocation {
                         .remove("--kind")
                         .map(|raw| {
                             crate::local::LocalLibraryKind::parse(&raw)
-                                .context("--kind must be movies, series, anime, or mixed")
+                                .context("--kind must be movies, series, anime, mixed, or videos")
                         })
                         .transpose()?;
                     let enable_flag = options.remove("--enable").is_some();
@@ -593,6 +598,12 @@ impl Invocation {
                         set_sentinel.map(Some)
                     };
                     let nfo_precedence = take_nfo_precedence(&mut options)?;
+                    let own_tab = options.remove("--own-tab").is_some();
+                    let shared_tabs = options.remove("--no-own-tab").is_some();
+                    if own_tab && shared_tabs {
+                        bail!("choose only one of --own-tab or --no-own-tab");
+                    }
+                    let own_tab = (own_tab || shared_tabs).then_some(own_tab);
                     if !options.is_empty() {
                         bail!("unexpected option for library update");
                     }
@@ -607,6 +618,7 @@ impl Invocation {
                             removable,
                             sentinel,
                             nfo_precedence,
+                            own_tab,
                         },
                     }
                 }
@@ -666,6 +678,12 @@ impl Invocation {
                         allow_private_network: options.contains_key("--allow-private-network"),
                         sync_watch_state: options.contains_key("--sync-watch-state"),
                         import_watch_state: options.contains_key("--import-watch-state"),
+                        tab_libraries: options
+                            .remove("--tab-libraries")
+                            .iter()
+                            .flat_map(|raw| raw.split(','))
+                            .filter_map(velvet_plugins::sanitize_label)
+                            .collect(),
                         timeout_ms: options
                             .remove("--timeout-ms")
                             .map(|raw| adapter::checked_timeout(&raw))

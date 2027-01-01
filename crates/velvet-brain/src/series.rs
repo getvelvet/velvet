@@ -354,7 +354,7 @@ pub fn feed_meta(feed: &str) -> (String, String) {
         _ => {}
     }
     if let Some((title, section)) = crate::library::feed_meta(feed) {
-        return (title.into(), section.into());
+        return (title, section);
     }
     if let Some(c) = discovery_catalog().categories.iter().find(|c| c.id == feed) {
         return (c.label.clone(), c.section.clone());
@@ -1959,6 +1959,7 @@ async fn listed_series_detail(
         active_season,
         episodes,
         next_up,
+        extras: Vec::new(),
     })
 }
 
@@ -2718,6 +2719,7 @@ async fn tmdb_series_detail(
         active_season,
         episodes: season_resp.episodes,
         next_up,
+        extras: Vec::new(),
     })
 }
 

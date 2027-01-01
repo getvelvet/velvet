@@ -218,8 +218,8 @@ live scanner automatically; when the local Brain is stopped, `list`, `test`, `ad
 ```text
 velvet-brain library list [--brain URL] [--config PATH] [--json]
 velvet-brain library test PATH [--id ID] [--removable] [--sentinel NAME] [--brain URL] [--config PATH] [--json]
-velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--nfo-precedence <fallback|prefer-nfo>] [--brain URL] [--config PATH] [--json]
-velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--nfo-precedence <fallback|prefer-nfo>] [--brain URL] [--config PATH] [--json]
+velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed|videos> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--nfo-precedence <fallback|prefer-nfo>] [--own-tab] [--brain URL] [--config PATH] [--json]
+velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--nfo-precedence <fallback|prefer-nfo>] [--own-tab|--no-own-tab] [--brain URL] [--config PATH] [--json]
 velvet-brain library remove ID [--brain URL] [--config PATH] [--json]
 velvet-brain library rescan [ID] [--brain URL] [--config PATH] [--json]
 ```
@@ -234,11 +234,16 @@ An `.nfo` with `<lockdata>true</lockdata>` wins either way. Changing the setting
 library. `library list` reports it as `nfo_precedence`, spelled `fallback` or `prefer_nfo`. The flag also accepts
 `prefer_nfo`.
 
+`--kind videos` is for home videos, clips and recordings: nothing in the library is looked up or matched, and each
+top-level folder is one card under **Collections**. `--own-tab` gives a library of any kind a Library tab of its own and
+takes its titles out of All, Movies, TV Shows and Anime. `--no-own-tab` mixes them in again. A `velvet.toml` that uses
+either one is refused by Velvet versions that don't know them.
+
 ### `adapter list` / `adapter add` / `adapter remove` / `adapter test` / `adapter sync`
 
 ```text
 velvet-brain adapter list [--probe] [--config PATH] [--json]
-velvet-brain adapter add ID --kind <jellyfin|plex|webdav> --url URL [--name NAME] [--username USER] [--user-id UID] [--allow-private-network] [--sync-watch-state] [--import-watch-state] [--timeout-ms N] [--no-validate] [--config PATH] [--json]
+velvet-brain adapter add ID --kind <jellyfin|plex|webdav> --url URL [--name NAME] [--username USER] [--user-id UID] [--allow-private-network] [--sync-watch-state] [--import-watch-state] [--tab-libraries NAME,...] [--timeout-ms N] [--no-validate] [--config PATH] [--json]
 velvet-brain adapter remove ID [--config PATH] [--json]
 velvet-brain adapter test ID [--config PATH] [--json]
 velvet-brain adapter sync ID [--brain URL] [--config PATH] [--json]
@@ -247,6 +252,11 @@ velvet-brain adapter sync ID [--brain URL] [--config PATH] [--json]
 Run `list`, `add`, `remove` and `test` on the brain host. `list --probe` checks the configured servers, and `test ID` checks one connection and reports its status and visible libraries. The **user** runs `add` in their terminal with the server base URL and enters the Jellyfin/Plex token, WebDAV bearer token, or WebDAV password (with `--username`) at the hidden stdin prompt. For private servers, include `--allow-private-network`. Public HTTPS servers can also be added on the user’s `setup-url` page.
 
 `add` validates before saving by default. `remove` detaches a file-configured adapter and preserves Velvet watch history. Both request a local hot reload. `sync` asks a running brain to index the adapter and returns an inventory receipt with `state`, `scanned`, `matched`, and `unmatched`. A running brain also syncs every enabled adapter by itself, first a minute after startup and then every `catalog.adapter_sync_interval_mins`. After a failure it retries sooner, then backs off. If a server is only briefly unreachable during a background sync, its library stays available; changed or rejected credentials, a different server, or a failed `sync` you asked for withdraw it until the next good sync. Watch-state import and outbound sync are separate opt-ins. WebDAV does not support outbound watch-state sync.
+
+`--tab-libraries` names the libraries of a Jellyfin or Plex server that get a Library tab of their own. To change it later, edit
+`tab_libraries` under `[adapters.<id>]` in `secrets.toml` on the brain host, for example
+`tab_libraries = ["Home Videos", "Concerts"]`. The user edits that file: never open it for them, as it holds their
+credentials. Public HTTPS servers have a switch per library under **Media Servers** on the setup page.
 
 ### `plugin list` / `plugin install` / `plugin remove`
 

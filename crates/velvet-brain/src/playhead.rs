@@ -1196,6 +1196,7 @@ pub(crate) async fn progress(
     );
     let mut progress = report.progress;
     progress.media_id = progress.media_id.trim().to_string();
+    crate::local::canonical_id(&mut progress.media_id);
     if progress.media_id.is_empty()
         || !progress.position_secs.is_finite()
         || progress.position_secs < 0.0
@@ -1568,6 +1569,10 @@ pub(crate) async fn claim_for_session(
                 .into_response(),
         ));
     }
+    // The request may have waited, for its body or the gate, since the route checked.
+    if session.lease_revoked() {
+        return Err(Box::new(crate::watch::routes::gone()));
+    }
     let viewer = meta.audience.viewer_id();
     if session.claimed.load(Ordering::SeqCst) {
         return match viewer {
@@ -1667,7 +1672,8 @@ fn guest_lease(session: &Session, principal: &Principal, position: f64) -> Watch
 
 /// Undo a catch: the lease goes back to the screen it came from, which resumes (only if
 /// it is still on the title it was caught from). A TV-less Play Here session has no
-/// source screen to undo back to.
+/// source screen to undo back to, and a session whose local lease is revoked only closes:
+/// its file is off limits, so nothing is restored and no TV resumes.
 pub(crate) async fn undo_catch(
     state: &Arc<BrainState>,
     session: &Arc<Session>,
@@ -1677,6 +1683,9 @@ pub(crate) async fn undo_catch(
     }
     let _gate = session.claim_gate.lock().await;
     session.mark_closed_locked();
+    if session.lease_revoked() {
+        return Ok(None);
+    }
     let is_saved_viewer = session.meta.audience.viewer_id().is_some();
     let restored = if is_saved_viewer {
         state

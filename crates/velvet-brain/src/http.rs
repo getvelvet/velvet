@@ -6,7 +6,7 @@ mod drain;
 mod handoff_tests;
 pub(crate) mod payload;
 mod setup_addon_import;
-mod setup_libraries;
+pub(crate) mod setup_libraries;
 mod setup_plugins;
 pub(crate) use admin::{ADMIN_HEADER, SETUP_HEADER};
 
@@ -233,6 +233,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         )
         .route("/api/v1/feed/{feed}", get(feed_page))
         .route("/api/v1/library/facets", get(library_facets))
+        .route("/api/v1/library/collection/{id}", get(library_collection))
         .route("/api/v1/series/{tmdb_id}", get(series_detail))
         .route(
             "/api/v1/series/{tmdb_id}/season/{season}",
@@ -1275,7 +1276,7 @@ async fn library_facets(
     let Some(section) = crate::library::LibrarySection::parse(section) else {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
-            "section must be all, movies, tv or anime",
+            "section must be all, movies, tv, anime, collections or custom:<id>",
         ));
     };
     let profile = state.content_profile().await?;
@@ -1283,6 +1284,32 @@ async fn library_facets(
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
     Ok(Json(facets))
+}
+
+#[derive(Debug, Deserialize)]
+struct CollectionParams {
+    /// `az` (the default, as people count) or `recent`.
+    sort: Option<String>,
+}
+
+async fn library_collection(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<CollectionParams>,
+) -> Result<Json<velvet_proto::CollectionDetail>, ApiError> {
+    use crate::library::LibrarySort;
+    let sort = match params.sort.as_deref().map(str::trim) {
+        None | Some("") => LibrarySort::Az,
+        Some(raw) => LibrarySort::parse(raw)
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "sort must be az or recent"))?,
+    };
+    let profile = state.content_profile().await?;
+    // One answer for a folder that is gone and one the viewer may not see.
+    crate::library::collection(&state, &profile, &id, sort)
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
+        .map(Json)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "collection not found"))
 }
 
 async fn feed_page(
@@ -1677,6 +1704,7 @@ async fn checked_work_detail(
                     body.next_up = None;
                 }
             }
+            body.extras = crate::library::title_extras(state, &body.item, Some(body.work_id)).await;
             Ok(Json(body).into_response())
         }
         Err(_) if prefetch => {
@@ -1914,8 +1942,9 @@ async fn series_detail(
     )
     .await
     {
-        Ok(body) => {
+        Ok(mut body) => {
             state.check_catalog_card(&body.item).await?;
+            body.extras = crate::library::title_extras(&state, &body.item, None).await;
             Ok(Json(body).into_response())
         }
         Err(_) if prefetch => {
@@ -1995,7 +2024,12 @@ struct SearchParams {
 // The catalog can have no row yet for a newly indexed file. Return only
 // display metadata, using the file id for unmatched titles.
 pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem> {
-    let kind = MediaKind::parse(&file.media_kind)?;
+    let video = file.media_kind == velvet_db::local::VIDEO_KIND;
+    let kind = if video {
+        MediaKind::Movie
+    } else {
+        MediaKind::parse(&file.media_kind)?
+    };
     let tmdb = file.tmdb_id.and_then(|id| u64::try_from(id).ok());
     let id = tmdb
         .map(|id| format!("{}:{id}", kind.as_str()))
@@ -2046,7 +2080,9 @@ pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem>
         mdblist_score: None,
         runtime_mins: nfo.runtime_mins.and_then(|m| u16::try_from(m).ok()),
         director: None,
-        poster_path: art.poster,
+        // A frame of a clip is a better card than none.
+        poster_has_title: !video || art.poster.is_some(),
+        poster_path: art.poster.or_else(|| art.still.clone().filter(|_| video)),
         landscape_path: art.still,
         backdrop_path: art.backdrop,
         clearlogo_path: art.clearlogo,
@@ -2055,7 +2091,6 @@ pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem>
         progress: None,
         up_next: None,
         airing: None,
-        poster_has_title: true,
         backdrop_is_composed: false,
         connections: vec![],
         run: None,
@@ -2136,6 +2171,8 @@ async fn merge_local_matches(
         .map(|row| row.file)
         .filter(|f| {
             f.missing_since.is_none()
+                // A clip is no film, but a search for anything finds it.
+                && (kind.is_none() || f.media_kind != velvet_db::local::VIDEO_KIND)
                 && crate::parental::local_library_allowed(profile, &f.library_id)
                 && [Some(&f.title), f.nfo.title.as_ref()]
                     .into_iter()
@@ -2263,8 +2300,9 @@ async fn inventory_detail(state: &BrainState, id: &str) -> anyhow::Result<Option
 async fn media_detail(
     State(state): State<Arc<BrainState>>,
     headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
+    AxumPath(mut id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
+    crate::local::canonical_id(&mut id);
     let prefetch = is_prefetch_request(&headers);
     let _permit = if prefetch {
         match state.prefetch.try_acquire_prefetch() {
@@ -2285,7 +2323,6 @@ async fn media_detail(
     // An IMDb-only card opens under its TMDb id, unless TMDb has no details
     // for it right now: then what the addon said about it has to do.
     let asked_imdb = crate::imdb::parse_media_id(&id).map(|(_, imdb)| imdb.to_owned());
-    let mut id = id;
     if let Some(resolved) = crate::imdb::resolve_media_id(&state, &id).await {
         state.check_media(&resolved).await?;
         if let Some((prefix, _)) = resolved.split_once(':')
@@ -2387,7 +2424,8 @@ async fn media_detail(
         .await;
     state.db.stamp_saved_item(&mut item);
     crate::connections::attach_known_connections(&state, &mut item).await;
-    Ok(Json(item).into_response())
+    let extras = crate::library::title_extras(&state, &item, None).await;
+    Ok(Json(velvet_proto::MediaDetailResponse { item, extras }).into_response())
 }
 
 fn check_episode_unit(episode: Option<u16>, unit: Option<u32>) -> Result<(), ApiError> {
@@ -2411,6 +2449,7 @@ async fn resolve_stream(
     Json(input): Json<season_play::Input>,
 ) -> Result<Response, ApiError> {
     let mut request = input.request;
+    crate::local::canonical_id(&mut request.media_id);
     check_episode_unit(request.episode, request.unit)?;
     let prefetch = is_prefetch_request(&headers);
     let _permit = if prefetch {
@@ -3693,6 +3732,12 @@ async fn play_stream(
     headers: HeaderMap,
     Json(mut request): Json<StreamPlayRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    for id in [&mut request.media_id, &mut request.stream_id]
+        .into_iter()
+        .flatten()
+    {
+        crate::local::canonical_id(id);
+    }
     // Normalize native units before both playhead and provider bookkeeping.
     // Explicit coordinates are preserved so conflicting inputs still fail.
     if request.season_choice.is_some()
@@ -5638,6 +5683,7 @@ async fn progress_batch(
     }
     for (idx, item) in items.iter_mut().enumerate() {
         item.media_id = item.media_id.trim().to_string();
+        crate::local::canonical_id(&mut item.media_id);
         if item.media_id.is_empty() {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
@@ -8345,6 +8391,25 @@ mod tests {
             "the addon's [RD+] marker is not Velvet's debrid cache"
         );
         assert!(resolved.auto_play.is_none());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // A home video on the viewer's own server is asked for by its item id. No
+        // addon hears of it, even when the client is mistaken about its ids.
+        let home_video = format!("adapter:den.{}", "0".repeat(32));
+        let response = client
+            .post(format!("{base}/api/v1/streams/resolve"))
+            .json(&json!({
+                "media_id": home_video,
+                "ids": {"tmdb": 603, "imdb": "tt0133093"},
+                "kind": "movie",
+                "title": "Our wedding",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let resolved: velvet_proto::StreamResolveResponse = response.json().await.unwrap();
+        assert!(resolved.candidates.is_empty(), "{:?}", resolved.candidates);
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         let report = state.plugins.probe_addons().await;

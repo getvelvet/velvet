@@ -838,6 +838,7 @@ fn gate_item(i: usize, label: &str) -> AdapterItemUpdate {
         item: AdapterItem {
             certification: None,
             library_keys: vec![],
+            videos: Vec::new(),
             item_uid: uid.clone(),
             adapter_id: "gate".into(),
             upstream_id: format!("up{i}"),
@@ -1307,6 +1308,7 @@ async fn main() {
             removable: false,
             sentinel: Some(".mounted".into()),
             nfo_precedence: Default::default(),
+            own_tab: false,
         }],
         ..Default::default()
     };

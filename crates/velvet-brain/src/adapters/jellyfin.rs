@@ -19,13 +19,14 @@ use serde::Deserialize;
 use serde_json::json;
 use velvet_artwork::ArtworkVariant;
 use velvet_db::ReleaseFactsRow;
+use velvet_db::adapters::{AdapterFolder, AdapterVideo};
 use velvet_plugins::{AdapterSecret, adapter_timeout_ms, sanitize_label};
 use velvet_proto::{AdapterKind, MediaKind, profiles::AdapterLibraryEntry};
 
 use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
 use super::{
     AdapterProbeResult, AdaptivePageSizer, MAX_PAGE_REQUESTS, RawAdapterItem, RawAdapterVariant,
-    RawWatchObservation, clamp_str, normalize_audio_codec, normalize_container,
+    RawWatchObservation, ServerPath, clamp_str, normalize_audio_codec, normalize_container,
     normalize_sub_codec, normalize_video_codec, parse_positive_i64, sanitize_certification,
 };
 use crate::preflight::{AudioTrackJson, EVIDENCE_HDR, EVIDENCE_TRACKS_COMPLETE, SubTrackJson};
@@ -468,6 +469,7 @@ pub(super) async fn probe_observed(
     let (libraries, library_entries) = build_view_entries(&views);
 
     Ok(AdapterProbeResult {
+        video_libraries: video_views(&views),
         server_id: info.id,
         server_name: info.server_name.as_deref().and_then(sanitize_label),
         server_version: info.version.as_deref().and_then(sanitize_label),
@@ -478,11 +480,26 @@ pub(super) async fn probe_observed(
     })
 }
 
-fn build_view_entries(views: &[(String, String)]) -> (Vec<String>, Vec<AdapterLibraryEntry>) {
+struct View {
+    id: String,
+    name: String,
+    /// Holds home videos or music videos.
+    video: bool,
+}
+
+fn video_views(views: &[View]) -> Vec<String> {
+    views
+        .iter()
+        .filter(|view| view.video)
+        .map(|view| view.id.clone())
+        .collect()
+}
+
+fn build_view_entries(views: &[View]) -> (Vec<String>, Vec<AdapterLibraryEntry>) {
     let mut libraries = Vec::new();
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
-    for (id, name) in views {
+    for View { id, name, .. } in views {
         if seen.insert(id.clone()) {
             let label = sanitize_label(name).unwrap_or_else(|| id.clone());
             libraries.push(label.clone());
@@ -502,7 +519,7 @@ async fn fetch_views(
     user_id: &str,
     headers: &[(String, String)],
     timeout: Duration,
-) -> Result<Vec<(String, String)>, AdapterError> {
+) -> Result<Vec<View>, AdapterError> {
     // Hiding a library from My Media is a display preference. Keep its
     // membership when replacing the root inventory with per-view crawls.
     let views_url =
@@ -532,11 +549,11 @@ async fn fetch_views(
     #[serde(rename_all = "PascalCase")]
     struct Views {
         #[serde(default)]
-        items: Vec<View>,
+        items: Vec<RawView>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
-    struct View {
+    struct RawView {
         id: String,
         #[serde(default)]
         name: String,
@@ -569,7 +586,13 @@ async fn fetch_views(
                 .iter()
                 .any(|name| matches_view(&v.id, &v.name, name))
         })
-        .map(|v| (v.id, v.name))
+        .map(|v| View {
+            video: v.collection_type.as_deref().is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("homevideos") || kind.eq_ignore_ascii_case("musicvideos")
+            }),
+            id: v.id,
+            name: v.name,
+        })
         .collect())
 }
 
@@ -628,6 +651,7 @@ pub(super) async fn crawl(
     } else {
         let views = fetch_views(http, &base, secret, user_id, &headers, timeout).await?;
         let (libraries, library_entries) = build_view_entries(&views);
+        probe_res.video_libraries = video_views(&views);
         if !libraries.is_empty() {
             probe_res.libraries = libraries;
         }
@@ -636,8 +660,8 @@ pub(super) async fn crawl(
         }
         let mut selected = Vec::new();
         for want in &secret.libraries {
-            let matched = views.iter().find(|(id, name)| matches_view(id, name, want));
-            let Some((id, _)) = matched else {
+            let matched = views.iter().find(|v| matches_view(&v.id, &v.name, want));
+            let Some(View { id, .. }) = matched else {
                 return Err(AdapterError::InvalidConfig(
                     "configured Jellyfin library was not found on server",
                 ));
@@ -681,6 +705,9 @@ pub(super) async fn crawl(
                 slots,
                 parent_id: parent_scopes[index % views].as_deref(),
                 series: index < views,
+                video: parent_scopes[index % views]
+                    .as_ref()
+                    .is_some_and(|id| probe_res.video_libraries.contains(id)),
             };
             async move {
                 let first = query.page(0, PAGE_SIZE).await;
@@ -742,6 +769,11 @@ impl Inventory {
         let mut requests_sent = 1usize;
         let mut scope_seen = HashSet::new();
         let mut expected_total = None;
+        let folders = if query.video && !query.series {
+            query.folders().await?
+        } else {
+            Vec::new()
+        };
 
         loop {
             let (page, body_bytes) = loop {
@@ -803,35 +835,17 @@ impl Inventory {
                 if !valid_jellyfin_id(&item.id) {
                     return Ok(false);
                 }
-                if let Some(&existing_idx) = self.indices.get(&item.id) {
-                    if let Some(pid) = query.parent_id
-                        && !self.items[existing_idx]
-                            .library_keys
-                            .iter()
-                            .any(|existing| existing == pid)
-                    {
-                        self.items[existing_idx].library_keys.push(pid.to_owned());
-                    }
-                    super::merge_certification(
-                        &mut self.items[existing_idx].certification,
-                        item.official_rating
-                            .as_deref()
-                            .and_then(sanitize_certification)
-                            .or_else(|| {
-                                item.series_id
-                                    .as_deref()
-                                    .and_then(|sid| self.series.get(sid))
-                                    .and_then(|s| s.official_rating.clone())
-                            }),
-                    );
-                    continue;
-                }
                 if let Some(converted) = convert_item(
                     item,
                     &self.series,
                     query.parent_id,
+                    query.video.then_some(folders.as_slice()),
                     query.secret.import_watch_state,
                 ) {
+                    if let Some(&existing) = self.indices.get(&converted.upstream_id) {
+                        self.items[existing].merge(converted);
+                        continue;
+                    }
                     if self.items.len() >= MAX_ITEMS {
                         return Ok(false);
                     }
@@ -923,6 +937,44 @@ struct ItemsQuery<'a> {
     parent_id: Option<&'a str>,
     slots: &'a tokio::sync::Semaphore,
     series: bool,
+    video: bool,
+}
+
+/// A folder directly below a library.
+struct Folder {
+    path: ServerPath,
+    shown: AdapterFolder,
+}
+
+impl Folder {
+    fn read(item: JfItem) -> Option<Self> {
+        if !item.item_type.eq_ignore_ascii_case("Folder") {
+            return None;
+        }
+        let path = ServerPath::parse(&item.path?)?;
+        Some(Self {
+            shown: AdapterFolder {
+                // Names are shortened for display, and two can be the same.
+                id: if item.id.trim().is_empty() {
+                    path.id()
+                } else {
+                    item.id
+                },
+                name: ServerPath::display_name(&[&item.name, path.name()]),
+            },
+            path,
+        })
+    }
+}
+
+/// The innermost of `folders` that `file` is in.
+fn folder_of(folders: &[Folder], file: &str) -> Option<AdapterFolder> {
+    let file = ServerPath::parse(file)?;
+    folders
+        .iter()
+        .filter(|folder| folder.path.holds(&file))
+        .max_by_key(|folder| folder.path.depth())
+        .map(|folder| folder.shown.clone())
 }
 
 impl ItemsQuery<'_> {
@@ -933,13 +985,13 @@ impl ItemsQuery<'_> {
     ) -> Result<(ItemsResponse, usize), AdapterError> {
         let start_s = start.to_string();
         let limit_s = limit.to_string();
+        const TITLE_FIELDS: &str = "ProviderIds,MediaSources,Path,Overview,Genres,DateCreated";
         let (types, fields) = if self.series {
             ("Series", "ProviderIds,Genres")
+        } else if self.video {
+            ("Video,MusicVideo,Movie,Episode", TITLE_FIELDS)
         } else {
-            (
-                "Movie,Episode",
-                "ProviderIds,MediaSources,Path,Overview,Genres,DateCreated",
-            )
+            ("Movie,Episode", TITLE_FIELDS)
         };
         let mut query = vec![
             ("Recursive", "true"),
@@ -961,9 +1013,39 @@ impl ItemsQuery<'_> {
         if let Some(pid) = self.parent_id {
             query.push(("ParentId", pid));
         }
+        self.fetch(&query).await
+    }
+
+    /// What the server shows at the top of this library. Only it knows where
+    /// the library's own folders end and the user's begin.
+    async fn folders(&self) -> Result<Vec<Folder>, AdapterError> {
+        let mut folders = Vec::new();
+        let mut start = 0;
+        for _ in 0..MAX_PAGE_REQUESTS {
+            let (start_s, limit_s) = (start.to_string(), PAGE_SIZE.to_string());
+            let (page, _) = self
+                .fetch(&[
+                    ("ParentId", self.parent_id.unwrap_or_default()),
+                    ("Fields", "Path"),
+                    ("EnableUserData", "false"),
+                    ("StartIndex", &start_s),
+                    ("Limit", &limit_s),
+                ])
+                .await?;
+            let got = page.items.len();
+            folders.extend(page.items.into_iter().filter_map(Folder::read));
+            start += got;
+            if got == 0 || start >= page.total_record_count {
+                break;
+            }
+        }
+        Ok(folders)
+    }
+
+    async fn fetch(&self, query: &[(&str, &str)]) -> Result<(ItemsResponse, usize), AdapterError> {
         let url = self
             .base
-            .join_segments(&["Users", self.user_id, "Items"], &query)?;
+            .join_segments(&["Users", self.user_id, "Items"], query)?;
         let _slot = self.slots.acquire().await;
         let resp = self
             .http
@@ -1016,15 +1098,18 @@ fn convert_item(
     item: JfItem,
     series_providers: &SeriesProviderMap,
     view_id: Option<&str>,
+    videos: Option<&[Folder]>,
     import_watch: bool,
 ) -> Option<RawAdapterItem> {
-    let is_episode = item.item_type.eq_ignore_ascii_case("Episode");
-    let is_movie = item.item_type.eq_ignore_ascii_case("Movie");
+    // Whatever the server takes it for, in a home video library it is a video.
+    let video = videos.is_some();
+    let is_episode = !video && item.item_type.eq_ignore_ascii_case("Episode");
+    let is_movie = video || item.item_type.eq_ignore_ascii_case("Movie");
     if !is_episode && !is_movie {
         return None;
     }
 
-    let (mut tmdb_id, mut imdb_id, mut tvdb_id) = if is_movie {
+    let (mut tmdb_id, mut imdb_id, mut tvdb_id) = if is_movie && !video {
         extract_provider_ids(&item.provider_ids)
     } else {
         // Episode-level ProviderIds identify the episode, NOT the parent show.
@@ -1066,6 +1151,19 @@ fn convert_item(
         MediaKind::Series
     };
 
+    let title = clamp_str(display_title, 512);
+    let videos = videos
+        .zip(view_id)
+        .map(|(folders, library)| AdapterVideo {
+            library: library.to_owned(),
+            title: title.clone(),
+            folder: item
+                .path
+                .as_deref()
+                .and_then(|path| folder_of(folders, path)),
+        })
+        .into_iter()
+        .collect();
     let sources = if item.media_sources.is_empty() {
         vec![JfMediaSource {
             id: Some(item.id.clone()),
@@ -1198,9 +1296,9 @@ fn convert_item(
 
     Some(RawAdapterItem {
         upstream_id: item.id,
-        parent_upstream_id: item.series_id,
+        parent_upstream_id: item.series_id.filter(|_| !video),
         media_kind,
-        title: clamp_str(display_title, 512),
+        title,
         year: item.production_year.filter(|&y| (1880..=2100).contains(&y)),
         overview: clamp_str(item.overview.as_deref().unwrap_or(""), 8192),
         genres: genres
@@ -1223,6 +1321,8 @@ fn convert_item(
         watch,
         certification,
         library_keys: view_id.map(|id| vec![id.to_owned()]).unwrap_or_default(),
+        video,
+        videos,
     })
 }
 

@@ -24,6 +24,7 @@ pub(super) fn config(dir: &TempDir) -> LocalLibraryConfig {
         removable: true,
         sentinel: Some(".mounted".into()),
         nfo_precedence: Default::default(),
+        own_tab: false,
     }
 }
 
@@ -37,7 +38,7 @@ async fn unscanned_state(dir: &TempDir, cfg: LocalLibraryConfig, auth: bool) -> 
     unscanned_libraries(dir, vec![cfg], auth).await
 }
 
-async fn unscanned_libraries(
+pub(super) async fn unscanned_libraries(
     dir: &TempDir,
     configs: Vec<LocalLibraryConfig>,
     auth: bool,
@@ -2021,6 +2022,7 @@ fn macos_permission_denied_classification_includes_privacy_hint() {
         removable: true,
         sentinel: None,
         nfo_precedence: Default::default(),
+        own_tab: false,
     };
     let eperm = std::io::Error::from_raw_os_error(libc::EPERM);
     let issue = scanner::classify_root_error(&cfg, &eperm);

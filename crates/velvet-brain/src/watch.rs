@@ -1132,6 +1132,40 @@ impl Session {
         }
     }
 
+    /// The session's source is a local file whose lease is over: its library is
+    /// gone or changed, or it is an extra that lost its title. What `ffmpeg`
+    /// already made of it may not be served either.
+    pub(crate) fn lease_revoked(&self) -> bool {
+        match self.source.origin() {
+            SourceOrigin::Local(local) => local.lease.is_revoked(),
+            SourceOrigin::Http { .. }
+            | SourceOrigin::Adapter { .. }
+            | SourceOrigin::Addon { .. } => false,
+        }
+    }
+
+    /// Stop the relays, `ffmpeg` and its output as soon as the lease of a local
+    /// source is revoked. The session stays, to answer `410` instead of `404`.
+    fn stop_with_lease(self: &Arc<Self>) {
+        let SourceOrigin::Local(local) = self.source.origin() else {
+            return;
+        };
+        let mut lease = local.lease.subscribe();
+        let mut ended = self.cancel_rx();
+        let session = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = ended.wait_for(|ended| *ended) => return,
+                _ = lease.wait_for(|revoked| *revoked) => {}
+            }
+            if let Some(session) = session.upgrade() {
+                session.cancel_relays();
+                stop_generation(&session).await;
+            }
+        });
+    }
+
     /// Check a presented capability (constant time). Tickets past their TTL are dropped.
     pub fn access(&self, presented: Option<&str>) -> MediaAccess {
         let Some(presented) = presented.filter(|p| !p.is_empty()) else {
@@ -2623,6 +2657,7 @@ impl WatchService {
             sub_prewarmed: AtomicBool::new(false),
             cached_hvcc: Arc::new(Mutex::new(None)),
         });
+        session.stop_with_lease();
         self.speech.begin(&session.playback_id);
         if session.meta.audience.viewer_id().is_none() {
             self.remember_play(&session.playback_id, true, None);
@@ -3593,7 +3628,7 @@ impl WatchService {
         else {
             return Err(WatchError::NotFound);
         };
-        if *self.stopping.borrow() || session.addon_relay_over() {
+        if *self.stopping.borrow() || session.addon_relay_over() || session.lease_revoked() {
             return Err(WatchError::Failed);
         }
         if due
@@ -3714,9 +3749,9 @@ impl WatchService {
         if *self.stopping.borrow() {
             return Err(WatchError::Failed);
         }
-        // Nothing can be read for a relay that is over: no child is started
-        // to find that out from its first request.
-        if session.addon_relay_over() {
+        // Nothing can be read for a relay or a lease that is over: no child is
+        // started to find that out from its first request.
+        if session.addon_relay_over() || session.lease_revoked() {
             return Err(WatchError::Failed);
         }
         if due

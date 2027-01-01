@@ -1140,6 +1140,7 @@ const ADAPTER_KEYS: &[&str] = &[
     "user_id",
     "server_id",
     "libraries",
+    "tab_libraries",
     "allow_private_network",
     "sync_watch_state",
     "import_watch_state",

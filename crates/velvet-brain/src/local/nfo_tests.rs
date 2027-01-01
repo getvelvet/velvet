@@ -56,13 +56,13 @@ pub(super) fn png(shade: u8) -> Vec<u8> {
     out
 }
 
-struct Library {
-    dir: TempDir,
-    cfg: LocalLibraryConfig,
+pub(super) struct Library {
+    pub(super) dir: TempDir,
+    pub(super) cfg: LocalLibraryConfig,
 }
 
 impl Library {
-    fn new(kind: LocalLibraryKind) -> Self {
+    pub(super) fn new(kind: LocalLibraryKind) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(&dir);
         cfg.kind = kind;
@@ -71,24 +71,24 @@ impl Library {
         Self { dir, cfg }
     }
 
-    fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
+    pub(super) fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
         let path = self.cfg.path.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
 
-    fn video(&self, path: &str) {
+    pub(super) fn video(&self, path: &str) {
         self.write(path, mp4::local_fixture());
     }
 
     /// A video with its own `<episodedetails>`.
-    fn episode(&self, path: &str, details: &str) {
+    pub(super) fn episode(&self, path: &str, details: &str) {
         self.video(path);
         let nfo = path.replace(".mp4", ".nfo");
         self.write(&nfo, format!("<episodedetails>{details}</episodedetails>"));
     }
 
-    async fn open(&self) -> Arc<BrainState> {
+    pub(super) async fn open(&self) -> Arc<BrainState> {
         state(&self.dir, self.cfg.clone(), false).await
     }
 
@@ -172,15 +172,15 @@ fn looney_tunes() -> Library {
     lib
 }
 
-struct Client {
-    base: String,
-    http: reqwest::Client,
+pub(super) struct Client {
+    pub(super) base: String,
+    pub(super) http: reqwest::Client,
     token: String,
     _server: tokio::task::JoinHandle<()>,
 }
 
 impl Client {
-    async fn new(brain: &Arc<BrainState>) -> Self {
+    pub(super) async fn new(brain: &Arc<BrainState>) -> Self {
         let (base, server) = serve(brain.clone()).await;
         Self {
             base,
@@ -190,7 +190,12 @@ impl Client {
         }
     }
 
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (u16, Value) {
+    pub(super) async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let mut request = self
             .http
             .request(method, format!("{}/api/v1/{path}", self.base))
@@ -203,19 +208,19 @@ impl Client {
         (status, response.json().await.unwrap_or_default())
     }
 
-    async fn get(&self, path: &str) -> Value {
+    pub(super) async fn get(&self, path: &str) -> Value {
         let (status, body) = self.call(Method::GET, path, None).await;
         assert_eq!(status, 200, "{path}: {body}");
         body
     }
 
-    async fn post(&self, path: &str, body: Value) -> Value {
+    pub(super) async fn post(&self, path: &str, body: Value) -> Value {
         let (status, answer) = self.call(Method::POST, path, Some(body)).await;
         assert_eq!(status, 200, "{path}: {answer}");
         answer
     }
 
-    async fn cards(&self, path: &str) -> Vec<MediaItem> {
+    pub(super) async fn cards(&self, path: &str) -> Vec<MediaItem> {
         let body = self.get(path).await;
         let items = match body {
             Value::Array(_) => body,
@@ -229,7 +234,7 @@ impl Client {
     }
 }
 
-fn ids(cards: &[MediaItem]) -> Vec<&str> {
+pub(super) fn ids(cards: &[MediaItem]) -> Vec<&str> {
     cards.iter().map(|c| c.id.as_str()).collect()
 }
 
@@ -239,7 +244,7 @@ async fn show_id(brain: &BrainState) -> String {
     shows[0].show_id.clone()
 }
 
-async fn file_at(brain: &BrainState, path: &str) -> LocalFile {
+pub(super) async fn file_at(brain: &BrainState, path: &str) -> LocalFile {
     brain
         .db
         .local_inventory()
@@ -1123,7 +1128,10 @@ async fn a_remount_with_the_same_files_changes_nothing() {
     assert_eq!(snapshot().await, before);
 }
 
-fn kid(libraries: Option<Vec<String>>, ceiling: Option<MaturityCeiling>) -> StoredProfile {
+pub(super) fn kid(
+    libraries: Option<Vec<String>>,
+    ceiling: Option<MaturityCeiling>,
+) -> StoredProfile {
     StoredProfile {
         profile: Profile {
             id: "profile:kid".into(),
@@ -1967,6 +1975,7 @@ fn the_default_precedence_is_never_written_to_velvet_toml() {
             removable: None,
             sentinel: None,
             nfo_precedence: Some(precedence),
+            own_tab: None,
         };
         let op = TomlOp::Patch {
             id: cfg.id.clone(),
@@ -2569,6 +2578,7 @@ async fn an_outage_marks_no_more_than_the_season_shows() {
     };
     let update = AdapterItemUpdate {
         item: AdapterItem {
+            videos: Vec::new(),
             item_uid: "adp:den:1".into(),
             adapter_id: "den".into(),
             upstream_id: "1".into(),

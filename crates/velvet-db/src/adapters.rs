@@ -9,7 +9,7 @@ use std::ops::ControlFlow;
 
 use crate::sqlite::{Connection, Row, params};
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use velvet_proto::profiles::AdapterLibraryEntry;
 
 use crate::{
@@ -67,6 +67,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             missing_since TEXT,
             indexed_at TEXT NOT NULL,
             sync_digest TEXT, certification TEXT, library_keys_json TEXT NOT NULL DEFAULT '[]',
+            videos_json TEXT,
             UNIQUE(adapter_id, upstream_id)
         );
         CREATE INDEX IF NOT EXISTS adapter_items_adapter ON adapter_items(adapter_id);
@@ -147,7 +148,8 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         "library_keys_json",
         "TEXT NOT NULL DEFAULT '[]'",
     )
-    .await
+    .await?;
+    crate::ensure_column(conn, "adapter_items", "videos_json", "TEXT").await
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -198,6 +200,28 @@ pub struct AdapterItem {
     pub missing_since: Option<String>,
     pub certification: Option<String>,
     pub library_keys: Vec<String>,
+    /// What it is in each of those libraries that holds home videos. The other
+    /// libraries have it as what `media_kind` says.
+    pub videos: Vec<AdapterVideo>,
+}
+
+/// An item as one library of home videos has it. The same file can be a film in
+/// another library, or be filed elsewhere in another one of these.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterVideo {
+    pub library: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<AdapterFolder>,
+}
+
+/// A folder directly below a library.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterFolder {
+    /// Tells it from every other folder of the library, unlike its name.
+    pub id: String,
+    /// For display.
+    pub name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -364,8 +388,8 @@ const ITEM_COLS: &str = "i.item_uid, i.adapter_id, i.upstream_id, i.parent_upstr
     i.media_kind, i.title, i.norm_title, i.year, i.overview, i.genres_json, i.runtime_mins,
     i.tmdb_id, i.imdb_id, i.tvdb_id, i.work_id, i.match_state, i.poster_path, i.backdrop_path,
     i.landscape_path, i.clearlogo_path, i.poster_has_title, i.art_tag, i.date_added, i.missing_since,
-    i.certification, i.library_keys_json";
-const ITEM_WIDTH: usize = 26;
+    i.certification, i.library_keys_json, i.videos_json";
+const ITEM_WIDTH: usize = 27;
 
 const VARIANT_COLS: &str = "v.variant_uid, v.item_uid, v.adapter_id, v.locator_kind,
     v.locator_value, v.filename, v.container, v.size_bytes, v.duration_ms, v.bitrate_bps,
@@ -422,6 +446,10 @@ fn parse_item_row(r: &Row, offset: usize) -> Result<AdapterItem> {
         missing_since: r.get(offset + 23)?,
         certification: r.get(offset + 24)?,
         library_keys: serde_json::from_str(&r.get::<String>(offset + 25)?)?,
+        videos: match r.get::<Option<String>>(offset + 26)? {
+            Some(videos) => serde_json::from_str(&videos)?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -980,6 +1008,28 @@ impl VelvetDb {
         crate::local::episode_numbers(rows).await
     }
 
+    /// Name and length of the file behind each live item of a library of home videos.
+    pub async fn adapter_video_files(
+        &self,
+        adapter_id: &str,
+    ) -> Result<HashMap<String, (String, Option<i64>)>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT i.item_uid, v.filename, v.duration_ms FROM adapter_items i
+                 JOIN adapter_variants v ON v.item_uid = i.item_uid AND v.missing_since IS NULL
+                 WHERE i.adapter_id = ?1 AND i.videos_json IS NOT NULL AND i.missing_since IS NULL
+                 ORDER BY v.variant_uid",
+                (adapter_id,),
+            )
+            .await?;
+        let mut out = HashMap::new();
+        while let Some(r) = rows.next().await? {
+            out.entry(r.get(0)?).or_insert((r.get(1)?, r.get(2)?));
+        }
+        Ok(out)
+    }
+
     pub async fn adapter_feed(
         &self,
         media_kind: Option<&str>,
@@ -1177,8 +1227,8 @@ const UPSERT_ITEM: &str = "INSERT INTO adapter_items
      (item_uid, adapter_id, upstream_id, parent_upstream_id, media_kind, title, norm_title,
       year, overview, genres_json, runtime_mins, tmdb_id, imdb_id, tvdb_id, work_id,
       match_state, poster_path, backdrop_path, landscape_path, clearlogo_path,
-      poster_has_title, art_tag, date_added, missing_since, indexed_at, sync_digest, certification, library_keys_json)
-     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24,?25,?26,?27)
+      poster_has_title, art_tag, date_added, missing_since, indexed_at, sync_digest, certification, library_keys_json, videos_json)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24,?25,?26,?27,?28)
      ON CONFLICT(item_uid) DO UPDATE SET
        upstream_id=excluded.upstream_id,
        parent_upstream_id=excluded.parent_upstream_id,
@@ -1204,7 +1254,7 @@ const UPSERT_ITEM: &str = "INSERT INTO adapter_items
        missing_since=NULL,
        indexed_at=excluded.indexed_at,
        sync_digest=excluded.sync_digest, certification=excluded.certification,
-       library_keys_json=excluded.library_keys_json";
+       library_keys_json=excluded.library_keys_json, videos_json=excluded.videos_json";
 
 const DELETE_UNITS: &str = "DELETE FROM adapter_item_units WHERE item_uid = ?1";
 const INSERT_UNIT: &str = "INSERT INTO adapter_item_units (item_uid, season, episode, abs_episode)
@@ -1324,6 +1374,13 @@ pub(crate) fn update_digest(update: &AdapterItemUpdate) -> String {
         w.os(v.as_deref());
     }
     w.b(i.poster_has_title);
+    // Only home videos have any. Everything else keeps the digest it had.
+    for video in &i.videos {
+        w.s(&video.library);
+        w.s(&video.title);
+        w.os(video.folder.as_ref().map(|folder| folder.id.as_str()));
+        w.os(video.folder.as_ref().map(|folder| folder.name.as_str()));
+    }
     let mut unit_keys: Vec<(i64, i64, Option<i64>)> = update
         .units
         .iter()
@@ -1577,6 +1634,9 @@ async fn write_adapter_sync(
                 digest.as_str(),
                 i.certification.as_deref(),
                 serde_json::to_string(&i.library_keys)?,
+                (!i.videos.is_empty())
+                    .then(|| serde_json::to_string(&i.videos))
+                    .transpose()?,
             ])
             .await?;
 
@@ -1790,6 +1850,7 @@ mod tests {
         let uid = format!("item{n}");
         AdapterItemUpdate {
             item: AdapterItem {
+                videos: Vec::new(),
                 item_uid: uid.clone(),
                 adapter_id: "jf".into(),
                 upstream_id: format!("up{n}"),

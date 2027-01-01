@@ -113,11 +113,12 @@ path = "./secrets.toml"
 # id = "movies"
 # name = "Local Movies"
 # path = "/mnt/media/movies"        # macOS example: "/Volumes/MediaDrive/Movies"
-# kind = "movies"  # movies, series, anime, or mixed
+# kind = "movies"  # movies, series, anime, mixed, or videos (home videos and clips, never looked up)
 # enabled = true
 # removable = true
 # sentinel = ".velvet-library"
 # nfo_precedence = "prefer_nfo"     # .nfo files and local artwork win over TMDb (default: they fill gaps)
+# own_tab = true                    # a Library tab of its own; its titles leave All, Movies, TV Shows and Anime
 #
 # A series folder whose tvshow.nfo has a <title> and no TMDb, IMDb or TVDb ID is shown
 # as a show of its own, without asking TMDb. <lockdata>true</lockdata> in an .nfo makes

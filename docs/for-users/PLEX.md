@@ -10,6 +10,8 @@ Keep the Plex server that manages your files. You don't need to move the library
 
 Velvet ranks available versions for your TV and sound setup. The Phone Remote lets you search, control playback, and watch in a phone or laptop browser.
 
+**Other Videos** libraries are kept apart from your films. Each folder in them is one card under **Collections**, and opens as a list of its videos.
+
 You can opt into importing watch state from Plex and sending Velvet playback updates back to Plex. Those are separate settings, so you can choose which direction you want.
 
 ## What needs setup

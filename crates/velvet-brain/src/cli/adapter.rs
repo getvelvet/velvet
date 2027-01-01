@@ -35,6 +35,7 @@ pub struct AddOptions {
     pub allow_private_network: bool,
     pub sync_watch_state: bool,
     pub import_watch_state: bool,
+    pub tab_libraries: Vec<String>,
     pub timeout_ms: Option<u64>,
     pub validate: bool,
 }
@@ -188,6 +189,9 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
     if options.kind == AdapterKind::Webdav && options.sync_watch_state {
         bail!("WebDAV adapters do not support --sync-watch-state");
     }
+    if !options.tab_libraries.is_empty() && !crate::library::has_library_tabs(options.kind) {
+        bail!("only the libraries of Jellyfin and Plex can have a tab; leave out --tab-libraries");
+    }
     let parsed_url = AdapterUrl::parse(&options.url, scope).map_err(|err| match err {
         adapters::AdapterError::Blocked => anyhow!(
             "adapter URL points to a private or local network; pass --allow-private-network for LAN servers"
@@ -230,6 +234,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
         allow_private_network: options.allow_private_network,
         sync_watch_state: options.sync_watch_state,
         import_watch_state: options.import_watch_state,
+        tab_libraries: options.tab_libraries,
         timeout_ms: options.timeout_ms,
         enabled: true,
         ..Default::default()

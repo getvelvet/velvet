@@ -65,6 +65,8 @@ pub struct SetupLocalLibraryView {
     pub sentinel: Option<String>,
     #[serde(default)]
     pub nfo_precedence: NfoPrecedence,
+    #[serde(default)]
+    pub own_tab: bool,
     pub status: String,
     pub diagnostic: LocalLibraryDiagnostic,
     pub counts: LocalLibraryCounts,
@@ -106,6 +108,8 @@ pub struct AddLibraryRequest {
     pub sentinel: Option<String>,
     #[serde(default)]
     pub nfo_precedence: NfoPrecedence,
+    #[serde(default)]
+    pub own_tab: bool,
 }
 
 fn default_enabled() -> bool {
@@ -129,6 +133,8 @@ pub struct PatchLibraryRequest {
     pub sentinel: Option<Option<String>>,
     #[serde(default)]
     pub nfo_precedence: Option<NfoPrecedence>,
+    #[serde(default)]
+    pub own_tab: Option<bool>,
 }
 
 fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
@@ -235,6 +241,7 @@ async fn build_library_views(state: &BrainState) -> Result<Vec<SetupLocalLibrary
                 removable: cfg.removable,
                 sentinel: cfg.sentinel,
                 nfo_precedence: cfg.nfo_precedence,
+                own_tab: cfg.own_tab,
                 status,
                 diagnostic,
                 counts: lib_counts,
@@ -324,6 +331,7 @@ async fn add_library(
         removable: request.removable,
         sentinel,
         nfo_precedence: request.nfo_precedence,
+        own_tab: request.own_tab,
     };
 
     // Run mutation in an owned task so an HTTP disconnect cannot interrupt commit/rollback.
@@ -396,6 +404,7 @@ async fn update_library(
         removable: request.removable,
         sentinel,
         nfo_precedence: request.nfo_precedence,
+        own_tab: request.own_tab,
     };
 
     let state_for_op = state.clone();
@@ -495,7 +504,7 @@ fn normalize_imdb_input(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed)
 }
 
-async fn set_file_match(
+pub(crate) async fn set_file_match(
     State(state): State<Arc<BrainState>>,
     AxumPath(file_id): AxumPath<String>,
     payload: Result<Json<SetFileMatchRequest>, JsonRejection>,
@@ -546,6 +555,28 @@ async fn set_file_match(
         ));
     }
 
+    // A task of its own: a client that hangs up must not leave the match changed
+    // but what it unlinked still playing.
+    let apply = apply_file_match(state, file_id, request.clear, tmdb_id, imdb_id);
+    let viewer = velvet_db::viewer::current();
+    tokio::spawn(velvet_db::viewer::scope(viewer, apply))
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not persist local file match",
+            )
+        })?
+}
+
+/// Write a validated match and end what it unlinked, both under the publish gate.
+async fn apply_file_match(
+    state: Arc<BrainState>,
+    file_id: String,
+    clear: bool,
+    tmdb_id: Option<i64>,
+    imdb_id: Option<String>,
+) -> Result<Json<SetFileMatchResponse>, ApiError> {
     let mut gate = state.local.publish_gate.lock().await;
     let file = state
         .db
@@ -567,7 +598,16 @@ async fn set_file_match(
             )
         })?;
 
-    let updated = if request.clear {
+    if file.media_kind == velvet_db::local::VIDEO_KIND {
+        return Err(coded_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VIDEO_NOT_MATCHED",
+            "videos and extras are never matched to a film or show",
+            Some("Move the file to a movies, series or anime library to match it."),
+        ));
+    }
+
+    let updated = if clear {
         state
             .db
             .local_set_match(&file_id, None, None, None, MATCH_STATE_UNMATCHED)
@@ -630,7 +670,9 @@ async fn set_file_match(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "MATCH_CONFLICT",
                 "TMDb ID and IMDb ID refer to different titles in the catalog",
-                Some("Provide either the TMDb ID or the IMDb ID, or verify both match the same title."),
+                Some(
+                    "Provide either the TMDb ID or the IMDb ID, or verify both match the same title.",
+                ),
             ));
         }
         state
@@ -643,21 +685,23 @@ async fn set_file_match(
                 MATCH_STATE_MANUAL,
             )
             .await
-    }
-    .map_err(|_| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "could not persist local file match",
-        )
-    })?
-    .ok_or_else(|| {
-        coded_error(
-            StatusCode::NOT_FOUND,
-            "FILE_NOT_FOUND",
-            "local file is no longer present",
-            None,
-        )
-    })?;
+    };
+    state.revoke_unlinked_extras().await;
+    let updated = updated
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not persist local file match",
+            )
+        })?
+        .ok_or_else(|| {
+            coded_error(
+                StatusCode::NOT_FOUND,
+                "FILE_NOT_FOUND",
+                "local file is no longer present",
+                None,
+            )
+        })?;
 
     if !crate::local::same_match(&file, &updated) {
         if let Some(edits) = gate.as_mut() {
