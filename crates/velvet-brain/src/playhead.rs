@@ -1346,6 +1346,14 @@ pub(crate) async fn progress(
     {
         Ok(ReportViewer::Save(id)) => id,
         Ok(ReportViewer::Ignore(reason)) => {
+            // A Guest's report is never saved, but it still shows that their browser is playing.
+            if let Some(session) = playback_id.and_then(|id| state.watch.session_by_playback_id(id))
+                && session.owner_principal == principal.id
+                && crate::profiles::viewer_for(&session.meta.audience)
+                    == velvet_proto::profiles::GUEST
+            {
+                session.report_activity(report.playback_stopped);
+            }
             return ok_reply(false, Some(reason), None).into_response();
         }
         Err(error) => return error.into_response(),
@@ -1862,6 +1870,98 @@ mod tests {
         assert_eq!(reply["receipt_at"], json!(stored.last_played));
         assert_eq!(lease.receipt_at, Some(stored.last_played));
         assert_ne!(lease.receipt_at, lease.client_played_at);
+    }
+
+    #[tokio::test]
+    async fn guest_progress_marks_its_own_session_playing_and_saves_nothing() {
+        use crate::watch::lanes::{DirectVia, Lane, LanePlan};
+        use crate::watch::{NewSession, SessionMeta};
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let session = |playback_id: &str, owner: &str| {
+            state
+                .watch
+                .create_session(NewSession {
+                    source: SourceRecord::new(
+                        playback_id.into(),
+                        "http://127.0.0.1:9/unused".into(),
+                        vec![],
+                        None,
+                        None,
+                        None,
+                        None,
+                        (Some("movie:42".into()), None, None),
+                    ),
+                    plan: LanePlan {
+                        lane: Lane::Direct {
+                            via: DirectVia::Brain,
+                        },
+                        handoff_reason: None,
+                        truth: String::new(),
+                        print: String::new(),
+                        mime: None,
+                    },
+                    keyframes_ms: None,
+                    cue_index: None,
+                    start_secs: 0.0,
+                    meta: SessionMeta {
+                        media_id: "movie:42".into(),
+                        audience: velvet_proto::profiles::Profile::guest().audience(),
+                        ..SessionMeta::default()
+                    },
+                    owner_principal: owner.into(),
+                    playback_id: playback_id.into(),
+                    audio_channels: None,
+                    debrid_lease: None,
+                    addon_hold: None,
+                })
+                .unwrap()
+        };
+        let report = async |playback_id: &str, event_seq: u64, stopped: bool| {
+            let report = serde_json::from_value(json!({
+                "media_id": "movie:42", "kind": "movie", "title": "Guest night",
+                "position_secs": 315.0, "duration_secs": 1200.0, "percent": 26.25,
+                "watched": false, "last_played": "2027-01-01T00:00:00Z",
+                "playback_id": playback_id, "event_seq": event_seq,
+                "viewer_id": "guest", "playback_stopped": stopped
+            }))
+            .unwrap();
+            let response = progress(
+                State(state.clone()),
+                None,
+                None,
+                HeaderMap::new(),
+                Json(report),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["applied"], false, "{reply}");
+        };
+
+        let own = session("guest-own", "lan:unknown");
+        let other = session("guest-other", "lan:192.0.2.1");
+        // A catch or a direct start marks its play as a Guest's. Either way of knowing counts.
+        for marked in [false, true] {
+            if marked {
+                state.watch.remember_play("guest-own", true, None);
+                state.watch.remember_play("guest-other", true, None);
+            }
+            report("guest-own", 1, false).await;
+            assert!(own.reported_playing(), "marked: {marked}");
+            report("guest-own", 2, true).await;
+            assert!(!own.reported_playing(), "a pause ends it");
+            report("guest-other", 1, false).await;
+            assert!(!other.reported_playing(), "another screen's session");
+        }
+
+        let stored = state.db.watch_progress("movie:42", None, None).await;
+        assert!(stored.unwrap().is_none());
+        for id in ["guest-own", "guest-other"] {
+            assert!(state.db.playhead_by_playback(id).await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]

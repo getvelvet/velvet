@@ -18086,7 +18086,7 @@
     }
     function applyDuration() {
       if (durationSet || mediaSource.readyState !== "open") return;
-      if (Number.isFinite(eventDuration) && eventDuration > 5) {
+      if (Number.isFinite(eventDuration) && eventDuration > 0) {
         try {
           mediaSource.duration = eventDuration;
           durationSet = true;
@@ -18183,7 +18183,19 @@
      */
     async function pumpFrom(fromSecs, version) {
       const current = () => !stopped && version === seekVersion;
-      const timed = Number.isFinite(eventDuration) && eventDuration > 10;
+      const timed = Number.isFinite(eventDuration) && eventDuration > 0;
+      // A clean end this close to the title's is the title's; both margins shrink with short media.
+      const endMargin = timed ? Math.min(5, eventDuration * 0.1) : 0;
+      // A container can claim a little more than its media holds. That error belongs to the whole
+      // title, so an Event generation that plays only the rest of it gets the same allowance.
+      const titleSecs = timed ? eventDuration + (Number(offsetSecs) || 0) : 0;
+      const nearEndMargin = Math.min(Math.max(30, titleSecs * 0.05), titleSecs * 0.25);
+      /** Until playback needs more media than the buffer holds, and may fetch it. */
+      const untilNeeded = async (enough) => {
+        while (current() && readyFired && (!wantsPlay() || !streamingAllowed || bufferedAhead() >= enough)) {
+          await waitWake();
+        }
+      };
       let from = fromSecs;
       let furthest = null; // the furthest tail a connection reached
       let stalls = 0; // connections in a row that got no further
@@ -18196,14 +18208,14 @@
           const end = bufferedEnd();
           const at = end ?? cursor();
           const left = timed ? eventDuration - at : null;
-          const empty = end === null && !readyFired;
-          // A container can claim a little more than its media holds.
-          const nearEnd = timed && left <= Math.max(30, eventDuration * 0.05);
+          const nearEnd = timed && left <= nearEndMargin;
           const stuck = furthest !== null && at <= furthest + STREAM_PROGRESS_SECS;
           furthest = Math.max(at, furthest ?? at);
           stalls = stuck ? stalls + 1 : 0;
           const verified = nearEnd && (stalls > 0 || (!vod && sameEnd?.(at)));
-          if (!cut.error && !empty && (!timed || left <= 5 || verified)) {
+          // Only media buffered at the playhead and a clean end prove the title is over. A seek
+          // target near the end, or a retry that failed there, does not.
+          if (!cut.error && end !== null && (!timed || left <= endMargin || verified)) {
             finishStream();
             return;
           }
@@ -18211,9 +18223,7 @@
           // Reconnect early while that may help; after that, play out the buffer before giving up.
           const early = vod && stalls < 2 && !cut.final;
           const enough = early ? Math.max(4, forwardSecs - 5) : vod ? 4 : 3;
-          while (current() && readyFired && (!wantsPlay() || !streamingAllowed || bufferedAhead() >= enough)) {
-            await waitWake();
-          }
+          await untilNeeded(enough);
           if (!current()) return;
           const failure = cut.error || new Error("stream ended early");
           if (!vod) {
@@ -18222,13 +18232,11 @@
             onOutside(cursor(), at);
             return;
           }
-          if (stalls >= STREAM_RETRY_MS.length || cut.final) {
-            if (timed && left <= 5 && !empty) finishStream();
-            else throw failure;
-            return;
-          }
+          if (stalls >= STREAM_RETRY_MS.length || cut.final) throw failure;
           if (stalls > 0) {
             await new Promise((resolve) => { setTimeout(resolve, STREAM_RETRY_MS[stalls]); });
+            // The viewer may have paused meanwhile.
+            await untilNeeded(enough);
             if (!current()) return;
           }
           const tail = bufferedEnd();
@@ -18498,6 +18506,7 @@
     const duration = watchDuration();
     const at = Math.max(0, Math.min(duration > 0 ? duration - 1 : Infinity, seconds));
     const target = at - watchOffset();
+    watch.shortEnd = null;
     if (watch.session.playlist === "event") {
       const generated = watchVideo.seekable;
       const outsideNative = watch.lane.kind === "native" && generated &&
@@ -18719,6 +18728,7 @@
     if (!session || !media?.failed) return;
     const at = media.failedAt;
     const options = { autoplay: true, recoveryUsed: false };
+    watch.shortEnd = null;
     $("watch-retry-btn").hidden = true;
     if (session.playlist === "event") {
       // resumeHere() asks the Brain for a new playlist, and ignores a player that is still marked failed.
@@ -18819,11 +18829,12 @@
         },
         onActivity: () => touchStallTimer(media),
         onFatal: () => recoverWatch(media),
-        // `end` is set when an Event stream stopped short. It is kept across the /resume, so a
-        // generation that stops at the same place again is not resumed forever.
+        // `end` is set when an Event stream stopped short. It is kept across automatic resumes, so
+        // a generation that stops at the same place again is not resumed forever. What the viewer
+        // asks for (a seek, Retry, another soundtrack) starts afresh.
         onOutside: (target, end = null) => {
           const offset = watchOffset();
-          if (end !== null) watch.shortEnd = { sid: session.sid, from: target + offset, end: end + offset };
+          watch.shortEnd = end === null ? null : { sid: session.sid, from: target + offset, end: end + offset };
           resumeHere(target + offset);
         },
         sameEnd: (at) => {
@@ -20126,6 +20137,7 @@
     watch.session = { ...session, artwork: session.artwork || opening?.art || null,
       containerSeason: session.display_season ?? session.containerSeason ?? session.season };
     watch.opening = null;
+    watch.shortEnd = null;
     watch.claimed = false;
     watch.movedWhileClaiming = null;
     watch.seq = 0;
@@ -20372,6 +20384,7 @@
     applySkipStepUi();
     watch.opening = null;
     watch.lane = null;
+    watch.shortEnd = null;
     watch.claimed = false;
     watch.movedWhileClaiming = null;
     watch.mutQueue = [];
@@ -21034,6 +21047,7 @@
     const currentWantPlay = watchMedia ? watchMedia.wantPlay : wasPlaying;
     watch.mutPlayIntent = watch.mutRunning ? (watch.mutPlayIntent ?? currentWantPlay) : currentWantPlay;
     watch.audioBusy = true;
+    watch.shortEnd = null;
     renderAudioSheet();
     watch.mutQueue.push({ type: "audio", sid, change, describe });
     return drainWatchMutations(sid);
@@ -23151,6 +23165,7 @@
       audienceRenderKey,
       createFeeder,
       createStreamFeeder,
+      switchAudio,
       fireSleep,
       get watchState() { return watch; },
       get watchDiag() { return watchDiag; },

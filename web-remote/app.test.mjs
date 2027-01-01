@@ -13569,9 +13569,9 @@ function streamRig(serve) {
 }
 
 /** The feeder alone, at `video.currentTime`. */
-async function feedStream(t, serve, { at = 0, eventDuration = 600 } = {}) {
+async function feedStream(t, serve, { at = 0, eventDuration = 600, offsetSecs = 0, vod = true } = {}) {
   const rig = streamRig(serve);
-  const seen = { fatal: [], ready: 0, hls: 0 };
+  const seen = { fatal: [], outside: [], ready: 0, hls: 0 };
   const video = { currentTime: at, paused: false, seeking: false, readyState: 4, src: "" };
   rig.wireVideo(video);
   const { api } = loadRemoteHelpers({
@@ -13586,11 +13586,12 @@ async function feedStream(t, serve, { at = 0, eventDuration = 600 } = {}) {
   const feeder = api.createStreamFeeder(video, {
     streamUrl: "http://127.0.0.1:7420/api/v1/watch/s1/stream.mp4?c=cap",
     src: "http://127.0.0.1:7420/api/v1/watch/s1/index.m3u8?c=cap",
-    mime: "video/mp4", vod: true, startAt: at, eventDuration,
+    mime: "video/mp4", vod, startAt: at, offsetSecs, eventDuration,
     wantsPlay: () => state.wantsPlay,
     pendingSeek: () => null,
     onReady: () => { seen.ready += 1; },
     onFatal: (err) => { seen.fatal.push(err.message); },
+    onOutside: (...args) => { seen.outside.push(args); },
   });
   t.after(() => feeder.destroy());
   const playTo = async (time) => {
@@ -13615,6 +13616,7 @@ async function catchStream(t, serve, { playlist = "vod", duration = 600 } = {}) 
     "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", state: "confirmed", watch: session }],
     "GET /api/v1/watch/s1": () => [200, session],
     "POST /api/v1/watch/s1/resume": (body) => [200, { ...session, start_secs: body.position_secs, offset_secs: body.position_secs }],
+    "POST /api/v1/watch/s1/audio": (body) => [200, { ...session, night_mix: body.night, start_secs: body.position_secs, offset_secs: body.position_secs }],
   }), { navigator: PIXEL, globals: rig.globals });
   const { remote, video } = harness;
   const plainFetch = remote.sandbox.fetch;
@@ -13644,7 +13646,21 @@ async function catchStream(t, serve, { playlist = "vod", duration = 600 } = {}) 
     await rig.clock.advance(300);
     await settle();
   };
-  return { ...harness, ...rig, playTo };
+  /** The video element takes the newest Event generation, whose media time starts at zero. */
+  const attached = async () => {
+    video.currentTime = 0;
+    video.dispatch("loadedmetadata");
+    await settle();
+    video.dispatch("playing");
+    await settle();
+  };
+  const seekTo = async (time) => {
+    const scrub = remote.elementById("watch-scrub");
+    scrub.value = String(time);
+    scrub.dispatch("change");
+    await settle();
+  };
+  return { ...harness, ...rig, playTo, attached, seekTo };
 }
 
 test("a stream the brain drops during a pause waits, then reconnects at the buffered tail on Play", async (t) => {
@@ -13783,16 +13799,9 @@ test("a seek replaces a stream that is waiting to reconnect", async (t) => {
 
 test("an Event stream that stops early goes on through /resume, and ends when the end repeats", async (t) => {
   // 615 s claimed, 600 s of media. Each generation's media time restarts at zero.
-  const { connections, sent, ends, sources, video, playTo } = await catchStream(t, (_, n) =>
+  const { connections, sent, ends, sources, playTo, attached } = await catchStream(t, (_, n) =>
     n === 0 ? { to: 60, stop: "cut" } : { start: 0, to: n === 1 ? 542.5 : 2, stop: "eof" }, { playlist: "event", duration: 615 });
   const resumes = () => sent("/resume").map((c) => c.body.position_secs);
-  const attached = async () => {
-    video.currentTime = 0;
-    video.dispatch("loadedmetadata");
-    await settle();
-    video.dispatch("playing");
-    await settle();
-  };
   await playTo(40);
   assert.deepEqual(resumes(), [], "the buffer plays out first");
   await playTo(57.5);
@@ -13805,4 +13814,149 @@ test("an Event stream that stops early goes on through /resume, and ends when th
   assert.equal(connections.length, 3);
   assert.equal(ends(), 1, "the same end twice is the end of the title");
   assert.equal(sources.at(-1).duration, 2);
+});
+
+test("retries that fail near the end of a title never pass for its end", async (t) => {
+  const seekNearEnd = async (again) => {
+    const rig = await feedStream(t, (_, n) => n === 0 ? { to: 30, stop: "open" } : again);
+    rig.video.currentTime = 598;
+    rig.feeder.seeking(598);
+    for (let i = 0; i < 20; i++) {
+      await rig.clock.advance(1000);
+      await settle();
+    }
+    return rig;
+  };
+  // Nothing plays at 598 s: not the 30 s buffered before the seek, nor the seek target itself.
+  for (const again of [{ stop: "cut" }, { stop: "eof" }, { status: 503 }, { status: 404 }]) {
+    const { ends, seen, sources } = await seekNearEnd(again);
+    assert.equal(ends(), 0, JSON.stringify(again));
+    assert.equal(sources[0].duration, 600);
+    assert.equal(seen.fatal.length, 1, "the failure is reported");
+  }
+  // Media there is not enough either, while every connection is cut.
+  const cut = await seekNearEnd({ start: 590, to: 599, stop: "cut" });
+  await cut.playTo(598.5);
+  assert.equal(cut.ends(), 0);
+  assert.equal(cut.seen.fatal.length, 1);
+
+  const clean = await seekNearEnd({ start: 590, to: 600, stop: "eof" });
+  assert.equal(clean.ends(), 1);
+  assert.equal(clean.sources[0].duration, 600);
+  assert.deepEqual(clean.seen.fatal, []);
+});
+
+test("a short clip that stops early reconnects like any other", async (t) => {
+  const clip = await feedStream(t, (_, n) => ({ start: 0, to: n === 0 ? 2 : 8, stop: "eof" }), { eventDuration: 8 });
+  assert.deepEqual(clip.connections.map((c) => c.from), [0, 1]);
+  assert.equal(clip.ends(), 1);
+  assert.equal(clip.sources[0].duration, 8);
+
+  const broken = await feedStream(t, () => ({ start: 0, to: 2, stop: "eof" }), { eventDuration: 8 });
+  for (let i = 0; i < 20; i++) {
+    await broken.clock.advance(1000);
+    await settle();
+  }
+  assert.equal(broken.ends(), 0, "2 s is not the end of 8 s, however often it repeats");
+  assert.equal(broken.sources[0].duration, 8);
+  assert.equal(broken.seen.fatal.length, 1);
+
+  // A rounded duration still ends at once.
+  const whole = await feedStream(t, () => ({ to: 7.6, stop: "eof" }), { eventDuration: 8 });
+  assert.equal(whole.connections.length, 1);
+  assert.equal(whole.ends(), 1);
+
+  // The last seconds of a long title, played by an Event generation of their own.
+  for (const rest of [9, 4]) {
+    const tail = await feedStream(t, () => ({ start: 0, to: 1, stop: "eof" }), { eventDuration: rest, offsetSecs: 600 - rest, vod: false });
+    assert.equal(tail.ends(), 0, `${rest} s left`);
+    assert.deepEqual(tail.seen.outside, [[0, 1]]);
+  }
+});
+
+test("an Event title shorter than it claims ends by the whole title's allowance", async (t) => {
+  // 3600 s claimed, 3540 s of media: within 5% of the title, far outside 5% of what is left.
+  const { connections, sent, ends, remote, playTo, attached, seekTo } = await catchStream(t, (from, n) =>
+    n === 0 ? { to: 60, stop: "open" } : { start: 0, to: 3540 - from, stop: "eof" }, { playlist: "event", duration: 3600 });
+  await seekTo(3500);
+  await attached();
+  await playTo(37.5);
+  assert.deepEqual(sent("/resume").map((c) => c.body.position_secs), [3500, 3537.5]);
+  await attached();
+  assert.equal(ends(), 1);
+  assert.equal(connections.length, 3);
+  assert.equal(sent("/resume").length, 2);
+  assert.equal(remote.elementById("watch-retry-btn").hidden, true);
+});
+
+test("only automatic resumes remember where an Event stream stopped short", async (t) => {
+  // Every generation stops at 60 s of 3600.
+  const stopShort = async () => {
+    const rig = await catchStream(t, (from) => ({ start: 0, to: 60 - from, stop: "open" }), { playlist: "event", duration: 3600 });
+    rig.cut = async () => {
+      rig.connections.at(-1).stop("cut");
+      await settle();
+    };
+    await rig.playTo(57.5);
+    await rig.cut();
+    assert.equal(rig.sent("/resume").length, 1);
+    assert.equal(rig.remote.api.watchState.shortEnd.end, 60, "an automatic resume keeps it");
+    return rig;
+  };
+  const retry = (rig) => rig.remote.elementById("watch-retry-btn");
+
+  // Left alone, the same stop ends in Retry; Retry starts afresh.
+  const broken = await stopShort();
+  await broken.attached();
+  await broken.cut();
+  assert.equal(broken.remote.api.watchState.shortEnd.end, 60, "and so does a recovery");
+  await broken.attached();
+  await broken.cut();
+  assert.equal(retry(broken).hidden, false);
+  assert.equal(broken.sent("/resume").length, 2, "one resume, one recovery");
+  assert.equal(broken.ends(), 0);
+  retry(broken).dispatch("click");
+  assert.equal(broken.remote.api.watchState.shortEnd, null);
+  await settle();
+  await broken.attached();
+  await broken.cut();
+  assert.equal(retry(broken).hidden, true, "and gets its own automatic resume");
+  assert.equal(broken.sent("/resume").length, 4);
+
+  const sought = await stopShort();
+  await sought.seekTo(20);
+  assert.equal(sought.remote.api.watchState.shortEnd, null);
+  await sought.attached();
+  await sought.playTo(37.5);
+  await sought.cut();
+  assert.equal(sought.sent("/resume").at(-1).body.position_secs, 57.5);
+  assert.equal(sought.remote.api.watchState.shortEnd.end, 60, "a plain resume again, not a recovery");
+
+  const switched = await stopShort();
+  switched.remote.api.switchAudio({ night: true }, () => "Late-night audio on");
+  assert.equal(switched.remote.api.watchState.shortEnd, null);
+  await settle();
+
+  const stopped = await stopShort();
+  stopped.remote.elementById("watch-stop").dispatch("click");
+  await settle();
+  assert.equal(stopped.remote.api.watchState.session, null);
+  assert.equal(stopped.remote.api.watchState.shortEnd, null);
+});
+
+test("pausing while a reconnect backs off fetches nothing until Play", async (t) => {
+  const { connections, clock, feeder, state, playTo } = await feedStream(t, (_, n) =>
+    n === 0 ? { to: 40, stop: "eof" } : n === 1 ? { stop: "cut" } : { to: 600, stop: "open" });
+  await playTo(20);
+  assert.equal(connections.length, 2, "backing off after the first failed reconnect");
+  state.wantsPlay = false;
+  for (let i = 0; i < 60; i++) {
+    await clock.advance(1000);
+    await settle();
+  }
+  assert.equal(connections.length, 2);
+  state.wantsPlay = true;
+  feeder.poke();
+  await settle();
+  assert.deepEqual(connections.map((c) => c.from), [0, 39, 39]);
 });

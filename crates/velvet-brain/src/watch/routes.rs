@@ -495,6 +495,9 @@ fn pipe_body_stream(
     };
 
     let interrupted = || Err(std::io::Error::other("remux stream interrupted"));
+    // How a cancelled body ends: cleanly when its reader already has the whole title.
+    let cancelled =
+        move |st: &StreamBodyState| (!st.pipe.complete_at(st.seq)).then(|| (interrupted(), None));
 
     // `None` after an error: the body is over.
     futures::stream::unfold(Some(body_state), move |st| async move {
@@ -505,7 +508,7 @@ fn pipe_body_stream(
                 || st.session.is_closed()
                 || st.session.revision() != st.revision
             {
-                return (!st.pipe.complete_at(st.seq)).then(|| (interrupted(), None));
+                return cancelled(&st);
             }
             let pace_sess = st.session.clone();
             if let Some(chunk) = st
@@ -543,12 +546,14 @@ fn pipe_body_stream(
             };
             let changed = tokio::select! {
                 biased;
-                _ = st.shutdown.wait_for(|s| *s) => return Some((interrupted(), None)),
-                _ = st.cancel.wait_for(|s| *s) => return Some((interrupted(), None)),
-                res = tokio::time::timeout(proxy::RELAY_IDLE, next) => res,
+                _ = st.shutdown.wait_for(|s| *s) => None,
+                _ = st.cancel.wait_for(|s| *s) => None,
+                res = tokio::time::timeout(proxy::RELAY_IDLE, next) => Some(res),
             };
             match changed {
-                Ok(Ok(())) => continue,
+                // `ffmpeg` may have finished in the same instant.
+                None => return cancelled(&st),
+                Some(Ok(Ok(()))) => continue,
                 _ => return Some((interrupted(), None)),
             }
         }
@@ -3775,6 +3780,35 @@ mod tests {
                 _ => rig.session.cancel_relays(),
             }
             assert_eq!(drain(body).await, (0, true), "{ending}");
+        }
+    }
+
+    /// `ffmpeg` finishes and the cancel lands before the waiting reader runs again.
+    #[tokio::test]
+    async fn a_cancel_that_races_the_end_of_the_title_still_ends_the_body_cleanly() {
+        for ending in ["cancel", "shutdown"] {
+            for finished in [true, false] {
+                let rig = StreamRig::new();
+                let (pipe, ffmpeg) = rig.pipe(1).await;
+                let mut body = rig.body(&pipe);
+                for _ in 0..2 {
+                    body.next().await.unwrap().unwrap();
+                }
+                // Polled by hand, the body stays parked in its wait until `drain` below.
+                assert!(futures::poll!(body.next()).is_pending());
+                let _running = if finished {
+                    drop(ffmpeg);
+                    pipe.subscribe().wait_for(|p| p.done).await.unwrap();
+                    None
+                } else {
+                    Some(ffmpeg)
+                };
+                match ending {
+                    "cancel" => rig.session.cancel_relays(),
+                    _ => rig.watch.cancel_relays(),
+                }
+                assert_eq!(drain(body).await, (0, finished), "{ending}");
+            }
         }
     }
 
