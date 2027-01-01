@@ -12,7 +12,7 @@
   "resolution": "1920x1080",
   "inspectable": false,
   "disableBackHistoryAPI": true,
-  "handlesRelaunch": true,
+  "handlesRelaunch": false,
   "noSplashOnLaunch": false,
   "spinnerOnLaunch": false
 }
