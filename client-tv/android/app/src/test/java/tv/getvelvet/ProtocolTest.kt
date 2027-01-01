@@ -213,6 +213,13 @@ class ProtocolTest {
         assertEquals(false, half.getBoolean("watched"))
         assertEquals("2026-11-28T10:00:00.123Z", half.getString("last_played"))
         assertEquals(100.0, ProgressReports.build(context, 0.0, 6000.0, ended = true, now = now)!!.getDouble("percent"), 0.001)
+        // The Brain counts a high percent as watched, so an earlier part of a split episode never sends one.
+        val part = ProgressReports.build(context, 6000.0, 6000.0, now = now, morePartsFollow = true)!!
+        assertEquals(85.0, part.getDouble("percent"), 0.001)
+        assertEquals(5995.0, part.getDouble("position_secs"), 0.001)
+        assertFalse(part.getBoolean("watched"))
+        val marked = ProgressReports.build(context, 600.0, 6000.0, now = now, forceWatched = true, morePartsFollow = true)!!
+        assertTrue(marked.getBoolean("watched"))
     }
 
     @Test
@@ -897,5 +904,29 @@ class ProtocolTest {
         assertEquals(null, ResponseCache.feedCacheKey("saved_all", page = 1, append = false))
         assertEquals(null, ResponseCache.feedCacheKey("saved_movies", page = 1, append = false))
         assertEquals("feed:trending_movies", ResponseCache.feedCacheKey("trending_movies", page = 1, append = false))
+    }
+
+    @Test
+    fun episodePartsFollowThePlayingFileThroughItsOwnCopy() {
+        fun response(parts: String) = JSONObject(
+            """{"candidates":[{"id":"b1"},{"id":"a1"},{"id":"whole"},{"id":"a2"},{"id":"a3"},{"id":"b2"}],"episode_parts":$parts}""",
+        )
+        val split = response(
+            """[{"total":4,"parts":[{"candidate_id":"a1","part":1,"title":"Title One"},
+                    {"candidate_id":"a2","part":2},{"candidate_id":"a3","part":3}]},
+                {"total":2,"parts":[{"candidate_id":"b1","part":1},{"candidate_id":"b2","part":2}]}]""",
+        )
+        fun playing(id: String) = EpisodeParts.of(split, JSONObject().put("id", id))
+        val first = playing("a1")!!
+        assertEquals("Part 1 of 4", first.label)
+        assertEquals(listOf("a2", "a3"), listOf(first.next?.candidateId, first.next?.next?.candidateId))
+        assertNull("the last file that is there", first.next?.next?.next)
+        assertEquals("b2", playing("b1")?.next?.candidateId)
+        assertNull(playing("b2")?.next)
+        assertNull(playing("whole"))
+        for (broken in listOf("null", "{}", "[]", "[null,{}]", """[{"parts":[{"candidate_id":"a1","part":1}]}]""",
+            """[{"parts":[{"candidate_id":"a1","part":1},{"candidate_id":"gone","part":2}]}]""")) {
+            assertNull(broken, EpisodeParts.of(response(broken), JSONObject().put("id", "a1")))
+        }
     }
 }

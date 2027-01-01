@@ -121,6 +121,8 @@ class VelvetPlaybackController(
         val lease: PlaybackLease? = null,
         /** Route classification from Brain (`local`, `brain_online`, `direct_online`, or `unknown`). */
         val streamRoute: String = "unknown",
+        /** Set when this file is one part of a split episode. */
+        val parts: EpisodeParts? = null,
     ) {
         /**
          * Cumulative seconds jumped forward via Skip Intro / Skip Recap in this session.
@@ -188,6 +190,13 @@ class VelvetPlaybackController(
             ended: Boolean,
             firstFrameRendered: Boolean = true,
         )
+
+        /**
+         * True when [session], which just played to its end, is followed by another part of the
+         * same episode. After [onMediaClosing] the controller then holds [Mode.MEDIA] as for a
+         * fallback, until the host starts that part or calls [stop].
+         */
+        fun continuesAfterEnd(session: Session): Boolean = false
 
         /**
          * Called before telemetry, lease release, fallback, or close when a feature hits a
@@ -456,7 +465,7 @@ class VelvetPlaybackController(
             }
             if (playbackState == Player.STATE_ENDED) {
                 when (mode) {
-                    Mode.MEDIA -> close(ended = true)
+                    Mode.MEDIA -> endMedia()
                     Mode.TRAILER -> {
                         close(ended = false)
                         listener.onTrailerFinished()
@@ -2908,6 +2917,15 @@ class VelvetPlaybackController(
         }
         close(ended = false)
         listener.onPlaybackError(Mode.MEDIA, errorCodeName, failedSession, code)
+    }
+
+    private fun endMedia() {
+        val ending = session
+        if (ending == null || !videoVisible || !listener.continuesAfterEnd(ending)) return close(ended = true)
+        fallbackTitle = ending.title
+        fallbackBadge = ending.badge
+        closeCurrentMedia(ended = true)
+        holdMediaForFallback()
     }
 
     private fun closeCurrentMedia(ended: Boolean = false) {

@@ -26,7 +26,7 @@ function shell(globals = {}) {
   vm.runInContext(read("../../web-shell/js/app.js").toString().replace("module.exports = {", `
     applyFrameBlock = applySnapshots = function () {};
     module.exports = { state, handleWsEvent, executeCommand, computeResumeSecs,
-      loadPlaybackQueueForEpisode, renderSeries, bindInput, stepFrame,
+      loadPlaybackQueueForEpisode, renderSeries, bindInput, stepFrame, playbackEnded,
   `), context);
   const api = context.module.exports;
   const brain = new context.VelvetBrain.BrainClient();
@@ -200,6 +200,182 @@ test("EOF requires a picture before marking watched or keeping the post-episode 
     assert.deepEqual(releases, shown ? [] : ["lease"], scenario);
     assert.deepEqual(reports.map(p => [p.playback_stopped, p.watched]),
       shown ? [[true, true]] : scenario === "guest" ? [[true, false]] : [], scenario);
+  }
+});
+
+const splitEpisode = { cmd: "play_media", media_id: "series:77", season: 2, episode: 1 };
+
+// An episode in three files next to a single-file copy, over the real player.
+async function splitShell() {
+  const s = shell({ setInterval: () => 1, clearInterval() {} });
+  const { brain, state, Player } = s;
+  const listeners = {}, plays = [], reports = [], releases = [], states = [];
+  const video = {
+    style: {}, currentTime: 0, duration: 1200, paused: true, ended: false, videoWidth: 0, videoHeight: 0, src: "",
+    addEventListener(name, fn) { (listeners[name] ??= []).push(fn); },
+    removeEventListener(name, fn) { listeners[name] = listeners[name].filter(f => f !== fn); },
+    removeAttribute() { this.src = ""; }, pause() { this.paused = true; },
+    load() { Object.assign(this, { currentTime: 0, ended: false, videoWidth: 0, videoHeight: 0 }); },
+    play() { this.paused = false; },
+  };
+  const emit = name => [...(listeners[name] ?? [])].forEach(fn => fn());
+  const file = id => ({ id, provider: "local", score: 9, cached: true, print: "1080p" });
+  const files = ["local:p1", "local:whole", "local:p2", "local:p3"].map(file);
+  brain.resolveStreamsRaw = async () => JSON.stringify({
+    auto_play: files[0], candidates: files, auto_fallback_indices: [1],
+    episode_parts: [{ total: 3, parts: [1, 2, 3].map(part => ({ candidate_id: "local:p" + part, part })) }],
+  });
+  brain.playStream = async req => {
+    plays.push(req);
+    return { url: "https://example.test/" + plays.length, playback_id: "pb-" + plays.length, lease_id: "lease-" + plays.length };
+  };
+  brain.releaseStream = async id => { releases.push(id); };
+  brain.getDirectTracks = () => new Promise(() => {});
+  brain.getSegments = async () => null;
+  brain.getSeriesRaw = async () => JSON.stringify({ active_season: 2, seasons: [], ...seasonData(2) });
+  brain.requestJson = async (path, opts) => {
+    if (path.endsWith("/progress")) reports.push(JSON.parse(opts.body));
+    return { ok: true, applied: true, receipt_at: new Date(1_800_000_000_000 + reports.length * 1000).toISOString() };
+  };
+  state.core.setPlaybackMeta = state.core.setPlaybackClock = () => {};
+  state.core.abi = ABI;
+  state.player = new Player({ video, brain, core: state.core, onEnded: s.playbackEnded, onStateChange: st => states.push(st) });
+  const show = at => {
+    Object.assign(video, { videoWidth: 1920, videoHeight: 1080, currentTime: at });
+    emit("loadedmetadata");
+    emit("playing");
+  };
+  const end = async () => {
+    Object.assign(video, { currentTime: video.duration, paused: true, ended: true });
+    emit("pause");
+    emit("ended");
+    await flush();
+    await flush();
+  };
+  s.executeCommand(splitEpisode);
+  await flush();
+  await flush();
+  return { ...s, video, plays, reports, releases, states, show, end };
+}
+
+const ids = plays => plays.map(r => r.stream_id);
+
+test("a split episode plays every part and is watched only after the last", async () => {
+  const { state, feeds, plays, reports, states, video, show, end } = await splitShell();
+  const queue = () => feeds.filter(([kind]) => kind === ABI.FeedKind.playback_queue).at(-1)[1];
+  for (const next of ["local:p2", "local:p3"]) {
+    assert.equal(queue().suppress_up_next, true);
+    show(10);
+    states.length = 0;
+    await end();
+    assert.equal(plays.at(-1).stream_id, next);
+    assert.equal(plays.at(-1).start_secs, 0);
+    assert.equal(video.src, "https://example.test/" + plays.length);
+    assert.equal(video.paused, false);
+    assert.ok(states.every(st => st.active !== false), "never back to the series page");
+  }
+  assert.ok(reports.length > 0);
+  assert.ok(reports.every(r => !r.watched && r.percent <= 85 && r.position_secs <= 1195));
+  assert.ok(!feeds.some(([kind, q]) => kind === ABI.FeedKind.playback_queue && q.ended));
+  assert.equal(state.player.badge, "Part 3 of 3 \u00b7 1080p");
+
+  assert.equal(queue().suppress_up_next, false);
+  show(10);
+  await end();
+  assert.equal(plays.length, 3);
+  assert.deepEqual([reports.at(-1).watched, reports.at(-1).percent, reports.at(-1).playback_id], [true, 100, "pb-3"]);
+  assert.equal(queue().ended, true);
+  assert.equal(state.player.active, true, "the post-episode slate stays up");
+});
+
+test("a picked part starts at its beginning and continues, a picked single file ends as usual", async () => {
+  for (const [id, startSecs, after] of [["local:p2", 0, ["local:p3"]], ["local:whole", 600, []]]) {
+    const { state, plays, reports, executeCommand, show, end } = await splitShell();
+    show(600);
+    executeCommand({ ...splitEpisode, cmd: "fetch_streams", over_video: true });
+    await flush();
+    executeCommand({ cmd: "play_stream", stream_id: id, resolve_id: state.resolvedSources.resolveId });
+    await flush();
+    await flush();
+    assert.deepEqual([plays.at(-1).stream_id, plays.at(-1).start_secs], [id, startSecs]);
+    show(startSecs);
+    await end();
+    assert.deepEqual(ids(plays).slice(2), after);
+    assert.equal(reports.some(r => r.watched), !after.length);
+    if (after.length) assert.equal(plays.at(-1).manual_choice, true);
+  }
+});
+
+test("Stop ends a split episode's chain, also while the next part opens", async () => {
+  const { brain, state, plays, reports, releases, executeCommand, show, end } = await splitShell();
+  show(600);
+  executeCommand({ cmd: "stop" });
+  await flush();
+  assert.deepEqual(ids(plays), ["local:p1"]);
+
+  executeCommand({ ...splitEpisode, start_from_beginning: true });
+  await flush();
+  show(10);
+  const late = Promise.withResolvers();
+  brain.playStream = req => { plays.push(req); return late.promise; };
+  await end();
+  assert.equal(plays.at(-1).stream_id, "local:p2");
+  executeCommand({ cmd: "stop" });
+  late.resolve({ url: "https://example.test/late", lease_id: "late" });
+  await flush();
+  assert.equal(state.player.active, false);
+  assert.ok(releases.includes("late"));
+  assert.ok(!reports.some(r => r.watched));
+});
+
+test("a part without a picture neither advances nor counts", async () => {
+  const { state, plays, reports, end } = await splitShell();
+  await end();
+  assert.deepEqual(ids(plays), ["local:p1"]);
+  assert.deepEqual(reports, []);
+  assert.equal(state.player.active, false);
+});
+
+test("a next part that cannot open leaves playback instead of trying another copy", async () => {
+  const { brain, state, plays, show, end } = await splitShell();
+  brain.playStream = async req => { plays.push(req); throw Object.assign(new Error("gone"), { status: 404, code: "SOURCE_GONE" }); };
+  show(10);
+  await end();
+  assert.deepEqual(ids(plays), ["local:p1", "local:p2"]);
+  assert.equal(state.player.active, false);
+});
+
+test("resuming a split episode returns to the part that was playing", async () => {
+  const { plays, video, executeCommand, show, end } = await splitShell();
+  show(10);
+  await end();
+  show(20);
+  for (const at of [20, 400]) {
+    video.currentTime = at;
+    executeCommand({ cmd: "stop" });
+    await flush();
+    executeCommand(splitEpisode);
+    await flush();
+    await flush();
+    assert.deepEqual([plays.at(-1).stream_id, plays.at(-1).start_secs], ["local:p2", at]);
+    show(at);
+  }
+});
+
+test("episode_parts names the playing file's own copy and ignores malformed ones", () => {
+  const context = vm.createContext({ URL });
+  vm.runInContext(read("../../web-shell/js/brain.js").toString(), context);
+  const { episodePart, nextPart } = context.VelvetBrain;
+  const candidates = ["b1", "a1", "whole", "a2", "b2"].map(id => ({ id }));
+  const copy = (total, ...names) => ({ total, parts: names.map((candidate_id, i) => ({ candidate_id, part: i + 1, title: "T" })) });
+  const res = { candidates, episode_parts: [copy(3, "a1", "a2"), copy(2, "b1", "b2")] };
+  const first = episodePart(res, "a1");
+  assert.deepEqual([first.number, first.total, nextPart(first).candidate.id], [1, 3, "a2"]);
+  assert.equal(nextPart(nextPart(first)), null, "the last file that is there");
+  assert.equal(nextPart(episodePart(res, "b1")).candidate.id, "b2");
+  assert.equal(episodePart(res, "whole"), null);
+  for (const episode_parts of [undefined, null, {}, [null, {}], [copy(1, "a1")], [copy(2, "a1", "gone")]]) {
+    assert.equal(episodePart({ candidates, episode_parts }, "a1"), null);
   }
 });
 

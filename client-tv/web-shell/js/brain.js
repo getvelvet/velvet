@@ -2192,7 +2192,47 @@
     }
   };
 
+  // The split copy of an episode (`episode_parts`) that candidate `id` belongs to, at that file.
+  // Null for an ordinary source.
+  function episodePart(res, id) {
+    var copies = res && Array.isArray(res.episode_parts) ? res.episode_parts : [];
+    var candidates = res && Array.isArray(res.candidates) ? res.candidates : [];
+    for (var i = 0; i < copies.length; i++) {
+      var files = [];
+      var parts = copies[i] && Array.isArray(copies[i].parts) ? copies[i].parts : [];
+      parts.forEach(function (part) {
+        if (!part || !part.candidate_id || !(part.part > 0)) return;
+        var rows = candidates.filter(function (c) { return c && c.id === part.candidate_id; });
+        if (rows.length === 1) files.push({ number: part.part, candidate: rows[0] });
+      });
+      if (files.length < 2) continue;
+      var total = Math.max(copies[i].total || 0, files[files.length - 1].number);
+      var at = partAt({ total: total, files: files }, id);
+      if (at) return at;
+    }
+    return null;
+  }
+
+  // The same copy at the file `id`, or null when that is not one of its files.
+  function partAt(part, id) {
+    for (var i = 0; i < part.files.length; i++) {
+      var file = part.files[i];
+      if (file.candidate.id === id) {
+        return { total: part.total, files: part.files, index: i, number: file.number, candidate: file.candidate };
+      }
+    }
+    return null;
+  }
+
+  function nextPart(part) {
+    var file = part && part.files[part.index + 1];
+    return file ? partAt(part, file.candidate.id) : null;
+  }
+
   var exported = {
+    episodePart: episodePart,
+    partAt: partAt,
+    nextPart: nextPart,
     BrainClient: BrainClient,
     profileHeader: profileHeader,
     buildStreamResolvePayload: buildStreamResolvePayload,

@@ -311,6 +311,7 @@ class ShellSeamTest {
                     path == "/api/v1/pins/71/clear" -> MockResponse().setResponseCode(204)
                     path == "/api/v1/pins/71/resolve?stage_for_play=true" -> stageReply()
                     path == "/api/v1/streams/play" -> playStreamReply(bodyText)
+                    path.startsWith("/split.mp4") -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                     path == "/api/v1/media/movie:444" -> staleMediaReply()
                     path == "/api/v1/progress" -> progressReply()
                     path == "/api/v1/history/remove" -> historyRemoveReply(bodyText)
@@ -3555,6 +3556,181 @@ class ShellSeamTest {
         await("watched report") { watchedReports() == 1 }
         assertTrue(engine.playbackQueues.last().getBoolean("ended"))
         assertTrue(engine.overlayNeedsArt.last())
+    }
+
+    private val splitPlays = CopyOnWriteArrayList<JSONObject>()
+
+    /** S3E5 in three files, next to a single-file copy. */
+    private fun playSplitEpisode() {
+        fun file(id: String) = """{"id":"$id","provider":"local","cached":true,"score":900}"""
+        val parts = (1..3).joinToString(",") { """{"candidate_id":"local:p$it","part":$it}""" }
+        val files = listOf("local:p1", "local:whole", "local:p2", "local:p3").joinToString(",", transform = ::file)
+        resolveReply = {
+            json(
+                """{"auto_play":${file("local:p1")},"candidates":[$files],"auto_fallback_indices":[1],
+                    "episode_parts":[{"total":3,"parts":[$parts]}]}""",
+            )
+        }
+        playStreamReply = { body ->
+            splitPlays += JSONObject(body)
+            val n = splitPlays.size
+            json("""{"url":"${server.url("/split.mp4?play=$n")}","playback_id":"split-$n","lease_id":"lease-$n"}""")
+        }
+        knownSuccessor()
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
+        awaitSplitPlay("local:p1")
+        awaitKnownSuccessor()
+    }
+
+    private fun awaitSplitPlay(id: String) = await("$id on screen") {
+        splitPlays.lastOrNull()?.optString("stream_id") == id && playback.session?.parts?.candidateId ==
+            id.takeIf { it != "local:whole" } && playback.session?.brainPlaybackId == "split-${splitPlays.size}"
+    }
+
+    private fun endFile(firstFrameRendered: Boolean = true) =
+        withProgressClock(firstFrameRendered) { advance ->
+            advance(80_000)
+            playerListener.onPlaybackStateChanged(Player.STATE_ENDED)
+        }
+
+    private fun progressReports() =
+        requests.filter { it.first == "POST /api/v1/progress" }.map { JSONObject(it.second) }
+
+    private fun pickSplit(id: String) {
+        val seen = engine.streams.size
+        command("""{"cmd":"fetch_streams","media_id":"series:1","season":3,"episode":5,"request_id":${seen + 1}}""")
+        await("source list") { engine.streams.size > seen }
+        command("""{"cmd":"play_stream","stream_id":"$id","resolve_id":${engine.streams.last().getLong("resolve_id")}}""")
+        awaitSplitPlay(id)
+    }
+
+    @Test
+    fun aSplitEpisodePlaysEveryPartAndIsWatchedOnlyAfterTheLast() {
+        playSplitEpisode()
+        for (next in listOf("local:p2", "local:p3")) {
+            assertTrue(engine.playbackQueues.last().getBoolean("suppress_up_next"))
+            assertEquals(0.0, engine.playbackQueues.last().getDouble("credits_window_secs"), 0.0)
+            engine.playbackStates.clear()
+            endFile()
+            assertTrue("held on screen", playback.isHoldingMediaForFallback)
+            awaitSplitPlay(next)
+            settle()
+            assertEquals(0.0, splitPlays.last().getDouble("start_secs"), 0.0)
+            assertEquals(5, playback.session?.context?.episode)
+            assertTrue("never back to the series page", engine.playbackStates.all { it.playing })
+        }
+        assertEquals(0, watchedReports())
+        assertTrue(progressReports().all { it.getDouble("percent") < 88.0 })
+        assertEquals(listOf("split-1", "split-2"),
+            progressReports().filter { it.optBoolean("playback_stopped") }.map { it.getString("playback_id") })
+        assertFalse(engine.playbackQueues.any { it.optBoolean("ended") })
+        assertEquals("no lookup of the next episode", 1, resolveBodies().size)
+        assertTrue("Part 3 of 3" in playback.session!!.badge)
+
+        assertFalse(engine.playbackQueues.last().getBoolean("suppress_up_next"))
+        endFile()
+        await("watched report") { watchedReports() == 1 }
+        settle()
+        assertEquals(3, splitPlays.size)
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        assertTrue(engine.playbackQueues.last().getBoolean("ended"))
+        assertTrue(engine.overlayNeedsArt.last())
+    }
+
+    @Test
+    fun aPickedPartStartsAtItsBeginningAndContinuesFromThere() {
+        playSplitEpisode()
+        withProgressClock { pickSplit("local:p2") }
+        assertEquals("a place in part 1 means nothing in part 2", 0.0, splitPlays.last().getDouble("start_secs"), 0.0)
+        endFile()
+        awaitSplitPlay("local:p3")
+        assertTrue("the picked copy stays an explicit choice", splitPlays.last().getBoolean("manual_choice"))
+        assertEquals(0, watchedReports())
+    }
+
+    @Test
+    fun aPickedSingleFileCopyEndsTheEpisodeAsUsual() {
+        playSplitEpisode()
+        withProgressClock { pickSplit("local:whole") }
+        assertEquals("the place is kept", 40.0, splitPlays.last().getDouble("start_secs"), 0.01)
+        assertNull(playback.session?.parts)
+        await("its own queue") { !engine.playbackQueues.last().getBoolean("suppress_up_next") }
+        endFile()
+        await("watched report") { watchedReports() == 1 }
+        settle()
+        assertEquals(2, splitPlays.size)
+        assertTrue(engine.playbackQueues.last().getBoolean("ended"))
+    }
+
+    @Test
+    fun stoppingAPartOrTheWaitForTheNextOneEndsTheChain() {
+        playSplitEpisode()
+        withProgressClock { command("""{"cmd":"stop"}""") }
+        settle()
+        assertEquals(1, splitPlays.size)
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5,"start_from_beginning":true}""")
+        awaitSplitPlay("local:p1")
+        val release = CountDownLatch(1)
+        val reply = playStreamReply
+        playStreamReply = { body -> release.await(5, TimeUnit.SECONDS); reply(body) }
+        try {
+            endFile()
+            await("part 2 asked for") { requests.count { it.first == playRequest } == 3 }
+            command("""{"cmd":"stop"}""")
+            settle()
+            assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        } finally {
+            release.countDown()
+        }
+        settle()
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        assertFalse(engine.playbackQueues.last().getBoolean("active"))
+        assertEquals(0, watchedReports())
+    }
+
+    @Test
+    fun aPartWithoutAPictureNeitherAdvancesNorCounts() {
+        playSplitEpisode()
+        endFile(firstFrameRendered = false)
+        settle()
+        assertEquals(1, splitPlays.size)
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        assertFalse(saw("POST /api/v1/progress"))
+        assertFalse(engine.playbackQueues.any { it.optBoolean("ended") })
+        assertFalse(engine.playbackQueues.last().getBoolean("active"))
+    }
+
+    @Test
+    fun aNextPartThatCannotOpenLeavesPlaybackInsteadOfTryingAnotherCopy() {
+        playSplitEpisode()
+        playStreamReply = { body ->
+            splitPlays += JSONObject(body)
+            json("""{"code":"SOURCE_GONE","error":"gone"}""").setResponseCode(404)
+        }
+        endFile()
+        await("playback closed") { playback.mode == VelvetPlaybackController.Mode.IDLE }
+        settle()
+        assertEquals(listOf("local:p1", "local:p2"), splitPlays.map { it.getString("stream_id") })
+        assertEquals(0, watchedReports())
+        assertFalse(engine.playbackQueues.last().getBoolean("active"))
+    }
+
+    @Test
+    fun resumingASplitEpisodeReturnsToThePartThatWasPlaying() {
+        playSplitEpisode()
+        endFile()
+        awaitSplitPlay("local:p2")
+        withProgressClock { command("""{"cmd":"stop"}""") }
+        settle()
+        val saved = progressReports().last()
+        assertEquals(40.0, saved.getDouble("position_secs"), 0.01)
+
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5,"resume_confirmed":true}""")
+        awaitSplitPlay("local:p2")
+        assertEquals(3, splitPlays.size)
+        assertEquals(40.0, splitPlays.last().getDouble("start_secs"), 0.01)
     }
 
     @Test

@@ -194,6 +194,8 @@
     lanUp: null,
     recoveryHold: null,
     lastLaunchOpts: null,
+    // The playGen of a title that is still resolving.
+    startingGen: 0,
     rollback: new SourceRollback(),
     rollbackTimer: 0,
     // The playGen of a source switch still resolving over the video it would replace.
@@ -1040,6 +1042,26 @@
     return { startSecs: startFromBeginning ? 0 : resumable, hadBookmark: resumable > 0 };
   }
 
+  // The part of a split episode that the unit's saved position is in, if this TV saved it.
+  function partBookmark(unit) {
+    var p = unitProgress(unit.media_id, unit.season, unit.episode);
+    var player = state.player;
+    return p && !p.watched && player && player.partBookmark
+      ? player.partBookmark(state.brain.viewer, unit.media_id, unit.season, unit.episode, p.position_secs) : null;
+  }
+
+  // Where a picked source starts. A place in one part means nothing in another.
+  function partStart(unit, part, bookmarkSecs) {
+    if (!part) return bookmarkSecs;
+    var saved = partBookmark(unit);
+    if (saved) return saved.id === part.candidate.id ? saved.startSecs : 0;
+    return part.number > 1 ? 0 : bookmarkSecs;
+  }
+
+  function samePart(a, b) {
+    return (a ? a.number : 1) === (b ? b.number : 1);
+  }
+
   function pauseRecoveryHold() {
     var hold = state.recoveryHold;
     if (!hold) return false;
@@ -1198,6 +1220,8 @@
           episode_title: (curEp && curEp.title) || ("Episode " + episode),
           credits_window_secs: 45,
           credits_exact: false,
+          // An earlier part's end is not the episode's.
+          suppress_up_next: !!(state.player.part && state.player.part.next),
           buffering: !!state.player.buffering,
           ended: false,
           segments: segs,
@@ -2314,6 +2338,7 @@
       kind: (meta && meta.kind) || "movie",
       overVideo: !!cmd.over_video,
       candidates: Array.isArray(parsed.candidates) ? parsed.candidates : [],
+      episode_parts: parsed.episode_parts,
       autoPlay: parsed.auto_play || null
     };
     return {
@@ -2367,6 +2392,7 @@
     clearRecoveryHold();
     state.code4RetriedKey = "";
     var gen = ++state.playGen;
+    state.startingGen = gen;
     state.automaticGen = cmd.stream_id ? null : gen;
     var token = beginStreamResolve(state, cmd);
     state.fallbackQueue = [];
@@ -2377,9 +2403,8 @@
     var fresh = cmd.start_from_beginning == null ? cmd.cmd === "play_next_episode" : cmd.start_from_beginning;
     var unit = wireUnit(cmd.media_id, cmd.season, cmd.episode, partId);
     var resumeInfo = computeResumeSecs(unit.media_id, unit.season, unit.episode, fresh);
-    if (typeof cmd.start_secs === "number" && isFinite(cmd.start_secs) && cmd.start_secs >= 0) {
-      resumeInfo.startSecs = cmd.start_secs;
-    }
+    var exactStart = typeof cmd.start_secs === "number" && isFinite(cmd.start_secs) && cmd.start_secs >= 0;
+    if (exactStart) resumeInfo.startSecs = cmd.start_secs;
     var protectBookmark = resumeInfo.startSecs === 0 && resumeInfo.hadBookmark;
     var title = (meta && meta.title) || cmd.title || "";
     var kind = (meta && meta.kind) || (/^(?:al|work):/.test(cmd.media_id) ? "anime" : (cmd.season != null ? "series" : "movie"));
@@ -2421,9 +2446,25 @@
         return;
       }
       var first = queue.shift();
+      var part = root.VelvetBrain.episodePart(res, first.id);
+      var startSecs = resumeInfo.startSecs;
+      if (part && !fresh && !exactStart) {
+        // The saved position can be in a later part than the one automatic playback starts at.
+        // No other source can stand in for that one.
+        var saved = cmd.stream_id ? null : partBookmark(unit);
+        var resumed = saved && root.VelvetBrain.partAt(part, saved.id);
+        if (resumed && pickAutoPlayCandidates({ auto_play: resumed.candidate }).length) {
+          if (resumed.index !== part.index) queue = [];
+          first = resumed.candidate;
+          part = resumed;
+          startSecs = saved.startSecs;
+        } else if (cmd.stream_id) startSecs = partStart(unit, part, startSecs);
+      }
+      var fallbackParts = {};
+      queue.forEach(function (c) { fallbackParts[c.id] = root.VelvetBrain.episodePart(res, c.id); });
       state.fallbackQueue = queue;
       state.fallbackRetried = Object.create(null);
-      state.fallbackBestPos = resumeInfo.startSecs;
+      state.fallbackBestPos = startSecs;
       state.fallbackMeta = {
         viewer: token.viewer,
         languages: playbackLanguages(res, meta),
@@ -2434,6 +2475,7 @@
         displaySeason: cmd.display_season,
         episode: cmd.episode,
         title: title,
+        parts: fallbackParts,
         protectBookmark: protectBookmark
       };
       return launchStreamCandidate({
@@ -2448,7 +2490,8 @@
         displaySeason: cmd.display_season,
         episode: cmd.episode,
         title: title,
-        startSecs: resumeInfo.startSecs,
+        part: part,
+        startSecs: startSecs,
         protectBookmark: protectBookmark
       });
     }).catch(function (err) {
@@ -2456,6 +2499,8 @@
         state.automaticGen = null;
         showToast(contentBlocked(err) ? blockedText(err) : "Could not resolve stream");
       }
+    }).then(function () {
+      if (state.startingGen === gen) state.startingGen = 0;
     });
   }
 
@@ -2483,6 +2528,7 @@
     var title = (src && src.title) || cmd.title || (state.player && state.player.title) || "";
     var kind = (src && src.kind) || (state.player && state.player.kind) || (season != null ? "series" : "movie");
     var unit = wireUnit(mediaId, season, episode, partId);
+    var part = cand && root.VelvetBrain.episodePart(src, cand.id);
 
     // Preserve live playhead when switching source mid-playback; otherwise use resume/start_fresh
     var startSecs = 0;
@@ -2493,13 +2539,14 @@
       protectBookmark = src.protectBookmark;
     } else if (!cmd.start_from_beginning && interrupted && interrupted.unit.media_id === unit.media_id &&
         interrupted.unit.season == unit.season && interrupted.unit.episode == unit.episode) {
-      startSecs = interrupted.launch.startSecs;
+      startSecs = samePart(interrupted.launch.part, part) ? interrupted.launch.startSecs : 0;
     } else if (!cmd.start_from_beginning && player && player.active && !player.yielded && player.video &&
         player.mediaId === unit.media_id && player.season == unit.season && player.episode == unit.episode) {
       startSecs = player.stalled ? player.stalled.pos : (isFinite(player.video.currentTime) ? player.video.currentTime : 0);
+      if (!samePart(state.lastLaunchOpts && state.lastLaunchOpts.part, part)) startSecs = 0;
     } else {
       var resInfo = computeResumeSecs(unit.media_id, unit.season, unit.episode, !!cmd.start_from_beginning);
-      startSecs = resInfo.startSecs;
+      startSecs = cmd.start_from_beginning ? 0 : partStart(unit, part, resInfo.startSecs);
       protectBookmark = !!cmd.start_from_beginning && resInfo.hadBookmark;
     }
 
@@ -2527,9 +2574,52 @@
       episode: episode,
       title: title,
       badge: cmd.badge || (cand && cand.print) || "",
+      part: part,
       startSecs: startSecs,
       protectBookmark: protectBookmark
     });
+  }
+
+  // The player reached the end of its file. True keeps playback on screen.
+  function playbackEnded() {
+    cancelRollback();
+    if (state.player.part && state.player.part.next) return playNextPart();
+    if (state.playbackQueueCtx) {
+      updatePlaybackQueueFlag({ ended: true });
+      return true;
+    }
+    return false;
+  }
+
+  // Opens the next file of a split episode from its start, over the last picture of this one.
+  function playNextPart() {
+    var launch = state.lastLaunchOpts;
+    var next = launch && root.VelvetBrain.nextPart(launch.part);
+    // Something else the viewer asked for is already on its way.
+    if (!next || switchPending() || state.startingGen === state.playGen || state.player.viewer !== state.brain.viewer) return false;
+    var gen = ++state.playGen;
+    state.automaticGen = launch.manualChoice ? null : gen;
+    // The finished part's backups cannot stand in for this one.
+    state.fallbackQueue = [];
+    state.fallbackMeta = null;
+    state.fallbackBestPos = 0;
+    launchStreamCandidate(Object.assign({}, launch, {
+      gen: gen,
+      candidate: next.candidate,
+      streamId: next.candidate.id,
+      directUrl: next.candidate.direct_url,
+      badge: next.candidate.print || "",
+      part: next,
+      startSecs: 0,
+      protectBookmark: false,
+      isFallback: true
+    }));
+    return true;
+  }
+
+  // An earlier part has played out and the next one is not on screen yet.
+  function betweenParts(player) {
+    return !!(player && player.active && player.part && player.part.next && player.video && player.video.ended);
   }
 
   // Everything `/streams/play` needs to open what `opts` launched.
@@ -2602,7 +2692,9 @@
       season: req.season,
       episode: req.episode,
       title: opts.title || (reply && reply.title) || "",
-      badge: opts.badge || (opts.candidate && opts.candidate.print) || "",
+      badge: [opts.part && "Part " + opts.part.number + " of " + opts.part.total,
+        opts.badge || (opts.candidate && opts.candidate.print)].filter(Boolean).join(" \u00b7 "),
+      part: opts.part ? { next: nextPartId(opts.part) } : null,
       startSecs: opts.startSecs || 0,
       protectBookmark: !!opts.protectBookmark,
       isFallback: !!opts.isFallback
@@ -2617,6 +2709,11 @@
     return started;
   }
 
+  function nextPartId(part) {
+    var next = root.VelvetBrain.nextPart(part);
+    return next ? next.candidate.id : "";
+  }
+
   // ---------------- Going back when a manual source switch fails ----------------
   // The source a manual pick is about to replace, if it is worth coming back to.
   function workingSource(opts, req, playbackId) {
@@ -2624,7 +2721,7 @@
     var video = player && player.video;
     var launch = state.lastLaunchOpts;
     if (!opts.manualChoice || opts.isRecovery || !playbackId || !launch || !video || state.recoveryHold ||
-        !player.active || player.detached || player.stalled || player.yielded || player.viewer !== state.brain.viewer) return null;
+        !player.active || betweenParts(player) || player.detached || player.stalled || player.yielded || player.viewer !== state.brain.viewer) return null;
     var from = launch.candidate || { id: launch.streamId, direct_url: launch.directUrl };
     var to = opts.candidate || { id: opts.streamId, direct_url: opts.directUrl };
     var sameUnit = player.mediaId === req.media_id && player.season == req.season && player.episode == req.episode;
@@ -2992,7 +3089,8 @@
   // so it is stopped; a video that is still playing, or held through an outage, stays. Returns
   // the text to show.
   function settleFailedPlay(player, err) {
-    if (player && player.active && !state.recoveryHold && ((player.video && player.video.error) || player.stalled)) {
+    if (betweenParts(player)) player.stop(true);
+    else if (player && player.active && !state.recoveryHold && ((player.video && player.video.error) || player.stalled)) {
       player.stop(false);
     }
     return formatPlayError(err);
@@ -3017,6 +3115,7 @@
         displaySeason: fm.displaySeason,
         episode: fm.episode,
         title: fm.title,
+        part: fm.parts && fm.parts[nextCand.id],
         startSecs: state.fallbackBestPos,
         protectBookmark: fm.protectBookmark,
         isFallback: true
@@ -6705,14 +6804,7 @@
         onPlaybackError: function (info) {
           return diagnoseAndHandlePlaybackError(info);
         },
-        onEnded: function () {
-          cancelRollback();
-          if (state.playbackQueueCtx) {
-            updatePlaybackQueueFlag({ ended: true });
-            return true;
-          }
-          return false;
-        }
+        onEnded: playbackEnded
       });
 
       bindInput();

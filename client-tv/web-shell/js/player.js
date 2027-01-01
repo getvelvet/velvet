@@ -8,6 +8,10 @@
   "use strict";
 
   var VIDEO_FIT_KEY = "velvet_video_fit_v1";
+  // The Brain marks an episode watched by percent alone, so an earlier part stays below that.
+  var EARLIER_PART_MAX_PERCENT = 85;
+  // An earlier part's bookmark never sits on its very end, where nothing is left to play.
+  var EARLIER_PART_TAIL_SECS = 5;
   var BOOKMARK_PROTECT_SECS = 120;
   var DROP_STARTUP_GRACE_MS = 5000;
   var DROP_SETTLE_GRACE_MS = 5000;
@@ -241,6 +245,9 @@
     this.unstartedId = "";
     this.leaseId = null;
     this.streamId = "";
+    // Set while the file is one part of a split episode: { next: candidate id of the next one }.
+    this.part = null;
+    this._partBookmarks = {};
     this.mediaId = "";
     this.kind = "movie";
     this.season = null;
@@ -414,7 +421,8 @@
     v.addEventListener("ended", function () {
       if (!self._live() || self.yielded) return;
       if (!self._hasVideoFrame()) return self.stop(false);
-      self._reportProgress(true, true);
+      // The end of an earlier part is not the end of the episode.
+      self._reportProgress(true, !(self.part && self.part.next));
       if (typeof self.onEnded === "function" && self.onEnded()) {
         // Caller kept playback/post-episode slate alive.
         return;
@@ -576,6 +584,7 @@
     this.lastGoodPos = opts.startSecs > 0 ? opts.startSecs : 0;
     this.leaseId = opts.leaseId || null;
     this.streamId = String(opts.streamId || "");
+    this.part = opts.part || null;
     this.mediaId = String(opts.mediaId || "");
     this.kind = String(opts.kind || "movie");
     this.season = opts.season != null ? opts.season : null;
@@ -1069,8 +1078,12 @@
     if (!guest && !force && this._protectBookmarkUntil && Date.now() < this._protectBookmarkUntil && pos < BOOKMARK_PROTECT_SECS) {
       return;
     }
-    var pct = dur ? Math.min(100, (pos / dur) * 100) : (force ? 100 : 0);
+    var nextPart = this.part && this.part.next;
+    if (nextPart && dur) pos = Math.min(pos, Math.max(0, dur - EARLIER_PART_TAIL_SECS));
+    var pct = dur ? Math.min(nextPart ? EARLIER_PART_MAX_PERCENT : 100, (pos / dur) * 100) : (force ? 100 : 0);
     var watchedThreshold = this.kind === "anime" ? 88 : 90;
+    var watched = !guest && (force || pct >= watchedThreshold);
+    if (!guest) this._rememberPart(pos, watched);
     this._eventSeq += 1;
     var self = this;
     var session = this.sessionGen;
@@ -1084,7 +1097,7 @@
       position_secs: pos,
       duration_secs: dur,
       percent: guest ? 0 : pct,
-      watched: !guest && (force || pct >= watchedThreshold),
+      watched: watched,
       last_played: new Date().toISOString(),
       event_seq: this._eventSeq,
       playback_id: this.playbackId || undefined,
@@ -1096,6 +1109,25 @@
       if (!self.active || self.sessionGen !== session || self._ownershipGen !== ownership) return;
       if (ack && ack.applied === false && ack.reason === "superseded") self.setYielded(true);
     });
+  };
+
+  function partKey(viewer, mediaId, season, episode) {
+    return [viewer && viewer.id, mediaId, season, episode].join("|");
+  }
+
+  // The Brain keeps one position per episode, not which part it belongs to.
+  StarfishPlayer.prototype._rememberPart = function (pos, watched) {
+    var key = partKey(this.viewer, this.mediaId, this.season, this.episode);
+    delete this._partBookmarks[key];
+    if (!this.part || watched) return;
+    var done = this.video.ended && this.part.next;
+    this._partBookmarks[key] = { at: pos, id: done || this.streamId, startSecs: done ? 0 : pos };
+  };
+
+  // Where the saved position `at` really is: { id, startSecs }, or null when this TV did not save it.
+  StarfishPlayer.prototype.partBookmark = function (viewer, mediaId, season, episode, at) {
+    var saved = this._partBookmarks[partKey(viewer, mediaId, season, episode)];
+    return saved && Math.abs(saved.at - at) < 1 ? saved : null;
   };
 
   // Orphans everything in flight for the current source.
