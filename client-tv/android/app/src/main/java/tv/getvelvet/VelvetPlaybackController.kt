@@ -189,6 +189,8 @@ class VelvetPlaybackController(
             durationSecs: Double,
             ended: Boolean,
             firstFrameRendered: Boolean = true,
+            /** What [continuesAfterEnd] said about this end, asked while [session] still played. */
+            continuing: Boolean = false,
         )
 
         /**
@@ -2924,17 +2926,19 @@ class VelvetPlaybackController(
         if (ending == null || !videoVisible || !listener.continuesAfterEnd(ending)) return close(ended = true)
         fallbackTitle = ending.title
         fallbackBadge = ending.badge
-        closeCurrentMedia(ended = true)
+        closeCurrentMedia(ended = true, continuing = true)
         holdMediaForFallback()
     }
 
-    private fun closeCurrentMedia(ended: Boolean = false) {
+    private fun closeCurrentMedia(ended: Boolean = false, continuing: Boolean = false) {
         val closing = session ?: return
         val snapshot = snapshot()
         // Stop or Play Next can land between two ticks. Sample before detaching the item.
         watchedForOutcome(SystemClock.elapsedRealtime(), closing)
         session = null
-        listener.onMediaClosing(closing, snapshot.positionSecs, snapshot.durationSecs, ended, snapshot.videoVisible)
+        listener.onMediaClosing(
+            closing, snapshot.positionSecs, snapshot.durationSecs, ended, snapshot.videoVisible, continuing,
+        )
     }
 
     private fun resetStreamState() {

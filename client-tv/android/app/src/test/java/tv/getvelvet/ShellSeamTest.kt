@@ -3560,17 +3560,22 @@ class ShellSeamTest {
 
     private val splitPlays = CopyOnWriteArrayList<JSONObject>()
 
+    /** The next lookup's [files], of which [auto] leads, and the split [copies] among them. */
+    private fun offerFiles(auto: String?, files: String, vararg copies: String) {
+        fun file(id: String) = """{"id":"local:$id","provider":"local","cached":true,"score":900}"""
+        val parts = copies.joinToString(",") { copy ->
+            val ids = copy.split(" ")
+            val rows = ids.withIndex().joinToString(",") { (i, id) -> """{"candidate_id":"local:$id","part":${i + 1}}""" }
+            """{"total":${ids.size},"parts":[$rows]}"""
+        }
+        val reply = """{"auto_play":${auto?.let(::file)},"candidates":[${files.split(" ").joinToString(",", transform = ::file)}],
+            "auto_fallback_indices":[1],"episode_parts":[$parts]}"""
+        resolveReply = { json(reply) }
+    }
+
     /** S3E5 in three files, next to a single-file copy. */
     private fun playSplitEpisode() {
-        fun file(id: String) = """{"id":"$id","provider":"local","cached":true,"score":900}"""
-        val parts = (1..3).joinToString(",") { """{"candidate_id":"local:p$it","part":$it}""" }
-        val files = listOf("local:p1", "local:whole", "local:p2", "local:p3").joinToString(",", transform = ::file)
-        resolveReply = {
-            json(
-                """{"auto_play":${file("local:p1")},"candidates":[$files],"auto_fallback_indices":[1],
-                    "episode_parts":[{"total":3,"parts":[$parts]}]}""",
-            )
-        }
+        offerFiles("p1", "p1 whole p2 p3", "p1 p2 p3")
         playStreamReply = { body ->
             splitPlays += JSONObject(body)
             val n = splitPlays.size
@@ -3616,6 +3621,8 @@ class ShellSeamTest {
             awaitSplitPlay(next)
             settle()
             assertEquals(0.0, splitPlays.last().getDouble("start_secs"), 0.0)
+            assertEquals("split-${splitPlays.size - 1}", splitPlays.last().getString("expected_playback_id"))
+            assertTrue(splitPlays.last().getBoolean("strict_expected_playback_id"))
             assertEquals(5, playback.session?.context?.episode)
             assertTrue("never back to the series page", engine.playbackStates.all { it.playing })
         }
@@ -3625,6 +3632,7 @@ class ShellSeamTest {
             progressReports().filter { it.optBoolean("playback_stopped") }.map { it.getString("playback_id") })
         assertFalse(engine.playbackQueues.any { it.optBoolean("ended") })
         assertEquals("no lookup of the next episode", 1, resolveBodies().size)
+        assertTrue(splitPlays[2].getLong("switch_seq") > splitPlays[1].getLong("switch_seq"))
         assertTrue("Part 3 of 3" in playback.session!!.badge)
 
         assertFalse(engine.playbackQueues.last().getBoolean("suppress_up_next"))
@@ -3715,6 +3723,136 @@ class ShellSeamTest {
         assertEquals(listOf("local:p1", "local:p2"), splitPlays.map { it.getString("stream_id") })
         assertEquals(0, watchedReports())
         assertFalse(engine.playbackQueues.last().getBoolean("active"))
+    }
+
+    /** Ends part 1, runs [interrupt] while the Brain still works on part 2, then lets it answer. */
+    private fun whileThePartOpens(interrupt: () -> Unit) {
+        playSplitEpisode()
+        val release = CountDownLatch(1)
+        val reply = playStreamReply
+        playStreamReply = { body -> release.await(5, TimeUnit.SECONDS); reply(body) }
+        try {
+            endFile()
+            await("part 2 asked for") { requests.count { it.first == playRequest } == 2 }
+            interrupt()
+            settle()
+            assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        } finally {
+            release.countDown()
+        }
+        await("the late play is given back") {
+            requests.any { it.first == "POST /api/v1/streams/release" && "lease-2" in it.second }
+        }
+        settle()
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        assertFalse(engine.playbackQueues.last().getBoolean("active"))
+        assertEquals(0, watchedReports())
+    }
+
+    private fun takenByAPhone() = activity.onRemoteCommand(
+        RemoteCommand.PlayheadMoved("series:1", 3, 5, 70.0, "iPhone", "phone-1", 2L, "phone"),
+    )
+
+    @Test
+    fun anotherScreensPlayBetweenTwoPartsEndsTheWait() = whileThePartOpens(::takenByAPhone)
+
+    @Test
+    fun openingSourcesBetweenTwoPartsEndsTheWait() = whileThePartOpens {
+        command("""{"cmd":"fetch_streams","media_id":"series:1","season":3,"episode":5,"request_id":9}""")
+    }
+
+    @Test
+    fun aNextPartTheBrainRefusesAsSupersededEndsPlayback() {
+        playSplitEpisode()
+        playStreamReply = { body ->
+            splitPlays += JSONObject(body)
+            json("""{"code":"SUPERSEDED","error":"moved","owner_name":"iPhone"}""").setResponseCode(409)
+        }
+        endFile()
+        await("playback closed") { playback.mode == VelvetPlaybackController.Mode.IDLE }
+        settle()
+        assertEquals(2, splitPlays.size)
+        assertFalse(engine.playbackQueues.last().getBoolean("active"))
+    }
+
+    @Test
+    fun aPartTakenByAnotherScreenDoesNotContinueEvenWithoutAPlaybackId() {
+        offerFiles("p1", "p1 whole p2 p3", "p1 p2 p3")
+        playStreamReply = { body ->
+            splitPlays += JSONObject(body)
+            json("""{"url":"${server.url("/split.mp4")}"}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5}""")
+        await("part 1") { playback.session?.parts?.number == 1 }
+        takenByAPhone()
+        settle()
+        endFile()
+        settle()
+        assertEquals(1, splitPlays.size)
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        assertEquals(0, watchedReports())
+    }
+
+    /** Stops at 40 s in part 2 of copy p. */
+    private fun stopInPartTwo() {
+        playSplitEpisode()
+        endFile()
+        awaitSplitPlay("local:p2")
+        withProgressClock { command("""{"cmd":"stop"}""") }
+        settle()
+    }
+
+    @Test
+    fun aPositionSavedInOnePartIsUsedForThatFileOnly() {
+        stopInPartTwo()
+        fun resumed(id: String, startSecs: Double) {
+            command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5,"resume_confirmed":true}""")
+            awaitSplitPlay("local:$id")
+            assertEquals(id, startSecs, splitPlays.last().getDouble("start_secs"), 0.01)
+            // No picture yet, so this stop saves nothing.
+            command("""{"cmd":"stop"}""")
+            settle()
+        }
+        offerFiles("q1", "q1 p1 q2 p2", "q1 q2", "p1 p2")
+        resumed("p2", 40.0)
+        offerFiles("whole", "whole p1 p2", "p1 p2")
+        resumed("p2", 40.0)
+        offerFiles("q1", "q1 q2", "q1 q2")
+        resumed("q1", 0.0)
+        offerFiles("whole", "whole")
+        resumed("whole", 0.0)
+    }
+
+    @Test
+    fun aFileChosenByHandStartsAtItsOwnPlaceUnlessATimeWasAskedFor() {
+        stopInPartTwo()
+        fun chosen(id: String, startSecs: Double, intent: String = "") {
+            val play = """"cmd":"play_media","media_id":"series:1","season":3,"episode":5,"resume_confirmed":true$intent"""
+            offerFiles("p1", "p1 whole p2 p3", "p1 p2 p3")
+            command("""{$play,"stream_id":"local:$id"}""")
+            awaitSplitPlay("local:$id")
+            assertEquals("named $id", startSecs, splitPlays.last().getDouble("start_secs"), 0.01)
+            command("""{"cmd":"stop"}""")
+            settle()
+
+            // No automatic pick opens the picker, which then owns the start.
+            offerFiles(null, "p1 whole p2 p3", "p1 p2 p3")
+            val seen = engine.streams.size
+            val played = splitPlays.size
+            command("""{$play}""")
+            await("picker") { engine.streams.size > seen }
+            command("""{"cmd":"play_stream","stream_id":"local:$id","resolve_id":${engine.streams.last().getLong("resolve_id")}}""")
+            await("picked") { splitPlays.size > played }
+            awaitSplitPlay("local:$id")
+            assertEquals("picked $id", startSecs, splitPlays.last().getDouble("start_secs"), 0.01)
+            command("""{"cmd":"stop"}""")
+            settle()
+        }
+        chosen("p1", 0.0)
+        chosen("p2", 40.0)
+        chosen("p3", 0.0)
+        chosen("whole", 0.0)
+        chosen("p2", 0.0, ""","start_from_beginning":true""")
     }
 
     @Test

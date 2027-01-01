@@ -1050,12 +1050,11 @@
       ? player.partBookmark(state.brain.viewer, unit.media_id, unit.season, unit.episode, p.position_secs) : null;
   }
 
-  // Where a picked source starts. A place in one part means nothing in another.
+  // Where a source starts. A place in one part means nothing in another part or copy.
   function partStart(unit, part, bookmarkSecs) {
-    if (!part) return bookmarkSecs;
     var saved = partBookmark(unit);
-    if (saved) return saved.id === part.candidate.id ? saved.startSecs : 0;
-    return part.number > 1 ? 0 : bookmarkSecs;
+    if (saved) return part && saved.id === part.candidate.id ? saved.startSecs : 0;
+    return part && part.number > 1 ? 0 : bookmarkSecs;
   }
 
   function samePart(a, b) {
@@ -1904,6 +1903,7 @@
         if (!brain.connected) return;
         (function (c) {
           if (switchPending()) hideToast();
+          stopBetweenParts();
           state.playGen += 1;
           var token = beginStreamResolve(state, c);
           var partId = playbackPartId(c);
@@ -2440,6 +2440,7 @@
         });
         picker.resolvedSources.partId = partId;
         picker.resolvedSources.startSecs = resumeInfo.startSecs;
+        picker.resolvedSources.exactStart = fresh || exactStart;
         picker.resolvedSources.protectBookmark = protectBookmark;
         state.core.feed(ABI.FeedKind.streams, pickerPayload(res), 0);
         requestFrame();
@@ -2448,17 +2449,17 @@
       var first = queue.shift();
       var part = root.VelvetBrain.episodePart(res, first.id);
       var startSecs = resumeInfo.startSecs;
-      if (part && !fresh && !exactStart) {
-        // The saved position can be in a later part than the one automatic playback starts at.
-        // No other source can stand in for that one.
+      if (!fresh && !exactStart) {
+        // The saved position can be in another file than the one automatic playback starts at:
+        // a later part, or one of another copy. No backup can stand in for that one.
         var saved = cmd.stream_id ? null : partBookmark(unit);
-        var resumed = saved && root.VelvetBrain.partAt(part, saved.id);
-        if (resumed && pickAutoPlayCandidates({ auto_play: resumed.candidate }).length) {
-          if (resumed.index !== part.index) queue = [];
+        var resumed = saved && root.VelvetBrain.episodePart(res, saved.id);
+        if (resumed && saved.id !== first.id && pickAutoPlayCandidates({ auto_play: resumed.candidate }).length) {
+          queue = [];
           first = resumed.candidate;
           part = resumed;
-          startSecs = saved.startSecs;
-        } else if (cmd.stream_id) startSecs = partStart(unit, part, startSecs);
+        }
+        startSecs = partStart(unit, part, startSecs);
       }
       var fallbackParts = {};
       queue.forEach(function (c) { fallbackParts[c.id] = root.VelvetBrain.episodePart(res, c.id); });
@@ -2535,7 +2536,7 @@
     var protectBookmark = false;
     var player = state.player;
     if (src && src.startSecs != null) {
-      startSecs = src.startSecs;
+      startSecs = src.exactStart ? src.startSecs : partStart(unit, part, src.startSecs);
       protectBookmark = src.protectBookmark;
     } else if (!cmd.start_from_beginning && interrupted && interrupted.unit.media_id === unit.media_id &&
         interrupted.unit.season == unit.season && interrupted.unit.episode == unit.episode) {
@@ -2591,7 +2592,7 @@
     return false;
   }
 
-  // Opens the next file of a split episode from its start, over the last picture of this one.
+  // Opens the next file of a split episode from its start, with playback still on screen.
   function playNextPart() {
     var launch = state.lastLaunchOpts;
     var next = launch && root.VelvetBrain.nextPart(launch.part);
@@ -2603,8 +2604,10 @@
     state.fallbackQueue = [];
     state.fallbackMeta = null;
     state.fallbackBestPos = 0;
+    state.player.detachForNextPart();
     launchStreamCandidate(Object.assign({}, launch, {
       gen: gen,
+      continues: true,
       candidate: next.candidate,
       streamId: next.candidate.id,
       directUrl: next.candidate.direct_url,
@@ -2617,9 +2620,9 @@
     return true;
   }
 
-  // An earlier part has played out and the next one is not on screen yet.
-  function betweenParts(player) {
-    return !!(player && player.active && player.part && player.part.next && player.video && player.video.ended);
+  // The next part is no longer wanted, and the finished one has nothing left to show.
+  function stopBetweenParts() {
+    if (state.player && state.player.betweenParts) state.player.stop(true);
   }
 
   // Everything `/streams/play` needs to open what `opts` launched.
@@ -2668,7 +2671,7 @@
       // recoveryHold or a chain of old holds.
       var saved = {};
       Object.keys(opts).forEach(function (key) {
-        if (!/^(recoveryHold|sinceMs|isRecovery|expectedPlaybackId|isSwitch)$/.test(key)) saved[key] = opts[key];
+        if (!/^(recoveryHold|sinceMs|isRecovery|expectedPlaybackId|isSwitch|continues)$/.test(key)) saved[key] = opts[key];
       });
       state.lastLaunchOpts = saved;
       state.playbackQueueCtx = null;
@@ -2721,7 +2724,7 @@
     var video = player && player.video;
     var launch = state.lastLaunchOpts;
     if (!opts.manualChoice || opts.isRecovery || !playbackId || !launch || !video || state.recoveryHold ||
-        !player.active || betweenParts(player) || player.detached || player.stalled || player.yielded || player.viewer !== state.brain.viewer) return null;
+        !player.active || player.detached || player.stalled || player.yielded || player.viewer !== state.brain.viewer) return null;
     var from = launch.candidate || { id: launch.streamId, direct_url: launch.directUrl };
     var to = opts.candidate || { id: opts.streamId, direct_url: opts.directUrl };
     var sameUnit = player.mediaId === req.media_id && player.season == req.season && player.episode == req.episode;
@@ -2868,8 +2871,13 @@
     });
   }
 
-  // Back while a switch is still resolving keeps what plays; back during a revert ends it.
+  // Back while a switch is still resolving keeps what plays; back during a revert ends it, and
+  // so does back between two parts. The engine must not see that one: it would ask for Play.
   function cancelSwitchOrRevert() {
+    if (state.player && state.player.betweenParts) {
+      executeCommand({ cmd: "stop" });
+      return true;
+    }
     if (state.player && state.player.detached) {
       cancelRollback();
     } else if (switchPending() && state.player && state.player.active) {
@@ -2938,12 +2946,14 @@
         }
         return gen === state.playGen && viewer === brain.viewer && !(state.player && state.player.yielded);
       }
+      if (opts.continues && session !== playerSession()) return false;
       return currentStart(gen, opts.manualChoice) && viewer === brain.viewer &&
         !(opts.isFallback && state.player.yielded);
     }
     // A hold whose recovery came at the wrong moment tries again.
     function unwanted() {
       if (stillWanted()) return false;
+      if (opts.continues && session === playerSession()) stopBetweenParts();
       if (!overtaken()) scheduleRecoveryCheck(opts.recoveryHold);
       return true;
     }
@@ -2960,10 +2970,11 @@
       req.switch_seq = ++state.switchSeq;
     }
     var replaced = opts.isRecovery ? opts.expectedPlaybackId : playingUnitId(req);
-    if (replaced && opts.isSwitch) {
+    var fence = opts.continues ? state.player.playbackId : opts.isSwitch && replaced;
+    if (fence) {
       // Exact, so a slow reply can never retire a newer play. The Brain may still hold an
       // earlier switch from this same play that was dropped or lost: this later one replaces it.
-      req.expected_playback_id = replaced;
+      req.expected_playback_id = fence;
       req.strict_expected_playback_id = true;
       req.switch_seq = ++state.switchSeq;
     }
@@ -3089,7 +3100,7 @@
   // so it is stopped; a video that is still playing, or held through an outage, stays. Returns
   // the text to show.
   function settleFailedPlay(player, err) {
-    if (betweenParts(player)) player.stop(true);
+    if (player && player.betweenParts) player.stop(true);
     else if (player && player.active && !state.recoveryHold && ((player.video && player.video.error) || player.stalled)) {
       player.stop(false);
     }
@@ -6591,7 +6602,10 @@
       clearServices();
       // An unrelated rename also triggers this event. Cancel only a pending
       // automatic choice, preserving manual sources and live Up Next reads.
-      if (state.automaticGen === state.playGen && !state.toastTimer) hideToast();
+      if (state.automaticGen === state.playGen) {
+        if (!state.toastTimer) hideToast();
+        stopBetweenParts();
+      }
       state.automaticGen = null;
       state.fallbackQueue = [];
       state.fallbackMeta = null;

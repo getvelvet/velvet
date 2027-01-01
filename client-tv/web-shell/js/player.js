@@ -231,6 +231,8 @@
     this.active = false;
     // Still showing playback, with the failed source gone and its replacement on the way.
     this.detached = false;
+    // Detached because one part of a split episode is over and the next one is opening.
+    this.betweenParts = false;
     this.buffering = false;
     this.sessionGen = 0;
     this._ownershipGen = 0;
@@ -1167,6 +1169,17 @@
   // source. Nothing is reported for the failed one. Resolves once its lease is released, so a
   // provider that allows one stream at a time can take the next.
   StarfishPlayer.prototype.detachForRevert = function () {
+    return this._detach();
+  };
+
+  // The same for a part that has played out and reported its end: while detached it reports
+  // nothing more, and no key can start it again.
+  StarfishPlayer.prototype.detachForNextPart = function () {
+    this.betweenParts = true;
+    return this._detach();
+  };
+
+  StarfishPlayer.prototype._detach = function () {
     this._endSession();
     this._dropTracker.reset();
     this.detached = true;
@@ -1188,6 +1201,7 @@
     this.leaseId = null;
     this.active = false;
     this.detached = false;
+    this.betweenParts = false;
     this.stalled = null;
     this.buffering = false;
     this.manifest = null;
