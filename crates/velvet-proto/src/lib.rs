@@ -861,8 +861,32 @@ pub struct StreamResolveResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_fallback_indices: Option<Vec<usize>>,
     pub candidates: Vec<StreamCandidate>,
+    /// Household copies of this episode stored as several files (`pt1`, `pt2`, …).
+    /// Automatic playback starts at the first part; play the rest in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episode_parts: Vec<EpisodeParts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_language: Option<String>,
+}
+
+/// One copy of an episode that is split across several files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeParts {
+    /// How many parts the episode has. Larger than `parts.len()` when one is missing.
+    pub total: u16,
+    /// The parts that are present, in playback order, starting with part 1.
+    pub parts: Vec<EpisodePart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodePart {
+    /// The `id` of this part in `candidates`.
+    pub candidate_id: String,
+    /// The number in the file name, from 1.
+    pub part: u16,
+    /// The segment title that follows the number, when the file has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

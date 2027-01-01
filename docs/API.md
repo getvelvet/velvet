@@ -3736,7 +3736,11 @@ type StreamResolveResponse = {
   degraded_providers?: {provider: string, reason: string, retry_after_secs?: number}[],
   audio_mode?: string, preferred_audio_lang?: string, preferred_subtitle_lang?: string,
   season_plan?: SeasonPlan, elapsed_ms: number, auto_play: StreamCandidate | null,
-  auto_fallback_indices?: number[], candidates: StreamCandidate[], original_language?: string
+  auto_fallback_indices?: number[], candidates: StreamCandidate[], episode_parts?: EpisodeParts[],
+  original_language?: string
+}
+type EpisodeParts = {
+  total: number, parts: {candidate_id: string, part: number, title?: string}[]
 }
 type WatchProgress = {
   media_id: string, kind: "movie" | "series" | "anime", title: string, season?: number | null,

@@ -2092,3 +2092,34 @@ async fn dropping_the_state_cancels_a_stalled_scrobble_and_closes_the_database()
     assert!(requests.try_recv().is_err(), "the batch went on");
     server.abort();
 }
+
+#[tokio::test]
+async fn parts_of_one_episode_on_a_server_play_in_order() {
+    let (_dir, state) = brain().await;
+    let (_, scope) = configure(&state);
+    let rows: Vec<_> = [(1, 1), (2, 2), (3, 6)]
+        .map(|(part, gb): (u16, i64)| {
+            let mut row = item(&state, &format!("part-{part}"), 8);
+            row.variants[0].variant.filename = format!("Story - S01E08 - pt{part}.mkv");
+            row.variants[0].variant.size_bytes = gb * 1_000_000_000;
+            row
+        })
+        .into();
+    // A server lists its items in any order.
+    for order in [[0, 1, 2], [2, 1, 0]] {
+        let listed = order.map(|i: usize| rows[i].clone());
+        index(&state, &scope, &listed).await.unwrap();
+        state.prefetch.clear_resolve_cache();
+        let r = state.resolve_streams(request(8)).await.unwrap();
+        let want: Vec<_> = rows
+            .iter()
+            .map(|r| format!("adapter:{}", r.variants[0].variant.variant_uid))
+            .collect();
+        let ids: Vec<_> = r.candidates.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(ids, want);
+        assert_eq!(r.auto_play.unwrap().id, want[0]);
+        let parts = r.episode_parts[0].parts.iter();
+        let listed: Vec<_> = parts.map(|p| p.candidate_id.clone()).collect();
+        assert_eq!(listed, want);
+    }
+}

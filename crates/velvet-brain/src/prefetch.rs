@@ -747,6 +747,7 @@ mod tests {
             preferred_audio_lang: None,
             preferred_subtitle_lang: None,
             season_plan: None,
+            episode_parts: Vec::new(),
             auto_fallback_indices: None,
             auto_play: candidates.first().cloned(),
             candidates,
