@@ -309,6 +309,7 @@ pub const SourcePickerState = struct {
     // Target of the pending/visible picker (used to play the chosen stream and for OSD context)
     season: ?u16 = null,
     episode: ?u16 = null,
+    host: types.EpisodeHost = .{},
     progress: ?types.WatchProgress = null,
     newly_ready_episode: bool = false,
     is_playback_switch: bool = false,
@@ -489,7 +490,7 @@ pub const ResumePromptState = struct {
     percent: f32 = 0.0,
 
     // Pending launch payload
-    display_season: ?u16 = null,
+    host: types.EpisodeHost = .{},
     media_id_buf: [96]u8 = @splat(0),
     media_id_len: usize = 0,
     season: ?u16 = null,
@@ -616,7 +617,7 @@ pub const ResumePromptState = struct {
         self.percent = 0.0;
         self.media_id_len = 0;
         self.season = null;
-        self.display_season = null;
+        self.host = .{};
         self.episode = null;
         self.stream_id_len = 0;
         self.stream_url_len = 0;
@@ -700,6 +701,7 @@ pub const PostEpisodeState = struct {
     show_title_len: usize = 0,
     completed_season: u16 = 1,
     completed_episode: u16 = 1,
+    completed_work_id: ?i64 = null,
     completed_title_buf: [160]u8 = @splat(0),
     completed_title_len: usize = 0,
     backdrop_buf: [160]u8 = @splat(0),
@@ -708,7 +710,7 @@ pub const PostEpisodeState = struct {
     still_len: usize = 0,
     has_next: bool = false,
     next_season: u16 = 1,
-    next_display_season: ?u16 = null,
+    next_host: types.EpisodeHost = .{},
     next_episode: u16 = 1,
     next_title_buf: [160]u8 = @splat(0),
     next_title_len: usize = 0,
@@ -839,7 +841,11 @@ pub const SeriesState = struct {
         const target = card.up_next.?;
         if (!isNativeWorkId(self.mediaId())) return target;
         var found: ?types.UpNextRef = null;
+        const has_specials = for (seasons) |part| {
+            if (part.season_number == 0) break true;
+        } else false;
         for (seasons) |part| {
+            if (part.season_number == 0) continue;
             // A work: card can be listed under its al: alias. Never match
             // two conflicting work IDs just because the media IDs agree.
             const matches = if ((card.work_id orelse 0) > 0 and (part.work_id orelse 0) > 0)
@@ -847,15 +853,22 @@ pub const SeriesState = struct {
             else
                 std.mem.eql(u8, self.mediaId(), part.media_id orelse "");
             if (!matches) continue;
-            if (found != null or part.is_movie or part.season_number == 0) return null;
+            if (found != null or part.is_movie) return null;
             found = .{ .season = part.season_number, .episode = target.episode };
+            // Every owned special is in the Specials list. Only some are among the episodes too.
+            if (target.season == 0) found = .{
+                .season = 0,
+                .episode = target.episode,
+                .display_season = if (has_specials) 0 else part.season_number,
+                .work_id = part.work_id orelse card.work_id,
+            };
         }
         return found;
     }
 
     fn isArrivalEpisode(self: *const SeriesState, ep: *const types.EpisodeItem) bool {
         const target = self.arrival orelse return false;
-        return ep.season == target.season and ep.episode == target.episode;
+        return ep.unit().eql(target.unit());
     }
 
     fn applyArrivalProgress(self: *SeriesState, ep: *types.EpisodeItem, initial: bool) void {
@@ -1017,6 +1030,7 @@ pub const MarkUndo = struct {
     media_id: IdBuf = .{},
     season: u16 = 0,
     episode: u16 = 0,
+    work_id: ?i64 = null,
     /// `.title`: Detail's progress before the mark. `.episode`: that episode's.
     progress: ?types.WatchProgress = null,
     /// `.season`: every loaded episode's progress before the mark (index-aligned).
@@ -1350,6 +1364,7 @@ pub const AppState = struct {
     last_play_media_buf: [96]u8 = undefined,
     last_play_media_len: usize = 0,
     last_play_season: ?u16 = null,
+    last_play_host: types.EpisodeHost = .{},
     last_play_episode: ?u16 = null,
     /// Chapters + the playing candidate's Print (`nativeSetPlaybackInfoJson`); cleared when playback stops.
     playback_info: types.PlaybackInfoPayload = .{},
@@ -1395,8 +1410,7 @@ pub const AppState = struct {
     up_next_countdown_secs: f32 = UP_NEXT_COUNTDOWN_SECS,
     up_next_countdown_cancelled: bool = false,
     up_next_countdown_emitted: bool = false,
-    up_next_episode_season: u16 = 0,
-    up_next_episode_number: u16 = 0,
+    up_next_episode: types.UnitRef = .{ .season = 0, .episode = 0 },
     up_next_episode_id_len: usize = 0,
     up_next_episode_id_buf: [64]u8 = @splat(0),
     up_next_playback_id_len: usize = 0,
@@ -2446,10 +2460,10 @@ pub const AppState = struct {
         }
     }
 
-    pub fn isQueueEpisodeWatched(self: *const AppState, season: u16, episode: u16) bool {
+    pub fn isQueueEpisodeWatched(self: *const AppState, unit: types.UnitRef) bool {
         const q = if (self.playback_queue.payload) |*p| p else return false;
         for (q.episodes) |*ep| {
-            if (ep.season == season and ep.episode == episode) return ep.isWatched();
+            if (ep.unit().eql(unit)) return ep.isWatched();
         }
         return false;
     }
@@ -2586,7 +2600,7 @@ pub const AppState = struct {
             self.onSeriesFailed();
             return err;
         };
-        const previous: ?types.UpNextRef = if (self.focusedEpisode()) |ep| .{ .season = ep.season, .episode = ep.episode } else null;
+        const previous: ?types.UpNextRef = if (self.focusedEpisode()) |ep| .{ .season = ep.season, .episode = ep.episode, .work_id = ep.work_id } else null;
         switch (payload) {
             .detail => |*d| {
                 if (!self.seriesMatches(d.item.id, d.item.ids.tmdb orelse 0, d.item.ids.imdb, d.request_media_id)) {
@@ -2669,7 +2683,7 @@ pub const AppState = struct {
                 }
                 var has_watched_units = false;
                 for (self.series.seasons) |*sn| {
-                    if (sn.watched_count > 0) {
+                    if ((sn.watched_count orelse 0) > 0) {
                         has_watched_units = true;
                         break;
                     }
@@ -2703,6 +2717,7 @@ pub const AppState = struct {
                     self.selectSeason(arrival.?.display_season orelse arrival.?.season);
                     return;
                 }
+                self.countSpecials();
                 self.season_idx = if (highlighted) |number|
                     findSeasonIndex(self.series.seasons, number) orelse self.series.activeSeasonIndex()
                 else
@@ -2731,6 +2746,7 @@ pub const AppState = struct {
                 self.series.loading_secs = 0.0;
                 self.allocator.free(s.media_id);
                 self.allocator.free(s.name);
+                self.countSpecials();
                 self.settleEpisodeFocus(previous);
                 self.syncSeriesTargets(true);
             },
@@ -2759,10 +2775,10 @@ pub const AppState = struct {
         const n = self.series.episodes.len;
         if (self.series.arrival) |target| {
             const season = self.series.active_season;
-            const index = findEpisodeIndex(self.series.episodes, target.season, target.episode);
+            const index = findEpisodeIndex(self.series.episodes, target.unit());
             if (index) |i| self.series.applyArrivalProgress(&self.series.episodes[i], previous == null);
             if (previous) |number| {
-                if (findEpisodeIndex(self.series.episodes, number.season, number.episode)) |i| {
+                if (findEpisodeIndex(self.series.episodes, number.unit())) |i| {
                     self.episode_idx = i;
                     return;
                 }
@@ -2782,7 +2798,7 @@ pub const AppState = struct {
             }
         }
         if (self.series_mark_keep_focus and previous != null and n > 0) {
-            self.episode_idx = findEpisodeIndex(self.series.episodes, previous.?.season, previous.?.episode) orelse @min(self.episode_idx, n - 1);
+            self.episode_idx = findEpisodeIndex(self.series.episodes, previous.?.unit()) orelse @min(self.episode_idx, n - 1);
             return;
         }
         self.episode_idx = self.pickInitialEpisode();
@@ -2845,6 +2861,7 @@ pub const AppState = struct {
             self.source_picker.subtitle_len = 0;
             self.source_picker.season = resp.season;
             self.source_picker.episode = resp.episode;
+            self.source_picker.host = .{};
             self.source_picker.progress = null;
             self.source_picker.newly_ready_episode = false;
             self.source_picker.is_playback_switch = false;
@@ -2947,7 +2964,7 @@ pub const AppState = struct {
             self.resume_prompt.setSubtitle(sub);
         }
         self.resume_prompt.season = payload.season;
-        self.resume_prompt.display_season = payload.display_season;
+        self.resume_prompt.host = payload.host;
         self.resume_prompt.episode = payload.episode;
         if (payload.stream_id) |sid| self.resume_prompt.setStreamId(sid);
         self.resume_prompt.position_secs = types.sanitizePosSecs(payload.position_secs);
@@ -3214,6 +3231,7 @@ pub const AppState = struct {
         self.drawer.snap(false);
         self.last_play_media_len = 0;
         self.last_play_season = null;
+        self.last_play_host = .{};
         self.last_play_episode = null;
         self.focus_zone = .top_tabs;
         self.focus_from_pointer = false;
@@ -3678,9 +3696,9 @@ pub const AppState = struct {
         return null;
     }
 
-    fn findEpisodeIndex(episodes: []const types.EpisodeItem, season_number: u16, episode_number: u16) ?usize {
-        for (episodes, 0..) |ep, i| {
-            if (ep.season == season_number and ep.episode == episode_number) return i;
+    fn findEpisodeIndex(episodes: []const types.EpisodeItem, unit: types.UnitRef) ?usize {
+        for (episodes, 0..) |*ep, i| {
+            if (ep.unit().eql(unit)) return i;
         }
         return null;
     }
@@ -4103,7 +4121,7 @@ pub const AppState = struct {
         for (q.episodes[first..last], first..) |*ep, ei| {
             const slot = trayAnimSlot(ei);
             const focused = ep_focused and ei == self.episode_tray.episode_idx;
-            const is_playing_ep = ep.season == q.current_season and ep.episode == q.current_episode;
+            const is_playing_ep = ep.unit().eql(q.currentUnit());
             const watched = if (ep.progress) |pr| pr.watched else false;
             const target_scale: f32 = if (focused) FOCUS_SCALE_LANDSCAPE else 1.0;
             const target_lum: f32 = if (focused) 1.0 else if (is_playing_ep) 0.88 else if (watched) 0.58 else 0.78;
@@ -4208,6 +4226,7 @@ pub const AppState = struct {
         pe.show_title_len = copyClipped(&pe.show_title_buf, q.show_title);
         pe.completed_season = q.current_season;
         pe.completed_episode = q.current_episode;
+        pe.completed_work_id = q.current_work_id;
         pe.completed_title_len = copyClipped(&pe.completed_title_buf, q.episode_title);
         pe.backdrop_len = if (q.backdrop_path) |bp| copyClipped(&pe.backdrop_buf, bp) else 0;
         const still_src: ?[]const u8 = if (q.next_episode) |*nxt|
@@ -4220,12 +4239,12 @@ pub const AppState = struct {
         if (q.next_episode) |*nxt| {
             pe.has_next = true;
             pe.next_season = nxt.season;
-            pe.next_display_season = nxt.display_season;
+            pe.next_host = nxt.host();
             pe.next_episode = nxt.episode;
             pe.next_title_len = copyClipped(&pe.next_title_buf, nxt.title);
             pe.next_overview_len = copyClipped(&pe.next_overview_buf, nxt.overview);
             pe.next_runtime_mins = nxt.runtime_mins;
-            pe.next_watched = nxt.watched orelse self.isQueueEpisodeWatched(nxt.season, nxt.episode);
+            pe.next_watched = nxt.watched orelse self.isQueueEpisodeWatched(nxt.unit());
             pe.action = .play_next;
             pe.countdown_active = !q.is_wrestling and self.auto_play_next_enabled and !self.up_next_countdown_cancelled and !self.up_next_countdown_emitted;
             pe.countdown_secs = if (pe.countdown_active) POST_EPISODE_COUNTDOWN_SECS else 0.0;
@@ -4276,7 +4295,7 @@ pub const AppState = struct {
         } else {
             self.episode_tray.season_idx = 0;
         }
-        if (findEpisodeIndex(q.episodes, q.current_season, q.current_episode)) |i| {
+        if (findEpisodeIndex(q.episodes, q.currentUnit())) |i| {
             self.episode_tray.episode_idx = i;
         } else if (self.episode_tray.episode_idx >= q.episodes.len) {
             self.episode_tray.episode_idx = 0;
@@ -4345,8 +4364,7 @@ pub const AppState = struct {
         const same_pid = next_pid.len == 0 or
             std.mem.eql(u8, self.up_next_playback_id_buf[0..self.up_next_playback_id_len], next_pid);
         const same_ep = next.active and
-            self.up_next_episode_season == next.current_season and
-            self.up_next_episode_number == next.current_episode and
+            self.up_next_episode.eql(next.currentUnit()) and
             std.mem.eql(u8, self.up_next_episode_id_buf[0..self.up_next_episode_id_len], next.series_id);
         const new_playback = !next.active or !prev_active or !same_ep or !same_pid;
         const switched_season = self.episode_tray.loading_season == next.loaded_season;
@@ -4404,8 +4422,7 @@ pub const AppState = struct {
             }
             self.up_next_episode_id_len = copyClipped(&self.up_next_episode_id_buf, next.series_id);
             self.up_next_playback_id_len = copyClipped(&self.up_next_playback_id_buf, next_pid);
-            self.up_next_episode_season = next.current_season;
-            self.up_next_episode_number = next.current_episode;
+            self.up_next_episode = next.currentUnit();
             if (next.show_title.len > 0) {
                 self.playback_dye = self.resolveDyeForTitle(next.show_title);
                 self.ui_dye.setTarget(self.activeUiDyeId());
@@ -4430,7 +4447,7 @@ pub const AppState = struct {
             }
             if (!self.episode_tray.open or switched_season or new_playback) {
                 self.episode_tray.season_idx = findSeasonIndex(next.seasons, next.loaded_season) orelse 0;
-                self.episode_tray.episode_idx = findEpisodeIndex(next.episodes, next.current_season, next.current_episode) orelse 0;
+                self.episode_tray.episode_idx = findEpisodeIndex(next.episodes, next.currentUnit()) orelse 0;
             } else if (next.episodes.len == 0) {
                 self.episode_tray.episode_idx = 0;
             } else if (self.episode_tray.episode_idx >= next.episodes.len) {
@@ -4440,8 +4457,11 @@ pub const AppState = struct {
 
         const same_post = next.active and next.ended and
             self.post_episode.active and
-            self.post_episode.completed_season == next.current_season and
-            self.post_episode.completed_episode == next.current_episode and
+            next.currentUnit().eql(.{
+                .season = self.post_episode.completed_season,
+                .episode = self.post_episode.completed_episode,
+                .work_id = self.post_episode.completed_work_id,
+            }) and
             std.mem.eql(u8, self.post_episode.seriesId(), next.series_id);
 
         self.playback_queue.deinit(self.allocator);
@@ -4451,7 +4471,7 @@ pub const AppState = struct {
             const cur = &self.playback_queue.payload.?;
             if (same_post) {
                 self.post_episode.next_watched = if (cur.next_episode) |*nxt|
-                    (nxt.watched orelse self.isQueueEpisodeWatched(nxt.season, nxt.episode))
+                    (nxt.watched orelse self.isQueueEpisodeWatched(nxt.unit()))
                 else
                     false;
             } else {
@@ -8051,13 +8071,13 @@ pub const AppState = struct {
     fn emitDetailPreparePlay(self: *AppState, item: *const types.MediaItem) void {
         if (item.id.len == 0) return;
         if (!item.isEpisodic()) {
-            self.emitPreparePlay(item.id, null, null, null);
+            self.emitPreparePlay(item.id, null, null, .{});
         } else if (item.up_next) |next| {
-            self.emitPreparePlay(item.id, next.season, next.episode, next.display_season);
+            self.emitPreparePlay(item.id, next.season, next.episode, next.host());
         } else if (item.hasResume()) {
             if (item.progress) |prog| {
                 if (prog.season != null and prog.episode != null) {
-                    self.emitPreparePlay(item.id, prog.season, prog.episode, null);
+                    self.emitPreparePlay(item.id, prog.season, prog.episode, .{});
                 }
             }
         }
@@ -9312,7 +9332,10 @@ pub const AppState = struct {
         return aired > 0;
     }
 
-    pub fn seasonHasAired(self: *const AppState) bool {
+    /// Whether the loaded season has an episode to mark. The specials of an anime franchise can
+    /// belong to several works, so those are marked one by one.
+    pub fn canMarkSeason(self: *const AppState) bool {
+        if (self.series.work_native and self.series.active_season == 0) return false;
         for (self.series.episodes) |*e| {
             if (e.season == self.series.active_season and self.episodeAired(e)) return true;
         }
@@ -9324,6 +9347,15 @@ pub const AppState = struct {
             if (s.season_number == self.series.active_season) return s;
         }
         return null;
+    }
+
+    /// The Brain says how many specials an anime has, not how many are watched. Their list does.
+    fn countSpecials(self: *AppState) void {
+        if (!self.series.work_native or self.series.active_season != 0) return;
+        if (self.activeSeasonSummary()) |summary| {
+            summary.episode_count = @intCast(@min(self.series.episodes.len, std.math.maxInt(u16)));
+        }
+        self.syncActiveSeasonWatchedCount();
     }
 
     /// The season stack's `8 of 10` ring follows the loaded season's watched episodes.
@@ -9338,11 +9370,14 @@ pub const AppState = struct {
         summary.watched_count = count;
     }
 
-    fn emitSeriesMark(self: *AppState, scope: types.MarkWatchedScope, watched: bool, season: u16, episode: ?u16) void {
+    /// `ep` is null for the whole `season`.
+    fn emitSeriesMark(self: *AppState, scope: types.MarkWatchedScope, watched: bool, season: u16, ep: ?*const types.EpisodeItem) void {
         const item: ?*const types.MediaItem = if (self.series.item) |*it| it else null;
         const kind: types.MediaKind = if (item) |it| (if (it.kind == .movie) .series else it.kind) else .series;
         const title: []const u8 = if (item) |it| it.title else "";
-        self.emitMarkWatched(self.series.mediaId(), kind, title, scope, watched, season, episode, self.series.work_id);
+        // A special is saved under its own work, whichever one this page is of.
+        const own_work = if (ep) |e| (if (e.season == 0) e.work_id else null) else null;
+        self.emitMarkWatched(self.series.mediaId(), kind, title, scope, watched, season, if (ep) |e| e.episode else null, own_work orelse self.series.work_id);
         // The shell re-syncs the season once the Brain answers; that refresh keeps this focus.
         self.series_mark_keep_focus = true;
     }
@@ -9354,7 +9389,7 @@ pub const AppState = struct {
         const ep = &self.series.episodes[@min(self.episode_idx, n - 1)];
         if (!self.episodeAired(ep)) return;
         const want = !ep.isWatched();
-        self.emitSeriesMark(.episode, want, ep.season, ep.episode);
+        self.emitSeriesMark(.episode, want, ep.season, ep);
         self.mark_undo.clear(self.allocator);
         self.mark_undo = .{
             .active = true,
@@ -9362,6 +9397,7 @@ pub const AppState = struct {
             .watched = want,
             .season = ep.season,
             .episode = ep.episode,
+            .work_id = ep.work_id,
             .progress = ep.progress,
             .season_watched_count = if (self.activeSeasonSummary()) |sm| sm.watched_count else null,
         };
@@ -9377,7 +9413,7 @@ pub const AppState = struct {
     /// OK on `Mark season watched`: completes (or clears) every aired episode of the loaded season.
     fn toggleSeasonWatched(self: *AppState) void {
         const eps = self.series.episodes;
-        if (eps.len == 0 or !self.seasonHasAired()) return;
+        if (eps.len == 0 or !self.canMarkSeason()) return;
         const want = !self.seasonAllAiredWatched();
         const season = self.series.active_season;
         self.emitSeriesMark(.season, want, season, null);
@@ -9433,7 +9469,7 @@ pub const AppState = struct {
                 if (!showing) return;
                 if (u.scope == .episode) {
                     for (self.series.episodes) |*e| {
-                        if (e.season == u.season and e.episode == u.episode) e.progress = u.progress;
+                        if (e.unit().eql(.{ .season = u.season, .episode = u.episode, .work_id = u.work_id })) e.progress = u.progress;
                     }
                 } else if (u.season_progress.len == self.series.episodes.len) {
                     for (self.series.episodes, 0..) |*e, i| {
@@ -9877,7 +9913,8 @@ pub const AppState = struct {
         const eps = self.series.episodes;
         if (eps.len == 0) return 0;
         if (self.series.next_up) |n| {
-            if (findEpisodeIndex(eps, n.season, n.episode)) |i| return i;
+            // A season read again after playback can be newer than the show's own Up Next.
+            if (findEpisodeIndex(eps, n.unit())) |i| if (!eps[i].isWatched()) return i;
         }
         for (eps, 0..) |*e, i| if (e.inProgress()) return i;
         for (eps, 0..) |*e, i| if (!e.isWatched()) return i;
@@ -9913,7 +9950,7 @@ pub const AppState = struct {
                 switch (action) {
                     .down => self.series_ep_focus = .row,
                     .right => {
-                        if (n > 0 and self.seasonHasAired()) self.series_ep_focus = .mark_season;
+                        if (n > 0 and self.canMarkSeason()) self.series_ep_focus = .mark_season;
                     },
                     .left => {
                         if (self.canMonitorSeries()) {
@@ -9952,7 +9989,7 @@ pub const AppState = struct {
                             if (self.focusedEpisode()) |ep| {
                                 if (!self.episodeAired(ep)) self.series_ep_focus = .row;
                             }
-                        } else if (self.seasonHasAired()) {
+                        } else if (self.canMarkSeason()) {
                             self.series_ep_focus = .mark_season;
                         }
                     },
@@ -9983,7 +10020,7 @@ pub const AppState = struct {
                     self.syncSeriesTargets(false);
                 } else if (self.household.guest()) {
                     return;
-                } else if (n > 0 and self.seasonHasAired()) {
+                } else if (n > 0 and self.canMarkSeason()) {
                     // Up from the first episode reaches the header's `Mark season watched` (and Left steps to `Save`).
                     self.series_ep_focus = .mark_season;
                 } else if (self.series.item != null) {
@@ -10031,7 +10068,7 @@ pub const AppState = struct {
         const ep = self.focusedEpisode() orelse return;
         const show = if (self.series.item) |*it| it.title else "";
         var tbuf: [160]u8 = undefined;
-        const title = formatPickerTitle(show, ep.season, ep.episode, &tbuf);
+        const title = formatPickerTitle(show, ep.season, ep.episode, ep.title, &tbuf);
         var sbuf: [256]u8 = undefined;
         const subtitle = episodeSubtitle(&sbuf, ep, true);
         var prog = ep.progress;
@@ -10040,7 +10077,7 @@ pub const AppState = struct {
                 if (ep.runtime_mins) |rm| p.duration_secs = @as(f64, @floatFromInt(rm)) * 60.0;
             }
         }
-        self.openSourcePickerEx(self.series.mediaId(), title, subtitle, ep.season, ep.episode, prog, false, ep.displaySeason(self.series.active_season));
+        self.openSourcePickerEx(self.series.mediaId(), title, subtitle, ep.season, ep.episode, prog, false, ep.host(self.series.active_season));
         self.source_picker.newly_ready_episode = self.series.isArrivalEpisode(ep);
     }
 
@@ -10464,7 +10501,7 @@ pub const AppState = struct {
                     self.up_next_tween.snap(false);
                     self.up_next_visible_secs = 0.0;
                     self.focus_zone = .playback_osd;
-                    self.emitPlayNextEpisode(sid, ns, ne, true, true, false, true, nxt.display_season);
+                    self.emitPlayNextEpisode(sid, ns, ne, true, true, false, true, nxt.host());
                     self.syncCaptionSafeRect();
                     self.syncPlaybackOverlayState();
                 } else {
@@ -10645,7 +10682,7 @@ pub const AppState = struct {
             .select => {
                 if (en == 0 or self.episode_tray.loading_season != null) return;
                 const ep = &q.episodes[@min(self.episode_tray.episode_idx, en - 1)];
-                if (self.playback.active and ep.season == q.current_season and ep.episode == q.current_episode) {
+                if (self.playback.active and ep.unit().eql(q.currentUnit())) {
                     self.closeEpisodeTrayEx(false);
                 } else if (ep.progress != null and ep.progress.?.isResumable()) {
                     self.openResumePromptForTrayEpisode(q, ep, ep.progress.?);
@@ -10654,7 +10691,7 @@ pub const AppState = struct {
                     const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
                     const s_num = ep.season;
                     const e_num = ep.episode;
-                    self.emitPlayNextEpisode(sid, s_num, e_num, false, true, false, false, ep.displaySeason(q.loaded_season));
+                    self.emitPlayNextEpisode(sid, s_num, e_num, false, true, false, false, ep.host(q.loaded_season));
                     self.post_episode.active = false;
                     self.post_episode.countdown_active = false;
                     self.post_episode.countdown_emitted = false;
@@ -10671,17 +10708,17 @@ pub const AppState = struct {
                 const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
                 var title_buf: [160]u8 = undefined;
                 const show = if (q.show_title.len > 0) q.show_title else ep.title;
-                const ep_title = formatPickerTitle(show, ep.season, ep.episode, &title_buf);
+                const ep_title = formatPickerTitle(show, ep.season, ep.episode, ep.title, &title_buf);
                 var sub_buf: [256]u8 = undefined;
                 const sub = episodeSubtitle(&sub_buf, ep, true);
-                const is_current = self.playback.active and ep.season == q.current_season and ep.episode == q.current_episode;
+                const is_current = self.playback.active and ep.unit().eql(q.currentUnit());
                 var prog = ep.progress;
                 if (prog) |*p| {
                     if (p.duration_secs == null) {
                         if (ep.runtime_mins) |rm| p.duration_secs = @as(f64, @floatFromInt(rm)) * 60.0;
                     }
                 }
-                self.openSourcePickerEx(sid, ep_title, sub, ep.season, ep.episode, prog, is_current, ep.displaySeason(q.loaded_season));
+                self.openSourcePickerEx(sid, ep_title, sub, ep.season, ep.episode, prog, is_current, ep.host(q.loaded_season));
             },
             else => {},
         }
@@ -10720,7 +10757,7 @@ pub const AppState = struct {
                         var sid_buf: [64]u8 = undefined;
                         const sid = sid_buf[0..copyClipped(&sid_buf, self.post_episode.seriesId())];
                         self.post_episode.countdown_emitted = true;
-                        self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true, true, false, true, self.post_episode.next_display_season);
+                        self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true, true, false, true, self.post_episode.next_host);
                     },
                     .episodes => self.openEpisodeTray(),
                     .back_to_show => self.exitPostEpisode(),
@@ -11312,27 +11349,31 @@ pub const AppState = struct {
         return self.last_play_media_buf[0..self.last_play_media_len];
     }
 
-    fn pickerTag(buf: []u8, season: u16, episode: u16) []const u8 {
-        return if (season == 0)
-            std.fmt.bufPrint(buf, "SP{d}", .{episode}) catch ""
-        else
-            std.fmt.bufPrint(buf, "S{d} E{d}", .{ season, episode }) catch "";
+    fn pickerTag(buf: []u8, season: u16, episode: u16, title: []const u8) []const u8 {
+        if (season == 0) return types.unitBadge(buf, "", season, episode, title);
+        if (types.titleHasNumber(season, episode, title)) return types.unitTag(buf, season, episode, title);
+        return std.fmt.bufPrint(buf, "S{d} E{d}", .{ season, episode }) catch "";
     }
 
     fn episodeSubtitle(buf: []u8, ep: *const types.EpisodeItem, comptime compact: bool) []const u8 {
-        const formatTag = if (compact) pickerTag else types.episodeTag;
-        if (ep.title.len == 0) return formatTag(buf, ep.season, ep.episode);
+        const formatTag = if (compact) pickerTag else types.unitTag;
+        if (types.titleHasNumber(ep.season, ep.episode, ep.title)) {
+            const n = types.utf8FloorLen(ep.title, buf.len);
+            @memcpy(buf[0..n], ep.title[0..n]);
+            return buf[0..n];
+        }
+        if (ep.title.len == 0) return formatTag(buf, ep.season, ep.episode, "");
         var tag_buf: [32]u8 = undefined;
-        const tag = formatTag(&tag_buf, ep.season, ep.episode);
-        return std.fmt.bufPrint(buf, "{s}  ·  {s}", .{ tag, ep.title }) catch formatTag(buf, ep.season, ep.episode);
+        const tag = formatTag(&tag_buf, ep.season, ep.episode, "");
+        return std.fmt.bufPrint(buf, "{s}  ·  {s}", .{ tag, ep.title }) catch formatTag(buf, ep.season, ep.episode, "");
     }
 
-    fn formatPickerTitle(base: []const u8, season: ?u16, episode: ?u16, buf: *[160]u8) []const u8 {
+    fn formatPickerTitle(base: []const u8, season: ?u16, episode: ?u16, episode_title: []const u8, buf: *[160]u8) []const u8 {
         if (season) |s| {
             if (episode) |e| {
                 if (base.len > 0 and std.mem.find(u8, base, " · S") == null) {
                     var tag_buf: [32]u8 = undefined;
-                    return std.fmt.bufPrint(buf, "{s} · {s}", .{ base, pickerTag(&tag_buf, s, e) }) catch base[0..types.utf8FloorLen(base, buf.len)];
+                    return std.fmt.bufPrint(buf, "{s} · {s}", .{ base, pickerTag(&tag_buf, s, e, episode_title) }) catch base[0..types.utf8FloorLen(base, buf.len)];
                 }
             }
         }
@@ -11350,19 +11391,22 @@ pub const AppState = struct {
                 const sid = mbuf[0..copyClipped(&mbuf, q.series_id)];
                 const base_title = if (q.show_title.len > 0) q.show_title else if (self.playback.title().len > 0) self.playback.title() else q.episode_title;
                 var tbuf: [160]u8 = undefined;
-                const ep_title = formatPickerTitle(base_title, q.current_season, q.current_episode, &tbuf);
-                self.openSourcePickerEx(sid, ep_title, "", q.current_season, q.current_episode, null, true, if (q.current_season == 0) q.container_season else null);
+                const ep_title = formatPickerTitle(base_title, q.current_season, q.current_episode, q.episode_title, &tbuf);
+                self.openSourcePickerEx(sid, ep_title, "", q.current_season, q.current_episode, null, true, .{
+                    .display_season = if (q.current_season == 0) q.container_season else null,
+                    .work_id = q.current_work_id,
+                });
                 return;
             }
         }
         if (self.last_play_media_len > 0) {
             const raw_title = if (self.playback.title().len > 0) self.playback.title() else self.lastPlayMediaId();
             var tbuf: [160]u8 = undefined;
-            const t = formatPickerTitle(raw_title, self.last_play_season, self.last_play_episode, &tbuf);
+            const t = formatPickerTitle(raw_title, self.last_play_season, self.last_play_episode, "", &tbuf);
             var mbuf: [96]u8 = undefined;
             const m = mbuf[0..self.last_play_media_len];
             @memcpy(m, self.lastPlayMediaId());
-            self.openSourcePickerEx(m, t, "", self.last_play_season, self.last_play_episode, null, true, null);
+            self.openSourcePickerEx(m, t, "", self.last_play_season, self.last_play_episode, null, true, self.last_play_host);
             return;
         }
         if (self.playback.active) {
@@ -11370,12 +11414,12 @@ pub const AppState = struct {
             // playing title, never an unrelated browse card, and let Kotlin's reply supply the exact target.
             const raw_title = if (self.playback.title().len > 0) self.playback.title() else "Current playback";
             var tbuf: [160]u8 = undefined;
-            const t = formatPickerTitle(raw_title, null, null, &tbuf);
+            const t = formatPickerTitle(raw_title, null, null, "", &tbuf);
             const fallback_id = if (self.contextItem()) |item| item.id else "playing";
             var mbuf: [96]u8 = undefined;
             const mn = @min(fallback_id.len, mbuf.len);
             @memcpy(mbuf[0..mn], fallback_id[0..mn]);
-            self.openSourcePickerEx(mbuf[0..mn], t, "", null, null, null, true, null);
+            self.openSourcePickerEx(mbuf[0..mn], t, "", null, null, null, true, .{});
             return;
         }
         if (self.contextItem()) |item| self.openSourcePickerFor(item);
@@ -11398,18 +11442,18 @@ pub const AppState = struct {
             if (!item.resumesOnPlay()) prog = null;
         }
         var tbuf: [160]u8 = undefined;
-        const title = formatPickerTitle(item.title, season, episode, &tbuf);
+        const title = formatPickerTitle(item.title, season, episode, "", &tbuf);
         var sbuf: [64]u8 = undefined;
         const subtitle = if (season != null and episode != null)
-            pickerTag(&sbuf, season.?, episode.?)
+            pickerTag(&sbuf, season.?, episode.?, "")
         else
             "";
-        self.openSourcePickerEx(item.id, title, subtitle, season, episode, prog, false, if (item.up_next) |next| next.display_season else null);
+        self.openSourcePickerEx(item.id, title, subtitle, season, episode, prog, false, if (item.up_next) |next| next.host() else .{});
         self.source_picker.newly_ready_episode = item.newly_ready_episode;
     }
 
     pub fn openSourcePicker(self: *AppState, media_id: []const u8, title: []const u8, season: ?u16, episode: ?u16) void {
-        self.openSourcePickerEx(media_id, title, "", season, episode, null, false, null);
+        self.openSourcePickerEx(media_id, title, "", season, episode, null, false, .{});
     }
 
     fn openSourcePickerEx(
@@ -11421,7 +11465,7 @@ pub const AppState = struct {
         episode: ?u16,
         progress: ?types.WatchProgress,
         is_playback_switch: bool,
-        display_season: ?u16,
+        host: types.EpisodeHost,
     ) void {
         if (self.resume_prompt.open) self.closeResumePrompt();
         if (!self.source_picker.open) self.source_picker.return_zone = self.focus_zone;
@@ -11434,6 +11478,7 @@ pub const AppState = struct {
         self.source_picker.resolve_id = null;
         self.source_picker.season = season;
         self.source_picker.episode = episode;
+        self.source_picker.host = host;
         self.source_picker.progress = progress;
         self.source_picker.newly_ready_episode = false;
         self.source_picker.is_playback_switch = is_playback_switch;
@@ -11458,7 +11503,7 @@ pub const AppState = struct {
         std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| w.print(",\"season\":{d}", .{s}) catch return;
         if (episode) |e| w.print(",\"episode\":{d}", .{e}) catch return;
-        if (display_season) |host| w.print(",\"display_season\":{d}", .{host}) catch return;
+        writeHost(w, host) catch return;
         if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         w.print(",\"request_id\":{d}}}", .{req_id}) catch return;
         self.pushCommand(fbs.buffered());
@@ -12052,7 +12097,7 @@ pub const AppState = struct {
                         if (q.next_episode) |*nxt| {
                             var sid_buf: [64]u8 = undefined;
                             const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
-                            self.emitPlayNextEpisode(sid, nxt.season, nxt.episode, true, true, false, true, nxt.display_season);
+                            self.emitPlayNextEpisode(sid, nxt.season, nxt.episode, true, true, false, true, nxt.host());
                         }
                     }
                 }
@@ -12069,7 +12114,7 @@ pub const AppState = struct {
                 if (self.post_episode.has_next and self.post_episode.series_id_len > 0) {
                     var sid_buf: [64]u8 = undefined;
                     const sid = sid_buf[0..copyClipped(&sid_buf, self.post_episode.seriesId())];
-                    self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true, true, false, true, self.post_episode.next_display_season);
+                    self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true, true, false, true, self.post_episode.next_host);
                 }
             }
         }
@@ -12278,7 +12323,7 @@ pub const AppState = struct {
         self.resume_prompt.setMediaId(item.id);
         self.resume_prompt.setTitle(item.title);
         self.resume_prompt.season = prog.season;
-        self.resume_prompt.display_season = if (item.up_next) |next| next.display_season else null;
+        self.resume_prompt.host = if (item.up_next) |next| next.host() else .{};
         self.resume_prompt.episode = prog.episode;
         if (prog.season != null and prog.episode != null) {
             var sbuf: [64]u8 = undefined;
@@ -12298,7 +12343,7 @@ pub const AppState = struct {
         self.focus_zone = .resume_prompt;
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
-        self.emitPreparePlay(item.id, prog.season, prog.episode, if (item.up_next) |next| next.display_season else null);
+        self.emitPreparePlay(item.id, prog.season, prog.episode, self.resume_prompt.host);
     }
 
     fn openResumePromptForEpisode(self: *AppState, ep: *const types.EpisodeItem, prog: types.WatchProgress) void {
@@ -12312,7 +12357,7 @@ pub const AppState = struct {
         var sbuf: [256]u8 = undefined;
         self.resume_prompt.setSubtitle(episodeSubtitle(&sbuf, ep, false));
         self.resume_prompt.season = ep.season;
-        self.resume_prompt.display_season = ep.displaySeason(self.series.active_season);
+        self.resume_prompt.host = ep.host(self.series.active_season);
         self.resume_prompt.episode = ep.episode;
         self.resume_prompt.position_secs = prog.position_secs;
         self.resume_prompt.duration_secs = prog.duration_secs orelse if (ep.runtime_mins) |rm|
@@ -12327,7 +12372,7 @@ pub const AppState = struct {
         self.focus_zone = .resume_prompt;
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
-        self.emitPreparePlay(self.series.mediaId(), ep.season, ep.episode, self.resume_prompt.display_season);
+        self.emitPreparePlay(self.series.mediaId(), ep.season, ep.episode, self.resume_prompt.host);
     }
 
     fn openResumePromptForTrayEpisode(self: *AppState, q: *const types.PlaybackQueuePayload, ep: *const types.EpisodeItem, prog: types.WatchProgress) void {
@@ -12341,7 +12386,7 @@ pub const AppState = struct {
         var sbuf: [256]u8 = undefined;
         self.resume_prompt.setSubtitle(episodeSubtitle(&sbuf, ep, false));
         self.resume_prompt.season = ep.season;
-        self.resume_prompt.display_season = ep.displaySeason(q.loaded_season);
+        self.resume_prompt.host = ep.host(q.loaded_season);
         self.resume_prompt.episode = ep.episode;
         self.resume_prompt.position_secs = prog.position_secs;
         self.resume_prompt.duration_secs = prog.duration_secs orelse if (ep.runtime_mins) |rm|
@@ -12364,7 +12409,7 @@ pub const AppState = struct {
         self.focus_zone = .resume_prompt;
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
-        self.emitPreparePlay(q.series_id, ep.season, ep.episode, self.resume_prompt.display_season);
+        self.emitPreparePlay(q.series_id, ep.season, ep.episode, self.resume_prompt.host);
     }
 
     pub fn closeResumePrompt(self: *AppState) void {
@@ -12447,7 +12492,7 @@ pub const AppState = struct {
 
         switch (target) {
             .play_media => {
-                self.emitPlayMediaRaw(media_id, season, episode, start_fresh, resume_confirmed, if (stream_id.len > 0) stream_id else null, self.resume_prompt.display_season);
+                self.emitPlayMediaRaw(media_id, season, episode, start_fresh, resume_confirmed, if (stream_id.len > 0) stream_id else null, self.resume_prompt.host);
             },
             .play_stream => {
                 // Source Picker now uses its inline cue row; keep fallback safe if ever reached.
@@ -12464,7 +12509,7 @@ pub const AppState = struct {
             },
             .play_next_episode => {
                 if (season != null and episode != null) {
-                    self.emitPlayNextEpisode(media_id, season.?, episode.?, false, start_fresh, resume_confirmed, false, self.resume_prompt.display_season);
+                    self.emitPlayNextEpisode(media_id, season.?, episode.?, false, start_fresh, resume_confirmed, false, self.resume_prompt.host);
                 }
                 self.post_episode.active = false;
                 self.post_episode.countdown_active = false;
@@ -12495,7 +12540,12 @@ pub const AppState = struct {
         return false;
     }
 
-    fn emitPreparePlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16, display_season: ?u16) void {
+    fn writeHost(w: *std.Io.Writer, host: types.EpisodeHost) !void {
+        if (host.display_season) |season| try w.print(",\"display_season\":{d}", .{season});
+        if (host.work_id) |work| if (work > 0) try w.print(",\"work_id\":{d}", .{work});
+    }
+
+    fn emitPreparePlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16, host: types.EpisodeHost) void {
         if (media_id.len == 0) return;
         var buf: [512]u8 = undefined;
         var fbs: std.Io.Writer = .fixed(&buf);
@@ -12504,7 +12554,7 @@ pub const AppState = struct {
         std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| w.print(",\"season\":{d}", .{s}) catch return;
         if (episode) |e| w.print(",\"episode\":{d}", .{e}) catch return;
-        if (display_season) |host| w.print(",\"display_season\":{d}", .{host}) catch return;
+        writeHost(w, host) catch return;
         if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         w.writeAll("}") catch return;
         self.pushCommand(fbs.buffered());
@@ -12550,7 +12600,7 @@ pub const AppState = struct {
     fn emitPlayMedia(self: *AppState, item: *const types.MediaItem, from_beginning: bool, resume_confirmed: bool) void {
         if (item.up_next) |next| {
             const confirmed = resume_confirmed and item.resumesOnPlay();
-            self.emitPlayMediaRaw(item.id, next.season, next.episode, !confirmed, confirmed, null, next.display_season);
+            self.emitPlayMediaRaw(item.id, next.season, next.episode, !confirmed, confirmed, null, next.host());
             return;
         }
         var season: ?u16 = null;
@@ -12559,25 +12609,26 @@ pub const AppState = struct {
             season = p.season;
             episode = p.episode;
         }
-        self.emitPlayMediaRaw(item.id, season, episode, from_beginning, resume_confirmed, null, null);
+        self.emitPlayMediaRaw(item.id, season, episode, from_beginning, resume_confirmed, null, .{});
     }
 
     fn emitPlayEpisode(self: *AppState, ep: *const types.EpisodeItem, from_beginning: bool, resume_confirmed: bool) void {
-        self.emitPlayMediaRaw(self.series.mediaId(), ep.season, ep.episode, from_beginning, resume_confirmed, null, ep.displaySeason(self.series.active_season));
+        self.emitPlayMediaRaw(self.series.mediaId(), ep.season, ep.episode, from_beginning, resume_confirmed, null, ep.host(self.series.active_season));
     }
 
-    fn rememberPlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16) void {
+    fn rememberPlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16, host: types.EpisodeHost) void {
         if (media_id.len == 0) return;
         const n = @min(media_id.len, self.last_play_media_buf.len);
         std.mem.copyForwards(u8, self.last_play_media_buf[0..n], media_id[0..n]);
         self.last_play_media_len = n;
         self.last_play_season = season;
         self.last_play_episode = episode;
+        self.last_play_host = host;
     }
 
     /// Test hook: record a play started outside the browse grid (phone remote, episode row).
     pub fn rememberPlayForTest(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16) void {
-        self.rememberPlay(media_id, season, episode);
+        self.rememberPlay(media_id, season, episode, .{});
     }
 
     fn emitPlayMediaRaw(
@@ -12588,7 +12639,7 @@ pub const AppState = struct {
         from_beginning: bool,
         resume_confirmed: bool,
         stream_id: ?[]const u8,
-        display_season: ?u16,
+        host: types.EpisodeHost,
     ) void {
         // Starting playback may trigger an unsolicited "choose a source" picker if no stream auto-plays.
         self.source_picker.dismissed_pending = false;
@@ -12596,7 +12647,7 @@ pub const AppState = struct {
         self.series_mark_keep_focus = false;
         self.playback_stop_pending = false;
         self.playback_stop_pending_secs = 0.0;
-        self.rememberPlay(media_id, season, episode);
+        self.rememberPlay(media_id, season, episode, host);
         var buf: [768]u8 = undefined;
         var fbs: std.Io.Writer = .fixed(&buf);
         const w = &fbs;
@@ -12604,7 +12655,7 @@ pub const AppState = struct {
         std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
         if (season) |s| w.print(",\"season\":{d}", .{s}) catch return;
         if (episode) |e| w.print(",\"episode\":{d}", .{e}) catch return;
-        if (display_season) |host| w.print(",\"display_season\":{d}", .{host}) catch return;
+        writeHost(w, host) catch return;
         if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         if (stream_id) |sid| {
             w.writeAll(",\"stream_id\":") catch return;
@@ -12629,12 +12680,12 @@ pub const AppState = struct {
         start_from_beginning: bool,
         resume_confirmed: bool,
         binge: bool,
-        display_season: ?u16,
+        host: types.EpisodeHost,
     ) void {
         self.source_picker.dismissed_pending = false;
         self.playback_stop_pending = false;
         self.playback_stop_pending_secs = 0.0;
-        self.rememberPlay(media_id, season, episode);
+        self.rememberPlay(media_id, season, episode, host);
         var buf: [512]u8 = undefined;
         var fbs: std.Io.Writer = .fixed(&buf);
         const w = &fbs;
@@ -12645,7 +12696,7 @@ pub const AppState = struct {
             episode,
             if (mark_current_watched) "true" else "false",
         }) catch return;
-        if (display_season) |host| w.print(",\"display_season\":{d}", .{host}) catch return;
+        writeHost(w, host) catch return;
         if (!start_from_beginning) w.writeAll(",\"start_from_beginning\":false") catch return;
         if (resume_confirmed) w.writeAll(",\"resume_confirmed\":true") catch return;
         if (binge) {
@@ -12719,7 +12770,7 @@ pub const AppState = struct {
         w.writeAll("}") catch return;
         self.playback_stop_pending = false;
         self.playback_stop_pending_secs = 0.0;
-        self.rememberPlay(media_id, season, episode);
+        self.rememberPlay(media_id, season, episode, self.source_picker.host);
         self.pushCommand(fbs.buffered());
     }
 

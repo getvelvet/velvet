@@ -209,6 +209,7 @@ class ShellSeamTest {
         json("""{"removal_id":"$removalId","media_id":"series:7","restored_rows":5,"latest_progress":null}""")
     }
     @Volatile private var feedReply: ((String) -> MockResponse?)? = null
+    @Volatile private var worksReply: ((String) -> MockResponse)? = null
     @Volatile private var facetsReply: (String?) -> MockResponse = { json("""{"section":"$it"}""") }
     @Volatile private var folderReply: () -> MockResponse = { json(FOLDER) }
     @Volatile private var filmReply: () -> MockResponse = { json("{}") }
@@ -295,7 +296,7 @@ class ShellSeamTest {
     fun boot() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                val path = request.path.orEmpty().removeSuffix("?inline_specials=1")
+                val path = request.path.orEmpty().removeSuffix("&split_specials=1").removeSuffix("?inline_specials=1")
                 household?.respond(request)?.let { return it }
                 if (path.startsWith("/api/v1/profiles?")) return MockResponse().setResponseCode(404)
                 if (path == "/ws/remote") {
@@ -357,6 +358,7 @@ class ShellSeamTest {
                     path == "/api/v1/series/7/season/3" -> json(
                         """{"media_id":"series:7","tmdb_id":7,"season":3,"episodes":[{"season":3,"episode":1}]}""",
                     )
+                    path.startsWith("/api/v1/works/") && worksReply != null -> worksReply!!(path)
                     path == "/api/v1/works/71" -> json(
                         """{"work_id":71,"item":{"id":"work:71","kind":"anime","title":"Show"},
                             "spine":[{"work_id":71},{"work_id":72},{"work_id":73}],
@@ -5669,6 +5671,83 @@ class ShellSeamTest {
         assertEquals(2, engine.playbackQueues.last().getInt("loaded_season"))
         val route = if (work) "/works/72/units" else "/series/7/season/2"
         assertEquals(1, requests.count { route in it.first })
+    }
+
+    /** Works 7 and 9 of one franchise each have an S00E01, and work 7 has an S01E01 too. */
+    private fun openSpecials() {
+        worksReply = { path ->
+            when (path) {
+                "/api/v1/works/7" -> json(
+                    """{"work_id":7,"active_work_id":7,"item":{"id":"al:1","kind":"anime","title":"Ippo"},
+                        "spine":[{"work_id":7,"media_id":"al:1","entity_kind":"cour"},{"work_id":9,"media_id":"al:5","entity_kind":"cour"}],
+                        "units":[{"work_id":7,"unit":1,"title":"One"}],"total_units":1,"specials_count":3}""",
+                )
+                "/api/v1/works/7/units?scope=specials&from=1&limit=100" -> json(
+                    """{"total":3,"units":[{"work_id":7,"unit":1,"unit_kind":"special","title":"Trailer"},
+                        {"work_id":7,"unit":10001,"unit_kind":"special","title":"Other show"},
+                        {"work_id":9,"unit":1,"unit_kind":"special","title":"Champion Road"}]}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        command("""{"cmd":"load_work","media_id":"al:1","work_id":7}""")
+        await("franchise") { engine.series.isNotEmpty() }
+        command("""{"cmd":"load_work_season","media_id":"al:1","season":0}""")
+        await("specials") { engine.series.any { JSONObject(it).optInt("season", -1) == 0 } }
+    }
+
+    private fun specialsReads() = requests.count { "scope=specials" in it.first }
+
+    @Test
+    fun animeSpecialsPlayAndAreMarkedAsTheirOwnWork() {
+        openSpecials()
+        resolveReply = { json("""{"candidates":[{"id":"one","provider":"test"}]}""") }
+        for ((work, media, unit) in listOf(Triple(7, "al:1", 10001), Triple(7, "al:1", 1), Triple(9, "al:5", 1))) {
+            val picked = """"media_id":"al:1","season":0,"episode":$unit,"display_season":0,"work_id":$work"""
+            val resolves = resolveBodies().size
+            command("""{"cmd":"play_media",$picked,"season_is_spine":true}""")
+            await("resolve of $work/$unit") { resolveBodies().size > resolves }
+            val resolve = resolveBodies().last()
+            assertEquals(media, resolve.getString("media_id"))
+            assertEquals(listOf(work, 0, unit, unit), listOf("work_id", "season", "episode", "unit").map(resolve::getInt))
+
+            val marks = requests.count { it.first == "POST /api/v1/watched" }
+            command("""{"cmd":"mark_watched","kind":"anime","title":"Ippo","scope":"episode","watched":true,$picked}""")
+            await("mark of $work/$unit") { requests.count { it.first == "POST /api/v1/watched" } > marks }
+            val mark = JSONObject(requests.last { it.first == "POST /api/v1/watched" }.second)
+            assertEquals(media, mark.getString("media_id"))
+            assertEquals(listOf(work, 0, unit), listOf("work_id", "season", "episode").map(mark::getInt))
+        }
+    }
+
+    @Test
+    fun onlySpecialsReloadTheSpecialsList() {
+        openSpecials()
+        settle()
+        val reads = specialsReads()
+        fun watched(rest: String) = remoteWire(
+            """{"type":"watched_changed","media_id":"al:1","work_id":7,"kind":"anime","watched":true,$rest}""",
+        )
+        watched(""""scope":"season","season":1""")
+        watched(""""scope":"episode","season":1,"episode":1""")
+        settle()
+        assertEquals(reads, specialsReads())
+        watched(""""scope":"episode","season":0,"episode":1""")
+        await("specials again") { specialsReads() == reads + 1 }
+
+        // No special is placed among the episodes, so a special changes nothing there.
+        worksReply = worksReply!!.let { old ->
+            { path -> if (path.startsWith("/api/v1/works/7/units?inline")) json("""{"total":1,"units":[{"work_id":7,"unit":1}]}""") else old(path) }
+        }
+        command("""{"cmd":"load_work_season","media_id":"al:1","season":1}""")
+        await("episodes") { JSONObject(engine.series.last()).optInt("season", -1) == 1 }
+        settle()
+        val before = requests.count { it.first.startsWith("GET /api/v1/works/") }
+        watched(""""scope":"episode","season":0,"episode":1""")
+        settle()
+        assertEquals(before, requests.count { it.first.startsWith("GET /api/v1/works/") })
+        watched(""""scope":"episode","season":1,"episode":1""")
+        await("episodes again") { requests.count { it.first.startsWith("GET /api/v1/works/") } > before }
     }
 
     @Test

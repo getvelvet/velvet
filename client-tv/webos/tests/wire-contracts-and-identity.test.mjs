@@ -416,7 +416,7 @@ test("D4-05 / V3-01 / V4-01: BrainClient REST calls match Brain routes and serde
 
     // 6. getWorkRaw without work_id uses /api/v1/works/by-media/{media_id}, and getWorkSeasonRaw pages the units endpoint
     const workRaw = await client.getWorkRaw({ mediaId: "al:154587" });
-    assert.equal(calls.at(-1).url, "http://192.168.1.50:7420/api/v1/works/by-media/al%3A154587?inline_specials=1");
+    assert.equal(calls.at(-1).url, "http://192.168.1.50:7420/api/v1/works/by-media/al%3A154587?inline_specials=1&split_specials=1");
     const workObj = JSON.parse(workRaw);
     assert.equal(workObj.work_native, true);
     assert.equal(workObj.item.id, "al:154587");
@@ -428,9 +428,9 @@ test("D4-05 / V3-01 / V4-01: BrainClient REST calls match Brain routes and serde
     await client.getSeasonRaw(77, 2);
     assert.ok(calls.at(-1).url.endsWith("/series/77/season/2?inline_specials=1&owned_only=1"));
     await client.getWorkRaw(42);
-    assert.ok(calls.at(-1).url.endsWith("/works/42?inline_specials=1&owned_only=1"));
+    assert.ok(calls.at(-1).url.endsWith("/works/42?inline_specials=1&split_specials=1&owned_only=1"));
     const seasonRaw = await client.getWorkSeasonRaw(43, 2, "al:154587", "Season 2");
-    assert.equal(calls.at(-1).url, "http://192.168.1.50:7420/api/v1/works/43/units?inline_specials=1&owned_only=1&from=1&limit=100");
+    assert.equal(calls.at(-1).url, "http://192.168.1.50:7420/api/v1/works/43/units?inline_specials=1&split_specials=1&owned_only=1&from=1&limit=100");
     const seasonObj = JSON.parse(seasonRaw);
     assert.equal(seasonObj.media_id, "al:154587");
     assert.equal(seasonObj.tmdb_id, 0);

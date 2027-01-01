@@ -51,13 +51,13 @@ class ShellV2Test {
                     return identity.challenge(request.body.readUtf8(), requireAuth = false)
                 }
                 requests += "${request.method} $path" to request.body.readUtf8()
-                if (path == "/api/v1/works/by-media/anime:tt0944947?inline_specials=1") return MockResponse().setResponseCode(404)
+                if (path == "/api/v1/works/by-media/anime:tt0944947?inline_specials=1&split_specials=1") return MockResponse().setResponseCode(404)
                 val body = when (path) {
-                    "/api/v1/works/by-media/anime:105248?inline_specials=1&owned_only=1",
-                    "/api/v1/works/by-media/anime:tt0944947?inline_specials=1&owned_only=1",
-                    "/api/v1/works/42?inline_specials=1&owned_only=1" ->
+                    "/api/v1/works/by-media/anime:105248?inline_specials=1&split_specials=1&owned_only=1",
+                    "/api/v1/works/by-media/anime:tt0944947?inline_specials=1&split_specials=1&owned_only=1",
+                    "/api/v1/works/42?inline_specials=1&split_specials=1&owned_only=1" ->
                         """{"work_id":42,"total_units":1,"units":[],"item":{"id":"al:42","kind":"anime","title":"Show"}}"""
-                    "/api/v1/works/42/units?inline_specials=1&owned_only=1&from=1&limit=100" ->
+                    "/api/v1/works/42/units?inline_specials=1&split_specials=1&owned_only=1&from=1&limit=100" ->
                         """{"units":[{"unit":1}],"total":1}"""
                     "/api/v1/discovery" -> discoveryBody.also {
                         discoveryHold?.also { discoveryHold = null }?.await(5, TimeUnit.SECONDS)
@@ -345,7 +345,7 @@ class ShellV2Test {
         // An anime card tries the franchise spine first.
         requests.clear()
         activity.onEngineCommand("""{"cmd":"load_work","media_id":"anime:tt0944947","imdb_id":"tt0944947"}""")
-        await("the fallback") { saw("GET /api/v1/works/by-media/anime:tt0944947?inline_specials=1") && engine.series.size >= 4 }
+        await("the fallback") { saw("GET /api/v1/works/by-media/anime:tt0944947?inline_specials=1&split_specials=1") && engine.series.size >= 4 }
         controller.pause().stop().destroy()
     }
 
@@ -366,8 +366,8 @@ class ShellV2Test {
         await("filtered episodes") {
             saw("GET /api/v1/series/105248?inline_specials=1&owned_only=1") &&
                 saw("GET /api/v1/series/105248/season/2?inline_specials=1&owned_only=1") &&
-                saw("GET /api/v1/works/42?inline_specials=1&owned_only=1") &&
-                saw("GET /api/v1/works/42/units?inline_specials=1&owned_only=1&from=1&limit=100")
+                saw("GET /api/v1/works/42?inline_specials=1&split_specials=1&owned_only=1") &&
+                saw("GET /api/v1/works/42/units?inline_specials=1&split_specials=1&owned_only=1&from=1&limit=100")
         }
         controller.pause().stop().destroy()
     }
@@ -389,7 +389,7 @@ class ShellV2Test {
             activity.onEngineCommand(command)
             // Change the filter before the main looper can deliver the first answer.
             activity.onEngineCommand("""{"cmd":"set_playback_settings","owned_only":true}""")
-            val lookup = "GET /api/v1/works/by-media/anime:$id?inline_specials=1"
+            val lookup = "GET /api/v1/works/by-media/anime:$id?inline_specials=1&split_specials=1"
             await("filtered anime lookup") {
                 saw(lookup) && saw("$lookup&owned_only=1") && engine.series.isNotEmpty()
             }

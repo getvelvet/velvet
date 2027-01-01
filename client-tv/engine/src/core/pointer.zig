@@ -302,7 +302,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
                 s.series_ep_focus = switch (index) {
                     65533 => if (s.canMonitorSeries()) .radar else return false,
                     65534 => .save_title,
-                    65535 => if (s.seasonHasAired()) .mark_season else return false,
+                    65535 => if (s.canMarkSeason()) .mark_season else return false,
                     else => return false,
                 };
                 s.focus_zone = .series_episodes;

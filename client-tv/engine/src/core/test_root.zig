@@ -10,4 +10,5 @@ comptime {
     _ = @import("clips.zig");
     _ = @import("collection_tests.zig");
     _ = @import("shelf_tests.zig");
+    _ = @import("anime_specials_tests.zig");
 }
