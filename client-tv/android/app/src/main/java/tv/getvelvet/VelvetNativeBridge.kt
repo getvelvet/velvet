@@ -321,6 +321,9 @@ object VelvetNativeBridge {
     external fun nativeSetBrainUpdateJson(json: String)
     external fun nativeSetServiceStatusJson(json: String)
 
+    /** `GET /api/v1/library/facets` body verbatim; [EnginePayloads.REQUEST_FAILED] ends the wait for it. */
+    external fun nativeSetLibraryFacetsJson(json: String)
+
     /** Live playback audio & subtitle tracks + OSD pill labels for the Projectionist Rail. */
     external fun nativeSetPlaybackTracksJson(json: String)
 

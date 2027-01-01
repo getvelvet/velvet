@@ -267,6 +267,12 @@ pub const VelvetEngine = struct {
         };
     }
 
+    pub fn setLibraryFacetsJson(self: *VelvetEngine, json: []const u8) void {
+        self.mutableState().setLibraryFacetsJson(json) catch |err| {
+            std.log.warn("Velvet setLibraryFacetsJson failed: {}", .{err});
+        };
+    }
+
     pub fn setSeriesJson(self: *VelvetEngine, json: []const u8) void {
         self.mutableState().setSeriesJson(json) catch |err| {
             std.log.warn("Velvet setSeriesJson failed: {}", .{err});

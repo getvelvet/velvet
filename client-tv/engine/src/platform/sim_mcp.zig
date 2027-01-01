@@ -364,7 +364,7 @@ fn normalizeProbes(allocator: std.mem.Allocator, line: []const u8) ![]u8 {
 }
 
 fn modalOpen(app: *const core.AppState) bool {
-    return app.household.open() or app.pairing.open or app.source_picker.open or app.resume_prompt.open or app.drawerOpen() or app.episode_tray.open or app.playback_rail.open or app.post_episode.active;
+    return app.household.open() or app.libraryFiltersOpen() or app.pairing.open or app.source_picker.open or app.resume_prompt.open or app.drawerOpen() or app.episode_tray.open or app.playback_rail.open or app.post_episode.active;
 }
 
 fn commandIsSensitive(app: *const core.AppState, cmd: []const u8) bool {

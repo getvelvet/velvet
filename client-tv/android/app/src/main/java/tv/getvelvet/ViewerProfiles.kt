@@ -55,7 +55,7 @@ internal class ViewerScope(
         private val PERSONAL_ROUTES = setOf(
             "home", "discovery", "anime/discovery", "search", "recall", "playback/prefs", "saved",
             "watched", "progress", "radar", "profiles/select", "streams/resolve", "streams/play",
-            "playback/outcome", "system/status",
+            "playback/outcome", "system/status", "library/facets",
         )
         private val PERSONAL_PREFIXES = listOf(
             "feed/", "media/", "connections/", "series/", "works/", "history/", "pins/",

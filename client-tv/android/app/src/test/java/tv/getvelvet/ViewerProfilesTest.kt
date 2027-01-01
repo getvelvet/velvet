@@ -117,7 +117,7 @@ class ViewerProfilesTest {
             "home", "discovery", "anime/discovery", "playback/prefs", "progress", "radar", "saved",
             "watched", "history/remove", "search?q=test", "media/movie:1", "feed/saved_movies",
             "works/1/units?offset=40", "series/2/season/1", "streams/play", "streams/resolve",
-            "playback/outcome", "profiles/select",
+            "playback/outcome", "profiles/select", "library/facets?section=all",
         )) {
             val request = request("$api/$route")
             assertEquals(route, "profile:a", request.header("X-Velvet-Profile"))

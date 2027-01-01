@@ -5,6 +5,7 @@ const motion = @import("motion.zig");
 const clock = @import("clock.zig");
 const json_parse = @import("json_parse.zig");
 const personal = @import("household.zig");
+const library_filter = @import("library_filter.zig");
 
 pub const MAX_CARD_ANIM: usize = 64;
 pub const MAX_EPISODE_ANIM: usize = 64;
@@ -1146,6 +1147,10 @@ pub const AppState = struct {
     library_sort: types.LibrarySort = .recent,
     /// True when focus in `.top_tabs` is parked on the right-aligned Library sort pill.
     library_sort_focused: bool = false,
+    /// The same for the Filter pill next to it. At most one of the two is set.
+    library_filter_focused: bool = false,
+    /// Quick Library filters, their facets and their menu. Gone when the viewer changes or leaves Library.
+    library_filter: library_filter.LibraryFilter = .{},
     /// True once initial library-only auto-landing has run for the current viewer session.
     library_landing_applied: bool = false,
     /// True once the viewer has explicitly navigated sections/tabs (prevents late auto-landing from stealing focus).
@@ -1382,6 +1387,7 @@ pub const AppState = struct {
 
     pub fn deinit(self: *AppState) void {
         self.clearLibraryContinueRail();
+        self.library_filter.reset(self.allocator);
         self.household.deinit(self.allocator);
         if (self.home) |*h| h.deinit(self.allocator);
         self.home = null;
@@ -2085,6 +2091,7 @@ pub const AppState = struct {
                     self.closeHousehold();
                     if (self.pairing.open) self.closePairingModal();
                     if (self.resume_prompt.open) self.closeResumePrompt();
+                    self.resetLibraryFilters();
                     self.section = .search;
                     self.drawer.set(false, self.reduced_motion);
                     self.focus_zone = .search_keyboard;
@@ -2235,7 +2242,7 @@ pub const AppState = struct {
         if (self.library_only and self.section == .library and !self.user_navigated and
             self.screen_mode == .browse and !self.drawer.open and
             !self.playback.active and !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open and
-            self.focus_zone == .top_tabs and !self.library_sort_focused and self.gridCount() > 0)
+            self.focus_zone == .top_tabs and !self.libraryControlFocused() and self.gridCount() > 0)
         {
             self.focus_zone = .content_grid;
         }
@@ -2375,12 +2382,15 @@ pub const AppState = struct {
         if (was_library_enabled and !self.library_enabled and self.section == .library) {
             self.section = .movies;
             self.library_tab_idx = 0;
-            self.library_sort_focused = false;
+            self.resetLibraryFilters();
             self.focused_item_idx = 0;
             if (self.tab != .continue_watching and self.tab != .newly_ready) self.requestFeed(1, false);
         } else if (self.section == .library) {
             self.reanchorLibraryTab(prev_lib_tab);
-            if (!self.hasLibrarySortControl()) self.library_sort_focused = false;
+            if (!self.hasLibrarySortControl()) {
+                self.blurLibraryControls();
+                self.closeLibraryFilters();
+            }
             const tab_changed = self.activeLibraryTabKind() != prev_lib_tab;
             if (tab_changed) self.focused_item_idx = 0;
             if (self.activeLibraryTabKind() != .continue_watching and (tab_changed or had_discovery)) {
@@ -2391,6 +2401,8 @@ pub const AppState = struct {
                     self.feed_has_more = false;
                     self.browse_feed_stale = true;
                 }
+                // What the viewer may see can have changed, and with it what there is to filter by.
+                self.requestLibraryFacets();
             }
         }
         if (was_library_enabled != self.library_enabled and self.drawer.open) {
@@ -3027,7 +3039,7 @@ pub const AppState = struct {
         self.library_has_anime = false;
         self.library_tab_idx = 0;
         // `library_sort` is this TV's preference (like `poster_size`), so it survives a viewer switch.
-        self.library_sort_focused = false;
+        self.resetLibraryFilters();
         self.library_landing_applied = false;
         self.user_navigated = false;
         if (self.section == .library) self.section = .movies;
@@ -3221,8 +3233,10 @@ pub const AppState = struct {
         if (self.household.guest() and payload.action != .profiles) return;
 
         const detail_matches = if (self.detail_item) |*d| mediaIdsMatch(d.id, payload.media_id) else false;
+        if (payload.ok and payload.action.changesWatchState()) self.reloadWatchFilteredLibrary();
 
         switch (payload.action) {
+            .watch_changed => {},
             .profiles => return self.applyProfiles(&payload.household, payload.ok),
             .radar => return self.applyRadar(&payload.household, payload.ok, payload.media_id, payload.season),
             .remove => {
@@ -3452,6 +3466,8 @@ pub const AppState = struct {
             .connection_wall => z == .wall_grid or (z == .wall_siblings and self.wallStripNavigable()),
             .browse => if (self.drawer.open)
                 z == .drawer
+            else if (self.libraryFiltersOpen())
+                z == .library_filter
             else switch (self.section) {
                 .search => switch (z) {
                     .search_keyboard, .search_filters => true,
@@ -3481,6 +3497,8 @@ pub const AppState = struct {
             .connection_wall => .wall_grid,
             .browse => if (self.drawer.open)
                 .drawer
+            else if (self.libraryFiltersOpen())
+                .library_filter
             else if (self.section.isBrowsable() and self.tabHasCategoryStrip(self.tab))
                 .category_strip
             else
@@ -4410,6 +4428,7 @@ pub const AppState = struct {
             self.post_episode.countdown_emitted = false;
             self.post_episode.tween.snap(false);
             if (self.pairing.open) self.closePairingModal();
+            self.closeLibraryFilters();
             if (!was_active) {
                 self.playback.clearSkip();
                 self.resetSkipSegmentState(true);
@@ -4465,6 +4484,7 @@ pub const AppState = struct {
                 if (self.isHistoryTab()) {
                     self.requestFeed(1, false);
                 }
+                self.reloadWatchFilteredLibrary();
             }
         }
         self.syncCaptionSafeRect();
@@ -4568,6 +4588,7 @@ pub const AppState = struct {
         if (self.isHistoryTab()) {
             self.requestFeed(1, false);
         }
+        self.reloadWatchFilteredLibrary();
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
     }
@@ -4684,14 +4705,14 @@ pub const AppState = struct {
         if (self.section != .movies or self.tab != .continue_watching) return;
         self.library_landing_applied = true;
         self.section = .library;
-        self.library_sort_focused = false;
+        self.blurLibraryControls();
         self.focused_item_idx = 0;
         self.library_tab_idx = self.defaultLibraryTabIndex();
         if (self.activeLibraryTabKind() == .continue_watching) {
             self.focus_zone = if (self.gridCount() > 0) .content_grid else .top_tabs;
         } else {
             self.focus_zone = .top_tabs;
-            self.requestFeed(1, false);
+            self.loadLibraryTab();
         }
         self.clampSelection();
         self.syncFocusTargets(false);
@@ -4834,7 +4855,152 @@ pub const AppState = struct {
         self.snapGridScroll();
     }
 
+    // ---- Quick Library filters
+
+    /// What `library:*` feeds and facets call the open tab. Null outside Library and on Continue Watching.
+    pub fn libraryScope(self: *const AppState) ?library_filter.Scope {
+        if (self.section != .library) return null;
+        return switch (self.activeLibraryTabKind()) {
+            .continue_watching => null,
+            .all => .all,
+            .movies => .movies,
+            .tv => .tv,
+            .anime => .anime,
+        };
+    }
+
+    fn loadLibraryTab(self: *AppState) void {
+        if (self.libraryScope() == null) return;
+        self.requestFeed(1, false);
+        self.requestLibraryFacets();
+    }
+
+    fn requestLibraryFacets(self: *AppState) void {
+        const scope = self.libraryScope() orelse return;
+        const f = &self.library_filter;
+        // Another tab's lists say nothing about this one.
+        if (f.facets.scope != scope) f.facets.deinit(self.allocator);
+        f.pending = scope;
+        f.pending_secs = 0;
+        var buf: [64]u8 = undefined;
+        self.pushCommand(std.fmt.bufPrint(&buf, "{{\"cmd\":\"fetch_library_facets\",\"section\":\"{s}\"}}", .{@tagName(scope)}) catch return);
+    }
+
+    /// `GET /api/v1/library/facets`. An answer for a tab the viewer has left is dropped.
+    pub fn setLibraryFacetsJson(self: *AppState, json_bytes: []const u8) !void {
+        var facets = library_filter.parseFacets(self.allocator, json_bytes) catch |err| {
+            self.onLibraryFacetsFailed();
+            return err;
+        };
+        if (facets.scope != self.libraryScope()) return facets.deinit(self.allocator);
+        if (self.library_filter.install(self.allocator, facets)) self.reloadFilteredLibrary();
+    }
+
+    /// No answer is no reason to drop a filter: it stays on the pill, where it can be cleared.
+    pub fn onLibraryFacetsFailed(self: *AppState) void {
+        self.library_filter.pending = null;
+        self.library_filter.pending_secs = 0;
+    }
+
+    /// The filters changed. The feed keeps its key, so the old titles go at once and never
+    /// stand under a filter they do not match.
+    fn reloadFilteredLibrary(self: *AppState) void {
+        self.clearFeed();
+        self.feed_has_more = false;
+        self.focused_item_idx = 0;
+        if (self.screen_mode != .browse) {
+            self.browse_feed_stale = true;
+            return;
+        }
+        self.requestFeed(1, false);
+        self.ensureValidBrowseFocus();
+        self.syncFocusTargets(false);
+        self.snapGridScroll();
+    }
+
+    /// Watching something moves titles between watch states, and with them every page of the shelf.
+    fn reloadWatchFilteredLibrary(self: *AppState) void {
+        if (self.library_filter.watch == .all or self.libraryScope() == null) return;
+        if (self.screen_mode == .browse and !self.playback.active) {
+            self.browse_feed_stale = false;
+            self.requestFeed(1, false);
+        } else {
+            self.browse_feed_stale = true;
+        }
+    }
+
+    pub fn clearLibraryFilters(self: *AppState) void {
+        if (!self.library_filter.active()) return;
+        self.library_filter.clear();
+        self.reloadFilteredLibrary();
+    }
+
+    fn resetLibraryFilters(self: *AppState) void {
+        self.library_filter.reset(self.allocator);
+        self.blurLibraryControls();
+        if (self.focus_zone == .library_filter) self.focus_zone = .top_tabs;
+    }
+
+    pub fn libraryControlFocused(self: *const AppState) bool {
+        return self.library_sort_focused or self.library_filter_focused;
+    }
+
+    pub fn blurLibraryControls(self: *AppState) void {
+        self.library_sort_focused = false;
+        self.library_filter_focused = false;
+    }
+
+    pub fn focusLibraryFilterPill(self: *AppState) void {
+        self.library_sort_focused = false;
+        self.library_filter_focused = true;
+    }
+
+    pub fn openLibraryFilters(self: *AppState) void {
+        const scope = self.libraryScope() orelse return;
+        const f = &self.library_filter;
+        self.stopTrailerIfActive();
+        // The lists never came: ask again rather than offer only the watch state.
+        if (f.facets.scope != scope and f.pending == null) self.requestLibraryFacets();
+        f.openMenu();
+        self.focusLibraryFilterPill();
+        self.focus_zone = .library_filter;
+        self.syncFocusTargets(false);
+    }
+
+    /// Back onto the pill the menu came from.
+    fn closeLibraryFilters(self: *AppState) void {
+        if (!self.library_filter.open) return;
+        self.library_filter.open = false;
+        if (self.focus_zone == .library_filter) self.focus_zone = .top_tabs;
+        self.syncFocusTargets(false);
+    }
+
+    /// Playback and the screens over Browse come first; the menu waits underneath them.
+    pub fn libraryFiltersOpen(self: *const AppState) bool {
+        return self.library_filter.open and self.screen_mode == .browse and !self.playback.active;
+    }
+
+    fn handleLibraryFilterDpad(self: *AppState, action: types.DpadAction) void {
+        const f = &self.library_filter;
+        switch (action) {
+            .up => f.moveRow(false),
+            .down => f.moveRow(true),
+            .left => f.moveOption(false),
+            .right => f.moveOption(true),
+            .select => if (f.choose()) self.reloadFilteredLibrary(),
+            .back => self.closeLibraryFilters(),
+            else => {},
+        }
+    }
+
+    /// The open tab answered, and nothing in it matches the filters.
+    pub fn libraryFilteredEmpty(self: *const AppState) bool {
+        return self.libraryScope() != null and self.library_filter.active() and
+            !self.feed_failed and !self.browseWaiting() and self.gridCount() == 0;
+    }
+
     pub fn libraryEmptyHeadline(self: *const AppState) []const u8 {
+        if (self.libraryFilteredEmpty()) return "No titles match these filters";
         return switch (self.activeLibraryTabKind()) {
             .continue_watching => "Nothing in progress yet",
             .all => "Your library is empty",
@@ -4845,6 +5011,13 @@ pub const AppState = struct {
     }
 
     pub fn libraryEmptySub(self: *const AppState) []const u8 {
+        // OK does what the focused control says, so only a tab can promise to clear the filters.
+        if (self.libraryFilteredEmpty()) return if (self.library_filter_focused)
+            "Press OK to adjust filters."
+        else if (self.library_sort_focused)
+            "Open Filter to adjust or clear them."
+        else
+            "Press OK to clear filters.";
         return switch (self.activeLibraryTabKind()) {
             .continue_watching => "Start something from All, Movies or TV Shows.",
             else => "Scan a local folder or sync a media server from Velvet setup to see titles here.",
@@ -4923,11 +5096,9 @@ pub const AppState = struct {
             if (idx >= count or idx == self.library_tab_idx) return;
             self.stopTrailerIfActive();
             self.library_tab_idx = idx;
-            self.library_sort_focused = false;
+            self.blurLibraryControls();
             self.focused_item_idx = 0;
-            if (self.activeLibraryTabKind() != .continue_watching) {
-                self.requestFeed(1, false);
-            }
+            self.loadLibraryTab();
             self.syncFocusTargets(false);
             self.snapGridScroll();
             return;
@@ -4996,8 +5167,10 @@ pub const AppState = struct {
 
     /// True while the current browse surface is still waiting on its feed (as opposed to settled empty or failed).
     pub fn browseWaiting(self: *const AppState) bool {
-        const lib_feed = self.section == .library and self.activeLibraryTabKind() != .continue_watching;
-        return self.feedPendingForCurrent() or
+        const lib_feed = self.libraryScope() != null;
+        // Nothing matched yet, but a pick this tab does not have may still go.
+        const pruning = lib_feed and self.library_filter.pending != null and self.library_filter.hasPicks() and !self.feed_failed;
+        return self.feedPendingForCurrent() or pruning or
             ((self.section == .saved or lib_feed or self.tabHasCategoryStrip(self.tab) or self.tab == .history) and self.activeRail() == null and !self.feed_failed);
     }
 
@@ -5071,13 +5244,7 @@ pub const AppState = struct {
             return buf[0..n];
         }
         if (self.section == .library) {
-            const scope: []const u8 = switch (self.activeLibraryTabKind()) {
-                .continue_watching => return "",
-                .all => "all",
-                .movies => "movies",
-                .tv => "tv",
-                .anime => "anime",
-            };
+            const scope = @tagName(self.libraryScope() orelse return "");
             return if (self.library_sort == .az)
                 (std.fmt.bufPrint(buf, "library:{s}:az", .{scope}) catch "")
             else
@@ -5449,6 +5616,10 @@ pub const AppState = struct {
         library_tab_idx: usize,
         library_sort: types.LibrarySort,
         library_sort_focused: bool,
+        library_filter_focused: bool,
+        library_filter_open: bool,
+        library_filter_row: library_filter.Row,
+        library_filter_idx: usize,
         household_index: usize,
         focus_zone: types.FocusZone,
         drawer_open: bool,
@@ -5495,6 +5666,10 @@ pub const AppState = struct {
             .library_tab_idx = self.library_tab_idx,
             .library_sort = self.library_sort,
             .library_sort_focused = self.library_sort_focused,
+            .library_filter_focused = self.library_filter_focused,
+            .library_filter_open = self.library_filter.open,
+            .library_filter_row = self.library_filter.row,
+            .library_filter_idx = self.library_filter.focusedIdx(),
             .household_index = self.household.index,
             .focus_zone = self.focus_zone,
             .drawer_open = self.drawer.open,
@@ -5665,6 +5840,7 @@ pub const AppState = struct {
             self.handleDrawerDpad(action);
             return;
         }
+        if (self.libraryFiltersOpen()) return self.handleLibraryFilterDpad(action);
         if (!self.isValidScreenZone(self.focus_zone)) {
             self.restoreScreenFocus(self.focus_zone);
         }
@@ -5696,6 +5872,7 @@ pub const AppState = struct {
             .playback_tray_seasons, .playback_tray_episodes => self.handleEpisodeTrayDpad(action),
             .post_episode_actions => self.handlePostEpisodeDpad(action),
             .household => self.handleHouseholdDpad(action),
+            .library_filter => self.handleLibraryFilterDpad(action),
         }
     }
 
@@ -5731,13 +5908,13 @@ pub const AppState = struct {
         self.series.clear(self.allocator);
         self.screen_mode = .browse;
         self.drawer.set(false, self.reduced_motion);
-        self.library_sort_focused = false;
+        self.resetLibraryFilters();
         self.focused_item_idx = 0;
         self.tab = .continue_watching;
         if (self.library_only) {
             self.section = .library;
             self.library_tab_idx = self.defaultLibraryTabIndex();
-            if (self.activeLibraryTabKind() != .continue_watching) self.requestFeed(1, false);
+            self.loadLibraryTab();
         } else {
             self.section = .movies;
         }
@@ -6097,7 +6274,7 @@ pub const AppState = struct {
         self.stopTrailerIfActive();
         self.browse_feed_stale = false;
         self.section = next;
-        self.library_sort_focused = false;
+        self.resetLibraryFilters();
         if (next == .settings) self.pushCommand("{\"cmd\":\"fetch_service_status\"}");
         if (self.tab == .newly_ready and self.readyRail() == null) self.tab = .continue_watching;
         self.focused_item_idx = 0;
@@ -6112,7 +6289,7 @@ pub const AppState = struct {
         self.settings_scroll_y.snap(0.0);
         if (next == .library) {
             self.library_tab_idx = self.defaultLibraryTabIndex();
-            if (self.activeLibraryTabKind() != .continue_watching) self.requestFeed(1, false);
+            self.loadLibraryTab();
         } else if (next == .saved or (next.isBrowsable() and self.tab != .continue_watching and self.tab != .newly_ready)) {
             self.requestFeed(1, false);
         }
@@ -6145,16 +6322,17 @@ pub const AppState = struct {
     fn handleTopTabsDpad(self: *AppState, action: types.DpadAction) void {
         const cur = self.activeTopTabIndex();
         const count = self.topTabCount();
-        if (self.hasLibrarySortControl() and self.library_sort_focused) {
+        if (self.hasLibrarySortControl() and self.libraryControlFocused()) {
             switch (action) {
                 .left => {
-                    self.library_sort_focused = false;
+                    // Filter, Sort, then back onto the active tab.
+                    self.library_sort_focused = self.library_filter_focused;
+                    self.library_filter_focused = false;
                 },
-                .select => {
-                    self.toggleLibrarySort();
-                },
+                .right => if (self.library_sort_focused) self.focusLibraryFilterPill(),
+                .select => if (self.library_filter_focused) self.openLibraryFilters() else self.toggleLibrarySort(),
                 .down => {
-                    self.library_sort_focused = false;
+                    self.blurLibraryControls();
                     if (self.gridCount() > 0) {
                         self.focus_zone = .content_grid;
                         self.clampSelection();
@@ -6165,7 +6343,7 @@ pub const AppState = struct {
                     self.syncFocusTargets(false);
                 },
                 .back, .long_select => {
-                    self.library_sort_focused = false;
+                    self.blurLibraryControls();
                     self.openDrawer();
                 },
                 else => {},
@@ -6184,6 +6362,7 @@ pub const AppState = struct {
                 }
             },
             .down, .select => {
+                if (action == .select and self.libraryFilteredEmpty()) return self.clearLibraryFilters();
                 if (self.tabHasCategoryStrip(self.tab)) {
                     self.focus_zone = .category_strip;
                 } else if (self.gridCount() > 0) {
@@ -6393,12 +6572,15 @@ pub const AppState = struct {
         var key_buf: [96]u8 = undefined;
         const key = self.desiredFeedKey(&key_buf);
         if (key.len == 0) return;
-        var buf: [256]u8 = undefined;
+        // Room for three filter values even when every byte has to be escaped as \u00XX.
+        var buf: [256 + 3 * 6 * library_filter.VALUE_BYTES]u8 = undefined;
         var fbs: std.Io.Writer = .fixed(&buf);
         const w = &fbs;
         w.writeAll("{\"cmd\":\"load_feed\",\"feed\":") catch return;
         std.json.Stringify.encodeJsonString(key, .{}, w) catch return;
-        w.print(",\"page\":{d},\"append\":{s}}}", .{ page, if (append) "true" else "false" }) catch return;
+        w.print(",\"page\":{d},\"append\":{s}", .{ page, if (append) "true" else "false" }) catch return;
+        if (self.libraryScope() != null) self.library_filter.writeParams(w) catch return;
+        w.writeAll("}") catch return;
         self.pushCommand(fbs.buffered());
         self.feed_loading = true;
         self.feed_loading_secs = 0.0;
@@ -10940,6 +11122,10 @@ pub const AppState = struct {
             self.feed_loading_secs += dt_wall;
             if (self.feed_loading_secs >= REQUEST_TIMEOUT_SECS) self.onFeedFailed();
         }
+        if (self.library_filter.pending != null) {
+            self.library_filter.pending_secs += dt_wall;
+            if (self.library_filter.pending_secs >= REQUEST_TIMEOUT_SECS) self.onLibraryFacetsFailed();
+        }
         if (self.series.loading) {
             self.series.loading_secs += dt_wall;
             if (self.series.loading_secs >= REQUEST_TIMEOUT_SECS) self.onSeriesFailed();
@@ -11211,7 +11397,7 @@ pub const AppState = struct {
         return self.house_veil.on or self.houseLightsEligible() or self.osdAutoHideRunning() or
             self.trailer_dwelling or self.focus_dwelling or
             (self.trailer_active and !self.trailer_surface_ready) or
-            self.household.saved_toast_secs > 0 or self.household.pending or self.household.locked() or self.feed_loading or self.series.loading or self.pairing.loading or
+            self.household.saved_toast_secs > 0 or self.household.pending or self.household.locked() or self.feed_loading or self.library_filter.pending != null or self.series.loading or self.pairing.loading or
             self.episode_tray.loading_season != null or (self.resume_prompt.open and self.resume_prompt.resolving);
     }
 

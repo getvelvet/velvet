@@ -415,6 +415,8 @@ class MainActivity :
     /** A newer wall request orphans an older wall's answers. */
     private var wallGeneration = 0
     private var feedAppendGeneration = 0
+    private var libraryFacetsGeneration = 0
+    private var libraryFacetsCall: okhttp3.Call? = null
     private var seriesGeneration = 0
     private var seasonGeneration = 0
     private var seriesRefreshGeneration = 0
@@ -2122,6 +2124,7 @@ class MainActivity :
         wrestlingCategories = null
         feedGeneration++
         feedAppendGeneration++
+        libraryFacetsGeneration++
         seriesGeneration++
         seasonGeneration++
         artwork.reset(brainUrl)
@@ -2730,6 +2733,7 @@ class MainActivity :
                 playback.setTrailerMuted(command.muted)
             }
             is EngineCommand.LoadFeed -> loadFeed(command)
+            is EngineCommand.FetchLibraryFacets -> fetchLibraryFacets(command.section)
             is EngineCommand.LoadSeries -> loadSeries(command)
             is EngineCommand.LoadSeason -> loadSeason(command)
             is EngineCommand.LoadSeriesByShowId -> loadSeriesByShowId(command)
@@ -3658,6 +3662,8 @@ class MainActivity :
         responses.invalidate(ResponseCache.titleTag(kind, tmdbId, event.mediaId))
         if (event.scope == "title" && event.watched != null && (event.kind == "movie" || event.mediaId.startsWith("movie:"))) {
             engine?.setHistoryActionJson(EnginePayloads.externalWatchedChanged(event.mediaId, event.watched))
+        } else {
+            engine?.setHistoryActionJson(EnginePayloads.watchChanged(event.mediaId))
         }
         if (event.scope == "season") {
             if (MediaIds.isNativeWork(event.mediaId)) {
@@ -3954,7 +3960,7 @@ class MainActivity :
             cachedFetch(
                 key = ResponseCache.feedCacheKey(command.feed, command.page, command.append),
                 fetch = { cb ->
-                    val call = brain.fetchFeed(command.feed, command.page, cb)
+                    val call = brain.fetchFeed(command.feed, command.page, command.filter, cb)
                     if (!command.append) inFlightFeedCall = call
                 },
                 titles = { payload -> payload.titleTags },
@@ -3981,12 +3987,24 @@ class MainActivity :
                 }
             }
         }
-        // Serialize live History feed loads behind any in-flight POST /api/v1/progress so exiting
-        // playback while on the History tab always observes the newly committed progress row.
-        if (command.feed.startsWith("history_") && progressGate.hasAnyInFlight()) {
+        // Serialize live History feed loads, and Library pages filtered by watch state, behind any
+        // in-flight POST /api/v1/progress so exiting playback there always observes the newly
+        // committed progress row.
+        if ((command.feed.startsWith("history_") || command.filter.watch != null) && progressGate.hasAnyInFlight()) {
             progressGate.runAfterAllProgress { executeFetch() }
         } else {
             executeFetch()
+        }
+    }
+
+    /** Only the newest request answers the engine, and only while its viewer is still here. */
+    private fun fetchLibraryFacets(section: String) {
+        val generation = ++libraryFacetsGeneration
+        val owner = brain.viewer
+        libraryFacetsCall?.cancel()
+        libraryFacetsCall = brain.fetchLibraryFacets(section) { result ->
+            if (generation != libraryFacetsGeneration || owner !== brain.viewer || isDestroyed) return@fetchLibraryFacets
+            engine?.setLibraryFacetsJson(result.getOrDefault(EnginePayloads.REQUEST_FAILED))
         }
     }
 

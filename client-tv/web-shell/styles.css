@@ -538,6 +538,27 @@ body.playing .app {
   cursor: pointer;
 }
 
+/* Filter, after Sort. In effect it keeps a fainter hairline of the focus ring; a long .nfo tag is cut. */
+.tab-sort.tab-filter {
+  display: block;
+  max-width: 340px;
+  margin-left: 14px;
+  line-height: 36px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tab-filter.active {
+  color: var(--ink);
+  background: var(--basalt);
+  border-color: rgba(233, 218, 187, 0.7);
+}
+
+.tab-filter.focused {
+  line-height: 34px;
+}
+
 .tab-sort.focused {
   color: var(--ink);
   background: var(--basalt);
@@ -2370,6 +2391,128 @@ body.playing .app {
   font-size: 25px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Quick Library filters: 150px micro-caps + a 1010px line of words (FILTER_ROW_W in app.js).
+   16px of bleed keeps the focus ring whole at either end. */
+.filter-panel {
+  width: 1240px;
+  padding: 34px 40px 30px;
+}
+
+.filter-panel .modal-title {
+  font-size: 36px;
+  margin-bottom: 18px;
+}
+
+/* Clear comes and goes with the filters. Its line stays, so the panel never jumps. */
+.filter-rows {
+  padding-bottom: 72px;
+}
+
+.filter-rows.can-clear {
+  padding-bottom: 0;
+}
+
+.filter-row {
+  display: flex;
+  align-items: center;
+  height: 72px;
+}
+
+.filter-title {
+  flex: 0 0 134px;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--pewter);
+}
+
+.filter-row.current .filter-title {
+  color: var(--body);
+}
+
+.filter-view {
+  position: relative;
+  flex: 0 0 1042px;
+  padding: 10px 16px;
+  overflow: hidden;
+}
+
+/* Words running off either end fade into the bleed. */
+.filter-view::before,
+.filter-view::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 16px;
+  z-index: 1;
+  background: linear-gradient(to right, #181310, rgba(24, 19, 16, 0));
+  pointer-events: none;
+}
+
+.filter-view::after {
+  left: auto;
+  right: 0;
+  background: linear-gradient(to left, #181310, rgba(24, 19, 16, 0));
+}
+
+.filter-track {
+  position: relative;
+  display: flex;
+  width: 1010px;
+  will-change: transform;
+}
+
+.filter-option {
+  flex: 0 0 auto;
+  height: 52px;
+  margin-right: 8px;
+  padding: 7px 18px 0;
+  border: 2px solid transparent;
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+.filter-option:last-child {
+  margin-right: 0;
+}
+
+.filter-word {
+  display: block;
+  max-width: 460px;
+  height: 36px;
+  font-size: 24px;
+  line-height: 30px;
+  color: var(--stone);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-bottom: 3px solid transparent;
+}
+
+.filter-option.picked .filter-word {
+  color: var(--ink);
+  border-bottom-color: var(--lamp);
+}
+
+.filter-option.focused {
+  background: var(--dye-with);
+  border-color: var(--focus-ring);
+}
+
+.filter-option.focused .filter-word {
+  color: var(--dye-ink);
+}
+
+.filter-panel .filter-hints {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 20px;
+  font-size: 22px;
+  color: var(--stone);
 }
 
 .profile-swatch {

@@ -181,6 +181,8 @@
     activeWorkId: 0,
     workSpines: Object.create(null),
     seriesGen: 0,
+    libraryFeedGen: 0,
+    facetsGen: 0,
     playGen: 0,
     automaticGen: null,
     resolveSeq: 1,
@@ -1690,16 +1692,41 @@
       case "load_feed":
         if (!brain.connected) return;
         if (/^saved(_|$)/.test(cmd.feed) && !cmd.append) syncRadar();
-        brain.getFeedRaw(cmd.feed, cmd.page || 0)
-          .then(brain.forViewer(function (raw) {
+        // The engine drops an answer for a feed it has left. A Library feed keeps its key whatever it
+        // is filtered by, so there a first page orphans everything asked for before it.
+        var inLibrary = /^library:/.test(cmd.feed);
+        if (inLibrary && !cmd.append) state.libraryFeedGen += 1;
+        var feedGen = state.libraryFeedGen;
+        var ifNewest = function (callback) {
+          return brain.forViewer(function (value) { if (!inLibrary || feedGen === state.libraryFeedGen) return callback(value); });
+        };
+        var fetchPage = function () { return brain.getFeedRaw(cmd.feed, cmd.page || 0, cmd); };
+        // Stopping a film asks for the unwatched ones while its last progress is still on the way.
+        (cmd.watch ? brain.progressSettled().then(ifNewest(fetchPage)) : fetchPage())
+          .then(ifNewest(function (raw) {
             core.feed(FK.feed, raw, cmd.append ? 1 : 0);
             requestFrame();
           }))
-          .catch(brain.forViewer(function (err) {
+          .catch(ifNewest(function (err) {
             notifyBlocked(err);
             core.feedFailed(FK.feed);
             requestFrame();
           }));
+        break;
+
+      case "fetch_library_facets":
+        if (!brain.connected) return;
+        (function (gen) {
+          brain.getLibraryFacetsRaw(cmd.section).then(brain.forViewer(function (raw) {
+            if (gen !== state.facetsGen) return;
+            core.feed(FK.library_facets, raw, 0);
+            requestFrame();
+          })).catch(brain.forViewer(function () {
+            if (gen !== state.facetsGen) return;
+            core.feedFailed(FK.library_facets);
+            requestFrame();
+          }));
+        })(++state.facetsGen);
         break;
 
       case "load_discovery":
@@ -3730,7 +3757,9 @@
 
     var tabBar = $("tab-bar");
     var tabs = b.tabs || [];
+    var filter = b.library_filter;
     var sortSuffix = b.library_sort ? ("|sort:" + b.library_sort + ":" + (b.library_sort_label || b.library_sort)) : "";
+    if (filter) sortSuffix += "|filter:" + !!filter.active + ":" + filter.label;
     var tabKey = tabs.map(function (t) { return t.id + ":" + t.label; }).join("|") + sortSuffix;
     if (tabKey !== state._browseTabKey) {
       state._browseTabKey = tabKey;
@@ -3752,6 +3781,13 @@
         sortEl.dataset.i = String(tabs.length);
         tabBar.appendChild(sortEl);
       }
+      if (filter) {
+        var filterEl = makeEl("div", "tab-sort tab-filter" + (filter.active ? " active" : "") +
+          (filter.focused ? " focused" : ""), filter.label);
+        filterEl.dataset.z = String(FZ.top_tabs);
+        filterEl.dataset.i = String(tabs.length + 1);
+        tabBar.appendChild(filterEl);
+      }
     } else {
       var tabKids = tabBar.children;
       for (var tj = 0; tj < tabs.length && tj < tabKids.length; tj++) {
@@ -3759,6 +3795,9 @@
       }
       if (b.library_sort && tabKids[tabs.length]) {
         tabKids[tabs.length].classList.toggle("focused", !!b.library_sort_focused);
+      }
+      if (filter && tabKids[tabs.length + 1]) {
+        tabKids[tabs.length + 1].classList.toggle("focused", !!filter.focused);
       }
     }
 
@@ -3803,6 +3842,16 @@
     }
     var title;
     var body;
+    // The empty wall stands in for its tab while OK there clears the filters.
+    var noMatch = b.library_no_match;
+    var target = $("wall-empty").dataset;
+    if (noMatch) {
+      target.z = String(ABI.FocusZone.top_tabs);
+      target.i = String(b.tab);
+    } else {
+      delete target.z;
+      delete target.i;
+    }
     var sec = state.core.u32("section");
     var saved = sec === ABI.Section.saved;
     var library = sec === ABI.Section.library;
@@ -3810,7 +3859,10 @@
     var current = b.tabs && b.tabs[b.tab];
     var history = current ? current.label === "History" : (!library && b.tab === ABI.FilterTab.history);
     var libCw = library && current && current.label === "Continue Watching";
-    if (b.loading || !b.initial_loaded) {
+    if (noMatch) {
+      title = noMatch.title;
+      body = noMatch.body;
+    } else if (b.loading || !b.initial_loaded) {
       title = "Loading…";
       body = "Fetching titles from your Velvet Brain.";
     } else if (b.failed) {
@@ -4376,6 +4428,67 @@
     setText("choice-hints", choice.pending ? "Working…" : count + "Up/Down Choose · OK Select · Back Cancel");
   }
 
+  var FILTER_ROW_W = 1010;
+
+  // Quick Library filters: one line of words per list. Rows and words come from the engine, and
+  // stay in the DOM while only the focus or what is in effect changes.
+  function renderLibraryFilters(f) {
+    setHidden("modal-library-filter", !f);
+    if (!f) return;
+    var list = $("library-filter-rows");
+    var rows = f.rows || [];
+    var key = JSON.stringify(rows.map(function (row) { return [row.id, row.options]; }));
+    var rebuilt = key !== state._filterRowsKey;
+    if (rebuilt) {
+      state._filterRowsKey = key;
+      clearEl(list);
+      rows.forEach(function (row) {
+        var clear = row.id === "clear";
+        var rowEl = makeEl("div", "filter-row");
+        rowEl.appendChild(makeEl("div", "filter-title", clear ? "" : row.title));
+        var view = makeEl("div", "filter-view");
+        var track = makeEl("div", "filter-track");
+        if (!clear) {
+          track.setAttribute("role", "radiogroup");
+          track.setAttribute("aria-label", row.title);
+        }
+        row.options.forEach(function (label, i) {
+          var word = makeEl("div", "filter-option");
+          word.setAttribute("role", clear ? "button" : "radio");
+          word.appendChild(makeEl("span", "filter-word", label));
+          word.dataset.z = String(ABI.FocusZone.library_filter);
+          word.dataset.i = String(row.base + i);
+          track.appendChild(word);
+        });
+        view.appendChild(track);
+        rowEl.appendChild(view);
+        list.appendChild(rowEl);
+      });
+    }
+    list.classList.toggle("can-clear", rows.length > 0 && rows[rows.length - 1].id === "clear");
+    var at = "";
+    rows.forEach(function (row, r) {
+      var rowEl = list.children[r];
+      var track = rowEl.children[1].children[0];
+      rowEl.classList.toggle("current", !!row.focused);
+      for (var i = 0; i < track.children.length; i++) {
+        var picked = row.id !== "clear" && i === row.selected;
+        track.children[i].classList.toggle("focused", !!row.focused && i === row.cursor);
+        track.children[i].classList.toggle("picked", picked);
+        if (row.id !== "clear") track.children[i].setAttribute("aria-checked", String(picked));
+      }
+      if (row.focused && row.options.length > 8) at = (row.cursor + 1) + " of " + row.options.length;
+      // Keep the cursor's word whole, with part of the next one showing there is more. A row
+      // never moves under a resting pointer.
+      var word = track.children[row.cursor];
+      if (word && (rebuilt || !f.pointer)) {
+        var shift = Math.max(0, Math.min(track.scrollWidth, word.offsetLeft + word.offsetWidth + 90) - FILTER_ROW_W);
+        track.style.transform = "translate3d(" + -shift + "px, 0, 0)";
+      }
+    });
+    setText("library-filter-count", at);
+  }
+
   var PIN_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "✓", "Cancel"];
   var PIN_KEY_NAMES = { 9: "Delete", 11: "Done" };
 
@@ -4437,6 +4550,7 @@
   function renderOverlays(o) {
     renderChoice(o && o.choice);
     renderPin(o && o.pin);
+    renderLibraryFilters(o && o.library_filter);
     if (!o) return;
     var FZ = ABI.FocusZone;
     var rModal = $("modal-resume");
@@ -5140,7 +5254,10 @@
     var series = state.snapshots.series;
     var guest = series && series.guest;
     var header = series && fz === FZ.series_episodes && /^(radar|mark_season|save_title)$/.test(series.ep_focus);
-    var modeKey = sm + ":" + sec + ":" + fz + ":" + !!guest + ":" + !!header;
+    var browse = state.snapshots.browse || {};
+    var control = fz !== FZ.top_tabs || sec !== SEC.library ? "" : browse.library_sort_focused ? "sort"
+      : browse.library_filter && browse.library_filter.focused ? "filter" : browse.library_no_match ? "clear" : "";
+    var modeKey = sm + ":" + sec + ":" + fz + ":" + !!guest + ":" + !!header + ":" + control;
     if (modeKey === state._hintsKey) return;
     state._hintsKey = modeKey;
 
@@ -5165,6 +5282,12 @@
       hints = [["OK", "Open Title"], ["Up", "Other Connections"], ["Back", "Return"]];
     } else if (fz === FZ.content_grid) {
       hints = [["OK", "Play / Episodes"], ["Hold OK", "Details"], ["Left", "Sections"], ["Back", "Tabs"]];
+    } else if (control === "sort") {
+      hints = [["OK", "Change Sort"], ["Left", "Tabs"], ["Right", "Filter"]];
+    } else if (control === "filter") {
+      hints = [["OK", "Filter"], ["Left", "Sort"], ["Down", "Browse Wall"]];
+    } else if (control === "clear") {
+      hints = [["OK", "Clear Filters"], ["Left / Right", "Switch"]];
     } else if (fz === FZ.top_tabs || fz === FZ.category_strip) {
       hints = [["Left / Right", "Switch"], ["Down", "Browse Wall"], ["Left", "Sections"]];
     } else {
@@ -5491,9 +5614,11 @@
       setZoneFocus("drawer-nav", fz === FZ.drawer ? (dItems[dIdx] || null) : null);
     }
 
-    var tabFocusIdx = (snaps.browse && snaps.browse.library_sort_focused)
-      ? (snaps.browse.tabs ? snaps.browse.tabs.length : 0)
-      : c.u32("tab");
+    var tabFocusIdx = c.u32("tab");
+    if (snaps.browse && snaps.browse.tabs) {
+      if (snaps.browse.library_sort_focused) tabFocusIdx = snaps.browse.tabs.length;
+      else if (snaps.browse.library_filter && snaps.browse.library_filter.focused) tabFocusIdx = snaps.browse.tabs.length + 1;
+    }
     syncZoneFocus("tab-bar", fz === FZ.top_tabs, tabFocusIdx);
     if (snaps.browse) {
       syncZoneFocus("category-strip", fz === FZ.category_strip, snaps.browse.strip_idx);
@@ -6757,6 +6882,8 @@
         applyWatchedChangedToPlaybackQueue(ev);
         if (ev.scope === "title" && (ev.kind === "movie" || /^movie:/.test(ev.media_id || "")) && typeof ev.watched === "boolean") {
           historyAction({ action: "external_watched", ok: true, media_id: ev.media_id, scope: "title", watched: ev.watched });
+        } else {
+          historyAction({ action: "watch_changed", ok: true, media_id: ev.media_id });
         }
       } else if (kind === "watch_progress") {
         var progress = ev.progress || ev;

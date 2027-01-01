@@ -1,5 +1,6 @@
 package tv.getvelvet
 
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -111,6 +112,29 @@ data class TrailerRect(val x: Float, val y: Float, val w: Float, val h: Float) {
 }
 
 /** Commands the Zig UI returns from `nativePollCommand()`. */
+/** What a `library:*` feed is narrowed by, as the Brain's query parameters. Null asks for nothing. */
+data class LibraryFilter(
+    val watch: String? = null,
+    val genre: String? = null,
+    val tag: String? = null,
+    val source: String? = null,
+) {
+    fun addTo(url: HttpUrl.Builder): HttpUrl.Builder = url.apply {
+        watch?.let { addQueryParameter("watch", it) }
+        genre?.let { addQueryParameter("genre", it) }
+        tag?.let { addQueryParameter("tag", it) }
+        source?.let { addQueryParameter("source", it) }
+    }
+
+    companion object {
+        val NONE = LibraryFilter()
+
+        fun parse(feed: String, o: JSONObject): LibraryFilter =
+            if (!feed.startsWith("library:")) NONE
+            else LibraryFilter(o.str("watch"), o.str("genre"), o.str("tag"), o.str("source"))
+    }
+}
+
 sealed interface EngineCommand {
     data class PlayMedia(
         val mediaId: String,
@@ -175,7 +199,14 @@ sealed interface EngineCommand {
 
     data object StopTrailer : EngineCommand
     data class SetTrailerMuted(val muted: Boolean) : EngineCommand
-    data class LoadFeed(val feed: String, val page: Int, val append: Boolean) : EngineCommand
+    data class LoadFeed(
+        val feed: String,
+        val page: Int,
+        val append: Boolean,
+        val filter: LibraryFilter = LibraryFilter.NONE,
+    ) : EngineCommand
+
+    data class FetchLibraryFacets(val section: String) : EngineCommand
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
 
@@ -548,8 +579,14 @@ sealed interface EngineCommand {
                 // No sensible default: guessing could blast audio out of a silent preview.
                 "set_trailer_muted" -> (o.opt("muted") as? Boolean)?.let { SetTrailerMuted(it) }
                 "load_feed" -> o.str("feed")?.let {
-                    LoadFeed(it, (o.intOrNull("page") ?: 1).coerceAtLeast(1), o.optBoolean("append", false))
+                    LoadFeed(
+                        it,
+                        (o.intOrNull("page") ?: 1).coerceAtLeast(1),
+                        o.optBoolean("append", false),
+                        LibraryFilter.parse(it, o),
+                    )
                 }
+                "fetch_library_facets" -> o.str("section")?.let(::FetchLibraryFacets)
                 "load_series" -> {
                     val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
                     val showId = MediaIds.commandShowId(o)
@@ -1549,6 +1586,13 @@ object EnginePayloads {
         .apply {
             if (latestProgress != null) put("latest_progress", latestProgress)
         }
+        .toString()
+
+    /** Something of [mediaId] was watched or unwatched: a Library filtered by watch state reloads. */
+    fun watchChanged(mediaId: String): String = JSONObject()
+        .put("action", "watch_changed")
+        .put("ok", true)
+        .put("media_id", mediaId)
         .toString()
 
     /** Target media ID for a movie playback watched echo: the played film itself, never a parent franchise. */

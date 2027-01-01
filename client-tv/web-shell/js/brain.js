@@ -1358,7 +1358,9 @@
   // Only Brain endpoints that read or mutate a viewer's data (including discovery,
   // whose `library` summary is profile-scoped). Artwork, subtitles, pairing, device
   // registration and external URLs stay untagged.
-  var PERSONAL_API = /^\/api\/v1\/(?:system\/status|home|discovery|anime\/discovery|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
+  var PERSONAL_API = /^\/api\/v1\/(?:system\/status|library\/facets|home|discovery|anime\/discovery|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
+
+  var LIBRARY_FILTERS = ["watch", "genre", "tag", "source"];
 
   // The connection failed, before the reply or part way through its body.
   function networkFailed(err) {
@@ -1431,7 +1433,7 @@
     if (ctrl) fetchOpts.signal = ctrl.signal;
     var savedRevision = this.savedRevision;
     var isPolicyRead = sameOrigin && fetchOpts.method === "GET" &&
-      /^\/api\/v1\/(home|feed|media|search|recall|series|works|connections)(\/|$)/.test(resolved.pathname);
+      /^\/api\/v1\/(home|feed|library|media|search|recall|series|works|connections)(\/|$)/.test(resolved.pathname);
     var pending = fetch(resolved.href, fetchOpts).then(function (r) {
       if (r.status === 401 && sameOrigin && viewer === self.viewer) {
         self.requireAuth = true;
@@ -1561,10 +1563,18 @@
     }));
   };
 
-  BrainClient.prototype.getFeedRaw = function (feedKey, page) {
+  // `filters` narrows a `library:*` feed: any of watch, genre, tag and source, each only when set.
+  BrainClient.prototype.getFeedRaw = function (feedKey, page, filters) {
     var self = this;
     var index = this._progressRead();
     var q = page > 0 ? ("?page=" + encodeURIComponent(String(page))) : "";
+    if (/^library:/.test(feedKey) && filters) {
+      var params = new URLSearchParams(q);
+      LIBRARY_FILTERS.forEach(function (key) {
+        if (typeof filters[key] === "string" && filters[key]) params.set(key, filters[key]);
+      });
+      q = params.toString() && "?" + params.toString();
+    }
     var cacheKey = "feed:" + feedKey + ":" + String(page || 0);
     var cacheable = !/^(?:(?:history|saved|radar|newly_ready)(?:_|$)|library:)/.test(feedKey);
     if (cacheable) {
@@ -1572,7 +1582,7 @@
       if (hit) {
         var revision = this.savedRevision;
         return Promise.resolve(hit).then(this.forViewer(function (txt) {
-          return revision === self.savedRevision ? txt : self.getFeedRaw(feedKey, page);
+          return revision === self.savedRevision ? txt : self.getFeedRaw(feedKey, page, filters);
         }));
       }
     }
@@ -1581,6 +1591,17 @@
       if (cacheable) self._cacheSet(cacheKey, txt);
       return txt;
     }));
+  };
+
+  // What one Library tab can be filtered by. Only for the viewer asking: see PERSONAL_API.
+  BrainClient.prototype.getLibraryFacetsRaw = function (section) {
+    return this.requestRaw("/api/v1/library/facets?section=" + encodeURIComponent(section),
+      { cache: "no-store", timeoutMs: 10000 });
+  };
+
+  // Settles once the newest progress report has been answered or has failed.
+  BrainClient.prototype.progressSettled = function () {
+    return this._progressWrite || Promise.resolve();
   };
 
   BrainClient.prototype.getDiscoveryRaw = function () {
@@ -1971,7 +1992,7 @@
     var previous = progressReceipt(self._liveProgress[key], body.season, body.episode);
     var revision = self._progressRevision;
     if (viewer === self.viewer && viewer.id !== "guest") self._pendingProgress[key] = body;
-    return this.requestJson("/api/v1/progress", {
+    return this._progressWrite = this.requestJson("/api/v1/progress", {
       viewer: viewer,
       method: "POST",
       headers: { "Content-Type": "application/json" },

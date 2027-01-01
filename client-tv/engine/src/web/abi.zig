@@ -37,6 +37,7 @@ pub const FeedKind = enum(u32) {
     search_query = 19,
     brain_update = 20,
     service_status = 21,
+    library_facets = 22,
 
     pub fn fromCode(code: u32) ?FeedKind {
         inline for (@typeInfo(FeedKind).@"enum".field_values) |f_value| {
@@ -104,6 +105,7 @@ pub const WasmCore = struct {
             .home => self.state.setHomeJson(payload),
             .feed => self.state.setFeedJson(payload, arg != 0),
             .discovery => self.state.setDiscoveryJson(payload),
+            .library_facets => self.state.setLibraryFacetsJson(payload),
             .series => self.state.setSeriesJson(payload),
             .streams => self.state.setStreamsJson(payload),
             .pairing => self.state.setPairingJson(payload),
@@ -171,6 +173,7 @@ pub const WasmCore = struct {
         switch (kind) {
             .feed => self.state.onFeedFailed(),
             .series => self.state.onSeriesFailed(),
+            .library_facets => self.state.onLibraryFacetsFailed(),
             else => {},
         }
         self.dirty_mask = ALL_REGIONS;

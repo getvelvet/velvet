@@ -119,6 +119,9 @@ interface EngineLink {
 
     fun setDiscoveryJson(json: String)
 
+    /** What the open Library tab can be filtered by. */
+    fun setLibraryFacetsJson(json: String) = Unit
+
     fun setSeriesJson(json: String)
 
     fun setPairingJson(json: String)
@@ -515,6 +518,11 @@ class VelvetEngineView(
     override fun setDiscoveryJson(json: String) {
         discovery = requestedViewer to json
         discoveryDirty = true
+        scheduleRender()
+    }
+
+    override fun setLibraryFacetsJson(json: String) {
+        ops.add { VelvetNativeBridge.nativeSetLibraryFacetsJson(json) }
         scheduleRender()
     }
 

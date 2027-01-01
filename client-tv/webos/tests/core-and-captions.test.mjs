@@ -1008,3 +1008,54 @@ test("service status renders a bounded System inspector and clears account warni
   assert.equal(settings().rows[idx].warning, undefined);
   assert.doesNotMatch(JSON.stringify(settings().inspector), /Premiumize/);
 });
+
+test("Wasm32 core filters the Library: facets in, filtered pages out, and one snapshot for the pill and the menu (#189)", async () => {
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(readWasm("velvet_core.wasm"), 0);
+  assert.equal(ABI.FeedKind.library_facets, 22);
+  assert.equal(ABI.FocusZone.library_filter, 28);
+  const feed = (kind, body) => { assert.equal(host.feed(ABI.FeedKind[kind], JSON.stringify(body), 0), 0); host.tick(0.016); };
+  const snap = () => host.readSnapshot((1 << ABI.Region.browse) | (1 << ABI.Region.overlays));
+  const click = (zone, i) => { host.pointer(ABI.PointerKind.click, ABI.FocusZone[zone], i); host.tick(0.016); return host.drainCommands(); };
+  feed("home", { rails: [] });
+  feed("discovery", { categories: [], library: { enabled: true, library_only: true, sections: ["movies", "tv"] } });
+  const landed = host.drainCommands();
+  assert.deepEqual(landed.find(c => c.cmd === "fetch_library_facets"), { cmd: "fetch_library_facets", section: "all" });
+  assert.deepEqual(landed.filter(c => c.cmd === "load_feed").at(-1), { cmd: "load_feed", feed: "library:all", page: 1, append: false });
+  feed("library_facets", { section: "all", genres: ["Noir"], tags: [], sources: [{ id: "local:a", label: "A" }] });
+  feed("feed", { feed: "library:all", title: "L", section: "library", page: 1, has_more: false, items: [{ id: "movie:1", kind: "movie", title: "Alpha" }] });
+  const tabs = snap().browse.tabs.length;
+  assert.deepEqual(snap().browse.library_filter, { label: "Filter", active: false, focused: false });
+  assert.equal(snap().overlays.library_filter, null);
+
+  click("top_tabs", tabs + 1);
+  let menu = snap().overlays.library_filter;
+  assert.deepEqual(menu.rows.map(r => [r.id, r.base, r.options]),
+    [["status", 0, ["All", "Unwatched", "In Progress"]], ["genre", 1024, ["All", "Noir"]]]);
+  assert.ok(host.u32("overlay_mask") & ABI.OVERLAY.LIBRARY_FILTER);
+  assert.deepEqual(click("library_filter", 1025).filter(c => c.cmd === "load_feed"),
+    [{ cmd: "load_feed", feed: "library:all", page: 1, append: false, genre: "Noir" }]);
+  menu = snap().overlays.library_filter;
+  assert.deepEqual(menu.rows.map(r => [r.id, r.selected, r.cursor, r.focused]),
+    [["status", 0, 0, false], ["genre", 1, 1, true], ["clear", 0, 0, false]]);
+  assert.equal(snap().browse.loading, true);
+
+  feed("feed", { feed: "library:all", title: "L", section: "library", page: 1, has_more: false, items: [] });
+  host.dpad(ABI.DpadAction.back, false);
+  host.tick(0.016);
+  let browse = snap().browse;
+  assert.deepEqual(browse.library_filter, { label: "Noir", active: true, focused: true });
+  assert.deepEqual(browse.library_no_match, { title: "No titles match these filters", body: "Press OK to adjust filters." });
+  // The empty wall is a click on its tab.
+  assert.deepEqual(click("top_tabs", browse.tab).filter(c => c.cmd === "load_feed"),
+    [{ cmd: "load_feed", feed: "library:all", page: 1, append: false }]);
+  browse = snap().browse;
+  assert.equal(browse.library_filter.active, false);
+  assert.equal(browse.library_no_match, null);
+
+  // A failed facets request ends the wait.
+  host.feedFailed(ABI.FeedKind.library_facets);
+  host.feedFailed(ABI.FeedKind.feed);
+  host.tick(0.016);
+  assert.equal(snap().browse.failed, true);
+});

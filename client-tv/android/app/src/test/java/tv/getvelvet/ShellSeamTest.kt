@@ -78,6 +78,12 @@ class ShellSeamTest {
 
         override fun setDiscoveryJson(json: String) = Unit
 
+        val libraryFacets = CopyOnWriteArrayList<String>()
+
+        override fun setLibraryFacetsJson(json: String) {
+            libraryFacets += json
+        }
+
         override fun setSeriesJson(json: String) {
             series += json
         }
@@ -188,6 +194,7 @@ class ShellSeamTest {
         json("""{"removal_id":"$removalId","media_id":"series:7","restored_rows":5,"latest_progress":null}""")
     }
     @Volatile private var feedReply: ((String) -> MockResponse?)? = null
+    @Volatile private var facetsReply: (String?) -> MockResponse = { json("""{"section":"$it"}""") }
     @Volatile private var searchReply: () -> MockResponse = { json("[]") }
     @Volatile private var recallReply: () -> MockResponse = { json("{}") }
     @Volatile private var household: Household? = null
@@ -296,6 +303,7 @@ class ShellSeamTest {
                     path == "/api/v1/discovery" -> json("""{"categories":[]}""")
                     path == "/api/v1/home" -> homeReply()
                     path == "/api/v1/pairing" -> pairingReply()
+                    path.startsWith("/api/v1/library/facets") -> facetsReply(request.requestUrl?.queryParameter("section"))
                     path.startsWith("/api/v1/search") -> searchReply()
                     path.startsWith("/api/v1/recall") -> recallReply()
                     path == "/api/v1/media/movie:693134/connections" -> json(
@@ -4454,6 +4462,122 @@ class ShellSeamTest {
         // Late response must not resurrect cancelled playback.
         assertEquals(VelvetPlaybackController.Mode.IDLE, activity.playbackMode)
         assertEquals(false, engine.playback?.playing)
+    }
+
+    // ---- Quick Library filters ------------------------------------------------------------
+
+    @Test
+    fun libraryFacetsAreAskedForAsThisViewerAndOnlyTheNewestAnswerReachesTheEngine() {
+        val room = withProfiles("profile:a")
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        facetsReply = { section ->
+            if (section == "all") {
+                arrived.countDown()
+                gate.await(5, TimeUnit.SECONDS)
+            }
+            json("""{"section":"$section","genres":["Noir"]}""")
+        }
+        command("""{"cmd":"fetch_library_facets","section":"all"}""")
+        assertTrue("first tab asked", arrived.await(5, TimeUnit.SECONDS))
+        command("""{"cmd":"fetch_library_facets","section":"movies"}""")
+        await("second tab answered") { engine.libraryFacets.isNotEmpty() }
+        gate.countDown()
+        settle()
+        assertEquals(listOf("""{"section":"movies","genres":["Noir"]}"""), engine.libraryFacets.toList())
+        val asked = room.log.filter { it.route == "GET /api/v1/library/facets" }
+        assertEquals(2, asked.size)
+        assertTrue(asked.all { it.viewer == "profile:a" && it.device == activity.currentProfile.deviceId })
+
+        // A failed request still ends the engine's wait.
+        facetsReply = { MockResponse().setResponseCode(500) }
+        command("""{"cmd":"fetch_library_facets","section":"tv"}""")
+        await("failure answered") { engine.libraryFacets.size == 2 }
+        assertEquals(EnginePayloads.REQUEST_FAILED, engine.libraryFacets.last())
+    }
+
+    @Test
+    fun libraryFacetsOfThePreviousViewerNeverReachTheNextOne() {
+        withProfiles("profile:a")
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        facetsReply = {
+            arrived.countDown()
+            gate.await(5, TimeUnit.SECONDS)
+            json("""{"section":"all","tags":["Private"]}""")
+        }
+        command("""{"cmd":"fetch_library_facets","section":"all"}""")
+        assertTrue("asked as profile a", arrived.await(5, TimeUnit.SECONDS))
+        selectProfile("profile:a", "profile:b")
+        awaitViewer("profile:b")
+        gate.countDown()
+        settle()
+        assertTrue(engine.libraryFacets.isEmpty())
+    }
+
+    @Test
+    fun aNewLibraryFilterOrphansTheUnfilteredPageAndBypassesTheResponseCache() {
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        val first = java.util.concurrent.atomic.AtomicBoolean(true)
+        feedReply = {
+            if (first.getAndSet(false)) {
+                arrived.countDown()
+                gate.await(5, TimeUnit.SECONDS)
+            }
+            json("""{"feed":"library:all","title":"L","section":"library","page":1,"has_more":false,"items":[]}""")
+        }
+        engine.feeds.clear()
+        requests.clear()
+        command("""{"cmd":"load_feed","feed":"library:all","page":1,"append":false}""")
+        assertTrue("unfiltered page in flight", arrived.await(5, TimeUnit.SECONDS))
+        command("""{"cmd":"load_feed","feed":"library:all","page":1,"append":false,"genre":"Film noir"}""")
+        await("filtered page") { engine.feeds.size == 1 }
+        gate.countDown()
+        settle()
+        assertEquals(1, engine.feeds.size)
+        command("""{"cmd":"load_feed","feed":"library:all","page":1,"append":false,"genre":"Film noir"}""")
+        await("asked again") { engine.feeds.size == 2 }
+        assertEquals(2, requests.count { it.first == "GET /api/v1/feed/library:all?page=1&genre=Film%20noir" })
+    }
+
+    @Test
+    fun aWatchFilteredLibraryPageWaitsForTheProgressOfTheFilmThatJustStopped() {
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        val saved = java.util.concurrent.atomic.AtomicBoolean(false)
+        val sawSaved = java.util.concurrent.atomic.AtomicBoolean(false)
+        progressReply = {
+            arrived.countDown()
+            gate.await(5, TimeUnit.SECONDS)
+            saved.set(true)
+            json("{}")
+        }
+        feedReply = {
+            sawSaved.set(saved.get())
+            json("""{"feed":"library:all","title":"L","section":"library","page":1,"has_more":false,"items":[]}""")
+        }
+        val context = PlayContext("movie:9", "movie", "Nine", null, null, null)
+        activity.onMediaClosing(VelvetPlaybackController.Session("https://cdn.example/a.mkv", "Nine", "", context), 600.0, 1200.0, ended = false)
+        assertTrue("progress POST started", arrived.await(5, TimeUnit.SECONDS))
+        engine.feeds.clear()
+        command("""{"cmd":"load_feed","feed":"library:all","page":1,"append":false,"watch":"in_progress"}""")
+        gate.countDown()
+        await("page after progress") { engine.feeds.isNotEmpty() }
+        assertTrue(sawSaved.get())
+    }
+
+    @Test
+    fun everyWatchedChangeTellsTheEngineOnce() {
+        engine.historyActions.clear()
+        remoteWire("""{"type":"watched_changed","media_id":"series:7","kind":"series","scope":"episode","season":1,"episode":2,"watched":true}""")
+        remoteWire("""{"type":"watched_changed","media_id":"movie:9","kind":"movie","scope":"title","watched":true}""")
+        await("both changes") { engine.historyActions.size >= 2 }
+        settle()
+        assertEquals(
+            listOf("watch_changed" to "series:7", "external_watched" to "movie:9"),
+            engine.historyActions.map { it.getString("action") to it.getString("media_id") },
+        )
     }
 
     // ---- Watch history --------------------------------------------------------------------

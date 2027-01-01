@@ -7,7 +7,7 @@ const types = @import("types.zig");
 const DyeId = @import("dye.zig").DyeId;
 const Allocator = std.mem.Allocator;
 
-fn Text(comptime capacity: usize) type {
+pub fn Text(comptime capacity: usize) type {
     return struct {
         buf: [capacity]u8 = undefined,
         len: usize = 0,

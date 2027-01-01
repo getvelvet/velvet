@@ -24,6 +24,17 @@ class ProtocolV2Test {
         assertEquals(EngineCommand.LoadFeed("x", 1, false), parse("""{"cmd":"load_feed","feed":"x"}"""))
         assertEquals(EngineCommand.LoadFeed("x", 1, false), parse("""{"cmd":"load_feed","feed":"x","page":0}"""))
         assertNull(parse("""{"cmd":"load_feed","page":1}"""))
+        assertEquals(
+            EngineCommand.LoadFeed("library:tv:az", 1, false, LibraryFilter("unwatched", "Sci-Fi & Fantasy", "Date Night", "adapter:jf")),
+            parse(
+                """{"cmd":"load_feed","feed":"library:tv:az","page":1,"append":false,"watch":"unwatched",
+                    "genre":"Sci-Fi & Fantasy","tag":"Date Night","source":"adapter:jf"}""",
+            ),
+        )
+        // Only a Library feed can be narrowed.
+        assertEquals(EngineCommand.LoadFeed("x", 1, false), parse("""{"cmd":"load_feed","feed":"x","genre":"Noir"}"""))
+        assertEquals(EngineCommand.FetchLibraryFacets("movies"), parse("""{"cmd":"fetch_library_facets","section":"movies"}"""))
+        assertNull(parse("""{"cmd":"fetch_library_facets"}"""))
     }
 
     @Test

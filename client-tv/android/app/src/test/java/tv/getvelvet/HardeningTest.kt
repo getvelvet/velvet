@@ -1,6 +1,7 @@
 package tv.getvelvet
 
 import android.os.Looper
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.Dispatcher
@@ -195,9 +196,9 @@ class HardeningTest {
         )
         client.start(base())
         await { ready }
-        fun fetch(feed: String, page: Int): String {
+        fun fetch(feed: String, page: Int, filter: LibraryFilter = LibraryFilter.NONE): String {
             var done = false
-            client.fetchFeed(feed, page) { done = true }
+            client.fetchFeed(feed, page, filter) { done = true }
             await { done }
             return paths.last { it.startsWith("/api/v1/feed/") }
         }
@@ -206,6 +207,15 @@ class HardeningTest {
         assertEquals("/api/v1/feed/network:tv:4%7C332%7C3%7C100?page=1", fetch("network:tv:4|332|3|100", 1))
         // A hostile key can never smuggle a query string or a second path segment.
         assertEquals("/api/v1/feed/studio:movie:1%3Fpage=9&x=%2F..?page=1", fetch("studio:movie:1?page=9&x=/..", 1))
+        // Nor can a genre or tag from someone's .nfo add a parameter of its own.
+        val picks = LibraryFilter("in_progress", "Sci-Fi & Fantasy", "50% näher=#1", "adapter:jf/1")
+        val url = "http://brain${fetch("library:all:az", 2, picks)}".toHttpUrl()
+        assertEquals(setOf("page", "watch", "genre", "tag", "source"), url.queryParameterNames)
+        assertEquals(
+            listOf("2", "in_progress", "Sci-Fi & Fantasy", "50% näher=#1", "adapter:jf/1"),
+            listOf("page", "watch", "genre", "tag", "source").map(url::queryParameter),
+        )
+        assertEquals("/api/v1/feed/library:all?page=1", fetch("library:all", 1))
         client.shutdown()
     }
 

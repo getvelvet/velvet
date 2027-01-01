@@ -13,6 +13,7 @@ const types = @import("../core/types.zig");
 const dye = @import("../core/dye.zig");
 const qr = @import("../core/qr.zig");
 const clock = @import("../core/clock.zig");
+const library_filter = @import("../core/library_filter.zig");
 const state_mod = @import("../core/state.zig");
 const fb = @import("frame_block.zig");
 const AppState = state_mod.AppState;
@@ -417,7 +418,7 @@ fn writeBrowse(s: *const AppState, w: anytype) !void {
     try w.writeAll(",\"blur_unwatched\":");
     try jbool(w, s.blur_unwatched_episodes);
     try w.writeAll(",\"loading\":");
-    try jbool(w, s.feed_loading);
+    try jbool(w, s.feed_loading or (s.libraryScope() != null and s.browseWaiting()));
     try w.writeAll(",\"failed\":");
     try jbool(w, s.feed_failed);
     try w.writeAll(",\"landscape\":");
@@ -445,6 +446,25 @@ fn writeBrowse(s: *const AppState, w: anytype) !void {
     try jopt(w, if (s.hasLibrarySortControl()) s.library_sort.label() else null);
     try w.writeAll(",\"library_sort_focused\":");
     try jbool(w, s.hasLibrarySortControl() and s.library_sort_focused and s.focus_zone == .top_tabs and !s.drawerOpen());
+    try w.writeAll(",\"library_filter\":");
+    if (s.hasLibrarySortControl()) {
+        var label_buf: [32]u8 = undefined;
+        try w.writeAll("{\"label\":");
+        try jstr(w, s.library_filter.pillLabel(&label_buf));
+        try w.writeAll(",\"active\":");
+        try jbool(w, s.library_filter.active());
+        try w.writeAll(",\"focused\":");
+        try jbool(w, s.library_filter_focused and s.focus_zone == .top_tabs and !s.drawerOpen());
+        try w.writeByte('}');
+    } else try w.writeAll("null");
+    try w.writeAll(",\"library_no_match\":");
+    if (s.libraryFilteredEmpty()) {
+        try w.writeAll("{\"title\":");
+        try jstr(w, s.libraryEmptyHeadline());
+        try w.writeAll(",\"body\":");
+        try jstr(w, s.libraryEmptySub());
+        try w.writeByte('}');
+    } else try w.writeAll("null");
     try w.writeAll(",\"strip_idx\":");
     const strip_idx = s.categoryIndex(s.tab);
     try w.print("{d},\"strip\":[", .{strip_idx});
@@ -780,6 +800,36 @@ fn writePin(h: *const @import("../core/household.zig").Household, w: anytype) !v
     try w.writeByte('}');
 }
 
+/// The filter menu, one entry per visible row. `base + i` is the pointer index of option `i`.
+fn writeLibraryFilters(s: *const AppState, w: anytype) !void {
+    const f = &s.library_filter;
+    try w.writeAll("{\"pointer\":");
+    try jbool(w, s.focus_from_pointer);
+    try w.writeAll(",\"rows\":[");
+    var first = true;
+    for (library_filter.ROWS) |row| {
+        const count = f.optionCount(row);
+        if (count == 0) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try w.writeAll("{\"id\":");
+        try jstr(w, @tagName(row));
+        try w.writeAll(",\"title\":");
+        try jstr(w, row.title());
+        try w.print(",\"base\":{d},\"cursor\":{d},\"selected\":{d},\"focused\":", .{
+            @as(u32, @backingInt(row)) * library_filter.ROW_STRIDE, f.cols.get(row), f.selected(row),
+        });
+        try jbool(w, f.row == row);
+        try w.writeAll(",\"options\":[");
+        for (0..count) |i| {
+            if (i > 0) try w.writeByte(',');
+            try jstr(w, f.optionLabel(row, i));
+        }
+        try w.writeAll("]}");
+    }
+    try w.writeAll("]}");
+}
+
 fn writeOverlays(s: *const AppState, w: anytype) !void {
     const h = &s.household;
     try w.writeAll("{\"choice\":");
@@ -813,6 +863,8 @@ fn writeOverlays(s: *const AppState, w: anytype) !void {
     } else try w.writeAll("null");
     try w.writeAll(",\"pin\":");
     if (h.menu == .pin) try writePin(h, w) else try w.writeAll("null");
+    try w.writeAll(",\"library_filter\":");
+    if (s.libraryFiltersOpen()) try writeLibraryFilters(s, w) else try w.writeAll("null");
     try w.writeAll(",\"pairing\":");
     if (s.pairing.open) {
         try w.writeAll("{\"loading\":");

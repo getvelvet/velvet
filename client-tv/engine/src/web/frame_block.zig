@@ -45,6 +45,7 @@ pub const OVERLAY_POST_EPISODE: u32 = 1 << 9;
 pub const OVERLAY_HOUSE_LIGHTS: u32 = 1 << 10;
 pub const OVERLAY_TRANSPARENT: u32 = 1 << 11;
 pub const OVERLAY_HOUSEHOLD: u32 = 1 << 12;
+pub const OVERLAY_LIBRARY_FILTER: u32 = 1 << 13;
 
 pub const FrameBlock = extern struct {
     abi_version: u32 = ABI_VERSION,
@@ -134,6 +135,7 @@ pub const FrameBlock = extern struct {
         if (s.house_veil.on or s.house_veil.level > 0.001) mask |= OVERLAY_HOUSE_LIGHTS;
         if (s.transparentPlayback()) mask |= OVERLAY_TRANSPARENT;
         if (s.household.open()) mask |= OVERLAY_HOUSEHOLD;
+        if (s.libraryFiltersOpen()) mask |= OVERLAY_LIBRARY_FILTER;
         self.overlay_mask = mask;
 
         self.clock_hour = s.clock.hour;

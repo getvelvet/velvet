@@ -63,7 +63,7 @@ function shell(active = "household", language, WebSocket) {
   const server = { active, id: "brain-one", route: () => null };
   const context = vm.createContext({
     VELVET_ABI: { ...ABI, FocusZone: { ...ABI.FocusZone, household: ABI.FocusZone.post_episode_actions + 1 } },
-    URL, document, window: element(), WebSocket, AbortController, navigator: { language },
+    URL, URLSearchParams, document, window: element(), WebSocket, AbortController, navigator: { language },
     requestAnimationFrame: () => 1,
     setTimeout(fn, ms) { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
@@ -97,7 +97,7 @@ function shell(active = "household", language, WebSocket) {
   context.module = { exports: {} };
   vm.runInContext(read("../../web-shell/js/app.js").replace("module.exports = {", `
     module.exports = { state, connectBrain, handleWsEvent, executeCommand, bindInput, applyFrameBlock, applySnapshots, tryNextFallback,
-      renderChrome, renderOverlays, renderPlayback, renderDetail, renderSeries, renderBrowse, renderHero, renderWall, applyPosterSize,
+      renderChrome, renderOverlays, renderPlayback, renderDetail, renderSeries, renderBrowse, renderHero, renderWall, renderHints, applyPosterSize,
   `), context);
   const api = context.module.exports;
   const { state } = api;
@@ -3938,4 +3938,163 @@ test("a local-only show loads its details, seasons and episode tray by its own i
   await settle();
   assert.equal(shown().at(-1).data.season, 1932);
   assert.equal(asked.some(path => path.startsWith("works/")), false);
+});
+
+test("Library filters and facets travel as query parameters with the viewer's headers", async () => {
+  const { start, server, calls, requests, feeds, executeCommand } = shell(sam);
+  await start();
+  server.route = req => req.path === "library/facets" && response({ section: "tv", genres: ["Noir"] });
+  executeCommand({ cmd: "load_feed", feed: "library:all", page: 1, append: false });
+  executeCommand({ cmd: "load_feed", feed: "library:tv:az", page: 2, append: true,
+    watch: "in_progress", genre: "Sci-Fi & Fantasy", tag: "50% näher", source: "adapter:jf/1" });
+  executeCommand({ cmd: "load_feed", feed: "trending_tv", page: 1, append: false, genre: "Noir" });
+  executeCommand({ cmd: "fetch_library_facets", section: "tv" });
+  await flush();
+  const filtered = calls.find(c => decodeURIComponent(c.path) === "feed/library:tv:az");
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(filtered.search)),
+    { page: "2", watch: "in_progress", genre: "Sci-Fi & Fantasy", tag: "50% näher", source: "adapter:jf/1" });
+  assert.equal(calls.find(c => decodeURIComponent(c.path) === "feed/library:all").search, "?page=1");
+  assert.equal(requests("feed/trending_tv")[0].search, "?page=1", "only Library feeds can be filtered");
+
+  const facets = requests("library/facets");
+  assert.equal(facets.length, 1);
+  assert.equal(facets[0].search, "?section=tv");
+  assert.equal(facets[0].headers["X-Velvet-Profile"], sam);
+  assert.equal(facets[0].headers["X-Velvet-Device"], device);
+  assert.equal(facets[0].cache, "no-store");
+  assert.deepEqual(feeds.filter(f => f.kind === ABI.FeedKind.library_facets), [
+    { kind: ABI.FeedKind.library_facets, data: { section: "tv", genres: ["Noir"] } }]);
+});
+
+test("an older Library page or facet list never reaches the engine after a newer one was asked for", async () => {
+  const { start, server, feeds, executeCommand, connectBrain } = shell(sam);
+  await start();
+  const waiting = [];
+  server.route = req => {
+    if (!/^(feed|library)/.test(req.path)) return;
+    const pending = Promise.withResolvers();
+    waiting.push(pending);
+    return pending.promise;
+  };
+  const page = { feed: "library:all" };
+  const shown = kind => feeds.filter(f => f.kind === ABI.FeedKind[kind]);
+  // Everything, its next page, then only what is unwatched: one feed key for all three.
+  executeCommand({ cmd: "load_feed", feed: "library:all", page: 1 });
+  executeCommand({ cmd: "load_feed", feed: "library:all", page: 2, append: true });
+  executeCommand({ cmd: "load_feed", feed: "library:all", page: 1, watch: "unwatched" });
+  await flush();
+  assert.equal(waiting.length, 3);
+  waiting[2].resolve(response({ ...page, items: [{ id: "movie:2" }] }));
+  waiting[0].resolve(response({ ...page, items: [{ id: "movie:1" }] }));
+  waiting[1].resolve({ ok: false, status: 500, text: async () => "" });
+  await flush();
+  assert.deepEqual(shown("feed").map(f => f.failed || f.data.items[0].id), ["movie:2"]);
+
+  executeCommand({ cmd: "fetch_library_facets", section: "all" });
+  executeCommand({ cmd: "fetch_library_facets", section: "movies" });
+  await flush();
+  waiting[4].resolve({ ok: false, status: 500, text: async () => "" });
+  waiting[3].resolve(response({ section: "all" }));
+  await flush();
+  assert.deepEqual(shown("library_facets"), [{ kind: ABI.FeedKind.library_facets, failed: true }]);
+
+  // Nor does one asked for by the previous viewer.
+  executeCommand({ cmd: "fetch_library_facets", section: "all" });
+  executeCommand({ cmd: "load_feed", feed: "library:all", page: 1 });
+  await flush();
+  server.route = () => null;
+  server.active = "guest";
+  await connectBrain("http://brain.test:7575/");
+  await flush();
+  const before = feeds.length;
+  waiting[5].resolve(response({ section: "all", tags: ["Private"] }));
+  waiting[6].resolve(response({ ...page, items: [{ id: "movie:9" }] }));
+  await flush();
+  assert.ok(!feeds.slice(before).some(f => f.kind === ABI.FeedKind.library_facets || f.kind === ABI.FeedKind.feed));
+});
+
+test("a watch-filtered Library page waits for the progress just reported; other pages do not", async () => {
+  const { start, server, calls, brain, executeCommand } = shell(sam);
+  await start();
+  const saved = Promise.withResolvers();
+  server.route = req => req.path === "progress" && saved.promise;
+  brain.postProgress({ media_id: "movie:1", position_secs: 90, percent: 95, watched: true });
+  executeCommand({ cmd: "load_feed", feed: "library:all", page: 1, watch: "unwatched" });
+  await flush();
+  const pages = () => calls.filter(c => c.path.startsWith("feed/")).length;
+  assert.equal(pages(), 0);
+  saved.resolve(response({ applied: true }));
+  await flush();
+  assert.equal(pages(), 1);
+  executeCommand({ cmd: "load_feed", feed: "library:all", page: 1, genre: "Noir" });
+  await flush();
+  assert.equal(pages(), 2);
+});
+
+test("every watched change tells the engine once, whatever its scope", async () => {
+  const { start, actions, handleWsEvent } = shell(sam);
+  await start();
+  const before = actions().length;
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:7", kind: "series", scope: "episode", season: 1, episode: 2, watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "series:7", kind: "series", scope: "title", watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: sam, media_id: "movie:7", kind: "movie", scope: "title", watched: true });
+  handleWsEvent({ type: "watched_changed", viewer_id: "household", media_id: "series:7", kind: "series", scope: "title", watched: true });
+  assert.deepEqual(actions().slice(before).map(a => [a.action, a.media_id]),
+    [["watch_changed", "series:7"], ["watch_changed", "series:7"], ["external_watched", "movie:7"]]);
+});
+
+test("the Filter pill, its menu and the no-match wall render from the snapshot and answer the pointer", () => {
+  const { state, frame, el, renderBrowse, renderOverlays, renderHints } = shell();
+  frame.section = ABI.Section.library;
+  frame.focus_zone = ABI.FocusZone.top_tabs;
+  const tabs = ["All", "Movies"].map((label, id) => ({ label, id }));
+  const browse = { tabs, tab: 0, initial_loaded: true, library_sort: "recent", library_sort_label: "Recent",
+    library_filter: { label: "Filter", active: false, focused: false }, library_no_match: null };
+  const show = patch => renderBrowse(state.snapshots.browse = { ...browse, ...patch });
+  const pill = () => el("tab-bar").children[3];
+  show({});
+  assert.equal(pill().textContent, "Filter");
+  assert.doesNotMatch(pill().className, /active|focused/);
+  assert.deepEqual(pill().dataset, { z: String(ABI.FocusZone.top_tabs), i: "3" });
+  show({ library_filter: { label: "<Noir>", active: true, focused: true } });
+  assert.equal(pill().textContent, "<Noir>");
+  assert.match(pill().className, /tab-filter active focused/);
+  renderHints();
+  assert.match(el("hints-bar").children.map(c => c.children[0].textContent + c.textContent).join("|"), /OK/);
+  // Continue Watching has neither pill.
+  show({ library_sort: null, library_filter: null });
+  assert.equal(el("tab-bar").children.length, 2);
+
+  show({ library_no_match: { title: "No titles match these filters", body: "Press OK to clear filters." } });
+  assert.equal(el("empty-title").textContent, "No titles match these filters");
+  assert.equal(el("empty-body").textContent, "Press OK to clear filters.");
+  assert.deepEqual({ ...el("wall-empty").dataset }, { z: String(ABI.FocusZone.top_tabs), i: "0" });
+  show({});
+  assert.equal(el("empty-title").textContent, "Your library is empty");
+  assert.deepEqual({ ...el("wall-empty").dataset }, {});
+
+  const menu = (row, cursor, selected) => ({ library_filter: { pointer: false, rows: [
+    { id: "status", title: "STATUS", base: 0, cursor: row ? 0 : cursor, selected: row ? 0 : selected, focused: !row, options: ["All", "Unwatched", "In Progress"] },
+    { id: "genre", title: "GENRE", base: 1024, cursor: row ? cursor : 0, selected: row ? selected : 0, focused: !!row, options: ["All", "Noir"] },
+    { id: "clear", title: "Clear filters", base: 4096, cursor: 0, selected: 0, focused: false, options: ["Clear filters"] },
+  ] } });
+  renderOverlays(menu(1, 1, 0));
+  assert.equal(el("modal-library-filter").hidden, false);
+  const word = (row, i) => el("library-filter-rows").children[row].children[1].children[0].children[i];
+  assert.equal(el("library-filter-rows").children.length, 3);
+  assert.equal(word(1, 1).children[0].textContent, "Noir");
+  assert.match(word(1, 1).className, /focused/);
+  assert.match(word(1, 0).className, /picked/);
+  assert.deepEqual({ ...word(1, 1).dataset }, { z: String(ABI.FocusZone.library_filter), i: "1025" });
+  assert.deepEqual({ ...word(2, 0).dataset }, { z: String(ABI.FocusZone.library_filter), i: "4096" });
+  assert.doesNotMatch(word(2, 0).className, /picked/);
+  // A focus move keeps the same elements.
+  const kept = word(1, 1);
+  renderOverlays(menu(0, 2, 1));
+  assert.equal(word(1, 1), kept);
+  assert.doesNotMatch(kept.className, /focused/);
+  assert.match(word(0, 2).className, /focused/);
+  assert.match(word(0, 1).className, /picked/);
+  renderOverlays({});
+  assert.equal(el("modal-library-filter").hidden, true);
 });

@@ -168,6 +168,19 @@ pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetDiscoveryJson(
     }.call);
 }
 
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetLibraryFacetsJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.c) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setLibraryFacetsJson(s);
+        }
+    }.call);
+}
+
 pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetSeriesJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
