@@ -602,6 +602,24 @@ class PassthroughSeekStallTest {
         assertEquals(List(4) { FRAME.toList() }.flatten(), hal.tracks.single().bytes)
     }
 
+    @Test
+    fun theNextItemInATrackStartsOnASyncWordToo() {
+        // The tail of a frame says nothing about the byte order, be it with the next frame or in a buffer of its own.
+        val tail = ByteArray(300) { 1 }
+        for (first in listOf(swapped(FRAME), FRAME)) for (next in listOf(FRAME, swapped(FRAME))) {
+            for (buffers in listOf(listOf(tail + next), listOf(tail, tail + next))) {
+                val hal = DirectHal()
+                val sink = sink(hal)
+                assertTrue(sink.handleBuffer(buffer(first), 0, 1))
+                sink.configure(AC3, 0, null)
+                for ((i, item) in (buffers + next).withIndex()) {
+                    assertTrue(sink.handleBuffer(buffer(item), (i + 1) * FRAME_US, 1))
+                }
+                assertEquals(List(3) { FRAME.toList() }.flatten(), hal.tracks.single().bytes)
+            }
+        }
+    }
+
     private fun swapped(bytes: ByteArray) = ByteArray(bytes.size) { bytes[it xor 1] }
 
     /** Two minutes of AC-3, seekable to any frame. */

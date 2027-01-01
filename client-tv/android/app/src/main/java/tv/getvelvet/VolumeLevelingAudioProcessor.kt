@@ -426,8 +426,9 @@ internal class PcmPreferringAudioSink(
         this.inputFormat = inputFormat
         isBitstream = inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW
         hasDolbySyncWords = inputFormat.sampleMimeType in DOLBY_SYNC_WORD_TYPES
-        // The next item may play on in the same track, but need not have its bytes in the same order.
-        isByteOrderKnown = false
+        // The next item may play on in the same track, but can start inside a frame and in another byte order.
+        syncNeeded = true
+        unsyncedBuffers = 0
     }
 
     // Media3 resets the audio renderer, and so this sink, when an item has no audio to play.
@@ -459,7 +460,9 @@ internal class PcmPreferringAudioSink(
 
     /** Whether the audio is AC-3 stored as little-endian words, which [inByteOrder] puts right. */
     private var isByteSwapped = false
-    private var isByteOrderKnown = false
+
+    /** Whether [startsOnSyncWord] has yet to find where the frames of this item or track start. */
+    private var syncNeeded = true
 
     /** The first byte of a word that the last buffer ended in the middle of. */
     private var splitWord: Byte? = null
@@ -468,7 +471,7 @@ internal class PcmPreferringAudioSink(
     private var reordered: ByteBuffer? = null
     private var reorderedStorage: ByteBuffer = ByteBuffer.allocateDirect(0)
 
-    /** Buffers dropped since the last [flush] for want of a sync word. */
+    /** Buffers dropped since the last [configure] or [flush] for want of a sync word. */
     private var unsyncedBuffers = 0
 
     /** Whether the sink has yet to take all of the last buffer it was offered. */
@@ -508,7 +511,7 @@ internal class PcmPreferringAudioSink(
         stalledTracks = 0
         failedOpens = 0
         isByteSwapped = false
-        isByteOrderKnown = false
+        syncNeeded = true
         splitWord = null
         reordered = null
     }
@@ -541,24 +544,29 @@ internal class PcmPreferringAudioSink(
     }
 
     /**
-     * Moves the first [buffer] of a new AC-3 or E-AC-3 track to its first sync word, so that the receiver
-     * starts on a whole frame. Containers such as AVI may cut frames anywhere. Later buffers continue the
-     * same stream of bytes and are left alone. Returns false to drop a [buffer] that has no sync word.
+     * Moves the first [buffer] of a new AC-3 or E-AC-3 track or item to its first sync word, so that the
+     * receiver starts on a whole frame, and learns the byte order from it. Containers such as AVI may cut
+     * frames anywhere. Later buffers continue the same stream of bytes and are left alone. Returns false to
+     * drop a [buffer] that has no sync word.
      *
      * Media3 reads the whole header of the first buffer without checking its size, so never pass it less.
      */
     private fun startsOnSyncWord(buffer: ByteBuffer): Boolean {
-        if (!hasDolbySyncWords || takenFromUs != C.TIME_UNSET || refusedLast) return true
+        if (!hasDolbySyncWords || !syncNeeded || refusedLast) return true
         val start = buffer.position()
-        for (i in start..buffer.limit() - DOLBY_HEADER_SIZE) {
-            // Some files store AC-3 as little-endian words; see [inByteOrder].
-            if (isDolbyHeader(buffer, i) || (i == start && isDolbyHeader(buffer, i, swapped = true))) {
-                buffer.position(i)
-                return true
-            }
-        }
+        val positions = start..buffer.limit() - DOLBY_HEADER_SIZE
+        // Some files store AC-3 as little-endian words; see [inByteOrder]. Further in, where a header may
+        // turn up by chance, the usual order comes first.
+        val swappedAtStart = !positions.isEmpty() && isDolbyHeader(buffer, start, swapped = true)
+        val usual = if (swappedAtStart) null else positions.firstOrNull { isDolbyHeader(buffer, it) }
+        val sync = usual ?: positions.firstOrNull { isDolbyHeader(buffer, it, swapped = true) }
         // After that many, not a stream this can judge.
-        return unsyncedBuffers++ >= MAX_UNSYNCED_BUFFERS && buffer.remaining() >= DOLBY_HEADER_SIZE
+        if (sync == null && (unsyncedBuffers++ < MAX_UNSYNCED_BUFFERS || positions.isEmpty())) return false
+        buffer.position(sync ?: start)
+        isByteSwapped = sync != null && usual == null
+        splitWord = null
+        syncNeeded = false
+        return true
     }
 
     /**
@@ -571,16 +579,6 @@ internal class PcmPreferringAudioSink(
     private fun inByteOrder(buffer: ByteBuffer): ByteBuffer {
         if (!hasDolbySyncWords) return buffer
         reordered?.let { return it }
-        if (!isByteOrderKnown && buffer.remaining() >= DOLBY_HEADER_SIZE) {
-            val start = buffer.position()
-            val swapped = isDolbyHeader(buffer, start, swapped = true)
-            // An item that starts in the middle of a frame is taken to be like the one before.
-            if (swapped || isDolbyHeader(buffer, start)) {
-                isByteSwapped = swapped
-                splitWord = null
-            }
-            isByteOrderKnown = true
-        }
         if (!isByteSwapped) return buffer
         val source = buffer.duplicate()
         if (reorderedStorage.capacity() <= source.remaining()) {
