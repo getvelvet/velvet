@@ -1,4 +1,5 @@
 const std = @import("std");
+const clips = @import("clips.zig");
 
 pub const MediaKind = enum {
     movie,
@@ -762,6 +763,26 @@ pub const LibraryDiscovery = struct {
     has_movies: bool = false,
     has_tv: bool = false,
     has_anime: bool = false,
+    /// `library:collections` has something for this viewer.
+    has_collections: bool = false,
+    custom_tabs: []LibraryCustomTab = &.{},
+
+    pub fn deinit(self: *LibraryDiscovery, allocator: std.mem.Allocator) void {
+        for (self.custom_tabs) |*tab| tab.deinit(allocator);
+        allocator.free(self.custom_tabs);
+        self.* = .{};
+    }
+};
+
+/// A library the household gave a tab of its own. Its feed is `library:custom:<id>`.
+pub const LibraryCustomTab = struct {
+    id: []u8 = &.{},
+    label: []u8 = &.{},
+
+    pub fn deinit(self: *LibraryCustomTab, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.label);
+    }
 };
 
 pub const FilterTab = enum(usize) {
@@ -800,6 +821,8 @@ pub const ScreenMode = enum {
     detail,
     /// Full-screen Crew/Connection Wall (Monolith canvas, no video hole).
     connection_wall,
+    /// The videos behind a `collection:*` folder card.
+    collection,
 };
 
 pub const FocusZone = enum {
@@ -832,6 +855,12 @@ pub const FocusZone = enum {
     post_episode_actions,
     household,
     library_filter,
+    /// Extras of the title on Detail, and below the episodes on Seasons & Episodes.
+    detail_extras,
+    series_extras,
+    /// Sort pill and rows of an open folder card.
+    collection_sort,
+    collection_list,
 };
 
 pub const SettingsTab = enum(usize) {
@@ -1210,6 +1239,8 @@ pub const HistoryActionKind = enum {
     external_watched,
     /// Something was watched or unwatched, in any scope, and no card needs to be told.
     watch_changed,
+    /// Where another screen is in a folder video or extra. Moves it in the lists that show it, and nothing else.
+    clip_progress,
     profiles,
     radar,
 
@@ -1217,7 +1248,7 @@ pub const HistoryActionKind = enum {
     pub fn changesWatchState(self: HistoryActionKind) bool {
         return switch (self) {
             .remove, .restore, .external_remove, .mark_watched, .external_watched, .watch_changed => true,
-            .set_saved, .external_saved, .profiles, .radar => false,
+            .set_saved, .external_saved, .clip_progress, .profiles, .radar => false,
         };
     }
 
@@ -1230,6 +1261,7 @@ pub const HistoryActionKind = enum {
         if (std.mem.eql(u8, s, "external_saved")) return .external_saved;
         if (std.mem.eql(u8, s, "external_watched")) return .external_watched;
         if (std.mem.eql(u8, s, "watch_changed")) return .watch_changed;
+        if (std.mem.eql(u8, s, "clip_progress")) return .clip_progress;
         if (std.mem.eql(u8, s, "profiles")) return .profiles;
         if (std.mem.eql(u8, s, "radar")) return .radar;
         return null;
@@ -1283,7 +1315,7 @@ pub const DiscoveryCatalog = struct {
         for (self.categories) |*c| c.deinit(allocator);
         if (self.categories.len > 0) allocator.free(self.categories);
         self.categories = &.{};
-        self.library = .{};
+        self.library.deinit(allocator);
     }
 };
 
@@ -1417,6 +1449,7 @@ pub const SeriesDetail = struct {
     work_native: bool = false,
     /// The media id this detail answers when it differs from `item.id` (a legacy `anime:<tmdb>` open).
     request_media_id: ?[]u8 = null,
+    extras: []clips.Clip = &.{},
 
     pub fn deinit(self: *SeriesDetail, allocator: std.mem.Allocator) void {
         self.item.deinit(allocator);
@@ -1425,6 +1458,7 @@ pub const SeriesDetail = struct {
         if (self.seasons.len > 0) allocator.free(self.seasons);
         freeEpisodes(allocator, self.episodes);
         if (self.next_up) |*n| n.deinit(allocator);
+        clips.free(allocator, self.extras);
     }
 };
 

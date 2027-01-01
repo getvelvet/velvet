@@ -35,6 +35,39 @@ class ProtocolV2Test {
         assertEquals(EngineCommand.LoadFeed("x", 1, false), parse("""{"cmd":"load_feed","feed":"x","genre":"Noir"}"""))
         assertEquals(EngineCommand.FetchLibraryFacets("movies"), parse("""{"cmd":"fetch_library_facets","section":"movies"}"""))
         assertNull(parse("""{"cmd":"fetch_library_facets"}"""))
+        assertEquals(EngineCommand.FetchLibraryFacets("custom:kids"), parse("""{"cmd":"fetch_library_facets","section":"custom:kids"}"""))
+        assertEquals(
+            EngineCommand.LoadFeed("library:custom:kids:az", 1, false, LibraryFilter("unwatched", null, null, null)),
+            parse("""{"cmd":"load_feed","feed":"library:custom:kids:az","page":1,"append":false,"watch":"unwatched"}"""),
+        )
+    }
+
+    @Test
+    fun parsesFolderAndExtrasRequests() {
+        assertEquals(
+            EngineCommand.LoadCollection("collection:local:home:00ff", 7),
+            parse("""{"cmd":"load_collection","id":"collection:local:home:00ff","gen":7}"""),
+        )
+        assertNull(parse("""{"cmd":"load_collection","gen":7}"""))
+        assertEquals(EngineCommand.LoadExtras("movie:7", null, null, 2), parse("""{"cmd":"load_extras","media_id":"movie:7","gen":2}"""))
+        assertEquals(
+            EngineCommand.LoadExtras("series:42", "95396", null, 3),
+            parse("""{"cmd":"load_extras","media_id":"series:42","show_id":"95396","gen":3}"""),
+        )
+        assertEquals(
+            EngineCommand.LoadExtras("al:21", null, 77, 4),
+            parse("""{"cmd":"load_extras","media_id":"al:21","work_id":77,"gen":4}"""),
+        )
+        assertNull(parse("""{"cmd":"load_extras","gen":4}"""))
+    }
+
+    @Test
+    fun anAnimeWorkKeepsItsExtrasAsASeries() {
+        val extras = """[{"id":"local:x","title":"Clean Opening","kind":"trailer"}]"""
+        val work = JSONObject("""{"work_id":71,"item":{"id":"work:71","kind":"anime","title":"Show"},"units":[],"extras":$extras}""")
+        assertEquals("local:x", WorkDetailAdapter.toSeriesDetailJson(work).getJSONArray("extras").getJSONObject(0).getString("id"))
+        work.remove("extras")
+        assertFalse(WorkDetailAdapter.toSeriesDetailJson(work).has("extras"))
     }
 
     @Test

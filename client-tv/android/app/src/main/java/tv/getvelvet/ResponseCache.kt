@@ -39,6 +39,9 @@ class ResponseCache(
         if (askedAtRevision == revision) entries[key] = Entry(json, titles, now())
     }
 
+    /** Whether any answer kept here shows [title]. */
+    fun shows(title: String): Boolean = entries.values.any { title in it.titles }
+
     /** A title's progress changed: forget every answer that shows it. */
     fun invalidate(title: String) {
         revision++

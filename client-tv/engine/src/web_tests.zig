@@ -113,12 +113,12 @@ fn wallCore(count: usize, has_more: bool) !*abi.WasmCore {
     return core;
 }
 
-test "ABI v4 keeps the original regions and appends the household zone" {
-    try t.expectEqual(@as(u32, 4), abi.ABI_VERSION);
-    try t.expectEqual(@as(u32, 4), (fb.FrameBlock{}).abi_version);
+test "ABI v5 keeps the original regions and appends the collection one" {
+    try t.expectEqual(@as(u32, 5), abi.ABI_VERSION);
+    try t.expectEqual(@as(u32, 5), (fb.FrameBlock{}).abi_version);
     try t.expectEqual(@as(u32, 27), @backingInt(types.FocusZone.household));
-    try t.expectEqual(@as(usize, 12), fb.REGION_COUNT);
-    const names = [_][]const u8{ "chrome", "browse", "detail", "series", "picker", "overlays", "playback", "settings", "search", "wall", "hero", "grid" };
+    try t.expectEqual(@as(usize, 13), fb.REGION_COUNT);
+    const names = [_][]const u8{ "chrome", "browse", "detail", "series", "picker", "overlays", "playback", "settings", "search", "wall", "hero", "grid", "collection" };
     inline for (@typeInfo(fb.Region).@"enum".field_names, @typeInfo(fb.Region).@"enum".field_values, 0..) |f_name, f_value, i| {
         try t.expectEqual(i, f_value);
         try t.expectEqualStrings(names[i], f_name);

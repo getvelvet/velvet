@@ -327,6 +327,15 @@ object VelvetNativeBridge {
     /** `GET /api/v1/library/facets` body verbatim; [EnginePayloads.REQUEST_FAILED] ends the wait for it. */
     external fun nativeSetLibraryFacetsJson(json: String)
 
+    /**
+     * `GET /api/v1/library/collection/{id}` body verbatim for the `load_collection` that carried [gen],
+     * [EnginePayloads.COLLECTION_MISSING] once it is gone or blocked, or [EnginePayloads.REQUEST_FAILED].
+     */
+    external fun nativeSetCollectionJson(json: String, gen: Int)
+
+    /** The `extras` of a detail body, as `{"extras":[…]}`, for the `load_extras` that carried [gen]. */
+    external fun nativeSetExtrasJson(json: String, gen: Int)
+
     /** Live playback audio & subtitle tracks + OSD pill labels for the Projectionist Rail. */
     external fun nativeSetPlaybackTracksJson(json: String)
 

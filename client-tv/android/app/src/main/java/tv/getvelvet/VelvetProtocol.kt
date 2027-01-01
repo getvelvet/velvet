@@ -209,6 +209,12 @@ sealed interface EngineCommand {
     ) : EngineCommand
 
     data class FetchLibraryFacets(val section: String) : EngineCommand
+
+    /** The videos behind a `collection:*` folder card. [gen] goes back with the answer. */
+    data class LoadCollection(val id: String, val gen: Int) : EngineCommand
+
+    /** The extras of the title on screen, read from the detail of [showId], [workId] or else [mediaId]. */
+    data class LoadExtras(val mediaId: String, val showId: String?, val workId: Long?, val gen: Int) : EngineCommand
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
 
@@ -590,6 +596,10 @@ sealed interface EngineCommand {
                     )
                 }
                 "fetch_library_facets" -> o.str("section")?.let(::FetchLibraryFacets)
+                "load_collection" -> o.str("id")?.let { LoadCollection(it, o.intOrNull("gen") ?: 0) }
+                "load_extras" -> o.str("media_id")?.let {
+                    LoadExtras(it, o.str("show_id"), o.longOrNull("work_id")?.takeIf { id -> id > 0L }, o.intOrNull("gen") ?: 0)
+                }
                 "load_series" -> {
                     val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
                     val showId = MediaIds.commandShowId(o)
@@ -1446,6 +1456,12 @@ object EnginePayloads {
      */
     const val REQUEST_FAILED = ""
 
+    /** The answer to a `load_collection` whose folder is gone or not for this viewer, which no retry helps. */
+    const val COLLECTION_MISSING = """{"missing":true}"""
+
+    /** The same for the `load_extras` of such a title. */
+    const val NO_EXTRAS = """{"extras":[]}"""
+
     /** Idempotent close for the engine's source picker; no-op when already closed. */
     const val CLOSE_PICKER = """{"close":true}"""
 
@@ -1596,6 +1612,14 @@ object EnginePayloads {
         .put("action", "watch_changed")
         .put("ok", true)
         .put("media_id", mediaId)
+        .toString()
+
+    /** Where another screen is in the folder video or extra [mediaId], for the list it is shown in. */
+    fun clipProgress(mediaId: String, progress: JSONObject): String = JSONObject()
+        .put("action", "clip_progress")
+        .put("ok", true)
+        .put("media_id", mediaId)
+        .put("latest_progress", progress)
         .toString()
 
     /** Target media ID for a movie playback watched echo: the played film itself, never a parent franchise. */
@@ -3401,6 +3425,7 @@ object WorkDetailAdapter {
             // for a legacy `anime:<tmdb>` open, which request it answers.
             .put("work_native", true)
         if (fallbackMediaId != null) out.put("request_media_id", fallbackMediaId)
+        workDetail.optJSONArray("extras")?.let { out.put("extras", it) }
 
         workDetail.optJSONObject("next_up")?.let { nu ->
             val nuWorkId = nu.longOrNull("work_id") ?: activeWorkId
@@ -3861,12 +3886,56 @@ internal class RemoteWatchStates {
         return units.put(progress.intOrNull("season") to progress.intOrNull("episode"), state) != state
     }
 
+    /** The last report on each folder video and extra, and the [clipRevision] it brought. */
+    private val clipReports = HashMap<String, Pair<JSONObject, Long>>()
+
+    /** Counts the reports in [noteClip]. Read it before asking the Brain for a list of clips. */
+    var clipRevision = 0L
+        private set
+
+    fun noteClip(mediaId: String, progress: JSONObject) {
+        clipReports[MediaIds.normalize(mediaId)] = progress to ++clipRevision
+    }
+
+    /** True when [progress] was sent before the last report on the clip [mediaId]. */
+    fun isOutdatedClip(mediaId: String, progress: JSONObject): Boolean =
+        clipReports[MediaIds.normalize(mediaId)]?.let { (last, _) -> isLater(last, progress) } == true
+
+    /**
+     * Brings the clips of [body] up to the reports that came after it was asked for, at [clipRevision]
+     * [asked]: the Brain may have answered before it heard of them. True when that changed any.
+     */
+    fun freshenClips(body: JSONObject, asked: Long): Boolean {
+        if (clipReports.isEmpty()) return false
+        var changed = false
+        for (list in arrayOf("items", "extras")) {
+            for (clip in body.optJSONArray(list)?.objects().orEmpty()) {
+                val id = clip.str("media_id") ?: clip.str("id") ?: continue
+                val (report, at) = clipReports[MediaIds.normalize(id)] ?: continue
+                if (at <= asked || isLater(clip.optJSONObject("progress"), report)) continue
+                clip.put("progress", report)
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /** Both dated, and [progress] after [report]. */
+    private fun isLater(progress: JSONObject?, report: JSONObject): Boolean {
+        fun at(o: JSONObject?) = o?.str("last_played")?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        return (at(progress) ?: return false) > (at(report) ?: return false)
+    }
+
     /** Something other than a report from another screen changed [mediaId]. */
     fun forget(mediaId: String) {
         titles.remove(MediaIds.canonicalTitleKey(mediaId))
+        clipReports.remove(MediaIds.normalize(mediaId))
     }
 
-    fun clear() = titles.clear()
+    fun clear() {
+        titles.clear()
+        clipReports.clear()
+    }
 }
 
 internal object ServiceNotices {

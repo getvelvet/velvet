@@ -58,8 +58,9 @@ fn zoneAllowedInActiveLayer(s: *const AppState, zone: types.FocusZone) bool {
     if (s.libraryFiltersOpen()) return zone == .library_filter;
 
     return switch (s.screen_mode) {
-        .detail => zone == .detail_actions or zone == .detail_connections,
-        .series_detail => zone == .series_seasons or zone == .series_episodes,
+        .detail => zone == .detail_actions or zone == .detail_connections or zone == .detail_extras,
+        .series_detail => zone == .series_seasons or zone == .series_episodes or zone == .series_extras,
+        .collection => zone == .collection_sort or zone == .collection_list,
         .connection_wall => zone == .wall_siblings or zone == .wall_grid,
         .browse => switch (s.section) {
             .settings => zone == .settings_tabs or zone == .content_grid or zone == .settings_options,
@@ -243,6 +244,25 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             if (index >= s.detail_conn_count) return false;
             s.focus_zone = .detail_connections;
             s.detail_conn_idx = index;
+            return true;
+        },
+        .detail_extras, .series_extras => {
+            const extras = if (zone == .detail_extras) s.detail_extras else s.series.extras;
+            if (index >= extras.len) return false;
+            s.focus_zone = zone;
+            s.extra_idx = index;
+            return true;
+        },
+        .collection_sort => {
+            if (!s.collection.sortable()) return false;
+            s.focus_zone = zone;
+            return true;
+        },
+        .collection_list => {
+            // Without rows the line that stands in for them takes the click: it retries.
+            if (index >= @max(1, s.collection.folder.clips.len)) return false;
+            s.focus_zone = zone;
+            s.collection.idx = index;
             return true;
         },
         .wall_siblings => {

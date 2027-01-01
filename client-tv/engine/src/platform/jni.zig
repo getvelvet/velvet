@@ -182,6 +182,36 @@ pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetLibraryFacetsJson(
     }.call);
 }
 
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetCollectionJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+    gen: jni.jint,
+) callconv(.c) void {
+    const eng = engine.getGlobal() orelse return;
+    const Ctx = struct { e: *engine.VelvetEngine, gen: u32 };
+    withJString(env, json, Ctx{ .e = eng, .gen = @bitCast(gen) }, struct {
+        fn call(ctx: Ctx, s: []const u8) void {
+            ctx.e.setCollectionJson(s, ctx.gen);
+        }
+    }.call);
+}
+
+pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetExtrasJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+    gen: jni.jint,
+) callconv(.c) void {
+    const eng = engine.getGlobal() orelse return;
+    const Ctx = struct { e: *engine.VelvetEngine, gen: u32 };
+    withJString(env, json, Ctx{ .e = eng, .gen = @bitCast(gen) }, struct {
+        fn call(ctx: Ctx, s: []const u8) void {
+            ctx.e.setExtrasJson(s, ctx.gen);
+        }
+    }.call);
+}
+
 pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetSeriesJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,

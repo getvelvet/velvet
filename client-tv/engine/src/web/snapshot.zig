@@ -14,6 +14,7 @@ const dye = @import("../core/dye.zig");
 const qr = @import("../core/qr.zig");
 const clock = @import("../core/clock.zig");
 const library_filter = @import("../core/library_filter.zig");
+const clips = @import("../core/clips.zig");
 const state_mod = @import("../core/state.zig");
 const fb = @import("frame_block.zig");
 const AppState = state_mod.AppState;
@@ -344,6 +345,7 @@ fn writeRegion(region: fb.Region, s: *const AppState, w: anytype) !void {
         .wall => try writeWall(s, w),
         .hero => try writeHero(s, w),
         .grid => try writeGrid(s, w),
+        .collection => try writeCollection(s, w),
     }
 }
 
@@ -510,6 +512,47 @@ fn writeHero(s: *const AppState, w: anytype) !void {
     else
         null) else null;
     try jopt(w, un_str);
+    try w.writeAll(",\"ok_label\":");
+    try jopt(w, if (hero) |it| AppState.browseOkLabel(it, s.isContinueWatchingTab()) else null);
+    try w.writeAll(",\"has_details\":");
+    try jbool(w, if (hero) |it| !clips.isCollection(it.id) else false);
+    try w.writeByte('}');
+}
+
+/// `items[i]` is clip `first + i`, which is its pointer index.
+fn writeClips(w: anytype, list: []const clips.Clip, first: usize, brief: bool) !void {
+    try w.writeByte('[');
+    for (list, first..) |*clip, i| {
+        if (i > first) try w.writeByte(',');
+        var buf: [96]u8 = undefined;
+        try w.print("{{\"index\":{d},\"title\":", .{i});
+        try jstr(w, clip.title);
+        try w.writeAll(",\"meta\":");
+        try jstr(w, if (brief) clip.metaLine(&buf, .brief) else clip.metaLine(&buf, .full));
+        try w.writeAll(",\"still\":");
+        try jopt(w, clip.still_path);
+        try w.writeAll(",\"watched\":");
+        try jbool(w, clip.isWatched());
+        try w.writeAll(",\"resume\":");
+        try jbool(w, clip.hasResume());
+        try w.print(",\"percent\":{d:.1}}}", .{(clip.startedFraction() orelse 0) * 100});
+    }
+    try w.writeByte(']');
+}
+
+fn writeCollection(s: *const AppState, w: anytype) !void {
+    if (s.screen_mode != .collection) return w.writeAll("null");
+    const c = &s.collection;
+    try w.writeAll("{\"title\":");
+    try jstr(w, c.title());
+    try w.writeAll(",\"status\":");
+    try jopt(w, c.status());
+    try w.writeAll(",\"can_retry\":");
+    try jbool(w, c.load_failed and c.folder.clips.len == 0);
+    try w.writeAll(",\"sort_label\":");
+    try jopt(w, if (c.sortable()) c.order.label() else null);
+    try w.writeAll(",\"items\":");
+    try writeClips(w, c.folder.clips, 0, false);
     try w.writeByte('}');
 }
 
@@ -586,7 +629,13 @@ fn writeDetail(s: *const AppState, w: anytype) !void {
         try jstr(w, c.name());
         try w.writeByte('}');
     }
-    try w.writeAll("]}");
+    // The slots on screen, out of `extra_count`.
+    const in_extras = s.focus_zone == .detail_extras;
+    const first = clips.windowStart(s.detail_extras.len, if (in_extras) s.extra_idx else 0, state_mod.DETAIL_EXTRAS_VISIBLE);
+    const last = @min(s.detail_extras.len, first + state_mod.DETAIL_EXTRAS_VISIBLE);
+    try w.print("],\"extra_idx\":{d},\"extra_count\":{d},\"extras\":", .{ s.extra_idx, s.detail_extras.len });
+    try writeClips(w, s.detail_extras[first..last], first, true);
+    try w.writeByte('}');
 }
 
 fn detailActionLabel(s: *const AppState, act: types.DetailAction, focused: bool, buf: *[48]u8) []const u8 {
@@ -679,7 +728,9 @@ fn writeSeries(s: *const AppState, w: anytype) !void {
         if (ep.progress) |p| try w.print("{d:.1}", .{p.percent}) else try w.writeAll("0");
         try w.writeByte('}');
     }
-    try w.writeAll("]}");
+    try w.print("],\"extra_idx\":{d},\"extras\":", .{s.extra_idx});
+    try writeClips(w, s.series.extras, 0, false);
+    try w.writeByte('}');
 }
 
 fn writePicker(s: *const AppState, w: anytype) !void {

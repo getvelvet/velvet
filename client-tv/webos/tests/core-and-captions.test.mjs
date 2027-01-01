@@ -303,13 +303,13 @@ function snapshotBytes(host, mask) {
   return new Uint32Array(host.memory.buffer)[ptr >>> 2];
 }
 
-test("ABI v3 appends household focus and preserves all twelve snapshot regions", () => {
-  assert.equal(ABI.ABI_VERSION, 4);
+test("ABI v5 appends the folder region and keeps every older region and household focus in place", () => {
+  assert.equal(ABI.ABI_VERSION, 5);
   assert.equal(ABI.FocusZone.household, ABI.FocusZone.post_episode_actions + 1);
-  assert.equal(ABI.REGION_COUNT, 12);
+  assert.equal(ABI.REGION_COUNT, 13);
   assert.deepEqual(
     Object.keys(ABI.Region).sort((a, b) => ABI.Region[a] - ABI.Region[b]),
-    ["chrome", "browse", "detail", "series", "picker", "overlays", "playback", "settings", "search", "wall", "hero", "grid"],
+    ["chrome", "browse", "detail", "series", "picker", "overlays", "playback", "settings", "search", "wall", "hero", "grid", "collection"],
   );
   assert.equal(ABI.Region.hero, 10);
   assert.equal(ABI.Region.grid, 11);
@@ -866,7 +866,9 @@ test("Brain helpers compose Search HomeSnapshot, merge Discovery lanes, and adap
     ],
     total_units: 23,
     next_up: { work_id: 118, unit: 6, title: "It's Like That", resume_secs: 0, is_resume: false },
+    extras: [{ id: "local:x", title: "Clean Opening", kind: "trailer" }],
   }), null, "anime:95479"));
+  assert.equal(adapted.extras[0].id, "local:x");
   assert.equal(adapted.active_season, 2);
   assert.equal(adapted.seasons.length, 2);
   assert.equal(adapted.seasons[1].name, "Season 2");
@@ -1101,4 +1103,71 @@ test("a facets body the core refuses still ends the wait and redraws at once", a
   host.tick(0.001);
   assert.ok(host.dirtyRegionMask() & (1 << ABI.Region.browse));
   assert.equal(host.readSnapshot(1 << ABI.Region.browse).browse.loading, false);
+});
+
+test("Wasm32 core opens a folder card from a custom tab, sorts it, plays a video and a film's extra", async () => {
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(readWasm("velvet_core.wasm"), 0);
+  const { Region, FocusZone: FZ, DpadAction: DPAD, PointerKind, ScreenMode } = ABI;
+  let sent = [];
+  const settle = () => { host.tick(0.016); sent = sent.concat(host.drainCommands()); };
+  const give = (kind, body, arg = 0) => { assert.equal(host.feed(ABI.FeedKind[kind], JSON.stringify(body), arg), 0); settle(); };
+  const press = action => { host.dpad(DPAD[action], false); settle(); };
+  const click = (zone, i) => { host.pointer(PointerKind.click, FZ[zone], i); settle(); };
+  const last = cmd => sent.filter(c => c.cmd === cmd).at(-1);
+  const region = name => host.readSnapshot(1 << Region[name])[name];
+
+  give("home", { rails: [] });
+  give("discovery", { categories: [], library: { enabled: true, library_only: true, sections: ["movies"],
+    has_collections: true, custom_tabs: [{ id: "kids", label: "Kids & Family" }] } });
+  const labels = region("browse").tabs.map(t => t.label);
+  assert.deepEqual(labels.slice(-2), ["Kids & Family", "Collections"]);
+
+  click("top_tabs", labels.length - 2);
+  assert.equal(last("load_feed").feed, "library:custom:kids");
+  assert.equal(last("fetch_library_facets").section, "custom:kids");
+  give("feed", { feed: "library:custom:kids", title: "Kids & Family", section: "library", page: 1, has_more: false, items: [
+    { id: "collection:trips", kind: "movie", title: "Trips" }, { id: "movie:7", kind: "movie", title: "Seven" }] }, feedArg(last("load_feed")));
+  press("down");
+  assert.equal(host.u32("focus_zone"), FZ.content_grid);
+  assert.equal(region("hero").ok_label, "Open");
+  assert.equal(region("hero").has_details, false);
+
+  press("select");
+  assert.equal(host.u32("screen_mode"), ScreenMode.collection);
+  const load = last("load_collection");
+  assert.equal(load.id, "collection:trips");
+  const videos = { id: "collection:trips", title: "Trips", items: [
+    { media_id: "local:a", title: "Alps", filename: "Alps.mp4", duration_secs: 1200, added_at: "2026-05-01T10:00:00Z",
+      progress: { position_secs: 300, duration_secs: 1200, percent: 25, watched: false } },
+    { media_id: "local:b", title: "Beach", filename: "Beach.mp4", duration_secs: 600, added_at: "2026-07-01T10:00:00Z" }] };
+  give("collection", videos, load.gen + 1);
+  assert.deepEqual(region("collection").items, [], "an answer to another request is not shown");
+  give("collection", videos, load.gen);
+  assert.deepEqual(region("collection").items.map(c => [c.index, c.title, c.percent, c.resume]),
+    [[0, "Alps", 25, true], [1, "Beach", 0, false]]);
+  click("collection_sort", 0);
+  assert.deepEqual(region("collection").items.map(c => c.title), ["Beach", "Alps"]);
+  sent = [];
+  click("collection_list", 0);
+  assert.ok(sent.some(c => JSON.stringify(c).includes('"local:b"')), "OK plays the video under its own id");
+  press("back");
+  if (host.u32("screen_mode") !== ScreenMode.browse) press("back");
+  assert.equal(host.u32("screen_mode"), ScreenMode.browse);
+  assert.equal(host.u32("focus_zone"), FZ.content_grid);
+  assert.equal(region("collection"), null);
+  assert.equal(region("hero").item.id, "collection:trips");
+
+  press("right");
+  press("long_select");
+  assert.equal(host.u32("screen_mode"), ScreenMode.detail);
+  const ask = last("load_extras");
+  assert.equal(ask.media_id, "movie:7");
+  give("extras", { extras: [{ id: "local:x", title: "Making Seven", kind: "behind_the_scenes", duration_secs: 480 }] }, ask.gen);
+  const detail = region("detail");
+  assert.equal(detail.extra_count, 1);
+  assert.equal(detail.extras[0].title, "Making Seven");
+  sent = [];
+  click("detail_extras", 0);
+  assert.ok(sent.some(c => JSON.stringify(c).includes('"local:x"')), "OK plays the extra under its own id");
 });

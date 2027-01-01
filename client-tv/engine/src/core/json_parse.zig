@@ -2,6 +2,7 @@ const std = @import("std");
 const dye = @import("dye.zig");
 const types = @import("types.zig");
 const clock = @import("clock.zig");
+const library_filter = @import("library_filter.zig");
 const payloads = @import("json_payloads.zig");
 const wire = @import("kiln-core").json.cursor;
 
@@ -404,6 +405,35 @@ pub fn parseResumePrompt(a: Allocator, bytes: []const u8) !types.ResumePromptPay
     return out;
 }
 
+/// `custom_tabs` of the Library summary. A tab whose feed the engine could not name is left out.
+fn customTabs(r: *Cursor) Error![]types.LibraryCustomTab {
+    if (!try r.begin('[')) return &.{};
+    var list: std.ArrayList(types.LibraryCustomTab) = .empty;
+    errdefer {
+        for (list.items) |*tab| tab.deinit(r.a);
+        list.deinit(r.a);
+    }
+    var arr = Array{};
+    while (try r.nextElement(&arr)) {
+        if (!try r.begin('{')) continue;
+        const tab = try list.addOne(r.a);
+        tab.* = .{};
+        var row = Object{};
+        defer row.deinit(r.a);
+        while (try r.field(enum { id, label }, &row)) |key| switch (key) {
+            .id => tab.id = try r.string(),
+            .label => tab.label = try r.string(),
+        };
+        if (!library_filter.validTabId(tab.id)) {
+            tab.deinit(r.a);
+            list.items.len -= 1;
+        } else if (tab.label.len == 0) {
+            tab.label = try r.a.dupe(u8, tab.id);
+        }
+    }
+    return list.toOwnedSlice(r.a);
+}
+
 /// Parses `velvet_proto::DiscoveryCatalog` (Genres & curated Lists per section, plus optional Library summary).
 pub fn parseDiscovery(a: Allocator, bytes: []const u8) !types.DiscoveryCatalog {
     var r = try start(a, bytes, error.InvalidDiscovery);
@@ -413,6 +443,7 @@ pub fn parseDiscovery(a: Allocator, bytes: []const u8) !types.DiscoveryCatalog {
         list.deinit(a);
     }
     var library = types.LibraryDiscovery{};
+    errdefer library.deinit(a);
     var obj = Object{};
     defer obj.deinit(a);
     while (try r.field(enum { categories, library }, &obj)) |top_key| switch (top_key) {
@@ -446,9 +477,11 @@ pub fn parseDiscovery(a: Allocator, bytes: []const u8) !types.DiscoveryCatalog {
             if (!try r.begin('{')) continue;
             var lib_obj = Object{};
             defer lib_obj.deinit(a);
-            while (try r.field(enum { enabled, library_only, sections }, &lib_obj)) |lk| switch (lk) {
+            while (try r.field(enum { enabled, library_only, sections, custom_tabs, has_collections }, &lib_obj)) |lk| switch (lk) {
                 .enabled => library.enabled = (try r.boolean()) orelse false,
                 .library_only => library.library_only = (try r.boolean()) orelse false,
+                .has_collections => library.has_collections = (try r.boolean()) orelse false,
+                .custom_tabs => library.custom_tabs = try customTabs(&r),
                 .sections => {
                     if (!try r.begin('[')) continue;
                     var sarr = Array{};

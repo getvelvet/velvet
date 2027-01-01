@@ -679,3 +679,34 @@ test "Filter pill and menu lay out beside Sort, trap focus, and keep the focused
     try expectEqualStrings("library.filter", cpu.driver.semantics().publicFocusId() orelse return error.MissingFocus);
     try expectEqualStrings("A rather long tag 255", (try node(cpu, "library.filter")).label);
 }
+
+test "the tabs that fit never push Sort and Filter out of the bar, however wide they are" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    app.setReducedMotion(true);
+    // One more letter at a time, so that some width leaves less than a gap to spare.
+    for (1..20) |letters| {
+        var json: std.Io.Writer.Allocating = .init(alloc);
+        defer json.deinit();
+        try json.writer.writeAll("{\"categories\":[],\"library\":{\"enabled\":true,\"sections\":[\"movies\",\"tv\"],\"custom_tabs\":[");
+        for (0..12) |i| {
+            try json.writer.print("{s}{{\"id\":\"t{d}\",\"label\":\"", .{ if (i > 0) "," else "", i });
+            try json.writer.splatByteAll('n', letters);
+            try json.writer.writeAll("\"}");
+        }
+        try json.writer.writeAll("]}}");
+        try app.setDiscoveryJson(json.written());
+        if (app.section != .library) {
+            app.openDrawer();
+            app.drawer_idx = std.mem.findScalar(core.types.Section, app.drawerSections(), .library).?;
+            app.onDpad(.select);
+        }
+        try settle(cpu);
+        const pill = try node(cpu, "library.filter");
+        // The bar is 1744 wide and starts at 88.
+        try expect(pill.bounds.x + pill.bounds.w <= 88 + 1744 + 0.5);
+    }
+}

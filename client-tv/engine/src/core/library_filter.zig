@@ -7,8 +7,58 @@ const types = @import("types.zig");
 const Text = @import("household.zig").Text;
 const Allocator = std.mem.Allocator;
 
-/// The Library tab a list of facets belongs to, as in `library:{all,movies,tv,anime}`.
-pub const Scope = enum { all, movies, tv, anime };
+/// A longer id would not fit the feed key whole. Such a tab is left out, never cut short.
+pub const TAB_ID_BYTES = 128;
+
+/// The Library tab a feed or a list of facets belongs to, as in `library:<scope>` and `section=<scope>`.
+pub const Scope = union(enum) {
+    all,
+    movies,
+    tv,
+    anime,
+    collections,
+    /// A library with a tab of its own, by its id.
+    custom: Text(TAB_ID_BYTES),
+
+    const CUSTOM = "custom:";
+    pub const WIRE_BYTES = CUSTOM.len + TAB_ID_BYTES;
+
+    pub fn wireName(self: *const Scope, buf: *[WIRE_BYTES]u8) []const u8 {
+        return switch (self.*) {
+            .custom => |*id| std.fmt.bufPrint(buf, CUSTOM ++ "{s}", .{id.get()}) catch unreachable,
+            else => @tagName(self.*),
+        };
+    }
+
+    fn parse(s: []const u8) ?Scope {
+        if (std.mem.startsWith(u8, s, CUSTOM)) {
+            const id = s[CUSTOM.len..];
+            return if (validTabId(id)) customTab(id) else null;
+        }
+        inline for (.{ .all, .movies, .tv, .anime, .collections }) |fixed| {
+            if (std.mem.eql(u8, s, @tagName(fixed))) return fixed;
+        }
+        return null;
+    }
+
+    pub fn customTab(id: []const u8) Scope {
+        var out = Scope{ .custom = .{} };
+        out.custom.set(id);
+        return out;
+    }
+
+    pub fn eql(a: ?Scope, b: ?Scope) bool {
+        const x = &(a orelse return b == null);
+        const y = &(b orelse return false);
+        if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*)) return false;
+        return x.* != .custom or std.mem.eql(u8, x.custom.get(), y.custom.get());
+    }
+};
+
+/// An id with a colon would read as another feed.
+pub fn validTabId(id: []const u8) bool {
+    return id.len > 0 and id.len <= TAB_ID_BYTES and std.mem.findScalar(u8, id, ':') == null;
+}
 
 pub const Watch = enum {
     all,
@@ -121,8 +171,8 @@ pub fn parseFacets(a: Allocator, bytes: []const u8) !Facets {
     while (try r.field(enum { section, genres, tags, sources }, &obj)) |key| switch (key) {
         .section => {
             const s = try r.text();
-            var buf: [8]u8 = undefined;
-            out.scope = std.meta.stringToEnum(Scope, if (s.len <= buf.len) try s.view(&buf) else "");
+            var buf: [Scope.WIRE_BYTES]u8 = undefined;
+            out.scope = Scope.parse(if (s.len <= buf.len) try s.view(&buf) else "");
         },
         .genres => out.lists.set(.genre, try readOptions(&r, false)),
         .tags => out.lists.set(.tag, try readOptions(&r, false)),

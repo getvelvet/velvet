@@ -4306,3 +4306,339 @@ test("Undo on another screen brings a series back to an In Progress Library, eve
   assert.deepEqual(await episode(2, 0.6, 2), { told: [], reloads: [] });
   assert.deepEqual(await episode(2, 0.9, 3), { told: [], reloads: [] });
 });
+
+test("a folder card's videos are read for this viewer, after the progress just reported, and answer with their gen", async () => {
+  const { start, server, requests, feeds, brain, executeCommand } = shell(sam);
+  await start();
+  const answers = () => feeds.filter(f => f.kind === ABI.FeedKind.collection);
+  const saved = Promise.withResolvers();
+  const path = "library/collection/" + encodeURIComponent("collection:home/vidéos");
+  server.route = req => req.path === "progress" ? saved.promise : req.path === path && response({ title: "Trips", items: [
+    { media_id: "local:a", title: "Alps", duration_secs: 1190, progress: { position_secs: 300, duration_secs: 1190, percent: 25, watched: false } },
+    { media_id: "adapter:b", title: "Beach" }] });
+  brain.postProgress({ media_id: "local:a", position_secs: 300, percent: 25, watched: false });
+  executeCommand({ cmd: "load_collection", id: "collection:home/vidéos", gen: 4 });
+  await flush();
+  assert.equal(requests(path).length, 0);
+  saved.resolve(response({ applied: true }));
+  await flush();
+  const [req] = requests(path);
+  assert.equal(req.headers["X-Velvet-Profile"], sam);
+  assert.equal(req.headers["X-Velvet-Device"], device);
+  assert.equal(req.cache, "no-store");
+  assert.equal(answers().length, 1);
+  assert.equal(answers()[0].arg, 4);
+  assert.deepEqual(answers()[0].data.items.map(v => v.media_id), ["local:a", "adapter:b"]);
+
+  // Each plays like a film of its own, so the player finds its name, length and place.
+  const clip = brain.getIndexedMedia("local:a");
+  assert.equal(clip.kind, "movie");
+  assert.equal(clip.title, "Alps");
+  assert.equal(clip.runtime_mins, 20);
+  assert.equal(clip.progress.position_secs, 300);
+  assert.equal(brain.getIndexedMedia("adapter:b").title, "Beach");
+
+  server.route = req => req.path === path && response({ error: "not_found" }, 404);
+  executeCommand({ cmd: "load_collection", id: "collection:home/vidéos", gen: 5 });
+  await flush();
+  assert.deepEqual(answers().at(-1), { kind: ABI.FeedKind.collection, data: { missing: true }, arg: 5 });
+  server.route = req => req.path === path && response({ error: "offline" }, 503);
+  executeCommand({ cmd: "load_collection", id: "collection:home/vidéos", gen: 6 });
+  await flush();
+  assert.deepEqual(answers().at(-1), { kind: ABI.FeedKind.collection, failed: true, arg: 6 });
+});
+
+test("a folder or extras asked for by the previous viewer never reach the next one", async () => {
+  const { start, server, feeds, el, connectBrain, applySnapshots, executeCommand } = shell(sam);
+  await start();
+  const waiting = [];
+  server.route = req => {
+    if (!/^(library\/collection|media)\//.test(req.path)) return;
+    const pending = Promise.withResolvers();
+    waiting.push(pending);
+    return pending.promise;
+  };
+  applySnapshots({ collection: { title: "Sam's trips", status: null, can_retry: false, sort_label: "Name",
+    items: [{ index: 0, title: "Alps", meta: "20m", still: null, watched: false, resume: false, percent: 0 }] } });
+  assert.equal(el("collection-list").children.length, 1);
+  executeCommand({ cmd: "load_collection", id: "collection:trips", gen: 1 });
+  executeCommand({ cmd: "load_extras", media_id: "movie:7", gen: 1 });
+  await flush();
+  assert.equal(waiting.length, 2);
+  server.route = () => null;
+  server.active = "guest";
+  await connectBrain("http://brain.test:7575/");
+  await flush();
+  assert.equal(el("collection-list").children.length, 0);
+  assert.equal(el("collection-title").textContent, "");
+  waiting[0].resolve(response({ title: "Sam's trips", items: [{ media_id: "local:a" }] }));
+  waiting[1].resolve(response({ extras: [{ id: "local:x", title: "Private" }] }));
+  await flush();
+  assert.ok(!feeds.some(f => f.kind === ABI.FeedKind.collection || f.kind === ABI.FeedKind.extras));
+});
+
+test("extras come from the detail that lists them, carry only the extras, and fail silently", async () => {
+  const { start, server, calls, feeds, brain, executeCommand } = shell(sam);
+  await start();
+  const extras = [{ id: "local:x", title: "Making of", kind: "behind_the_scenes", duration_secs: 480 }];
+  for (const [cmd, path] of [
+    [{ media_id: "movie:7" }, "media/movie:7"],
+    [{ media_id: "series:42", show_id: "95396" }, "series/95396"],
+    [{ media_id: "work:9", work_id: 77 }, "works/77"],
+    [{ media_id: "al:21" }, "works/by-media/al:21"],
+  ]) {
+    server.route = req => decodeURIComponent(req.path) === path && response({ title: "T", overview: "long", extras });
+    executeCommand({ cmd: "load_extras", gen: 3, ...cmd });
+    await flush();
+    assert.equal(decodeURIComponent(calls.at(-1).path), path);
+    assert.equal(calls.at(-1).headers["X-Velvet-Profile"], sam);
+    assert.deepEqual(feeds.at(-1), { kind: ABI.FeedKind.extras, data: { extras }, arg: 3 });
+  }
+  assert.equal(brain.getIndexedMedia("local:x").kind, "movie");
+  const before = feeds.length;
+  server.route = req => req.path.startsWith("media/") && response({ error: "offline" }, 503);
+  executeCommand({ cmd: "load_extras", media_id: "movie:7", gen: 4 });
+  await flush();
+  assert.equal(feeds.length, before);
+});
+
+test("the folder screen renders its videos, sort, empty and retry states, and hints at Resume", () => {
+  const { applySnapshots, applyFrameBlock, state, frame, el } = shell();
+  frame.screen_mode = ABI.ScreenMode.collection;
+  frame.focus_zone = ABI.FocusZone.collection_list;
+  frame.clip_idx = 1;
+  const items = [
+    { index: 0, title: "<Alps>", meta: "20m · Watched", still: "/api/v1/artwork/still/a.jpg", watched: true, resume: false, percent: 0 },
+    { index: 1, title: "Beach", meta: "10m · 4m left", still: null, watched: false, resume: true, percent: 60 }];
+  const folder = { title: "Trips", status: null, can_retry: false, sort_label: "Date Added", items };
+  const show = patch => { applySnapshots({ collection: { ...folder, ...patch } }); applyFrameBlock(); };
+  const hints = () => el("hints-bar").children.map(c => c.children[0].textContent + " " + c.children.slice(1).map(x => x.textContent).join("") + (c.textContent || "")).join("|");
+  show({});
+  assert.equal(el("view-collection").hidden, false);
+  assert.equal(el("view-browse").hidden, true);
+  assert.equal(el("collection-meta").textContent, "2 videos · 1 watched");
+  assert.equal(el("collection-sort").textContent, "Sort: Date Added");
+  const rows = el("collection-list").children;
+  assert.equal(rows[0].children[1].children[0].textContent, "<Alps>");
+  assert.equal(rows[1].children[1].children[2].children[0].style.transform, "scaleX(0.600)");
+  assert.deepEqual({ ...rows[1].dataset }, { z: String(ABI.FocusZone.collection_list), i: "1" });
+  assert.match(rows[1].className, /focused/);
+  assert.doesNotMatch(rows[0].className, /focused/);
+  assert.match(hints(), /Resume/);
+  // A focus move keeps the same rows and follows with its hint.
+  frame.clip_idx = 0;
+  applyFrameBlock();
+  assert.equal(el("collection-list").children[0], rows[0]);
+  assert.match(rows[0].className, /focused/);
+  assert.match(hints(), /Play/);
+  show({ items: [], sort_label: null, status: "Couldn't load", can_retry: true });
+  assert.equal(el("collection-sort").hidden, true);
+  assert.equal(el("collection-status").dataset.z, String(ABI.FocusZone.collection_list));
+  assert.match(hints(), /Try Again/);
+  show({ items: [], sort_label: null, status: "This folder is empty", can_retry: false });
+  assert.deepEqual({ ...el("collection-status").dataset }, {});
+  assert.equal(state.snapshots.collection.items.length, 0);
+});
+
+test("Extras rows show on a film and a show only when there are any, and a folder card offers Open alone", () => {
+  const { renderDetail, renderSeries, renderHints, state, frame, el } = shell();
+  const clip = { index: 3, title: "Making of", meta: "Behind the Scenes", still: null, watched: false, resume: false, percent: 0 };
+  const detail = { item: { id: "movie:7", title: "Seven" }, actions: [], connections: [], extra_idx: 3, extra_count: 5, extras: [clip] };
+  renderDetail(detail);
+  assert.equal(el("detail-extras-wrap").hidden, false);
+  assert.equal(el("detail-extras-count").textContent, "5 extras");
+  assert.deepEqual({ ...el("detail-extras").children[0].dataset }, { z: String(ABI.FocusZone.detail_extras), i: "3" });
+  renderDetail({ ...detail, extra_count: 0, extras: [] });
+  assert.equal(el("detail-extras-wrap").hidden, true);
+  assert.equal(el("detail-extras").children.length, 0);
+
+  const series = { title: "Show", seasons: [], episodes: [], extras: [{ ...clip, index: 0 }], extra_idx: 0 };
+  renderSeries(series);
+  assert.equal(el("series-extras-heading").textContent, "EXTRAS · 1");
+  assert.equal(el("series-extras").children[0].dataset.z, String(ABI.FocusZone.series_extras));
+  renderSeries({ ...series, extras: [] });
+  assert.equal(el("series-extras-heading").hidden, true);
+  assert.equal(el("series-extras").children.length, 0);
+
+  frame.section = ABI.Section.library;
+  frame.focus_zone = ABI.FocusZone.content_grid;
+  const text = node => (node.textContent || "") + (node.children || []).map(text).join(" ");
+  state.snapshots.hero = { ok_label: "Open", has_details: false };
+  renderHints();
+  let shown = el("hints-bar").children.map(text).join("|");
+  assert.match(shown, /Open/);
+  assert.doesNotMatch(shown, /Details/);
+  state.snapshots.hero = { ok_label: "Play", has_details: true };
+  renderHints();
+  shown = el("hints-bar").children.map(text).join("|");
+  assert.match(shown, /Details/);
+});
+
+test("with more libraries than fit, whole tabs around the open one show and Sort and Filter stay", () => {
+  const { renderBrowse, el } = shell();
+  const bar = el("tab-bar");
+  const appendChild = bar.appendChild;
+  bar.appendChild = function (child) { child.offsetWidth = 150; child.hidden = false; appendChild.call(this, child); };
+  bar.clientWidth = 1000;
+  Object.defineProperty(bar, "scrollWidth", { get() { return this.children.filter(c => !c.hidden).length * 166; } });
+  const long = "A library name nobody would fit on a tab";
+  const tabs = Array.from({ length: 10 }, (_, id) => ({ id, label: id === 9 ? long : "Tab " + id }));
+  const show = tab => {
+    renderBrowse({ tabs, tab, initial_loaded: true, library_sort: "recent", library_sort_label: "Recent",
+      library_filter: { label: "Filter", active: false, focused: false } });
+    return bar.children.map((c, i) => c.hidden ? -1 : i).filter(i => i >= 0);
+  };
+  for (const tab of [0, 5, 9]) {
+    const visible = show(tab);
+    assert.ok(visible.includes(tab), `tab ${tab} is on screen`);
+    assert.deepEqual(visible.slice(-2), [10, 11]);
+    assert.ok(visible.length < 10);
+  }
+  assert.ok(bar.children[9].textContent.length <= 26);
+  assert.match(bar.children[9].textContent, /…$/);
+});
+
+test("a folder or extras that are gone or no longer for this viewer leave the screen, and a lost answer changes nothing", async () => {
+  const { start, server, feeds, el, executeCommand } = shell(sam);
+  await start();
+  const blocked = () => response({ code: "CONTENT_BLOCKED", error: "Not available on this profile." }, 403);
+  const gone = () => response({ error: "not_found" }, 404);
+  const lost = () => response({ error: "offline" }, 503);
+  const answer = async (cmd, gen, reply) => {
+    const before = feeds.length;
+    server.route = req => /^(library\/collection|media)\//.test(req.path) && reply();
+    executeCommand({ ...cmd, gen });
+    await flush();
+    return feeds.slice(before);
+  };
+  const folder = { cmd: "load_collection", id: "collection:trips" };
+  const extras = { cmd: "load_extras", media_id: "movie:7" };
+  const missing = arg => [{ kind: ABI.FeedKind.collection, data: { missing: true }, arg }];
+  const none = arg => [{ kind: ABI.FeedKind.extras, data: { extras: [] }, arg }];
+  assert.deepEqual(await answer(folder, 1, blocked), missing(1));
+  assert.equal(el("toast").textContent, "Not available on this profile.");
+  assert.deepEqual(await answer(folder, 2, gone), missing(2));
+  assert.deepEqual(await answer(folder, 3, lost), [{ kind: ABI.FeedKind.collection, failed: true, arg: 3 }]);
+  assert.deepEqual(await answer(extras, 4, blocked), none(4));
+  assert.deepEqual(await answer(extras, 5, gone), none(5));
+  assert.deepEqual(await answer(extras, 6, lost), []);
+});
+
+test("an older answer for a folder or extras never puts back the bookmark a newer one brought", async () => {
+  const { start, server, feeds, brain, timers, executeCommand } = shell(sam);
+  await start();
+  const waiting = [];
+  server.route = req => {
+    if (!/^(library\/collection|media)\//.test(req.path)) return;
+    waiting.push(Promise.withResolvers());
+    return waiting.at(-1).promise;
+  };
+  const at = secs => secs ? { progress: { position_secs: secs, percent: 20, watched: false } } : {};
+  for (const [cmd, kind, id, body] of [
+    [{ cmd: "load_collection", id: "collection:trips" }, "collection", "local:a", secs => ({ items: [{ media_id: "local:a", title: "Alps", ...at(secs) }] })],
+    [{ cmd: "load_extras", media_id: "movie:7" }, "extras", "local:x", secs => ({ extras: [{ id: "local:x", title: "Making of", ...at(secs) }] })],
+  ]) {
+    waiting.length = 0;
+    timers.clear();
+    const before = feeds.length;
+    executeCommand({ ...cmd, gen: 1 });
+    await flush();
+    executeCommand({ ...cmd, gen: 2 });
+    await flush();
+    assert.equal(waiting.length, 2);
+    assert.equal([...timers.values()].filter(t => t.ms === 10000).length, 2, "both give up after ten seconds");
+    waiting[1].resolve(response(body(100)));
+    await flush();
+    waiting[0].resolve(response(body(0)));
+    await flush();
+    assert.equal(brain.getIndexedMedia(id).progress.position_secs, 100);
+    assert.deepEqual(feeds.slice(before).map(f => [f.kind, f.arg]), [[ABI.FeedKind[kind], 2]]);
+  }
+});
+
+test("the newest read of a clip keeps its bookmark, whichever of extras, show or work asked", async () => {
+  const at = secs => secs ? { progress: { position_secs: secs, percent: 20, watched: false } } : {};
+  const extras = { cmd: "load_extras", media_id: "series:42", show_id: "95396", gen: 1 };
+  const show = { cmd: "load_series", tmdb_id: 95396 };
+  const work = { cmd: "load_work", work_id: 77, media_id: "work:77" };
+  const body = secs => ({ item: { id: "series:95396", kind: "series", title: "Show" }, seasons: [], episodes: [],
+    work_id: 77, units: [], extras: [{ id: "local:x", title: "Making of", ...at(secs) }] });
+  for (const [older, newer] of [[extras, show], [extras, work], [show, extras], [work, extras]]) {
+    for (const [oldSecs, newSecs] of [[0, 100], [300, 100], [300, 0]]) {
+      const { start, server, feeds, brain, executeCommand } = shell(sam);
+      await start();
+      const waiting = [];
+      server.route = req => {
+        if (!/^(series|works)\//.test(req.path)) return;
+        waiting.push(Promise.withResolvers());
+        return waiting.at(-1).promise;
+      };
+      executeCommand(older);
+      await flush();
+      executeCommand(newer);
+      await flush();
+      const name = `${older.cmd} ${oldSecs}, then ${newer.cmd} ${newSecs}`;
+      assert.equal(waiting.length, 2, name);
+      const place = progress => progress?.position_secs ?? 0;
+      const before = feeds.length;
+      waiting[1].resolve(response(body(newSecs)));
+      await flush();
+      assert.equal(place(brain.getIndexedMedia("local:x").progress), newSecs, name);
+      waiting[0].resolve(response(body(oldSecs)));
+      await flush();
+      assert.equal(place(brain.getIndexedMedia("local:x").progress), newSecs, name);
+      // The older answer still reaches the screen that asked, with the same place.
+      const shown = feeds.slice(before).filter(f => f.data?.extras);
+      assert.equal(shown.length, 2, name);
+      for (const f of shown) assert.equal(place(f.data.extras[0].progress), newSecs, name);
+    }
+  }
+});
+
+test("another screen's place in a known clip reaches the engine with every report, older ones left out", async () => {
+  const { start, server, actions, brain, handleWsEvent, executeCommand } = shell(sam);
+  await start();
+  server.route = req => req.path.startsWith("media/") && response({ extras: [{ id: "local:x", title: "Making of" }] });
+  const report = (media_id, percent, second) => {
+    const before = actions().length;
+    handleWsEvent({ type: "watch_progress", viewer_id: sam, progress: { media_id, kind: "movie", position_secs: percent * 6,
+      duration_secs: 600, percent, watched: false, last_played: new Date(Date.UTC(2026, 11, 1, 20, 0, second)).toISOString() } });
+    return actions().slice(before).map(a => [a.action, a.media_id, a.latest_progress?.percent]);
+  };
+  executeCommand({ cmd: "load_extras", media_id: "movie:7", gen: 1 });
+  await flush();
+  assert.deepEqual(report("local:x", 20, 1), [["watch_changed", "local:x", undefined], ["clip_progress", "local:x", 20]]);
+  assert.deepEqual(report("local:x", 60, 3), [["clip_progress", "local:x", 60]]);
+  assert.deepEqual(report("local:x", 40, 2), [], "it was sent before the last one");
+  assert.equal(brain.getIndexedMedia("local:x").progress.position_secs, 360);
+  report("movie:7", 20, 4);
+  assert.deepEqual(report("movie:7", 60, 5), [], "not a clip");
+});
+
+test("tabs drawn while Browse is hidden are fitted once it is on screen", () => {
+  const { applySnapshots, applyFrameBlock, frame, el } = shell();
+  const bar = el("tab-bar");
+  const appendChild = bar.appendChild;
+  bar.appendChild = function (child) { child.offsetWidth = 150; child.hidden = false; appendChild.call(this, child); };
+  const onScreen = () => !el("view-browse").hidden;
+  Object.defineProperty(bar, "clientWidth", { get: () => onScreen() ? 1000 : 0 });
+  Object.defineProperty(bar, "scrollWidth", { get() { return onScreen() ? this.children.filter(c => !c.hidden).length * 166 : 0; } });
+  const browse = { tabs: Array.from({ length: 10 }, (_, id) => ({ id, label: "Tab " + id })), tab: 5, initial_loaded: true,
+    library_sort: "recent", library_sort_label: "Recent", library_filter: { label: "Filter", active: false, focused: false } };
+  const shown = () => bar.children.map((c, i) => c.hidden ? -1 : i).filter(i => i >= 0);
+  frame.section = ABI.Section.library;
+  frame.screen_mode = ABI.ScreenMode.detail;
+  applyFrameBlock();
+  applySnapshots({ browse });
+  applyFrameBlock();
+  assert.equal(shown().length, 12);
+  frame.screen_mode = ABI.ScreenMode.browse;
+  applyFrameBlock();
+  assert.ok(shown().length < 10);
+  assert.ok(shown().includes(5));
+  assert.deepEqual(shown().slice(-2), [10, 11]);
+  // Fitted once, not on every frame.
+  bar.children[0].hidden = false;
+  applyFrameBlock();
+  assert.equal(bar.children[0].hidden, false);
+});

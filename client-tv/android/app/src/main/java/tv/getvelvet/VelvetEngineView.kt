@@ -123,6 +123,12 @@ interface EngineLink {
     /** What the open Library tab can be filtered by. */
     fun setLibraryFacetsJson(json: String) = Unit
 
+    /** Answers the `load_collection` that carried [gen]. */
+    fun setCollectionJson(json: String, gen: Int) = Unit
+
+    /** Answers the `load_extras` that carried [gen]. */
+    fun setExtrasJson(json: String, gen: Int) = Unit
+
     fun setSeriesJson(json: String)
 
     fun setPairingJson(json: String)
@@ -524,6 +530,16 @@ class VelvetEngineView(
 
     override fun setLibraryFacetsJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetLibraryFacetsJson(json) }
+        scheduleRender()
+    }
+
+    override fun setCollectionJson(json: String, gen: Int) {
+        ops.add { VelvetNativeBridge.nativeSetCollectionJson(json, gen) }
+        scheduleRender()
+    }
+
+    override fun setExtrasJson(json: String, gen: Int) {
+        ops.add { VelvetNativeBridge.nativeSetExtrasJson(json, gen) }
         scheduleRender()
     }
 

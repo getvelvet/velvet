@@ -49,7 +49,7 @@ Shared with [Samsung Tizen](../tizen/README.md), in `client-tv/web-shell/` (`scr
 
 ## D-pad scroll pipeline
 
-Profiles and Release Radar use ABI v3. Rebuild the Wasm modules and the generated `js/abi_layout.js` together with `zig build wasm` in `client-tv/engine`. The shell checks the version at startup.
+The shell and the engine share ABI v5. Rebuild the Wasm modules and the generated `js/abi_layout.js` together with `zig build wasm` in `client-tv/engine`. The shell checks the version at startup.
 
 The Zig core tells the shell what changed through per-region revisions. A focus move on the wall dirties two small regions, `hero` (the focused title) and `chrome` (its backdrop key), about 1 KB of JSON in total. The wall itself is the `grid` region of slim cards and only changes when the cards do, so loading flips and focus moves never rebuild it.
 

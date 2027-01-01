@@ -1234,6 +1234,45 @@ class VelvetBrainClient(
         )
     }
 
+    /** `CollectionDetail`, the videos behind a folder card. Never cached: they are this viewer's alone. */
+    fun fetchCollection(id: String, onResult: (Result<ParsedPayload>) -> Unit): Call? =
+        fetchClips(apiUrl("library", "collection", id), "items", onResult)
+
+    /** `{"extras":[…]}` of a title, out of whichever detail lists them. Never cached either. */
+    fun fetchExtras(command: EngineCommand.LoadExtras, onResult: (Result<ParsedPayload>) -> Unit): Call? =
+        fetchClips(
+            when {
+                command.showId != null -> apiUrl("series", command.showId)
+                command.workId != null -> apiUrl("works", command.workId.toString())
+                MediaIds.isNativeWork(command.mediaId) -> apiUrl("works", "by-media", command.mediaId)
+                else -> apiUrl("media", command.mediaId)
+            },
+            "extras",
+        ) { result ->
+            onResult(
+                result.map {
+                    val extras = JSONObject().put("extras", it.json.optJSONArray("extras") ?: JSONArray())
+                    ParsedPayload(extras.toString(), extras, it.artPlan)
+                },
+            )
+        }
+
+    private fun fetchClips(url: HttpUrl?, list: String, onResult: (Result<ParsedPayload>) -> Unit): Call? {
+        if (url == null) {
+            onResult(Result.failure(IOException("Bad brain URL")))
+            return null
+        }
+        return execute(
+            slow,
+            Request.Builder().url(url).header("Cache-Control", "no-store").build(),
+            parse = { raw ->
+                val json = JSONObject(raw)
+                ParsedPayload(raw = raw, json = json, artPlan = ArtworkPlan.forClips(json.optJSONArray(list)))
+            },
+            done = onResult,
+        )
+    }
+
     /** `SeriesDetailResponse`. */
     fun fetchSeries(
         tmdbId: Long,
