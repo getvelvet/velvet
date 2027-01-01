@@ -3589,6 +3589,14 @@ test("renderSeries and playback tray reuse episode row and image nodes across fo
   assert.equal(img1New.classList.contains("spoiler-blur"), true);
   assert.equal(row1.children[0].children[1].classList.contains("ep-progress-bar"), true);
 
+  // Specials placed between regular episodes are told apart from them: SP3, E1, E2 rather than 3, 1, 2.
+  const special = { ...baseSeries.episodes[0], season: 0, episode: 3, title: "" };
+  renderSeries({ ...baseSeries, episodes: [special, ...baseSeries.episodes] });
+  const epInfos = el("series-episodes").children.map((row) => row.children[1]);
+  assert.deepEqual(epInfos.slice(0, 3).map((info) => info.children[0].textContent.split(" · ")[0]), ["SP3", "E1", "E2"]);
+  assert.equal(epInfos[0].children[1].textContent, "Special 3");
+  renderSeries({ ...baseSeries, episode_idx: 1, episodes: season2Eps });
+
   // Guest mode hides mark chip in-place without recreating row or <img>; empty list trims cleanly.
   renderSeries({ ...baseSeries, guest: true, episodes: markedEps });
   assert.equal(el("series-episodes").children[1], row1);

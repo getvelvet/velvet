@@ -3,6 +3,7 @@
 package tv.getvelvet
 
 import android.content.Context
+import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -392,6 +393,9 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
  *
  * Also decides how DTS-HD tracks play on this device; see [playableFormat]. While [route] is held for a
  * display mode switch, it waits for HDMI to come back instead of failing playback.
+ *
+ * Keeps bitstreams from getting stuck, which Media3 leaves to the platform: see
+ * [RouteHoldingOutputProvider.isBitstreamClosing], [hasPendingData], [isStalled] and [reopenLater].
  */
 internal class PcmPreferringAudioSink(
     delegate: AudioSink,
@@ -419,13 +423,20 @@ internal class PcmPreferringAudioSink(
 
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
         super.configure(inputFormat, specifiedBufferSize, outputChannels)
+        this.inputFormat = inputFormat
         isBitstream = inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW
+        hasDolbySyncWords = inputFormat.sampleMimeType in DOLBY_SYNC_WORD_TYPES
+        // The next item may play on in the same track, but can start inside a frame and in another byte order.
+        syncNeeded = true
+        unsyncedBuffers = 0
     }
 
     // Media3 resets the audio renderer, and so this sink, when an item has no audio to play.
     override fun reset() {
         super.reset()
         isBitstream = false
+        playing = false
+        forgetTrack()
     }
 
     /** Whether playback started since Media3 last recovered from a lost `AudioTrack`. Playback thread only. */
@@ -443,28 +454,206 @@ internal class PcmPreferringAudioSink(
         route?.hold(playback, durationMs)
     }
 
+    private var playing = false
+    private var inputFormat: Format? = null
+    private var hasDolbySyncWords = false
+
+    /** Whether the audio is AC-3 stored as little-endian words, which [inByteOrder] puts right. */
+    private var isByteSwapped = false
+
+    /** Whether [startsOnSyncWord] has yet to find where the frames of this item or track start. */
+    private var syncNeeded = true
+
+    /** The first byte of a word that the last buffer ended in the middle of. */
+    private var splitWord: Byte? = null
+
+    /** The reordered copy of the buffer on offer, until the sink has taken all of it. */
+    private var reordered: ByteBuffer? = null
+    private var reorderedStorage: ByteBuffer = ByteBuffer.allocateDirect(0)
+
+    /** Buffers dropped since the last [configure] or [flush] for want of a sync word. */
+    private var unsyncedBuffers = 0
+
+    /** Whether the sink has yet to take all of the last buffer it was offered. */
+    private var refusedLast = false
+
+    /** When a playing `AudioTrack` last went from taking audio to taking none, or [C.TIME_UNSET]. */
+    private var fullSinceMs = C.TIME_UNSET
+
+    /** Tracks replaced in a row by [isStalled] without one having played. */
+    private var stalledTracks = 0
+
+    /** Attempts in a row to open an `AudioTrack` that failed behind a release that hangs. */
+    private var failedOpens = 0
+
     override fun play() {
         super.play()
         startedSinceRecovery = true
+        playing = true
+    }
+
+    override fun pause() {
+        super.pause()
+        playing = false
+        fullSinceMs = C.TIME_UNSET
     }
 
     override fun flush() {
         super.flush()
+        forgetTrack()
+    }
+
+    private fun forgetTrack() {
         takenFromUs = C.TIME_UNSET
+        unsyncedBuffers = 0
+        refusedLast = false
+        fullSinceMs = C.TIME_UNSET
+        stalledTracks = 0
+        failedOpens = 0
+        isByteSwapped = false
+        syncNeeded = true
+        splitWord = null
+        reordered = null
+    }
+
+    /**
+     * A bitstream `AudioTrack` too full to take more always has audio left to play.
+     *
+     * Media3 compares what it wrote with the track's position instead. For bitstreams Android reports the
+     * position of the HAL's stream, which can run ahead of the track after a flush or a parser error. Media3
+     * then takes a full track for an empty one and pauses it to buffer. Paused, the track never has room for
+     * the audio that would end the buffering, so playback hangs for good.
+     */
+    override fun hasPendingData(): Boolean = super.hasPendingData() ||
+        (isBitstream && refusedLast && super.getCurrentPositionUs(false) != AudioSink.CURRENT_POSITION_NOT_SET)
+
+    /**
+     * Whether a bitstream `AudioTrack` has to be replaced: it is playing, full, and has not taken a byte for
+     * [STALL_MS]. The time doubles for each replacement that stalls too, up to eight times, as a receiver
+     * may take a while to lock on.
+     */
+    private fun isStalled(moved: Boolean, nowMs: Long): Boolean {
+        if (moved) {
+            if (fullSinceMs != C.TIME_UNSET) stalledTracks = 0
+            fullSinceMs = C.TIME_UNSET
+            return false
+        }
+        if (!isBitstream || !playing) return false
+        if (fullSinceMs == C.TIME_UNSET) fullSinceMs = nowMs
+        return nowMs - fullSinceMs >= STALL_MS shl minOf(stalledTracks, 3)
+    }
+
+    /**
+     * Moves the first [buffer] of a new AC-3 or E-AC-3 track or item to its first sync word, so that the
+     * receiver starts on a whole frame, and learns the byte order from it. Containers such as AVI may cut
+     * frames anywhere. Later buffers continue the same stream of bytes and are left alone. Returns false to
+     * drop a [buffer] that has no sync word.
+     *
+     * Media3 reads the whole header of the first buffer without checking its size, so never pass it less.
+     */
+    private fun startsOnSyncWord(buffer: ByteBuffer): Boolean {
+        if (!hasDolbySyncWords || !syncNeeded || refusedLast) return true
+        val start = buffer.position()
+        val positions = start..buffer.limit() - DOLBY_HEADER_SIZE
+        // Some files store AC-3 as little-endian words; see [inByteOrder]. Further in, where a header may
+        // turn up by chance, the usual order comes first.
+        val swappedAtStart = !positions.isEmpty() && isDolbyHeader(buffer, start, swapped = true)
+        val usual = if (swappedAtStart) null else positions.firstOrNull { isDolbyHeader(buffer, it) }
+        val sync = usual ?: positions.firstOrNull { isDolbyHeader(buffer, it, swapped = true) }
+        // After that many, not a stream this can judge.
+        if (sync == null && (unsyncedBuffers++ < MAX_UNSYNCED_BUFFERS || positions.isEmpty())) return false
+        buffer.position(sync ?: start)
+        isByteSwapped = sync != null && usual == null
+        splitWord = null
+        syncNeeded = false
+        return true
+    }
+
+    /**
+     * What to give Media3 for [buffer]: the same bytes, but AC-3 stored as little-endian words as the
+     * big-endian ones that Media3 and Android expect. Media3 only half knows the other order. It takes the
+     * sample rate and frame size for the bitstream ID, so it can count 256 samples in a frame of 1,536.
+     *
+     * Media3 wants the very same buffer again until it has taken all of it, so a copy lasts until then.
+     */
+    private fun inByteOrder(buffer: ByteBuffer): ByteBuffer {
+        if (!hasDolbySyncWords) return buffer
+        reordered?.let { return it }
+        if (!isByteSwapped) return buffer
+        val source = buffer.duplicate()
+        if (reorderedStorage.capacity() <= source.remaining()) {
+            reorderedStorage = ByteBuffer.allocateDirect(source.remaining() + 1)
+        }
+        val words = reorderedStorage
+        words.clear()
+        words.order(buffer.order())
+        while (source.hasRemaining()) {
+            val first = splitWord ?: source.get()
+            splitWord = null
+            if (source.hasRemaining()) words.put(source.get()).put(first) else splitWord = first
+        }
+        words.flip()
+        reordered = words
+        return words
+    }
+
+    /** Passes on [buffer] by way of [inByteOrder], and moves its position by as much as was taken. */
+    private fun offer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+        val bytes = inByteOrder(buffer)
+        if (bytes === buffer) return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        val before = bytes.position()
+        val taken = super.handleBuffer(bytes, presentationTimeUs, encodedAccessUnitCount)
+        if (taken) {
+            reordered = null
+            buffer.position(buffer.limit())
+        } else {
+            // With a byte from the buffer before, the copy can be one longer.
+            buffer.position(minOf(buffer.position() + bytes.position() - before, buffer.limit()))
+        }
+        return taken
+    }
+
+    /**
+     * Clears a failure to open an `AudioTrack`, so that the next buffer after a pause tries again. Media3
+     * would wait for all earlier tracks to be released first, which one of them may never be.
+     */
+    private fun reopenLater(nowMs: Long) {
+        val unsynced = unsyncedBuffers
+        val failed = failedOpens
+        flush()
+        unsyncedBuffers = unsynced
+        failedOpens = failed
+        nextTrackAtMs = nowMs + TRACK_RETRY_MS
     }
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
         val held = route?.isHeld == true
         val nowMs = SystemClock.elapsedRealtime()
-        if (held && nowMs < nextTrackAtMs) return false
+        if (nowMs < nextTrackAtMs) return false
+        if (isBitstream && route?.isBitstreamClosing == true) return false
+        if (!startsOnSyncWord(buffer)) return true
+        val offered = buffer.remaining()
+        refusedLast = false
         try {
-            val taken = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
-            if (held && !taken && super.getCurrentPositionUs(false) == AudioSink.CURRENT_POSITION_NOT_SET) {
+            val taken = offer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            refusedLast = !taken
+            if (isStalled(moved = taken || buffer.remaining() < offered, nowMs)) {
+                Log.w(VelvetPlaybackController.TAG, "Audio track stalled; replacing it")
+                val stalled = stalledTracks + 1
+                flush()
+                stalledTracks = stalled
+                // The buffer may be partly written, so drop it with the track, as Media3 does.
+                return true
+            }
+            if (taken || super.getCurrentPositionUs(false) != AudioSink.CURRENT_POSITION_NOT_SET) {
+                failedOpens = 0
+            } else if (held) {
                 // The AudioTrack can't open while HDMI is down. Clear the failure, so that Media3 neither
                 // gives up after 200 ms nor waits for the track of a released player, whose release it
                 // never sees. It offers this buffer again, and playback buffers until it is taken.
-                flush()
-                nextTrackAtMs = nowMs + TRACK_RETRY_MS
+                reopenLater(nowMs)
+            } else {
+                route?.openFailureBehindHungRelease(recovering = failedOpens > 0)?.let { recoverOpening(it, nowMs) }
             }
             if (taken) {
                 if (takenFromUs == C.TIME_UNSET) takenFromUs = presentationTimeUs
@@ -472,7 +661,11 @@ internal class PcmPreferringAudioSink(
             }
             return taken
         } catch (e: AudioSink.InitializationException) {
-            if (!held) throw e
+            if (held) return false
+            // Media3 handles recoverable ones itself. Out of attempts, this is the error from [recoverOpening].
+            if (e.isRecoverable || failedOpens >= MAX_FAILED_OPENS) throw e
+            if (route?.openFailureBehindHungRelease(recovering = failedOpens > 0) == null) throw e
+            recoverOpening(e, nowMs)
             return false
         } catch (e: AudioSink.WriteException) {
             if (e.isRecoverable && (startedSinceRecovery || !held)) {
@@ -488,6 +681,15 @@ internal class PcmPreferringAudioSink(
             nextTrackAtMs = nowMs + TRACK_RETRY_MS
             return true
         }
+    }
+
+    /** Has another attempt made at what failed with [cause], or ends playback after [MAX_FAILED_OPENS]. */
+    private fun recoverOpening(cause: Exception, nowMs: Long) {
+        if (++failedOpens < MAX_FAILED_OPENS) return reopenLater(nowMs)
+        throw cause as? AudioSink.InitializationException ?: AudioSink.InitializationException(
+            "AudioTrack can't open while an earlier one hangs in its release",
+            AudioTrack.STATE_UNINITIALIZED, checkNotNull(inputFormat), /* isRecoverable = */ false, cause,
+        )
     }
 
     private fun shouldDecodeToPcm(format: Format): Boolean {
@@ -532,8 +734,42 @@ internal class PcmPreferringAudioSink(
         if (shouldDecodeToPcm(format)) AudioOffloadSupport.DEFAULT_UNSUPPORTED else super.getFormatOffloadSupport(format)
 
     internal companion object {
-        /** Pause between attempts to open an `AudioTrack` during a display mode switch. */
+        private val DOLBY_SYNC_WORD_TYPES = setOf(MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC)
+
+        /** Sync word, CRC or frame size, sample rate and bitstream ID. */
+        private const val DOLBY_HEADER_SIZE = 6
+
+        /** The highest `frmsizecod` of AC-3. */
+        private const val MAX_AC3_FRAME_SIZE_CODE = 37
+
+        /**
+         * Whether the [DOLBY_HEADER_SIZE] bytes of [buffer] from index [at] are a valid AC-3 or E-AC-3
+         * header. A sync word alone turns up in compressed audio too. With [swapped], the two bytes of each word are in reverse order.
+         */
+        private fun isDolbyHeader(buffer: ByteBuffer, at: Int, swapped: Boolean = false): Boolean {
+            fun byte(i: Int) = buffer.get(at + if (swapped) i xor 1 else i).toInt() and 0xFF
+            if (byte(0) != 0x0B || byte(1) != 0x77) return false
+            val sampleRateCode = byte(4) shr 6
+            return when (byte(5) shr 3) {
+                in 0..10 -> sampleRateCode != 3 && (byte(4) and 0x3F) <= MAX_AC3_FRAME_SIZE_CODE
+                // E-AC-3: the stream type, the half sample rates, and a size that exceeds the header's.
+                in 11..16 -> byte(2) shr 6 != 3 && (sampleRateCode != 3 || (byte(4) shr 4 and 3) != 3) &&
+                    (((byte(2) and 7) shl 8 or byte(3)) + 1) * 2 > DOLBY_HEADER_SIZE
+                else -> false
+            }
+        }
+
+        /** About a second of AC-3, after which a stream without sync words is passed on as it is. */
+        private const val MAX_UNSYNCED_BUFFERS = 32
+
+        /** How long a playing bitstream `AudioTrack` may take nothing. It normally has room every few tens of ms. */
+        private const val STALL_MS = 2_000L
+
+        /** Pause between attempts to open an `AudioTrack` that this, rather than Media3, makes. */
         private const val TRACK_RETRY_MS = 50L
+
+        /** About a second of them. Playback has by then waited longer still for the release to finish. */
+        private const val MAX_FAILED_OPENS = 20
 
         /** How much audio has to play without a break before another lost `AudioTrack` counts as a new problem. */
         private const val SUSTAINED_PLAYBACK_US = 30_000_000L

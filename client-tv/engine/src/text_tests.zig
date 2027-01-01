@@ -966,6 +966,52 @@ test "D3-02: clampLines preserves trailing multi-byte UTF-8 letters near wrap bo
     }
 }
 
+test "clampLines joins paragraphs so a synopsis never renders more lines than asked for" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    const long = "The crew returns to the harbor.\n\nNobody is waiting.\r\n\r\nA light burns in the tower, as it has every night since the storm.\n\n\tThe keeper's log ends mid-sentence.\n\nMara reads it aloud, and then reads it again, because the handwriting on the last page is her own and the date is tomorrow.";
+    const clamped = cpu.ui.clampLines(long, text.FONT_ID_REGULAR, 28, 880.0, 3);
+    try std.testing.expect(std.mem.endsWith(u8, clamped, "…"));
+    try std.testing.expect(std.mem.startsWith(u8, clamped, "The crew returns to the harbor. Nobody is waiting. A light"));
+    try std.testing.expect(std.mem.findAny(u8, clamped, "\r\n\t") == null);
+    // Text that fits is normalized too, and left alone when it already is.
+    try std.testing.expectEqualStrings("One. Two. Three.", cpu.ui.clampLines(" One.\n\nTwo.\r\n Three.\n", text.FONT_ID_REGULAR, 28, 880.0, 3));
+    const plain: []const u8 = "One. Two.";
+    try std.testing.expectEqual(plain.ptr, cpu.ui.clampLines(plain, text.FONT_ID_REGULAR, 28, 880.0, 3).ptr);
+    try std.testing.expectEqualStrings("", cpu.ui.clampLines(" \n\n ", text.FONT_ID_REGULAR, 28, 880.0, 3));
+
+    // The Up Next slate, as Clay lays it out: at most three overview lines, all above the buttons.
+    try app.setHomeJson("{\"rails\":[]}");
+    var json: std.Io.Writer.Allocating = .init(alloc);
+    defer json.deinit();
+    try json.writer.writeAll(
+        \\{"active":true,"series_id":"series:7","show_title":"Show","loaded_season":1,"current_season":1,"current_episode":1,"ended":true,
+        \\"seasons":[{"season_number":1,"episode_count":2}],"episodes":[{"season":1,"episode":1,"title":"A"},{"season":1,"episode":2,"title":"B"}],
+        \\"next_episode":{"season":1,"episode":2,"title":"B","runtime_mins":50,"overview":
+    );
+    try std.json.Stringify.encodeJsonString(long, .{}, &json.writer);
+    try json.writer.writeAll("}}");
+    try app.setPlaybackQueueJson(json.written());
+    try std.testing.expect(app.post_episode.active);
+    app.post_episode.tween.snap(true);
+    cpu.driver.stepOne();
+    const button = cpu.driver.find("post_episode.play_next") orelse return error.MissingSemanticNode;
+    const cmds = cpu.commands();
+    var lines: usize = 0;
+    for (0..@intCast(cmds.length)) |i| {
+        const cmd = cmds.internalArray[i];
+        if (cmd.commandType != clay.CLAY_RENDER_COMMAND_TYPE_TEXT) continue;
+        const t = cmd.renderData.text;
+        if (t.fontSize != @import("ui/theme.zig").SIZE_SYNOPSIS or cmd.boundingBox.width < 1) continue;
+        lines += 1;
+        try std.testing.expect(cmd.boundingBox.y + cmd.boundingBox.height <= button.bounds.y);
+    }
+    try std.testing.expectEqual(@as(usize, 3), lines);
+}
+
 test "D3-09: Saved footer hints never leak Continue Watching or History labels" {
     const alloc = std.testing.allocator;
     var app = core.AppState.init(alloc);

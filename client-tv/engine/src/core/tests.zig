@@ -2205,6 +2205,45 @@ const SAMPLE_QUEUE_FINALE_JSON =
     \\ "next_episode":null}
 ;
 
+test "the focused tray card keeps its highlight in a season longer than the animation slots" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    var json: std.Io.Writer.Allocating = .init(alloc);
+    defer json.deinit();
+    try json.writer.writeAll(
+        \\{"active":true,"series_id":"series:7","show_title":"Show","loaded_season":1,"current_season":1,"current_episode":1,
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":26}],"episodes":[
+    );
+    for (1..27) |episode| {
+        if (episode > 1) try json.writer.writeByte(',');
+        // Watched cards are dimmed, so a later episode sharing a visible card's slot would show.
+        try json.writer.print("{{\"season\":1,\"episode\":{d},\"title\":\"E\",\"progress\":{{\"percent\":{d},\"watched\":{}}}}}", .{
+            episode, @as(u8, if (episode > 16) 100 else 0), episode > 16,
+        });
+    }
+    try json.writer.writeAll("]}");
+    app.setReducedMotion(true);
+    app.setPlaybackState(true, false, 100.0, 3000.0, "Show", "4K");
+    try app.setPlaybackQueueJson(json.written());
+    app.openEpisodeTray();
+    try std.testing.expectEqual(@as(usize, 0), app.episode_tray.episode_idx);
+
+    for (0..26) |idx| {
+        try std.testing.expectEqual(idx, app.episode_tray.episode_idx);
+        // Every card that can be on screen with this one focused.
+        for (idx -| 5..@min(idx + 6, 26)) |ei| {
+            const anim = &app.episode_tray.card_anims[state.AppState.trayAnimSlot(ei)];
+            const lum: f32 = if (ei == idx) 1.0 else if (ei == 0) 0.88 else if (ei >= 16) 0.58 else 0.78;
+            try std.testing.expectEqual(@as(f32, if (ei == idx) 1.0 else 0.0), anim.halo.value);
+            try std.testing.expectEqual(@as(f32, if (ei == idx) state.FOCUS_SCALE_LANDSCAPE else 1.0), anim.scale.value);
+            try std.testing.expectEqual(lum, anim.luminance.value);
+        }
+        app.onDpad(.right);
+    }
+    drainCmds(&app);
+}
+
 test "episodic OSD shares 5-pill row, uses 3-step Down ladder to open tray, and retires hint after 2 uses" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
