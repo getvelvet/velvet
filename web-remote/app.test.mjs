@@ -9936,6 +9936,39 @@ test("Issue #39: CONTENT_BLOCKED (403) renders calm projectionist feedback on Br
   assert.equal(node("toast-text").textContent, "Not available on this profile.");
 });
 
+test("Issue #197: Watch Here says why no source started, and keeps internal errors private", async () => {
+  let reply;
+  const { connect, remote, node } = profileFixture({ "POST /api/v1/watch": () => reply });
+  await connect();
+  const message = async (next) => {
+    reply = next;
+    assert.equal(await remote.api.watchHereTitle({ mediaId: "movie:603", kind: "movie", title: "The Matrix" }), false);
+    return node("toast-text").textContent;
+  };
+
+  assert.equal(
+    await message([404, {
+      code: "NO_SOURCE",
+      error: "No source has English subtitles.",
+      hint: "Change your subtitle language or open Choose Source to pick a copy manually.",
+    }]),
+    "No source has English subtitles. Change your subtitle language or open Choose Source to pick a copy manually.",
+  );
+  assert.equal(
+    await message([404, { code: "NO_SOURCE", error: "selected stream has no playable source" }]),
+    "Selected stream has no playable source.",
+    "no hint, and older wording still reads as a sentence",
+  );
+  for (const internal of [
+    [500, { code: "INTERNAL", error: "sqlite: disk I/O error at /srv/velvet.db", hint: "secret" }],
+    [500, { code: "NO_SOURCE", error: "panic in the resolver" }],
+    [404, { error: "not found" }],
+    [404, { code: "NO_SOURCE" }],
+  ]) {
+    assert.equal(await message(internal), "Couldn’t start it here", JSON.stringify(internal));
+  }
+});
+
 test("Issue #39 Review 3 (HIGH #2, LOW #16): whole-adapter expansion drops phantom adapter checkbox, shows Loading libraries…, and tags disabled local libraries", async () => {
   let resolveSources;
   const sourcesPromise = new Promise((resolve) => { resolveSources = resolve; });

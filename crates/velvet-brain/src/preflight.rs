@@ -1242,6 +1242,13 @@ pub struct TrackLanguages {
     pub original: Option<String>,
 }
 
+/// Whether the viewer wants full dialogue subtitles. A preferred language
+/// under `Forced only` or `Off` only orders and labels tracks: a file with no
+/// full track in it still plays the way the viewer asked.
+pub(crate) fn wants_dialogue_subtitles(prefs: &velvet_proto::PlaybackPrefs) -> bool {
+    !matches!(prefs.subtitle_default.as_str(), "forced_only" | "off")
+}
+
 impl TrackLanguages {
     /// A language equal to the original is never itself an anime dub.
     pub(crate) fn target_audio(&self, kind: MediaKind) -> &str {

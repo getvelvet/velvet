@@ -3690,13 +3690,20 @@ impl BrainState {
         let profile = radar::play::prepare(self, &mut request).await?;
         let generation = self.plugins.provider_generation();
         // Legacy clients send default language hints even if no viewer
-        // chose a language. Only saved, explicit choices are mandatory.
+        // chose a language. Only saved, explicit choices are mandatory, and
+        // a subtitle language only when full subtitles are on.
+        let dialogue = preflight::wants_dialogue_subtitles(
+            &household::load_playback_prefs(self)
+                .await
+                .unwrap_or_default(),
+        );
         let required = profile
             .as_ref()
             .map(|p| {
                 (
                     p.audio_language.is_some() && request.preferred_audio_lang == p.audio_language,
-                    p.subtitle_language.is_some()
+                    dialogue
+                        && p.subtitle_language.is_some()
                         && request.preferred_subtitle_lang == p.subtitle_language,
                 )
             })
@@ -3704,6 +3711,7 @@ impl BrainState {
         let mut key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
         let policy = profile.as_ref().filter(|p| p.is_restricted());
         key.policy_rev = profile.as_ref().map_or(0, |p| p.policy_rev);
+        key.dialogue_optional = !dialogue;
         let req_episode = parental::episode_number(request.episode, request.unit);
         let policy_id = parental::playback_id(&request.media_id, request.season, req_episode);
         let mut external = true;
@@ -4769,6 +4777,14 @@ impl BrainState {
             }
         }
 
+        // Anime modes ask for dialogue subtitles without a saved language.
+        // That isn't a reason to refuse a file for a viewer who has them off.
+        let dialogue_optional = kind == MediaKind::Anime
+            && !preflight::wants_dialogue_subtitles(
+                &household::load_playback_prefs(self)
+                    .await
+                    .unwrap_or_default(),
+            );
         let title_tokens: HashSet<String> = release_tokens(&request.title).collect();
         let wanted_episodes = wanted_episodes(request, scrape_season.zip(scrape_episode));
         let mut confirmed = HashSet::new();
@@ -4943,7 +4959,8 @@ impl BrainState {
                     || (fact_is_specific
                         && verified_lang
                             .zip(truth.as_ref())
-                            .is_some_and(|(vl, facts)| {
+                            .is_some_and(|(mut vl, facts)| {
+                                vl.has_target_sub |= dialogue_optional;
                                 vl.conflicts(
                                     &langs,
                                     room.audio_mode,
@@ -4952,6 +4969,13 @@ impl BrainState {
                                     kind == MediaKind::Anime && request.audio_mode.is_some(),
                                 )
                             }));
+                let truth = truth.map(|mut t| {
+                    t.has_target_sub |= dialogue_optional
+                        && t.tracks_complete
+                        && verified_lang
+                            .is_some_and(|vl| vl.has_original_audio || vl.has_understood_audio);
+                    t
+                });
                 let curation = match hint.and_then(|h| h.curation.as_deref()) {
                     Some("best") => CurationTier::Best,
                     Some("alt") => CurationTier::Alt,
@@ -8091,6 +8115,62 @@ mod tests {
             "{:?}",
             ranked.iter().map(|c| c.veto).collect::<Vec<_>>()
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Issue #197: an anime mode asks for dialogue subtitles by itself, but
+    /// not for a viewer who has full subtitles turned off.
+    #[tokio::test]
+    async fn anime_without_dialogue_subtitles_is_only_refused_when_they_are_on() {
+        let (brain, dir) = v2_brain().await;
+        let device = DeviceProfile::fire_tv_aftdct31("fire");
+        for (hash, lang) in [('a', "ja"), ('b', "it")] {
+            let audio = format!(
+                r#"[{{"track_idx":2,"codec":"ac3","channels":2,"lang":"{lang}","is_default":true,"is_commentary":false}}]"#
+            );
+            let row = velvet_db::ReleaseFactsRow {
+                audio_tracks_json: audio,
+                sub_tracks_json: "[]".into(),
+                evidence: preflight::EVIDENCE_HDR | preflight::EVIDENCE_TRACKS_COMPLETE,
+                ..remux_facts(hash)
+            };
+            brain.db.upsert_release_facts(&row).await.unwrap();
+        }
+        let request = StreamResolveRequest {
+            audio_mode: Some("sub".into()),
+            ..v2_request(MediaKind::Anime, "Show", Some(1), Some(1))
+        };
+        for (mode, japanese_vetoed) in [("on", true), ("forced_only", false), ("off", false)] {
+            household::apply_playback_prefs_patch(
+                &brain,
+                velvet_proto::PlaybackPrefsPatch {
+                    subtitle_default: Some(mode.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let ranked = brain
+                .rank_with_goose_v2(
+                    vec![
+                        v2_candidate("ja", "Show.S01E01.1080p.WEB-DL.H264", 'a', 1_400_000_000),
+                        v2_candidate("it", "Show.S01E01.1080p.WEB-DL.H264", 'b', 1_400_000_000),
+                    ],
+                    &request,
+                    &device,
+                    Some("ja"),
+                    (1440, true),
+                    (Some(1), Some(1)),
+                )
+                .await;
+            let vetoed = |id: &str| {
+                let c = ranked.iter().find(|c| c.id == id).unwrap();
+                c.veto & velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO != 0
+            };
+            assert_eq!(vetoed("ja"), japanese_vetoed, "{mode}");
+            assert!(vetoed("it"), "{mode}: the wrong soundtrack still counts");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
