@@ -82,6 +82,10 @@ pub struct AdapterSecret {
     /// Optional list of library names/keys to include (empty = all video libraries).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub libraries: Vec<String>,
+    /// Libraries (names/keys) that get a Library tab of their own. Only decides
+    /// where titles are shown, never what is synced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_libraries: Vec<String>,
     /// Host-only opt-in: allow plain HTTP and LAN/loopback/Tailscale/ULA addresses.
     /// Never settable through the standard HTTP setup API.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -120,6 +124,7 @@ impl Default for AdapterSecret {
             user_id: None,
             server_id: None,
             libraries: Vec::new(),
+            tab_libraries: Vec::new(),
             allow_private_network: false,
             sync_watch_state: false,
             import_watch_state: false,
@@ -181,6 +186,7 @@ impl AdapterSecret {
 
     /// Stable SHA-256 fingerprint over every configuration & credential field
     /// so reloads detect changes and bump the adapter's ticket generation.
+    /// `tab_libraries` is no part of it: moving a tab must not stop what plays.
     pub fn fingerprint(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"velvet/adapter-fp/v1\0");

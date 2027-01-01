@@ -65,6 +65,8 @@ pub struct SetupLocalLibraryView {
     pub sentinel: Option<String>,
     #[serde(default)]
     pub nfo_precedence: NfoPrecedence,
+    #[serde(default)]
+    pub own_tab: bool,
     pub status: String,
     pub diagnostic: LocalLibraryDiagnostic,
     pub counts: LocalLibraryCounts,
@@ -106,6 +108,8 @@ pub struct AddLibraryRequest {
     pub sentinel: Option<String>,
     #[serde(default)]
     pub nfo_precedence: NfoPrecedence,
+    #[serde(default)]
+    pub own_tab: bool,
 }
 
 fn default_enabled() -> bool {
@@ -129,6 +133,8 @@ pub struct PatchLibraryRequest {
     pub sentinel: Option<Option<String>>,
     #[serde(default)]
     pub nfo_precedence: Option<NfoPrecedence>,
+    #[serde(default)]
+    pub own_tab: Option<bool>,
 }
 
 fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
@@ -235,6 +241,7 @@ async fn build_library_views(state: &BrainState) -> Result<Vec<SetupLocalLibrary
                 removable: cfg.removable,
                 sentinel: cfg.sentinel,
                 nfo_precedence: cfg.nfo_precedence,
+                own_tab: cfg.own_tab,
                 status,
                 diagnostic,
                 counts: lib_counts,
@@ -324,6 +331,7 @@ async fn add_library(
         removable: request.removable,
         sentinel,
         nfo_precedence: request.nfo_precedence,
+        own_tab: request.own_tab,
     };
 
     // Run mutation in an owned task so an HTTP disconnect cannot interrupt commit/rollback.
@@ -396,6 +404,7 @@ async fn update_library(
         removable: request.removable,
         sentinel,
         nfo_precedence: request.nfo_precedence,
+        own_tab: request.own_tab,
     };
 
     let state_for_op = state.clone();
@@ -566,6 +575,15 @@ async fn set_file_match(
                 Some("Rescan the library or check GET /api/v1/local/unmatched."),
             )
         })?;
+
+    if file.media_kind == velvet_db::local::VIDEO_KIND {
+        return Err(coded_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VIDEO_NOT_MATCHED",
+            "videos and extras are never matched to a film or show",
+            Some("Move the file to a movies, series or anime library to match it."),
+        ));
+    }
 
     let updated = if request.clear {
         state

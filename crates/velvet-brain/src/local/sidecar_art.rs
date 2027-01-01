@@ -61,6 +61,16 @@ impl Sidecars {
         own
     }
 
+    /// The images of a video that no show lists: its own still, and the poster
+    /// and backdrop of the folder it is filed under.
+    pub(crate) fn in_folder(&self, folder: &Self) -> Self {
+        let mut art = self.of_file(false);
+        art.poster.clone_from(&folder.poster);
+        art.backdrop.clone_from(&folder.backdrop);
+        art.unreadable.extend(&folder.unreadable);
+        art
+    }
+
     pub(crate) fn files(&self) -> impl Iterator<Item = (ArtworkVariant, &ArtFile)> {
         [
             (ArtworkVariant::Poster, &self.poster),

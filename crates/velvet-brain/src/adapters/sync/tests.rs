@@ -56,6 +56,7 @@ fn item(state: &BrainState, key: &str, unit: u16) -> AdapterItemUpdate {
     let facts_hash = super::super::variant_facts_hash(&variant, "original");
     AdapterItemUpdate {
         item: AdapterItem {
+            folder: None,
             certification: None,
             library_keys: vec![],
             item_uid: uid.clone(),
@@ -2649,5 +2650,240 @@ async fn a_passing_failure_after_new_credentials_withdraws_the_old_library() {
             let mark = mark.unwrap().unwrap();
             assert!(!mark.contains("rotated") && mark.len() == 64);
         }
+    }
+}
+
+async fn library_page(state: &Arc<BrainState>, feed: &str) -> Vec<(String, String)> {
+    let filter = Default::default();
+    let page = crate::library::fetch_library_feed_page(state, feed, 1, Some("az"), &filter);
+    let items = page.await.unwrap().items;
+    items
+        .into_iter()
+        .map(|card| (card.title, card.id))
+        .collect()
+}
+
+fn card_titles(page: &[(String, String)]) -> Vec<&str> {
+    page.iter().map(|(title, _)| title.as_str()).collect()
+}
+
+async fn folder_files(state: &BrainState, id: &str) -> Vec<(String, String, Option<u32>)> {
+    let profile = velvet_proto::profiles::Profile::everyone();
+    let sort = crate::library::LibrarySort::Az;
+    let sheet = crate::library::collection(state, &profile, id, sort).await;
+    let items = sheet.unwrap().expect("a folder").items;
+    items
+        .into_iter()
+        .map(|item| (item.title, item.filename, item.duration_secs))
+        .collect()
+}
+
+fn lan_server(kind: AdapterKind, addr: std::net::SocketAddr) -> AdapterSecret {
+    AdapterSecret {
+        kind,
+        url: format!("http://{addr}"),
+        token: Some("tok".into()),
+        allow_private_network: true,
+        enabled: true,
+        ..Default::default()
+    }
+}
+
+/// Jellyfin files home videos as `Video`, and a clip called like a film as a
+/// `Movie` with its ids. Neither is a film of the household.
+#[tokio::test]
+async fn jellyfin_home_and_music_videos_are_folders_apart_from_films() {
+    use axum::{Json, extract::Query, routing::get};
+    use serde_json::json;
+
+    let source = |id: &str, path: &str| {
+        json!([{ "Id": format!("ms-{id}"), "Path": path, "Size": 1000, "Container": "mp4",
+                 "RunTimeTicks": 900_000_000_i64 }])
+    };
+    let video = move |id: &str, name: &str, kind: &str, path: &str| {
+        json!({ "Id": id, "Name": name, "Type": kind, "Path": path,
+                "RunTimeTicks": 900_000_000_i64,
+                "ProviderIds": { "Tmdb": "5" }, "MediaSources": source(id, path) })
+    };
+    let app = axum::Router::new()
+        .route(
+            "/System/Info",
+            get(|| async { Json(json!({ "Id": "jf" })) }),
+        )
+        .route("/Users/Me", get(|| async { Json(json!({ "Id": "u1" })) }))
+        .route(
+            "/{root}/{uid}/Views",
+            get(|| async {
+                Json(json!({ "Items": [
+                    { "Id": "films", "Name": "Films", "CollectionType": "movies" },
+                    { "Id": "home", "Name": "Home Videos", "CollectionType": "homevideos" },
+                    { "Id": "clips", "Name": "Music Videos", "CollectionType": "musicvideos" },
+                ] }))
+            }),
+        )
+        .route(
+            "/{root}/{uid}/Items",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let parent = q.get("ParentId").map_or("", String::as_str);
+                let types = q.get("IncludeItemTypes").map_or("", String::as_str);
+                let items = match (parent, types) {
+                    (_, "Series") => vec![],
+                    ("films", "Movie,Episode") => vec![video("m1", "Dune", "Movie", "/m/Dune.mkv")],
+                    // What is at the top of the library, folders and files.
+                    ("home", "") => vec![
+                        json!({ "Id": "d1", "Name": "Italy", "Type": "Folder", "Path": "/videos/Italy" }),
+                        json!({ "Id": "v9", "Name": "Loose", "Type": "Video", "Path": "/videos/Loose.mp4" }),
+                    ],
+                    ("home", "Video,MusicVideo,Movie,Episode") => vec![
+                        video("v1", "Clip 10", "Video", "/videos/Italy/Clip 10.mp4"),
+                        video("v2", "Clip 2", "Movie", "/videos/Italy/Rome/Clip 2.mp4"),
+                        video("v3", "Italy again", "Video", "/videos/Italy again.mp4"),
+                    ],
+                    ("clips", "") => vec![],
+                    ("clips", _) => vec![video("c1", "Song", "MusicVideo", "/clips/Song.mp4")],
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                let total = items.len();
+                Json(json!({ "Items": items, "TotalRecordCount": total }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, state) = brain().await;
+    let mut secret = lan_server(AdapterKind::Jellyfin, addr);
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), secret.clone())].into());
+    sync_adapter(&state, ADAPTER).await.unwrap();
+
+    let movies = library_page(&state, "library:all").await;
+    assert_eq!(movies, [("Dune".to_owned(), "movie:5".to_owned())]);
+    let shelf = library_page(&state, "library:collections").await;
+    assert_eq!(card_titles(&shelf), ["Italy", "Italy again", "Song"]);
+    assert!(shelf[0].1.starts_with("collection:adapter:den:home:"));
+    assert!(shelf[1].1.starts_with("adapter:"));
+    assert_eq!(
+        folder_files(&state, &shelf[0].1).await,
+        [
+            ("Clip 2".to_owned(), "Clip 2.mp4".to_owned(), Some(90)),
+            ("Clip 10".to_owned(), "Clip 10.mp4".to_owned(), Some(90)),
+        ]
+    );
+    let profile = velvet_proto::profiles::Profile::everyone();
+    let summary = async || {
+        crate::library::discovery_summary(&state, &profile)
+            .await
+            .unwrap()
+    };
+    assert!(summary().await.has_collections);
+
+    // A tab only moves things. It must not stop what is playing.
+    let (_, generation) = state.adapters.active_runtime(ADAPTER).unwrap();
+    secret.tab_libraries = vec!["home videos".into(), "films".into(), "Gone".into()];
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), secret)].into());
+    assert_eq!(
+        state.adapters.active_runtime(ADAPTER).unwrap().1,
+        generation
+    );
+    let tabs: Vec<_> = summary()
+        .await
+        .custom_tabs
+        .into_iter()
+        .map(|tab| (tab.label, tab.feed))
+        .collect();
+    let tab = |label: &str, key: &str| (label.to_owned(), format!("library:custom:den.{key}"));
+    assert_eq!(tabs, [tab("Films", "films"), tab("Home Videos", "home")]);
+    assert!(library_page(&state, "library:all").await.is_empty());
+    let shelf = library_page(&state, "library:collections").await;
+    assert_eq!(card_titles(&shelf), ["Song"]);
+    let own = library_page(&state, "library:custom:den.home").await;
+    assert_eq!(card_titles(&own), ["Italy", "Italy again"]);
+    let films = library_page(&state, "library:custom:den.films").await;
+    assert_eq!(card_titles(&films), ["Dune"]);
+
+    // Losing access to the library is the same as having no such folder.
+    let mut kid = velvet_proto::profiles::Profile::everyone();
+    kid.source_policy.allowed_adapter_libraries = Some(vec![format!("{ADAPTER}/films")]);
+    let sort = crate::library::LibrarySort::Az;
+    let sheet = crate::library::collection(&state, &kid, &own[0].1, sort).await;
+    assert!(sheet.unwrap().is_none());
+    server.abort();
+}
+
+/// Plex has "Other Videos" as a movie library without an agent.
+#[tokio::test]
+async fn plex_other_videos_are_folders_apart_from_films() {
+    use axum::{Json, extract::Path, http::header, response::IntoResponse, routing::get};
+    use serde_json::json;
+
+    let sections_json = json!({ "MediaContainer": { "Directory": [
+        { "key": "1", "title": "Films", "type": "movie", "agent": "tv.plex.agents.movie",
+          "Location": [{ "id": 1, "path": "/films" }] },
+        { "key": "2", "title": "Home", "type": "movie", "agent": "com.plexapp.agents.none",
+          "Location": [{ "id": 2, "path": "/old" }, { "id": 3, "path": "/videos/" }] },
+    ] } })
+    .to_string();
+    let sections_xml = r#"<MediaContainer size="2">
+      <Directory key="1" title="Films" type="movie" agent="tv.plex.agents.movie"><Location id="1" path="/films"/></Directory>
+      <Directory key="2" title="Home" type="movie" agent="com.plexapp.agents.none"><Location id="2" path="/old"/><Location id="3" path="/videos/"/></Directory>
+    </MediaContainer>"#
+        .to_owned();
+    for (kind, sections) in [
+        ("application/json", sections_json),
+        ("application/xml", sections_xml),
+    ] {
+        let item = |key: u32, title: &str, file: &str| {
+            json!({ "ratingKey": key.to_string(), "type": "movie", "title": title,
+                    "Guid": [{ "id": "tmdb://5" }], "duration": 90_000,
+                    "Media": [{ "id": key, "duration": 90_000, "Part": [{ "id": key,
+                        "key": format!("/library/parts/{key}/file.mp4"), "file": file, "size": 1000 }] }] })
+        };
+        let app = axum::Router::new()
+            .route(
+                "/",
+                get(|| async { Json(json!({ "MediaContainer": { "machineIdentifier": "px" } })) }),
+            )
+            .route(
+                "/library/sections",
+                get(move || async move { ([(header::CONTENT_TYPE, kind)], sections).into_response() }),
+            )
+            .route(
+                "/library/sections/{section}/all",
+                get(move |Path(section): Path<String>| async move {
+                    let items = if section == "1" {
+                        vec![item(1, "Dune", "/films/Dune/Dune.mkv")]
+                    } else {
+                        vec![
+                            item(2, "Clip 10", "/videos/Italy/Clip 10.mp4"),
+                            item(3, "Clip 2", "/videos/Italy/Rome/Clip 2.mp4"),
+                            item(4, "Loose", "/videos/Loose.mp4"),
+                        ]
+                    };
+                    Json(json!({ "MediaContainer": { "totalSize": items.len(), "Metadata": items } }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_dir, state) = brain().await;
+        state
+            .adapters
+            .replace_configs(&[(ADAPTER.into(), lan_server(AdapterKind::Plex, addr))].into());
+        sync_adapter(&state, ADAPTER).await.unwrap();
+        let movies = library_page(&state, "library:movies").await;
+        assert_eq!(
+            movies,
+            [("Dune".to_owned(), "movie:5".to_owned())],
+            "{kind}"
+        );
+        let shelf = library_page(&state, "library:collections").await;
+        assert_eq!(card_titles(&shelf), ["Italy", "Loose"], "{kind}");
+        let files = folder_files(&state, &shelf[0].1).await;
+        assert_eq!(files.len(), 2, "{kind}");
+        assert_eq!(files[0], ("Clip 2".into(), "Clip 2.mp4".into(), Some(90)));
+        server.abort();
     }
 }

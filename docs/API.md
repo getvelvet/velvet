@@ -554,11 +554,20 @@ means an addon has not answered yet, so its categories may be missing: ask again
   // DiscoveryCatalog
   { categories: DiscoveryCategory[], library?: LibraryDiscoverySummary, addon_catalogs_warming?: boolean }
   // LibraryDiscoverySummary
-  { enabled: boolean, library_only?: boolean, sections?: ("movies" | "tv" | "anime")[] }
+  {
+    enabled: boolean, library_only?: boolean, sections?: ("movies" | "tv" | "anime")[],
+    custom_tabs?: { id: string, label: string, feed: string }[], has_collections?: boolean
+  }
   ```
 
   `library_only` is `true` when the viewer can use no external streaming source, and absent otherwise. `sections`
   lists the kinds the library holds now, and is absent while it is empty.
+
+  `custom_tabs` are the libraries the household gave a tab of their own (`own_tab` on a local library,
+  `tab_libraries` on a media server), local ones first. `feed` is `library:custom:<id>`. What is in such a library is in
+  its tab only: never in `library:all`, `library:movies`, `library:tv` or `library:anime`. A film that is also in an
+  ordinary library stays in Movies with that copy. `has_collections` is `true` when `library:collections` has something
+  for this viewer. Both are absent when there is nothing to show, and so is a tab with nothing this viewer may see.
 
 - **Errors:**
   - `400` `INVALID_LENS`: unknown or malformed parameter, or a stale cursor.
@@ -624,11 +633,22 @@ empty. While any local library, media server or custom addon is enabled, a catal
 ### `GET /api/v1/feed/{feed}`
 
 **One page of a feed.** `feed` is a category `id` from a discovery catalog, or a live personal/library feed
-(`history_*`, `saved_*`, `radar_*`, or `library:{all,movies,tv,anime}` / `library:{all,movies,tv,anime}:{recent,az}`).
+(`history_*`, `saved_*`, `radar_*`, or `library:<section>` / `library:<section>:{recent,az}`, where `<section>` is
+`all`, `movies`, `tv`, `anime`, `collections` or `custom:<id>`).
 `device` lets a phone ask for a TV's `print_ready` badges; a TV bearer always means its own TV.
 
 `library:*` feeds list the viewer's own local and media-server titles, most recently added first unless `:az` or
 `sort` says otherwise. They are read live on every request and sent with `Cache-Control: private, no-store`.
+
+`library:custom:<id>` is a library with a tab of its own, as `custom_tabs` of `GET /api/v1/discovery` lists them. An
+unknown ID gives an empty page. `library:collections` holds what is no film or show: the folders of `videos` libraries and
+of Jellyfin and Plex home video libraries without a tab, and folders of two or more unnumbered files in a `series` or
+`anime` library. Those last ones are in `library:tv` or `library:anime` as well.
+
+A folder is one card with a `collection:…` ID, its name as `title` and its number of videos in `overview`. It is not a
+playable title. Open it with
+[`GET /api/v1/library/collection/{id}`](#get-apiv1librarycollectionid). A video that is in no folder is a card of its
+own (`local:…` or `adapter:…`) and plays like any title.
 
 `watch`, `genre`, `tag` and `source` narrow a `library:*` feed. A title has to match all that are given, and pages
 count only titles that do. A blank value is no filter. `genre` and `tag` match a whole value in any case, `source` an
@@ -681,12 +701,12 @@ may see in the section, read live and sent with `Cache-Control: private, no-stor
 first found. An empty list means that filter has no use: hide it. All are empty for a viewer without a library.
 
 - **Auth:** Household.
-- **Query:** `section` (string): `all`, `movies`, `tv` or `anime`. Default `all`.
+- **Query:** `section` (string): `all`, `movies`, `tv`, `anime`, `collections` or `custom:<id>`. Default `all`.
 - **Returns:** `200` `LibraryFacetsResponse`.
 
   ```ts
   {
-    section: "all" | "movies" | "tv" | "anime",
+    section: string, // as asked for
     genres: string[],
     tags: string[],
     sources: { id: string, label: string }[] // id as `source` takes it
@@ -694,6 +714,32 @@ first found. An empty list means that filter has no use: hide it. All are empty 
   ```
 
 - **Errors:** `400` Unknown `section`.
+
+### `GET /api/v1/library/collection/{id}`
+
+**The videos in a folder card.** `id` is the `collection:…` ID of a card in a `library:*` feed, percent-encoded. Treat it
+as opaque. It stays the same until the folder is renamed. Videos in subfolders are included. Only videos this viewer may
+see are listed and counted. Read live and sent with `Cache-Control: private, no-store`.
+
+- **Auth:** Household.
+- **Query:** `sort` (string): `az`, by filename with numbers in counting order, or `recent`. Default `az`.
+- **Returns:** `200` `CollectionDetail`.
+
+  ```ts
+  {
+    id: string, title: string, poster_path?: string, backdrop_path?: string, count: number,
+    items: {
+      media_id: string, title: string, filename: string, duration_secs?: number, added_at: string,
+      still_path?: string, progress?: WatchProgress
+    }[]
+  }
+  ```
+
+  Resolve, play and mark a video watched under its `media_id` with `kind: "movie"`.
+
+- **Errors:**
+  - `400` Unknown `sort`.
+  - `404` No such folder, or nothing in it that this viewer may see. The two look the same on purpose.
 
 ### `GET /api/v1/wrestling/settings`
 
@@ -844,8 +890,27 @@ Movies, series, anime works, episodes, connections, reception and artwork.
 **Title detail.** `id` is a media ID such as `movie:603`, `series:1399`, `anime:…`, `al:…`, `work:…`,
 `local:…` or `adapter:…`. Accepts [speculative requests](#speculative-requests).
 
+`extras` are the bonus videos in the `Extras`, `Featurettes`, `Deleted Scenes`, `Behind The Scenes`, `Interviews`,
+`Scenes`, `Shorts` and `Trailers` folders next to the title's local files. Series and work detail carry them too. They are
+never cards of their own. An extra has the rating of its title, and is left out when this viewer may not use its library.
+The field is absent when there are none. Extras of a Jellyfin or Plex title are not listed.
+
 - **Auth:** Household.
-- **Returns:** `200` `MediaItem`. Title; `204` speculative request declined (`X-Velvet-Prefetch: 1` only).
+- **Returns:** `200` `MediaDetailResponse`: the `MediaItem` itself with `extras` added. Title; `204` speculative request declined (`X-Velvet-Prefetch: 1` only).
+
+  ```ts
+  MediaItem & { extras?: ExtraItem[] }
+  // ExtraItem
+  {
+    id: string, title: string,
+    kind: "featurette" | "deleted_scene" | "behind_the_scenes" | "interview" | "scene" | "short" | "trailer" | "extra",
+    duration_secs?: number, still_path?: string, progress?: WatchProgress
+  }
+  ```
+
+  Resolve, play and mark an extra watched under its `id` (`local:<file_id>`) with `kind: "movie"`. `extra:<file_id>` is
+  accepted for the same file here, in `POST /api/v1/streams/resolve` and in `POST /api/v1/streams/play`.
+
 - **Errors:**
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title.
   - `404` Unknown title.
@@ -969,7 +1034,7 @@ that number, or follows the last episode if none qualifies. A missing target sea
   ```ts
   {
     item: MediaItem, seasons: SeasonSummary[], active_season: number, episodes: EpisodeItem[],
-    next_up: NextUpEpisode | null
+    next_up: NextUpEpisode | null, extras?: ExtraItem[]
   }
   ```
 
@@ -1065,7 +1130,7 @@ Supports the same `owned_only` and `inline_specials` options as work detail by w
   {
     work_id: number, item: MediaItem, anilist_id?: number, mal_id?: number, audio_mode: string,
     pinned_group?: string, pinned_hash?: string, spine: FranchiseSpineEntry[], active_work_id: number,
-    units: WorkUnitItem[], total_units: number, next_up?: WorkNextUp
+    units: WorkUnitItem[], total_units: number, next_up?: WorkNextUp, extras?: ExtraItem[]
   }
   ```
 
@@ -1096,7 +1161,7 @@ the Brain shows them even when the option is off. The full catalog adds only ext
   {
     work_id: number, item: MediaItem, anilist_id?: number, mal_id?: number, audio_mode: string,
     pinned_group?: string, pinned_hash?: string, spine: FranchiseSpineEntry[], active_work_id: number,
-    units: WorkUnitItem[], total_units: number, next_up?: WorkNextUp
+    units: WorkUnitItem[], total_units: number, next_up?: WorkNextUp, extras?: ExtraItem[]
   }
   ```
 
@@ -1875,7 +1940,7 @@ token. Body limit 8 KiB.
 
   ```ts
   {
-    local_libraries: { id: string, name: string, kind: "movies" | "series" | "anime" | "mixed", enabled: boolean }[],
+    local_libraries: { id: string, name: string, kind: "movies" | "series" | "anime" | "mixed" | "videos", enabled: boolean }[],
     adapters: AdapterSourceSummary[]
   }
   ```
@@ -2723,7 +2788,7 @@ Local folders, media servers and addon streams.
 
   ```ts
   {
-    libraries: { id: string, name: string, kind: "movies" | "series" | "anime" | "mixed", enabled: boolean, removable: boolean, status: string, last_scan_at: string | null, scan_ms: number | null, issue?: { code: string, message: string, hint: string | null } }[]
+    libraries: { id: string, name: string, kind: "movies" | "series" | "anime" | "mixed" | "videos", enabled: boolean, removable: boolean, status: string, last_scan_at: string | null, scan_ms: number | null, issue?: { code: string, message: string, hint: string | null } }[]
   }
   ```
 
@@ -2738,7 +2803,7 @@ Local folders, media servers and addon streams.
 
   ```ts
   {
-    libraries: { id: string, name: string, kind: "movies" | "series" | "anime" | "mixed", enabled: boolean, removable: boolean, status: string, last_scan_at: string | null, scan_ms: number | null, issue?: { code: string, message: string, hint: string | null } }[]
+    libraries: { id: string, name: string, kind: "movies" | "series" | "anime" | "mixed" | "videos", enabled: boolean, removable: boolean, status: string, last_scan_at: string | null, scan_ms: number | null, issue?: { code: string, message: string, hint: string | null } }[]
   }
   ```
 
@@ -2746,7 +2811,8 @@ Local folders, media servers and addon streams.
 
 ### `GET /api/v1/local/unmatched`
 
-**Playable files without a catalog match.** Pass `next` back as `after` until it is `null`.
+**Playable files without a catalog match.** Pass `next` back as `after` until it is `null`. Extras and files of `videos`
+libraries are never matched, so they are not listed.
 
 Each file includes a `hint` for correcting its title or year. `candidates` lists cached TMDb suggestions
 and can be empty. Reading this page does not start a new TMDb search.
@@ -3179,6 +3245,10 @@ carries its own `outcome`. Body limit 16 KiB.
 add LAN servers on the Brain host. Changing the server address needs fresh credentials. `timeout_ms` is 500 to
 30000.
 
+`tab_libraries` replaces the list of this server's libraries, by key or name, that have a Library tab of their own. An
+empty list mixes them all in again. It changes only where titles are listed: nothing is synced, and nothing that plays
+is interrupted. A server with `managed_on_host` refuses it like any other change; set it in `secrets.toml`.
+
 - **Auth:** Setup.
 - **Body:** `SetupAdapterUpdateRequest`
 
@@ -3186,7 +3256,7 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
   {
     id?: string | null, kind?: "jellyfin" | "plex" | "webdav" | null, name?: string | null, url?: string,
     token?: string, username?: string, password?: string, user_id?: string, libraries?: string[],
-    allow_private_network?: boolean, sync_watch_state?: boolean, import_watch_state?: boolean,
+    tab_libraries?: string[], allow_private_network?: boolean, sync_watch_state?: boolean, import_watch_state?: boolean,
     timeout_ms?: number, enabled?: boolean, clear?: boolean, validate?: boolean, persist?: boolean
   }
   ```
@@ -3279,14 +3349,18 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
 catalog's win and `.nfo` files and local images fill gaps. With `prefer_nfo`, the local ones win. A file with
 `<lockdata>true</lockdata>` wins either way.
 
+A `videos` library holds home videos, clips and anything else that is no film or show. Nothing in it is looked up or
+matched, whatever the files are called. Each top-level folder is one card, in Collections. `own_tab` gives a library of
+any kind a tab of its own instead, and takes its titles out of every other Library section.
+
 - **Auth:** Setup.
 - **Body:** `AddLibraryRequest`
 
   ```ts
   {
-    id?: string | null, name: string, path: string, kind: "movies" | "series" | "anime" | "mixed",
+    id?: string | null, name: string, path: string, kind: "movies" | "series" | "anime" | "mixed" | "videos",
     enabled?: boolean, removable?: boolean, sentinel?: string | null,
-    nfo_precedence?: "fallback" | "prefer_nfo"
+    nfo_precedence?: "fallback" | "prefer_nfo", own_tab?: boolean
   }
   ```
 
@@ -3329,16 +3403,16 @@ Body limit 16 KiB.
 ### `PATCH /api/v1/setup/local-libraries/{id}`
 
 **Change a local library.** Send only what changes. `sentinel: null` clears it. Body limit 16 KiB. Changing
-`nfo_precedence` rescans the library without stopping what plays from it.
+`nfo_precedence` rescans the library without stopping what plays from it. Changing `own_tab` needs no scan.
 
 - **Auth:** Setup.
 - **Body:** `PatchLibraryRequest`
 
   ```ts
   {
-    name?: string | null, path?: string | null, kind?: "movies" | "series" | "anime" | "mixed" | null,
+    name?: string | null, path?: string | null, kind?: "movies" | "series" | "anime" | "mixed" | "videos" | null,
     enabled?: boolean | null, removable?: boolean | null, sentinel?: string | null,
-    nfo_precedence?: "fallback" | "prefer_nfo" | null
+    nfo_precedence?: "fallback" | "prefer_nfo" | null, own_tab?: boolean | null
   }
   ```
 
@@ -3410,7 +3484,7 @@ Body limit 16 KiB.
 - **Errors:**
   - `400` `INVALID_FILE_ID`, or a body that is malformed or over the limit.
   - `404` `FILE_NOT_FOUND`.
-  - `422` `INVALID_MATCH`; `MATCH_CONFLICT`: the TMDb and IMDb IDs name different titles; or `EPISODE_REQUIRED`: a series or anime file has no episode number, so it stays its own `local:` card.
+  - `422` `INVALID_MATCH`; `MATCH_CONFLICT`: the TMDb and IMDb IDs name different titles; `EPISODE_REQUIRED`: a series or anime file has no episode number, so it stays its own `local:` card; or `VIDEO_NOT_MATCHED`: the file is an extra or is in a `videos` library.
 
 ### `GET /api/v1/setup/plugins`
 

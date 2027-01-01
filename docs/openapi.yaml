@@ -430,8 +430,10 @@ paths:
       summary: One page of a feed
       description: >-
         `feed` is a category `id` from a discovery catalog, or a live feed (`history_*`, `saved_*`, `radar_*`,
-        `library:{all,movies,tv,anime}`, or `library:{all,movies,tv,anime}:{recent,az}`). `device` lets a phone ask for
-        a TV's `print_ready` badges; a TV bearer always means its own TV. `library:*` feeds list the viewer's own local
+        `library:<section>`, or `library:<section>:{recent,az}`, where `<section>` is `all`, `movies`, `tv`, `anime`,
+        `collections` or `custom:<id>`). `device` lets a phone ask for
+        a TV's `print_ready` badges; a TV bearer always means its own TV. A `collection:…` card is a folder of videos: open
+        it with `GET /api/v1/library/collection/{id}`. `library:*` feeds list the viewer's own local
         and media-server titles, most recently added first unless `:az` or `sort` says otherwise. They are read live on
         every request and sent with `Cache-Control: private, no-store`. `watch`, `genre`, `tag` and `source` narrow
         them: a title has to match all that are given, and a blank value is no filter. `addoncat:<addon_id>:<type>:<catalog>` feeds are
@@ -499,8 +501,8 @@ paths:
       parameters:
         - name: section
           in: query
-          description: "Default `all`."
-          schema: {type: string, enum: [all, movies, tv, anime]}
+          description: "`all` (the default), `movies`, `tv`, `anime`, `collections` or `custom:<id>`."
+          schema: {type: string}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
       responses:
@@ -510,6 +512,36 @@ paths:
         "400": {$ref: "#/components/responses/BadRequest", description: "Unknown `section`."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {$ref: "#/components/responses/ProfileChanged"}
+
+  /api/v1/library/collection/{id}:
+    get:
+      operationId: getLibraryCollection
+      tags: [Browse and discovery]
+      summary: The videos in a folder card
+      description: >-
+        `id` is the `collection:…` ID of a card in a `library:*` feed. Treat it as opaque. Only videos this viewer may see
+        are listed and counted. Read live and sent with `Cache-Control: private, no-store`.
+      x-velvet-auth: household
+      security: [{}, {enrolledBearer: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - name: sort
+          in: query
+          description: "`az`, by filename with numbers in counting order (the default), or `recent`."
+          schema: {type: string, enum: [az, recent]}
+        - {$ref: "#/components/parameters/Device"}
+        - {$ref: "#/components/parameters/Profile"}
+      responses:
+        "200":
+          description: Folder.
+          content: {application/json: {schema: {$ref: "#/components/schemas/CollectionDetail"}}}
+        "400": {$ref: "#/components/responses/BadRequest", description: "Unknown `sort`."}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          $ref: "#/components/responses/Error"
+          description: No such folder, or nothing in it that this viewer may see.
         "409": {$ref: "#/components/responses/ProfileChanged"}
 
   /api/v1/wrestling/settings:
@@ -724,7 +756,9 @@ paths:
         - {$ref: "#/components/parameters/Profile"}
         - {$ref: "#/components/parameters/Prefetch"}
       responses:
-        "200": {description: Title., content: {application/json: {schema: {$ref: "#/components/schemas/MediaItem"}}}}
+        "200":
+          description: Title.
+          content: {application/json: {schema: {$ref: "#/components/schemas/MediaDetailResponse"}}}
         "204": {description: "Speculative request declined (`X-Velvet-Prefetch: 1` only)."}
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthorized"}
@@ -4516,6 +4550,14 @@ components:
         last_sync_at: {type: string}
         server_version: {type: string}
         libraries: {type: array, items: {type: string}}
+        library_entries:
+          type: array
+          description: The same libraries with the keys the server knows them by.
+          items: {$ref: "#/components/schemas/AdapterLibraryEntry"}
+        tab_libraries:
+          type: array
+          description: Libraries, by key or name, with a Library tab of their own.
+          items: {type: string}
     AdapterKind: {type: string, enum: [jellyfin, plex, webdav]}
     AdapterLibraryEntry:
       type: object
@@ -4584,6 +4626,7 @@ components:
         removable: {type: boolean, default: false}
         sentinel: {type: [string, "null"]}
         nfo_precedence: {$ref: "#/components/schemas/NfoPrecedence"}
+        own_tab: {type: boolean, default: false, description: Show its titles in a Library tab of its own only.}
       additionalProperties: false
     AddonInfo:
       type: object
@@ -5004,6 +5047,60 @@ components:
           type: array
           description: Kinds the library holds now. Absent while it is empty.
           items: {type: string, enum: [movies, tv, anime]}
+        custom_tabs:
+          type: array
+          description: Libraries with a tab of their own. What is in one is in no other section.
+          items: {$ref: "#/components/schemas/LibraryCustomTab"}
+        has_collections:
+          type: boolean
+          description: "`library:collections` has something for this viewer. Absent when false."
+    LibraryCustomTab:
+      type: object
+      required: [id, label, feed]
+      properties:
+        id: {type: string}
+        label: {type: string}
+        feed: {type: string, description: "`library:custom:<id>`."}
+    CollectionDetail:
+      type: object
+      required: [id, title, count, items]
+      properties:
+        id: {type: string}
+        title: {type: string}
+        poster_path: {type: string}
+        backdrop_path: {type: string}
+        count: {type: integer, format: uint32, minimum: 0, description: "The length of `items`."}
+        items: {type: array, items: {$ref: "#/components/schemas/CollectionEntry"}}
+    CollectionEntry:
+      type: object
+      required: [media_id, title, filename, added_at]
+      properties:
+        media_id: {type: string, description: "`local:<file_id>` or `adapter:<item_uid>`. Plays as `kind: movie`."}
+        title: {type: string}
+        filename: {type: string}
+        duration_secs: {type: integer, format: uint32, minimum: 0}
+        added_at: {type: string, format: date-time}
+        still_path: {type: string}
+        progress: {$ref: "#/components/schemas/WatchProgress"}
+    ExtraItem:
+      type: object
+      description: A bonus video from an extras folder next to a title's local files.
+      required: [id, title, kind]
+      properties:
+        id: {type: string, description: "`local:<file_id>`. Plays as `kind: movie`."}
+        title: {type: string}
+        kind:
+          type: string
+          enum: [featurette, deleted_scene, behind_the_scenes, interview, scene, short, trailer, extra]
+        duration_secs: {type: integer, format: uint32, minimum: 0}
+        still_path: {type: string}
+        progress: {$ref: "#/components/schemas/WatchProgress"}
+    MediaDetailResponse:
+      allOf:
+        - {$ref: "#/components/schemas/MediaItem"}
+        - type: object
+          properties:
+            extras: {type: array, items: {$ref: "#/components/schemas/ExtraItem"}}
     LibraryWatchFilter: {type: string, enum: [all, unwatched, in_progress]}
     LibrarySourceFacet:
       type: object
@@ -5016,7 +5113,7 @@ components:
       description: An empty list means the section has no use for that filter.
       required: [section, genres, tags, sources]
       properties:
-        section: {type: string, enum: [all, movies, tv, anime]}
+        section: {type: string, description: As asked for.}
         genres: {type: array, items: {type: string}}
         tags: {type: array, items: {type: string}}
         sources: {type: array, items: {$ref: "#/components/schemas/LibrarySourceFacet"}}
@@ -5466,7 +5563,7 @@ components:
         issue: {$ref: "#/components/schemas/DiagnosticIssue"}
         fs_info: {$ref: "#/components/schemas/FsInfo"}
         sentinel: {$ref: "#/components/schemas/SentinelInfo"}
-    LocalLibraryKind: {type: string, enum: [movies, series, anime, mixed]}
+    LocalLibraryKind: {type: string, enum: [movies, series, anime, mixed, videos]}
     LocalTicketRevokeRequest:
       type: object
       required: [file_id, ticket]
@@ -5717,6 +5814,7 @@ components:
         removable: {type: [boolean, "null"]}
         sentinel: {type: [string, "null"]}
         nfo_precedence: {anyOf: [{$ref: "#/components/schemas/NfoPrecedence"}, {type: "null"}]}
+        own_tab: {type: [boolean, "null"]}
       additionalProperties: false
     PinClearRequest:
       type: object
@@ -6873,6 +6971,7 @@ components:
         active_season: {type: integer, format: uint16, minimum: 0}
         episodes: {type: array, items: {$ref: "#/components/schemas/EpisodeItem"}}
         next_up: {anyOf: [{$ref: "#/components/schemas/NextUpEpisode"}, {type: "null"}]}
+        extras: {type: array, items: {$ref: "#/components/schemas/ExtraItem"}}
     SeriesRun:
       type: object
       required: [episodes, total_mins]
@@ -6931,6 +7030,10 @@ components:
         password: {type: string}
         user_id: {type: string}
         libraries: {type: array, items: {type: string}}
+        tab_libraries:
+          type: array
+          description: Replaces the libraries, by key or name, with a Library tab of their own.
+          items: {type: string}
         allow_private_network: {type: boolean}
         sync_watch_state: {type: boolean}
         import_watch_state: {type: boolean}
@@ -7097,7 +7200,7 @@ components:
         setup_completed: {type: boolean}
     SetupLocalLibraryView:
       type: object
-      required: [id, name, path, kind, enabled, removable, sentinel, nfo_precedence, status, diagnostic, counts, scan]
+      required: [id, name, path, kind, enabled, removable, sentinel, nfo_precedence, own_tab, status, diagnostic, counts, scan]
       properties:
         id: {type: string}
         name: {type: string}
@@ -7107,6 +7210,7 @@ components:
         removable: {type: boolean}
         sentinel: {type: [string, "null"]}
         nfo_precedence: {$ref: "#/components/schemas/NfoPrecedence"}
+        own_tab: {type: boolean}
         status: {type: string}
         diagnostic: {$ref: "#/components/schemas/LocalLibraryDiagnostic"}
         counts: {$ref: "#/components/schemas/LocalLibraryCounts"}
@@ -7782,6 +7886,7 @@ components:
         units: {type: array, items: {$ref: "#/components/schemas/WorkUnitItem"}}
         total_units: {type: integer, format: uint32, minimum: 0}
         next_up: {$ref: "#/components/schemas/WorkNextUp"}
+        extras: {type: array, items: {$ref: "#/components/schemas/ExtraItem"}}
     WorkDomain: {type: string, enum: [movie, tv, anime, wrestling]}
     WorkNextUp:
       type: object

@@ -170,6 +170,34 @@ struct PlexDirectory {
     title: String,
     #[serde(rename = "type", default)]
     section_type: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(rename = "Location", default)]
+    locations: Vec<PlexLocation>,
+}
+
+#[derive(Deserialize)]
+struct PlexLocation {
+    #[serde(default)]
+    path: String,
+}
+
+/// Library types the crawl reads, `other` being what some servers call home videos.
+fn is_video_section(section_type: &str) -> bool {
+    matches!(section_type, "movie" | "show" | "other")
+}
+
+impl PlexDirectory {
+    /// An "Other Videos" library: Plex has it as a movie library without a
+    /// metadata agent.
+    fn home_videos(&self) -> bool {
+        self.section_type == "other"
+            || (self.section_type == "movie"
+                && self
+                    .agent
+                    .as_deref()
+                    .is_some_and(|agent| agent.ends_with(".agents.none")))
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -360,8 +388,16 @@ fn container_from_xml(root: &XmlNode) -> PlexContainer {
                 if let (Some(key), Some(title), Some(ty)) =
                     (child.attr("key"), child.attr("title"), child.attr("type"))
                 {
-                    if matches!(ty, "movie" | "show") && child.attr("ratingKey").is_none() {
+                    if is_video_section(ty) && child.attr("ratingKey").is_none() {
                         c.directory.push(PlexDirectory {
+                            agent: child.attr("agent").map(str::to_owned),
+                            locations: child
+                                .children_named(None, "Location")
+                                .filter_map(|l| l.attr("path"))
+                                .map(|path| PlexLocation {
+                                    path: path.to_owned(),
+                                })
+                                .collect(),
                             key: key.to_owned(),
                             title: title.to_owned(),
                             section_type: ty.to_owned(),
@@ -547,10 +583,17 @@ pub(super) async fn probe_observed(
     }
     let mut libraries = Vec::new();
     let mut library_entries = Vec::new();
+    let mut video_libraries = Vec::new();
     if (200..300).contains(&sec_resp.status)
         && let Ok(sec) = parse_plex_container(&sec_resp.body)
     {
         (libraries, library_entries) = build_section_entries(&sec.directory);
+        video_libraries.extend(
+            sec.directory
+                .into_iter()
+                .filter(PlexDirectory::home_videos)
+                .map(|section| section.key),
+        );
     }
 
     Ok(AdapterProbeResult {
@@ -560,6 +603,7 @@ pub(super) async fn probe_observed(
         resolved_user_id: None,
         libraries,
         library_entries,
+        video_libraries,
         lan: base.is_lan_host(),
     })
 }
@@ -569,7 +613,7 @@ fn build_section_entries(dirs: &[PlexDirectory]) -> (Vec<String>, Vec<AdapterLib
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for dir in dirs {
-        if matches!(dir.section_type.as_str(), "movie" | "show")
+        if is_video_section(&dir.section_type)
             && let Some(label) = sanitize_label(&dir.title)
         {
             libraries.push(label.clone());
@@ -649,7 +693,7 @@ pub(super) async fn crawl(
     let wanted: Vec<_> = sections
         .into_iter()
         .filter(|section| {
-            matches!(section.section_type.as_str(), "movie" | "show")
+            is_video_section(&section.section_type)
                 && valid_plex_key(&section.key)
                 && (filter.is_empty()
                     || filter.contains(&section.title.trim().to_ascii_lowercase())
@@ -680,6 +724,7 @@ pub(super) async fn crawl(
         match section? {
             SectionFetch::Movies {
                 section_key,
+                videos,
                 movies,
                 complete: sec_complete,
             } => {
@@ -706,9 +751,13 @@ pub(super) async fn crawl(
                         );
                         continue;
                     }
-                    if let Some(raw) =
-                        convert_plex_item(item, None, &section_key, secret.import_watch_state)
-                    {
+                    if let Some(raw) = convert_plex_item(
+                        item,
+                        None,
+                        videos.as_deref(),
+                        &section_key,
+                        secret.import_watch_state,
+                    ) {
                         if raw_items.len() >= MAX_ITEMS {
                             complete = false;
                             break;
@@ -753,7 +802,7 @@ pub(super) async fn crawl(
                         continue;
                     }
                     if let Some(raw) =
-                        convert_plex_item(ep, parent, &section_key, secret.import_watch_state)
+                        convert_plex_item(ep, parent, None, &section_key, secret.import_watch_state)
                     {
                         if raw_items.len() >= MAX_ITEMS {
                             complete = false;
@@ -805,6 +854,8 @@ impl SectionCtx<'_> {
 enum SectionFetch {
     Movies {
         section_key: String,
+        /// The folders of a home video library.
+        videos: Option<Vec<PlexLocation>>,
         movies: Vec<PlexMetadata>,
         complete: bool,
     },
@@ -820,11 +871,12 @@ async fn fetch_section(
     ctx: &SectionCtx<'_>,
     section: PlexDirectory,
 ) -> Result<SectionFetch, AdapterError> {
-    if section.section_type == "movie" {
+    if section.section_type != "show" {
         let (movies, complete) = ctx
             .paged(&["library", "sections", &section.key, "all"])
             .await?;
         return Ok(SectionFetch::Movies {
+            videos: section.home_videos().then_some(section.locations),
             section_key: section.key,
             movies,
             complete,
@@ -1086,16 +1138,19 @@ pub(crate) fn parse_plex_guids(
 fn convert_plex_item(
     item: PlexMetadata,
     parent_show: Option<&ShowMeta>,
+    videos: Option<&[PlexLocation]>,
     section_key: &str,
     import_watch: bool,
 ) -> Option<RawAdapterItem> {
     let is_episode = item.item_type.eq_ignore_ascii_case("episode");
-    let is_movie = item.item_type.eq_ignore_ascii_case("movie");
+    let video = videos.is_some();
+    let is_movie = item.item_type.eq_ignore_ascii_case("movie")
+        || (video && item.item_type.eq_ignore_ascii_case("clip"));
     if !is_episode && !is_movie {
         return None;
     }
 
-    let (mut tmdb_id, mut imdb_id, mut tvdb_id) = if is_movie {
+    let (mut tmdb_id, mut imdb_id, mut tvdb_id) = if is_movie && !video {
         parse_plex_guids(item.guid.as_deref(), &item.guids)
     } else {
         // Episode GUIDs identify the episode, NOT the parent show.
@@ -1143,6 +1198,17 @@ fn convert_plex_item(
         MediaKind::Series
     };
 
+    let folder = videos.and_then(|locations| {
+        let file = item
+            .media
+            .iter()
+            .flat_map(|media| &media.parts)
+            .find_map(|part| part.file.as_deref())?;
+        locations
+            .iter()
+            .find_map(|root| super::top_folder(&root.path, file))
+            .map(|name| clamp_str(name, 512))
+    });
     // Most items have a single playable edition.
     let mut variants = Vec::with_capacity(1);
     for media in item.media {
@@ -1274,6 +1340,8 @@ fn convert_plex_item(
         watch,
         certification,
         library_keys: vec![section_key.to_owned()],
+        video,
+        folder,
     })
 }
 
@@ -1635,7 +1703,7 @@ mod tests {
         }"#;
         let container = parse_plex_container(json_body).unwrap();
         let mut items = container.metadata.into_iter();
-        let movie = convert_plex_item(items.next().unwrap(), None, "1", false).unwrap();
+        let movie = convert_plex_item(items.next().unwrap(), None, None, "1", false).unwrap();
         assert_eq!(movie.certification.as_deref(), Some("PG-13"));
         assert_eq!(movie.library_keys, vec!["1"]);
 
@@ -1652,11 +1720,13 @@ mod tests {
         };
         assert_eq!(show_meta.content_rating.as_deref(), Some("TV-14"));
 
-        let ep1 = convert_plex_item(items.next().unwrap(), Some(&show_meta), "2", false).unwrap();
+        let ep1 =
+            convert_plex_item(items.next().unwrap(), Some(&show_meta), None, "2", false).unwrap();
         assert_eq!(ep1.certification.as_deref(), Some("TV-14"));
         assert_eq!(ep1.library_keys, vec!["2"]);
 
-        let ep2 = convert_plex_item(items.next().unwrap(), Some(&show_meta), "2", false).unwrap();
+        let ep2 =
+            convert_plex_item(items.next().unwrap(), Some(&show_meta), None, "2", false).unwrap();
         assert_eq!(ep2.certification.as_deref(), Some("TV-MA"));
 
         // XML response parsing for show Directory and movie/episode Video elements.
@@ -1685,9 +1755,15 @@ mod tests {
                 .as_deref()
                 .and_then(sanitize_certification),
         };
-        let xml_ep = convert_plex_item(xml_items.next().unwrap(), Some(&xml_show_meta), "3", false);
+        let xml_ep = convert_plex_item(
+            xml_items.next().unwrap(),
+            Some(&xml_show_meta),
+            None,
+            "3",
+            false,
+        );
         assert_eq!(xml_ep.unwrap().certification.as_deref(), Some("TV-Y7"));
-        let xml_movie = convert_plex_item(xml_items.next().unwrap(), None, "4", false);
+        let xml_movie = convert_plex_item(xml_items.next().unwrap(), None, None, "4", false);
         assert_eq!(xml_movie.unwrap().certification.as_deref(), Some("G"));
     }
 }

@@ -91,6 +91,7 @@ fn windows_protected_roots_rejected_at_config_and_open() {
             removable: false,
             sentinel: None,
             nfo_precedence: Default::default(),
+            own_tab: false,
         };
         assert!(
             validate_libraries(&[cfg], &[]).is_err(),
@@ -176,6 +177,7 @@ async fn windows_full_scan_stores_forward_slash_rel_paths_and_verifies_sentinel(
         removable: false,
         sentinel: Some(".velvet-root".into()),
         nfo_precedence: Default::default(),
+        own_tab: false,
     };
     validate_libraries(std::slice::from_ref(&cfg), &[]).unwrap();
 

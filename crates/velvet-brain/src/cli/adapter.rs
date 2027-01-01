@@ -35,6 +35,7 @@ pub struct AddOptions {
     pub allow_private_network: bool,
     pub sync_watch_state: bool,
     pub import_watch_state: bool,
+    pub tab_libraries: Vec<String>,
     pub timeout_ms: Option<u64>,
     pub validate: bool,
 }
@@ -230,6 +231,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
         allow_private_network: options.allow_private_network,
         sync_watch_state: options.sync_watch_state,
         import_watch_state: options.import_watch_state,
+        tab_libraries: options.tab_libraries,
         timeout_ms: options.timeout_ms,
         enabled: true,
         ..Default::default()

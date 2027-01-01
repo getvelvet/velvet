@@ -248,6 +248,47 @@ async fn library_nfo_precedence_is_set_reported_and_validated_offline() {
 }
 
 #[tokio::test]
+async fn library_videos_kind_and_own_tab_are_set_and_reported_offline() {
+    let dir = Scratch::new();
+    // See `library_nfo_precedence_is_set_reported_and_validated_offline`.
+    let media = if cfg!(target_os = "macos") {
+        tempfile::tempdir()
+    } else {
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+    }
+    .unwrap();
+    let config = dir.path("velvet.toml");
+    fs::write(&config, "[brain]\nbind_addr = '127.0.0.1:1'\n").unwrap();
+    let (clips, config) = (media.path().to_str().unwrap(), config.to_str().unwrap());
+    let run = async |args: &[&str]| {
+        let args = [&["library"], args, &["--config", config]].concat();
+        dir.run(&args).await
+    };
+    let stored = || fs::read_to_string(config).unwrap();
+    let add = [
+        "add", clips, "--kind", "videos", "--name", "clips", "--json",
+    ];
+    let added = parsed(&run(&[&add[..], &["--own-tab"]].concat()).await, 0);
+    assert_eq!(added["library"]["kind"], "videos");
+    assert_eq!(added["library"]["own_tab"], true);
+    assert!(stored().contains("own_tab = true"));
+    let human = run(&["list"]).await;
+    assert!(String::from_utf8_lossy(&human.stdout).contains("  [own tab]"));
+    for (args, expected) in [
+        (&["--name", "Clips"][..], true),
+        (&["--no-own-tab"], false),
+        (&["--own-tab"], true),
+    ] {
+        let args = [&["update", "clips"], args, &["--json"]].concat();
+        let updated = parsed(&run(&args).await, 0);
+        assert_eq!(updated["library"]["own_tab"], expected, "{args:?}");
+        assert_eq!(stored().contains("own_tab"), expected, "{args:?}");
+    }
+    let both = ["update", "clips", "--own-tab", "--no-own-tab", "--json"];
+    assert_eq!(parsed(&run(&both).await, 2)["code"], "usage_error");
+}
+
+#[tokio::test]
 async fn library_nfo_precedence_reaches_a_running_brain_only_when_asked_for() {
     let dir = Scratch::new();
     // Older Brains refuse keys they don't know.

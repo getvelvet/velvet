@@ -265,7 +265,61 @@ impl VelvetDb {
         for (page, output) in titles.chunks(100).zip(evidence.chunks_mut(100)) {
             self.parental_page(&conn, page, output).await?;
         }
+        for (&(id, _), found) in titles.iter().zip(&mut evidence) {
+            if found.local_libraries.is_empty()
+                && let Some(file_id) = id.strip_prefix("local:")
+                && let Some(extra) = self.extra_evidence(&conn, file_id).await?
+            {
+                *found = extra;
+            }
+        }
         Ok(evidence)
+    }
+
+    /// An extra is as mature as the title it comes with, in its own library.
+    /// One whose title is gone has nothing to vouch for it.
+    async fn extra_evidence(
+        &self,
+        conn: &Connection,
+        file_id: &str,
+    ) -> Result<Option<TitleParentalEvidence>> {
+        let mut rows = conn
+            .prepare_cached(
+                "SELECT e.library_id, f.file_id, f.media_kind, f.tmdb_id, f.imdb_id, f.work_id,
+                        f.local_show_id
+                 FROM local_extras e
+                 JOIN local_libraries l ON l.library_id=e.library_id AND l.status='online'
+                 JOIN local_files f ON f.file_id=e.parent_file_id AND f.missing_since IS NULL
+                 WHERE e.file_id=?1 AND e.missing_since IS NULL",
+            )
+            .await?
+            .query((file_id,))
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let library: String = row.get(0)?;
+        let kind: String = row.get(2)?;
+        let work: Option<i64> = row.get(5)?;
+        let title = if let Some(id) = row.get::<Option<i64>>(3)? {
+            format!("{kind}:{id}")
+        } else if let Some(id) = row.get::<Option<String>>(6)? {
+            format!("series:{id}")
+        } else if let Some(id) = row.get::<Option<String>>(4)? {
+            format!("imdb:{id}")
+        } else if let Some(id) = work {
+            format!("work:{id}")
+        } else {
+            format!("local:{}", row.get::<String>(1)?)
+        };
+        drop(rows);
+        let mut output = [TitleParentalEvidence::default()];
+        self.parental_page(conn, &[(&title, work)], &mut output)
+            .await?;
+        let [mut found] = output;
+        found.local_libraries = vec![library];
+        found.adapter_libraries.clear();
+        Ok(Some(found))
     }
 
     async fn parental_page(

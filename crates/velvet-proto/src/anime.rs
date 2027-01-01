@@ -141,6 +141,9 @@ pub struct WorkDetailResponse {
     pub total_units: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_up: Option<WorkNextUp>,
+    /// Bonus videos next to the work's files, for this viewer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extras: Vec<crate::ExtraItem>,
 }
 
 /// Paginated units slice returned by `GET /api/v1/works/{work_id}/units`.

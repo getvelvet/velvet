@@ -384,6 +384,7 @@ pub async fn probe(
         }
     }
     Ok(AdapterProbeResult {
+        video_libraries: Vec::new(),
         server_id: None,
         server_name: None,
         server_version: None,
@@ -562,6 +563,8 @@ pub(super) async fn crawl(
             };
 
             raw_items.push(RawAdapterItem {
+                video: false,
+                folder: None,
                 upstream_id: rel_path.clone(),
                 parent_upstream_id: None,
                 media_kind: parsed.kind,
@@ -603,6 +606,7 @@ pub(super) async fn crawl(
     }
 
     let probe_res = AdapterProbeResult {
+        video_libraries: Vec::new(),
         server_id: None,
         server_name: None,
         server_version: None,

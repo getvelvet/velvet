@@ -1,0 +1,592 @@
+//! Videos that are no film and no episode, from the scan to every surface:
+//! `videos` libraries, folders of clips, and the extras of a title.
+
+use std::fs;
+
+use reqwest::Method;
+use serde_json::{Value, json};
+use velvet_db::viewer;
+use velvet_proto::profiles::{MaturityCeiling, UnratedPolicy};
+use velvet_proto::{MediaItem, MediaKind, WatchProgress};
+
+use super::nfo_tests::{Client, Library, file_at, kid, png};
+use super::tests::unscanned_libraries;
+use super::*;
+
+/// Another library on the same Brain.
+fn beside(lib: &Library, id: &str, kind: LocalLibraryKind) -> Library {
+    let mut other = Library::new(kind);
+    other.cfg.id = id.into();
+    other.cfg.name = id.to_uppercase();
+    assert_ne!(other.cfg.path, lib.cfg.path);
+    other
+}
+
+async fn open_all(libraries: &[&Library]) -> Arc<BrainState> {
+    let configs = libraries.iter().map(|lib| lib.cfg.clone()).collect();
+    let brain = unscanned_libraries(&libraries[0].dir, configs, false).await;
+    brain.scan_local_libraries().await.unwrap();
+    brain
+}
+
+async fn library(brain: &BrainState) -> Value {
+    let profile = brain.content_profile().await.unwrap_or_else(|_| panic!());
+    let summary = crate::library::discovery_summary(brain, &profile).await;
+    serde_json::to_value(summary.unwrap()).unwrap()
+}
+
+async fn titles(tv: &Client, feed: &str) -> Vec<String> {
+    let page = tv.cards(&format!("feed/library:{feed}:az")).await;
+    page.into_iter().map(|card| card.title).collect()
+}
+
+async fn card(tv: &Client, feed: &str, title: &str) -> MediaItem {
+    let page = tv.cards(&format!("feed/library:{feed}:az")).await;
+    page.into_iter()
+        .find(|card| card.title == title)
+        .unwrap_or_else(|| panic!("{title} is not in {feed}"))
+}
+
+fn names(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| item["title"].as_str().unwrap())
+        .collect()
+}
+
+fn progress(media_id: &str, percent: f32, minutes_ago: i64) -> WatchProgress {
+    WatchProgress {
+        media_id: media_id.into(),
+        kind: MediaKind::Movie,
+        title: "Clip".into(),
+        season: None,
+        episode: None,
+        position_secs: f64::from(percent),
+        duration_secs: Some(100.0),
+        percent,
+        watched: percent >= 100.0,
+        last_played: chrono::Utc::now() - chrono::Duration::minutes(minutes_ago),
+    }
+}
+
+/// Two folders and a loose file, next to a library with one film.
+fn holidays() -> (Library, Library) {
+    let films = Library::new(LocalLibraryKind::Movies);
+    films.video("Dune (2021) {tmdb-5}/Dune (2021).mp4");
+    let clips = beside(&films, "clips", LocalLibraryKind::Videos);
+    for path in [
+        "Italy 2024/Clip 2.mp4",
+        "Italy 2024/Clip 10.mp4",
+        // Numbers and ids in a home video mean nothing.
+        "Italy 2024/Day 3/Dune S01E02 {tmdb-5}.mp4",
+        "Birthdays/2019.07.14_cake.mp4",
+        "Loose ends.mp4",
+    ] {
+        clips.video(path);
+    }
+    clips.write("Italy 2024/folder.png", png(90));
+    clips.write("Italy 2024/Clip 2.png", png(30));
+    clips.write(
+        "Birthdays/2019.07.14_cake.nfo",
+        "<movie><title>Cake day</title><tmdbid>5</tmdbid></movie>",
+    );
+    (films, clips)
+}
+
+#[tokio::test]
+async fn home_videos_are_folders_in_collections_and_nowhere_else() {
+    let (films, clips) = holidays();
+    let brain = open_all(&[&films, &clips]).await;
+    let tv = Client::new(&brain).await;
+
+    let summary = library(&brain).await;
+    assert_eq!(summary["sections"], json!(["movies"]));
+    assert_eq!(summary["has_collections"], true);
+    assert!(summary.get("custom_tabs").is_none());
+    for feed in ["all", "movies"] {
+        assert_eq!(titles(&tv, feed).await, ["Dune"], "{feed}");
+    }
+    for feed in ["tv", "anime"] {
+        assert!(titles(&tv, feed).await.is_empty(), "{feed}");
+    }
+    let shelf = titles(&tv, "collections").await;
+    assert_eq!(shelf, ["Birthdays", "Italy 2024", "Loose ends"]);
+
+    let italy = card(&tv, "collections", "Italy 2024").await;
+    assert!(
+        italy.id.starts_with("collection:local:clips:"),
+        "{}",
+        italy.id
+    );
+    assert_eq!(italy.ids.tmdb, None);
+    assert_eq!(italy.overview, "3 videos");
+    assert!(italy.poster_path.is_some());
+    let loose = card(&tv, "collections", "Loose ends").await;
+    assert!(loose.id.starts_with("local:"));
+
+    let sheet = tv.get(&format!("library/collection/{}", italy.id)).await;
+    assert_eq!(sheet["title"], "Italy 2024");
+    assert_eq!(sheet["count"], 3);
+    assert_eq!(
+        names(&sheet["items"]),
+        ["Clip 2", "Clip 10", "Dune S01E02 {tmdb-5}"]
+    );
+    assert_eq!(sheet["items"][0]["filename"], "Clip 2.mp4");
+    assert!(sheet["items"][0]["still_path"].is_string());
+    assert!(sheet["items"][0].get("progress").is_none());
+
+    // The name its `.nfo` gives a video counts. The film in it does not.
+    let party = card(&tv, "collections", "Birthdays").await;
+    let sheet = tv.get(&format!("library/collection/{}", party.id)).await;
+    assert_eq!(names(&sheet["items"]), ["Cake day"]);
+    let cake = file_at_in(&brain, "clips", "Birthdays/2019.07.14_cake.mp4").await;
+    assert_eq!((cake.tmdb_id, cake.match_state), (None, 0));
+    assert_eq!(cake.media_kind, velvet_db::local::VIDEO_KIND);
+
+    // Nobody is asked to match them, and nobody can.
+    let unmatched = tv.get("local/unmatched").await;
+    assert_eq!(unmatched["items"], json!([]));
+    let path = format!("setup/local-libraries/files/{}/match", cake.file_id);
+    let body = json!({ "tmdb_id": 5 });
+    let (status, answer) = tv.call(Method::POST, &path, Some(body)).await;
+    assert_eq!(
+        (status, &answer["code"]),
+        (422, &json!("VIDEO_NOT_MATCHED"))
+    );
+}
+
+async fn file_at_in(brain: &BrainState, library: &str, path: &str) -> velvet_db::local::LocalFile {
+    let file = file_at(brain, path).await;
+    assert_eq!(file.library_id, library);
+    file
+}
+
+#[tokio::test]
+async fn a_folder_sheet_sorts_resumes_and_is_never_cached() {
+    let (films, clips) = holidays();
+    let brain = open_all(&[&films, &clips]).await;
+    let tv = Client::new(&brain).await;
+    let id = card(&tv, "collections", "Italy 2024").await.id;
+    let first = file_at(&brain, "Italy 2024/Clip 2.mp4").await;
+    let second = file_at(&brain, "Italy 2024/Clip 10.mp4").await;
+    for (file, percent, ago) in [(&first, 100.0, 2), (&second, 40.0, 1)] {
+        let media = format!("local:{}", file.file_id);
+        let row = progress(&media, percent, ago);
+        brain.db.upsert_watch_progress(&row).await.unwrap();
+    }
+    let sheet = tv.get(&format!("library/collection/{id}")).await;
+    assert_eq!(sheet["items"][0]["progress"]["watched"], true);
+    assert_eq!(sheet["items"][1]["progress"]["percent"], 40.0);
+    // A folder with something started is the one to go on with.
+    let italy = card(&tv, "collections", "Italy 2024").await;
+    assert!(!italy.watched);
+    let started = tv
+        .cards("feed/library:collections:az?watch=in_progress")
+        .await;
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].id, id);
+
+    // Newest first, by when a file came to be.
+    let newer = fs::File::open(clips.cfg.path.join("Italy 2024/Clip 10.mp4")).unwrap();
+    newer
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+        .unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    let sheet = tv
+        .get(&format!("library/collection/{id}?sort=recent"))
+        .await;
+    assert_eq!(sheet["items"][0]["title"], "Clip 10");
+    assert_eq!(
+        sheet["items"][0]["progress"]["percent"], 40.0,
+        "an edited file keeps its place"
+    );
+
+    let url = |id: &str| format!("{}/api/v1/library/collection/{id}", tv.base);
+    let reply = tv.http.get(url(&id)).send().await.unwrap();
+    let cache = reply.headers()["cache-control"].to_str().unwrap();
+    assert_eq!(cache, "private, no-store");
+    for (path, status) in [
+        (format!("library/collection/{id}?sort=size"), 400),
+        (
+            "library/collection/collection:local:clips:0000000000000000".into(),
+            404,
+        ),
+        (
+            "library/collection/collection:local:nowhere:0000000000000000".into(),
+            404,
+        ),
+        ("library/collection/movie:5".into(), 404),
+        ("library/collection/collection:".into(), 404),
+    ] {
+        assert_eq!(tv.call(Method::GET, &path, None).await.0, status, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_library_with_its_own_tab_is_only_there() {
+    let (films, mut clips) = holidays();
+    clips.cfg.own_tab = true;
+    clips.cfg.name = "Our videos".into();
+    let mut kids = beside(&films, "kids", LocalLibraryKind::Movies);
+    kids.cfg.own_tab = true;
+    // The same film is in an ordinary library as well.
+    kids.video("Dune (2021) {tmdb-5}.mp4");
+    kids.video("Bambi (1942) {tmdb-7}.mp4");
+    let mut hidden = beside(&films, "off", LocalLibraryKind::Movies);
+    hidden.cfg.own_tab = true;
+    let brain = open_all(&[&films, &clips, &kids, &hidden]).await;
+    let tv = Client::new(&brain).await;
+
+    let summary = library(&brain).await;
+    // The empty one is left out, and nothing is left for Collections.
+    assert_eq!(
+        summary["custom_tabs"],
+        json!([
+            { "id": "clips", "label": "Our videos", "feed": "library:custom:clips" },
+            { "id": "kids", "label": "KIDS", "feed": "library:custom:kids" },
+        ])
+    );
+    assert!(summary.get("has_collections").is_none());
+    assert_eq!(titles(&tv, "all").await, ["Dune"]);
+    assert!(titles(&tv, "collections").await.is_empty());
+    assert_eq!(titles(&tv, "custom:kids").await, ["Bambi", "Dune"]);
+    assert_eq!(
+        titles(&tv, "custom:clips").await,
+        ["Birthdays", "Italy 2024", "Loose ends"]
+    );
+    assert!(titles(&tv, "custom:nowhere").await.is_empty());
+
+    // Another copy in a tab is no source of the one in Movies.
+    let facets = tv.get("library/facets?section=movies").await;
+    assert_eq!(facets["sources"].as_array().unwrap().len(), 1);
+    let facets = tv.get("library/facets?section=custom:kids").await;
+    assert_eq!(facets["section"], "custom:kids");
+    assert_eq!(facets["sources"][0]["id"], "local:kids");
+    for section in ["custom", "custom:", "videos"] {
+        let path = format!("library/facets?section={section}");
+        assert_eq!(tv.call(Method::GET, &path, None).await.0, 400, "{section}");
+    }
+}
+
+#[tokio::test]
+async fn a_folder_shows_a_viewer_only_what_they_may_watch() {
+    let (films, mut clips) = holidays();
+    clips.write("Italy 2024/Clip 2.nfo", "<movie><mpaa>G</mpaa></movie>");
+    clips.write("Italy 2024/Clip 10.nfo", "<movie><mpaa>R</mpaa></movie>");
+    clips.cfg.own_tab = true;
+    let brain = open_all(&[&films, &clips]).await;
+    let tv = Client::new(&brain).await;
+    let id = card(&tv, "custom:clips", "Italy 2024").await.id;
+    let party = card(&tv, "custom:clips", "Birthdays").await.id;
+    let seen = async |libraries: &[&str], unrated: UnratedPolicy| {
+        let libraries = libraries.iter().map(|id| (*id).to_owned()).collect();
+        let mut stored = kid(Some(libraries), Some(MaturityCeiling::Pg));
+        stored.profile.unrated_policy = unrated;
+        brain.db.store_profile(&stored).await.unwrap();
+        viewer::scope("profile:kid".into(), async {
+            let sheet = |id: String| {
+                let (brain, profile) = (&brain, &stored.profile);
+                async move {
+                    let sort = crate::library::LibrarySort::Az;
+                    let sheet = crate::library::collection(brain, profile, &id, sort).await;
+                    sheet.unwrap().map_or(0, |sheet| sheet.items.len())
+                }
+            };
+            let tabs = library(&brain).await["custom_tabs"].clone();
+            (
+                sheet(id.clone()).await,
+                sheet(party.clone()).await,
+                !tabs.is_null(),
+            )
+        })
+        .await
+    };
+    assert_eq!(seen(&["clips"], UnratedPolicy::Block).await, (1, 0, true));
+    assert_eq!(seen(&["clips"], UnratedPolicy::Allow).await, (2, 1, true));
+    // Not one of their libraries: the same answer as for no folder at all.
+    assert_eq!(seen(&["test"], UnratedPolicy::Allow).await, (0, 0, false));
+}
+
+/// #141: a folder of clips in a TV library was one card per file.
+#[tokio::test]
+async fn a_folder_of_unnumbered_files_in_a_series_library_is_one_card() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    for path in [
+        "Workshop/Sharpening.mp4",
+        "Workshop/Dovetails.mp4",
+        "Workshop/Glue up.mp4",
+        "Alone/Only one.mp4",
+        "Show/Show S01E01.mp4",
+    ] {
+        lib.video(path);
+    }
+    lib.write("Workshop/cover.png", png(70));
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let listed = titles(&tv, "tv").await;
+    assert_eq!(listed.iter().filter(|t| *t == "Workshop").count(), 1);
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    for clip in ["Sharpening", "Dovetails", "Glue up"] {
+        assert!(!listed.iter().any(|title| title == clip), "{listed:?}");
+    }
+    let folder = card(&tv, "tv", "Workshop").await;
+    assert_eq!(folder.kind, MediaKind::Series);
+    assert!(folder.poster_path.is_some());
+    let sheet = tv.get(&format!("library/collection/{}", folder.id)).await;
+    assert_eq!(
+        names(&sheet["items"]),
+        ["Dovetails", "Glue up", "Sharpening"]
+    );
+    // It is a collection as well. One stray file is none.
+    assert_eq!(titles(&tv, "collections").await, ["Workshop"]);
+    assert_eq!(library(&brain).await["has_collections"], true);
+
+    // Clips are played and marked as films, whatever library they are in.
+    let clip = |at: usize| sheet["items"][at]["media_id"].as_str().unwrap();
+    let row = progress(clip(0), 30.0, 1);
+    brain.db.upsert_watch_progress(&row).await.unwrap();
+    let body = json!({ "media_id": clip(1), "kind": "movie", "title": "Glue up", "watched": true, "scope": "title" });
+    tv.post("watched", body).await;
+    let again = tv.get(&format!("library/collection/{}", folder.id)).await;
+    assert_eq!(again["items"][0]["progress"]["percent"], 30.0);
+    assert_eq!(again["items"][1]["progress"]["watched"], true);
+    let started = tv.cards("feed/library:tv:az?watch=in_progress").await;
+    assert!(started.iter().any(|card| card.id == folder.id));
+
+    // Once a file has a number it belongs to a show again.
+    fs::rename(
+        lib.cfg.path.join("Workshop/Glue up.mp4"),
+        lib.cfg.path.join("Workshop/Workshop S01E01.mp4"),
+    )
+    .unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    let sheet = tv.get(&format!("library/collection/{}", folder.id)).await;
+    assert_eq!(names(&sheet["items"]), ["Dovetails", "Sharpening"]);
+}
+
+#[tokio::test]
+async fn extras_of_a_film_are_on_its_page_and_play() {
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let film = "Dune (2021) {tmdb-5}";
+    lib.video(&format!("{film}/Dune (2021).mp4"));
+    for path in [
+        "Extras/Making of.mp4",
+        "Extras/Interviews/The cast.mp4",
+        "Deleted Scenes/Scene 2.mp4",
+        "Deleted Scenes/Scene 10.mp4",
+        "Behind The Scenes/Sets.mp4",
+    ] {
+        lib.video(&format!("{film}/{path}"));
+    }
+    lib.write(&format!("{film}/Extras/Making of.png"), png(44));
+    // Still no title of its own, and nobody's extra.
+    lib.video(&format!("{film}/Sample/sample.mp4"));
+    lib.video("Extras/Whose.mp4");
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    assert_eq!(titles(&tv, "all").await, ["Dune"]);
+    assert!(titles(&tv, "collections").await.is_empty());
+    assert_eq!(tv.get("local/unmatched").await["items"], json!([]));
+
+    let page = tv.get("media/movie:5").await;
+    assert_eq!(page["id"], "movie:5");
+    let extras = page["extras"].as_array().unwrap();
+    let listed: Vec<_> = extras
+        .iter()
+        .map(|extra| {
+            (
+                extra["kind"].as_str().unwrap(),
+                extra["title"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("behind_the_scenes", "Sets"),
+            ("deleted_scene", "Scene 2"),
+            ("deleted_scene", "Scene 10"),
+            ("extra", "Making of"),
+            ("interview", "The cast"),
+        ]
+    );
+    assert!(extras[3]["still_path"].is_string());
+
+    let id = extras[3]["id"].as_str().unwrap().to_owned();
+    for media_id in [id.clone(), id.replace("local:", "extra:")] {
+        let body =
+            json!({ "media_id": media_id, "kind": "movie", "title": "Making of", "ids": {} });
+        let found = tv.post("streams/resolve", body).await;
+        assert_eq!(found["auto_play"]["provider"], "local", "{found}");
+        assert_eq!(found["candidates"].as_array().unwrap().len(), 1);
+        let body = json!({
+            "media_id": media_id,
+            "info_hash": found["auto_play"]["info_hash"],
+        });
+        let play = tv.post("streams/play", body).await;
+        let url = play["direct_url"].as_str().unwrap();
+        let bytes = tv
+            .http
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&bytes[4..8], b"ftyp");
+    }
+    let row = progress(&id, 40.0, 1);
+    brain.db.upsert_watch_progress(&row).await.unwrap();
+    let page = tv.get("media/movie:5").await;
+    assert_eq!(page["extras"][3]["progress"]["percent"], 40.0);
+    assert!(page["extras"][0].get("progress").is_none());
+    // Its own page names it. It has no extras itself.
+    let own = tv.get(&format!("media/{id}")).await;
+    assert_eq!(own["title"], "Making of");
+    assert!(own.get("extras").is_none());
+}
+
+/// Renamed it is the same extra. Gone it is gone, and back it is back.
+#[tokio::test]
+async fn an_extra_keeps_its_place_through_scans() {
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let film = "Dune (2021) {tmdb-5}";
+    lib.video(&format!("{film}/Dune (2021).mp4"));
+    lib.video(&format!("{film}/Extras/Making of.mp4"));
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let extras = async || tv.get("media/movie:5").await["extras"].clone();
+    let before = extras().await;
+    assert_eq!(names(&before), ["Making of"]);
+    let at = |name: &str| lib.cfg.path.join(film).join("Extras").join(name);
+    fs::rename(at("Making of.mp4"), at("The making.mp4")).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    let after = extras().await;
+    assert_eq!(names(&after), ["The making"]);
+    assert_eq!(after[0]["id"], before[0]["id"]);
+
+    fs::rename(at("The making.mp4"), lib.cfg.path.join("aside.txt")).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    assert!(extras().await.is_null());
+    let id = before[0]["id"].as_str().unwrap();
+    assert_eq!(
+        tv.call(Method::GET, &format!("media/{id}"), None).await.0,
+        404
+    );
+    fs::rename(lib.cfg.path.join("aside.txt"), at("The making.mp4")).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(extras().await[0]["id"], before[0]["id"]);
+}
+
+#[tokio::test]
+async fn extras_of_a_season_belong_to_the_show() {
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write(
+        "Reels/tvshow.nfo",
+        "<tvshow><title>Reels</title><mpaa>TV-G</mpaa></tvshow>",
+    );
+    lib.video("Reels/Season 1/Reels S01E01.mp4");
+    lib.video("Reels/Season 1/Featurettes/On set.mp4");
+    lib.video("Reels/Trailers/Teaser.mp4");
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    assert_eq!(titles(&tv, "tv").await, ["Reels"]);
+    let show = card(&tv, "tv", "Reels").await;
+    let id = show.id.strip_prefix("series:").unwrap();
+    let page = tv.get(&format!("series/{id}")).await;
+    assert_eq!(names(&page["extras"]), ["On set", "Teaser"]);
+    assert_eq!(page["extras"][0]["kind"], "featurette");
+}
+
+#[tokio::test]
+async fn a_work_page_has_the_extras_of_its_files() {
+    use velvet_proto::works::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let film = "Dune (2021) {tmdb-5}";
+    lib.video(&format!("{film}/Dune (2021).mp4"));
+    lib.video(&format!("{film}/Extras/Making of.mp4"));
+    let brain = lib.open().await;
+    let work = WorkRecord::new(EntityKind::Movie, WorkDomain::Movie, "Dune");
+    let work = brain.db.create_work(&work).await.unwrap();
+    let alias = EntityAlias::new("tmdb", "movie", "5", work);
+    brain.db.upsert_alias(&alias).await.unwrap();
+    let tv = Client::new(&brain).await;
+    for path in [format!("works/{work}"), "works/by-media/movie:5".into()] {
+        let page = tv.get(&path).await;
+        assert_eq!(names(&page["extras"]), ["Making of"], "{path}");
+    }
+}
+
+/// What is in a film's extras folder is as mature as the film.
+#[tokio::test]
+async fn extras_are_guarded_like_their_title() {
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let film = "Dune (2021) {tmdb-5}";
+    lib.video(&format!("{film}/Dune (2021).mp4"));
+    lib.write(
+        &format!("{film}/Dune (2021).nfo"),
+        "<movie><title>Dune</title><mpaa>R</mpaa><tmdbid>5</tmdbid></movie>",
+    );
+    lib.video(&format!("{film}/Extras/Making of.mp4"));
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let page = tv.get("media/movie:5").await;
+    let id = page["extras"][0]["id"].as_str().unwrap().to_owned();
+    let allowed = async |libraries: &str, ceiling| {
+        let mut stored = kid(Some(vec![libraries.into()]), Some(ceiling));
+        // Unrated is fine here, so a lost rating would show.
+        stored.profile.unrated_policy = UnratedPolicy::Allow;
+        brain.db.store_profile(&stored).await.unwrap();
+        let profile = &stored.profile;
+        viewer::scope("profile:kid".into(), async {
+            let opens = brain.check_media(&id).await.is_ok();
+            // Nor may a request name a milder title to play it under.
+            let plays = brain.source_allowed(profile, &id, "movie:9").await.unwrap();
+            assert_eq!(opens, plays);
+            opens
+        })
+        .await
+    };
+    assert!(allowed("test", MaturityCeiling::R).await);
+    assert!(!allowed("test", MaturityCeiling::Pg).await);
+    assert!(!allowed("another", MaturityCeiling::R).await);
+}
+
+#[test]
+fn own_tab_is_written_to_velvet_toml_only_while_it_is_on() {
+    use config_edit::{LibraryPatch, TomlOp, commit_toml_edit};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("velvet.toml");
+    let mut cfg = super::tests::config(&dir);
+    cfg.kind = LocalLibraryKind::Videos;
+    drop(commit_toml_edit(&path, &[], TomlOp::Add(cfg.clone())).unwrap());
+    let text = || fs::read_to_string(&path).unwrap();
+    assert!(text().contains("kind = \"videos\""));
+    assert!(!text().contains("own_tab"));
+    assert!(!toml::to_string(&cfg).unwrap().contains("own_tab"));
+    let set = |own_tab| {
+        let patch = LibraryPatch {
+            name: None,
+            path: None,
+            kind: None,
+            enabled: None,
+            removable: None,
+            sentinel: None,
+            nfo_precedence: None,
+            own_tab,
+        };
+        let op = TomlOp::Patch {
+            id: cfg.id.clone(),
+            patch,
+        };
+        let edit = commit_toml_edit(&path, &[], op).unwrap();
+        edit.1.affected.unwrap().own_tab
+    };
+    assert!(set(Some(true)));
+    assert!(text().contains("own_tab = true"));
+    assert!(set(None), "a change to something else leaves it alone");
+    assert!(!set(Some(false)));
+    assert!(!text().contains("own_tab"));
+}

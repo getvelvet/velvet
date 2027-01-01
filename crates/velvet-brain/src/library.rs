@@ -4,6 +4,10 @@
 //! - `library:all`, `library:movies`, `library:tv`, `library:anime` (default: recently added)
 //! - `library:{all,movies,tv,anime}:recent`
 //! - `library:{all,movies,tv,anime}:az`
+//! - `library:collections` and `library:custom:<tab id>`, sorted the same ways
+//!
+//! Home videos and libraries with a tab of their own are in those last two only.
+//! Files no show can list are one card per folder, which [`collection`] opens.
 //!
 //! [`LibraryFilter`] narrows any of them, and [`facets`] says what a section can be
 //! narrowed by.
@@ -19,73 +23,337 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use chrono::DateTime;
 use futures::StreamExt;
-use velvet_db::local::{push_label, same_label};
-use velvet_proto::profiles::Profile;
+use velvet_db::adapters::AdapterItem;
+use velvet_db::local::{LocalTitleKey, VIDEO_KIND, push_label, same_label};
+use velvet_proto::profiles::{AdapterLibraryEntry, Profile};
 use velvet_proto::{
-    AdaptivePalette, AliasState, DiscoveryCategory, FeedPageResponse, LibraryDiscoverySummary,
-    LibraryFacetsResponse, LibrarySourceFacet, LibraryWatchFilter, MediaItem, MediaKind, UnitKind,
-    WatchProgress, WatchReceipt,
+    AdaptivePalette, AliasState, CollectionDetail, CollectionEntry, DiscoveryCategory, ExtraItem,
+    FeedPageResponse, LibraryCustomTab, LibraryDiscoverySummary, LibraryFacetsResponse,
+    LibrarySourceFacet, LibraryWatchFilter, MediaItem, MediaKind, UnitKind, WatchProgress,
+    WatchReceipt,
 };
 
 use crate::BrainState;
+use crate::local::LocalLibraryKind;
 
 const LIBRARY_PAGE_SIZE: usize = 30;
 const LIBRARY_SYNC_HYDRATE_LIMIT: usize = 12;
 const LIBRARY_SYNC_HYDRATE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LibrarySection {
     All,
     Movies,
     Tv,
     Anime,
+    /// Home videos without a tab of their own, and folders no show can list.
+    Collections,
+    /// A library with a tab of its own, by [`Tab::id`].
+    Custom(String),
 }
 
 impl LibrarySection {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::All => "library",
             Self::Movies => "movies",
             Self::Tv => "tv",
             Self::Anime => "anime",
+            Self::Collections => "collections",
+            Self::Custom(_) => "custom",
         }
     }
 
-    /// The `section` of a facets request, as in `library:{all,movies,tv,anime}`.
+    /// The `section` of a facets request: what follows `library:` in a feed.
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         match raw {
             "all" => Some(Self::All),
             "movies" => Some(Self::Movies),
             "tv" => Some(Self::Tv),
             "anime" => Some(Self::Anime),
-            _ => None,
+            "collections" => Some(Self::Collections),
+            _ => raw
+                .strip_prefix("custom:")
+                .filter(|id| !id.is_empty() && !id.contains(':'))
+                .map(|id| Self::Custom(id.to_owned())),
         }
     }
 
-    fn scope(self) -> &'static str {
+    fn scope(&self) -> String {
         match self {
-            Self::All => "all",
-            _ => self.as_str(),
+            Self::All => "all".into(),
+            Self::Custom(id) => format!("custom:{id}"),
+            _ => self.as_str().into(),
         }
     }
 
-    pub(crate) fn title(self) -> &'static str {
+    pub(crate) fn title(&self) -> &'static str {
         match self {
             Self::All => "My Library",
             Self::Movies => "My Movies",
             Self::Tv => "My TV Shows",
             Self::Anime => "My Anime",
+            Self::Collections => "Collections",
+            Self::Custom(_) => "Library",
         }
     }
 
-    fn matches_kind(self, kind: MediaKind) -> bool {
+    fn matches_kind(&self, kind: MediaKind) -> bool {
         match self {
-            Self::All => true,
+            Self::All | Self::Collections | Self::Custom(_) => true,
             Self::Movies => kind == MediaKind::Movie,
             Self::Tv => kind == MediaKind::Series,
             Self::Anime => kind == MediaKind::Anime,
         }
     }
+
+    fn shelf(&self) -> Shelf {
+        match self {
+            Self::All | Self::Movies | Self::Tv | Self::Anime => Shelf::Main,
+            Self::Collections => Shelf::Collections,
+            Self::Custom(id) => Shelf::Tab(id.clone()),
+        }
+    }
+}
+
+/// Which titles are browsed together. A title is merged with its other copies
+/// on the same shelf only: what a tab holds says nothing about Movies.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Shelf {
+    /// All, Movies, TV Shows and Anime.
+    Main,
+    Collections,
+    Tab(String),
+}
+
+/// A library with a tab of its own that this viewer may use.
+struct Tab {
+    /// Without a `:`, so it fits in `library:custom:<id>:az`.
+    id: String,
+    label: String,
+}
+
+impl Tab {
+    fn local(cfg: &crate::local::LocalLibraryConfig) -> Self {
+        // Hand-written ids may hold anything.
+        let plain = cfg
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        Self {
+            id: if plain {
+                cfg.id.clone()
+            } else {
+                format!("local.{}", folder_hash(&cfg.id))
+            },
+            label: cfg.name.clone(),
+        }
+    }
+
+    /// No local id has a dot.
+    fn adapter(adapter_id: &str, library: &AdapterLibraryEntry) -> Self {
+        Self {
+            id: format!("{adapter_id}.{}", library.key),
+            label: library.name.clone(),
+        }
+    }
+
+    fn feed(&self) -> String {
+        format!("library:custom:{}", self.id)
+    }
+}
+
+/// The libraries this viewer may use, and where what is in them belongs.
+#[derive(Default)]
+struct Shelves {
+    /// In the order of the settings, local libraries first.
+    tabs: Vec<Tab>,
+    local: HashMap<String, (crate::local::LocalLibraryKind, Shelf)>,
+    /// `(adapter id, library key)` of media-server libraries with a tab.
+    adapter_tabs: HashMap<(String, String), Shelf>,
+}
+
+impl Shelves {
+    async fn load(state: &BrainState, profile: &Profile) -> Result<Self> {
+        let mut shelves = Self::default();
+        for cfg in state.local_configs() {
+            if !crate::parental::local_library_allowed(profile, &cfg.id) {
+                continue;
+            }
+            let shelf = if cfg.own_tab {
+                let tab = Tab::local(&cfg);
+                let shelf = Shelf::Tab(tab.id.clone());
+                if cfg.enabled {
+                    shelves.tabs.push(tab);
+                }
+                shelf
+            } else if cfg.kind == crate::local::LocalLibraryKind::Videos {
+                Shelf::Collections
+            } else {
+                Shelf::Main
+            };
+            shelves.local.insert(cfg.id, (cfg.kind, shelf));
+        }
+        let wanted: Vec<(String, Vec<String>)> = state
+            .adapters
+            .enabled_adapter_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let tabs = state.adapters.configured(&id)?.tab_libraries;
+                (!tabs.is_empty()).then_some((id, tabs))
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Ok(shelves);
+        }
+        let scopes = state.db.adapter_scopes().await?;
+        for (id, wanted) in wanted {
+            let Some(scope) = scopes.iter().find(|scope| scope.adapter_id == id) else {
+                continue;
+            };
+            for library in &scope.library_entries {
+                let chosen = wanted.iter().any(|want| {
+                    library.key == want.trim() || library.name.eq_ignore_ascii_case(want.trim())
+                });
+                if chosen {
+                    let tab = Tab::adapter(&id, library);
+                    let key = (id.clone(), library.key.clone());
+                    shelves.adapter_tabs.insert(key, Shelf::Tab(tab.id.clone()));
+                    let keys = std::slice::from_ref(&library.key);
+                    if crate::parental::adapter_library_allowed(profile, &id, keys) {
+                        shelves.tabs.push(tab);
+                    }
+                }
+            }
+        }
+        Ok(shelves)
+    }
+
+    /// Where a media-server item is shown to this viewer, with the library that
+    /// puts it there. It can be in several libraries, and each one counts for
+    /// itself: a tab takes nothing away from Movies that Movies has as well.
+    fn of_adapter(&self, profile: &Profile, item: &AdapterItem) -> Vec<(Shelf, String)> {
+        let video = item.media_kind == VIDEO_KIND;
+        let ordinary = if video {
+            Shelf::Collections
+        } else {
+            Shelf::Main
+        };
+        if item.library_keys.is_empty() {
+            let allowed = crate::parental::adapter_library_allowed(profile, &item.adapter_id, &[]);
+            return allowed
+                .then(|| (ordinary, String::new()))
+                .into_iter()
+                .collect();
+        }
+        let mut found: Vec<(Shelf, String)> = Vec::new();
+        for key in &item.library_keys {
+            let keys = std::slice::from_ref(key);
+            if !crate::parental::adapter_library_allowed(profile, &item.adapter_id, keys) {
+                continue;
+            }
+            let place = (item.adapter_id.clone(), key.clone());
+            let shelf = self.adapter_tabs.get(&place).unwrap_or(&ordinary);
+            if !found.iter().any(|(have, _)| have == shelf) {
+                found.push((shelf.clone(), key.clone()));
+            }
+        }
+        found
+    }
+}
+
+/// A folder of videos that no film or show stands for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Collection {
+    source: CollectionSource,
+    hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CollectionSource {
+    Local(String),
+    Adapter { id: String, library: String },
+}
+
+const COLLECTION_PREFIX: &str = "collection:";
+
+/// Whether `id` names a folder card rather than a title.
+pub(crate) fn is_collection(id: &str) -> bool {
+    id.starts_with(COLLECTION_PREFIX)
+}
+
+fn folder_hash(name: &str) -> String {
+    let key = format!("velvet library folder\0{name}");
+    velvet_artwork::sha256_hex(key.as_bytes())[..16].to_owned()
+}
+
+impl Collection {
+    fn new(source: CollectionSource, folder: &str) -> Self {
+        Self {
+            source,
+            hash: folder_hash(folder),
+        }
+    }
+
+    fn id(&self) -> String {
+        let source = match &self.source {
+            CollectionSource::Local(library) => format!("local:{library}"),
+            CollectionSource::Adapter { id, library } => format!("adapter:{id}:{library}"),
+        };
+        format!("{COLLECTION_PREFIX}{source}:{}", self.hash)
+    }
+
+    fn parse(id: &str) -> Option<Self> {
+        let (kind, rest) = id.strip_prefix(COLLECTION_PREFIX)?.split_once(':')?;
+        // A hand-written local library id can hold a colon itself.
+        let (source, hash) = rest.rsplit_once(':')?;
+        let source = match kind {
+            "local" => CollectionSource::Local(source.to_owned()),
+            "adapter" => {
+                let (id, library) = source.split_once(':')?;
+                CollectionSource::Adapter {
+                    id: id.to_owned(),
+                    library: library.to_owned(),
+                }
+            }
+            _ => return None,
+        };
+        (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Self {
+            source,
+            hash: hash.to_owned(),
+        })
+    }
+}
+
+/// The folder directly below the library that a file is in.
+fn top_folder(rel_path: &str) -> Option<&str> {
+    rel_path
+        .split_once('/')
+        .map(|(folder, _)| folder)
+        .filter(|folder| !folder.is_empty())
+}
+
+/// Names as people count: `Clip 2` comes before `Clip 10`.
+fn natural_key(name: &str) -> Vec<(bool, u64, String)> {
+    let mut parts = Vec::new();
+    let mut rest = name;
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let end = if digits > 0 {
+            digits
+        } else {
+            rest.find(|c: char| c.is_ascii_digit())
+                .unwrap_or(rest.len())
+        };
+        let (part, after) = rest.split_at(end);
+        // Words go after numbers, and a longer number never overflows.
+        parts.push(match part.parse::<u64>() {
+            Ok(number) if digits > 0 => (false, number, String::new()),
+            _ => (true, 0, part.to_lowercase()),
+        });
+        rest = after;
+    }
+    parts
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +363,7 @@ pub(crate) enum LibrarySort {
 }
 
 impl LibrarySort {
-    fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "recent" | "added" | "recently_added" => Some(Self::Recent),
             "az" | "title" | "alpha" => Some(Self::Az),
@@ -113,19 +381,12 @@ pub(crate) fn parse_library_feed(
     sort_override: Option<&str>,
 ) -> Option<(LibrarySection, LibrarySort)> {
     let rest = feed.strip_prefix("library:")?;
-    let mut parts = rest.split(':');
-    let scope = parts.next()?;
-    let suffix = parts.next();
-    if parts.next().is_some() {
-        return None;
-    }
-    let section = LibrarySection::parse(scope)?;
-    let base_sort = match suffix {
-        None => LibrarySort::Recent,
-        Some("recent") => LibrarySort::Recent,
-        Some("az") => LibrarySort::Az,
-        Some(_) => return None,
+    let (scope, base_sort) = match rest.rsplit_once(':') {
+        Some((scope, "recent")) if scope != "custom" => (scope, LibrarySort::Recent),
+        Some((scope, "az")) if scope != "custom" => (scope, LibrarySort::Az),
+        _ => (rest, LibrarySort::Recent),
     };
+    let section = LibrarySection::parse(scope)?;
     let sort = match sort_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => LibrarySort::parse(raw)?,
         None => base_sort,
@@ -133,9 +394,9 @@ pub(crate) fn parse_library_feed(
     Some((section, sort))
 }
 
-pub(crate) fn feed_meta(feed: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn feed_meta(feed: &str) -> Option<(String, String)> {
     let (section, _) = parse_library_feed(feed, None)?;
-    Some((section.title(), section.as_str()))
+    Some((section.title().into(), section.as_str().into()))
 }
 
 fn parse_timestamp_epoch(raw: &str) -> Option<i64> {
@@ -273,6 +534,7 @@ impl WatchState {
 
 /// One title of the viewer's library, with everything a filter can ask about.
 /// Copies of the same title are merged, so each list speaks for all of them.
+#[derive(Clone)]
 struct BrowseEntry {
     card: MediaItem,
     added_epoch: i64,
@@ -290,8 +552,18 @@ struct BrowseEntry {
     /// of that copy's files. Progress can be saved under any of these ids. The
     /// episodes are only read for [`resolve_watch_states`].
     copies: BTreeMap<String, BTreeSet<(u16, u16)>>,
+    /// The folder a file stands in that is no title: with others like it, the
+    /// folder is their card. On such a card, each of `copies` is a video.
+    folder: Option<Arc<FolderCard>>,
     /// Set by [`resolve_watch_states`].
     watch: WatchState,
+}
+
+struct FolderCard {
+    collection: Collection,
+    title: String,
+    /// Home videos are shown by folder even when there is a single one.
+    always: bool,
 }
 
 impl Borrow<MediaItem> for BrowseEntry {
@@ -312,6 +584,7 @@ impl BrowseEntry {
             nfo_genres: Vec::new(),
             sources: vec![source],
             copies,
+            folder: None,
             watch: WatchState::default(),
         }
     }
@@ -322,6 +595,10 @@ impl BrowseEntry {
             .values_mut()
             .for_each(|own| own.extend(&episodes));
         self
+    }
+
+    fn is_folder(&self) -> bool {
+        is_collection(&self.card.id)
     }
 
     /// `(season, episode)` of all its files, each once.
@@ -557,6 +834,17 @@ fn watch_state(
     progress: &[Vec<WatchProgress>],
     works: &[(Option<&velvet_proto::AliasSpan>, &Vec<WatchReceipt>)],
 ) -> WatchState {
+    if entry.is_folder() {
+        let plays: Vec<_> = progress
+            .iter()
+            .filter_map(|rows| Play::newest(rows.iter().map(Play::of)))
+            .collect();
+        return WatchState {
+            units: entry.copies.len(),
+            watched: plays.iter().filter(|play| play.watched).count(),
+            paused: plays.iter().any(|play| play.paused),
+        };
+    }
     let episodes = entry.episodes();
     if is_single_unit(entry, &episodes) {
         let film = entry.card.kind == MediaKind::Movie;
@@ -799,8 +1087,33 @@ pub(crate) async fn discovery_summary(
         return None;
     }
 
-    let mut entries = browse_entries(state, profile, false).await.ok()?;
-    retain_permitted(state, profile, &mut entries).await.ok()?;
+    let shelves = Shelves::load(state, profile).await.ok()?;
+    let wanted: Vec<Shelf> = [Shelf::Main, Shelf::Collections]
+        .into_iter()
+        .chain(shelves.tabs.iter().map(|tab| Shelf::Tab(tab.id.clone())))
+        .collect();
+    let mut filled = Vec::new();
+    for mut entries in browse_shelves(state, profile, &shelves, &wanted, false)
+        .await
+        .ok()?
+    {
+        retain_permitted(state, profile, &mut entries).await.ok()?;
+        filled.push(entries);
+    }
+    let mut filled = filled.into_iter();
+    let entries = filled.next().unwrap_or_default();
+    let has_collections = filled.next().is_some_and(|entries| !entries.is_empty());
+    let custom_tabs = shelves
+        .tabs
+        .iter()
+        .zip(filled)
+        .filter(|(_, entries)| !entries.is_empty())
+        .map(|(tab, _)| LibraryCustomTab {
+            id: tab.id.clone(),
+            label: tab.label.clone(),
+            feed: tab.feed(),
+        })
+        .collect();
     let sections = [
         LibrarySection::Movies,
         LibrarySection::Tv,
@@ -821,6 +1134,8 @@ pub(crate) async fn discovery_summary(
         enabled: true,
         library_only,
         sections,
+        custom_tabs,
+        has_collections,
     })
 }
 
@@ -838,11 +1153,18 @@ pub(crate) fn legacy_list_categories(
         let mut saw_movies = false;
         let mut saw_tv = false;
         let mut saw_anime = false;
+        // Older clients have nowhere to show a library that is in no section.
+        let mut apart = !summary.custom_tabs.is_empty() || summary.has_collections;
         for cfg in state.local_configs() {
             if !cfg.enabled || !crate::parental::local_library_allowed(profile, &cfg.id) {
                 continue;
             }
+            if cfg.own_tab {
+                apart = true;
+                continue;
+            }
             match cfg.kind {
+                crate::local::LocalLibraryKind::Videos => apart = true,
                 crate::local::LocalLibraryKind::Movies => saw_movies = true,
                 crate::local::LocalLibraryKind::Series => saw_tv = true,
                 crate::local::LocalLibraryKind::Anime => saw_anime = true,
@@ -852,7 +1174,7 @@ pub(crate) fn legacy_list_categories(
                 }
             }
         }
-        if !saw_movies && !saw_tv && !saw_anime {
+        if !apart && !saw_movies && !saw_tv && !saw_anime {
             saw_movies = true;
             saw_tv = true;
         }
@@ -916,7 +1238,7 @@ pub(crate) async fn facets(
     profile: &Profile,
     section: LibrarySection,
 ) -> Result<LibraryFacetsResponse> {
-    let mut entries = browse_entries(state, profile, false).await?;
+    let (mut entries, _) = browse_entries(state, profile, &section, false).await?;
     entries.retain(|entry| section.matches_kind(entry.card.kind));
     retain_permitted(state, profile, &mut entries).await?;
     fn distinct<'a>(labels: impl Iterator<Item = &'a String>) -> Vec<String> {
@@ -936,23 +1258,43 @@ pub(crate) async fn facets(
     }
     sources.sort_by_cached_key(|source| (source.label.to_lowercase(), source.id.clone()));
     Ok(LibraryFacetsResponse {
-        section: section.scope().into(),
+        section: section.scope(),
         genres: distinct(entries.iter().flat_map(|entry| &entry.genres)),
         tags: distinct(entries.iter().flat_map(|entry| &entry.tags)),
         sources,
     })
 }
 
-/// Discovery and feeds must classify the same permitted, deduplicated titles
-/// before filtering by section or slicing a page. Never hydrate over the network here.
-/// `with_episodes` also reads which episodes each show has, for
-/// [`resolve_watch_states`].
+/// The titles on the shelf of one section, with what the section is called.
 async fn browse_entries(
     state: &BrainState,
     profile: &Profile,
+    section: &LibrarySection,
     with_episodes: bool,
-) -> Result<Vec<BrowseEntry>> {
-    let mut deduper = EntryDeduper::default();
+) -> Result<(Vec<BrowseEntry>, String)> {
+    let shelves = Shelves::load(state, profile).await?;
+    let title = match section {
+        LibrarySection::Custom(id) => shelves.tabs.iter().find(|tab| tab.id == *id),
+        _ => None,
+    }
+    .map_or_else(|| section.title().to_owned(), |tab| tab.label.clone());
+    let wanted = [section.shelf()];
+    let mut found = browse_shelves(state, profile, &shelves, &wanted, with_episodes).await?;
+    Ok((found.pop().unwrap_or_default(), title))
+}
+
+/// Discovery and feeds must classify the same permitted, deduplicated titles
+/// before filtering by section or slicing a page. Never hydrate over the network here.
+/// `with_episodes` also reads which episodes each show has, for
+/// [`resolve_watch_states`]. One list per shelf in `wanted`, in that order.
+async fn browse_shelves(
+    state: &BrainState,
+    profile: &Profile,
+    shelves: &Shelves,
+    wanted: &[Shelf],
+    with_episodes: bool,
+) -> Result<Vec<Vec<BrowseEntry>>> {
+    let mut dedupers: Vec<EntryDeduper> = wanted.iter().map(|_| EntryDeduper::default()).collect();
 
     // 1. Live online local library files (filtered by library allowlist before dedup).
     if state.has_local_libraries() {
@@ -975,7 +1317,39 @@ async fn browse_entries(
             })
             .collect();
         for mut row in rows {
-            if !crate::parental::local_library_allowed(profile, &row.file.library_id) {
+            // Not one of the viewer's libraries.
+            let Some((kind, shelf)) = shelves.local.get(&row.file.library_id) else {
+                continue;
+            };
+            let unlisted = row.file.match_state == 0 && unnumbered.contains(&row.file.file_id);
+            let video = *kind == LocalLibraryKind::Videos;
+            let folder = (video
+                || (unlisted
+                    && matches!(kind, LocalLibraryKind::Series | LocalLibraryKind::Anime)))
+            .then(|| top_folder(&row.file.rel_path))
+            .flatten()
+            .map(|name| {
+                let library = CollectionSource::Local(row.file.library_id.clone());
+                Arc::new(FolderCard {
+                    collection: Collection::new(library, name),
+                    title: name.to_owned(),
+                    always: video,
+                })
+            });
+            // A folder of clips in a TV library is one of TV Shows and a
+            // collection as well.
+            let places: Vec<usize> = wanted
+                .iter()
+                .enumerate()
+                .filter(|(_, want)| {
+                    *want == shelf
+                        || (**want == Shelf::Collections
+                            && *shelf == Shelf::Main
+                            && folder.is_some())
+                })
+                .map(|(at, _)| at)
+                .collect();
+            if places.is_empty() {
                 continue;
             }
             let added_epoch = local_added_epoch(row.file.revision.mtime_ns, &row.indexed_at);
@@ -1006,6 +1380,9 @@ async fn browse_entries(
             let Some(mut card) = state.local_file_card(row.file) else {
                 continue;
             };
+            if folder.is_some() && *kind == LocalLibraryKind::Anime {
+                card.kind = MediaKind::Anime;
+            }
             // A show's page can't list a file without an episode number. A
             // file that is its own card plays from there.
             card.owned = Some(enabled && (numbered || is_non_canonical_id(&card.id)));
@@ -1017,7 +1394,14 @@ async fn browse_entries(
             } else {
                 entry.genres = genres;
             }
-            deduper.insert(entry);
+            entry.folder = folder;
+            for (n, at) in places.iter().enumerate() {
+                if n + 1 == places.len() {
+                    dedupers[*at].insert(entry);
+                    break;
+                }
+                dedupers[*at].insert(entry.clone());
+            }
         }
     }
 
@@ -1047,11 +1431,14 @@ async fn browse_entries(
             })
             .collect();
         for (item, indexed_at) in rows {
-            if !crate::parental::adapter_library_allowed(
-                profile,
-                &item.adapter_id,
-                &item.library_keys,
-            ) {
+            let places: Vec<(usize, String)> = shelves
+                .of_adapter(profile, &item)
+                .into_iter()
+                .filter_map(|(shelf, key)| {
+                    Some((wanted.iter().position(|want| *want == shelf)?, key))
+                })
+                .collect();
+            if places.is_empty() {
                 continue;
             }
             let Some(source) = sources.get(item.adapter_id.as_str()).cloned() else {
@@ -1067,22 +1454,126 @@ async fn browse_entries(
             let episodes = episodes.remove(&item.item_uid).unwrap_or_default();
             let mut entry = BrowseEntry::new(card, added_epoch, source).with_episodes(episodes);
             entry.genres = item.genres;
-            deduper.insert(entry);
+            for (at, library) in places {
+                let mut entry = entry.clone();
+                entry.folder = item.folder.as_ref().map(|name| {
+                    let id = item.adapter_id.clone();
+                    let source = CollectionSource::Adapter { id, library };
+                    Arc::new(FolderCard {
+                        collection: Collection::new(source, name),
+                        title: name.clone(),
+                        always: true,
+                    })
+                });
+                dedupers[at].insert(entry);
+            }
         }
     }
 
-    let mut all: Vec<BrowseEntry> = deduper.into_vec();
+    let mut out = Vec::with_capacity(wanted.len());
+    for (deduper, shelf) in dedupers.into_iter().zip(wanted) {
+        let mut entries = group_folders(state, profile, deduper.into_vec()).await?;
+        if *shelf == Shelf::Collections {
+            // One stray file of a TV library is no collection.
+            entries.retain(|e| e.is_folder() || e.folder.as_ref().is_none_or(|f| f.always));
+        }
+        enrich_entries(state, &mut entries).await?;
+        out.push(entries);
+    }
+    Ok(out)
+}
 
+/// Put files that are no title of their own behind a card of their folder: every
+/// home video, and elsewhere two files or more. What the viewer may not see is
+/// dropped first, so a folder never counts or shows it.
+async fn group_folders(
+    state: &BrainState,
+    profile: &Profile,
+    entries: Vec<BrowseEntry>,
+) -> Result<Vec<BrowseEntry>> {
+    let (filed, mut rest): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|entry| entry.folder.is_some());
+    if filed.is_empty() {
+        return Ok(rest);
+    }
+    let mut filed = filed;
+    retain_permitted(state, profile, &mut filed).await?;
+    let mut folders: HashMap<Collection, Vec<BrowseEntry>> = HashMap::new();
+    for entry in filed {
+        let key = entry.folder.as_ref().expect("filed in a folder");
+        folders
+            .entry(key.collection.clone())
+            .or_default()
+            .push(entry);
+    }
+    for (collection, mut files) in folders {
+        let folder = files[0].folder.clone().expect("filed in a folder");
+        if files.len() < 2 && !folder.always {
+            rest.append(&mut files);
+            continue;
+        }
+        files.sort_by_cached_key(|f| (natural_key(&f.card.title), f.card.id.clone()));
+        rest.push(folder_entry(collection, &folder.title, files));
+    }
+    Ok(rest)
+}
+
+fn folder_entry(collection: Collection, title: &str, files: Vec<BrowseEntry>) -> BrowseEntry {
+    let count = files.len();
+    let first = |path: fn(&MediaItem) -> &Option<String>| {
+        files.iter().find_map(|file| path(&file.card).clone())
+    };
+    let poster = first(|card| &card.poster_path);
+    let card = MediaItem {
+        id: collection.id(),
+        title: title.to_owned(),
+        poster_has_title: files
+            .iter()
+            .any(|file| file.card.poster_path == poster && file.card.poster_has_title),
+        overview: format!("{count} video{}", if count == 1 { "" } else { "s" }),
+        poster_path: poster,
+        backdrop_path: first(|card| &card.backdrop_path),
+        landscape_path: first(|card| &card.landscape_path),
+        certification: files.iter().fold(None, |strictest, file| {
+            stricter_certification(strictest, file.card.certification.clone())
+        }),
+        // Otherwise a folder of clips looks like the first of them.
+        ids: Default::default(),
+        year: None,
+        premiered: None,
+        runtime_mins: None,
+        clearlogo_path: None,
+        genres: vec![],
+        owned: files.iter().map(|file| file.card.owned).max().flatten(),
+        ..files[0].card.clone()
+    };
+    let mut files = files.into_iter();
+    let mut entry = files.next().expect("a folder has files");
+    entry.card = card;
+    entry.sort_title = None;
+    for file in files {
+        entry.added_epoch = entry.added_epoch.max(file.added_epoch);
+        push_labels(&mut entry.tags, &file.tags);
+        push_labels(&mut entry.genres, &file.genres);
+        push_labels(&mut entry.nfo_genres, &file.nfo_genres);
+        entry.copies.extend(file.copies);
+    }
+    entry
+}
+
+/// Classify and describe entries from what is stored. Never hydrates over the network.
+async fn enrich_entries(state: &BrainState, all: &mut [BrowseEntry]) -> Result<()> {
     // 3. Batch-enrich from warm `catalog_items` (zero network calls) so matched titles
     //    immediately pick up local cached posters, backdrops, clearlogos, ratings & palettes.
     let mut lookup_ids: Vec<String> = all
         .iter()
-        .filter(|e| !e.card.id.starts_with("local:") && !e.card.id.starts_with("adapter:"))
+        .filter(|e| !is_non_canonical_id(&e.card.id) && !e.is_folder())
         .map(|e| e.card.id.clone())
         .collect();
     // A show in a series folder may be catalogued under anime:<tmdb>,
     // or as kind=anime on series:<tmdb>. Movies have a separate ID space.
-    for entry in &all {
+    for entry in all.iter() {
         if entry.card.id.starts_with("series:")
             && let Some(id) = entry.card.ids.tmdb
         {
@@ -1092,7 +1583,7 @@ async fn browse_entries(
     if !lookup_ids.is_empty() {
         let refs: Vec<&str> = lookup_ids.iter().map(String::as_str).collect();
         if let Ok(warm) = state.db.get_catalog_items(&refs).await {
-            for entry in &mut all {
+            for entry in all.iter_mut() {
                 let direct = warm.get(&entry.card.id);
                 let anime = entry
                     .card
@@ -1173,7 +1664,7 @@ async fn browse_entries(
     work_ids.sort_unstable();
     work_ids.dedup();
     if work_ids.is_empty() {
-        return Ok(all);
+        return Ok(());
     }
     let anime_works: std::collections::HashSet<_> = state
         .db
@@ -1188,7 +1679,7 @@ async fn browse_entries(
         .filter(|a| anime_works.contains(&a.work_id))
         .filter_map(|a| a.external_id.parse().ok())
         .collect();
-    for entry in &mut all {
+    for entry in all.iter_mut() {
         if entry.card.kind == MediaKind::Series
             && match entry.card.work_id {
                 Some(id) => anime_works.contains(&id),
@@ -1202,7 +1693,7 @@ async fn browse_entries(
             entry.card.kind = MediaKind::Anime;
         }
     }
-    Ok(all)
+    Ok(())
 }
 
 /// Live unified Library feed page. Never written to `brain_kv` or in-memory
@@ -1223,7 +1714,8 @@ pub(crate) async fn fetch_library_feed_page(
         .await
         .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
 
-    let mut all = browse_entries(state, &profile, filter.needs_watch_state()).await?;
+    let (mut all, title) =
+        browse_entries(state, &profile, &section, filter.needs_watch_state()).await?;
     all.retain(|entry| section.matches_kind(entry.card.kind));
     if filter.needs_watch_state() {
         resolve_watch_states(state, &mut all).await?;
@@ -1272,12 +1764,20 @@ pub(crate) async fn fetch_library_feed_page(
 
     let start = (page as usize - 1).saturating_mul(LIBRARY_PAGE_SIZE);
     let has_more = all.len() > start.saturating_add(LIBRARY_PAGE_SIZE);
-    let mut items: Vec<MediaItem> = all
+    let mut all: Vec<_> = all
         .into_iter()
-        .map(|entry| entry.card)
         .skip(start)
         .take(LIBRARY_PAGE_SIZE)
         .collect();
+    let mut folders: Vec<BrowseEntry> = all
+        .iter()
+        .filter(|entry| entry.is_folder())
+        .cloned()
+        .collect();
+    if !filter.needs_watch_state() {
+        resolve_watch_states(state, &mut folders).await?;
+    }
+    let mut items: Vec<MediaItem> = all.drain(..).map(|entry| entry.card).collect();
 
     // 6. Bounded inline + background hydration for matched cards still missing artwork
     //    (e.g., freshly scanned local files with a TMDb id but no catalog_items row yet).
@@ -1384,13 +1884,18 @@ pub(crate) async fn fetch_library_feed_page(
     }
     state.db.stamp_saved_items(&mut items);
     crate::series::stamp_title_watched(state, &mut items);
+    for item in items.iter_mut().filter(|item| is_collection(&item.id)) {
+        item.watched = folders
+            .iter()
+            .any(|folder| folder.card.id == item.id && folder.watch.completed());
+    }
 
     let mut enriched_anime = false;
-    if matches!(section, LibrarySection::Anime | LibrarySection::All) {
+    if !matches!(section, LibrarySection::Movies | LibrarySection::Tv) {
         let mut anime_indices = Vec::new();
         let mut anime_items = Vec::new();
         for (idx, item) in items.iter().enumerate() {
-            if item.kind == MediaKind::Anime {
+            if item.kind == MediaKind::Anime && !is_collection(&item.id) {
                 anime_indices.push(idx);
                 anime_items.push(item.clone());
             }
@@ -1424,11 +1929,240 @@ pub(crate) async fn fetch_library_feed_page(
 
     Ok(FeedPageResponse {
         feed: feed.into(),
-        title: section.title().into(),
+        title,
         section: section.as_str().into(),
         page,
         has_more,
         items,
+    })
+}
+
+/// What is behind a folder card: the videos this viewer may see, with where they
+/// left off. `None` for a folder they have nothing in, whatever the reason.
+pub(crate) async fn collection(
+    state: &BrainState,
+    profile: &Profile,
+    id: &str,
+    sort: LibrarySort,
+) -> Result<Option<CollectionDetail>> {
+    let Some(wanted) = Collection::parse(id) else {
+        return Ok(None);
+    };
+    struct Video {
+        card: MediaItem,
+        filename: String,
+        duration_secs: Option<u32>,
+        added_epoch: i64,
+    }
+    impl Borrow<MediaItem> for Video {
+        fn borrow(&self) -> &MediaItem {
+            &self.card
+        }
+    }
+    let mut title = None;
+    let mut videos: Vec<Video> = Vec::new();
+    let seconds = |secs: i64| u32::try_from(secs).ok().filter(|secs| *secs > 0);
+    match &wanted.source {
+        CollectionSource::Local(library) => {
+            if !crate::parental::local_library_allowed(profile, library) {
+                return Ok(None);
+            }
+            let Some(cfg) = state.local_config(library) else {
+                return Ok(None);
+            };
+            let video = cfg.kind == LocalLibraryKind::Videos;
+            if !video && !matches!(cfg.kind, LocalLibraryKind::Series | LocalLibraryKind::Anime) {
+                return Ok(None);
+            }
+            let mut rows = state.db.local_browse_rows().await?;
+            rows.retain(|row| {
+                row.file.library_id == *library
+                    && top_folder(&row.file.rel_path)
+                        .is_some_and(|folder| folder_hash(folder) == wanted.hash)
+            });
+            if !video {
+                let unnumbered = state.db.local_unnumbered_files().await?;
+                rows.retain(|row| {
+                    row.file.match_state == 0 && unnumbered.contains(&row.file.file_id)
+                });
+            }
+            let ids: Vec<&str> = rows.iter().map(|row| row.file.file_id.as_str()).collect();
+            let durations = state.db.local_durations(&ids).await?;
+            for row in rows {
+                title = title.or_else(|| top_folder(&row.file.rel_path).map(str::to_owned));
+                let filename = crate::local::filename(&row.file).to_owned();
+                let duration_secs = durations.get(&row.file.file_id).copied().or(row
+                    .file
+                    .nfo
+                    .runtime_mins
+                    .map(|mins| mins * 60));
+                let added_epoch = local_added_epoch(row.file.revision.mtime_ns, &row.indexed_at);
+                if let Some(card) = state.local_file_card(row.file) {
+                    videos.push(Video {
+                        card,
+                        filename,
+                        duration_secs: duration_secs.and_then(seconds),
+                        added_epoch,
+                    });
+                }
+            }
+        }
+        CollectionSource::Adapter { id, library } => {
+            let keys = std::slice::from_ref(library);
+            if !crate::parental::adapter_library_allowed(profile, id, keys)
+                || state.adapters.active_runtime(id).is_none()
+            {
+                return Ok(None);
+            }
+            let mut files = state.db.adapter_video_files(id).await?;
+            let adapter = std::slice::from_ref(id);
+            for (item, indexed_at) in state.db.adapter_browse_rows(adapter).await? {
+                if item.media_kind != VIDEO_KIND
+                    || !item.library_keys.contains(library)
+                    || item.folder.as_deref().map(folder_hash).as_ref() != Some(&wanted.hash)
+                {
+                    continue;
+                }
+                let Some((filename, duration_ms)) = files.remove(&item.item_uid) else {
+                    continue;
+                };
+                title = title.or_else(|| item.folder.clone());
+                videos.push(Video {
+                    card: crate::adapters::media_item_from_adapter(
+                        &item,
+                        AdaptivePalette::default(),
+                    ),
+                    filename,
+                    duration_secs: duration_ms
+                        .map(|ms| ms / 1000)
+                        .or(item.runtime_mins.map(|mins| mins * 60))
+                        .and_then(seconds),
+                    added_epoch: adapter_added_epoch(item.date_added.as_deref(), &indexed_at),
+                });
+            }
+        }
+    }
+    state
+        .filter_cards(profile, vec![&mut videos])
+        .await
+        .map_err(|_| anyhow::anyhow!("library eligibility unavailable"))?;
+    let Some(title) = title.filter(|_| !videos.is_empty()) else {
+        return Ok(None);
+    };
+    videos.sort_by_cached_key(|v| (natural_key(&v.filename), v.card.id.clone()));
+    let first = |path: fn(&MediaItem) -> &Option<String>| {
+        videos.iter().find_map(|video| path(&video.card).clone())
+    };
+    let (poster_path, backdrop_path) = (first(|c| &c.poster_path), first(|c| &c.backdrop_path));
+    if sort == LibrarySort::Recent {
+        videos.sort_by_key(|video| std::cmp::Reverse(video.added_epoch));
+    }
+    let titles: Vec<_> = videos
+        .iter()
+        .map(|video| (video.card.id.as_str(), video.card.kind))
+        .collect();
+    let progress = state.db.watch_progress_for_titles(&titles).await?;
+    let items: Vec<CollectionEntry> = videos
+        .into_iter()
+        .zip(progress)
+        .map(|(video, rows)| CollectionEntry {
+            media_id: video.card.id,
+            title: video.card.title,
+            filename: video.filename,
+            duration_secs: video.duration_secs,
+            added_at: DateTime::from_timestamp(video.added_epoch, 0).unwrap_or_default(),
+            still_path: video.card.landscape_path,
+            progress: newest(rows),
+        })
+        .collect();
+    Ok(Some(CollectionDetail {
+        id: id.to_owned(),
+        title,
+        poster_path,
+        backdrop_path,
+        count: u32::try_from(items.len()).unwrap_or(u32::MAX),
+        items,
+    }))
+}
+
+fn newest(rows: Vec<WatchProgress>) -> Option<WatchProgress> {
+    rows.into_iter()
+        .max_by_key(|row| (row.last_played, row.watched))
+}
+
+/// Bonus videos in the folders of a title, for the viewer who opened it. They
+/// are as mature as the title, and only as available as their own library.
+pub(crate) async fn title_extras(
+    state: &BrainState,
+    item: &MediaItem,
+    work_id: Option<i64>,
+) -> Vec<ExtraItem> {
+    let found = async {
+        if !state.has_local_libraries() {
+            return anyhow::Ok(Vec::new());
+        }
+        let imdb = item
+            .ids
+            .imdb
+            .as_deref()
+            .or_else(|| crate::imdb::parse_media_id(&item.id).map(|(_, imdb)| imdb));
+        let tmdb = item.ids.tmdb.or_else(|| crate::parse_tmdb_id(&item.id));
+        let key = LocalTitleKey {
+            movie: item.kind == MediaKind::Movie,
+            tmdb_id: tmdb.and_then(|id| i64::try_from(id).ok()),
+            imdb_id: imdb.filter(|id| !id.is_empty()),
+            work_id: work_id.or(item.work_id).filter(|id| *id > 0),
+            local_show_id: velvet_db::local::parse_local_show_id(&item.id),
+            file_id: crate::local::file_id(&item.id),
+        };
+        let mut extras = state.db.local_title_extras(key).await?;
+        if extras.is_empty() {
+            return Ok(Vec::new());
+        }
+        let profile = state
+            .content_profile()
+            .await
+            .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
+        extras.retain(|extra| {
+            state.local_config(&extra.library_id).is_some()
+                && crate::parental::local_library_allowed(&profile, &extra.library_id)
+        });
+        let ids: Vec<String> = extras
+            .iter()
+            .map(|extra| format!("local:{}", extra.file_id))
+            .collect();
+        let titles: Vec<_> = ids.iter().map(|id| (id.as_str(), None)).collect();
+        let allowed = state.title_mask(&profile, &titles).await?;
+        let titles: Vec<_> = ids
+            .iter()
+            .map(|id| (id.as_str(), MediaKind::Movie))
+            .collect();
+        let progress = state.db.watch_progress_for_titles(&titles).await?;
+        let mut items: Vec<ExtraItem> = extras
+            .into_iter()
+            .zip(&ids)
+            .zip(progress)
+            .zip(allowed)
+            .filter(|(_, allowed)| *allowed)
+            .map(|(((extra, id), rows), _)| ExtraItem {
+                id: id.clone(),
+                title: extra.title,
+                kind: extra.kind,
+                duration_secs: extra
+                    .duration_secs
+                    .and_then(|secs| u32::try_from(secs).ok()),
+                still_path: extra.still_path,
+                progress: newest(rows),
+            })
+            .collect();
+        items.sort_by_cached_key(|item| {
+            (item.kind.clone(), natural_key(&item.title), item.id.clone())
+        });
+        Ok(items)
+    };
+    found.await.unwrap_or_else(|error| {
+        tracing::debug!(id = %item.id, %error, "local extras unavailable");
+        Vec::new()
     })
 }
 
@@ -1511,6 +2245,7 @@ mod tests {
             removable: false,
             sentinel: None,
             nfo_precedence: Default::default(),
+            own_tab: false,
         }
     }
 
@@ -1589,6 +2324,7 @@ mod tests {
 
     fn jellyfin_item() -> AdapterItem {
         AdapterItem {
+            folder: None,
             item_uid: "jf-dune".into(),
             adapter_id: "jf-home".into(),
             upstream_id: "up-dune".into(),

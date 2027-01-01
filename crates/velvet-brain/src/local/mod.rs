@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
-use velvet_db::local::{LocalFile, LocalLibraryReconcileOp};
+use velvet_db::local::{LocalFile, LocalLibraryReconcileOp, VIDEO_KIND};
 use velvet_proto::{OpticalAudioBadge, StreamCandidate, StreamResolveRequest};
 
 use crate::BrainState;
@@ -72,6 +72,8 @@ pub enum LocalLibraryKind {
     Series,
     Anime,
     Mixed,
+    /// Home videos, clips, recordings: shown by folder, never looked up.
+    Videos,
 }
 
 impl LocalLibraryKind {
@@ -81,6 +83,7 @@ impl LocalLibraryKind {
             Self::Series => "series",
             Self::Anime => "anime",
             Self::Mixed => "mixed",
+            Self::Videos => "videos",
         }
     }
 
@@ -90,6 +93,7 @@ impl LocalLibraryKind {
             "series" | "tv" | "shows" => Some(Self::Series),
             "anime" => Some(Self::Anime),
             "mixed" => Some(Self::Mixed),
+            "videos" | "video" | "homevideos" => Some(Self::Videos),
             _ => None,
         }
     }
@@ -97,6 +101,7 @@ impl LocalLibraryKind {
     fn media_kind(self) -> &'static str {
         match self {
             Self::Movies => "movie",
+            Self::Videos => VIDEO_KIND,
             _ => self.as_str(),
         }
     }
@@ -149,6 +154,9 @@ pub struct LocalLibraryConfig {
     // Older builds refuse unknown keys, so the default is never written.
     #[serde(default, skip_serializing_if = "NfoPrecedence::is_default")]
     pub nfo_precedence: NfoPrecedence,
+    /// Give the library a Library tab of its own and keep it out of the others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_tab: bool,
 }
 
 fn enabled() -> bool {
@@ -301,6 +309,13 @@ pub(crate) fn probe_root_access(cfg: &LocalLibraryConfig) -> std::result::Result
 pub(crate) fn file_id(id: &str) -> Option<&str> {
     let raw = id.strip_prefix("local:")?;
     valid_id(raw).then_some(raw)
+}
+
+/// What [`file_id`] takes, for an extra a client calls `extra:<file id>`.
+pub(crate) fn canonical_id(id: &mut String) {
+    if let Some(raw) = id.strip_prefix("extra:").filter(|raw| valid_id(raw)) {
+        *id = format!("local:{raw}");
+    }
 }
 
 /// Titles no provider or scraper has ever heard of.
@@ -1031,6 +1046,7 @@ impl BrainState {
             if prepared.availability_changed
                 || !prepared.updates.is_empty()
                 || !prepared.missing.is_empty()
+                || !prepared.extras.is_empty()
             {
                 // A newly matched file can also change a cached remote-only
                 // result. Retire hits and make overlapping flights gather again.
@@ -1618,3 +1634,5 @@ mod nfo_tests;
 mod tests;
 #[cfg(all(test, windows))]
 mod tests_windows;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod videos_tests;

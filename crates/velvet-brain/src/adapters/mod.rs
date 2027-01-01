@@ -198,6 +198,8 @@ pub struct AdapterProbeResult {
     pub resolved_user_id: Option<String>,
     pub libraries: Vec<String>,
     pub library_entries: Vec<AdapterLibraryEntry>,
+    /// Keys of the libraries that hold home videos or clips, not films or shows.
+    pub video_libraries: Vec<String>,
     pub lan: bool,
 }
 
@@ -247,6 +249,21 @@ pub struct RawAdapterItem {
     pub watch: Option<RawWatchObservation>,
     pub certification: Option<String>,
     pub library_keys: Vec<String>,
+    /// From a library of home videos or clips: never looked up as a film.
+    pub video: bool,
+    /// The top-level folder of its library a `video` is in.
+    pub folder: Option<String>,
+}
+
+impl RawAdapterItem {
+    /// The `media_kind` of its inventory row.
+    pub fn stored_kind(&self) -> &'static str {
+        if self.video {
+            velvet_db::local::VIDEO_KIND
+        } else {
+            self.media_kind.as_str()
+        }
+    }
 }
 
 /// Object-safe protocol trait implemented by Jellyfin, Plex, and WebDAV adapters.
@@ -364,7 +381,10 @@ fn source_name(id: &str, configured: Option<&str>, scope: Option<&AdapterScope>)
 }
 
 struct AdapterRuntime {
+    /// Its `tab_libraries` are those it started with. [`Self::tabs`] has the
+    /// current ones.
     secret: AdapterSecret,
+    tabs: RwLock<Vec<String>>,
     fingerprint: [u8; 32],
     scope_key: String,
     generation: AtomicU64,
@@ -584,12 +604,18 @@ impl AdaptersService {
                     scope_changed.push(id.clone());
                 }
                 if existing.fingerprint == fp {
+                    existing
+                        .tabs
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone_from(&secret.tab_libraries);
                     existing.clone()
                 } else {
                     self.byte_truth.purge_adapter(id);
                     self.purge_webdav_backoff(id);
                     Arc::new(AdapterRuntime {
                         secret: secret.clone(),
+                        tabs: RwLock::new(secret.tab_libraries.clone()),
                         fingerprint: fp,
                         scope_key,
                         generation: AtomicU64::new(self.alloc_generation()),
@@ -601,6 +627,7 @@ impl AdaptersService {
             } else {
                 Arc::new(AdapterRuntime {
                     secret: secret.clone(),
+                    tabs: RwLock::new(secret.tab_libraries.clone()),
                     fingerprint: fp,
                     scope_key,
                     generation: AtomicU64::new(self.alloc_generation()),
@@ -705,7 +732,10 @@ impl AdaptersService {
     }
 
     pub fn configured(&self, id: &str) -> Option<AdapterSecret> {
-        self.configured_runtime(id).map(|rt| rt.secret.clone())
+        self.configured_runtime(id).map(|rt| AdapterSecret {
+            tab_libraries: rt.tabs.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            ..rt.secret.clone()
+        })
     }
 
     fn enabled_runtime(&self, id: &str) -> Option<Arc<AdapterRuntime>> {
@@ -921,6 +951,11 @@ impl AdaptersService {
             let secret = &runtime.secret;
             let scope = scopes.get(&id);
             let mut info = describe_one(&id, secret, scope);
+            info.tab_libraries = runtime
+                .tabs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let url_valid = AdapterUrl::parse(&secret.url, secret.scope()).is_ok();
             if probe && secret.enabled && secret.problem.is_none() && url_valid {
                 let device_id = self.device_id_for(&id);
@@ -1130,6 +1165,8 @@ pub fn describe_one(
             .map(|s| s.libraries.clone())
             .filter(|l| !l.is_empty())
             .unwrap_or_else(|| secret.libraries.clone()),
+        library_entries: scope.map(|s| s.library_entries.clone()).unwrap_or_default(),
+        tab_libraries: secret.tab_libraries.clone(),
     }
 }
 
@@ -1816,6 +1853,12 @@ async fn update_adapter(
             .filter_map(|l| sanitize_label(&l))
             .collect();
     }
+    if let Some(tabs) = req.tab_libraries {
+        if tabs.len() > 64 {
+            return Err(invalid_adapter("too many library tabs (max 64)"));
+        }
+        next_secret.tab_libraries = tabs.iter().filter_map(|l| sanitize_label(l)).collect();
+    }
     if let Some(sync_ws) = req.sync_watch_state {
         next_secret.sync_watch_state = sync_ws;
     }
@@ -2110,6 +2153,16 @@ async fn revoke_ticket(
 // ---------------------------------------------------------------------------
 // Shared Normalization Helpers
 // ---------------------------------------------------------------------------
+
+/// The folder directly below `root` that `file` is in, in either path style.
+pub(crate) fn top_folder<'a>(root: &str, file: &'a str) -> Option<&'a str> {
+    let separators = ['/', '\\'];
+    let inside = file
+        .strip_prefix(root.trim_end_matches(separators))?
+        .strip_prefix(separators)?;
+    let (folder, _) = inside.split_once(separators)?;
+    (!folder.is_empty()).then_some(folder)
+}
 
 pub(crate) fn clamp_str(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw

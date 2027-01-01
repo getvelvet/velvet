@@ -2426,7 +2426,8 @@ button {
 /* Pill radiogroup (library kind, server kind): the sleep-pill material, 44px targets */
 .source-seg {
   display: grid;
-  grid-template-columns: repeat(var(--seg-count, 4), minmax(0, 1fr));
+  /* One row, or two where a label would not fit. */
+  grid-template-columns: repeat(auto-fit, minmax(max(58px, (100% - (var(--seg-count, 4) - 1) * 5px) / var(--seg-count, 4)), 1fr));
   gap: 5px;
 }
 .source-seg-btn {
@@ -3635,6 +3636,18 @@ button {
 .episode-prints { margin-top: 6px; }
 .episode-prints:disabled { opacity: 0.35; }
 .episodes-more { align-self: center; min-width: 180px; margin-top: 4px; }
+
+/* Clips: extras of a title, and a folder's own sheet. Home videos have a still or nothing. */
+.title-extras { margin-top: 6px; }
+.clip { contain-intrinsic-size: auto 64px; }
+.clip-still { width: 104px; height: auto; aspect-ratio: 16 / 9; border-radius: 8px; }
+.collection-sheet { max-height: 88dvh; }
+.collection-sheet .sheet-head { align-items: flex-start; }
+.collection-sheet h2 { overflow-wrap: anywhere; }
+.collection-sheet .search-status:empty { display: none; }
+.collection-sheet .episode-list { padding-bottom: calc(20px + env(safe-area-inset-bottom)); }
+.collection-sort { margin-bottom: 10px; }
+.collection-sort[hidden] { display: none; }
 
 /* Choose Source: its own sheet over Title Detail, the way the TV opens it. */
 .prints-sheet { max-height: 88dvh; }

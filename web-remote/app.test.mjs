@@ -14293,3 +14293,243 @@ test("pausing before the first frame holds startup retries and the HLS fallback 
   assert.equal(broken.seen.hls, 1, "HLS takes over once the retries run out");
   assert.deepEqual(broken.seen.fatal, []);
 });
+
+/* ---------- Library 2.0: own tabs, Collections, folder sheets and extras ---------- */
+
+const LIBRARY_CATEGORY = [{ id: "trending_movies", label: "Trending", group: "list", section: "movies" }];
+
+test("Library gains a chip per own tab and one for Collections, and stays as it was without them", async () => {
+  const { api } = loadRemoteHelpers();
+  const keys = (library) => plain(api.shelfGroupsFor("library", [], { library })).map((group) => group.key);
+  assert.deepEqual(keys({ enabled: true, sections: ["movies"] }), ["all", "movies"]);
+  assert.deepEqual(keys({ enabled: true, sections: [] }), ["all", "movies", "tv", "anime"]);
+  const tabs = [{ id: "kids", label: "Kids" }, { id: "den.12", label: "Concerts" }];
+  assert.deepEqual(
+    keys({ enabled: true, sections: ["movies", "tv"], tabs, collections: true }),
+    ["all", "movies", "tv", "custom:kids", "custom:den.12", "collections"],
+  );
+  // With nothing else in the library, four empty shelves would come first.
+  assert.deepEqual(keys({ enabled: true, sections: [], tabs: [], collections: true }), ["collections"]);
+
+  const discovery = (library) => ({ respond: (path) => (path === "/api/v1/discovery" ? { categories: LIBRARY_CATEGORY, library } : null) });
+  const { labels, tap, feeds, asked } = await openLibrary({
+    facets: () => ({}),
+    ...discovery({
+      enabled: true,
+      library_only: true,
+      sections: ["movies"],
+      custom_tabs: [
+        { id: "kids", label: "Kids", feed: "library:custom:kids" },
+        { id: "a:b", label: "Odd", feed: "library:custom:a:b" },
+        null,
+      ],
+      has_collections: true,
+    }),
+  });
+  assert.deepEqual(labels("shelf-groups"), ["All", "Movies", "Kids", "Collections"]);
+  await tap("shelf-groups", "Kids");
+  assert.equal(feeds.at(-1).feed, "library:custom:kids");
+  assert.equal(asked.at(-1), "custom:kids");
+  await tap("shelf-chips", "A–Z");
+  assert.equal(feeds.at(-1).feed, "library:custom:kids:az");
+  await tap("shelf-groups", "Collections");
+  assert.equal(feeds.at(-1).feed, "library:collections:az");
+  assert.equal(asked.at(-1), "collections");
+});
+
+const FOLDER = { id: "collection:local:clips:0123456789abcdef", kind: "movie", title: "Italy", overview: "3 videos" };
+const FOLDER_PATH = `GET /api/v1/library/collection/${encodeURIComponent(FOLDER.id)}`;
+const CLIPS = [
+  { media_id: "local:a", title: "Clip 2", filename: "Clip 2.mp4", duration_secs: 95, added_at: "2026-01-02T00:00:00Z", still_path: "/api/v1/artwork/landscape/a.webp" },
+  { media_id: "local:b", title: "Clip 10", filename: "Clip 10.mp4", duration_secs: 600, added_at: "2026-03-01T00:00:00Z",
+    progress: { media_id: "local:b", position_secs: 120, duration_secs: 600, percent: 20, watched: false } },
+  { media_id: "local:c", title: "", filename: "raw.mp4", added_at: "2026-02-01T00:00:00Z",
+    progress: { media_id: "local:c", position_secs: 50, duration_secs: 50, percent: 100, watched: true } },
+];
+const rowsOf = (node) => node.children.map((row) => textOf(byClass(row, "episode-text")[0]));
+
+test("a folder card opens its files, sorted by name or date, as the viewer of the room", async () => {
+  let headers;
+  const { remote, node, connect } = profileFixture({
+    [FOLDER_PATH]: (_body, _calls, init) => {
+      headers = init.headers;
+      return [200, { id: FOLDER.id, title: "Italy 2024", count: 3, items: CLIPS }];
+    },
+  });
+  await connect(ALEX_AUDIENCE);
+  const sheet = node("collection-sheet");
+  remote.api.openTitle(remote.api.titleFromItem(FOLDER));
+  assert.equal(sheet.open, true);
+  assert.equal(node("title-sheet").open, false);
+  assert.equal(node("collection-heading").textContent, "Italy");
+  await settle();
+  assert.equal(headers["X-Velvet-Device"], TV.device_id);
+  assert.equal(headers["X-Velvet-Profile"], ALEX.id);
+  assert.equal(node("collection-heading").textContent, "Italy 2024");
+  assert.equal(node("collection-count").textContent, "3 videos");
+  const list = node("collection-list");
+  const rows = rowsOf(list);
+  assert.match(rows[0], /^Clip 2 1:35$/);
+  assert.match(rows[1], /^Clip 10 10:00 · Stopped at 2:00/);
+  assert.match(rows[2], /^raw\.mp4 Watched$/);
+  assert.equal(list.children[2].dataset.watched, "true");
+  assert.equal(byClass(list.children[0], "clip-still").length, 1);
+  assert.equal(byClass(list.children[1], "clip-still").length, 0);
+
+  const sort = (value) => node("collection-sort").dispatch("click", { target: { dataset: { sort: value } } });
+  sort("recent");
+  assert.deepEqual(plain(list.children.map((row) => row.dataset.key)), ["local:b", "local:c", "local:a"]);
+  sort("az");
+  assert.deepEqual(plain(list.children.map((row) => row.dataset.key)), ["local:a", "local:b", "local:c"]);
+
+  // Someone else in the room must not see it, nor get an answer still on its way.
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, audience: null }] });
+  await settle();
+  assert.equal(sheet.open, false);
+  assert.equal(list.children.length, 0);
+});
+
+test("a clip plays straight away on the TV, asks when there is a place to resume, and can be marked watched", async () => {
+  const marked = [];
+  let refuse = false;
+  const { remote, node, connect } = profileFixture({
+    [FOLDER_PATH]: () => [200, { id: FOLDER.id, title: "Italy", count: 3, items: CLIPS }],
+    "POST /api/v1/watched": (body) => {
+      marked.push(body);
+      return refuse ? [500, { error: "x" }] : [200, {}];
+    },
+  });
+  await connect(null);
+  await new Promise((resolve) => setTimeout(resolve, 900)); // past the grace after the TV appeared
+  remote.api.openTitle(remote.api.titleFromItem(FOLDER));
+  await settle();
+  const list = node("collection-list");
+  const play = (at) => byClass(list.children[at], "episode-play")[0];
+  const plays = () => plain(remote.socket.sent.filter((message) => message.type === "play_media" || message.command === "play_media"));
+  play(0).dispatch("click");
+  assert.equal(plays().length, 1, JSON.stringify(remote.socket.sent));
+  assert.equal(plays()[0].media_id, "local:a");
+  assert.equal(node("resume-sheet").open, false);
+  play(1).dispatch("click");
+  assert.equal(plays().length, 1);
+  assert.equal(node("resume-sheet").open, true);
+
+  const check = byClass(list.children[0], "episode-watched")[0];
+  assert.equal(check.getAttribute("aria-label"), "Mark Clip 2 watched");
+  check.dispatch("click");
+  await settle();
+  assert.equal(list.children[0].dataset.watched, "true");
+  assert.equal(marked[0].media_id, "local:a");
+  assert.equal(marked[0].scope, "title");
+  assert.equal(marked[0].watched, true);
+  refuse = true;
+  check.dispatch("click");
+  await settle();
+  assert.equal(list.children[0].dataset.watched, "true", "a refused change is taken back");
+});
+
+test("a folder that is gone says so, and one that failed can be tried again", async () => {
+  let answer = [404, { error: "collection not found" }];
+  const { remote, node, connect } = profileFixture({ [FOLDER_PATH]: () => answer });
+  await connect(null);
+  const open = async () => {
+    remote.api.openTitle(remote.api.titleFromItem(FOLDER));
+    await settle();
+  };
+  await open();
+  assert.match(node("collection-status").textContent, /isn’t in your library/);
+  assert.equal(node("collection-retry").hidden, true);
+  answer = [500, { error: "x" }];
+  await open();
+  assert.match(node("collection-status").textContent, /Couldn’t load/);
+  assert.equal(node("collection-retry").hidden, false);
+  answer = [200, { id: FOLDER.id, title: "Italy", count: 1, items: CLIPS.slice(0, 1) }];
+  node("collection-retry").onclick();
+  await settle();
+  assert.equal(node("collection-list").children.length, 1);
+  assert.equal(node("collection-sort").hidden, true, "one file needs no order");
+  assert.equal(node("collection-status").textContent, "");
+});
+
+test("extras of a film and of a show are on the title sheet, and leave with the title", async () => {
+  const extras = [
+    { id: "local:x1", title: "Making of", kind: "behind_the_scenes", duration_secs: 1500 },
+    { id: "local:x2", title: "<b>Teaser</b>", kind: "something new" },
+  ];
+  const { remote, node, connect } = profileFixture({
+    "GET /api/v1/media/movie%3A603": () => [200, { ...MATRIX, extras }],
+    "GET /api/v1/series/1399": () => [200, { ...GOT_DETAIL, extras: extras.slice(0, 1) }],
+    "GET /api/v1/media/movie%3A1": () => [200, { id: "movie:1", kind: "movie", title: "Dune" }],
+  });
+  await connect(null);
+  const open = async (item) => {
+    remote.api.openTitle(remote.api.titleFromItem(item));
+    await settle();
+  };
+  await open(MATRIX);
+  assert.equal(node("title-extras").hidden, false);
+  assert.deepEqual(plain(rowsOf(node("extras-list"))), ["Making of Behind the scenes · 25:00", "<b>Teaser</b>"]);
+  await open({ id: "movie:1", kind: "movie", title: "Dune" });
+  assert.equal(node("title-extras").hidden, true);
+  assert.equal(node("extras-list").children.length, 0);
+  await open(GOT);
+  assert.equal(node("extras-list").children.length, 1);
+});
+
+test("a Videos library says where its folders are, moves to its own tab, and asks for no matches", async (t) => {
+  let own = false;
+  const lib = () => ({ ...LIB_ONLINE, id: "clips", name: "Clips", kind: "videos", own_tab: own, counts: { indexed_files: 40, matched_files: 0, missing_files: 0 } });
+  const { api, calls, sections, remote } = sourcesRemote({
+    "GET /api/v1/setup/local-libraries": () => jsonReply(200, { libraries: [lib()], config_writable: true, os: "linux" }),
+    "PATCH /api/v1/setup/local-libraries/clips": (body) => {
+      own = body.own_tab;
+      return jsonReply(200, { library: lib(), needs_setup: false, setup_completed: false });
+    },
+  });
+  remote.elementById("setup-sheet").showModal();
+  t.after(() => api.resetSourceForms());
+  await api.loadSource("libraries");
+  const card = () => byClass(sections.libraries, "source-card")[0];
+  assert.match(textOf(card()), /40 files/);
+  assert.doesNotMatch(textOf(card()), /matched/);
+  const toggle = () => byAction(card(), "tab");
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  assert.match(textOf(toggle()), /under Collections/);
+  toggle().dispatch("click");
+  await settle();
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+  assert.match(textOf(toggle()), /only in that tab/);
+  toggle().dispatch("click");
+  await settle();
+  assert.deepEqual(plain(calls.filter((c) => c.method === "PATCH").map((c) => c.body)), [{ own_tab: true }, { own_tab: false }]);
+});
+
+test("each library of a media server can have its own tab, by key, unless the host manages the server", async () => {
+  const entries = [{ key: "7", name: "Movies" }, { key: "9", name: "Home Videos" }];
+  let server = { ...SERVER_JELLY, library_entries: entries, tab_libraries: ["home videos"] };
+  const { api, calls, sections } = sourcesRemote({
+    "GET /api/v1/setup/adapters": () => jsonReply(200, { adapters: [server] }),
+    "POST /api/v1/setup/adapters": (body) => {
+      server = { ...server, tab_libraries: body.tab_libraries };
+      return jsonReply(200, { adapter: server });
+    },
+  });
+  await api.loadSource("servers");
+  const toggle = (key) => byAction(byClass(sections.servers, "source-card")[0], `tab-${key}`);
+  // A name written by hand counts as well.
+  assert.equal(toggle("9").getAttribute("aria-checked"), "true");
+  assert.equal(toggle("7").getAttribute("aria-checked"), "false");
+  toggle("7").dispatch("click");
+  await settle();
+  const sent = () => plain(calls.filter((c) => c.method === "POST").at(-1).body);
+  assert.deepEqual(sent(), { id: SERVER_JELLY.id, tab_libraries: ["7", "9"], validate: false });
+  assert.equal(toggle("7").getAttribute("aria-checked"), "true");
+  toggle("9").dispatch("click");
+  await settle();
+  assert.deepEqual(sent().tab_libraries, ["7"]);
+
+  server = { ...server, managed_on_host: true };
+  await api.loadSource("servers");
+  assert.equal(toggle("7").disabled, true);
+  assert.match(textOf(byClass(sections.servers, "source-card")[0]), /tab_libraries/);
+});

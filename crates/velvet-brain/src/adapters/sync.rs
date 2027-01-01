@@ -718,6 +718,7 @@ pub(super) async fn sync_locked(
         .zip(item_uids)
         .enumerate()
     {
+        let media_kind = raw.stored_kind().to_owned();
         if match_state != 0 {
             matched_count += 1;
         } else {
@@ -776,7 +777,8 @@ pub(super) async fn sync_locked(
             adapter_id: adapter_id.to_owned(),
             upstream_id: raw.upstream_id,
             parent_upstream_id: raw.parent_upstream_id,
-            media_kind: raw.media_kind.as_str().to_owned(),
+            media_kind,
+            folder: raw.folder,
             norm_title: velvet_db::adapters::normalize_title(&raw.title),
             title: raw.title,
             year: raw.year,
@@ -1139,9 +1141,11 @@ fn identity_query(raw: &RawAdapterItem) -> IdentityQuery {
 /// Canonical identities for every crawled item in chunked, deduplicated
 /// lookups. A failing batch falls back to the per-item path, whose lookup
 /// errors degrade to "unmatched" exactly as before.
+/// A video of a home video library never has one.
 async fn resolve_identities(db: &VelvetDb, raw_items: &[RawAdapterItem]) -> Vec<Identity> {
-    let queries: Vec<IdentityQuery> = raw_items.iter().map(identity_query).collect();
-    match db.resolve_identities(&queries).await {
+    let titles = || raw_items.iter().filter(|raw| !raw.video);
+    let queries: Vec<IdentityQuery> = titles().map(identity_query).collect();
+    let found: Vec<Identity> = match db.resolve_identities(&queries).await {
         Ok(found) => found
             .into_iter()
             .map(|m| {
@@ -1151,13 +1155,23 @@ async fn resolve_identities(db: &VelvetDb, raw_items: &[RawAdapterItem]) -> Vec<
             .collect(),
         Err(err) => {
             tracing::warn!(error = %format!("{err:#}"), "batched adapter identity resolution failed; resolving per item");
-            let mut out = Vec::with_capacity(raw_items.len());
-            for raw in raw_items {
+            let mut out = Vec::with_capacity(queries.len());
+            for raw in titles() {
                 out.push(resolve_canonical_identity(db, raw).await);
             }
             out
         }
-    }
+    };
+    let mut found = found.into_iter();
+    raw_items
+        .iter()
+        .map(|raw| {
+            (!raw.video)
+                .then(|| found.next())
+                .flatten()
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 async fn resolve_canonical_identity(db: &VelvetDb, raw: &RawAdapterItem) -> Identity {

@@ -138,6 +138,11 @@ async fn index() -> Json<serde_json::Value> {
             "/api/v1/library/facets",
             "Genres, tags and sources a Library section can be filtered by",
         ),
+        (
+            "GET",
+            "/api/v1/library/collection/{id}",
+            "The playable videos behind a Library folder card",
+        ),
         ("GET", "/api/v1/search", "Search the catalog"),
         ("GET", "/api/v1/media/{id}", "Media detail"),
         ("GET", "/api/v1/series/{tmdb_id}", "Series detail"),

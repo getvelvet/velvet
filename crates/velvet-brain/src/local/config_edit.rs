@@ -29,6 +29,7 @@ pub(crate) struct LibraryPatch {
     /// `None` = leave unchanged; `Some(None)` = clear sentinel; `Some(Some(s))` = set sentinel.
     pub sentinel: Option<Option<String>>,
     pub nfo_precedence: Option<NfoPrecedence>,
+    pub own_tab: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -288,6 +289,9 @@ pub(crate) fn commit_toml_edit(
             if let Some(precedence) = patch.nfo_precedence {
                 next.nfo_precedence = precedence;
             }
+            if let Some(own_tab) = patch.own_tab {
+                next.own_tab = own_tab;
+            }
             update_library_in_doc(&mut doc, &id, &next)?;
             Some(next)
         }
@@ -411,6 +415,9 @@ fn library_to_table(cfg: &LocalLibraryConfig) -> Result<toml_edit::Table, Librar
             toml_edit::value(cfg.nfo_precedence.as_str()),
         );
     }
+    if cfg.own_tab {
+        table.insert("own_tab", toml_edit::value(true));
+    }
     Ok(table)
 }
 
@@ -454,6 +461,12 @@ fn update_library_in_doc(
                 table.remove("nfo_precedence");
             } else {
                 set_table_value(table, "nfo_precedence", next.nfo_precedence.as_str());
+            }
+            // Like `nfo_precedence`: older builds refuse a key they don't know.
+            if next.own_tab {
+                set_table_value(table, "own_tab", true);
+            } else {
+                table.remove("own_tab");
             }
             return Ok(());
         }

@@ -892,6 +892,30 @@
         <ul class="episode-list" id="episode-list"></ul>
         <button type="button" class="btn-secondary episodes-more" id="episodes-more" hidden>More episodes</button>
       </section>
+
+      <section class="episodes title-extras" id="title-extras" aria-labelledby="extras-heading" hidden>
+        <h3 class="rail-heading" id="extras-heading">Extras</h3>
+        <ul class="episode-list" id="extras-list"></ul>
+      </section>
+    </div>
+  </dialog>
+
+  <dialog class="sheet collection-sheet" id="collection-sheet" aria-labelledby="collection-heading">
+    <div class="sheet-head">
+      <div class="sheet-title-wrap">
+        <h2 id="collection-heading"></h2>
+        <p class="prints-target" id="collection-count"></p>
+      </div>
+      <button type="button" class="icon-button" data-close aria-label="Close folder"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="sheet-body">
+      <div class="pref-segment collection-sort" id="collection-sort" role="radiogroup" aria-label="Sort" hidden>
+        <button type="button" role="radio" aria-checked="true" data-sort="az">By name</button>
+        <button type="button" role="radio" aria-checked="false" tabindex="-1" data-sort="recent">Newest first</button>
+      </div>
+      <p class="search-status" id="collection-status" role="status"></p>
+      <button type="button" class="text-button" id="collection-retry" hidden>Try again</button>
+      <ul class="episode-list" id="collection-list"></ul>
     </div>
   </dialog>
 

@@ -1199,7 +1199,7 @@
 
   // Only attach a viewer to personal Brain routes. Setup, artwork, provider URLs
   // and an already-issued Watch Here lease must never inherit a new room.
-  const PERSONAL_PATH = /^\/api\/v1\/(?:system\/status|diagnostics|home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|library\/facets|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
+  const PERSONAL_PATH = /^\/api\/v1\/(?:system\/status|diagnostics|home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|library\/(?:facets|collection)|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
   const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|diagnostics|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/(?:audience|profile))?(?:\?|$)/;
   const SETUP_PIN_RETRY_PATH = /^\/api\/v1\/(?:setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/profile)?(?:\?|$)/;
 
@@ -3917,7 +3917,7 @@
     cancelReturnToRemote();
     returnTimer = setTimeout(() => {
       returnTimer = 0;
-      for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "search-sheet", "setup-sheet"]) {
+      for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "collection-sheet", "search-sheet", "setup-sheet"]) {
         const dialog = $(id);
         if (dialog.open) dialog.close();
       }
@@ -4698,6 +4698,10 @@
 
   function openTitle(title, hint = {}) {
     if (!title) return;
+    if (isCollection(title.mediaId)) {
+      openCollection(title);
+      return;
+    }
     detail.abort?.abort();
     detail.seasonAbort?.abort();
     if ($("resume-sheet").open) $("resume-sheet").close();
@@ -4762,6 +4766,7 @@
     setText($("episodes-status"), title.kind === "movie" ? "" : "Gathering episodes…");
     updatePrintsTarget();
     renderTitleConnections([]);
+    renderTitleExtras([]);
     renderTitleReception();
     renderTitleWorkControls();
     $("title-radar").open = false;
@@ -5569,6 +5574,7 @@
         detail.item = item;
         detail.title = mergeTitle(title, item);
         renderTitleHeader(detail.title);
+        renderTitleExtras(item?.extras);
         if (detail.title.mediaId !== title.mediaId) {
           setPlayCta({ mediaId: detail.title.mediaId, season: null, episode: null, kind: "movie" }, { suffix: "" });
         }
@@ -5665,6 +5671,7 @@
   function applySeriesDetail(res) {
     detail.item = res?.item || null;
     detail.title = mergeTitle(detail.title, res?.item);
+    renderTitleExtras(res?.extras);
     detail.hint.mediaId = resolvedMediaId(detail.hint.mediaId, cleanString(res?.item?.id));
     renderTitleHeader(detail.title);
     detail.seasons = seasonPillsFromSeries(res);
@@ -5709,6 +5716,7 @@
     detail.mode = "work";
     detail.item = work?.item || null;
     detail.title = mergeTitle(detail.title, work?.item);
+    renderTitleExtras(work?.extras);
     detail.title.workId ||= positiveInt(work?.work_id);
     renderTitleHeader(detail.title);
     detail.seasons = seasonPillsFromWork(work);
@@ -6093,6 +6101,197 @@
     if (parts.check) syncEpisodeCheck(parts.check, ep);
     return parts.check;
   }
+
+  /* ---------- Clips: extras of a title, and the videos behind a folder card ---------- */
+
+  const EXTRA_LABEL = {
+    featurette: "Featurette",
+    deleted_scene: "Deleted scene",
+    behind_the_scenes: "Behind the scenes",
+    interview: "Interview",
+    scene: "Scene",
+    short: "Short",
+    trailer: "Trailer",
+  };
+
+  const isCollection = (mediaId) => typeof mediaId === "string" && mediaId.startsWith("collection:");
+
+  function clipFrom(raw, { label = null } = {}) {
+    const mediaId = cleanString(raw?.media_id) || cleanString(raw?.id);
+    if (!mediaId) return null;
+    return {
+      mediaId,
+      title: cleanString(raw.title) || cleanString(raw.filename) || "Untitled",
+      still: cleanString(raw.still_path),
+      label,
+      seconds: positiveInt(raw.duration_secs),
+      addedAt: Date.parse(raw.added_at) || 0,
+      ...progressFrom(raw.progress),
+    };
+  }
+
+  /** A clip's own line: what it is, how long, and how far this viewer got. */
+  function clipTextNodes(clip) {
+    const left = isResumableProgress(clip) && clip.progressSecs !== null ? `Stopped at ${clock(clip.progressSecs)}` : null;
+    const meta = [clip.label, clip.seconds ? clock(clip.seconds) : null, clip.watched ? "Watched" : left].filter(Boolean).join(" · ");
+    const nodes = [element("span", "episode-title", clip.title)];
+    if (meta) nodes.push(element("span", "episode-meta", meta));
+    if (Number.isFinite(clip.progressPct) && clip.progressPct > 1 && !clip.watched) nodes.push(progressBar(clip.progressPct));
+    return nodes;
+  }
+
+  function clipRow(clip) {
+    const row = element("li", "episode clip");
+    row.dataset.key = clip.mediaId;
+    const play = element("button", "episode-play");
+    play.type = "button";
+    const text = element("span", "episode-text");
+    const still = artworkUrl(clip.still);
+    if (still) play.append(posterNode({ title: clip.title, poster: clip.still }, "poster clip-still", { width: 104, height: 58 }));
+    else play.append(svgIcon("i-play", "episode-play-icon"));
+    play.append(text);
+    tvLabel(play, { lead: `${clip.title}. `, aria: true });
+    play.addEventListener("click", () => {
+      const dest = activeDevice()?.online ? "tv" : "here";
+      const { progressSecs, progressPct, durationSecs, watched } = clip;
+      const target = {
+        mediaId: clip.mediaId,
+        season: null,
+        episode: null,
+        kind: "movie",
+        title: clip.title,
+        progress: { progressSecs, progressPct, durationSecs: durationSecs || clip.seconds, watched },
+      };
+      playOrAskResume(target, {
+        dest,
+        onSent: () => {
+          row.dataset.sent = "true";
+          setTimeout(() => delete row.dataset.sent, 2400);
+        },
+        direct: () => {
+          if (dest === "here") watchHereTitle(target);
+          else playOnTv(target);
+        },
+      });
+    });
+    row.append(play);
+    let check = null;
+    if (profiles.id !== "guest") {
+      check = element("button", "icon-button quiet episode-watched");
+      check.type = "button";
+      check.append(svgIcon("i-check"));
+      check.addEventListener("click", () => toggleClipWatched(clip, sync, check));
+      row.append(check);
+    }
+    function sync() {
+      if (clip.watched) row.dataset.watched = "true";
+      else delete row.dataset.watched;
+      text.replaceChildren(...clipTextNodes(clip));
+      if (!check) return;
+      if (!clip.watched) settleWatchedCheck(check);
+      check.dataset.watched = String(clip.watched);
+      check.setAttribute("aria-label", `Mark ${clip.title} ${clip.watched ? "unwatched" : "watched"}`);
+    }
+    sync();
+    return row;
+  }
+
+  async function toggleClipWatched(clip, sync, check) {
+    const watched = !clip.watched;
+    const epoch = profiles.epoch;
+    const before = snapshotWatch(clip);
+    haptic();
+    setWatchedState(clip, watched);
+    sync();
+    if (watched) drawWatchedCheck(check);
+    try {
+      await postWatched({ media_id: clip.mediaId, kind: "movie", title: clip.title, watched, scope: "title" });
+      loadContinue();
+      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
+    } catch {
+      if (clip.watched === watched) {
+        Object.assign(clip, before);
+        sync();
+      }
+      if (epoch === profiles.epoch) toast("Couldn’t update watched");
+    }
+  }
+
+  function renderTitleExtras(raw) {
+    const extras = (Array.isArray(raw) ? raw : [])
+      .map((extra) => clipFrom(extra, { label: EXTRA_LABEL[extra?.kind] || null }))
+      .filter(Boolean);
+    $("title-extras").hidden = extras.length === 0;
+    $("extras-list").replaceChildren(...extras.map(clipRow));
+  }
+
+  const collection = { id: null, gen: 0, abort: null, sort: "az", clips: [] };
+
+  function forgetCollection() {
+    collection.abort?.abort();
+    collection.gen++;
+    Object.assign(collection, { id: null, clips: [] });
+    $("collection-list").replaceChildren();
+  }
+
+  function renderCollection() {
+    for (const button of $("collection-sort").children) {
+      const checked = button.dataset.sort === collection.sort;
+      button.setAttribute("aria-checked", String(checked));
+      button.tabIndex = checked ? 0 : -1;
+    }
+    // The brain sends names in the order people count them.
+    const clips = collection.sort === "recent"
+      ? [...collection.clips].sort((a, b) => b.addedAt - a.addedAt)
+      : collection.clips;
+    $("collection-sort").hidden = clips.length < 2;
+    $("collection-list").replaceChildren(...clips.map(clipRow));
+  }
+
+  async function openCollection(title) {
+    forgetCollection();
+    const abort = new AbortController();
+    const gen = collection.gen;
+    Object.assign(collection, { id: title.mediaId, abort, sort: "az" });
+    setText($("collection-heading"), title.title);
+    setText($("collection-count"), title.overview);
+    setText($("collection-status"), "Gathering videos…");
+    $("collection-retry").hidden = true;
+    $("collection-sort").hidden = true;
+    openSheet($("collection-sheet"));
+    try {
+      const res = await getJson(`/api/v1/library/collection/${encodeURIComponent(title.mediaId)}`, abort.signal);
+      if (gen !== collection.gen) return;
+      collection.clips = (Array.isArray(res?.items) ? res.items : []).map((item) => clipFrom(item)).filter(Boolean);
+      const count = collection.clips.length;
+      setText($("collection-heading"), cleanString(res?.title) || title.title);
+      setText($("collection-count"), `${count} ${count === 1 ? "video" : "videos"}`);
+      setText($("collection-status"), count ? "" : "Nothing in this folder.");
+      renderCollection();
+    } catch (error) {
+      if (gen !== collection.gen || abort.signal.aborted) return;
+      if (error?.status === 404) {
+        setText($("collection-status"), "This folder isn’t in your library any more.");
+        return;
+      }
+      setText($("collection-status"), isContentBlockedError(error) ? contentBlockedMessage(error) : "Couldn’t load this folder.");
+      const retry = $("collection-retry");
+      retry.hidden = isContentBlockedError(error);
+      retry.onclick = () => {
+        haptic();
+        openCollection(title);
+      };
+    }
+  }
+
+  $("collection-sort").addEventListener("click", (event) => {
+    const sort = event.target?.dataset?.sort;
+    if (!sort || sort === collection.sort) return;
+    hapticDetent();
+    collection.sort = sort;
+    renderCollection();
+  });
+  radioKeys($("collection-sort"));
 
   /* ---------- Mark watched: a film, an episode or a whole season, from the phone ---------- */
 
@@ -7626,6 +7825,13 @@
     ];
   }
 
+  /** Libraries with a tab of their own. An id with a colon would read as another feed. */
+  function customTabsFrom(raw) {
+    return (Array.isArray(raw) ? raw : [])
+      .map((tab) => ({ id: cleanString(tab?.id), label: cleanString(tab?.label) || cleanString(tab?.id) }))
+      .filter((tab) => tab.id && !tab.id.includes(":"));
+  }
+
   function shelfGroupsFor(section, categories, { lightsOut = DEFAULT_LIGHTS_OUT, includeHistory = false, library = null } = {}) {
     const tonightMins = lightsOut === null ? null : lightsOutMinsFrom(lightsOut) ?? DEFAULT_LIGHTS_OUT;
     const spec = BROWSE_SECTIONS[section];
@@ -7644,10 +7850,18 @@
       });
       const sections = Array.isArray(library?.sections) ? library.sections : [];
       const any = sections.length > 0;
-      const groups = [makeGroup("all", "All", "all")];
-      if (!any || sections.includes("movies")) groups.push(makeGroup("movies", "Movies", "movies"));
-      if (!any || sections.includes("tv")) groups.push(makeGroup("tv", "Series", "tv"));
-      if (!any || sections.includes("anime")) groups.push(makeGroup("anime", "Anime", "anime"));
+      const tabs = Array.isArray(library?.tabs) ? library.tabs : [];
+      const apart = tabs.length > 0 || library?.collections === true;
+      const groups = [];
+      // What has a tab of its own is in none of these, so they can all be empty.
+      if (any || !apart) {
+        groups.push(makeGroup("all", "All", "all"));
+        if (!any || sections.includes("movies")) groups.push(makeGroup("movies", "Movies", "movies"));
+        if (!any || sections.includes("tv")) groups.push(makeGroup("tv", "Series", "tv"));
+        if (!any || sections.includes("anime")) groups.push(makeGroup("anime", "Anime", "anime"));
+      }
+      for (const tab of tabs) groups.push(makeGroup(`custom:${tab.id}`, tab.label, `custom:${tab.id}`));
+      if (library?.collections === true) groups.push(makeGroup("collections", "Collections", "collections"));
       return groups;
     }
     if (spec.saved) {
@@ -7987,6 +8201,8 @@
         enabled: libEnabled,
         libraryOnly: libEnabled && libRaw?.library_only === true,
         sections: libEnabled && Array.isArray(libRaw?.sections) ? libRaw.sections.filter((s) => typeof s === "string") : [],
+        tabs: libEnabled ? customTabsFrom(libRaw?.custom_tabs) : [],
+        collections: libEnabled && libRaw?.has_collections === true,
       };
       const libBtn = $("browse-section-library");
       if (libBtn) libBtn.hidden = !browse.library.enabled;
@@ -8699,6 +8915,7 @@
     open.append(art, element("span", "tile-title", title.title));
     if (reason) open.append(element("span", "tile-meta tile-reason", reason));
     else if (title.year) open.append(element("span", "tile-meta", String(title.year)));
+    else if (isCollection(title.mediaId) && title.overview) open.append(element("span", "tile-meta", title.overview));
     if (saved) {
       const row = radarEntry(title.mediaId, title.workId);
       decorateRadar(li, row);
@@ -13137,6 +13354,7 @@
     { value: "series", label: "Series" },
     { value: "anime", label: "Anime" },
     { value: "mixed", label: "Mixed" },
+    { value: "videos", label: "Videos" },
   ];
   // Emby speaks the Jellyfin protocol; the brain stores both as `jellyfin`.
   const SERVER_KINDS = [
@@ -13220,6 +13438,7 @@
       removable: raw.removable === true,
       sentinel: cleanText(raw.sentinel),
       preferNfo: raw.nfo_precedence === "prefer_nfo",
+      ownTab: raw.own_tab === true,
       status: (cleanText(raw.status) || "pending").toLowerCase(),
       diagnostic: diag ? toDiagnostic(diag) : null,
       counts: {
@@ -13290,6 +13509,11 @@
       lastSyncAt: cleanText(raw.last_sync_at),
       version: cleanText(raw.server_version),
       libraries: cleanList(raw.libraries),
+      libraryEntries: (Array.isArray(raw.library_entries) ? raw.library_entries : [])
+        .map((entry) => ({ key: cleanText(entry?.key), name: cleanText(entry?.name) || cleanText(entry?.key) }))
+        .filter((entry) => entry.key)
+        .slice(0, 64),
+      tabLibraries: cleanList(raw.tab_libraries),
     };
   }
 
@@ -13443,7 +13667,9 @@
   function libraryCountsLine(lib) {
     const { indexed, matched, missing } = lib.counts;
     if (indexed === 0 && missing === 0) return lib.status === "online" ? "No video files found yet" : null;
-    const parts = [`${formatCount(indexed)} ${indexed === 1 ? "file" : "files"}`, `${formatCount(matched)} matched`];
+    const parts = [`${formatCount(indexed)} ${indexed === 1 ? "file" : "files"}`];
+    // Home videos are never looked up, so there is nothing to match.
+    if (lib.kind !== "videos") parts.push(`${formatCount(matched)} matched`);
     if (missing > 0) parts.push(`${formatCount(missing)} missing`);
     return parts.join(" · ");
   }
@@ -14006,6 +14232,35 @@
 
   /* --- Cards --- */
 
+  function sourceSwitch(ui, { id, action, on, title, detail, disabled = false, onClick }) {
+    const toggle = element("button", "watch-night watch-night-inline source-toggle");
+    toggle.type = "button";
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-checked", String(on));
+    toggle.dataset.action = action;
+    toggle.disabled = Boolean(ui.busy) || disabled;
+    const copy = element("span", "watch-night-copy");
+    const toggleTitle = element("span", "watch-night-title", title);
+    toggleTitle.id = id;
+    toggle.setAttribute("aria-labelledby", toggleTitle.id);
+    copy.append(toggleTitle);
+    if (detail) {
+      const toggleDetail = element("span", "watch-night-detail", detail);
+      toggleDetail.id = `${id}-detail`;
+      toggle.setAttribute("aria-describedby", toggleDetail.id);
+      copy.append(toggleDetail);
+    }
+    const sw = element("span", "watch-switch");
+    sw.setAttribute("aria-hidden", "true");
+    toggle.append(copy, sw);
+    toggle.addEventListener("click", () => {
+      haptic(8);
+      onClick();
+    });
+    ui.buttons[action] = toggle;
+    return toggle;
+  }
+
   function populateLibraryCard(card, lib, ui) {
     const data = sources.libraries.data;
     const writable = data.configWritable;
@@ -14024,31 +14279,7 @@
       card.append(buildDiagnosticPanel(lib.diagnostic, data.os, { showChecks: false, showSummary: false }));
     }
 
-    const addSwitch = ({ action, on, title, detail, onClick }) => {
-      const toggle = element("button", "watch-night watch-night-inline source-toggle");
-      toggle.type = "button";
-      toggle.setAttribute("role", "switch");
-      toggle.setAttribute("aria-checked", String(on));
-      toggle.dataset.action = action;
-      toggle.disabled = Boolean(ui.busy) || !writable;
-      const copy = element("span", "watch-night-copy");
-      const toggleTitle = element("span", "watch-night-title", title);
-      const toggleDetail = element("span", "watch-night-detail", detail);
-      toggleTitle.id = `library-${action}-${lib.id}`;
-      toggleDetail.id = `library-${action}-${lib.id}-detail`;
-      toggle.setAttribute("aria-labelledby", toggleTitle.id);
-      toggle.setAttribute("aria-describedby", toggleDetail.id);
-      copy.append(toggleTitle, toggleDetail);
-      const sw = element("span", "watch-switch");
-      sw.setAttribute("aria-hidden", "true");
-      toggle.append(copy, sw);
-      toggle.addEventListener("click", () => {
-        haptic(8);
-        onClick();
-      });
-      ui.buttons[action] = toggle;
-      card.append(toggle);
-    };
+    const addSwitch = (spec) => card.append(sourceSwitch(ui, { id: `library-${spec.action}-${lib.id}`, disabled: !writable, ...spec }));
     addSwitch({
       action: "toggle",
       on: lib.enabled,
@@ -14059,6 +14290,15 @@
       onClick: () => toggleLibrary(lib),
     });
     if (lib.enabled) {
+      addSwitch({
+        action: "tab",
+        on: lib.ownTab,
+        title: ui.busy === "tab" ? "Saving…" : "Show as own Library tab",
+        detail: lib.ownTab
+          ? "Its titles are only in that tab, not in All, Movies, Series or Anime."
+          : lib.kind === "videos" ? "Its folders are under Collections." : "Its titles are mixed in with your other libraries.",
+        onClick: () => toggleLibraryTab(lib),
+      });
       addSwitch({
         action: "nfo",
         on: lib.preferNfo,
@@ -14078,7 +14318,7 @@
       disabled: !lib.enabled || lib.scan.state === "running" || lib.scan.state === "queued",
       onClick: () => rescanLibrary(lib),
     }));
-    const unmatchedCount = Math.max(0, lib.counts.indexed - lib.counts.matched);
+    const unmatchedCount = lib.kind === "videos" ? 0 : Math.max(0, lib.counts.indexed - lib.counts.matched);
     const unm = ui.unmatched;
     if (lib.enabled && lib.status === "online" && (unmatchedCount > 0 || unm?.open)) {
       actions.append(sourceActionButton("libraries", lib.id, ui, {
@@ -14347,6 +14587,75 @@
     return panel;
   }
 
+  const hasServerTab = (server, entry) => server.tabLibraries
+    .some((tab) => tab === entry.key || tab.toLowerCase() === entry.name.toLowerCase());
+
+  /** One switch per library of a server: a Library tab of its own, or mixed in. */
+  function serverTabs(server, ui) {
+    const fold = element("details", "source-advanced");
+    fold.open = ui.tabsOpen === true;
+    fold.addEventListener("toggle", () => { ui.tabsOpen = fold.open; });
+    const on = server.libraryEntries.filter((entry) => hasServerTab(server, entry));
+    fold.append(
+      element("summary", "source-advanced-summary", on.length ? `Library tabs · ${on.length}` : "Library tabs"),
+      element("p", "slot-desc", "A library with its own tab is only there, not in All, Movies, Series or Anime."),
+    );
+    for (const entry of server.libraryEntries) {
+      const action = `tab-${entry.key}`;
+      fold.append(sourceSwitch(ui, {
+        id: `server-${server.id}-${action}`,
+        action,
+        on: hasServerTab(server, entry),
+        title: ui.busy === action ? "Saving…" : `Show ${entry.name} as own Library tab`,
+        disabled: server.managed,
+        onClick: () => toggleServerTab(server, entry),
+      }));
+    }
+    if (server.managed) {
+      fold.append(hostCommandLine("This server is managed on the brain host. Name its tabs there with ", "tab_libraries", " in secrets.toml."));
+    }
+    return fold;
+  }
+
+  async function toggleServerTab(server, entry) {
+    const ui = getSourceUi("servers", server.id);
+    if (ui.busy) return;
+    const action = `tab-${entry.key}`;
+    const next = !hasServerTab(server, entry);
+    // Keys from here on: a library keeps its tab when the server renames it.
+    const tabs = server.libraryEntries
+      .filter((other) => (other.key === entry.key ? next : hasServerTab(server, other)))
+      .map((other) => other.key);
+    ui.busy = action;
+    ui.focusAction = action;
+    ui.tabsOpen = true;
+    ui.confirmRemove = false;
+    ui.feedback = null;
+    rerenderSourceCard("servers", server.id);
+    try {
+      const res = await apiJson(SOURCE_PATHS.servers, {
+        method: "POST",
+        body: { id: server.id, tab_libraries: tabs, validate: false },
+        timeoutMs: 15000,
+      });
+      const info = toServerInfo(res?.adapter);
+      const data = sources.servers.data;
+      const index = data ? data.servers.findIndex((s) => s.id === server.id) : -1;
+      if (info && index >= 0) data.servers[index] = info;
+      ui.busy = null;
+      haptic(10);
+      toast(next ? `${entry.name} has its own tab` : `${entry.name} is back with your other titles`);
+      invalidateBrowseShelves();
+    } catch (err) {
+      ui.busy = null;
+      if (!requestSetupUnlock(err)) {
+        ui.feedback = sourceErrorFeedback(err, `Couldn’t change ${entry.name}.`);
+        if (err.code === "ADAPTER_NOT_FOUND") loadSource("servers");
+      }
+    }
+    rerenderSourceCard("servers", server.id);
+  }
+
   function populateServerCard(card, server, ui) {
     const pill = serverPill(server);
     card.dataset.configured = String(server.enabled && server.status === "ok");
@@ -14370,6 +14679,8 @@
         ? hostCommandLine("Set by ", "VELVET_ADAPTER_*", " on the brain host, so change or remove it there.")
         : hostCommandLine("Managed on the brain host. Change or remove it there with ", "velvet-brain adapter", "."));
     }
+
+    if (server.enabled && server.libraryEntries.length) card.append(serverTabs(server, ui));
 
     const actions = element("div", "action-row");
     actions.append(
@@ -14569,7 +14880,7 @@
   function buildLibraryAddCard() {
     const shell = sourceFormShell("libraries", {
       title: "Add a folder",
-      desc: "Movies or shows already on a drive your brain can see.",
+      desc: "Movies, shows or home videos already on a drive your brain can see.",
       addLabel: "Add folder",
     });
     const form = sources.libraries.form;
@@ -15189,6 +15500,18 @@
       done: next ? `${lib.name} uses its .nfo details` : `${lib.name} uses TMDb details`,
       failed: `Couldn’t change ${lib.name}.`,
     });
+  }
+
+  async function toggleLibraryTab(lib) {
+    const next = !lib.ownTab;
+    await patchLibrary(lib, {
+      action: "tab",
+      body: { own_tab: next },
+      rescans: false,
+      done: next ? `${lib.name} has its own tab` : lib.kind === "videos" ? `${lib.name} is under Collections` : `${lib.name} is back with your other titles`,
+      failed: `Couldn’t change ${lib.name}.`,
+    });
+    invalidateBrowseShelves();
   }
 
   async function rescanLibrary(lib) {
@@ -20239,7 +20562,7 @@
     const art = artworkUrl(target?.poster || titleObj?.poster || detailItem?.poster);
     const titleName = cleanString(target?.title) || cleanString(titleObj?.title) || cleanString(detailItem?.title) || "";
     const epTag = fields.season !== null && fields.episode ? formatEpisodeTag(fields.season, fields.episode) : "";
-    for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "search-sheet", "setup-sheet"]) {
+    for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "collection-sheet", "search-sheet", "setup-sheet"]) {
       const dialog = $(id);
       if (dialog?.open) dialog.close();
     }
@@ -21585,7 +21908,8 @@
     detail.seasonGen++;
     Object.assign(detail, { title: null, item: null, episodes: [], seasons: [], primaryTarget: null, pinnedPack: null, workAudioMode: null, activeWorkId: null });
     invalidatePrints();
-    for (const id of ["prints-sheet", "resume-sheet", "title-sheet", "connection-sheet"]) {
+    forgetCollection();
+    for (const id of ["prints-sheet", "resume-sheet", "title-sheet", "collection-sheet", "connection-sheet"]) {
       if ($(id).open) $(id).close();
     }
     mediaCache.clear();
