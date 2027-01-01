@@ -132,6 +132,20 @@ impl Nfo {
         !self.is_empty() && matches!(self.kind, NfoKind::Movie | NfoKind::Unknown)
     }
 
+    /// Whether a film's `.nfo` says anything besides its labels. One that only
+    /// tags the film leaves the rest to the next `.nfo`.
+    pub(crate) fn describes_movie(&self) -> bool {
+        self.valid_for_movie()
+            && *self
+                != Self {
+                    kind: self.kind,
+                    tags: self.tags.clone(),
+                    genres: self.genres.clone(),
+                    countries: self.countries.clone(),
+                    ..Self::default()
+                }
+    }
+
     pub(crate) fn valid_for_series(&self) -> bool {
         !self.is_empty() && matches!(self.kind, NfoKind::TvShow | NfoKind::Unknown)
     }

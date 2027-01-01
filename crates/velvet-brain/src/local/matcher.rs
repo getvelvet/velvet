@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
-use velvet_db::local::{LocalFile, LocalNfo, LocalUnit};
+use velvet_db::local::{LocalFile, LocalNfo, LocalUnit, push_label};
 use velvet_db::{EpisodeHint, IdentityMatch, IdentityQuery};
 use velvet_proto::MediaKind;
 
@@ -502,11 +502,25 @@ pub(crate) fn apply_metadata(
     nfo_wins: bool,
 ) {
     if parsed.kind == MediaKind::Movie {
-        let Some(movie) = [&candidates.stem, &candidates.movie_folder]
-            .into_iter()
-            .flatten()
-            .find(|n| n.valid_for_movie())
-        else {
+        let nfos = || {
+            [&candidates.stem, &candidates.movie_folder]
+                .into_iter()
+                .flatten()
+                .filter(|n| n.valid_for_movie())
+        };
+        // Labels don't go by which file describes the film. Its tags are the
+        // user's own, so those of both files count. The genres and countries
+        // come from the first file that has any.
+        for label in nfos().flat_map(|n| &n.tags) {
+            push_label(&mut parsed.nfo.tags, label);
+        }
+        if let Some(n) = nfos().find(|n| !n.genres.is_empty()) {
+            parsed.nfo.genres.clone_from(&n.genres);
+        }
+        if let Some(n) = nfos().find(|n| !n.countries.is_empty()) {
+            parsed.nfo.countries.clone_from(&n.countries);
+        }
+        let Some(movie) = nfos().find(|n| n.describes_movie()) else {
             return;
         };
         let premiered_year = || movie.premiered.as_deref()?.get(..4)?.parse().ok();
@@ -520,9 +534,7 @@ pub(crate) fn apply_metadata(
             runtime_mins: movie.runtime_mins,
             set_name: movie.set_name.clone(),
             year: movie.year,
-            tags: movie.tags.clone(),
-            genres: movie.genres.clone(),
-            countries: movie.countries.clone(),
+            ..std::mem::take(&mut parsed.nfo)
         };
         return;
     }
@@ -981,5 +993,44 @@ mod tests {
         assert_eq!(kind(&with(&film, folder("Show"))), MediaKind::Movie);
         // Films next to a `tvshow.nfo` at the library root stay films.
         assert_eq!(kind(&with(&None, folder("."))), MediaKind::Movie);
+    }
+
+    #[test]
+    fn a_film_s_labels_and_its_description_can_come_from_two_files() {
+        let path = Path::new("Film (2001)/Film (2001).mkv");
+        let read = |stem: &str, folder: &str| {
+            let nfo = |raw: &str| nfo::parse_nfo_str(raw).map(Arc::new);
+            let candidates = nfo::FileNfoCandidates {
+                stem: nfo(stem),
+                movie_folder: nfo(folder),
+                ..Default::default()
+            };
+            let mut parsed = parse(path, LocalLibraryKind::Movies);
+            apply_metadata(path, &mut parsed, &candidates, false);
+            parsed.nfo
+        };
+        let tags = "<movie><tag>Keep</tag><tag>Night</tag></movie>";
+        let full = "<movie><title>Real</title><plot>Plot.</plot><lockdata>true</lockdata>\
+                    <genre>Drama</genre><country>France</country><tag>KEEP</tag><tag>Old</tag></movie>";
+        for (stem, folder, want) in [
+            (tags, full, ["Keep", "Night", "Old"]),
+            (full, tags, ["KEEP", "Old", "Night"]),
+        ] {
+            let found = read(stem, folder);
+            assert_eq!(found.title.as_deref(), Some("Real"));
+            assert_eq!(found.overview.as_deref(), Some("Plot."));
+            assert!(found.locked);
+            assert_eq!(found.tags, want);
+            assert_eq!(found.genres, ["Drama"]);
+            assert_eq!(found.countries, ["France"]);
+        }
+        // Tags are all there is to say.
+        assert_eq!(read(tags, "").tags, ["Keep", "Night"]);
+        // Two full descriptions are never mixed: the film's own file wins.
+        let own = read("<movie><title>Own</title><genre>Noir</genre></movie>", full);
+        assert_eq!((own.title.as_deref(), own.overview), (Some("Own"), None));
+        assert!(!own.locked);
+        assert_eq!(own.genres, ["Noir"]);
+        assert_eq!(own.tags, ["KEEP", "Old"]);
     }
 }

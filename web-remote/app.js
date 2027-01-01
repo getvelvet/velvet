@@ -1199,7 +1199,7 @@
 
   // Only attach a viewer to personal Brain routes. Setup, artwork, provider URLs
   // and an already-issued Watch Here lease must never inherit a new room.
-  const PERSONAL_PATH = /^\/api\/v1\/(?:system\/status|diagnostics|home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
+  const PERSONAL_PATH = /^\/api\/v1\/(?:system\/status|diagnostics|home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|library\/facets|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
   const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|diagnostics|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/(?:audience|profile))?(?:\?|$)/;
   const SETUP_PIN_RETRY_PATH = /^\/api\/v1\/(?:setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/profile)?(?:\?|$)/;
 
@@ -4942,6 +4942,7 @@
       renderTitleHeader(detail.title);
       loadContinue();
       if (browse.feed?.startsWith("history_")) loadFeed(browse.feed);
+      refreshWatchFilteredLibrary();
       toast("Removed from history", removalId ? {
         action: "Undo",
         onAction: async () => {
@@ -4955,6 +4956,7 @@
             });
             loadContinue();
             if (browse.feed?.startsWith("history_")) loadFeed(browse.feed);
+            refreshWatchFilteredLibrary();
             toast("Restored to history");
           } catch {
             if (epoch === profiles.epoch) toast("Couldn’t restore history");
@@ -6152,6 +6154,7 @@
       });
       toast(watched ? "Marked as watched" : "Marked unwatched");
       loadContinue();
+      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
     } catch {
       // Only put it back if this film is still the one on screen and nobody changed it since.
       if (detail.title === title && title.watched === watched) {
@@ -6735,6 +6738,7 @@
     const watched = !ep.watched;
     const before = snapshotWatch(ep);
     const gen = detail.gen;
+    const epoch = profiles.epoch;
     haptic();
     setWatchedState(ep, watched);
     const check = refreshEpisodeRow(ep);
@@ -6744,6 +6748,7 @@
       await postWatched(episodeWatchedBody(ep, watched));
       toast(watched ? "Marked as watched" : "Marked unwatched");
       loadContinue();
+      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
       refreshDetailNextUp(gen);
     } catch {
       if (gen === detail.gen && ep.watched === watched) {
@@ -6777,6 +6782,7 @@
     const before = aired.map((ep) => [ep, snapshotWatch(ep)]);
     const gen = detail.gen;
     const seasonGen = detail.seasonGen;
+    const epoch = profiles.epoch;
     haptic();
     // Only rows that actually flip to watched can draw; drawVisibleChecks keeps it to a few on screen.
     const rows = episodeRowIndex();
@@ -6793,6 +6799,7 @@
       await postWatched(body);
       toast(watched ? `${season.label} marked as watched` : `${season.label} marked unwatched`);
       loadContinue();
+      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
       refreshDetailNextUp(gen);
     } catch {
       if (gen === detail.gen && seasonGen === detail.seasonGen) {
@@ -6836,6 +6843,7 @@
    */
   function applyWatchedChanged(event) {
     loadContinue();
+    refreshWatchFilteredLibrary();
     if (!titleSheet.open || !detail.title) return;
     const mediaId = cleanString(event.media_id);
     const workId = positiveInt(event.work_id);
@@ -7721,6 +7729,7 @@
     facets: noFacets(), // what it can be narrowed by
     facetsGen: 0,
     facetsAbort: null,
+    facetsLoad: null, // settles once the newest facets request has
     groupKey: null,
     chipId: null,
     categories: [],
@@ -8226,7 +8235,7 @@
     } else centerChip(row, [...row.children].find((chip) => chip.dataset.id === active));
     browse.chipsPlace = place;
     browse.selection.set(browse.section, { groupKey: group.key, chipId: active });
-    if (browse.section === "library") loadLibraryFacets(group.key);
+    if (browse.section === "library") browse.facetsLoad = loadLibraryFacets(group.key);
     // Same shelf as before the chips were rebuilt: its titles and scroll position still stand.
     if (keepFeed && sameGroup && shown === active) return;
     const feed = group.feed || active;
@@ -8239,9 +8248,31 @@
 
   /* ---------- Quick Library filters ---------- */
 
+  const LIBRARY_PICKS = ["genre", "tag", "source"];
+
+  function libraryPicked() {
+    return LIBRARY_PICKS.some((key) => browse.filters[key]);
+  }
+
   function libraryFiltered() {
-    const { watch, genre, tag, source } = browse.filters;
-    return watch !== "all" || Boolean(genre || tag || source);
+    return browse.filters.watch !== "all" || libraryPicked();
+  }
+
+  /**
+   * What was picked on one Library shelf may not exist on the next. Wait until that shelf's
+   * lists have dropped it, so the first page asked for is the one that will be shown.
+   */
+  async function libraryPicksSettled(gen) {
+    let load = null;
+    while (gen === browse.gen && libraryPicked() && browse.facets.scope !== browse.groupKey && load !== browse.facetsLoad) {
+      load = browse.facetsLoad;
+      await load;
+    }
+  }
+
+  /** Watching something moves titles between watch states, and with them every page of the shelf. */
+  function refreshWatchFilteredLibrary() {
+    if (browse.filters.watch !== "all" && browse.feed?.startsWith("library:")) loadFeed(browse.feed);
   }
 
   /** Forget the filters and what they were picked from: another viewer may not see either. */
@@ -8295,7 +8326,7 @@
       select.value = browse.filters[key];
       select.dataset.active = String(Boolean(browse.filters[key]));
     }
-    $("library-picks").hidden = ["genre", "tag", "source"].every((key) => libraryOptions(key).length === 0);
+    $("library-picks").hidden = LIBRARY_PICKS.every((key) => libraryOptions(key).length === 0);
     $("library-clear").hidden = !libraryFiltered();
   }
 
@@ -8307,18 +8338,24 @@
     const res = await getJson(`/api/v1/library/facets?section=${encodeURIComponent(scope)}`, abort.signal).catch(() => null);
     if (gen !== browse.facetsGen) return;
     // No answer says nothing new about the same shelf.
-    if (!res && browse.facets.scope === scope) return;
+    const sameShelf = browse.facets.scope === scope;
+    if (!res && sameShelf) return;
     browse.facets = facetsFrom(scope, res);
     // What this shelf has none of can't stay picked, least of all in a list that is now hidden.
     let dropped = false;
-    for (const key of ["genre", "tag", "source"]) {
-      const picked = browse.filters[key].toLowerCase();
+    for (const key of LIBRARY_PICKS) {
+      const picked = browse.filters[key];
       if (!picked) continue;
-      browse.filters[key] = libraryOptions(key).find(({ value }) => value.toLowerCase() === picked)?.value || "";
+      // Genres and tags may be spelled in another case here. A source is an exact id.
+      const same = key === "source"
+        ? (value) => value === picked
+        : (value) => value.toLowerCase() === picked.toLowerCase();
+      browse.filters[key] = libraryOptions(key).find(({ value }) => same(value))?.value || "";
       dropped ||= !browse.filters[key];
     }
     renderLibraryFilters();
-    if (dropped && browse.feed?.startsWith("library:")) loadFeed(browse.feed);
+    // The first page of a new shelf is still waiting for this (libraryPicksSettled).
+    if (dropped && sameShelf && browse.feed?.startsWith("library:")) loadFeed(browse.feed);
   }
 
   function filterLibrary(change) {
@@ -8345,7 +8382,7 @@
     });
     return pill;
   }));
-  for (const key of ["genre", "tag", "source"]) {
+  for (const key of LIBRARY_PICKS) {
     const select = $(`library-${key}`);
     select.addEventListener("change", () => filterLibrary({ [key]: select.value }));
   }
@@ -8566,13 +8603,18 @@
     const params = new URLSearchParams({ page: String(page) });
     // "4K ready" and similar per-TV facts on Tonight shelves are for the TV you're browsing for.
     if (feed.startsWith("tonight:") && activeDevice()?.id) params.set("device", activeDevice().id);
-    const filtered = feed.startsWith("library:") && libraryFiltered();
-    if (filtered) {
-      for (const [key, value] of Object.entries(browse.filters)) {
-        if (value && !(key === "watch" && value === "all")) params.set(key, value);
-      }
-    }
+    let filtered = false;
     try {
+      if (feed.startsWith("library:")) {
+        await libraryPicksSettled(gen);
+        if (gen !== browse.gen) return;
+        filtered = libraryFiltered();
+      }
+      if (filtered) {
+        for (const [key, value] of Object.entries(browse.filters)) {
+          if (value && !(key === "watch" && value === "all")) params.set(key, value);
+        }
+      }
       const res = await getJson(`/api/v1/feed/${encodeURIComponent(feed)}?${params}`, abort.signal);
       if (gen !== browse.gen) return;
       const seen = new Set(append ? [...grid.children].map((li) => li.dataset.id) : []);

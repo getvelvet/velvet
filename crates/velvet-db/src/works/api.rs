@@ -1674,6 +1674,9 @@ impl VelvetDb {
         work_ids: &[i64],
     ) -> Result<HashMap<i64, Vec<WatchReceipt>>> {
         let mut out: HashMap<i64, Vec<WatchReceipt>> = HashMap::new();
+        if work_ids.is_empty() {
+            return Ok(out);
+        }
         let conn = self.lock_conn().await?;
         for chunk in work_ids.chunks(IN_CHUNK) {
             let mut params = vec![text(viewer_id)];

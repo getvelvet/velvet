@@ -12680,13 +12680,16 @@ test("Library-only browse auto-lands on Library, preserves A-Z sort across tabs,
 });
 
 /** A Brain with a library whose sections can be narrowed by `facets[section]`, in Browse → Library. */
-async function openLibrary({ facets, items = () => [{ id: "movie:1", kind: "movie", title: "Dune" }] }) {
+async function openLibrary({ facets, items = () => [{ id: "movie:1", kind: "movie", title: "Dune" }], respond = null }) {
   const feeds = [];
   const asked = [];
+  const viewers = []; // the headers of each facets request
   const remote = loadRemoteHelpers({
     dom: true,
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, init = {}) => {
       const { pathname, searchParams } = new URL(String(url), "http://brain.test");
+      const own = respond?.(pathname, init);
+      if (own) return jsonReply(200, own);
       if (pathname === "/api/v1/discovery") {
         return jsonReply(200, {
           categories: [{ id: "trending_movies", label: "Trending", group: "list", section: "movies" }],
@@ -12696,7 +12699,8 @@ async function openLibrary({ facets, items = () => [{ id: "movie:1", kind: "movi
       if (pathname === "/api/v1/library/facets") {
         const section = searchParams.get("section");
         asked.push(section);
-        const found = facets(section);
+        viewers.push([init.headers["X-Velvet-Device"], init.headers["X-Velvet-Profile"]]);
+        const found = await facets(section);
         return found ? jsonReply(200, { section, genres: [], tags: [], sources: [], ...found }) : jsonReply(500, { error: "x" });
       }
       if (pathname.startsWith("/api/v1/feed/library")) {
@@ -12720,7 +12724,7 @@ async function openLibrary({ facets, items = () => [{ id: "movie:1", kind: "movi
     node(row).children.find((c) => c.textContent === label).dispatch("click");
     await settle(25);
   };
-  return { remote, node, feeds, asked, pick, tap, labels: (id) => plain(node(id).children.map((o) => o.textContent)) };
+  return { remote, node, feeds, asked, viewers, pick, tap, labels: (id) => plain(node(id).children.map((o) => o.textContent)) };
 }
 
 test("Library filters narrow the shelf, outlive a sort flip, page along, and leave with the section", async () => {
@@ -12800,7 +12804,7 @@ test("a library without labels shows no empty lists, and a filter with no titles
 
 test("another viewer never sees the last one's filters or the lists behind them", async () => {
   let viewer = "parent";
-  const { remote, node, feeds, pick, labels } = await openLibrary({
+  const { remote, node, feeds, viewers, pick, labels } = await openLibrary({
     facets: () => (viewer === "parent" ? { tags: ["Secret"] } : null),
   });
   const room = (audience) => remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: null, audience }] });
@@ -12809,14 +12813,109 @@ test("another viewer never sees the last one's filters or the lists behind them"
   await settle(25);
   await pick("library-tag", "Secret");
   assert.equal(feeds.at(-1).tag, "Secret");
+  assert.deepEqual(plain(viewers.at(-1)), [TV.device_id, EVERYONE.id]);
   viewer = "kid";
-  room({ kind: "guest" });
+  room(ALEX_AUDIENCE);
   assert.equal(node("library-filters").hidden, true);
   assert.deepEqual(labels("library-tag"), ["Tag"], "gone before the next viewer's own shelf has loaded");
   await settle(25);
   assert.equal(node("library-filters").hidden, false);
   assert.equal(node("library-tag").hidden, true);
   assert.equal(feeds.at(-1).tag, undefined);
+  assert.deepEqual(plain(viewers.at(-1)), [TV.device_id, ALEX.id], "the lists are asked for as the viewer who will read them");
+});
+
+test("another Library tab waits for its own lists, so a pick it has none of never empties the shelf", async () => {
+  let answer = null;
+  const { node, feeds, pick, tap } = await openLibrary({
+    facets: (section) => (section === "tv"
+      ? new Promise((resolve) => { answer = () => resolve({ genres: ["Drama"] }); })
+      : { genres: ["Drama", "Noir"], tags: ["Date Night"] }),
+  });
+  await pick("library-tag", "Date Night");
+  let before = feeds.length;
+  await tap("shelf-groups", "Series");
+  assert.equal(feeds.length, before, "nothing is asked for with a tag Series may not have");
+  assert.equal(node("browse-grid").getAttribute("aria-busy"), "true");
+  assert.equal(node("browse-more").hidden, true, "the last shelf can't be paged meanwhile");
+  // Whatever else is chosen meanwhile waits for the same lists.
+  await tap("shelf-chips", "A–Z");
+  await pick("library-genre", "Drama");
+  assert.equal(feeds.length, before);
+  assert.equal(node("browse-unfilter").hidden, true);
+  answer();
+  await settle(25);
+  assert.deepEqual(plain(feeds.slice(before)), [{ feed: "library:tv:az", page: "1", genre: "Drama" }]);
+  assert.equal(node("browse-status").textContent, "");
+  assert.equal(node("browse-grid").children.length, 1);
+
+  // With nothing picked there is nothing to wait for.
+  node("library-clear").dispatch("click");
+  await settle(25);
+  await tap("shelf-groups", "Movies");
+  before = feeds.length;
+  await tap("shelf-groups", "Series");
+  assert.deepEqual(plain(feeds.slice(before)), [{ feed: "library:tv:az", page: "1" }]);
+});
+
+test("a source is carried to another tab by its exact id, a genre in whatever case it has there", async () => {
+  const source = (id) => ({ id, label: id });
+  const { feeds, pick, tap } = await openLibrary({
+    facets: (section) => (section === "tv"
+      ? { genres: ["DRAMA"], sources: [source("local:nas"), source("local:usb")] }
+      : { genres: ["Drama"], sources: [source("local:NAS"), source("local:usb")] }),
+  });
+  await pick("library-genre", "Drama");
+  await pick("library-source", "local:NAS");
+  await tap("shelf-groups", "Series");
+  assert.deepEqual(plain(feeds.at(-1)), { feed: "library:tv", page: "1", genre: "DRAMA" }, "local:nas is another library");
+  await pick("library-source", "local:usb");
+  await tap("shelf-groups", "Movies");
+  assert.deepEqual(plain(feeds.at(-1)), { feed: "library:movies", page: "1", genre: "Drama", source: "local:usb" });
+});
+
+test("watching something reloads a Library narrowed by watch state from its first page", async () => {
+  const film = (n) => ({ id: `movie:${n}`, kind: "movie", title: `Film ${n}` });
+  let left = [1, 2, 3];
+  const { remote, node, feeds, tap } = await openLibrary({
+    facets: () => null,
+    items: (query) => (query.page === "1" ? left.map(film) : [film(9)]),
+    respond: (path, init) => (path === "/api/v1/watched" && init.method === "POST" ? { ok: true } : null),
+  });
+  await remote.api.connect();
+  await settle(25);
+  const shown = () => plain(node("browse-grid").children.map((li) => li.dataset.id));
+  const changed = (extra) => remote.socket.receive({ type: "watched_changed", media_id: "movie:1", scope: "title", watched: true, ...extra });
+
+  let before = feeds.length;
+  changed();
+  await settle(25);
+  assert.equal(feeds.length, before, "an unfiltered shelf keeps its place");
+
+  await tap("library-watch", "Unwatched");
+  node("browse-more").dispatch("click");
+  await settle(25);
+  assert.deepEqual(shown(), ["movie:1", "movie:2", "movie:3", "movie:9"]);
+  left = [2, 3];
+  changed();
+  await settle(25);
+  assert.deepEqual(plain(feeds.at(-1)), { feed: "library:all", page: "1", watch: "unwatched" });
+  assert.deepEqual(shown(), ["movie:2", "movie:3"]);
+
+  before = feeds.length;
+  changed({ viewer_id: ALEX.id });
+  await settle(25);
+  assert.equal(feeds.length, before, "another viewer's watching changes nothing here");
+
+  // Marked on this phone: no need to wait for the brain's own event.
+  remote.api.openTitle(remote.api.titleFromItem(film(2)));
+  await settle(25);
+  left = [3];
+  before = feeds.length;
+  node("title-watched").dispatch("click");
+  await settle(25);
+  assert.equal(feeds.length, before + 1);
+  assert.deepEqual(shown(), ["movie:3"]);
 });
 
 /** Watch Here on an event playlist with one subtitle, whose windows and timing a test controls. */

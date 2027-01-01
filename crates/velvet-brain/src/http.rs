@@ -1270,7 +1270,7 @@ struct LibraryFacetsParams {
 async fn library_facets(
     State(state): State<Arc<BrainState>>,
     Query(params): Query<LibraryFacetsParams>,
-) -> Result<Response, ApiError> {
+) -> Result<Json<velvet_proto::LibraryFacetsResponse>, ApiError> {
     let section = params.section.as_deref().unwrap_or("all");
     let Some(section) = crate::library::LibrarySection::parse(section) else {
         return Err(api_error(
@@ -1282,7 +1282,7 @@ async fn library_facets(
     let facets = crate::library::facets(&state, &profile, section)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(facets)).into_response())
+    Ok(Json(facets))
 }
 
 async fn feed_page(
@@ -2638,6 +2638,7 @@ fn is_private_route(path: &str) -> bool {
         "/api/v1/plans",
         "/api/v1/watch",
         "/api/v1/household",
+        "/api/v1/library",
         "/api/v1/playback/prefs",
         "/api/v1/local",
         "/api/v1/adapters",
