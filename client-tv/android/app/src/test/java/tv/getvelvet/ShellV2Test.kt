@@ -137,7 +137,7 @@ class ShellV2Test {
         override fun sendDpad(action: DpadAction) = Unit
         override fun setHomeJson(json: String) = Unit
         override fun setStreamsJson(json: String) = Unit
-        override fun setFeedJson(json: String, append: Boolean) = Unit
+        override fun setFeedJson(json: String, append: Boolean, gen: Int) = Unit
         override fun setDiscoveryJson(json: String) {
             discovery += json
         }
@@ -391,7 +391,7 @@ class ShellV2Test {
             override fun sendDpad(action: DpadAction) = Unit
             override fun setHomeJson(json: String) = Unit
             override fun setStreamsJson(json: String) = Unit
-            override fun setFeedJson(json: String, append: Boolean) {
+            override fun setFeedJson(json: String, append: Boolean, gen: Int) {
                 feeds += json
             }
             override fun setDiscoveryJson(json: String) = Unit

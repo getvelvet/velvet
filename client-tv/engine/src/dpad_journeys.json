@@ -340,7 +340,7 @@
         {"key": "left", "expect": "movies/browse/drawer/drawer.movies"},
         {"key": "down", "expect": "movies/browse/drawer/drawer.tv_shows"},
         {"key": "select", "expect": "tv_shows/browse/top_tabs/browse.tab.continue_watching"},
-        {"key": "right", "expect": "tv_shows/browse/top_tabs/browse.tab.trending", "commands": [{"cmd": "load_feed", "feed": "trending_tv", "page": 1, "append": false}]},
+        {"key": "right", "expect": "tv_shows/browse/top_tabs/browse.tab.trending", "commands": [{"cmd": "load_feed", "feed": "trending_tv", "page": 1, "append": false, "gen": 1}]},
         {"feed": "trending", "expect": "tv_shows/browse/top_tabs/browse.tab.trending"},
         {"key": "down", "expect": "tv_shows/browse/content_grid/browse.item.0"},
         {"key": "select", "expect": "tv_shows/series_detail/series_episodes/-", "commands": [{"cmd": "load_series", "tmdb_id": 30, "media_id": "series:30"}]},

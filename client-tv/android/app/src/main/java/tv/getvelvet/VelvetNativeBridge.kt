@@ -279,8 +279,11 @@ object VelvetNativeBridge {
 
     external fun nativeSetStreamsJson(json: String)
 
-    /** A `FeedPageResponse`. `append` adds a later page; otherwise the feed rail is replaced. */
-    external fun nativeSetFeedJson(json: String, append: Boolean)
+    /**
+     * A `FeedPageResponse`. `append` adds a later page; otherwise the feed rail is replaced. [gen]
+     * is the one the answered `load_feed` carried: the engine drops the answer once it has moved on.
+     */
+    external fun nativeSetFeedJson(json: String, append: Boolean, gen: Int)
 
     /** A `DiscoveryCatalog`. */
     external fun nativeSetDiscoveryJson(json: String)

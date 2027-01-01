@@ -8,7 +8,8 @@ const AppState = state_mod.AppState;
 /// Bumped whenever the FrameBlock layout, the region list, or a region's JSON shape changes.
 /// v2: `hero` and `grid` split out of `browse`; `prev_backdrop` dropped from `chrome`.
 /// v3: personal viewer switcher, Radar actions, conditional Newly Ready tab.
-pub const ABI_VERSION: u32 = 3;
+/// v4: the `feed` argument and `velvet_feed_failed` carry the `gen` of the answered `load_feed`.
+pub const ABI_VERSION: u32 = 4;
 pub const REGION_COUNT: usize = 12;
 
 pub const Region = enum(u5) {

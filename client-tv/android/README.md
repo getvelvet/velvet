@@ -220,7 +220,7 @@ There are 32, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `
 | `nativeSetDiscoveryJson`, `nativeSetSeriesJson`, `nativeSetPairingJson` | `(Ljava/lang/String;)V` |
 | `nativeSetPlaybackQueueJson`, `nativeSetPlaybackTracksJson`, `nativeSetPlaybackInfoJson` | `(Ljava/lang/String;)V` |
 | `nativeSetResumePromptJson`, `nativeSetHistoryActionJson` | `(Ljava/lang/String;)V` |
-| `nativeSetFeedJson` | `(Ljava/lang/String;Z)V` |
+| `nativeSetFeedJson` | `(Ljava/lang/String;ZI)V` |
 | `nativeSetPlaybackState` | `(ZZFFLjava/lang/String;Ljava/lang/String;)V` |
 | `nativeSetSubtitleSettings` | `(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V` |
 | `nativeSetNavSound` | `(Ljava/lang/String;)V` |
@@ -271,7 +271,7 @@ All three calls get the brain's response unchanged.
 | Call | JSON | When |
 | --- | --- | --- |
 | `nativeSetDiscoveryJson` | `DiscoveryCatalog` | On connect, retried on the next live Home if that failed, and up to three times 2.5 s apart while the Brain reports `addon_catalogs_warming`. Switching brains sends `{"categories":[]}` first |
-| `nativeSetFeedJson(json, append)` | `FeedPageResponse` | Answers `load_feed`, echoing its `append` |
+| `nativeSetFeedJson(json, append, gen)` | `FeedPageResponse` | Answers `load_feed`, echoing its `append` and `gen`. The engine drops an answer to a first page it has since asked for again |
 | `nativeSetSeriesJson` | `SeriesDetailResponse` or `SeasonEpisodesResponse` | Answers `load_series` or `load_season` |
 | `nativeSetPlaybackQueueJson` | Active episodic queue JSON (`{"active":false}` when idle/stopped) | Tracks active show/season/episode, Bottom Episode Tray season list, credits Up Next target, and `ended` slate handoff |
 
@@ -303,7 +303,7 @@ The required set works as specified, with these details:
 
 - `play_media` and `fetch_streams` accept optional `season` and `episode`. Without them, a series resumes its saved episode or starts at S1 E1. Once a series or season has loaded, each of its episodes resumes from its own progress.
 - `play_media` with `"start_from_beginning": true` starts at 0, including auto-fallbacks and a pick from the source picker that opens when nothing can auto-play.
-- `load_feed` takes `feed`, `page` (default 1) and `append` (default false). `load_series` takes `tmdb_id` and an optional `media_id`. `load_season` takes `tmdb_id` and `season` (0 is the specials). For a `series:tt…` card both take `imdb_id` instead of `tmdb_id`, and `load_series` then needs `media_id`; the answer names the TMDb ID to go on with, if there is one.
+- `load_feed` takes `feed`, `page` (default 1), `append` (default false) and `gen`, which goes back with the answer. `load_series` takes `tmdb_id` and an optional `media_id`. `load_season` takes `tmdb_id` and `season` (0 is the specials). For a `series:tt…` card both take `imdb_id` instead of `tmdb_id`, and `load_series` then needs `media_id`; the answer names the TMDb ID to go on with, if there is one.
 - `load_feed` for a `library:*` feed also takes `watch` (`unwatched` or `in_progress`), `genre`, `tag` and `source`, each only when set. The feed key does not change with them, so an older answer must never follow a newer request.
 - `fetch_library_facets` takes `section` (`all`, `movies`, `tv` or `anime`) and answers with the body of `GET /api/v1/library/facets`, or an empty string when that failed.
 - `seek.secs` is an **absolute** position. Send `"relative": true` for a skip. A negative value is always treated as relative.

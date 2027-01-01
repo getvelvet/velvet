@@ -145,12 +145,13 @@ pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetFeedJson(
     _: jni.jobject,
     json: jni.jstring,
     append: jni.jboolean,
+    gen: jni.jint,
 ) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
-    const Ctx = struct { e: *engine.VelvetEngine, append: bool };
-    withJString(env, json, Ctx{ .e = eng, .append = append != 0 }, struct {
+    const Ctx = struct { e: *engine.VelvetEngine, append: bool, gen: u32 };
+    withJString(env, json, Ctx{ .e = eng, .append = append != 0, .gen = @bitCast(gen) }, struct {
         fn call(ctx: Ctx, s: []const u8) void {
-            ctx.e.setFeedJson(s, ctx.append);
+            ctx.e.answerFeed(s, ctx.append, ctx.gen);
         }
     }.call);
 }

@@ -181,7 +181,7 @@
     activeWorkId: 0,
     workSpines: Object.create(null),
     seriesGen: 0,
-    libraryFeedGen: 0,
+    feedGen: 0,
     facetsGen: 0,
     playGen: 0,
     automaticGen: null,
@@ -1646,7 +1646,10 @@
     state.seriesEpRows = [];
     setZoneFocus("series-episodes", null);
     clearTrayRows();
-    state._searchResKey = state._hintsKey = "";
+    // The filter menu lists what this viewer alone tagged and may see.
+    setHidden("modal-library-filter", true);
+    clearEl($("library-filter-rows"));
+    state._searchResKey = state._hintsKey = state._filterRowsKey = "";
     state.radarSeq += 1;
     state.radarWriting = state.radarQueued = false;
     while (state.radarWrites.length) state.radarWrites.shift().resolve();
@@ -1692,24 +1695,25 @@
       case "load_feed":
         if (!brain.connected) return;
         if (/^saved(_|$)/.test(cmd.feed) && !cmd.append) syncRadar();
-        // The engine drops an answer for a feed it has left. A Library feed keeps its key whatever it
-        // is filtered by, so there a first page orphans everything asked for before it.
-        var inLibrary = /^library:/.test(cmd.feed);
-        if (inLibrary && !cmd.append) state.libraryFeedGen += 1;
-        var feedGen = state.libraryFeedGen;
+        // A first page orphans everything asked for before it, in any section: neither an older page
+        // nor an older failure may answer for it. The engine checks `gen` too, for the answers that
+        // arrive while this command is still waiting to be drained.
+        if (!cmd.append) state.feedGen += 1;
+        var feedGen = state.feedGen;
+        var feedArg = (cmd.gen || 0) * 2 + (cmd.append ? 1 : 0);
         var ifNewest = function (callback) {
-          return brain.forViewer(function (value) { if (!inLibrary || feedGen === state.libraryFeedGen) return callback(value); });
+          return brain.forViewer(function (value) { if (feedGen === state.feedGen) return callback(value); });
         };
         var fetchPage = function () { return brain.getFeedRaw(cmd.feed, cmd.page || 0, cmd); };
         // Stopping a film asks for the unwatched ones while its last progress is still on the way.
         (cmd.watch ? brain.progressSettled().then(ifNewest(fetchPage)) : fetchPage())
           .then(ifNewest(function (raw) {
-            core.feed(FK.feed, raw, cmd.append ? 1 : 0);
+            core.feed(FK.feed, raw, feedArg);
             requestFrame();
           }))
           .catch(ifNewest(function (err) {
             notifyBlocked(err);
-            core.feedFailed(FK.feed);
+            core.feedFailed(FK.feed, feedArg);
             requestFrame();
           }));
         break;
@@ -5256,7 +5260,8 @@
     var header = series && fz === FZ.series_episodes && /^(radar|mark_season|save_title)$/.test(series.ep_focus);
     var browse = state.snapshots.browse || {};
     var control = fz !== FZ.top_tabs || sec !== SEC.library ? "" : browse.library_sort_focused ? "sort"
-      : browse.library_filter && browse.library_filter.focused ? "filter" : browse.library_no_match ? "clear" : "";
+      : browse.library_filter && browse.library_filter.focused ? "filter" : browse.library_no_match ? "clear"
+      : browse.library_sort ? "tab" : "";
     var modeKey = sm + ":" + sec + ":" + fz + ":" + !!guest + ":" + !!header + ":" + control;
     if (modeKey === state._hintsKey) return;
     state._hintsKey = modeKey;
@@ -5283,11 +5288,13 @@
     } else if (fz === FZ.content_grid) {
       hints = [["OK", "Play / Episodes"], ["Hold OK", "Details"], ["Left", "Sections"], ["Back", "Tabs"]];
     } else if (control === "sort") {
-      hints = [["OK", "Change Sort"], ["Left", "Tabs"], ["Right", "Filter"]];
+      hints = [["OK", "Change Sort"], ["Right", "Filter"], ["Down", "Tabs"]];
     } else if (control === "filter") {
-      hints = [["OK", "Filter"], ["Left", "Sort"], ["Down", "Browse Wall"]];
+      hints = [["OK", "Filter"], ["Left", "Sort"], ["Down", "Tabs"]];
     } else if (control === "clear") {
-      hints = [["OK", "Clear Filters"], ["Left / Right", "Switch"]];
+      hints = [["OK", "Clear Filters"], ["Left / Right", "Switch"], ["Up", "Sort & Filter"]];
+    } else if (control === "tab") {
+      hints = [["Left / Right", "Switch"], ["Up", "Sort & Filter"], ["Down", "Browse Wall"]];
     } else if (fz === FZ.top_tabs || fz === FZ.category_strip) {
       hints = [["Left / Right", "Switch"], ["Down", "Browse Wall"], ["Left", "Sections"]];
     } else {
@@ -6876,7 +6883,7 @@
       }
     } else if (kind === "home_updated" || kind === "watch_progress" || kind === "watched_changed" || kind === "history_removed") {
       if (kind === "history_removed") {
-        brain.historyRemoved(ev.media_id);
+        if (brain.historyRemoved(ev.media_id)) historyAction({ action: "external_remove", ok: true, media_id: ev.media_id });
       } else if (kind === "watched_changed") {
         brain.watchedChanged(ev);
         applyWatchedChangedToPlaybackQueue(ev);
@@ -6889,6 +6896,7 @@
         var progress = ev.progress || ev;
         var prevLive = progress && progress.media_id ? brain._liveProgress[brain._progressTitle(progress.media_id)] : null;
         var prevWatched = !!(prevLive && prevLive.progress && prevLive.progress.watched);
+        var wasAt = brain.watchStateOf(progress);
         brain.indexProgress(progress);
         if (progress && (progress.kind === "movie" || /^movie:/.test(progress.media_id || "")) &&
             typeof progress.watched === "boolean" && progress.watched !== prevWatched) {
@@ -6900,6 +6908,9 @@
             watched: progress.watched,
             latest_progress: progress
           });
+        } else if (brain.watchStateOf(progress) !== wasAt) {
+          // Started, finished or started over on another screen. Later reports only move the position.
+          historyAction({ action: "watch_changed", ok: true, media_id: progress.media_id });
         }
       }
       if (state.brain.connected && !(state.player && state.player.active)) {

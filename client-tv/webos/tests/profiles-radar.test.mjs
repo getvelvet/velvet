@@ -112,8 +112,10 @@ function shell(active = "household", language, WebSocket) {
     abi: ABI, u32: k => frame[k] || 0, f32: () => 0,
     setPlaybackMeta() {}, setPlaybackClock() {},
     pointer(...args) { pointers.push(args); return true; },
-    feed(kind, raw) { feeds.push({ kind, data: kind === ABI.FeedKind.search_query ? raw : JSON.parse(raw) }); },
-    feedFailed(kind) { feeds.push({ kind, failed: true }); },
+    feed(kind, raw, arg) {
+      feeds.push({ kind, data: kind === ABI.FeedKind.search_query ? raw : JSON.parse(raw), ...(arg && { arg }) });
+    },
+    feedFailed(kind, arg) { feeds.push({ kind, failed: true, ...(arg && { arg }) }); },
   };
   const video = Object.assign(el("starfish-video"), { currentTime: 95, duration: 200, paused: false,
     videoWidth: 1920, videoHeight: 1080, play() { this.playingHandler(); } });
@@ -1816,7 +1818,7 @@ test("Saved changes and successful Radar writes invalidate cached and pending pe
     assert.deepEqual(JSON.parse(await brain.getFeedRaw("trending")).items, [fresh]);
     assert.equal(requests("feed/trending").length, 2);
     const displayed = feeds.filter(f => f.kind === ABI.FeedKind.feed || f.kind === ABI.FeedKind.series);
-    assert.equal(displayed.length, 3);
+    assert.equal(displayed.length, 2); // Saved replaced Trending before it answered
     assert.ok(displayed.every(f => f.data.item.saved === fresh.saved));
   }
 });
@@ -3947,6 +3949,7 @@ test("Library filters and facets travel as query parameters with the viewer's he
   executeCommand({ cmd: "load_feed", feed: "library:all", page: 1, append: false });
   executeCommand({ cmd: "load_feed", feed: "library:tv:az", page: 2, append: true,
     watch: "in_progress", genre: "Sci-Fi & Fantasy", tag: "50% näher", source: "adapter:jf/1" });
+  await flush();
   executeCommand({ cmd: "load_feed", feed: "trending_tv", page: 1, append: false, genre: "Noir" });
   executeCommand({ cmd: "fetch_library_facets", section: "tv" });
   await flush();
@@ -4097,4 +4100,148 @@ test("the Filter pill, its menu and the no-match wall render from the snapshot a
   assert.match(word(0, 1).className, /picked/);
   renderOverlays({});
   assert.equal(el("modal-library-filter").hidden, true);
+});
+
+test("a first page in any section orphans every older answer, and each answer carries its request's gen", async () => {
+  const { start, server, feeds, executeCommand } = shell(sam);
+  await start();
+  const waiting = [];
+  server.route = req => {
+    if (!req.path.startsWith("feed/")) return;
+    const pending = Promise.withResolvers();
+    waiting.push(pending);
+    return pending.promise;
+  };
+  const failed = { ok: false, status: 500, text: async () => "" };
+  const shown = () => feeds.filter(f => f.kind === ABI.FeedKind.feed).map(f => [f.failed ? "failed" : f.data.feed, f.arg]);
+  // Trending, then Library before it answered: Trending's failure is not Library's.
+  executeCommand({ cmd: "load_feed", feed: "trending_movies", page: 1, append: false, gen: 1 });
+  executeCommand({ cmd: "load_feed", feed: "library:all", page: 1, append: false, gen: 2 });
+  await flush();
+  waiting[1].resolve(response({ feed: "library:all", items: [] }));
+  await flush();
+  waiting[0].resolve(failed);
+  await flush();
+  assert.deepEqual(shown(), [["library:all", 4]]);
+
+  // And the other way round, with a page that succeeds late.
+  executeCommand({ cmd: "load_feed", feed: "library:all", page: 2, append: true, gen: 2 });
+  executeCommand({ cmd: "load_feed", feed: "popular_movies", page: 1, append: false, gen: 3 });
+  await flush();
+  waiting[3].resolve(failed);
+  waiting[2].resolve(response({ feed: "library:all", items: [] }));
+  await flush();
+  assert.deepEqual(shown().slice(1), [["failed", 6]]);
+
+  executeCommand({ cmd: "load_feed", feed: "popular_movies", page: 2, append: true, gen: 3 });
+  await flush();
+  waiting[4].resolve(response({ feed: "popular_movies", items: [] }));
+  await flush();
+  assert.deepEqual(shown().slice(2), [["popular_movies", 7]]);
+});
+
+test("a watch-filtered page waits for every report of this viewer and for none of the last one's", async () => {
+  const { start, server, calls, brain, executeCommand, connectBrain } = shell(sam);
+  await start();
+  const reports = new Map();
+  server.route = req => {
+    if (req.path !== "progress") return;
+    const pending = Promise.withResolvers();
+    reports.set(req.body.media_id, pending);
+    return pending.promise;
+  };
+  const pages = () => calls.filter(c => c.path.startsWith("feed/")).length;
+  const load = () => executeCommand({ cmd: "load_feed", feed: "library:all", page: 1, watch: "unwatched" });
+  brain.postProgress({ media_id: "movie:1", position_secs: 90, percent: 95, watched: true });
+  brain.postProgress({ media_id: "movie:2", position_secs: 10, percent: 5, watched: false });
+  load();
+  await flush();
+  reports.get("movie:2").resolve(response({ applied: true }));
+  await flush();
+  assert.equal(pages(), 0, "the newest report alone is not enough");
+  reports.get("movie:1").reject(new TypeError("offline")); // a lost report ends the wait as well
+  await flush();
+  assert.equal(pages(), 1);
+
+  const left = brain.viewer;
+  brain.postProgress({ media_id: "movie:3", position_secs: 90, percent: 95, watched: true });
+  await flush();
+  server.active = "household";
+  await connectBrain("http://brain.test:7575/");
+  await flush();
+  assert.notEqual(brain.viewer, left);
+  brain.postProgress({ media_id: "movie:4", position_secs: 90, percent: 95, watched: true }, true, left);
+  load();
+  await flush();
+  assert.equal(pages(), 2);
+});
+
+test("the next viewer never finds the last one's tags and sources in the page", async () => {
+  const { start, server, el, connectBrain, renderOverlays } = shell(sam);
+  await start();
+  const menu = tag => ({ library_filter: { pointer: false, rows: [
+    { id: "tag", title: "TAG", base: 2048, cursor: 0, selected: 0, focused: true, options: ["All", tag] }] } });
+  renderOverlays(menu("Private"));
+  assert.equal(el("modal-library-filter").hidden, false);
+  assert.equal(el("library-filter-rows").children.length, 1);
+  server.active = "guest";
+  await connectBrain("http://brain.test:7575/");
+  await flush();
+  assert.equal(el("modal-library-filter").hidden, true);
+  assert.equal(el("library-filter-rows").children.length, 0);
+  // The same rows are built again rather than taken for drawn.
+  renderOverlays(menu("Private"));
+  assert.equal(el("library-filter-rows").children.length, 1);
+});
+
+test("a title another screen removed from history leaves the engine too; this TV's own removal is told once", async () => {
+  const { start, server, actions, handleWsEvent, executeCommand } = shell(sam);
+  await start();
+  const since = before => actions().slice(before).filter(a => a.action !== "radar").map(a => [a.action, a.media_id]);
+  let before = actions().length;
+  const removed = media_id => handleWsEvent({ type: "history_removed", viewer_id: sam, media_id });
+  removed("movie:7");
+  handleWsEvent({ type: "history_removed", viewer_id: "household", media_id: "movie:8" });
+  assert.deepEqual(since(before), [["external_remove", "movie:7"]]);
+
+  // The Brain broadcasts before it replies.
+  const reply = Promise.withResolvers();
+  server.route = req => req.path === "history/remove" && reply.promise;
+  before = actions().length;
+  const done = executeCommand({ cmd: "remove_history", media_id: "movie:9" });
+  await flush();
+  removed("movie:9");
+  assert.deepEqual(since(before), []);
+  reply.resolve(response({ removal_id: "r", removed_rows: 1 }));
+  await done;
+  await flush();
+  assert.deepEqual(since(before), [["remove", "movie:9"]]);
+  before = actions().length;
+  removed("movie:9");
+  assert.deepEqual(since(before), [["external_remove", "movie:9"]], "a later removal is someone else's");
+});
+
+test("another screen's progress tells the engine only when it moves the title between watch states", async () => {
+  const { start, actions, handleWsEvent } = shell(sam);
+  await start();
+  let second = 0;
+  const report = (media_id, fields) => {
+    const before = actions().length;
+    handleWsEvent({ type: "watch_progress", viewer_id: sam, progress: { media_id, duration_secs: 6000, watched: false,
+      last_played: new Date(Date.UTC(2026, 11, 1, 20, 0, second++)).toISOString(), ...fields } });
+    return actions().slice(before).map(a => [a.action, a.media_id]);
+  };
+  const film = (position_secs, watched = false) =>
+    report("movie:7", { kind: "movie", position_secs, percent: position_secs / 60, watched });
+  assert.deepEqual(film(30), [], "under 1% is no resume point yet");
+  assert.deepEqual(film(90), [["watch_changed", "movie:7"]]);
+  assert.deepEqual(film(100), []);
+  assert.deepEqual(film(5900, true), [["external_watched", "movie:7"]]);
+
+  const episode = (number, percent, watched = false) =>
+    report("series:7", { kind: "series", season: 1, episode: number, position_secs: percent * 60, percent, watched });
+  assert.deepEqual(episode(1, 50), [["watch_changed", "series:7"]]);
+  assert.deepEqual(episode(1, 60), []);
+  assert.deepEqual(episode(1, 99, true), [["watch_changed", "series:7"]]);
+  assert.deepEqual(episode(2, 20), [["watch_changed", "series:7"]]);
 });

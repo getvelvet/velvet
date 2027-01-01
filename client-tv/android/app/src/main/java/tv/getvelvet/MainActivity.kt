@@ -252,6 +252,7 @@ class MainActivity :
     /** Entity Hops from local recall for the query in [searchResults]. */
     private var searchEntities: Pair<String, JSONArray>? = null
     private val mediaIndex = HashMap<String, JSONObject>()
+    private val remoteWatchStates = RemoteWatchStates()
 
     /** Titles from feeds and series screens. A home refresh rebuilds the index, not these. */
     private val browsedItems = object : LinkedHashMap<String, JSONObject>(64, 0.75f, true) {
@@ -375,8 +376,8 @@ class MainActivity :
     private var activeRecoveryHold: RecoveryHoldState? = null
     private val recoveryRetryRunnable = Runnable { runRecoveryTick() }
     private val recoveryCapRunnable = Runnable { onRecoveryAutoResumeExpired() }
-    /** Feed key of the latest in-flight `load_feed` request (used to drop stale History pages on removal). */
-    private var inFlightFeedKey: String? = null
+    /** The latest `load_feed` still in flight (used to drop stale History pages on removal). */
+    private var inFlightFeed: EngineCommand.LoadFeed? = null
     private var inFlightFeedCall: okhttp3.Call? = null
 
     private data class PrepareKey(val mediaId: String, val season: Int?, val episode: Int?) {
@@ -2098,7 +2099,8 @@ class MainActivity :
         searchEntities = null
         pendingInitialArtPlan = null
         sources = null
-        inFlightFeedKey = null
+        inFlightFeed = null
+        remoteWatchStates.clear()
         mediaIndex.clear()
         browsedItems.clear()
         recentSelfRemovals.clear()
@@ -3634,6 +3636,9 @@ class MainActivity :
         val mediaId = progress.str("media_id") ?: return
         // A pending play may already have adopted the in-flight resolve.
         if (!playPending) cancelMatchingPreparedPlay(MediaIds.canonicalTitleKey(mediaId))
+        if (remoteWatchStates.changedBy(mediaId, progress)) {
+            engine?.setHistoryActionJson(EnginePayloads.watchChanged(mediaId))
+        }
         val snapshot = playback.snapshot()
         val session = snapshot.session.takeIf { snapshot.mode == VelvetPlaybackController.Mode.MEDIA }
         val playing = session?.context
@@ -3660,6 +3665,7 @@ class MainActivity :
         val tmdbId = if (MediaIds.isNativeWork(event.mediaId)) null else MediaRef.parse(event.mediaId).tmdbId
         val kind = event.kind ?: if (MediaIds.isNativeWork(event.mediaId)) "anime" else "series"
         responses.invalidate(ResponseCache.titleTag(kind, tmdbId, event.mediaId))
+        remoteWatchStates.forget(event.mediaId)
         if (event.scope == "title" && event.watched != null && (event.kind == "movie" || event.mediaId.startsWith("movie:"))) {
             engine?.setHistoryActionJson(EnginePayloads.externalWatchedChanged(event.mediaId, event.watched))
         } else {
@@ -3934,12 +3940,12 @@ class MainActivity :
         }
 
     private fun invalidateInFlightHistoryFeed() {
-        val staleKey = inFlightFeedKey
-        if (staleKey != null && staleKey.startsWith("history_")) {
-            inFlightFeedKey = null
+        val stale = inFlightFeed
+        if (stale != null && stale.feed.startsWith("history_")) {
+            inFlightFeed = null
             // Discard the pre-removal response and immediately re-fetch fresh page 1 so
             // the engine never stalls waiting out its 12s feed-loading timeout.
-            loadFeed(EngineCommand.LoadFeed(staleKey, page = 1, append = false))
+            loadFeed(stale.copy(page = 1, append = false))
         }
     }
 
@@ -3953,7 +3959,7 @@ class MainActivity :
         // A new feed also orphans the old one's next page. An append never orphans a first page.
         val appendGeneration = ++feedAppendGeneration
         val replaceGeneration = if (command.append) feedGeneration else ++feedGeneration
-        inFlightFeedKey = command.feed
+        inFlightFeed = command
         fun executeFetch() {
             if (replaceGeneration != feedGeneration) return
             if (command.append && appendGeneration != feedAppendGeneration) return
@@ -3972,17 +3978,17 @@ class MainActivity :
             ) { result ->
                 if (replaceGeneration != feedGeneration) return@cachedFetch
                 if (command.append && appendGeneration != feedAppendGeneration) return@cachedFetch
-                if (inFlightFeedKey == command.feed) inFlightFeedKey = null
+                if (inFlightFeed?.feed == command.feed) inFlightFeed = null
                 if (!command.append) inFlightFeedCall = null
                 result.onSuccess { payload ->
                     payload.json.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
-                    engine?.setFeedJson(payload.raw, command.append)
+                    engine?.setFeedJson(payload.raw, command.append, command.gen)
                     if (engine != null) {
                         artwork.clearTransientFailures(payload.artPlan.map { it.key })
                         artwork.prefetchNext(payload.artPlan, newScreen = !command.append)
                     }
                 }.onFailure {
-                    engine?.setFeedJson(EnginePayloads.REQUEST_FAILED, command.append)
+                    engine?.setFeedJson(EnginePayloads.REQUEST_FAILED, command.append, command.gen)
                     showNotice(contentBlockedNotice(it) ?: "Could not load titles: ${it.message}")
                 }
             }
@@ -4002,10 +4008,19 @@ class MainActivity :
         val generation = ++libraryFacetsGeneration
         val owner = brain.viewer
         libraryFacetsCall?.cancel()
-        libraryFacetsCall = brain.fetchLibraryFacets(section) { result ->
-            if (generation != libraryFacetsGeneration || owner !== brain.viewer || isDestroyed) return@fetchLibraryFacets
-            engine?.setLibraryFacetsJson(result.getOrDefault(EnginePayloads.REQUEST_FAILED))
+        fun read() {
+            val saved = brain.savedRevision
+            libraryFacetsCall = brain.fetchLibraryFacets(section) { result ->
+                if (generation != libraryFacetsGeneration || owner !== brain.viewer || isDestroyed) return@fetchLibraryFacets
+                // Tightened since it was asked: the lists may name what this viewer may no longer see.
+                if (saved != brain.savedRevision) {
+                    read()
+                    return@fetchLibraryFacets
+                }
+                engine?.setLibraryFacetsJson(result.getOrDefault(EnginePayloads.REQUEST_FAILED))
+            }
         }
+        read()
     }
 
     private fun loadSeries(command: EngineCommand.LoadSeries) {
@@ -4547,6 +4562,7 @@ class MainActivity :
     }
 
     private fun handleExternalHistoryRemoved(mediaId: String) {
+        remoteWatchStates.forget(mediaId)
         val searchItems = searchResults?.second?.objects().orEmpty()
         val resolved = LocalHistoryCleaner.resolveTarget(mediaId, mediaIndex, browsedItems, searchItems)
         val now = SystemClock.elapsedRealtime()
@@ -7972,7 +7988,10 @@ class MainActivity :
             morePartsFollow = session.parts?.next != null)
             ?: return afterReport()
         if (!guest) rememberPart(session, context, report, partEnded)
-        if (!guest) echoProgressLocally(context, report, localWrite = true)
+        if (!guest) {
+            remoteWatchStates.forget(context.effectiveWireMediaId)
+            echoProgressLocally(context, report, localWrite = true)
+        }
         if (playbackStopped) report.put("playback_stopped", true)
         session.viewer?.profileId?.let { report.put("viewer_id", it) }
         session.lease?.let { report.put("lease_id", it.id) }

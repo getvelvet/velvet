@@ -72,7 +72,10 @@ class ShellSeamTest {
             streams += JSONObject(json)
         }
 
-        override fun setFeedJson(json: String, append: Boolean) {
+        val feedGens = CopyOnWriteArrayList<Int>()
+
+        override fun setFeedJson(json: String, append: Boolean, gen: Int) {
+            feedGens += gen
             feeds += json to append
         }
 
@@ -4565,6 +4568,95 @@ class ShellSeamTest {
         gate.countDown()
         await("page after progress") { engine.feeds.isNotEmpty() }
         assertTrue(sawSaved.get())
+    }
+
+    @Test
+    fun everyFeedAnswerCarriesTheGenerationOfItsRequestPageAndFailureAlike() {
+        engine.feeds.clear()
+        engine.feedGens.clear()
+        feedReply = { json("""{"feed":"library:all","title":"L","section":"library","page":1,"has_more":true,"items":[]}""") }
+        command("""{"cmd":"load_feed","feed":"library:all","page":1,"append":false,"gen":7}""")
+        await("first page") { engine.feeds.size == 1 }
+        command("""{"cmd":"load_feed","feed":"library:all","page":2,"append":true,"gen":7}""")
+        await("next page") { engine.feeds.size == 2 }
+        feedReply = { MockResponse().setResponseCode(500) }
+        command("""{"cmd":"load_feed","feed":"library:all","page":1,"append":false,"gen":8,"genre":"Noir"}""")
+        await("failure") { engine.feeds.size == 3 }
+        assertEquals(EnginePayloads.REQUEST_FAILED to false, engine.feeds.last())
+        assertEquals(listOf(7, 7, 8), engine.feedGens.toList())
+    }
+
+    @Test
+    fun libraryFacetsAskedForBeforeAPolicyChangeAreReadAgain() {
+        withProfiles("profile:a")
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        val asked = AtomicInteger()
+        facetsReply = {
+            if (asked.incrementAndGet() == 1) {
+                arrived.countDown()
+                gate.await(5, TimeUnit.SECONDS)
+                json("""{"section":"all","tags":["Blocked"]}""")
+            } else {
+                json("""{"section":"all","tags":["Allowed"]}""")
+            }
+        }
+        engine.libraryFacets.clear()
+        command("""{"cmd":"fetch_library_facets","section":"all"}""")
+        assertTrue("asked", arrived.await(5, TimeUnit.SECONDS))
+        val brain = MainActivity::class.java.getDeclaredField("brain").run {
+            isAccessible = true
+            get(activity) as VelvetBrainClient
+        }
+        val before = brain.savedRevision
+        remoteWire("""{"type":"saved_changed","viewer_id":"profile:a","media_id":"movie:1","saved":true}""")
+        await("revision moved") { brain.savedRevision != before }
+        gate.countDown()
+        await("read again") { engine.libraryFacets.isNotEmpty() }
+        settle()
+        assertEquals(listOf("""{"section":"all","tags":["Allowed"]}"""), engine.libraryFacets.toList())
+        assertEquals(2, asked.get())
+    }
+
+    @Test
+    fun anotherScreensProgressTellsTheEngineOnlyWhenTheTitleChangesWatchState() {
+        engine.historyActions.clear()
+        fun report(media: String, percent: Double, watched: Boolean = false, unit: String = "") = remoteWire(
+            """{"type":"watch_progress","progress":{"media_id":"$media","position_secs":${percent * 60},""" +
+                """"duration_secs":6000.0,"percent":$percent,"watched":$watched$unit}}""",
+        )
+        report("movie:9", 20.0)
+        report("movie:9", 21.0)
+        report("movie:9", 99.0, watched = true)
+        report("series:7", 30.0, unit = ""","season":1,"episode":1""")
+        report("series:7", 40.0, unit = ""","season":1,"episode":1""")
+        report("series:7", 5.0, unit = ""","season":1,"episode":2""")
+        settle()
+        assertEquals(
+            listOf("movie:9", "movie:9", "series:7", "series:7"),
+            engine.historyActions.filter { it.getString("action") == "watch_changed" }.map { it.getString("media_id") },
+        )
+
+        // Removed from history, the same place is news again.
+        remoteWire("""{"type":"history_removed","media_id":"series:7"}""")
+        engine.historyActions.clear()
+        report("series:7", 6.0, unit = ""","season":1,"episode":2""")
+        settle()
+        assertEquals(listOf("watch_changed"), engine.historyActions.map { it.getString("action") })
+    }
+
+    @Test
+    fun aResumePointStartsWhereTheBrainsDoes() {
+        val states = RemoteWatchStates()
+        fun changed(fields: String) = states.changedBy("movie:1", JSONObject("{$fields}"))
+        assertTrue(changed(""""position_secs":1,"duration_secs":6000,"percent":0.1"""))
+        assertFalse(changed(""""position_secs":59,"duration_secs":6000,"percent":1.0"""))
+        assertTrue(changed(""""position_secs":66,"duration_secs":6000,"percent":1.1"""))
+        // An older lease has a position and no runtime.
+        assertFalse(changed(""""position_secs":5,"percent":0"""))
+        assertTrue(changed(""""watched":true,"percent":100"""))
+        states.forget("movie:1")
+        assertTrue(changed(""""watched":true,"percent":100"""))
     }
 
     @Test

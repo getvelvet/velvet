@@ -43,10 +43,10 @@ pub export fn velvet_feed(kind_code: u32, len: u32, arg: u32) i32 {
     return c.feed(kind, len, arg);
 }
 
-pub export fn velvet_feed_failed(kind_code: u32) void {
+pub export fn velvet_feed_failed(kind_code: u32, arg: u32) void {
     const c = global_core orelse return;
     const kind = abi.FeedKind.fromCode(kind_code) orelse return;
-    c.feedFailed(kind);
+    c.feedFailed(kind, arg);
 }
 
 pub export fn velvet_playback_clock(flags: u32, pos: f32, dur: f32) void {

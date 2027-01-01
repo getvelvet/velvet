@@ -268,6 +268,8 @@
     this._progressRevision = 0;
     this._wsOpenRevision = 0;
     this._pendingProgress = Object.create(null);
+    this._progressWrites = [];
+    this._historyRemovals = Object.create(null);
     this._liveProgress = Object.create(null);
     this._nativeParts = Object.create(null);
     this.ws = null;
@@ -637,6 +639,8 @@
     };
     this._mediaIndex = Object.create(null);
     this._pendingProgress = Object.create(null);
+    this._progressWrites = [];
+    this._historyRemovals = Object.create(null);
     this._liveProgress = Object.create(null);
     this._nativeParts = Object.create(null);
     this._progressRevision = 0;
@@ -949,15 +953,29 @@
     return edits[key];
   };
 
+  // Where the last known report leaves its episode or film, as Library's watch filters see it.
+  // A resume point starts where the Brain's does (`has_resume_point`), not at the first second.
+  BrainClient.prototype.watchStateOf = function (progress) {
+    if (!progress || !progress.media_id) return "";
+    var receipt = progressReceipt(this._liveProgress[this._progressTitle(progress.media_id)], progress.season, progress.episode);
+    if (!receipt) return "";
+    var row = receipt.row;
+    if (row.watched) return "watched";
+    return row.percent > 1 || (row.duration_secs == null && !row.percent && row.position_secs > 0) ? "started" : "";
+  };
+
+  // Returns whether another screen removed it: this TV's own removals are answered over HTTP.
   BrainClient.prototype.historyRemoved = function (mediaId) {
-    var edit = progressEdit(this._liveProgress[this._progressTitle(mediaId)]);
+    var title = this._progressTitle(mediaId);
+    var edit = progressEdit(this._liveProgress[title]);
     // A removal acknowledged over HTTP can still be queued on the same
     // socket when Undo starts. Its echo is the same edit, exactly once.
     if (edit && edit.echoGeneration === this._wsGen && edit.awaitingProgress) {
       delete edit.echoGeneration;
-      return;
+      return false;
     }
     this.clearProgress(mediaId);
+    return !this._historyRemovals[title];
   };
 
   BrainClient.prototype._indexMediaFromRaw = function (rawJson, read) {
@@ -1599,9 +1617,9 @@
       { cache: "no-store", timeoutMs: 10000 });
   };
 
-  // Settles once the newest progress report has been answered or has failed.
+  // Settles once every progress report this viewer has on its way is answered or has failed.
   BrainClient.prototype.progressSettled = function () {
-    return this._progressWrite || Promise.resolve();
+    return Promise.all(this._progressWrites);
   };
 
   BrainClient.prototype.getDiscoveryRaw = function () {
@@ -1834,7 +1852,13 @@
     var self = this;
     var revision = this._progressRevision;
     var generation = this._wsGen;
-    return this.postJson("/api/v1/history/remove", { media_id: mediaId }).then(this.forViewer(function (result) {
+    var removals = this._historyRemovals;
+    var title = this._progressTitle(mediaId);
+    removals[title] = (removals[title] || 0) + 1;
+    var settled = function () { removals[title] -= 1; };
+    var request = this.postJson("/api/v1/history/remove", { media_id: mediaId });
+    request.then(settled, settled);
+    return request.then(this.forViewer(function (result) {
       var edit = progressEdit(self._liveProgress[self._progressTitle(mediaId)]);
       if (!edit || edit.revision <= revision) {
         var cleared = self.clearProgress(mediaId);
@@ -1992,7 +2016,7 @@
     var previous = progressReceipt(self._liveProgress[key], body.season, body.episode);
     var revision = self._progressRevision;
     if (viewer === self.viewer && viewer.id !== "guest") self._pendingProgress[key] = body;
-    return this._progressWrite = this.requestJson("/api/v1/progress", {
+    var write = this.requestJson("/api/v1/progress", {
       viewer: viewer,
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2015,6 +2039,14 @@
       }
       return ack;
     });
+    // A film the previous viewer left still reports as them. Nobody here waits for that.
+    if (viewer === this.viewer) {
+      var writes = this._progressWrites;
+      var settled = function () { writes.splice(writes.indexOf(write), 1); };
+      writes.push(write);
+      write.then(settled, settled);
+    }
+    return write;
   };
 
   // `playbackId` now plays this unit. What an older play of it has queued, or fails to send from

@@ -1076,6 +1076,12 @@ pub const AppState = struct {
     /// Key of the feed request in flight (a reply for it clears `feed_loading` even if the tab moved on).
     pending_feed_key_buf: [96]u8 = undefined,
     pending_feed_key_len: usize = 0,
+    /// The feed request in flight asks for a first page, not the next one.
+    pending_feed_replaces: bool = false,
+    /// Counts first-page requests. `load_feed` carries it and its answer hands it back: a Library
+    /// feed keeps its key whatever it is filtered by, so the key alone cannot tell two answers apart.
+    /// 31 bits, which fit a Kotlin Int and leave the append bit of the Wasm `feed` argument free.
+    feed_gen: u31 = 0,
     feed_failed: bool = false,
     discovery: ?types.DiscoveryCatalog = null,
     genre_idx: usize = 0,
@@ -2149,11 +2155,41 @@ pub const AppState = struct {
 
     /// Shell reported (or timed out) a failed feed request: release paging so the next move can retry.
     pub fn onFeedFailed(self: *AppState) void {
+        const replacing = self.feed_loading and self.pending_feed_replaces;
         self.feed_loading = false;
         self.feed_loading_secs = 0.0;
         self.pending_feed_key_len = 0;
         self.feed_failed = true;
+        if (replacing) self.dropUnfilteredWall();
         self.syncBackdrop(false);
+    }
+
+    /// The page that was to replace a filtered Library wall never came. What stands there may not
+    /// match the filters on the pill, so it goes and the failure shows.
+    fn dropUnfilteredWall(self: *AppState) void {
+        const feed = self.feed orelse return;
+        if (!self.library_filter.active() or !std.mem.startsWith(u8, feed.id, "library:")) return;
+        self.clearFeed();
+        self.feed_has_more = false;
+        if (self.section != .library) return;
+        if (self.screen_mode != .browse) {
+            self.browse_feed_stale = true;
+            return;
+        }
+        self.clampSelection();
+        self.ensureValidBrowseFocus();
+        self.syncFocusTargets(false);
+        self.snapGridScroll();
+    }
+
+    /// A shell's answer to the `load_feed` that carried `gen`. An answer can be queued before the
+    /// shell has seen the request that replaced it, so only the engine can tell that it is late.
+    pub fn answerFeed(self: *AppState, json_bytes: []const u8, append: bool, gen: u32) !void {
+        if (gen == self.feed_gen) try self.setFeedJson(json_bytes, append);
+    }
+
+    pub fn failFeed(self: *AppState, gen: u32) void {
+        if (gen == self.feed_gen) self.onFeedFailed();
     }
 
     fn clearFeed(self: *AppState) void {
@@ -2164,6 +2200,7 @@ pub const AppState = struct {
     }
 
     /// `velvet_proto::FeedPageResponse` — replaces (append=false) or extends (append=true) the active feed.
+    /// Shells go through `answerFeed`.
     pub fn setFeedJson(self: *AppState, json_bytes: []const u8, append: bool) !void {
         var page = json_parse.parseFeedPage(self.allocator, json_bytes) catch |err| {
             // Empty / error body: never leave paging deadlocked behind `feed_loading`.
@@ -2403,6 +2440,8 @@ pub const AppState = struct {
                 }
                 // What the viewer may see can have changed, and with it what there is to filter by.
                 self.requestLibraryFacets();
+            } else if (self.libraryScope() == null) {
+                self.onLibraryFacetsFailed();
             }
         }
         if (was_library_enabled != self.library_enabled and self.drawer.open) {
@@ -3052,6 +3091,7 @@ pub const AppState = struct {
         if (self.home) |*h| h.deinit(self.allocator);
         self.home = null;
         self.clearFeed();
+        self.feed_gen +%= 1; // the previous viewer's answers are nobody's now
         self.feed_loading = false;
         self.feed_page = 0;
         self.feed_loading_secs = 0;
@@ -4869,17 +4909,17 @@ pub const AppState = struct {
         };
     }
 
+    /// Continue Watching has no feed and nothing to filter by, so there this only ends the wait for facets.
     fn loadLibraryTab(self: *AppState) void {
-        if (self.libraryScope() == null) return;
         self.requestFeed(1, false);
         self.requestLibraryFacets();
     }
 
     fn requestLibraryFacets(self: *AppState) void {
-        const scope = self.libraryScope() orelse return;
+        const scope = self.libraryScope() orelse return self.onLibraryFacetsFailed();
         const f = &self.library_filter;
         // Another tab's lists say nothing about this one.
-        if (f.facets.scope != scope) f.facets.deinit(self.allocator);
+        if (f.facets.scope != scope) f.dropFacets(self.allocator);
         f.pending = scope;
         f.pending_secs = 0;
         var buf: [64]u8 = undefined;
@@ -4922,7 +4962,6 @@ pub const AppState = struct {
     fn reloadWatchFilteredLibrary(self: *AppState) void {
         if (self.library_filter.watch == .all or self.libraryScope() == null) return;
         if (self.screen_mode == .browse and !self.playback.active) {
-            self.browse_feed_stale = false;
             self.requestFeed(1, false);
         } else {
             self.browse_feed_stale = true;
@@ -4936,6 +4975,12 @@ pub const AppState = struct {
     }
 
     fn resetLibraryFilters(self: *AppState) void {
+        if (self.library_filter.active()) {
+            // The wall goes with its filters: kept, it would be back under a pill that says nothing is filtered.
+            self.clearFeed();
+            self.feed_has_more = false;
+            self.browse_feed_stale = true;
+        }
         self.library_filter.reset(self.allocator);
         self.blurLibraryControls();
         if (self.focus_zone == .library_filter) self.focus_zone = .top_tabs;
@@ -4947,6 +4992,11 @@ pub const AppState = struct {
 
     pub fn blurLibraryControls(self: *AppState) void {
         self.library_sort_focused = false;
+        self.library_filter_focused = false;
+    }
+
+    fn focusLibrarySortPill(self: *AppState) void {
+        self.library_sort_focused = true;
         self.library_filter_focused = false;
     }
 
@@ -6324,24 +6374,11 @@ pub const AppState = struct {
         const count = self.topTabCount();
         if (self.hasLibrarySortControl() and self.libraryControlFocused()) {
             switch (action) {
-                .left => {
-                    // Filter, Sort, then back onto the active tab.
-                    self.library_sort_focused = self.library_filter_focused;
-                    self.library_filter_focused = false;
-                },
+                // Filter, Sort, then back onto the active tab.
+                .left => if (self.library_filter_focused) self.focusLibrarySortPill() else self.blurLibraryControls(),
                 .right => if (self.library_sort_focused) self.focusLibraryFilterPill(),
                 .select => if (self.library_filter_focused) self.openLibraryFilters() else self.toggleLibrarySort(),
-                .down => {
-                    self.blurLibraryControls();
-                    if (self.gridCount() > 0) {
-                        self.focus_zone = .content_grid;
-                        self.clampSelection();
-                    } else {
-                        self.maybeLoadMore();
-                        self.retryFeedIfMissing();
-                    }
-                    self.syncFocusTargets(false);
-                },
+                .down => self.blurLibraryControls(),
                 .back, .long_select => {
                     self.blurLibraryControls();
                     self.openDrawer();
@@ -6358,9 +6395,11 @@ pub const AppState = struct {
                 if (cur + 1 < count) {
                     self.setTopTabIndex(cur + 1);
                 } else if (self.hasLibrarySortControl()) {
-                    self.library_sort_focused = true;
+                    self.focusLibrarySortPill();
                 }
             },
+            // Left and Right open the next tab on the way, so this is how a tab keeps its place.
+            .up => if (self.hasLibrarySortControl()) self.focusLibrarySortPill(),
             .down, .select => {
                 if (action == .select and self.libraryFilteredEmpty()) return self.clearLibraryFilters();
                 if (self.tabHasCategoryStrip(self.tab)) {
@@ -6578,13 +6617,17 @@ pub const AppState = struct {
         const w = &fbs;
         w.writeAll("{\"cmd\":\"load_feed\",\"feed\":") catch return;
         std.json.Stringify.encodeJsonString(key, .{}, w) catch return;
-        w.print(",\"page\":{d},\"append\":{s}", .{ page, if (append) "true" else "false" }) catch return;
+        const gen = if (append) self.feed_gen else self.feed_gen +% 1;
+        w.print(",\"page\":{d},\"append\":{s},\"gen\":{d}", .{ page, if (append) "true" else "false", gen }) catch return;
         if (self.libraryScope() != null) self.library_filter.writeParams(w) catch return;
         w.writeAll("}") catch return;
         self.pushCommand(fbs.buffered());
+        self.feed_gen = gen;
         self.feed_loading = true;
         self.feed_loading_secs = 0.0;
         self.feed_failed = false;
+        self.pending_feed_replaces = !append;
+        if (!append) self.browse_feed_stale = false; // this is the reload it asks for
         const n = @min(key.len, self.pending_feed_key_buf.len);
         @memcpy(self.pending_feed_key_buf[0..n], key[0..n]);
         self.pending_feed_key_len = n;

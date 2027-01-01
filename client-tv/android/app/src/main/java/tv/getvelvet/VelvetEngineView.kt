@@ -115,7 +115,8 @@ interface EngineLink {
 
     fun setStreamsJson(json: String)
 
-    fun setFeedJson(json: String, append: Boolean)
+    /** Answers the `load_feed` that carried [gen]. */
+    fun setFeedJson(json: String, append: Boolean, gen: Int)
 
     fun setDiscoveryJson(json: String)
 
@@ -509,8 +510,8 @@ class VelvetEngineView(
     }
 
     /** Queued, not sticky: every page matters and must arrive in order. */
-    override fun setFeedJson(json: String, append: Boolean) {
-        ops.add { VelvetNativeBridge.nativeSetFeedJson(json, append) }
+    override fun setFeedJson(json: String, append: Boolean, gen: Int) {
+        ops.add { VelvetNativeBridge.nativeSetFeedJson(json, append, gen) }
         scheduleRender()
     }
 

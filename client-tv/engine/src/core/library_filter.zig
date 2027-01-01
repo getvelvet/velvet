@@ -277,16 +277,30 @@ pub const LibraryFilter = struct {
                 dropped = true;
             }
         }
-        // The lists moved under the cursors: each goes back to what its row has picked.
-        self.parkCursors();
-        if (self.optionCount(self.row) == 0) self.row = .status;
+        self.resettle();
         return dropped;
+    }
+
+    /// Lets go of the lists of a tab the viewer has left.
+    pub fn dropFacets(self: *LibraryFilter, a: Allocator) void {
+        self.facets.deinit(a);
+        self.resettle();
     }
 
     // ---- Menu
 
     fn parkCursors(self: *LibraryFilter) void {
         for (ROWS) |row| self.cols.set(row, self.selected(row));
+    }
+
+    /// The lists moved under the cursors: each goes back to what its row has picked.
+    fn resettle(self: *LibraryFilter) void {
+        self.parkCursors();
+        self.leaveEmptyRow();
+    }
+
+    fn leaveEmptyRow(self: *LibraryFilter) void {
+        if (self.optionCount(self.row) == 0) self.row = .status;
     }
 
     pub fn openMenu(self: *LibraryFilter) void {
@@ -374,6 +388,8 @@ pub const LibraryFilter = struct {
         } else {
             self.clear();
         }
+        // A pick its list did not have was all that kept the row there.
+        self.leaveEmptyRow();
         return true;
     }
 

@@ -111,7 +111,6 @@ data class TrailerRect(val x: Float, val y: Float, val w: Float, val h: Float) {
     }
 }
 
-/** Commands the Zig UI returns from `nativePollCommand()`. */
 /** What a `library:*` feed is narrowed by, as the Brain's query parameters. Null asks for nothing. */
 data class LibraryFilter(
     val watch: String? = null,
@@ -135,6 +134,7 @@ data class LibraryFilter(
     }
 }
 
+/** Commands the Zig UI returns from `nativePollCommand()`. */
 sealed interface EngineCommand {
     data class PlayMedia(
         val mediaId: String,
@@ -204,6 +204,8 @@ sealed interface EngineCommand {
         val page: Int,
         val append: Boolean,
         val filter: LibraryFilter = LibraryFilter.NONE,
+        /** Goes back with the answer, so the engine can tell it from an older request's. */
+        val gen: Int = 0,
     ) : EngineCommand
 
     data class FetchLibraryFacets(val section: String) : EngineCommand
@@ -584,6 +586,7 @@ sealed interface EngineCommand {
                         (o.intOrNull("page") ?: 1).coerceAtLeast(1),
                         o.optBoolean("append", false),
                         LibraryFilter.parse(it, o),
+                        o.intOrNull("gen") ?: 0,
                     )
                 }
                 "fetch_library_facets" -> o.str("section")?.let(::FetchLibraryFacets)
@@ -3832,6 +3835,38 @@ class YieldedPlayhead {
         unit = null to null
         lastPlayed = Instant.EPOCH
     }
+}
+
+/**
+ * Where other screens last left each episode and film, as the Library's watch filters see it.
+ * A playing screen reports every few seconds, and only a few of those reports move a title
+ * between Unwatched, In Progress and watched.
+ */
+internal class RemoteWatchStates {
+    private enum class State { NOT_STARTED, STARTED, WATCHED }
+
+    private val titles = HashMap<String, HashMap<Pair<Int?, Int?>, State>>()
+
+    /** True when [progress] moves its unit to another state, or is the first heard of it. */
+    fun changedBy(mediaId: String, progress: JSONObject): Boolean {
+        val percent = progress.doubleOrNull("percent") ?: 0.0
+        val state = when {
+            progress.optBoolean("watched") -> State.WATCHED
+            // The Brain's own rule for a resume point, `has_resume_point`.
+            percent > 1.0 || (progress.doubleOrNull("duration_secs") == null && percent == 0.0 &&
+                (progress.doubleOrNull("position_secs") ?: 0.0) > 0.0) -> State.STARTED
+            else -> State.NOT_STARTED
+        }
+        val units = titles.getOrPut(MediaIds.canonicalTitleKey(mediaId)) { HashMap() }
+        return units.put(progress.intOrNull("season") to progress.intOrNull("episode"), state) != state
+    }
+
+    /** Something other than a report from another screen changed [mediaId]. */
+    fun forget(mediaId: String) {
+        titles.remove(MediaIds.canonicalTitleKey(mediaId))
+    }
+
+    fun clear() = titles.clear()
 }
 
 internal object ServiceNotices {

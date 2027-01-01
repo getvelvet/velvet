@@ -202,7 +202,7 @@ test "D-pad spatial focus, trailer dwell, source picker, and command queue" {
     try std.testing.expectEqual(types.FilterTab.trending, app.tab);
     const feed_cmd = app.popCommand() orelse return error.ExpectedLoadFeed;
     defer alloc.free(feed_cmd);
-    try std.testing.expectEqualStrings("{\"cmd\":\"load_feed\",\"feed\":\"trending_movies\",\"page\":1,\"append\":false}", feed_cmd);
+    try std.testing.expectEqualStrings("{\"cmd\":\"load_feed\",\"feed\":\"trending_movies\",\"page\":1,\"append\":false,\"gen\":1}", feed_cmd);
     app.onDpad(.down);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expect(!app.isLandscapeMode());
@@ -448,7 +448,7 @@ test "paged feeds replace on tab switch and infinite scroll appends within 2 row
     app.onDpad(.down); // grid row 0 (3 rows total -> row 0 is already within 2 rows of the bottom)
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
     app.onDpad(.down); // row 1 -> triggers next page
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":2,\"append\":true}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":2,\"append\":true,");
     try std.testing.expect(app.feed_loading);
     app.onDpad(.down); // already loading -> no duplicate request
     try std.testing.expectEqual(@as(?[:0]u8, null), app.popCommand());
@@ -490,13 +490,13 @@ test "Hide watched drops Brain-stamped watched titles from browse feeds and keep
 
     // Turning it on refetches the open feed; the thin filtered page pages on by itself.
     try app.setSettingsJson("{\"hide_watched\":true}");
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":1,\"append\":false,");
     try app.setFeedJson(mixed, false);
     try std.testing.expectEqual(@as(usize, 2), app.gridCount());
     try std.testing.expectEqualStrings("movie:2", app.gridItem(0).?.id);
     try std.testing.expectEqualStrings("movie:4", app.gridItem(1).?.id);
     try std.testing.expect(!app.feed_ids.contains("movie:1"));
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":2,\"append\":true}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":2,\"append\":true,");
 
     const page2 = try feedJson(alloc, "popular_movies", 2, true, 10, 18, "movie");
     defer alloc.free(page2);
@@ -530,7 +530,7 @@ test "Hide watched drops Brain-stamped watched titles from browse feeds and keep
     app.onDpad(.right); // trending
     drainCmds(&app);
     app.onDpad(.right); // popular
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"popular_movies\",\"page\":1,\"append\":false,");
 }
 
 test "Genres and Lists use discovery categories with built-in defaults" {
@@ -560,7 +560,7 @@ test "Genres and Lists use discovery categories with built-in defaults" {
     app.onDpad(.down); // category strip
     try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
     app.onDpad(.right);
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"genre:movie:878\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"genre:movie:878\",\"page\":1,\"append\":false,");
 
     app.onDpad(.up);
     app.onDpad(.right); // lists
@@ -4765,7 +4765,7 @@ test "History tab never flashes warm Trending rails, always refreshes on re-entr
     drainCmds(&app);
     app.onDpad(.right); // history
     try std.testing.expectEqual(types.FilterTab.history, app.tab);
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false,");
 
     // CRITICAL: while history_movies is loading, activeRail() MUST be null (never warm Trending/Popular from home!)
     try std.testing.expect(app.activeRail() == null);
@@ -4785,7 +4785,7 @@ test "History tab never flashes warm Trending rails, always refreshes on re-entr
     app.onDpad(.left); // lists
     drainCmds(&app);
     app.onDpad(.right); // history
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false,");
     try app.setFeedJson(hist_movies, false);
     drainCmds(&app);
 
@@ -4793,7 +4793,7 @@ test "History tab never flashes warm Trending rails, always refreshes on re-entr
     app.setPlaybackState(true, false, 100.0, 6000.0, "Arrival", "4K");
     drainCmds(&app);
     app.setPlaybackState(false, false, 0.0, 0.0, "", "");
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false,");
 
     // Switching section to TV Shows while on History requests history_tv and never falls back to home TV rails
     drainCmds(&app);
@@ -4801,7 +4801,7 @@ test "History tab never flashes warm Trending rails, always refreshes on re-entr
     app.onDpad(.down); // TV Shows
     drainCmds(&app);
     app.onDpad(.select);
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_tv\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_tv\",\"page\":1,\"append\":false,");
     try std.testing.expect(app.activeRail() == null);
 
     // Switching section to Anime while on History requests history_anime
@@ -4809,7 +4809,7 @@ test "History tab never flashes warm Trending rails, always refreshes on re-entr
     app.onDpad(.down); // Anime
     drainCmds(&app);
     app.onDpad(.select);
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_anime\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_anime\",\"page\":1,\"append\":false,");
     try std.testing.expect(app.activeRail() == null);
 }
 
@@ -5218,7 +5218,7 @@ test "cross-PR: Detail Undo defers History refresh until close and local removal
 
     app.onDpad(.back);
     try expectCmd(&app, "{\"cmd\":\"cancel_prepare_play\"}");
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false,");
 }
 
 test "cross-PR: external_remove closes Resume Cue atomically only when media_id matches" {
@@ -6203,7 +6203,7 @@ test "late discovery swaps an open Popular tab to its Studios shelf and back wit
 
     try app.setDiscoveryJson(STUDIOS_NETWORKS_DISCOVERY);
     try std.testing.expectEqualStrings("Studios", app.tabLabel(app.tab));
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"studio:movie:41077\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"studio:movie:41077\",\"page\":1,\"append\":false,");
 
     // A Brain without TMDb (e.g. after switching brains) restores Popular and its feed.
     try app.setDiscoveryJson(NO_TMDB_DISCOVERY);
@@ -6331,7 +6331,7 @@ test "Back climbs one tier at a time on Movies Studios (A24) and Series Networks
     try std.testing.expectEqual(@as(usize, 0), app.popular_strip_idx);
     try std.testing.expectEqual(types.FilterTab.popular, app.tab);
     try std.testing.expectEqualStrings("Networks", app.tabLabel(app.tab));
-    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"network:tv:49|3186\",\"page\":1,\"append\":false}");
+    try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"network:tv:49|3186\",\"page\":1,\"append\":false,");
     drainCmds(&app);
     if (app.focus_zone != .top_tabs) app.onDpad(.up);
     try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);

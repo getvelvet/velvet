@@ -97,13 +97,15 @@ pub const WasmCore = struct {
         return self.input_buf.items.ptr;
     }
 
+    /// `arg` is for `.feed` alone: bit 0 says the page is an append, the rest is the `gen` of the
+    /// `load_feed` it answers.
     pub fn feed(self: *WasmCore, kind: FeedKind, len: usize, arg: u32) i32 {
         if (len > self.input_buf.items.len) return -1;
         const payload = self.input_buf.items[0..len];
         const viewer_epoch = self.state.viewer_epoch;
         const res: anyerror!void = switch (kind) {
             .home => self.state.setHomeJson(payload),
-            .feed => self.state.setFeedJson(payload, arg != 0),
+            .feed => self.state.answerFeed(payload, arg & 1 != 0, arg >> 1),
             .discovery => self.state.setDiscoveryJson(payload),
             .library_facets => self.state.setLibraryFacetsJson(payload),
             .series => self.state.setSeriesJson(payload),
@@ -157,7 +159,11 @@ pub const WasmCore = struct {
                 break :blk {};
             },
         };
-        res catch return -2;
+        res catch {
+            // A body that does not parse still ends the wait for it, and the screen has to show that.
+            self.dirty_mask = ALL_REGIONS;
+            return -2;
+        };
         if (viewer_epoch != self.state.viewer_epoch) {
             // Playback metadata is carried separately from the clock. A clock
             // update from the new room must never reapply the old title.
@@ -169,9 +175,10 @@ pub const WasmCore = struct {
         return 0;
     }
 
-    pub fn feedFailed(self: *WasmCore, kind: FeedKind) void {
+    /// `arg` as in `feed`.
+    pub fn feedFailed(self: *WasmCore, kind: FeedKind, arg: u32) void {
         switch (kind) {
-            .feed => self.state.onFeedFailed(),
+            .feed => self.state.failFeed(arg >> 1),
             .series => self.state.onSeriesFailed(),
             .library_facets => self.state.onLibraryFacetsFailed(),
             else => {},

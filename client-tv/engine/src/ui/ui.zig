@@ -990,14 +990,15 @@ pub const VelvetUi = struct {
                         .top_tabs => {
                             if (app.hasLibrarySortControl() and app.library_sort_focused) {
                                 const flip = if (app.library_sort == .recent) "Sort A–Z" else "Sort Recent";
-                                self.buildHintsEx("Back", "Menu", flip, "Left  Tabs · Right  Filter", 10);
+                                self.buildHintsEx("Back", "Menu", flip, "Right  Filter · Down  Tabs", 10);
                             } else if (app.hasLibrarySortControl() and app.library_filter_focused) {
-                                self.buildHintsEx("Back", "Menu", "Filter", "Left  Sort · Down  Browse", 10);
+                                self.buildHintsEx("Back", "Menu", "Filter", "Left  Sort · Down  Tabs", 10);
                             } else if (app.libraryFilteredEmpty()) {
-                                self.buildHintsEx("Back", "Menu", "Clear filters", "Left / Right  Switch tab", 10);
+                                self.buildHintsEx("Back", "Menu", "Clear filters", "Left / Right  Switch tab · Up  Sort & Filter", 10);
                             } else {
                                 const can_enter = app.tabHasCategoryStrip(app.tab) or focused != null;
-                                self.buildHintsEx("Back", "Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
+                                const move = if (app.hasLibrarySortControl()) "Left / Right  Switch tab · Up  Sort & Filter" else "Left / Right  Switch tab";
+                                self.buildHintsEx("Back", "Menu", if (can_enter) "Browse" else "", move, 10);
                             }
                         },
                         .category_strip => {

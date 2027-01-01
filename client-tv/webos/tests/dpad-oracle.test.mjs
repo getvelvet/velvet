@@ -86,6 +86,7 @@ for (const journey of recordings.journeys) {
     const fixture = recordings.fixtures[journey.fixture];
     const trace = [];
     let remembered;
+    let gen = 0; // of the newest `load_feed`, which its answer hands back
     const clock = new Date(journey.clock * 1000);
     for (const [index, step] of journey.steps.entries()) {
       let actual;
@@ -95,7 +96,7 @@ for (const journey of recordings.journeys) {
         if (response) {
           trace.push("feed(" + response + ")");
           const feed = recordings.feeds[fixture[response]];
-          assert.equal(host.feed(ABI.FeedKind[feed.kind], JSON.stringify(feed.payload), 0), 0);
+          assert.equal(host.feed(ABI.FeedKind[feed.kind], JSON.stringify(feed.payload), feed.kind === "feed" ? gen * 2 : 0), 0);
         } else if (step.playback) {
           trace.push("playback");
           host.setPlaybackClock(true, false, step.playback.position, step.playback.duration);
@@ -113,7 +114,9 @@ for (const journey of recordings.journeys) {
         actual = [section, screen, zone, id ?? "-"].join("/");
         owner = modalOwner(snapshot);
         assert.equal(actual, step.expect, "webOS focus vs shared Clay checkpoint");
-        assert.deepEqual(host.drainCommands(), step.commands ?? [], "ordered command payloads");
+        const commands = host.drainCommands();
+        gen = commands.filter(c => c.cmd === "load_feed").at(-1)?.gen ?? gen;
+        assert.deepEqual(commands, step.commands ?? [], "ordered command payloads");
         if (step.covered) assert.equal(owner, "picker", step.covered + " must be behind the picker");
         if (step.geometry === "remember") remembered = actual;
         if (step.geometry === "restore") {

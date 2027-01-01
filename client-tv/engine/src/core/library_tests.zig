@@ -665,6 +665,8 @@ test "Filter pill sits after Sort, opens a D-pad menu, and every pick refetches 
     try t.expect(!app.libraryFiltersOpen() and app.library_filter_focused);
     try t.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
     app.onDpad(.down);
+    try t.expect(!app.libraryControlFocused() and app.focus_zone == .top_tabs);
+    app.onDpad(.down);
     try t.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     app.onDpad(.down);
     try expectLastFeed(&app, &.{ "\"page\":2", "\"append\":true", "\"watch\":\"unwatched\"", "\"genre\":\"Noir\"", "\"source\":\"adapter:jf\"" }, &.{});
@@ -928,6 +930,7 @@ test "a Library filtered by watch state reloads when something was watched, at o
 
     // Under Details it waits for the way back.
     try app.setFeedJson(LIBRARY_ALL_FEED_JSON, false);
+    app.onDpad(.down); // the pill, the tab, the wall
     app.onDpad(.down);
     app.onDpad(.long_select);
     try t.expectEqual(types.ScreenMode.detail, app.screen_mode);
@@ -977,4 +980,249 @@ test "facet values are escaped into the command, never cut short, and compared a
     try t.expect(!library_filter.sameLabel("Noir", "Noirs"));
     try t.expect(!library_filter.sameLabel("Drama", "Dramb"));
     try t.expect(!library_filter.sameLabel("×", "÷"));
+}
+
+test "the D-pad reaches Sort and Filter from any Library tab without leaving it" {
+    const t = std.testing;
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try app.setDiscoveryJson(
+        \\{"categories":[],"library":{"enabled":true,"library_only":false,"sections":["movies","tv","anime"]}}
+    );
+    app.openDrawer();
+    app.drawer_idx = std.mem.findScalar(types.Section, app.drawerSections(), .library).?;
+    app.onDpad(.select);
+    try t.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    for (0..app.topTabCount()) |tab| {
+        if (tab > 0) app.onDpad(.right);
+        try t.expectEqual(tab, app.activeTopTabIndex());
+        drainAll(&app);
+        app.onDpad(.up);
+        try t.expect(app.library_sort_focused and !app.library_filter_focused);
+        app.onDpad(.right);
+        try t.expect(!app.library_sort_focused and app.library_filter_focused);
+        app.onDpad(.up); // nothing above
+        app.onDpad(.left);
+        try t.expect(app.library_sort_focused and !app.library_filter_focused);
+        app.onDpad(.down);
+        try t.expect(!app.libraryControlFocused());
+        app.onDpad(.up);
+        app.onDpad(.right);
+        app.onDpad(.down);
+        try t.expect(!app.libraryControlFocused() and app.focus_zone == .top_tabs);
+        try t.expectEqual(tab, app.activeTopTabIndex());
+        try t.expectEqual(@as(?[:0]u8, null), popLastFeedCommand(&app)); // the tab was never left
+    }
+
+    // Movies, with TV Shows and Anime after it: its own genres are there to pick.
+    app.onDpad(.left);
+    app.onDpad(.left);
+    try t.expectEqualStrings("Movies", app.topTabLabelAt(app.activeTopTabIndex()));
+    try app.setLibraryFacetsJson("{\"section\":\"movies\",\"genres\":[\"Film Noir\"]}");
+    app.onDpad(.up);
+    app.onDpad(.right);
+    app.onDpad(.select);
+    try t.expect(app.libraryFiltersOpen());
+    app.onDpad(.down);
+    app.onDpad(.right);
+    drainAll(&app);
+    app.onDpad(.select);
+    try expectLastFeed(&app, &.{ "\"feed\":\"library:movies\"", "\"genre\":\"Film Noir\"" }, &.{});
+
+    // No pills, nothing to go up to.
+    app.onDpad(.back);
+    app.onDpad(.home);
+    app.focus_zone = .top_tabs;
+    app.onDpad(.up);
+    try t.expect(!app.libraryControlFocused());
+}
+
+test "an answer to an older feed request never lands under a newer filter, page or failure alike" {
+    const t = std.testing;
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try filterableLibrary(&app);
+    app.openLibraryFilters();
+    try pick(&app, .genre, 1);
+    const old = app.feed_gen;
+    // The shell has the page of the first pick before it has seen the second pick's request.
+    try pick(&app, .status, 1);
+    try t.expect(app.feed_gen != old);
+    var want: [24]u8 = undefined;
+    try expectLastFeed(&app, &.{try std.fmt.bufPrint(&want, "\"gen\":{d}", .{app.feed_gen})}, &.{});
+    try app.answerFeed(LIBRARY_ALL_FEED_JSON, false, old);
+    try app.answerFeed("", false, old); // Android reports a failure as an empty body
+    app.failFeed(old);
+    try t.expect(app.feed_loading and !app.feed_failed);
+    try t.expectEqual(@as(usize, 0), app.gridCount());
+
+    try app.answerFeed(
+        \\{"feed":"library:all","title":"L","section":"library","page":1,"has_more":true,"items":[{"id":"movie:1","kind":"movie","title":"Dune"}]}
+    , false, app.feed_gen);
+    try t.expect(!app.feed_loading);
+    try t.expectEqual(@as(usize, 1), app.gridCount());
+
+    // The next page answers the same first page, and is late once that is replaced.
+    app.onDpad(.back);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    drainAll(&app);
+    app.onDpad(.down);
+    const page = app.feed_gen;
+    try expectLastFeed(&app, &.{ "\"append\":true", try std.fmt.bufPrint(&want, "\"gen\":{d}", .{page}) }, &.{});
+    app.clearLibraryFilters();
+    try app.answerFeed(LIBRARY_ALL_FEED_JSON, true, page);
+    try t.expect(app.feed_loading);
+    try t.expectEqual(@as(usize, 0), app.gridCount());
+
+    // Nor does the previous viewer's page answer for the next one.
+    const before = app.feed_gen;
+    try app.setHistoryActionJson("{\"action\":\"profiles\",\"ok\":true,\"active_id\":\"profile:b\",\"profiles\":[{\"id\":\"profile:b\",\"name\":\"B\"}]}");
+    try t.expect(app.feed_gen != before);
+}
+
+test "a filtered page that fails takes the old wall with it; a failed next page does not" {
+    const t = std.testing;
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try filterableLibrary(&app);
+
+    // Nothing is filtered: the wall is still right, if not fresh.
+    try app.setDiscoveryJson(LIBRARY_ONLY_DISCOVERY_JSON);
+    try t.expect(app.feed_loading);
+    app.onFeedFailed();
+    try t.expectEqual(@as(usize, 2), app.gridCount());
+
+    app.openLibraryFilters();
+    try pick(&app, .status, 1);
+    const two_of_many = try std.mem.replaceOwned(u8, t.allocator, LIBRARY_ALL_FEED_JSON, "\"has_more\": false", "\"has_more\": true");
+    defer t.allocator.free(two_of_many);
+    try app.setFeedJson(two_of_many, false);
+    app.onDpad(.back);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    try t.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+    app.onDpad(.right);
+    try expectLastFeed(&app, &.{"\"append\":true"}, &.{});
+    app.onFeedFailed();
+    try t.expectEqual(@as(usize, 2), app.gridCount());
+
+    // Something was watched, and the wall without it never came.
+    try app.setHistoryActionJson("{\"action\":\"watch_changed\",\"ok\":true,\"media_id\":\"movie:438631\"}");
+    try t.expectEqual(@as(usize, 2), app.gridCount());
+    app.onFeedFailed();
+    try t.expectEqual(@as(usize, 0), app.gridCount());
+    try t.expect(app.feed_failed and !app.feed_has_more and !app.libraryFilteredEmpty());
+    // The next move asks again.
+    drainAll(&app);
+    app.focus_zone = .top_tabs;
+    app.onDpad(.down);
+    try expectLastFeed(&app, &.{ "\"page\":1", "\"append\":false", "\"watch\":\"unwatched\"" }, &.{});
+}
+
+test "the filtered wall goes with its filters, so coming back never shows it under an idle pill" {
+    const t = std.testing;
+    for (0..4) |case| {
+        var app = AppState.init(t.allocator);
+        defer app.deinit();
+        try filterableLibrary(&app);
+        app.openLibraryFilters();
+        try pick(&app, .genre, 1);
+        try app.setFeedJson(
+            \\{"feed":"library:all","title":"L","section":"library","page":1,"has_more":true,"items":[{"id":"movie:1","kind":"movie","title":"Dune"}]}
+        , false);
+        app.onDpad(.back);
+        switch (case) {
+            0 => app.onDpad(.home),
+            1 => {
+                app.openDrawer();
+                app.drawer_idx = std.mem.findScalar(types.Section, app.drawerSections(), .movies).?;
+                app.onDpad(.select);
+            },
+            2 => try app.setHistoryActionJson("{\"action\":\"profiles\",\"ok\":true,\"active_id\":\"guest\",\"profiles\":[{\"id\":\"guest\",\"name\":\"Guest\"}]}"),
+            else => try app.setDiscoveryJson(STREAMING_ONLY_DISCOVERY_JSON),
+        }
+        try t.expect(app.feed == null and !app.feed_has_more);
+        if (app.section != .library) {
+            try app.setDiscoveryJson(LIBRARY_ONLY_DISCOVERY_JSON);
+            app.openDrawer();
+            app.drawer_idx = std.mem.findScalar(types.Section, app.drawerSections(), .library).?;
+            app.onDpad(.select);
+        }
+        app.setTopTabIndex(1);
+        try t.expectEqual(AppState.LibraryTabKind.all, app.activeLibraryTabKind());
+        try t.expectEqual(@as(usize, 0), app.gridCount());
+        try t.expect(app.browseWaiting() and !app.library_filter.active());
+        try expectLastFeed(&app, &.{"\"feed\":\"library:all\""}, &NO_FILTER);
+        // The page that is on its way is the reload; Details must not ask for another.
+        try t.expect(!app.browse_feed_stale);
+    }
+}
+
+test "losing the lists under the open menu puts the cursor on an option that is there" {
+    const t = std.testing;
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try filterableLibrary(&app);
+    const f = &app.library_filter;
+    app.setTopTabIndex(2);
+    try app.setLibraryFacetsJson("{\"section\":\"movies\",\"genres\":[\"Action\",\"Drama\",\"Noir\"],\"tags\":[\"Cozy\"]}");
+    app.openLibraryFilters();
+    try pick(&app, .genre, 3); // Noir
+    try t.expect(f.focus(.genre, 1));
+
+    // The Brain no longer has films: the tab becomes another one, and its lists are on their way.
+    const SHOWS_ONLY =
+        \\{"categories":[],"library":{"enabled":true,"library_only":true,"sections":["tv"]}}
+    ;
+    try app.setDiscoveryJson(SHOWS_ONLY);
+    try t.expect(app.libraryFiltersOpen() and f.facets.scope == null);
+    try t.expectEqual(library_filter.Row.genre, f.row);
+    try t.expectEqual(f.selected(.genre), f.focusedIdx());
+    drainAll(&app);
+    app.onDpad(.select);
+    try t.expectEqualStrings("Noir", f.picked(.genre));
+    try t.expectEqual(@as(?[:0]u8, null), popLastFeedCommand(&app));
+
+    // A row with nothing picked goes with its list.
+    var other = AppState.init(t.allocator);
+    defer other.deinit();
+    try filterableLibrary(&other);
+    other.setTopTabIndex(2);
+    try other.setLibraryFacetsJson("{\"section\":\"movies\",\"tags\":[\"Cozy\"]}");
+    other.openLibraryFilters();
+    try t.expect(other.library_filter.focus(.tag, 1));
+    try other.setDiscoveryJson(SHOWS_ONLY);
+    try t.expectEqual(library_filter.Row.status, other.library_filter.row);
+}
+
+test "taking off a pick its list does not have leaves the row it was alone on" {
+    const t = std.testing;
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try filterableLibrary(&app);
+    const f = &app.library_filter;
+    app.openLibraryFilters();
+    try pick(&app, .tag, 1);
+    app.onDpad(.back);
+    app.setTopTabIndex(2); // no lists yet: the Tag row is All and the pick
+    app.openLibraryFilters();
+    try t.expectEqual(@as(usize, 2), f.optionCount(.tag));
+    try pick(&app, .tag, 0);
+    try t.expectEqual(@as(usize, 0), f.optionCount(.tag));
+    try t.expectEqual(library_filter.Row.status, f.row);
+    app.onDpad(.right);
+    try t.expectEqual(@as(usize, 1), f.focusedIdx());
+}
+
+test "Continue Watching does not wait for the facets of the tab before it" {
+    const t = std.testing;
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try filterableLibrary(&app);
+    app.setTopTabIndex(2);
+    try t.expect(app.library_filter.pending != null);
+    app.setTopTabIndex(0);
+    try t.expectEqual(@as(?library_filter.Scope, null), app.libraryScope());
+    try t.expect(app.library_filter.pending == null);
 }
