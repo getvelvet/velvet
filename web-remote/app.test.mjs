@@ -14533,3 +14533,82 @@ test("each library of a media server can have its own tab, by key, unless the ho
   assert.equal(toggle("7").disabled, true);
   assert.match(textOf(byClass(sections.servers, "source-card")[0]), /tab_libraries/);
 });
+
+test("moving a library to its own tab asks for the open Library grid again, and a refused change asks for nothing", async (t) => {
+  let own = false;
+  let refuse = false;
+  let asked = 0;
+  const lib = () => ({ ...LIB_ONLINE, id: "kids", name: "Kids", own_tab: own });
+  const moved = { id: "movie:7", kind: "movie", title: "Bambi" };
+  const { remote, node, feeds } = await openLibrary({
+    facets: () => ({}),
+    items: () => (own ? [] : [moved]),
+    respond: async (path, init) => {
+      if (path === "/api/v1/setup/local-libraries") return { libraries: [lib()], config_writable: true, os: "linux" };
+      if (path === "/api/v1/setup/local-libraries/kids") {
+        if (refuse) throw new Error("offline");
+        own = JSON.parse(init.body).own_tab;
+        return { library: lib(), needs_setup: false, setup_completed: false };
+      }
+      if (path !== "/api/v1/discovery") return null;
+      asked++;
+      const custom_tabs = own ? [{ id: "kids", label: "Kids", feed: "library:custom:kids" }] : [];
+      return { categories: LIBRARY_CATEGORY, library: { enabled: true, library_only: true, sections: ["movies"], custom_tabs } };
+    },
+  });
+  const { api } = remote;
+  const [libraries] = api.ensureSourceSections();
+  t.after(() => api.resetSourceForms());
+  await api.loadSource("libraries");
+  const toggle = async () => {
+    byAction(byClass(libraries, "source-card")[0], "tab").dispatch("click");
+    await settle(25);
+  };
+  const shown = () => textOf(node("browse-grid"));
+  assert.match(shown(), /Bambi/);
+  let before = feeds.length;
+  await toggle();
+  assert.equal(own, true);
+  assert.equal(feeds.length, before + 1);
+  assert.equal(feeds.at(-1).feed, "library:all");
+  assert.doesNotMatch(shown(), /Bambi/, "it is only in its own tab now");
+  await toggle();
+  assert.match(shown(), /Bambi/);
+
+  // Nothing moved: the grid and its scroll position stand.
+  before = feeds.length;
+  api.invalidateBrowseShelves();
+  await settle(25);
+  assert.equal(feeds.length, before);
+
+  refuse = true;
+  const discoveries = asked;
+  await toggle();
+  assert.equal(own, false);
+  assert.deepEqual([feeds.length, asked], [before, discoveries]);
+});
+
+test("a tab of a library that isn't listed right now survives changing another one", async () => {
+  const entries = Array.from({ length: 65 }, (_, n) => ({ key: String(n), name: `Library ${n}` }));
+  let server = { ...SERVER_JELLY, library_entries: entries, tab_libraries: ["64", "Away", "library 3"] };
+  const sent = [];
+  const { api, sections } = sourcesRemote({
+    "GET /api/v1/setup/adapters": () => jsonReply(200, { adapters: [server, { ...server, id: "nas", kind: "webdav" }] }),
+    "POST /api/v1/setup/adapters": (body) => {
+      sent.push(body.tab_libraries);
+      server = { ...server, tab_libraries: body.tab_libraries };
+      return jsonReply(200, { adapter: server });
+    },
+  });
+  await api.loadSource("servers");
+  const toggle = async (key) => {
+    byAction(byClass(sections.servers, "source-card")[0], `tab-${key}`).dispatch("click");
+    await settle();
+  };
+  await toggle("7");
+  assert.deepEqual(plain(sent.at(-1)), ["3", "7", "64", "Away"]);
+  await toggle("3");
+  assert.deepEqual(plain(sent.at(-1)), ["7", "64", "Away"]);
+  // The folders of a WebDAV server are no libraries.
+  assert.ok(!byAction(byClass(sections.servers, "source-card")[1], "tab-7"));
+});

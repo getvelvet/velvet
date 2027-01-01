@@ -1763,6 +1763,10 @@ async fn start_watch(
         .into_response();
     }
     let mut request = input.request;
+    crate::local::canonical_id(&mut request.media.media_id);
+    if let Some(id) = &mut request.media.stream_id {
+        crate::local::canonical_id(id);
+    }
     let target = input.device_id.as_deref();
     let brain = state.clone();
     crate::profiles::with_room(&brain, target, None, async move {

@@ -338,9 +338,10 @@ async fn a_folder_of_unnumbered_files_in_a_series_library_is_one_card() {
         names(&sheet["items"]),
         ["Dovetails", "Glue up", "Sharpening"]
     );
-    // It is a collection as well. One stray file is none.
-    assert_eq!(titles(&tv, "collections").await, ["Workshop"]);
-    assert_eq!(library(&brain).await["has_collections"], true);
+    // It is one of TV Shows, and so no collection as well.
+    assert!(titles(&tv, "all").await.contains(&"Workshop".to_owned()));
+    assert!(titles(&tv, "collections").await.is_empty());
+    assert!(library(&brain).await.get("has_collections").is_none());
 
     // Clips are played and marked as films, whatever library they are in.
     let clip = |at: usize| sheet["items"][at]["media_id"].as_str().unwrap();
@@ -446,6 +447,114 @@ async fn extras_of_a_film_are_on_its_page_and_play() {
     let own = tv.get(&format!("media/{id}")).await;
     assert_eq!(own["title"], "Making of");
     assert!(own.get("extras").is_none());
+}
+
+/// A client may name an extra `extra:<file id>`. It is the same file wherever it
+/// is played or marked, for its rating as much as for its progress.
+#[tokio::test]
+async fn an_extra_has_one_identity_on_every_route() {
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let film = "Dune (2021) {tmdb-5}";
+    lib.video(&format!("{film}/Dune (2021).mp4"));
+    lib.write(
+        &format!("{film}/Dune (2021).nfo"),
+        "<movie><title>Dune</title><mpaa>R</mpaa><tmdbid>5</tmdbid></movie>",
+    );
+    lib.video(&format!("{film}/Extras/Making of.mp4"));
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let extra = async || tv.get("media/movie:5").await["extras"][0].clone();
+    let id = extra().await["id"].as_str().unwrap().to_owned();
+    let alias = id.replace("local:", "extra:");
+
+    let report = |percent: f32| serde_json::to_value(progress(&alias, percent, 0)).unwrap();
+    tv.post("progress", report(30.0)).await;
+    assert_eq!(extra().await["progress"]["percent"], 30.0);
+    tv.post("progress/batch", json!([report(40.0)])).await;
+    assert_eq!(extra().await["progress"]["percent"], 40.0);
+    let body = json!({ "media_id": alias, "kind": "movie", "title": "Making of", "watched": true, "scope": "title" });
+    let marked = tv.post("watched", body).await;
+    assert_eq!(marked["updated"], 1);
+    assert_eq!(extra().await["progress"]["watched"], true);
+
+    // Unrated titles are fine for this viewer, so an id nobody knows would pass.
+    let mut stored = kid(Some(vec!["test".into()]), Some(MaturityCeiling::Pg));
+    stored.profile.id = format!("profile:{}", uuid::Uuid::new_v4());
+    stored.profile.unrated_policy = UnratedPolicy::Allow;
+    brain.db.store_profile(&stored).await.unwrap();
+    let (connection, _rx) = brain.hub.connect().unwrap();
+    let screen = velvet_proto::DeviceProfile::fire_tv_aftdct31("den");
+    assert!(brain.hub.register_device(connection, screen));
+    assert!(brain.hub.set_audience("den", stored.profile.audience()));
+    let watch = async |media_id: &str, stream_id: Option<&str>| {
+        let body = json!({
+            "media": {
+                "media_id": media_id, "stream_id": stream_id, "kind": "movie", "title": "Making of",
+            },
+            "screen": { "audio_decode": ["aac"], "containers": ["mp4"], "max_height": 1080 },
+        });
+        let request = tv.http.post(format!("{}/api/v1/watch", tv.base));
+        let reply = request
+            .header("X-Velvet-Device", "den")
+            .header("X-Velvet-Profile", &stored.profile.id)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = reply.status().as_u16();
+        (status, reply.json::<Value>().await.unwrap())
+    };
+    let refused = watch(&id, None).await;
+    assert_eq!(refused.0, 403, "{refused:?}");
+    assert_eq!(watch(&alias, None).await, refused);
+    assert_eq!(watch("movie:9", Some(&alias)).await, refused);
+}
+
+/// The scan of a library in which nothing but the extras changed.
+#[tokio::test]
+async fn a_scan_that_only_finds_or_loses_extras_is_committed() {
+    use velvet_db::local::LocalExtraChanges;
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let film = "Dune (2021) {tmdb-5}";
+    lib.video(&format!("{film}/Dune (2021).mp4"));
+    lib.video(&format!("{film}/Extras/Making of.mp4"));
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let extras = async || names(&tv.get("media/movie:5").await["extras"]).len();
+    assert_eq!(extras().await, 1);
+    let known = brain.db.local_extra_inventory(None).await.unwrap();
+    let mut prepared = scanner::prepare_scoped_scan(
+        &brain,
+        vec![lib.cfg.clone()],
+        None,
+        Default::default(),
+        false,
+        brain.local_generation(),
+        &mut Duration::default(),
+    )
+    .await
+    .unwrap();
+    assert!(prepared.updates.is_empty() && prepared.missing.is_empty());
+    prepared.libraries.clear();
+    prepared.extras = LocalExtraChanges {
+        updates: vec![],
+        missing: vec![known[0].file_id.clone()],
+    };
+    scanner::commit_prepared_scan(&brain.db, &prepared)
+        .await
+        .unwrap();
+    assert_eq!(extras().await, 0);
+    prepared.extras = LocalExtraChanges {
+        updates: vec![velvet_db::local::LocalExtraUpdate {
+            extra: known[0].clone(),
+            facts: None,
+        }],
+        missing: vec![],
+    };
+    scanner::commit_prepared_scan(&brain.db, &prepared)
+        .await
+        .unwrap();
+    assert_eq!(extras().await, 1);
 }
 
 /// Renamed it is the same extra. Gone it is gone, and back it is back.

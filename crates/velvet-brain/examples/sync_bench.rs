@@ -838,7 +838,7 @@ fn gate_item(i: usize, label: &str) -> AdapterItemUpdate {
         item: AdapterItem {
             certification: None,
             library_keys: vec![],
-            folder: None,
+            videos: Vec::new(),
             item_uid: uid.clone(),
             adapter_id: "gate".into(),
             upstream_id: format!("up{i}"),

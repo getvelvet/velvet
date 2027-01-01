@@ -253,7 +253,7 @@ Run `list`, `add`, `remove` and `test` on the brain host. `list --probe` checks 
 
 `add` validates before saving by default. `remove` detaches a file-configured adapter and preserves Velvet watch history. Both request a local hot reload. `sync` asks a running brain to index the adapter and returns an inventory receipt with `state`, `scanned`, `matched`, and `unmatched`. A running brain also syncs every enabled adapter by itself, first a minute after startup and then every `catalog.adapter_sync_interval_mins`. After a failure it retries sooner, then backs off. If a server is only briefly unreachable during a background sync, its library stays available; changed or rejected credentials, a different server, or a failed `sync` you asked for withdraw it until the next good sync. Watch-state import and outbound sync are separate opt-ins. WebDAV does not support outbound watch-state sync.
 
-`--tab-libraries` names the libraries of this server that get a Library tab of their own. To change it later, edit
+`--tab-libraries` names the libraries of a Jellyfin or Plex server that get a Library tab of their own. To change it later, edit
 `tab_libraries` under `[adapters.<id>]` in `secrets.toml` on the brain host, for example
 `tab_libraries = ["Home Videos", "Concerts"]`. The user edits that file: never open it for them, as it holds their
 credentials. Public HTTPS servers have a switch per library under **Media Servers** on the setup page.

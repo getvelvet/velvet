@@ -56,7 +56,7 @@ fn item(state: &BrainState, key: &str, unit: u16) -> AdapterItemUpdate {
     let facts_hash = super::super::variant_facts_hash(&variant, "original");
     AdapterItemUpdate {
         item: AdapterItem {
-            folder: None,
+            videos: Vec::new(),
             certification: None,
             library_keys: vec![],
             item_uid: uid.clone(),
@@ -2886,4 +2886,215 @@ async fn plex_other_videos_are_folders_apart_from_films() {
         assert_eq!(files[0], ("Clip 2".into(), "Clip 2.mp4".into(), Some(90)));
         server.abort();
     }
+}
+
+async fn serve(app: axum::Router) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, server)
+}
+
+/// What the Library shows for a server with one file in Films and in two
+/// libraries of home videos, whichever of them the server lists first.
+async fn assert_each_library_keeps_its_word(state: &Arc<BrainState>, order: &[&str]) {
+    for feed in ["library:all", "library:movies"] {
+        let films = library_page(state, feed).await;
+        let dune = ("Dune".to_owned(), "movie:5".to_owned());
+        assert_eq!(films, [dune], "{feed} {order:?}");
+    }
+    let shelf = library_page(state, "library:collections").await;
+    assert_eq!(card_titles(&shelf), ["Attic", "Italy"], "{order:?}");
+    for (title, id) in &shelf {
+        let files = folder_files(state, id).await;
+        assert_eq!(files.len(), 1, "{title} {order:?}");
+        assert_eq!(files[0].1, "Dune.mkv");
+    }
+}
+
+const ORDERS: [[&str; 3]; 3] = [
+    ["films", "home", "attic"],
+    ["home", "attic", "films"],
+    ["attic", "films", "home"],
+];
+
+#[tokio::test]
+async fn a_jellyfin_film_in_home_video_libraries_is_each_in_any_crawl_order() {
+    use axum::{Json, extract::Query, routing::get};
+    use serde_json::json;
+    for order in ORDERS {
+        let views: Vec<_> = order
+            .iter()
+            .map(|id| {
+                let kind = if *id == "films" {
+                    "movies"
+                } else {
+                    "homevideos"
+                };
+                json!({ "Id": id, "Name": id, "CollectionType": kind })
+            })
+            .collect();
+        let app = axum::Router::new()
+            .route("/System/Info", get(|| async { Json(json!({ "Id": "jf" })) }))
+            .route("/Users/Me", get(|| async { Json(json!({ "Id": "u1" })) }))
+            .route(
+                "/{root}/{uid}/Views",
+                get(move || async move { Json(json!({ "Items": views })) }),
+            )
+            .route(
+                "/{root}/{uid}/Items",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let parent = q.get("ParentId").map_or("", String::as_str);
+                    let types = q.get("IncludeItemTypes").map_or("", String::as_str);
+                    let film = json!({
+                        "Id": "m1", "Name": "Dune", "Type": "Movie", "Path": "/v/Dune.mkv",
+                        "ProviderIds": { "Tmdb": "5" },
+                        "MediaSources": [{ "Id": "ms1", "Path": "/v/Dune.mkv", "Size": 1000 }],
+                    });
+                    let folder = |id: &str, name: &str, path: &str| {
+                        json!({ "Id": id, "Name": name, "Type": "Folder", "Path": path })
+                    };
+                    let items = match (parent, types) {
+                        (_, "Series") => vec![],
+                        ("home", "") => vec![folder("d1", "Italy", "/v")],
+                        ("attic", "") => vec![folder("d2", "Attic", "/v/")],
+                        _ => vec![film],
+                    };
+                    Json(json!({ "TotalRecordCount": items.len(), "Items": items }))
+                }),
+            );
+        let (addr, server) = serve(app).await;
+        let (_dir, state) = brain().await;
+        let secret = lan_server(AdapterKind::Jellyfin, addr);
+        state
+            .adapters
+            .replace_configs(&[(ADAPTER.into(), secret)].into());
+        sync_adapter(&state, ADAPTER).await.unwrap();
+        assert_each_library_keeps_its_word(&state, &order).await;
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_plex_film_in_home_video_libraries_is_each_in_any_crawl_order() {
+    use axum::{Json, extract::Path, routing::get};
+    use serde_json::json;
+    for order in ORDERS {
+        let sections: Vec<_> = order
+            .iter()
+            .map(|id| {
+                let (key, agent, path) = match *id {
+                    "films" => ("1", "tv.plex.agents.movie", "/v"),
+                    "home" => ("2", "com.plexapp.agents.none", "/v"),
+                    _ => ("3", "com.plexapp.agents.none", "/v/Italy"),
+                };
+                json!({ "key": key, "title": id, "type": "movie", "agent": agent,
+                        "Location": [{ "id": 1, "path": path }] })
+            })
+            .collect();
+        let app =
+            axum::Router::new()
+                .route(
+                    "/",
+                    get(|| async {
+                        Json(json!({ "MediaContainer": { "machineIdentifier": "px" } }))
+                    }),
+                )
+                .route(
+                    "/library/sections",
+                    get(move || async move {
+                        Json(json!({ "MediaContainer": { "Directory": sections } }))
+                    }),
+                )
+                .route(
+                    "/library/sections/{section}/all",
+                    get(|Path(_): Path<String>| async move {
+                        Json(json!({ "MediaContainer": { "totalSize": 1, "Metadata": [{
+                        "ratingKey": "9", "type": "movie", "title": "Dune",
+                        "Guid": [{ "id": "tmdb://5" }],
+                        "Media": [{ "id": 9, "Part": [{ "id": 9, "key": "/library/parts/9/file.mkv",
+                            "file": "/v/Italy/Attic/Dune.mkv", "size": 1000 }] }],
+                    }] } }))
+                    }),
+                );
+        let (addr, server) = serve(app).await;
+        let (_dir, state) = brain().await;
+        let secret = lan_server(AdapterKind::Plex, addr);
+        state
+            .adapters
+            .replace_configs(&[(ADAPTER.into(), secret)].into());
+        sync_adapter(&state, ADAPTER).await.unwrap();
+        assert_each_library_keeps_its_word(&state, &order).await;
+        server.abort();
+    }
+}
+
+/// Folders are told apart by what the server knows them as, and only folders
+/// count. Two long names can look alike once they are shortened for display.
+#[tokio::test]
+async fn jellyfin_folders_with_the_same_shown_name_stay_apart() {
+    use axum::{Json, extract::Query, routing::get};
+    use serde_json::json;
+    let long = |end: &str| format!("{} {end}", "Holiday ".repeat(9).trim());
+    let (first, second) = (long("one"), long("two"));
+    let app = axum::Router::new()
+        .route(
+            "/System/Info",
+            get(|| async { Json(json!({ "Id": "jf" })) }),
+        )
+        .route("/Users/Me", get(|| async { Json(json!({ "Id": "u1" })) }))
+        .route(
+            "/{root}/{uid}/Views",
+            get(|| async {
+                Json(json!({ "Items": [
+                    { "Id": "home", "Name": "Home", "CollectionType": "homevideos" },
+                ] }))
+            }),
+        )
+        .route(
+            "/{root}/{uid}/Items",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let entry = |id: &str, name: &str, kind: &str, path: &str| {
+                    json!({ "Id": id, "Name": name, "Type": kind, "Path": path,
+                            "MediaSources": [{ "Id": format!("s{id}"), "Path": path, "Size": 9 }] })
+                };
+                let items = match q.get("IncludeItemTypes").map_or("", String::as_str) {
+                    "Series" => vec![],
+                    "" => vec![
+                        entry("d1", &first, "Folder", &format!(r"C:\Videos\{first}")),
+                        entry("d2", &second, "Folder", &format!(r"C:\Videos\{second}\")),
+                        entry("d3", "Everything", "Folder", "/"),
+                        entry("d4", "Nothing", "Folder", " "),
+                        entry("d5", "Box", "BoxSet", r"C:\Videos"),
+                    ],
+                    _ => vec![
+                        entry("v1", "a", "Video", &format!(r"C:\Videos\{first}\a.mp4")),
+                        entry("v2", "b", "Video", &format!("c:/videos/{second}/b.mp4")),
+                        entry("v3", "Loose", "Video", r"C:\Videos\Loose.mp4"),
+                    ],
+                };
+                Json(json!({ "TotalRecordCount": items.len(), "Items": items }))
+            }),
+        );
+    let (addr, server) = serve(app).await;
+    let (_dir, state) = brain().await;
+    let secret = lan_server(AdapterKind::Jellyfin, addr);
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), secret)].into());
+    sync_adapter(&state, ADAPTER).await.unwrap();
+    let shelf = library_page(&state, "library:collections").await;
+    let shown = card_titles(&shelf);
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    assert_eq!(shown[0], shown[1]);
+    assert_eq!(shown[2], "Loose");
+    assert_ne!(shelf[0].1, shelf[1].1);
+    let mut files = Vec::new();
+    for (_, id) in &shelf[..2] {
+        files.extend(folder_files(&state, id).await);
+    }
+    files.sort();
+    let titles: Vec<_> = files.iter().map(|file| file.0.as_str()).collect();
+    assert_eq!(titles, ["a", "b"]);
+    server.abort();
 }

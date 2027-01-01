@@ -2183,7 +2183,12 @@ pub async fn prepare_scoped_scan(
 /// Commit a prepared scan into Turso. Callers must hold `publish_gate` and
 /// verify that the library snapshot generation did not change since preparation.
 pub async fn commit_prepared_scan(db: &VelvetDb, prepared: &PreparedScopedScan) -> Result<()> {
-    if prepared.libraries.is_empty() && prepared.updates.is_empty() && prepared.missing.is_empty() {
+    if prepared.libraries.is_empty()
+        && prepared.updates.is_empty()
+        && prepared.missing.is_empty()
+        && prepared.shows.is_empty()
+        && prepared.extras.is_empty()
+    {
         return Ok(());
     }
     db.publish_local_scan(

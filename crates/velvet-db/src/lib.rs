@@ -3185,6 +3185,10 @@ impl VelvetDb {
     {
         let in_progress = has_resume_point;
         let mut raw_groups = self.raw_continue_groups();
+        let extras = self
+            .extras_among(raw_groups.iter().map(|g| g.key.as_str()))
+            .await?;
+        raw_groups.retain(|g| !extras.contains(&g.key));
         // A legacy `anime:<tmdb>` bookmark whose AniList franchise has newer native
         // progress (even a finished franchise) is history, never a card to replay.
         let superseded = self.legacy_groups_superseded_by_native(&raw_groups).await?;
@@ -3811,6 +3815,31 @@ impl VelvetDb {
         Ok(out)
     }
 
+    /// Which of these title keys are bonus videos. They keep their own progress
+    /// on the page of their film or show, and are no title of the viewer's.
+    async fn extras_among<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a str>,
+    ) -> Result<HashSet<String>> {
+        let ids: Vec<&str> = keys.filter_map(|key| key.strip_prefix("local:")).collect();
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT file_id FROM local_extras
+                 WHERE file_id IN (SELECT value FROM json_each(?1))",
+                (serde_json::to_string(&ids)?,),
+            )
+            .await?;
+        let mut out = HashSet::new();
+        while let Some(r) = rows.next().await? {
+            out.insert(format!("local:{}", r.get::<String>(0)?));
+        }
+        Ok(out)
+    }
+
     fn raw_continue_groups(&self) -> Vec<RawContinueGroup> {
         let groups = {
             let map = read(&self.cache.progress);
@@ -3859,10 +3888,10 @@ impl VelvetDb {
         {
             let _conn = self.lock_conn().await?;
         }
-        let map = read(&self.cache.progress);
         let mut groups: HashMap<String, (Option<WatchProgress>, bool)> = HashMap::new();
-        for rows in map.values() {
-            for row in rows {
+        {
+            let map = read(&self.cache.progress);
+            for row in map.values().flatten() {
                 let key = self.cache.title_key(&row.media_id);
                 let is_anime_row =
                     row.kind == MediaKind::Anime || row.media_id.starts_with("anime:");
@@ -3879,10 +3908,11 @@ impl VelvetDb {
                 }
             }
         }
+        let extras = self.extras_among(groups.keys().map(String::as_str)).await?;
         let mut out: Vec<(String, WatchProgress, bool)> = groups
             .into_iter()
             .filter_map(|(key, (winning, any_anime_row))| {
-                let winning = winning?;
+                let winning = winning.filter(|_| !extras.contains(&key))?;
                 let is_movie = !key.starts_with("show:") && winning.kind == MediaKind::Movie;
                 if let Some(want_movie) = filter_movies
                     && is_movie != want_movie

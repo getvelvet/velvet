@@ -49,7 +49,7 @@ Shows/
 
 If Velvet picks the wrong title, add its TMDb or IMDb number to the file or folder name, as in `Dune (2021) {tmdb-438631}` or `{imdb-tt1160419}`. `[tmdbid-438631]` and `[imdbid-tt1160419]` work too. You can also correct a file by hand in setup.
 
-Files in a Series or Anime library that have no episode number can't be listed in a show. Two or more of them in the same folder share one card with the folder's name, both with your shows and under Collections. Give them episode numbers if they are episodes, or move them to a Videos library if they aren't.
+Files in a Series or Anime library that have no episode number can't be listed in a show. Two or more of them in the same folder share one card with the folder's name among your shows. Give them episode numbers if they are episodes, or move them to a Videos library if they aren't.
 
 ### Home videos and clips
 
@@ -79,7 +79,7 @@ Movies/
     Deleted Scenes/Arrakis.mkv
 ```
 
-The folder can be called `Extras`, `Featurettes`, `Deleted Scenes`, `Behind The Scenes`, `Interviews`, `Scenes`, `Shorts` or `Trailers`. Extras in a season's folder are listed with the show. They need a folder that belongs to one title: with several different films in the same folder, Velvet can't tell whose extras they are and shows none. An extra follows the age rating of its title. Subtitles inside the video work; separate subtitle files next to an extra don't yet.
+The folder can be called `Extras`, `Featurettes`, `Deleted Scenes`, `Behind The Scenes`, `Interviews`, `Scenes`, `Shorts` or `Trailers`. Extras in a season's folder are listed with the show. They need a folder that belongs to one title: with another film in the same folder, or a video Velvet hasn't matched, it can't tell whose extras they are and shows none. An extra follows the age rating of its title. Subtitles inside the video work; separate subtitle files next to an extra don't yet.
 
 ### Give a library its own tab
 

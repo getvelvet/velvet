@@ -3950,13 +3950,17 @@ impl BrainState {
         let has_scrapers = (self.plugins.builtin_scrapers_enabled()
             && self.plugins.builtin_scraper_count() > 0)
             || self.plugins.active_addon_count() > 0;
-        let scrape_enabled = external && has_scrapers && !local::is_local_title(&request.media_id);
+        // A file of the viewer's own servers that nobody matched, such as a home
+        // video. What it is called is no one else's business.
+        let own_file = request.media_id.trim_start().starts_with("adapter:");
+        let scrape_enabled =
+            external && has_scrapers && !own_file && !local::is_local_title(&request.media_id);
         let tmdb_for_hydrate = request
             .ids
             .tmdb
             .or_else(|| parse_tmdb_id(&request.media_id));
         if external
-            && (scrape_enabled || !self.has_local_libraries())
+            && (scrape_enabled || (!own_file && !self.has_local_libraries()))
             && request
                 .ids
                 .imdb

@@ -1824,7 +1824,7 @@ async fn adapter_candidates_use_the_variant_revision_not_the_item_or_a_display_n
     };
     let update = AdapterItemUpdate {
         item: AdapterItem {
-            folder: None,
+            videos: Vec::new(),
             certification: None,
             library_keys: vec![],
             item_uid: item.clone(),

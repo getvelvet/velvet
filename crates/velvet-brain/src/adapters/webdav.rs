@@ -564,7 +564,7 @@ pub(super) async fn crawl(
 
             raw_items.push(RawAdapterItem {
                 video: false,
-                folder: None,
+                videos: Vec::new(),
                 upstream_id: rel_path.clone(),
                 parent_upstream_id: None,
                 media_kind: parsed.kind,

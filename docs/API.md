@@ -641,9 +641,9 @@ empty. While any local library, media server or custom addon is enabled, a catal
 `sort` says otherwise. They are read live on every request and sent with `Cache-Control: private, no-store`.
 
 `library:custom:<id>` is a library with a tab of its own, as `custom_tabs` of `GET /api/v1/discovery` lists them. An
-unknown ID gives an empty page. `library:collections` holds what is no film or show: the folders of `videos` libraries and
-of Jellyfin and Plex home video libraries without a tab, and folders of two or more unnumbered files in a `series` or
-`anime` library. Those last ones are in `library:tv` or `library:anime` as well.
+unknown ID gives an empty page. `library:collections` holds the folders of `videos` libraries and of Jellyfin and Plex
+home video libraries without a tab. A folder of two or more unnumbered files in a `series` or `anime` library is one card
+in `library:tv` or `library:anime` instead. An item that a server has in Movies and in a home video library is in both.
 
 A folder is one card with a `collection:…` ID, its name as `title` and its number of videos in `overview`. It is not a
 playable title. Open it with
@@ -892,7 +892,8 @@ Movies, series, anime works, episodes, connections, reception and artwork.
 
 `extras` are the bonus videos in the `Extras`, `Featurettes`, `Deleted Scenes`, `Behind The Scenes`, `Interviews`,
 `Scenes`, `Shorts` and `Trailers` folders next to the title's local files. Series and work detail carry them too. They are
-never cards of their own. An extra has the rating of its title, and is left out when this viewer may not use its library.
+never cards of their own, and not in Continue Watching or history. An extra has the rating of its title, and is left out
+when this viewer may not use its library. One whose title is gone or can't be told is not listed and can't be played.
 The field is absent when there are none. Extras of a Jellyfin or Plex title are not listed.
 
 - **Auth:** Household.
@@ -3247,7 +3248,8 @@ add LAN servers on the Brain host. Changing the server address needs fresh crede
 
 `tab_libraries` replaces the list of this server's libraries, by key or name, that have a Library tab of their own. An
 empty list mixes them all in again. It changes only where titles are listed: nothing is synced, and nothing that plays
-is interrupted. A server with `managed_on_host` refuses it like any other change; set it in `secrets.toml`.
+is interrupted. A server with `managed_on_host` refuses it like any other change; set it in `secrets.toml`. WebDAV
+servers have no libraries to give a tab, so anything but an empty list is a `400` there.
 
 - **Auth:** Setup.
 - **Body:** `SetupAdapterUpdateRequest`

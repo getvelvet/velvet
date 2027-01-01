@@ -1,6 +1,6 @@
 //! Inventory and identity for host-configured media. Missing and offline rows retain their IDs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::sqlite::{Connection, Row, params};
@@ -345,7 +345,9 @@ pub struct LocalExtra {
     /// The film's or show's folder, relative to the library.
     pub parent_dir: String,
     /// A live file of the one title in `parent_dir`, kept by the inventory
-    /// writers. `None` while there is no such title, or more than one.
+    /// writers. `None` while there is no such title, or while any file there may
+    /// be of another one. Nothing vouches for the extra then, so it can't be
+    /// played either.
     pub parent_file_id: Option<String>,
     pub kind: String,
     pub title: String,
@@ -473,6 +475,12 @@ impl LocalShow {
 pub struct LocalShowChanges {
     pub upserts: Vec<LocalShow>,
     pub removed: Vec<String>,
+}
+
+impl LocalShowChanges {
+    pub fn is_empty(&self) -> bool {
+        self.upserts.is_empty() && self.removed.is_empty()
+    }
 }
 
 /// A local-only show whose library is online, with its playable episodes in
@@ -647,10 +655,20 @@ const EXTRA_AS_FILE: &str =
 const EXTRA_COLS: &str = "e.file_id, e.uid, e.library_id, e.rel_path, e.dev, e.ino, e.size_bytes,
     e.mtime_ns, e.head_hash, e.os_hash, e.parent_dir, e.parent_file_id, e.kind, e.title,
     e.duration_secs, e.still_path, e.missing_since";
+/// Extras that can be played: those of a title that is still there.
 const LIVE_EXTRA: &str = "FROM local_extras e JOIN local_libraries l USING(library_id)
+    JOIN local_files p ON p.file_id = e.parent_file_id AND p.missing_since IS NULL
     WHERE l.status = 'online' AND e.missing_since IS NULL";
-/// Where a file with an id and a uid of its own can be.
-const PLAYABLE_TABLES: [&str; 2] = ["local_files", "local_extras"];
+/// Where a file with an id and a uid of its own can be, and what else has to be
+/// true of it there.
+const PLAYABLE_TABLES: [(&str, &str); 2] = [
+    ("local_files", "1"),
+    (
+        "local_extras",
+        "EXISTS (SELECT 1 FROM local_files parent
+            WHERE parent.file_id=parent_file_id AND parent.missing_since IS NULL)",
+    ),
+];
 const UNIT_COLS: &str = "u.season, u.episode, u.abs_episode, u.airs_before_season,
     u.airs_before_episode, u.airs_after_season, u.unit_title, u.unit_overview, u.unit_aired,
     u.from_nfo, u.unit_locked, u.unit_runtime_mins";
@@ -1438,10 +1456,8 @@ impl VelvetDb {
         }
         drop(rows);
         let mut out = Vec::new();
-        let sql = format!(
-            "SELECT {EXTRA_COLS} {LIVE_EXTRA} AND e.library_id=?1 AND e.parent_dir=?2
-               AND e.parent_file_id IS NOT NULL"
-        );
+        let sql =
+            format!("SELECT {EXTRA_COLS} {LIVE_EXTRA} AND e.library_id=?1 AND e.parent_dir=?2");
         for (library, dir) in &folders {
             let mut rows = conn
                 .prepare_cached(&sql)
@@ -1462,13 +1478,13 @@ impl VelvetDb {
     pub async fn local_probe_status(&self, file: &LocalFile) -> Result<Option<LocalProbeStatus>> {
         let r = file.revision;
         let conn = self.lock_conn().await?;
-        let sql = PLAYABLE_TABLES.map(|table| format!(
+        let sql = PLAYABLE_TABLES.map(|(table, playable)| format!(
             "SELECT f.os_hash, p.container, p.has_cues, p.evidence
              FROM {table} f JOIN local_libraries l USING(library_id)
              LEFT JOIN release_facts p ON p.info_hash=f.uid AND p.file_idx=0 AND p.os_file_hash=f.os_hash
              WHERE f.file_id=?1 AND f.uid=?2 AND f.library_id=?3 AND f.rel_path=?4
                AND f.dev=?5 AND f.ino=?6 AND f.size_bytes=?7 AND f.mtime_ns=?8
-               AND f.missing_since IS NULL AND l.status='online'"
+               AND f.missing_since IS NULL AND l.status='online' AND {playable}"
         )).join(" UNION ALL ");
         let mut stmt = conn.prepare_cached(&sql).await?;
         let mut rows = stmt
@@ -1505,7 +1521,7 @@ impl VelvetDb {
         let r = file.revision;
         self.write_tx("failed to store local probe", async |conn| {
             let mut updated = 0;
-            for table in PLAYABLE_TABLES {
+            for (table, playable) in PLAYABLE_TABLES {
                 updated += conn
                     .execute(
                         &format!(
@@ -1513,7 +1529,8 @@ impl VelvetDb {
                  WHERE file_id=?2 AND uid=?3 AND library_id=?4 AND rel_path=?5
                    AND dev=?6 AND ino=?7 AND size_bytes=?8 AND mtime_ns=?9
                    AND missing_since IS NULL AND library_id IN
-                       (SELECT library_id FROM local_libraries WHERE status='online')"
+                       (SELECT library_id FROM local_libraries WHERE status='online')
+                   AND {playable}"
                         ),
                         params![
                             facts.os_file_hash.as_deref(),
@@ -2416,14 +2433,27 @@ async fn write_scan(
     write_extras(conn, extras, &now).await?;
     write_shows(conn, shows, &now).await?;
     prune_shows(conn).await?;
-    let mut changed: Vec<&str> = libraries
+    let mut changed: BTreeSet<String> = libraries
         .iter()
-        .map(|l| l.library_id.as_str())
-        .chain(updates.iter().map(|u| u.file.library_id.as_str()))
+        .map(|l| &l.library_id)
+        .chain(updates.iter().map(|u| &u.file.library_id))
+        .chain(extras.updates.iter().map(|u| &u.extra.library_id))
+        .cloned()
         .collect();
-    changed.sort_unstable();
-    changed.dedup();
-    for library_id in changed {
+    // A scan that only loses files may name no library.
+    if libraries.is_empty() && !missing.is_empty() {
+        let mut rows = conn
+            .query(
+                "SELECT DISTINCT library_id FROM local_files
+                 WHERE file_id IN (SELECT value FROM json_each(?1))",
+                (serde_json::to_string(missing)?,),
+            )
+            .await?;
+        while let Some(r) = rows.next().await? {
+            changed.insert(r.get(0)?);
+        }
+    }
+    for library_id in &changed {
         link_extras(conn, library_id).await?;
     }
     Ok(())
@@ -2500,8 +2530,23 @@ async fn write_extras(conn: &Connection, extras: &LocalExtraChanges, now: &str) 
     Ok(())
 }
 
-/// What a file is, as far as its extras go: two files of one title agree.
-type Identity = (u8, String);
+/// What a file is, as far as its extras go: two files of one title agree. A
+/// match is no word about a file that has none, whatever that one is called.
+#[derive(PartialEq, Eq)]
+enum Identity {
+    Film(i64),
+    Show(i64),
+    LocalShow(String),
+    Imdb(String),
+    Work(i64),
+    /// Nobody knows it. Its name, year and rating are all there is to go by.
+    Unmatched {
+        film: bool,
+        title: String,
+        year: Option<i64>,
+        certification: Option<String>,
+    },
+}
 
 /// Point every extra of a library at a live file of the title it belongs to.
 /// Runs with each change of the inventory, so the parent's rating and matches
@@ -2524,44 +2569,49 @@ async fn link_extras(conn: &Connection, library_id: &str) -> Result<()> {
     }
     let mut rows = conn
         .query(
-            "SELECT rel_path, file_id, match_state, media_kind, title, tmdb_id, imdb_id, work_id,
-                    local_show_id
+            "SELECT rel_path, file_id, media_kind, title, year, certification, tmdb_id, imdb_id,
+                    work_id, local_show_id
              FROM local_files WHERE library_id=?1 AND missing_since IS NULL",
             (library_id,),
         )
         .await?;
-    let mut files: BTreeMap<String, (String, bool, Identity)> = BTreeMap::new();
+    let mut files: BTreeMap<String, (String, Identity)> = BTreeMap::new();
     while let Some(r) = rows.next().await? {
-        let matched = r.get::<i64>(2)? != 0;
-        let film = r.get::<String>(3)? == "movie";
-        let identity = if let Some(id) = r.get::<Option<i64>>(5)? {
-            (u8::from(film), id.to_string())
-        } else if let Some(id) = r.get::<Option<String>>(8)? {
-            (2, id)
-        } else if let Some(id) = r.get::<Option<String>>(6)? {
-            (3, id)
-        } else if let Some(id) = r.get::<Option<i64>>(7)? {
-            (4, id.to_string())
+        let film = r.get::<String>(2)? == "movie";
+        let identity = if let Some(id) = r.get::<Option<i64>>(6)? {
+            if film {
+                Identity::Film(id)
+            } else {
+                Identity::Show(id)
+            }
+        } else if let Some(id) = r.get::<Option<String>>(9)? {
+            Identity::LocalShow(id)
+        } else if let Some(id) = r.get::<Option<String>>(7)? {
+            Identity::Imdb(id)
+        } else if let Some(id) = r.get::<Option<i64>>(8)? {
+            Identity::Work(id)
         } else {
-            (5, r.get::<String>(4)?.to_lowercase())
+            Identity::Unmatched {
+                film,
+                title: r.get::<String>(3)?.to_lowercase(),
+                year: r.get(4)?,
+                certification: r.get(5)?,
+            }
         };
-        files.insert(r.get(0)?, (r.get(1)?, matched, identity));
+        files.insert(r.get(0)?, (r.get(1)?, identity));
     }
     drop(rows);
     for folder in folders {
         // '0' is the character after '/'.
-        let inside = || {
-            files
-                .range(format!("{folder}/")..format!("{folder}0"))
-                .map(|(_, file)| file)
-        };
-        // A stray clip next to a matched film says nothing about it.
-        let any_matched = inside().any(|(_, matched, _)| *matched);
-        let mut titles = inside().filter(|(_, matched, _)| *matched || !any_matched);
-        let parent = titles
+        let mut inside = files
+            .range(format!("{folder}/")..format!("{folder}0"))
+            .map(|(_, file)| file);
+        // One file that may be of another film could be the one these are from,
+        // and lend them a rating that is not theirs.
+        let parent = inside
             .next()
-            .filter(|(_, _, identity)| titles.all(|(_, _, other)| other == identity))
-            .map(|(file_id, _, _)| file_id.as_str());
+            .filter(|(_, identity)| inside.all(|(_, other)| other == identity))
+            .map(|(file_id, _)| file_id.as_str());
         conn.prepare_cached(
             "UPDATE local_extras SET parent_file_id=?3
              WHERE library_id=?1 AND parent_dir=?2 AND parent_file_id IS NOT ?3",
@@ -3520,8 +3570,162 @@ mod tests {
             .unwrap();
         assert_eq!(evidence[0].certification.as_deref(), Some("R"));
         assert_eq!(evidence[0].local_libraries, ["lib"]);
-        // Nobody knows which film this is from, so nothing vouches for it.
+        // Nobody knows which film this is from, so nothing vouches for it. A
+        // viewer who may watch unrated titles must not get it for that.
         assert_eq!(evidence[1], crate::TitleParentalEvidence::default());
+        assert!(db.local_file("x002").await.unwrap().is_none());
+    }
+
+    /// The unmatched file can be the R-rated film the extra is from.
+    #[tokio::test]
+    async fn a_matched_film_lends_its_rating_to_no_extra_of_a_shared_folder() {
+        let (db, _dir) = test_db("extras-shared").await;
+        let parents = async || {
+            let mut extras = db.local_extra_inventory(None).await.unwrap();
+            extras.sort_by(|a, b| a.file_id.cmp(&b.file_id));
+            let parents: Vec<_> = extras.into_iter().map(|e| e.parent_file_id).collect();
+            parents
+        };
+        scan_extras(
+            &db,
+            &[
+                film(1, "Mixed/Bambi.mkv", Some(6), Some("G")),
+                film(2, "Mixed/Saw.mkv", None, Some("R")),
+                // Both are called the same. Only one is rated.
+                film(3, "Twins/Heat.mkv", None, None),
+                film(4, "Twins/Cut/Heat.mkv", None, Some("R")),
+            ],
+            &[],
+            vec![
+                extra(1, "Mixed/Extras/a.mkv", "Mixed"),
+                extra(2, "Twins/Extras/b.mkv", "Twins"),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(parents().await, [None, None]);
+        assert!(extras_of(&db, movie_key(6)).await.is_empty());
+        for (id, uid) in [("x001", "loc:x001"), ("x002", "loc:x002")] {
+            assert!(db.local_file(id).await.unwrap().is_none(), "{id}");
+            assert!(db.local_file_by_uid(uid).await.unwrap().is_none(), "{id}");
+        }
+
+        // With the other film gone it can only be from this one.
+        scan_extras(&db, &[], &["f002"], vec![], &[]).await;
+        assert_eq!(parents().await, [Some("f001".into()), None]);
+        let pinned = db.local_file("x001").await.unwrap().unwrap();
+        assert!(db.local_probe_status(&pinned).await.unwrap().is_some());
+
+        // What is already playing ends with its title, before any scan links anew.
+        db.lock_write_conn()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE local_files SET missing_since='2026' WHERE file_id='f001'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(db.local_probe_status(&pinned).await.unwrap().is_none());
+        assert!(db.local_file("x001").await.unwrap().is_none());
+    }
+
+    /// Not every scan names the libraries it changes.
+    #[tokio::test]
+    async fn extras_are_linked_by_scans_of_extras_or_lost_files_alone() {
+        let (db, _dir) = test_db("extras-alone").await;
+        db.apply_local_scan(
+            &[library()],
+            &[
+                film(1, "Dune/Dune.mkv", Some(5), None),
+                film(2, "Dune/Other.mkv", Some(6), None),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+        let publish = async |gone: &[String], updates: Vec<LocalExtraUpdate>| {
+            let extras = LocalExtraChanges {
+                updates,
+                missing: vec![],
+            };
+            db.publish_local_scan(&[], &[], gone, &LocalShowChanges::default(), &extras)
+                .await
+                .unwrap();
+        };
+        publish(&[], vec![extra(1, "Dune/Extras/a.mkv", "Dune")]).await;
+        assert!(extras_of(&db, movie_key(5)).await.is_empty());
+        publish(&["f002".into()], vec![]).await;
+        assert_eq!(extras_of(&db, movie_key(5)).await, ["x001"]);
+        publish(&[], vec![extra(2, "Dune/Extras/b.mkv", "Dune")]).await;
+        assert_eq!(extras_of(&db, movie_key(5)).await, ["x001", "x002"]);
+    }
+
+    /// A featurette is watched from its film. It is no film of the viewer's.
+    #[tokio::test]
+    async fn extras_keep_their_progress_and_stay_out_of_continue_watching_and_history() {
+        use velvet_proto::{MediaItem, MediaKind, WatchProgress};
+        let (db, _dir) = test_db("extras-progress").await;
+        scan_extras(
+            &db,
+            &[
+                film(1, "Dune/Dune.mkv", Some(5), None),
+                film(2, "Clip.mkv", None, None),
+            ],
+            &[],
+            vec![extra(1, "Dune/Extras/a.mkv", "Dune")],
+            &[],
+        )
+        .await;
+        for (media_id, percent) in [
+            ("local:x001", 40.0),
+            ("local:f002", 30.0),
+            ("movie:5", 20.0),
+        ] {
+            db.upsert_watch_progress(&WatchProgress {
+                media_id: media_id.into(),
+                kind: MediaKind::Movie,
+                title: media_id.into(),
+                season: None,
+                episode: None,
+                position_secs: f64::from(percent) * 60.0,
+                duration_secs: Some(6000.0),
+                percent,
+                watched: false,
+                last_played: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        }
+        let check = async || {
+            let ids = |items: Vec<MediaItem>| {
+                let mut ids: Vec<String> = items
+                    .into_iter()
+                    .map(|item| item.progress.map_or(item.id, |row| row.media_id))
+                    .collect();
+                ids.sort();
+                ids
+            };
+            let titles = ["local:f002", "movie:5"];
+            let home = db.build_home_snapshot("test").await.unwrap();
+            let rail = home.rails.into_iter().find(|r| r.id == "continue-movies");
+            assert_eq!(ids(rail.unwrap().items), titles);
+            let (page, more) = db.history_items("movies", 1, 2).await.unwrap();
+            assert_eq!(ids(page), titles);
+            assert!(!more);
+            let mixed = db
+                .history_items_by_batch("mixed", 1, 9, async |batch| Ok(batch))
+                .await
+                .unwrap();
+            assert_eq!(ids(mixed.0), titles);
+        };
+        check().await;
+        let titles = [("local:x001", MediaKind::Movie)];
+        let rows = db.watch_progress_for_titles(&titles).await.unwrap();
+        assert_eq!(rows[0][0].percent, 40.0);
+        // One whose file is away for now is no film either.
+        scan_extras(&db, &[], &[], vec![], &["x001"]).await;
+        check().await;
     }
 
     /// 0x5610 had neither extras nor the columns folder cards are made of.
@@ -3543,7 +3747,7 @@ mod tests {
             conn.execute_batch(
                 "DROP TABLE local_extras;
                  ALTER TABLE local_files DROP COLUMN duration_secs;
-                 ALTER TABLE adapter_items DROP COLUMN folder;",
+                 ALTER TABLE adapter_items DROP COLUMN videos_json;",
             )
             .await
             .unwrap();

@@ -769,6 +769,8 @@ pub(super) async fn sync_locked(
         let mut library_keys = raw.library_keys;
         library_keys.sort();
         library_keys.dedup();
+        let mut videos = raw.videos;
+        videos.sort_by(|a, b| a.library.cmp(&b.library));
 
         let db_item = AdapterItem {
             certification: raw.certification,
@@ -778,7 +780,7 @@ pub(super) async fn sync_locked(
             upstream_id: raw.upstream_id,
             parent_upstream_id: raw.parent_upstream_id,
             media_kind,
-            folder: raw.folder,
+            videos,
             norm_title: velvet_db::adapters::normalize_title(&raw.title),
             title: raw.title,
             year: raw.year,

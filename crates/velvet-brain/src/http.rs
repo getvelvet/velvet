@@ -5683,6 +5683,7 @@ async fn progress_batch(
     }
     for (idx, item) in items.iter_mut().enumerate() {
         item.media_id = item.media_id.trim().to_string();
+        crate::local::canonical_id(&mut item.media_id);
         if item.media_id.is_empty() {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
@@ -8390,6 +8391,25 @@ mod tests {
             "the addon's [RD+] marker is not Velvet's debrid cache"
         );
         assert!(resolved.auto_play.is_none());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // A home video on the viewer's own server is asked for by its item id. No
+        // addon hears of it, even when the client is mistaken about its ids.
+        let home_video = format!("adapter:den.{}", "0".repeat(32));
+        let response = client
+            .post(format!("{base}/api/v1/streams/resolve"))
+            .json(&json!({
+                "media_id": home_video,
+                "ids": {"tmdb": 603, "imdb": "tt0133093"},
+                "kind": "movie",
+                "title": "Our wedding",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let resolved: velvet_proto::StreamResolveResponse = response.json().await.unwrap();
+        assert!(resolved.candidates.is_empty(), "{:?}", resolved.candidates);
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         let report = state.plugins.probe_addons().await;

@@ -8141,8 +8141,9 @@
   }
 
   /**
-   * `quiet` refreshes the shelf list only: the open grid stays unless its shelf is gone. A `visit`
-   * just checks what is still good, so no answer changes nothing.
+   * `quiet` refreshes the shelf list only: the open grid stays unless its shelf is gone. The
+   * Library's own grid is asked for again when titles moved between its tabs. A `visit` just
+   * checks what is still good, so no answer changes nothing.
    */
   async function loadBrowse({ quiet = false, visit = false } = {}) {
     // Set now so a tab hop can't start a second load; reset below on failure.
@@ -8151,6 +8152,7 @@
     const load = ++browse.loads;
     const epoch = profiles.epoch;
     const before = quiet ? JSON.stringify([browse.categories, browse.library]) : null;
+    const libraryBefore = JSON.stringify(browse.library);
     if (!quiet) {
       browse.warmTries = 0;
       loadContinue();
@@ -8230,7 +8232,8 @@
       return;
     }
     if (quiet && before === JSON.stringify([browse.categories, browse.library])) return;
-    selectSection(browse.section, { force: true, keepFeed: quiet });
+    const libraryChanged = browse.section === "library" && libraryBefore !== JSON.stringify(browse.library);
+    selectSection(browse.section, { force: true, keepFeed: quiet && !libraryChanged });
   }
 
   let continueGen = 0;
@@ -13513,7 +13516,8 @@
         .map((entry) => ({ key: cleanText(entry?.key), name: cleanText(entry?.name) || cleanText(entry?.key) }))
         .filter((entry) => entry.key)
         .slice(0, 64),
-      tabLibraries: cleanList(raw.tab_libraries),
+      // All of them: a save sends the whole list back.
+      tabLibraries: cleanList(raw.tab_libraries, Infinity),
     };
   }
 
@@ -14587,8 +14591,8 @@
     return panel;
   }
 
-  const hasServerTab = (server, entry) => server.tabLibraries
-    .some((tab) => tab === entry.key || tab.toLowerCase() === entry.name.toLowerCase());
+  const namesLibrary = (tab, entry) => tab === entry.key || tab.toLowerCase() === entry.name.toLowerCase();
+  const hasServerTab = (server, entry) => server.tabLibraries.some((tab) => namesLibrary(tab, entry));
 
   /** One switch per library of a server: a Library tab of its own, or mixed in. */
   function serverTabs(server, ui) {
@@ -14626,6 +14630,8 @@
     const tabs = server.libraryEntries
       .filter((other) => (other.key === entry.key ? next : hasServerTab(server, other)))
       .map((other) => other.key);
+    // A library that isn't listed right now, as its server is away or has too many, keeps its tab.
+    tabs.push(...server.tabLibraries.filter((tab) => !server.libraryEntries.some((other) => namesLibrary(tab, other))));
     ui.busy = action;
     ui.focusAction = action;
     ui.tabsOpen = true;
@@ -14680,7 +14686,8 @@
         : hostCommandLine("Managed on the brain host. Change or remove it there with ", "velvet-brain adapter", "."));
     }
 
-    if (server.enabled && server.libraryEntries.length) card.append(serverTabs(server, ui));
+    // The folders of a WebDAV server are no libraries.
+    if (server.enabled && server.kind !== "webdav" && server.libraryEntries.length) card.append(serverTabs(server, ui));
 
     const actions = element("div", "action-row");
     actions.append(
@@ -15449,9 +15456,11 @@
   }
 
   /** Change one library setting from its card. The brain rescans when it has to. */
+  /** Whether the brain took the change. */
   async function patchLibrary(lib, { action, body, rescans, done, failed }) {
     const ui = getSourceUi("libraries", lib.id);
-    if (ui.busy) return;
+    if (ui.busy) return false;
+    let saved = false;
     ui.busy = action;
     ui.focusAction = action;
     ui.confirmRemove = false;
@@ -15459,6 +15468,7 @@
     rerenderSourceCard("libraries", lib.id);
     try {
       const res = await apiJson(`${SOURCE_PATHS.libraries}/${encodeURIComponent(lib.id)}`, { method: "PATCH", body, timeoutMs: 15000 });
+      saved = true;
       const info = toLibraryInfo(res?.library);
       const data = sources.libraries.data;
       if (info && data) {
@@ -15478,6 +15488,7 @@
       }
     }
     rerenderSourceCard("libraries", lib.id);
+    return saved;
   }
 
   function toggleLibrary(lib) {
@@ -15504,14 +15515,14 @@
 
   async function toggleLibraryTab(lib) {
     const next = !lib.ownTab;
-    await patchLibrary(lib, {
+    const saved = await patchLibrary(lib, {
       action: "tab",
       body: { own_tab: next },
       rescans: false,
       done: next ? `${lib.name} has its own tab` : lib.kind === "videos" ? `${lib.name} is under Collections` : `${lib.name} is back with your other titles`,
       failed: `Couldn’t change ${lib.name}.`,
     });
-    invalidateBrowseShelves();
+    if (saved) invalidateBrowseShelves();
   }
 
   async function rescanLibrary(lib) {

@@ -18,6 +18,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use velvet_artwork::ArtworkVariant;
 use velvet_db::ReleaseFactsRow;
+use velvet_db::adapters::{AdapterFolder, AdapterVideo};
 use velvet_plugins::{AdapterSecret, adapter_timeout_ms, sanitize_label};
 use velvet_proto::{AdapterKind, MediaKind, profiles::AdapterLibraryEntry};
 
@@ -25,7 +26,7 @@ use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, Ada
 use super::xml::{XmlNode, parse_xml};
 use super::{
     AdapterProbeResult, AdaptivePageSizer, MAX_PAGE_REQUESTS, RawAdapterItem, RawAdapterVariant,
-    RawWatchObservation, clamp_str, normalize_audio_codec, normalize_container,
+    RawWatchObservation, ServerPath, clamp_str, normalize_audio_codec, normalize_container,
     normalize_sub_codec, normalize_video_codec, parse_positive_i64, sanitize_certification,
 };
 use crate::preflight::{AudioTrackJson, EVIDENCE_HDR, EVIDENCE_TRACKS_COMPLETE, SubTrackJson};
@@ -733,24 +734,6 @@ pub(super) async fn crawl(
                     if !valid_plex_key(&item.rating_key) {
                         continue;
                     }
-                    if let Some(&existing_idx) = seen_indices.get(&item.rating_key) {
-                        if !raw_items[existing_idx]
-                            .library_keys
-                            .iter()
-                            .any(|existing| existing == &section_key)
-                        {
-                            raw_items[existing_idx]
-                                .library_keys
-                                .push(section_key.clone());
-                        }
-                        super::merge_certification(
-                            &mut raw_items[existing_idx].certification,
-                            item.content_rating
-                                .as_deref()
-                                .and_then(sanitize_certification),
-                        );
-                        continue;
-                    }
                     if let Some(raw) = convert_plex_item(
                         item,
                         None,
@@ -758,6 +741,10 @@ pub(super) async fn crawl(
                         &section_key,
                         secret.import_watch_state,
                     ) {
+                        if let Some(&existing) = seen_indices.get(&raw.upstream_id) {
+                            raw_items[existing].merge(raw);
+                            continue;
+                        }
                         if raw_items.len() >= MAX_ITEMS {
                             complete = false;
                             break;
@@ -782,28 +769,13 @@ pub(super) async fn crawl(
                         .grandparent_rating_key
                         .as_deref()
                         .and_then(|k| show_map.get(k));
-                    if let Some(&existing_idx) = seen_indices.get(&ep.rating_key) {
-                        if !raw_items[existing_idx]
-                            .library_keys
-                            .iter()
-                            .any(|existing| existing == &section_key)
-                        {
-                            raw_items[existing_idx]
-                                .library_keys
-                                .push(section_key.clone());
-                        }
-                        super::merge_certification(
-                            &mut raw_items[existing_idx].certification,
-                            ep.content_rating
-                                .as_deref()
-                                .and_then(sanitize_certification)
-                                .or_else(|| parent.and_then(|s| s.content_rating.clone())),
-                        );
-                        continue;
-                    }
                     if let Some(raw) =
                         convert_plex_item(ep, parent, None, &section_key, secret.import_watch_state)
                     {
+                        if let Some(&existing) = seen_indices.get(&raw.upstream_id) {
+                            raw_items[existing].merge(raw);
+                            continue;
+                        }
                         if raw_items.len() >= MAX_ITEMS {
                             complete = false;
                             break;
@@ -1135,6 +1107,22 @@ pub(crate) fn parse_plex_guids(
     (tmdb, imdb, tvdb)
 }
 
+/// The folder directly below the innermost of `locations` that `file` is in. Plex
+/// has no id for it, so its path is what tells it from another.
+fn folder_of(locations: &[PlexLocation], file: &str) -> Option<AdapterFolder> {
+    let file = ServerPath::parse(file)?;
+    let folder = locations
+        .iter()
+        .filter_map(|root| ServerPath::parse(&root.path))
+        .filter(|root| root.holds(&file))
+        .max_by_key(ServerPath::depth)?
+        .top_folder(&file)?;
+    Some(AdapterFolder {
+        id: folder.id(),
+        name: ServerPath::display_name(&[folder.name()]),
+    })
+}
+
 fn convert_plex_item(
     item: PlexMetadata,
     parent_show: Option<&ShowMeta>,
@@ -1198,17 +1186,20 @@ fn convert_plex_item(
         MediaKind::Series
     };
 
-    let folder = videos.and_then(|locations| {
-        let file = item
-            .media
-            .iter()
-            .flat_map(|media| &media.parts)
-            .find_map(|part| part.file.as_deref())?;
-        locations
-            .iter()
-            .find_map(|root| super::top_folder(&root.path, file))
-            .map(|name| clamp_str(name, 512))
-    });
+    let title = clamp_str(display_title, 512);
+    let videos = videos
+        .map(|locations| AdapterVideo {
+            library: section_key.to_owned(),
+            title: title.clone(),
+            folder: item
+                .media
+                .iter()
+                .flat_map(|media| &media.parts)
+                .find_map(|part| part.file.as_deref())
+                .and_then(|file| folder_of(locations, file)),
+        })
+        .into_iter()
+        .collect();
     // Most items have a single playable edition.
     let mut variants = Vec::with_capacity(1);
     for media in item.media {
@@ -1321,7 +1312,7 @@ fn convert_plex_item(
         upstream_id: item.rating_key,
         parent_upstream_id: item.grandparent_rating_key,
         media_kind,
-        title: clamp_str(display_title, 512),
+        title,
         year: item.year.filter(|&y| (1880..=2100).contains(&y)),
         overview: clamp_str(item.summary.as_deref().unwrap_or(""), 8192),
         genres,
@@ -1341,7 +1332,7 @@ fn convert_plex_item(
         certification,
         library_keys: vec![section_key.to_owned()],
         video,
-        folder,
+        videos,
     })
 }
 

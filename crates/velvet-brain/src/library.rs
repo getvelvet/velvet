@@ -23,12 +23,12 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use chrono::DateTime;
 use futures::StreamExt;
-use velvet_db::adapters::AdapterItem;
-use velvet_db::local::{LocalTitleKey, VIDEO_KIND, push_label, same_label};
+use velvet_db::adapters::{AdapterItem, AdapterVideo};
+use velvet_db::local::{LocalTitleKey, push_label, same_label};
 use velvet_proto::profiles::{AdapterLibraryEntry, Profile};
 use velvet_proto::{
-    AdaptivePalette, AliasState, CollectionDetail, CollectionEntry, DiscoveryCategory, ExtraItem,
-    FeedPageResponse, LibraryCustomTab, LibraryDiscoverySummary, LibraryFacetsResponse,
+    AdapterKind, AdaptivePalette, AliasState, CollectionDetail, CollectionEntry, DiscoveryCategory,
+    ExtraItem, FeedPageResponse, LibraryCustomTab, LibraryDiscoverySummary, LibraryFacetsResponse,
     LibrarySourceFacet, LibraryWatchFilter, MediaItem, MediaKind, UnitKind, WatchProgress,
     WatchReceipt,
 };
@@ -46,7 +46,7 @@ pub(crate) enum LibrarySection {
     Movies,
     Tv,
     Anime,
-    /// Home videos without a tab of their own, and folders no show can list.
+    /// Libraries of home videos without a tab of their own.
     Collections,
     /// A library with a tab of its own, by [`Tab::id`].
     Custom(String),
@@ -133,27 +133,36 @@ struct Tab {
     label: String,
 }
 
+/// Whether a library's own id can be part of a tab's. It may hold anything.
+fn plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// No two libraries get the same id. A plain one has a dot only between an
+/// adapter and its library. The other two can't be plain: an adapter's id has no
+/// `_`, and a plain key no dot.
 impl Tab {
     fn local(cfg: &crate::local::LocalLibraryConfig) -> Self {
-        // Hand-written ids may hold anything.
-        let plain = cfg
-            .id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
         Self {
-            id: if plain {
+            id: if plain_id(&cfg.id) {
                 cfg.id.clone()
             } else {
-                format!("local.{}", folder_hash(&cfg.id))
+                format!("local_.{}", folder_hash(&cfg.id))
             },
             label: cfg.name.clone(),
         }
     }
 
-    /// No local id has a dot.
     fn adapter(adapter_id: &str, library: &AdapterLibraryEntry) -> Self {
         Self {
-            id: format!("{adapter_id}.{}", library.key),
+            id: if plain_id(&library.key) {
+                format!("{adapter_id}.{}", library.key)
+            } else {
+                format!("{adapter_id}..{}", folder_hash(&library.key))
+            },
             label: library.name.clone(),
         }
     }
@@ -199,8 +208,10 @@ impl Shelves {
             .enabled_adapter_ids()
             .into_iter()
             .filter_map(|id| {
-                let tabs = state.adapters.configured(&id)?.tab_libraries;
-                (!tabs.is_empty()).then_some((id, tabs))
+                let secret = state.adapters.configured(&id)?;
+                let tabs = secret.tab_libraries;
+                // The folders of a WebDAV server are no libraries of its own.
+                (has_library_tabs(secret.kind) && !tabs.is_empty()).then_some((id, tabs))
             })
             .collect();
         if wanted.is_empty() {
@@ -229,36 +240,62 @@ impl Shelves {
         Ok(shelves)
     }
 
-    /// Where a media-server item is shown to this viewer, with the library that
-    /// puts it there. It can be in several libraries, and each one counts for
-    /// itself: a tab takes nothing away from Movies that Movies has as well.
-    fn of_adapter(&self, profile: &Profile, item: &AdapterItem) -> Vec<(Shelf, String)> {
-        let video = item.media_kind == VIDEO_KIND;
-        let ordinary = if video {
-            Shelf::Collections
-        } else {
-            Shelf::Main
-        };
+    /// Where a media-server item is shown to this viewer, and as which home
+    /// video if it is one there. It can be in several libraries, and each one
+    /// counts for itself: a tab takes nothing away from Movies that Movies has as
+    /// well, and neither does a library of home videos.
+    fn of_adapter<'a>(
+        &self,
+        profile: &Profile,
+        item: &'a AdapterItem,
+    ) -> Vec<(Shelf, Option<&'a AdapterVideo>)> {
         if item.library_keys.is_empty() {
             let allowed = crate::parental::adapter_library_allowed(profile, &item.adapter_id, &[]);
-            return allowed
-                .then(|| (ordinary, String::new()))
-                .into_iter()
-                .collect();
+            return allowed.then_some((Shelf::Main, None)).into_iter().collect();
         }
-        let mut found: Vec<(Shelf, String)> = Vec::new();
+        let mut found: Vec<(Shelf, Option<&AdapterVideo>)> = Vec::new();
         for key in &item.library_keys {
             let keys = std::slice::from_ref(key);
             if !crate::parental::adapter_library_allowed(profile, &item.adapter_id, keys) {
                 continue;
             }
+            let video = item.videos.iter().find(|video| video.library == *key);
+            let ordinary = match video {
+                Some(_) => &Shelf::Collections,
+                None => &Shelf::Main,
+            };
             let place = (item.adapter_id.clone(), key.clone());
-            let shelf = self.adapter_tabs.get(&place).unwrap_or(&ordinary);
-            if !found.iter().any(|(have, _)| have == shelf) {
-                found.push((shelf.clone(), key.clone()));
+            let shelf = self.adapter_tabs.get(&place).unwrap_or(ordinary);
+            // Two libraries of home videos can file it in two folders.
+            let again = |(have, other): &(Shelf, Option<&AdapterVideo>)| {
+                have == shelf
+                    && [video, *other]
+                        .iter()
+                        .all(|video| video.is_none_or(|video| video.folder.is_none()))
+            };
+            if !found.iter().any(again) {
+                found.push((shelf.clone(), video));
             }
         }
         found
+    }
+}
+
+/// Whether the libraries of such a server can have a Library tab of their own.
+pub(crate) fn has_library_tabs(kind: AdapterKind) -> bool {
+    matches!(kind, AdapterKind::Jellyfin | AdapterKind::Plex)
+}
+
+/// A media-server item as the home video one of its libraries has it for. What
+/// it may be in another library is no part of that.
+fn adapter_video_card(item: &AdapterItem, video: &AdapterVideo) -> MediaItem {
+    MediaItem {
+        id: format!("adapter:{}", item.item_uid),
+        title: video.title.clone(),
+        kind: MediaKind::Movie,
+        ids: Default::default(),
+        work_id: None,
+        ..crate::adapters::media_item_from_adapter(item, AdaptivePalette::default())
     }
 }
 
@@ -288,6 +325,8 @@ fn folder_hash(name: &str) -> String {
 }
 
 impl Collection {
+    /// `folder` tells the folder from every other one of its library: the name
+    /// of a local one, and the id of one on a media server.
     fn new(source: CollectionSource, folder: &str) -> Self {
         Self {
             source,
@@ -1295,6 +1334,9 @@ async fn browse_shelves(
     with_episodes: bool,
 ) -> Result<Vec<Vec<BrowseEntry>>> {
     let mut dedupers: Vec<EntryDeduper> = wanted.iter().map(|_| EntryDeduper::default()).collect();
+    // Videos in folders of a media server. One can be in two folders, and is no
+    // copy of itself then.
+    let mut filed: Vec<Vec<BrowseEntry>> = wanted.iter().map(|_| Vec::new()).collect();
 
     // 1. Live online local library files (filtered by library allowlist before dedup).
     if state.has_local_libraries() {
@@ -1336,22 +1378,9 @@ async fn browse_shelves(
                     always: video,
                 })
             });
-            // A folder of clips in a TV library is one of TV Shows and a
-            // collection as well.
-            let places: Vec<usize> = wanted
-                .iter()
-                .enumerate()
-                .filter(|(_, want)| {
-                    *want == shelf
-                        || (**want == Shelf::Collections
-                            && *shelf == Shelf::Main
-                            && folder.is_some())
-                })
-                .map(|(at, _)| at)
-                .collect();
-            if places.is_empty() {
+            let Some(at) = wanted.iter().position(|want| want == shelf) else {
                 continue;
-            }
+            };
             let added_epoch = local_added_epoch(row.file.revision.mtime_ns, &row.indexed_at);
             let sort_title = match row.file.local_show_id.as_deref() {
                 Some(id) => state
@@ -1395,13 +1424,7 @@ async fn browse_shelves(
                 entry.genres = genres;
             }
             entry.folder = folder;
-            for (n, at) in places.iter().enumerate() {
-                if n + 1 == places.len() {
-                    dedupers[*at].insert(entry);
-                    break;
-                }
-                dedupers[*at].insert(entry.clone());
-            }
+            dedupers[at].insert(entry);
         }
     }
 
@@ -1431,11 +1454,11 @@ async fn browse_shelves(
             })
             .collect();
         for (item, indexed_at) in rows {
-            let places: Vec<(usize, String)> = shelves
+            let places: Vec<(usize, Option<&AdapterVideo>)> = shelves
                 .of_adapter(profile, &item)
                 .into_iter()
-                .filter_map(|(shelf, key)| {
-                    Some((wanted.iter().position(|want| *want == shelf)?, key))
+                .filter_map(|(shelf, video)| {
+                    Some((wanted.iter().position(|want| *want == shelf)?, video))
                 })
                 .collect();
             if places.is_empty() {
@@ -1453,30 +1476,40 @@ async fn browse_shelves(
             );
             let episodes = episodes.remove(&item.item_uid).unwrap_or_default();
             let mut entry = BrowseEntry::new(card, added_epoch, source).with_episodes(episodes);
-            entry.genres = item.genres;
-            for (at, library) in places {
+            entry.genres = item.genres.clone();
+            for (at, video) in places {
                 let mut entry = entry.clone();
-                entry.folder = item.folder.as_ref().map(|name| {
-                    let id = item.adapter_id.clone();
-                    let source = CollectionSource::Adapter { id, library };
-                    Arc::new(FolderCard {
-                        collection: Collection::new(source, name),
-                        title: name.clone(),
-                        always: true,
-                    })
-                });
-                dedupers[at].insert(entry);
+                let Some(video) = video else {
+                    dedupers[at].insert(entry);
+                    continue;
+                };
+                entry.card = MediaItem {
+                    owned: Some(true),
+                    ..adapter_video_card(&item, video)
+                };
+                entry.copies = BTreeMap::from([(entry.card.id.clone(), BTreeSet::new())]);
+                let Some(folder) = &video.folder else {
+                    dedupers[at].insert(entry);
+                    continue;
+                };
+                let source = CollectionSource::Adapter {
+                    id: item.adapter_id.clone(),
+                    library: video.library.clone(),
+                };
+                entry.folder = Some(Arc::new(FolderCard {
+                    collection: Collection::new(source, &folder.id),
+                    title: folder.name.clone(),
+                    always: true,
+                }));
+                filed[at].push(entry);
             }
         }
     }
 
     let mut out = Vec::with_capacity(wanted.len());
-    for (deduper, shelf) in dedupers.into_iter().zip(wanted) {
-        let mut entries = group_folders(state, profile, deduper.into_vec()).await?;
-        if *shelf == Shelf::Collections {
-            // One stray file of a TV library is no collection.
-            entries.retain(|e| e.is_folder() || e.folder.as_ref().is_none_or(|f| f.always));
-        }
+    for (deduper, mut entries) in dedupers.into_iter().zip(filed) {
+        entries.extend(deduper.into_vec());
+        let mut entries = group_folders(state, profile, entries).await?;
         enrich_entries(state, &mut entries).await?;
         out.push(entries);
     }
@@ -2017,21 +2050,20 @@ pub(crate) async fn collection(
             let mut files = state.db.adapter_video_files(id).await?;
             let adapter = std::slice::from_ref(id);
             for (item, indexed_at) in state.db.adapter_browse_rows(adapter).await? {
-                if item.media_kind != VIDEO_KIND
-                    || !item.library_keys.contains(library)
-                    || item.folder.as_deref().map(folder_hash).as_ref() != Some(&wanted.hash)
-                {
+                let in_folder = item.videos.iter().find_map(|video| {
+                    let folder = video.folder.as_ref()?;
+                    (video.library == *library && folder_hash(&folder.id) == wanted.hash)
+                        .then_some((video, folder))
+                });
+                let Some((video, folder)) = in_folder else {
                     continue;
-                }
+                };
                 let Some((filename, duration_ms)) = files.remove(&item.item_uid) else {
                     continue;
                 };
-                title = title.or_else(|| item.folder.clone());
+                title = title.or_else(|| Some(folder.name.clone()));
                 videos.push(Video {
-                    card: crate::adapters::media_item_from_adapter(
-                        &item,
-                        AdaptivePalette::default(),
-                    ),
+                    card: adapter_video_card(&item, video),
                     filename,
                     duration_secs: duration_ms
                         .map(|ms| ms / 1000)
@@ -2324,7 +2356,7 @@ mod tests {
 
     fn jellyfin_item() -> AdapterItem {
         AdapterItem {
-            folder: None,
+            videos: Vec::new(),
             item_uid: "jf-dune".into(),
             adapter_id: "jf-home".into(),
             upstream_id: "up-dune".into(),
@@ -3623,6 +3655,86 @@ mod tests {
         assert_eq!(parse_library_feed("library:movies:bogus", None), None);
         assert_eq!(parse_library_feed("library:movies", Some("bogus")), None);
         assert_eq!(parse_library_feed("library:movies:az:extra", None), None);
+    }
+
+    /// Libraries can be called anything, and an adapter can be called `local`.
+    #[tokio::test]
+    async fn every_library_tab_has_a_feed_of_its_own() {
+        let scratch = library_scratch();
+        let hash = folder_hash("Concerts: Live");
+        let locals = ["clips", "Concerts: Live", "Concerts Live"]
+            .iter()
+            .enumerate()
+            .map(|(n, id)| LocalLibraryConfig {
+                id: (*id).into(),
+                name: (*id).into(),
+                own_tab: true,
+                ..make_local_cfg(scratch.path(), &n.to_string(), LocalLibraryKind::Videos)
+            })
+            .collect();
+        let (_, state, dir) = test_server(locals, SecretConfig::default()).await;
+        let keys = ["7", "Concerts: Live", "Concerts. Live", &hash];
+        let tabs_of = |kind| velvet_plugins::AdapterSecret {
+            kind,
+            url: "https://fixture.invalid".into(),
+            enabled: true,
+            tab_libraries: keys.map(String::from).to_vec(),
+            ..Default::default()
+        };
+        let servers = [
+            ("local", AdapterKind::Plex),
+            ("den", AdapterKind::Jellyfin),
+            ("nas", AdapterKind::Webdav),
+        ];
+        let secrets = servers.map(|(id, kind)| (id.to_owned(), tabs_of(kind)));
+        for (id, secret) in &secrets {
+            let scope = AdapterScope {
+                adapter_id: id.clone(),
+                kind: secret.kind.as_str().into(),
+                library_entries: keys
+                    .map(|key| AdapterLibraryEntry {
+                        key: key.into(),
+                        name: key.into(),
+                    })
+                    .to_vec(),
+                scope_key: crate::adapters::compute_scope_key(secret),
+                ..jellyfin_scope()
+            };
+            state
+                .db
+                .publish_adapter_sync(&scope, &[], &HashSet::new(), &HashSet::new(), true)
+                .await
+                .unwrap();
+        }
+        state
+            .adapters
+            .replace_configs(&secrets.into_iter().collect());
+
+        let profile = Profile::everyone();
+        let shelves = Shelves::load(&state, &profile).await.unwrap();
+        // The folders of a WebDAV server are no libraries.
+        assert!(!shelves.tabs.iter().any(|tab| tab.id.starts_with("nas")));
+        assert_eq!(shelves.tabs.len(), 3 + 2 * keys.len());
+        let ids: HashSet<&str> = shelves.tabs.iter().map(|tab| tab.id.as_str()).collect();
+        assert_eq!(ids.len(), shelves.tabs.len(), "{ids:?}");
+        for plain in ["clips", "den.7", "local.7"] {
+            assert!(ids.contains(plain), "{ids:?}");
+        }
+        for tab in &shelves.tabs {
+            let section = LibrarySection::Custom(tab.id.clone());
+            for (feed, sort) in [
+                (tab.feed(), LibrarySort::Recent),
+                (format!("{}:az", tab.feed()), LibrarySort::Az),
+            ] {
+                assert_eq!(
+                    parse_library_feed(&feed, None),
+                    Some((section.clone(), sort)),
+                    "{feed}"
+                );
+            }
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

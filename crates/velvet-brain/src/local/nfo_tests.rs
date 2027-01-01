@@ -2578,7 +2578,7 @@ async fn an_outage_marks_no_more_than_the_season_shows() {
     };
     let update = AdapterItemUpdate {
         item: AdapterItem {
-            folder: None,
+            videos: Vec::new(),
             item_uid: "adp:den:1".into(),
             adapter_id: "den".into(),
             upstream_id: "1".into(),

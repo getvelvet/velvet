@@ -1823,6 +1823,23 @@ async fn security_ssrf_redirects_http_policy_and_secret_redaction() {
     let saved = load_secrets(&brain.state.config.secrets_path).unwrap();
     assert_eq!(saved.adapters["pub-jf"].tab_libraries, ["Home Videos"]);
     assert_eq!(set_tabs("lan-jf").await, StatusCode::CONFLICT);
+    // The folders of a WebDAV server are no libraries.
+    let webdav_tabs = brain
+        .client
+        .post(format!("{}/api/v1/setup/adapters", brain.base_url))
+        .header("x-velvet-admin-token", &brain.admin_token)
+        .json(&json!({
+            "id": "pub-dav",
+            "kind": "webdav",
+            "url": "https://dav.example.com/media",
+            "tab_libraries": ["Concerts"],
+            "validate": false,
+            "persist": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(webdav_tabs.status(), StatusCode::BAD_REQUEST);
 
     // E3. Remove and re-add the same adapter ID: generation MUST strictly increase so
     //     any ticket minted before removal can never verify again.

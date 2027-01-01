@@ -69,6 +69,7 @@ pub(crate) async fn mark(
     if media_id.len() > MAX_MEDIA_ID {
         return Err(bad("media_id is too long"));
     }
+    crate::local::canonical_id(&mut media_id);
     if let Some(id) = crate::imdb::known_media_id(state, &media_id).await {
         media_id = id;
     }

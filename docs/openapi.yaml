@@ -4556,7 +4556,7 @@ components:
           items: {$ref: "#/components/schemas/AdapterLibraryEntry"}
         tab_libraries:
           type: array
-          description: Libraries, by key or name, with a Library tab of their own.
+          description: Libraries, by key or name, with a Library tab of their own. Jellyfin and Plex only.
           items: {type: string}
     AdapterKind: {type: string, enum: [jellyfin, plex, webdav]}
     AdapterLibraryEntry:
@@ -7032,7 +7032,7 @@ components:
         libraries: {type: array, items: {type: string}}
         tab_libraries:
           type: array
-          description: Replaces the libraries, by key or name, with a Library tab of their own.
+          description: Replaces the libraries, by key or name, with a Library tab of their own. Jellyfin and Plex only.
           items: {type: string}
         allow_private_network: {type: boolean}
         sync_watch_state: {type: boolean}

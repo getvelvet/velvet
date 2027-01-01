@@ -499,7 +499,7 @@ pub struct LibraryDiscoverySummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_tabs: Vec<LibraryCustomTab>,
     /// True when `library:collections` has something for the viewer: home videos
-    /// without a tab of their own, or folders of videos no show can list.
+    /// without a tab of their own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_collections: bool,
 }

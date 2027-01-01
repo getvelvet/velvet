@@ -19,13 +19,14 @@ use serde::Deserialize;
 use serde_json::json;
 use velvet_artwork::ArtworkVariant;
 use velvet_db::ReleaseFactsRow;
+use velvet_db::adapters::{AdapterFolder, AdapterVideo};
 use velvet_plugins::{AdapterSecret, adapter_timeout_ms, sanitize_label};
 use velvet_proto::{AdapterKind, MediaKind, profiles::AdapterLibraryEntry};
 
 use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
 use super::{
     AdapterProbeResult, AdaptivePageSizer, MAX_PAGE_REQUESTS, RawAdapterItem, RawAdapterVariant,
-    RawWatchObservation, clamp_str, normalize_audio_codec, normalize_container,
+    RawWatchObservation, ServerPath, clamp_str, normalize_audio_codec, normalize_container,
     normalize_sub_codec, normalize_video_codec, parse_positive_i64, sanitize_certification,
 };
 use crate::preflight::{AudioTrackJson, EVIDENCE_HDR, EVIDENCE_TRACKS_COMPLETE, SubTrackJson};
@@ -834,29 +835,6 @@ impl Inventory {
                 if !valid_jellyfin_id(&item.id) {
                     return Ok(false);
                 }
-                if let Some(&existing_idx) = self.indices.get(&item.id) {
-                    if let Some(pid) = query.parent_id
-                        && !self.items[existing_idx]
-                            .library_keys
-                            .iter()
-                            .any(|existing| existing == pid)
-                    {
-                        self.items[existing_idx].library_keys.push(pid.to_owned());
-                    }
-                    super::merge_certification(
-                        &mut self.items[existing_idx].certification,
-                        item.official_rating
-                            .as_deref()
-                            .and_then(sanitize_certification)
-                            .or_else(|| {
-                                item.series_id
-                                    .as_deref()
-                                    .and_then(|sid| self.series.get(sid))
-                                    .and_then(|s| s.official_rating.clone())
-                            }),
-                    );
-                    continue;
-                }
                 if let Some(converted) = convert_item(
                     item,
                     &self.series,
@@ -864,6 +842,10 @@ impl Inventory {
                     query.video.then_some(folders.as_slice()),
                     query.secret.import_watch_state,
                 ) {
+                    if let Some(&existing) = self.indices.get(&converted.upstream_id) {
+                        self.items[existing].merge(converted);
+                        continue;
+                    }
                     if self.items.len() >= MAX_ITEMS {
                         return Ok(false);
                     }
@@ -960,8 +942,39 @@ struct ItemsQuery<'a> {
 
 /// A folder directly below a library.
 struct Folder {
-    path: String,
-    name: String,
+    path: ServerPath,
+    shown: AdapterFolder,
+}
+
+impl Folder {
+    fn read(item: JfItem) -> Option<Self> {
+        if !item.item_type.eq_ignore_ascii_case("Folder") {
+            return None;
+        }
+        let path = ServerPath::parse(&item.path?)?;
+        Some(Self {
+            shown: AdapterFolder {
+                // Names are shortened for display, and two can be the same.
+                id: if item.id.trim().is_empty() {
+                    path.id()
+                } else {
+                    item.id
+                },
+                name: ServerPath::display_name(&[&item.name, path.name()]),
+            },
+            path,
+        })
+    }
+}
+
+/// The innermost of `folders` that `file` is in.
+fn folder_of(folders: &[Folder], file: &str) -> Option<AdapterFolder> {
+    let file = ServerPath::parse(file)?;
+    folders
+        .iter()
+        .filter(|folder| folder.path.holds(&file))
+        .max_by_key(|folder| folder.path.depth())
+        .map(|folder| folder.shown.clone())
 }
 
 impl ItemsQuery<'_> {
@@ -1020,12 +1033,7 @@ impl ItemsQuery<'_> {
                 ])
                 .await?;
             let got = page.items.len();
-            folders.extend(page.items.into_iter().filter_map(|item| {
-                Some(Folder {
-                    path: item.path?,
-                    name: item.name,
-                })
-            }));
+            folders.extend(page.items.into_iter().filter_map(Folder::read));
             start += got;
             if got == 0 || start >= page.total_record_count {
                 break;
@@ -1143,15 +1151,19 @@ fn convert_item(
         MediaKind::Series
     };
 
-    let folder = videos
-        .zip(item.path.as_deref())
-        .and_then(|(folders, path)| {
-            folders.iter().find(|folder| {
-                path.strip_prefix(folder.path.trim_end_matches(['/', '\\']))
-                    .is_some_and(|rest| rest.starts_with(['/', '\\']))
-            })
+    let title = clamp_str(display_title, 512);
+    let videos = videos
+        .zip(view_id)
+        .map(|(folders, library)| AdapterVideo {
+            library: library.to_owned(),
+            title: title.clone(),
+            folder: item
+                .path
+                .as_deref()
+                .and_then(|path| folder_of(folders, path)),
         })
-        .and_then(|folder| sanitize_label(&folder.name));
+        .into_iter()
+        .collect();
     let sources = if item.media_sources.is_empty() {
         vec![JfMediaSource {
             id: Some(item.id.clone()),
@@ -1286,7 +1298,7 @@ fn convert_item(
         upstream_id: item.id,
         parent_upstream_id: item.series_id.filter(|_| !video),
         media_kind,
-        title: clamp_str(display_title, 512),
+        title,
         year: item.production_year.filter(|&y| (1880..=2100).contains(&y)),
         overview: clamp_str(item.overview.as_deref().unwrap_or(""), 8192),
         genres: genres
@@ -1310,7 +1322,7 @@ fn convert_item(
         certification,
         library_keys: view_id.map(|id| vec![id.to_owned()]).unwrap_or_default(),
         video,
-        folder,
+        videos,
     })
 }
 

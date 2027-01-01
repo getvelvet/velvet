@@ -1196,6 +1196,7 @@ pub(crate) async fn progress(
     );
     let mut progress = report.progress;
     progress.media_id = progress.media_id.trim().to_string();
+    crate::local::canonical_id(&mut progress.media_id);
     if progress.media_id.is_empty()
         || !progress.position_secs.is_finite()
         || progress.position_secs < 0.0

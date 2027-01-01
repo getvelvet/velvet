@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use velvet_db::VelvetDb;
 use velvet_db::adapters::{
-    AdapterCandidateRow, AdapterItem, AdapterScope, AdapterSidecar, AdapterUnit,
+    AdapterCandidateRow, AdapterItem, AdapterScope, AdapterSidecar, AdapterUnit, AdapterVideo,
 };
 use velvet_plugins::{
     AdapterSecret, MAX_ADAPTER_TIMEOUT_MS, MAX_ADAPTERS, MIN_ADAPTER_TIMEOUT_MS, NetworkScope,
@@ -249,13 +249,33 @@ pub struct RawAdapterItem {
     pub watch: Option<RawWatchObservation>,
     pub certification: Option<String>,
     pub library_keys: Vec<String>,
-    /// From a library of home videos or clips: never looked up as a film.
+    /// Only in libraries of home videos or clips: never looked up as a film.
     pub video: bool,
-    /// The top-level folder of its library a `video` is in.
-    pub folder: Option<String>,
+    /// What it is in each library of home videos or clips.
+    pub videos: Vec<AdapterVideo>,
 }
 
 impl RawAdapterItem {
+    /// Add what another library says about the same item. Each keeps its own
+    /// word, whichever was read first: a film stays one in Movies, and a home
+    /// video stays in its folder.
+    fn merge(&mut self, mut other: Self) {
+        if self.video && !other.video {
+            std::mem::swap(self, &mut other);
+        }
+        merge_certification(&mut self.certification, other.certification);
+        for key in other.library_keys {
+            if !self.library_keys.contains(&key) {
+                self.library_keys.push(key);
+            }
+        }
+        for video in other.videos {
+            if !self.videos.iter().any(|v| v.library == video.library) {
+                self.videos.push(video);
+            }
+        }
+    }
+
     /// The `media_kind` of its inventory row.
     pub fn stored_kind(&self) -> &'static str {
         if self.video {
@@ -1857,6 +1877,11 @@ async fn update_adapter(
         if tabs.len() > 64 {
             return Err(invalid_adapter("too many library tabs (max 64)"));
         }
+        if !tabs.is_empty() && !crate::library::has_library_tabs(kind) {
+            return Err(invalid_adapter(
+                "only the libraries of Jellyfin and Plex can have a tab of their own",
+            ));
+        }
         next_secret.tab_libraries = tabs.iter().filter_map(|l| sanitize_label(l)).collect();
     }
     if let Some(sync_ws) = req.sync_watch_state {
@@ -2154,14 +2179,106 @@ async fn revoke_ticket(
 // Shared Normalization Helpers
 // ---------------------------------------------------------------------------
 
-/// The folder directly below `root` that `file` is in, in either path style.
-pub(crate) fn top_folder<'a>(root: &str, file: &'a str) -> Option<&'a str> {
-    let separators = ['/', '\\'];
-    let inside = file
-        .strip_prefix(root.trim_end_matches(separators))?
-        .strip_prefix(separators)?;
-    let (folder, _) = inside.split_once(separators)?;
-    (!folder.is_empty()).then_some(folder)
+/// A path of a media server, which can run on another system than this one and
+/// need not write its own paths the same way twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServerPath {
+    /// Its names as they are shown.
+    names: Vec<String>,
+    /// Its names as they compare: Windows doesn't tell `C:` from `c:`.
+    key: Vec<String>,
+}
+
+impl ServerPath {
+    /// `None` for a path that names nothing, such as `/`.
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        let windows = raw.starts_with(r"\\")
+            || matches!(raw.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+        let names: Vec<String> = raw
+            .split(['/', '\\'])
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let key = if windows {
+            names.iter().map(|name| name.to_lowercase()).collect()
+        } else {
+            names.clone()
+        };
+        (!names.is_empty()).then_some(Self { names, key })
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.names.len()
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        self.names.last().map_or("", String::as_str)
+    }
+
+    /// `names` in order, the first that can be shown.
+    pub(crate) fn display_name(names: &[&str]) -> String {
+        names
+            .iter()
+            .find_map(|name| sanitize_label(name))
+            .unwrap_or_else(|| "Folder".into())
+    }
+
+    /// Whether `file` is somewhere below this folder.
+    pub(crate) fn holds(&self, file: &Self) -> bool {
+        file.depth() > self.depth() && file.key.starts_with(&self.key)
+    }
+
+    /// The folder directly below this one that `file` is in.
+    pub(crate) fn top_folder(&self, file: &Self) -> Option<Self> {
+        let depth = self.depth() + 1;
+        (self.holds(file) && file.depth() > depth).then(|| Self {
+            names: file.names[..depth].to_vec(),
+            key: file.key[..depth].to_vec(),
+        })
+    }
+
+    /// The same for every way to write this path.
+    pub(crate) fn id(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"velvet/server-path/v1");
+        for name in &self.key {
+            h.update([0]);
+            h.update(name.as_bytes());
+        }
+        hex::encode(&h.finalize()[..16])
+    }
+}
+
+#[test]
+fn server_paths_compare_in_either_style() {
+    let parse = |raw| ServerPath::parse(raw).unwrap();
+    for (root, file, folder) in [
+        ("/videos/", "/videos/Italy/a.mp4", Some("Italy")),
+        ("/videos", "/videos/Italy/Rome/a.mp4", Some("Italy")),
+        ("/videos", "/videos/a.mp4", None),
+        ("/videos", "/videos2/Italy/a.mp4", None),
+        ("/videos", "/Videos/Italy/a.mp4", None),
+        (r"C:\Videos\", "c:/videos/Italy/a.mp4", Some("Italy")),
+        ("c:/Videos", r"C:\Videos\Italy\a.mp4", Some("Italy")),
+        (r"\\nas\videos", r"\\NAS\Videos\Italy\a.mp4", Some("Italy")),
+    ] {
+        let found = parse(root).top_folder(&parse(file));
+        assert_eq!(
+            found.as_ref().map(ServerPath::name),
+            folder,
+            "{root} {file}"
+        );
+    }
+    for nothing in ["", " ", "/", "\\", "//"] {
+        assert!(ServerPath::parse(nothing).is_none(), "{nothing:?}");
+    }
+    assert_eq!(
+        parse(r"C:\Videos\Italy\").id(),
+        parse("c:/videos/italy").id()
+    );
+    assert_ne!(parse("/videos/Italy").id(), parse("/videos/italy").id());
+    assert_ne!(parse("/a/b c").id(), parse("/a b/c").id());
 }
 
 pub(crate) fn clamp_str(raw: &str, max_chars: usize) -> String {
