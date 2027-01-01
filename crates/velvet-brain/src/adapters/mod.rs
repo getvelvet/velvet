@@ -6,6 +6,7 @@ pub(crate) mod byte_truth;
 pub mod jellyfin;
 pub mod plex;
 pub mod proxy;
+mod schedule;
 pub mod sync;
 pub mod webdav;
 pub mod xml;

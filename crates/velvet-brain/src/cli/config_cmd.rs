@@ -38,6 +38,7 @@ const KEYS: &[Key] = &[
     Key::new("brain", "enable_mdns", Kind::Boolean),
     Key::new("brain", "update_check", Kind::Boolean),
     Key::new("catalog", "warm_interval_mins", Kind::Minutes),
+    Key::new("catalog", "adapter_sync_interval_mins", Kind::Minutes),
     Key::new("catalog", "prewarm_artwork", Kind::Boolean),
     Key::new("scrapers", "builtin", Kind::Boolean),
     Key::new("secrets", "path", Kind::Path),
@@ -122,6 +123,7 @@ pub(super) fn get(cli: &CliOptions, key: Option<Key>) -> Result<Output> {
         },
         "catalog": {
             "warm_interval_mins": c.warm_interval_mins,
+            "adapter_sync_interval_mins": c.adapter_sync_interval_mins,
             "prewarm_artwork": c.prewarm_artwork,
         },
         "scrapers": { "builtin": c.builtin_scrapers },

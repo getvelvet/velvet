@@ -21,6 +21,8 @@ enable_web_remote = true
 [catalog]
 # Background refresh interval for warm Home rails (minutes)
 warm_interval_mins = 30
+# Background library sync for Jellyfin, Plex and WebDAV adapters (minutes). 0 syncs only on request
+adapter_sync_interval_mins = 15
 # Pre-size artwork (JPEG q84 posters/backdrops, lossless WebP clearlogos) + extract adaptive focus RGB
 prewarm_artwork = true
 

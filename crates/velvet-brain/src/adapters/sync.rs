@@ -496,6 +496,16 @@ pub(crate) async fn sync_adapter(
     sync_adapter_timed(state, adapter_id, &mut SyncPhaseTimes::default()).await
 }
 
+/// [`sync_adapter`], or `None` right away if this adapter is already syncing.
+pub(super) async fn try_sync_adapter(
+    state: &BrainState,
+    adapter_id: &str,
+) -> Option<Result<AdapterSyncReceipt, AdapterError>> {
+    let lock = state.adapters.sync_lock(adapter_id);
+    let _guard = lock.try_lock().ok()?;
+    Some(sync_locked(state, adapter_id, &mut SyncPhaseTimes::default()).await)
+}
+
 /// [`sync_adapter`] recording its phase wall times into `times`.
 pub(crate) async fn sync_adapter_timed(
     state: &BrainState,
@@ -505,6 +515,15 @@ pub(crate) async fn sync_adapter_timed(
     // Acquire the per-adapter sync lock BEFORE snapshotting runtime credentials/generation.
     let lock = state.adapters.sync_lock(adapter_id);
     let _guard = lock.lock().await;
+    sync_locked(state, adapter_id, times).await
+}
+
+/// The caller holds this adapter's sync lock.
+async fn sync_locked(
+    state: &BrainState,
+    adapter_id: &str,
+    times: &mut SyncPhaseTimes,
+) -> Result<AdapterSyncReceipt, AdapterError> {
     let mut publication = Publication::begin(state, adapter_id).await?;
     let secret = publication.runtime.secret.clone();
 

@@ -632,6 +632,7 @@ async fn config_preserves_comments_and_resolves_effective_values_without_loading
     let effective = parsed(&dir.run(&["config", "get", "--json"]).await, 0);
     assert_eq!(effective["brain"]["name"], "Living Room");
     assert_eq!(effective["catalog"]["warm_interval_mins"], 0);
+    assert_eq!(effective["catalog"]["adapter_sync_interval_mins"], 15);
     assert!(effective.get("unknown").is_none());
     let env = dir
         .command(&["config", "get", "brain.name", "--json"])
@@ -646,6 +647,7 @@ async fn config_preserves_comments_and_resolves_effective_values_without_loading
     for (key, value) in [
         ("brain.require_auth", "yes"),
         ("catalog.warm_interval_mins", "-1"),
+        ("catalog.adapter_sync_interval_mins", "-1"),
         ("brain.bind_addr", "bad"),
         ("secrets.tmdb_api_key", "test-key-keep"),
     ] {
