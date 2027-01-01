@@ -1385,6 +1385,7 @@ pub async fn prepare_scoped_scan(
             }
             let applied = matcher::apply_nfo(Path::new(&seen.path), &mut parsed, &seen.nfo);
             matcher::apply_metadata(
+                Path::new(&seen.path),
                 &mut parsed,
                 &seen.nfo,
                 standing == Standing::Local || cfg.nfo_precedence == NfoPrecedence::PreferNfo,
@@ -2269,6 +2270,9 @@ impl ShowFolders {
                 tmdb_id,
                 imdb_id,
                 nfo_locked: nfo.locked,
+                tags: nfo.tags.clone(),
+                genres: nfo.genres.clone(),
+                countries: nfo.countries.clone(),
                 poster_path: art.poster,
                 backdrop_path: art.backdrop,
                 clearlogo_path: art.clearlogo,

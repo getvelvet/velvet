@@ -191,11 +191,7 @@ async fn anime_discovery(state: &Arc<BrainState>) -> (StatusCode, Option<String>
 }
 
 async fn feed(state: &Arc<BrainState>, feed: &str) -> (StatusCode, Option<String>, Value) {
-    let params = super::FeedPageParams {
-        page: None,
-        device: None,
-        sort: None,
-    };
+    let params = super::FeedPageParams::default();
     let page = super::feed_page(
         State(state.clone()),
         None,

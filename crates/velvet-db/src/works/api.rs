@@ -1666,6 +1666,39 @@ impl VelvetDb {
         Ok(out)
     }
 
+    /// [`Self::watch_receipts_for_work`] of many works, without recaps. Works
+    /// the viewer never played are absent.
+    pub async fn watch_receipts_for_works(
+        &self,
+        viewer_id: &str,
+        work_ids: &[i64],
+    ) -> Result<HashMap<i64, Vec<WatchReceipt>>> {
+        let mut out: HashMap<i64, Vec<WatchReceipt>> = HashMap::new();
+        let conn = self.lock_conn().await?;
+        for chunk in work_ids.chunks(IN_CHUNK) {
+            let mut params = vec![text(viewer_id)];
+            params.extend(chunk.iter().map(|id| int(*id)));
+            let cols: Vec<String> = RECEIPT_COLS.split(", ").map(|c| format!("r.{c}")).collect();
+            let sql = format!(
+                "SELECT {}, r.timer_stopped, w.domain FROM watch_receipts r \
+                 JOIN works w ON w.work_id = r.work_id \
+                 WHERE r.viewer_id = ?1 AND r.work_id {} AND r.unit_kind != 'recap'",
+                cols.join(", "),
+                padded_in(2, chunk.len(), &mut params)
+            );
+            let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
+            while let Some(row) = rows.next().await? {
+                let Some(domain) = WorkDomain::parse(&col_text(&row, 14)?) else {
+                    continue;
+                };
+                if let Some(receipt) = decode_receipt(&row, domain)? {
+                    out.entry(receipt.work_id).or_default().push(receipt);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// A viewer's most recent receipts across all works.
     pub async fn recent_watch_receipts(
         &self,

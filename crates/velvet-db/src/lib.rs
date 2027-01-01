@@ -164,7 +164,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// going back to an older build stays possible.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x560F;
+const SCHEMA_EPOCH: i64 = 0x5610;
 const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 
 /// Number of pre-migration database snapshots (`<db>.pre-<epoch>`) retained
@@ -1418,6 +1418,29 @@ impl VelvetDb {
             .flatten()
             .cloned()
             .collect()
+    }
+
+    /// [`Self::title_watch_progress`] of many titles in order, each row
+    /// normalized for its own kind and then for the title's. Memory only, but
+    /// for the first title known by an IMDb id alone.
+    pub async fn watch_progress_for_titles(
+        &self,
+        titles: &[(&str, MediaKind)],
+    ) -> Result<Vec<Vec<WatchProgress>>> {
+        if let Some((id, _)) = titles.iter().find(|(id, _)| imdb::is_imdb_only(id)) {
+            self.know_title(id).await?;
+        }
+        Ok(titles
+            .iter()
+            .map(|(id, kind)| {
+                let mut rows = self.title_watch_progress(id);
+                for row in &mut rows {
+                    self.normalize_watched(row, None);
+                    self.normalize_watched(row, Some(*kind));
+                }
+                rows
+            })
+            .collect())
     }
 
     /// Every stored progress row covering a work across its native spellings

@@ -356,6 +356,13 @@ pub fn adapter_impl(kind: AdapterKind) -> &'static dyn MediaAdapter {
     }
 }
 
+fn source_name(id: &str, configured: Option<&str>, scope: Option<&AdapterScope>) -> String {
+    configured
+        .and_then(sanitize_label)
+        .or_else(|| scope.and_then(|s| s.server_name.clone()))
+        .unwrap_or_else(|| id.to_owned())
+}
+
 struct AdapterRuntime {
     secret: AdapterSecret,
     fingerprint: [u8; 32],
@@ -632,6 +639,19 @@ impl AdaptersService {
             .filter(|(_, rt)| rt.secret.enabled && rt.secret.problem.is_none())
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// What each of `ids` is called in settings, in order.
+    pub(crate) async fn source_names(&self, db: &VelvetDb, ids: &[String]) -> Result<Vec<String>> {
+        let scopes = db.adapter_scopes().await?;
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let secret = self.configured(id);
+                let scope = scopes.iter().find(|scope| scope.adapter_id == *id);
+                source_name(id, secret.and_then(|s| s.name).as_deref(), scope)
+            })
+            .collect())
     }
 
     /// A failed sync retains the catalog for recovery. Only an available
@@ -1085,12 +1105,7 @@ pub fn describe_one(
         ProviderStatus::Unchecked
     };
 
-    let name = secret
-        .name
-        .as_deref()
-        .and_then(sanitize_label)
-        .or_else(|| scope.and_then(|s| s.server_name.clone()))
-        .unwrap_or_else(|| id.to_owned());
+    let name = source_name(id, secret.name.as_deref(), scope);
 
     AdapterInfo {
         id: id.to_owned(),

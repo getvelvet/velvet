@@ -496,6 +496,7 @@ pub(crate) fn apply_nfo<'a>(
 /// show, or its owner marked the file as deliberate. An `.nfo` that lists only
 /// some of the file's episodes never drops the others.
 pub(crate) fn apply_metadata(
+    path: &Path,
     parsed: &mut Parsed,
     candidates: &nfo::FileNfoCandidates,
     nfo_wins: bool,
@@ -519,8 +520,20 @@ pub(crate) fn apply_metadata(
             runtime_mins: movie.runtime_mins,
             set_name: movie.set_name.clone(),
             year: movie.year,
+            tags: movie.tags.clone(),
+            genres: movie.genres.clone(),
+            countries: movie.countries.clone(),
         };
         return;
+    }
+    // Like the rating, a show's labels go on each of its files, with the lock
+    // that covers them. They hold for a file whatever it is matched to, and
+    // browsing finds them on the row. An episode's own lock is on its unit.
+    if let Some(show) = show_for(path, candidates) {
+        parsed.nfo.locked = show.nfo.locked;
+        parsed.nfo.tags.clone_from(&show.nfo.tags);
+        parsed.nfo.genres.clone_from(&show.nfo.genres);
+        parsed.nfo.countries.clone_from(&show.nfo.countries);
     }
     let Some(nfo) = candidates
         .stem
@@ -581,7 +594,6 @@ pub(crate) fn apply_metadata(
     }
     let first = &nfo.episodes[0];
     parsed.nfo = LocalNfo {
-        locked: nfo.locked,
         title: first.title.clone(),
         sort_title: None,
         overview: first.overview.clone(),
@@ -589,6 +601,7 @@ pub(crate) fn apply_metadata(
         runtime_mins: first.runtime_mins,
         set_name: None,
         year: None,
+        ..std::mem::take(&mut parsed.nfo)
     };
 }
 

@@ -194,7 +194,7 @@ pub(crate) fn merge_episodes(
 }
 
 impl BrainState {
-    fn nfo_wins(&self, library_id: &str, locked: bool) -> bool {
+    pub(crate) fn nfo_wins(&self, library_id: &str, locked: bool) -> bool {
         locked
             || self
                 .local_config(library_id)

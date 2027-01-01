@@ -232,6 +232,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             get(work_prefs_get).post(work_prefs_post),
         )
         .route("/api/v1/feed/{feed}", get(feed_page))
+        .route("/api/v1/library/facets", get(library_facets))
         .route("/api/v1/series/{tmdb_id}", get(series_detail))
         .route(
             "/api/v1/series/{tmdb_id}/season/{season}",
@@ -1247,13 +1248,41 @@ async fn home(
     Ok(response)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct FeedPageParams {
     page: Option<u32>,
     /// The TV a Phone Remote browses for (a TV bearer always wins).
     device: Option<String>,
     /// Optional sort override for `library:*` feeds (`recent` | `az`).
     sort: Option<String>,
+    /// Filters for `library:*` feeds (see [`crate::library::LibraryFilter`]).
+    watch: Option<String>,
+    genre: Option<String>,
+    tag: Option<String>,
+    source: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LibraryFacetsParams {
+    section: Option<String>,
+}
+
+async fn library_facets(
+    State(state): State<Arc<BrainState>>,
+    Query(params): Query<LibraryFacetsParams>,
+) -> Result<Response, ApiError> {
+    let section = params.section.as_deref().unwrap_or("all");
+    let Some(section) = crate::library::LibrarySection::parse(section) else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "section must be all, movies, tv or anime",
+        ));
+    };
+    let profile = state.content_profile().await?;
+    let facets = crate::library::facets(&state, &profile, section)
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(facets)).into_response())
 }
 
 async fn feed_page(
@@ -1272,11 +1301,23 @@ async fn feed_page(
         if crate::library::parse_library_feed(&feed, params.sort.as_deref()).is_none() {
             return Err(api_error(StatusCode::BAD_REQUEST, "unknown library feed"));
         }
+        let Some(filter) = crate::library::LibraryFilter::parse(
+            params.watch.as_deref(),
+            params.genre.as_deref(),
+            params.tag.as_deref(),
+            params.source.as_deref(),
+        ) else {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "watch must be all, unwatched or in_progress",
+            ));
+        };
         let page = crate::library::fetch_library_feed_page(
             &state,
             &feed,
             params.page.unwrap_or(1),
             params.sort.as_deref(),
+            &filter,
         )
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;

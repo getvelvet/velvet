@@ -31,6 +31,14 @@ const MAX_CERTIFICATION_CHARS: usize = 32;
 const MAX_PLOT_BYTES: usize = 4096;
 const MAX_FIELD_BYTES: usize = 256;
 
+/// Distinct values kept of each repeated label (`<tag>`, `<genre>`,
+/// `<country>`), and the longest one of each. A longer value is dropped, never
+/// cut: half a tag is a different tag.
+const MAX_LABELS: usize = 64;
+const MAX_TAG_BYTES: usize = 128;
+const MAX_GENRE_BYTES: usize = 64;
+const MAX_COUNTRY_BYTES: usize = 64;
+
 /// `<episodedetails>` blocks read from one multi-episode `.nfo`.
 const MAX_EPISODE_BLOCKS: usize = 16;
 
@@ -100,6 +108,10 @@ pub(crate) struct Nfo {
     pub premiered: Option<String>,
     pub runtime_mins: Option<i64>,
     pub set_name: Option<String>,
+    /// The user's own labels, as written.
+    pub tags: Vec<String>,
+    pub genres: Vec<String>,
+    pub countries: Vec<String>,
     pub episodes: Vec<EpisodeNfo>,
 }
 
@@ -319,6 +331,9 @@ enum CaptureTarget {
     Premiered,
     Runtime,
     SetName,
+    Tag,
+    Genre,
+    Country,
     Season,
     Episode,
     AirsBeforeSeason,
@@ -437,6 +452,9 @@ struct Fields {
     premiered: Option<String>,
     runtime_mins: Option<i64>,
     set_name: Option<String>,
+    tags: Vec<String>,
+    genres: Vec<String>,
+    countries: Vec<String>,
     season: Option<u16>,
     episode: Option<u16>,
     airs_before_season: Option<u16>,
@@ -464,6 +482,9 @@ impl Default for Fields {
             premiered: None,
             runtime_mins: None,
             set_name: None,
+            tags: Vec::new(),
+            genres: Vec::new(),
+            countries: Vec::new(),
             season: None,
             episode: None,
             airs_before_season: None,
@@ -479,6 +500,16 @@ impl Default for Fields {
 fn keep_first<T>(slot: &mut Option<T>, value: Option<T>) {
     if slot.is_none() {
         *slot = value;
+    }
+}
+
+/// Add one label unless it is too long, already there in another case, or one
+/// too many. The first spelling stays.
+fn add_label(labels: &mut Vec<String>, raw: &str, max_bytes: usize) {
+    if labels.len() < MAX_LABELS
+        && let Some(label) = line(raw).filter(|label| label.len() <= max_bytes)
+    {
+        velvet_db::local::push_label(labels, &label);
     }
 }
 
@@ -528,6 +559,9 @@ impl Fields {
             CaptureTarget::Title => keep_first(&mut self.title, line(raw)),
             CaptureTarget::SortTitle => keep_first(&mut self.sort_title, line(raw)),
             CaptureTarget::SetName => keep_first(&mut self.set_name, line(raw)),
+            CaptureTarget::Tag => add_label(&mut self.tags, raw, MAX_TAG_BYTES),
+            CaptureTarget::Genre => add_label(&mut self.genres, raw, MAX_GENRE_BYTES),
+            CaptureTarget::Country => add_label(&mut self.countries, raw, MAX_COUNTRY_BYTES),
             CaptureTarget::Plot => keep_first(&mut self.plot, Some(raw.to_owned())),
             CaptureTarget::Outline => keep_first(&mut self.outline, Some(raw.to_owned())),
             CaptureTarget::Year => keep_first(&mut self.year, parse_year(raw)),
@@ -853,6 +887,9 @@ pub(crate) fn parse_nfo_str(text: &str) -> Option<Nfo> {
             premiered: fields.premiered,
             runtime_mins: fields.runtime_mins,
             set_name: fields.set_name,
+            tags: fields.tags,
+            genres: fields.genres,
+            countries: fields.countries,
             episodes: Vec::new(),
         }
     };
@@ -890,6 +927,14 @@ fn classify_tag(tag_name: &str, attrs: &str, root_kind: Option<NfoKind>) -> Opti
         "year" => CaptureTarget::Year,
         "premiered" => CaptureTarget::Premiered,
         "set" if root_kind == Some(NfoKind::Movie) => CaptureTarget::SetName,
+        // Only of a film or a show: a bare snippet has no labels.
+        "tag" if matches!(root_kind, Some(NfoKind::Movie | NfoKind::TvShow)) => CaptureTarget::Tag,
+        "genre" if matches!(root_kind, Some(NfoKind::Movie | NfoKind::TvShow)) => {
+            CaptureTarget::Genre
+        }
+        "country" if matches!(root_kind, Some(NfoKind::Movie | NfoKind::TvShow)) => {
+            CaptureTarget::Country
+        }
         "tmdbid" => CaptureTarget::Tmdb,
         "imdbid" | "imdb_id" => CaptureTarget::Imdb,
         "tvdbid" => CaptureTarget::Tvdb,
@@ -1488,6 +1533,53 @@ mod tests {
             (None, None, None)
         );
         assert!(!odd.locked);
+    }
+
+    #[test]
+    fn labels_come_from_the_root_alone_and_are_bounded() {
+        for root in ["movie", "tvshow"] {
+            let nfo = parse_nfo_str(&format!(
+                "<{root}><title>T</title>\
+                 <tag> Movie  Night </tag><tag>movie night</tag><tag>Été &amp; Co</tag><tag>ÉTÉ &amp; CO</tag>\
+                 <tag/><tag> </tag><tag><![CDATA[4K <HDR>]]></tag>\
+                 <genre>Sci-Fi</genre><genre>SCI-FI</genre><genre>Drama</genre>\
+                 <country>France</country><country>USA</country>\
+                 <actor><name>A</name><tag>actor</tag><genre>actor</genre><country>actor</country></actor>\
+                 <set><name>S</name><tag>set</tag><genre>set</genre></set>\
+                 <fileinfo><streamdetails><tag>deep</tag></streamdetails></fileinfo></{root}>\
+                 <movie><tag>after</tag></movie>"
+            ))
+            .unwrap();
+            let after: &[&str] = if root == "movie" { &["after"] } else { &[] };
+            let tags = [&["Movie Night", "Été & Co", "4K <HDR>"], after].concat();
+            assert_eq!(nfo.tags, tags, "{root}");
+            assert_eq!(nfo.genres, ["Sci-Fi", "Drama"], "{root}");
+            assert_eq!(nfo.countries, ["France", "USA"], "{root}");
+        }
+        // A tag alone is worth keeping. An episode's are not read.
+        assert!(parse_nfo_str("<movie><tag>Kids</tag></movie>").is_some());
+        for raw in [
+            "<episodedetails><tag>E</tag><genre>E</genre></episodedetails>",
+            "<tag>bare</tag>",
+            "<other><tag>root</tag></other>",
+        ] {
+            assert!(parse_nfo_str(raw).is_none(), "{raw}");
+        }
+
+        // Too long is dropped, not cut, and the list stops at its limit.
+        let many: String = (0..100).map(|n| format!("<tag>t{n}</tag>")).collect();
+        let nfo = parse_nfo_str(&format!(
+            "<movie><tag>{}</tag><tag>{}</tag><genre>{}</genre><country>{}</country>{many}</movie>",
+            "x".repeat(MAX_TAG_BYTES + 1),
+            "y".repeat(MAX_TAG_BYTES),
+            "é".repeat(MAX_GENRE_BYTES),
+            "z".repeat(5000),
+        ))
+        .unwrap();
+        assert_eq!(nfo.tags.len(), MAX_LABELS);
+        assert_eq!(nfo.tags[0], "y".repeat(MAX_TAG_BYTES));
+        assert_eq!(nfo.tags[1], "t0");
+        assert!(nfo.genres.is_empty() && nfo.countries.is_empty());
     }
 
     #[test]
