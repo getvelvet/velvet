@@ -1508,10 +1508,11 @@ impl BrainState {
             {
                 return Ok(None);
             }
-            return Ok(Some(media_item_from_adapter(
-                &item,
-                AdaptivePalette::default(),
-            )));
+            let profile = self
+                .content_profile()
+                .await
+                .map_err(|_| anyhow!("profile unavailable"))?;
+            return Ok(Some(crate::library::adapter_direct_card(&profile, &item)));
         }
         let Some((prefix, rest)) = id.split_once(':') else {
             return Ok(None);
@@ -2194,6 +2195,7 @@ impl ServerPath {
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         let raw = raw.trim();
         let windows = raw.starts_with(r"\\")
+            || raw.starts_with("//")
             || matches!(raw.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
         let names: Vec<String> = raw
             .split(['/', '\\'])
@@ -2262,6 +2264,8 @@ fn server_paths_compare_in_either_style() {
         (r"C:\Videos\", "c:/videos/Italy/a.mp4", Some("Italy")),
         ("c:/Videos", r"C:\Videos\Italy\a.mp4", Some("Italy")),
         (r"\\nas\videos", r"\\NAS\Videos\Italy\a.mp4", Some("Italy")),
+        ("//NAS/Videos", r"\\nas\videos\Italy\a.mp4", Some("Italy")),
+        (r"\\nas\videos", "//NAS/Videos/Italy/a.mp4", Some("Italy")),
     ] {
         let found = parse(root).top_folder(&parse(file));
         assert_eq!(

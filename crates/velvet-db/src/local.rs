@@ -1397,6 +1397,21 @@ impl VelvetDb {
         Ok(self.query_local(&sql, (value,)).await?.pop())
     }
 
+    /// Whether an extra is there and so is the title it belongs to. `None` for
+    /// what is no extra.
+    pub async fn local_extra_linked(&self, file_id: &str) -> Result<Option<bool>> {
+        let conn = self.lock_conn().await?;
+        let (table, linked) = PLAYABLE_TABLES[1];
+        let sql =
+            format!("SELECT missing_since IS NULL AND {linked} FROM {table} WHERE file_id=?1");
+        let mut stmt = conn.prepare_cached(&sql).await?;
+        let mut rows = stmt.query((file_id,)).await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(row.get::<i64>(0)? != 0))
+    }
+
     /// Every known extra of the selected libraries, missing ones included.
     pub async fn local_extra_inventory(
         &self,
@@ -1919,7 +1934,7 @@ impl VelvetDb {
                             (library_id.as_str(),),
                         )
                         .await?;
-                        delete_library_shows(conn, library_id).await?;
+                        forget_library_folders(conn, library_id).await?;
                         conn.execute(
                             "INSERT INTO local_libraries
                              (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
@@ -1958,7 +1973,7 @@ impl VelvetDb {
                             (library_id.as_str(),),
                         )
                         .await?;
-                        delete_library_shows(conn, library_id).await?;
+                        forget_library_folders(conn, library_id).await?;
                         conn.execute(
                             "DELETE FROM local_libraries WHERE library_id = ?1",
                             (library_id.as_str(),),
@@ -2055,7 +2070,7 @@ impl VelvetDb {
             .await?;
             conn.execute("DELETE FROM local_files WHERE library_id = ?1", (library_id,))
                 .await?;
-            delete_library_shows(conn, library_id).await?;
+            forget_library_folders(conn, library_id).await?;
             conn.execute(
                 "INSERT INTO local_libraries
                  (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
@@ -2093,7 +2108,7 @@ impl VelvetDb {
             .await?;
             conn.execute("DELETE FROM local_files WHERE library_id = ?1", (library_id,))
                 .await?;
-            delete_library_shows(conn, library_id).await?;
+            forget_library_folders(conn, library_id).await?;
             conn.execute(
                 "DELETE FROM local_libraries WHERE library_id = ?1",
                 (library_id,),
@@ -2216,10 +2231,15 @@ fn overlay_keys(
     ]
 }
 
-async fn delete_library_shows(conn: &Connection, library_id: &str) -> Result<()> {
+/// What is left to forget of a library once its files are. Its extras stay, as
+/// missing ones: progress outlives the library, and nothing else tells that of an
+/// extra from that of a film.
+async fn forget_library_folders(conn: &Connection, library_id: &str) -> Result<()> {
     conn.execute(
-        "DELETE FROM local_extras WHERE library_id = ?1",
-        (library_id,),
+        "UPDATE local_extras SET rel_path='/' || file_id, parent_dir='', parent_file_id=NULL,
+             still_path=NULL, missing_since=COALESCE(missing_since,?2)
+         WHERE library_id = ?1",
+        (library_id, chrono::Utc::now().to_rfc3339().as_str()),
     )
     .await?;
     conn.execute(
@@ -3543,7 +3563,11 @@ mod tests {
         assert_eq!(first.rel_path, "Dune/Extras/a.mkv");
 
         db.local_library_delete("lib").await.unwrap();
-        assert!(db.local_extra_inventory(None).await.unwrap().is_empty());
+        assert!(db.local_file("x001").await.unwrap().is_none());
+        for extra in db.local_extra_inventory(None).await.unwrap() {
+            assert!(extra.missing_since.is_some() && extra.parent_file_id.is_none());
+            assert_eq!(extra.rel_path, format!("/{}", extra.file_id));
+        }
     }
 
     #[tokio::test]
@@ -3726,6 +3750,15 @@ mod tests {
         // One whose file is away for now is no film either.
         scan_extras(&db, &[], &[], vec![], &["x001"]).await;
         check().await;
+        // Nor is one whose library moved or is gone. Progress outlives both.
+        db.local_library_reset_inventory("lib", "/elsewhere", "movies", "pending")
+            .await
+            .unwrap();
+        check().await;
+        db.local_library_delete("lib").await.unwrap();
+        check().await;
+        let rows = db.watch_progress_for_titles(&titles).await.unwrap();
+        assert_eq!(rows[0][0].percent, 40.0);
     }
 
     /// 0x5610 had neither extras nor the columns folder cards are made of.

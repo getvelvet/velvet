@@ -13495,6 +13495,12 @@
   function toServerInfo(raw) {
     const id = cleanText(raw?.id);
     if (!id) return null;
+    const entries = (Array.isArray(raw.library_entries) ? raw.library_entries : [])
+      .map((entry) => ({ key: cleanText(entry?.key), name: cleanText(entry?.name) || cleanText(entry?.key) }))
+      .filter((entry) => entry.key);
+    // By key or by name, which several libraries can share, listed here or not.
+    const tabs = cleanList(raw.tab_libraries, Infinity);
+    const names = (tab, entry) => tab === entry.key || tab.toLowerCase() === entry.name.toLowerCase();
     return {
       id,
       kind: (cleanText(raw.kind) || "jellyfin").toLowerCase(),
@@ -13512,12 +13518,11 @@
       lastSyncAt: cleanText(raw.last_sync_at),
       version: cleanText(raw.server_version),
       libraries: cleanList(raw.libraries),
-      libraryEntries: (Array.isArray(raw.library_entries) ? raw.library_entries : [])
-        .map((entry) => ({ key: cleanText(entry?.key), name: cleanText(entry?.name) || cleanText(entry?.key) }))
-        .filter((entry) => entry.key)
-        .slice(0, 64),
+      libraryEntries: entries.slice(0, 64),
       // All of them: a save sends the whole list back.
-      tabLibraries: cleanList(raw.tab_libraries, Infinity),
+      tabKeys: entries.filter((entry) => tabs.some((tab) => names(tab, entry))).map((entry) => entry.key),
+      // Of libraries the server doesn't have right now.
+      otherTabs: tabs.filter((tab) => !entries.some((entry) => names(tab, entry))),
     };
   }
 
@@ -14591,8 +14596,7 @@
     return panel;
   }
 
-  const namesLibrary = (tab, entry) => tab === entry.key || tab.toLowerCase() === entry.name.toLowerCase();
-  const hasServerTab = (server, entry) => server.tabLibraries.some((tab) => namesLibrary(tab, entry));
+  const hasServerTab = (server, entry) => server.tabKeys.includes(entry.key);
 
   /** One switch per library of a server: a Library tab of its own, or mixed in. */
   function serverTabs(server, ui) {
@@ -14627,11 +14631,10 @@
     const action = `tab-${entry.key}`;
     const next = !hasServerTab(server, entry);
     // Keys from here on: a library keeps its tab when the server renames it.
-    const tabs = server.libraryEntries
-      .filter((other) => (other.key === entry.key ? next : hasServerTab(server, other)))
-      .map((other) => other.key);
-    // A library that isn't listed right now, as its server is away or has too many, keeps its tab.
-    tabs.push(...server.tabLibraries.filter((tab) => !server.libraryEntries.some((other) => namesLibrary(tab, other))));
+    const shown = server.libraryEntries.map((other) => other.key);
+    const tabs = shown.filter((key) => (key === entry.key ? next : server.tabKeys.includes(key)));
+    // A library without a switch, as its server is away or has too many, keeps its tab.
+    tabs.push(...server.tabKeys.filter((key) => !shown.includes(key)), ...server.otherTabs);
     ui.busy = action;
     ui.focusAction = action;
     ui.tabsOpen = true;

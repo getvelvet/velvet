@@ -299,6 +299,20 @@ fn adapter_video_card(item: &AdapterItem, video: &AdapterVideo) -> MediaItem {
     }
 }
 
+/// What `adapter:<item>` names: the home video, if a library this viewer may use
+/// has the item for one. What it is in another library has an id and progress of
+/// its own.
+pub(crate) fn adapter_direct_card(profile: &Profile, item: &AdapterItem) -> MediaItem {
+    let video = item.videos.iter().find(|video| {
+        let keys = std::slice::from_ref(&video.library);
+        crate::parental::adapter_library_allowed(profile, &item.adapter_id, keys)
+    });
+    match video {
+        Some(video) => adapter_video_card(item, video),
+        None => crate::adapters::media_item_from_adapter(item, AdaptivePalette::default()),
+    }
+}
+
 /// A folder of videos that no film or show stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Collection {
@@ -1484,7 +1498,7 @@ async fn browse_shelves(
                     continue;
                 };
                 entry.card = MediaItem {
-                    owned: Some(true),
+                    owned: Some(online.contains_key(&item.adapter_id)),
                     ..adapter_video_card(&item, video)
                 };
                 entry.copies = BTreeMap::from([(entry.card.id.clone(), BTreeSet::new())]);
@@ -3655,6 +3669,130 @@ mod tests {
         assert_eq!(parse_library_feed("library:movies:bogus", None), None);
         assert_eq!(parse_library_feed("library:movies", Some("bogus")), None);
         assert_eq!(parse_library_feed("library:movies:az:extra", None), None);
+    }
+
+    /// One file, a film in Films and a loose video in Home, and one in a folder.
+    async fn shared_home_video() -> (String, Arc<BrainState>, AdapterScope, String) {
+        let (base, state, _) = test_server(vec![], SecretConfig::default()).await;
+        let secret = velvet_plugins::AdapterSecret {
+            kind: AdapterKind::Jellyfin,
+            url: "https://fixture.invalid".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let scope = AdapterScope {
+            status: "ok".into(),
+            scope_key: crate::adapters::compute_scope_key(&secret),
+            ..jellyfin_scope()
+        };
+        state
+            .adapters
+            .replace_configs(&[("jf-home".to_owned(), secret)].into());
+        let video = |title: &str, folder| AdapterVideo {
+            library: "home".into(),
+            title: title.into(),
+            folder,
+        };
+        let shared = AdapterItem {
+            item_uid: state.adapters.mint_item_uid("jf-home", "shared"),
+            library_keys: vec!["films".into(), "home".into()],
+            videos: vec![video("Our Dune", None)],
+            ..jellyfin_item()
+        };
+        let italy = velvet_db::adapters::AdapterFolder {
+            id: "d1".into(),
+            name: "Italy".into(),
+        };
+        let filed = AdapterItem {
+            item_uid: state.adapters.mint_item_uid("jf-home", "filed"),
+            upstream_id: "up-filed".into(),
+            tmdb_id: None,
+            library_keys: vec!["home".into()],
+            videos: vec![video("Rome", Some(italy))],
+            ..jellyfin_item()
+        };
+        let id = format!("adapter:{}", shared.item_uid);
+        let rows = [shared, filed].map(|item| AdapterItemUpdate {
+            item,
+            units: vec![],
+            variants: vec![],
+        });
+        let seen = rows.iter().map(|row| row.item.item_uid.clone()).collect();
+        state
+            .db
+            .publish_adapter_sync(&scope, &rows, &seen, &HashSet::new(), true)
+            .await
+            .unwrap();
+        (base, state, scope, id)
+    }
+
+    /// A server that is away still shows what it had, but nobody has it now.
+    #[tokio::test]
+    async fn home_videos_of_an_offline_server_are_not_owned() {
+        let (_, state, scope, loose) = shared_home_video().await;
+        let owned = async || {
+            let filter = Default::default();
+            let feed = "library:collections";
+            let page = fetch_library_feed_page(&state, feed, 1, Some("az"), &filter);
+            let items = page.await.unwrap().items;
+            assert_eq!(items.len(), 2, "{items:?}");
+            assert!(is_collection(&items[0].id));
+            assert_eq!(items[1].id, loose);
+            [items[0].owned, items[1].owned]
+        };
+        assert_eq!(owned().await, [Some(true); 2]);
+        let away = AdapterScope {
+            status: "unreachable".into(),
+            ..scope
+        };
+        state
+            .db
+            .publish_adapter_sync(&away, &[], &HashSet::new(), &HashSet::new(), false)
+            .await
+            .unwrap();
+        assert_eq!(owned().await, [Some(false); 2]);
+    }
+
+    /// The video and the film are one file, each with its own page and bookmark.
+    #[tokio::test]
+    async fn a_home_video_that_is_also_a_film_opens_as_the_video() {
+        let (base, state, _, id) = shared_home_video().await;
+        for (media_id, percent) in [("movie:438631", 70.0), (id.as_str(), 20.0)] {
+            let row = velvet_proto::WatchProgress {
+                media_id: media_id.into(),
+                kind: MediaKind::Movie,
+                title: "Dune".into(),
+                season: None,
+                episode: None,
+                position_secs: f64::from(percent),
+                duration_secs: Some(100.0),
+                percent,
+                watched: false,
+                last_played: chrono::Utc::now(),
+            };
+            state.db.upsert_watch_progress(&row).await.unwrap();
+        }
+        let detail = async |id: &str| {
+            let reply = reqwest::get(format!("{base}/api/v1/media/{id}")).await;
+            let reply = reply.unwrap().error_for_status().unwrap();
+            reply.json::<MediaItem>().await.unwrap()
+        };
+        let video = detail(&id).await;
+        assert_eq!((&*video.id, &*video.title), (&*id, "Our Dune"));
+        assert_eq!(video.ids.tmdb, None);
+        let bookmark = video.progress.unwrap();
+        assert_eq!((bookmark.media_id, bookmark.percent), (id.clone(), 20.0));
+        let film = detail("movie:438631").await;
+        assert_eq!((&*film.id, &*film.title), ("movie:438631", "Dune"));
+        assert_eq!(film.progress.unwrap().percent, 70.0);
+
+        // To a viewer without the home videos it is the film only.
+        let item = state.db.adapter_item(id.strip_prefix("adapter:").unwrap());
+        let item = item.await.unwrap().unwrap();
+        let mut profile = Profile::everyone();
+        assert_eq!(adapter_direct_card(&profile, &item).title, "Our Dune");
+        profile.source_policy.allowed_adapter_libraries = Some(vec!["jf-home/films".into()]);
+        assert_eq!(adapter_direct_card(&profile, &item).id, "movie:438631");
     }
 
     /// Libraries can be called anything, and an adapter can be called `local`.

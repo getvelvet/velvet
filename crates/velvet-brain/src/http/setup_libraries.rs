@@ -648,7 +648,9 @@ async fn set_file_match(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "MATCH_CONFLICT",
                 "TMDb ID and IMDb ID refer to different titles in the catalog",
-                Some("Provide either the TMDb ID or the IMDb ID, or verify both match the same title."),
+                Some(
+                    "Provide either the TMDb ID or the IMDb ID, or verify both match the same title.",
+                ),
             ));
         }
         state
@@ -661,21 +663,23 @@ async fn set_file_match(
                 MATCH_STATE_MANUAL,
             )
             .await
-    }
-    .map_err(|_| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "could not persist local file match",
-        )
-    })?
-    .ok_or_else(|| {
-        coded_error(
-            StatusCode::NOT_FOUND,
-            "FILE_NOT_FOUND",
-            "local file is no longer present",
-            None,
-        )
-    })?;
+    };
+    state.revoke_unlinked_extras().await;
+    let updated = updated
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not persist local file match",
+            )
+        })?
+        .ok_or_else(|| {
+            coded_error(
+                StatusCode::NOT_FOUND,
+                "FILE_NOT_FOUND",
+                "local file is no longer present",
+                None,
+            )
+        })?;
 
     if !crate::local::same_match(&file, &updated) {
         if let Some(edits) = gate.as_mut() {

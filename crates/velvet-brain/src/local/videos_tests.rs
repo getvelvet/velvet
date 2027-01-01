@@ -465,7 +465,8 @@ async fn an_extra_has_one_identity_on_every_route() {
     let tv = Client::new(&brain).await;
     let extra = async || tv.get("media/movie:5").await["extras"][0].clone();
     let id = extra().await["id"].as_str().unwrap().to_owned();
-    let alias = id.replace("local:", "extra:");
+    // Space around it makes no other id of it.
+    let alias = format!(" {}\n", id.replace("local:", "extra:"));
 
     let report = |percent: f32| serde_json::to_value(progress(&alias, percent, 0)).unwrap();
     tv.post("progress", report(30.0)).await;
@@ -555,6 +556,93 @@ async fn a_scan_that_only_finds_or_loses_extras_is_committed() {
         .await
         .unwrap();
     assert_eq!(extras().await, 1);
+}
+
+/// Whatever plays an extra ends when nothing says any more which title it is of.
+#[tokio::test]
+async fn what_plays_an_extra_ends_with_its_link_to_a_title() {
+    use crate::watch::proxy::ByteRange;
+    use axum::http::StatusCode;
+    use futures::StreamExt;
+
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let film = "Dune (2021) {tmdb-5}";
+    let at = format!("{film}/Dune (2021).mp4");
+    lib.video(&at);
+    // Too long for a relay to have read it all at once.
+    let mut long = crate::preflight::mp4::local_fixture();
+    long.resize(5 << 20, 0);
+    lib.write(&format!("{film}/Extras/Making of.mp4"), long);
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let id = tv.get("media/movie:5").await["extras"][0]["id"].clone();
+    let id = id.as_str().unwrap().to_owned();
+    let extra = file_id(&id).unwrap();
+    let main = file_at(&brain, &at).await.file_id;
+    let source = async |id: &str| brain.local_source(Some(id), None).await.unwrap();
+    let range = async |source: &Arc<stream::LocalSource>| {
+        let range = ByteRange::Span(0, 9);
+        let reply = stream::relay(source.clone(), range, false, None, |_| {});
+        reply.await.status()
+    };
+
+    // A Watch Here session keeps its source for as long as it lasts.
+    let body = json!({
+        "media": { "media_id": id, "kind": "movie", "title": "Making of" },
+        "screen": {
+            "audio_decode": ["aac"], "video_decode": ["h264"], "containers": ["mp4"],
+            "max_height": 1080,
+        },
+    });
+    let session = tv.post("watch", body).await;
+    let url = format!("{}{}", tv.base, session["url"].as_str().unwrap());
+    let watch = async || {
+        let request = tv.http.get(&url).header("Range", "bytes=0-9");
+        request.send().await.unwrap().status().as_u16()
+    };
+    assert_eq!(watch().await, 206);
+    let held = source(extra).await.unwrap();
+    let beside = source(&main).await.unwrap();
+
+    // Another film in the folder could be the one it is from.
+    let other = format!("{film}/Arrival (2016) {{tmdb-6}}.mp4");
+    lib.video(&other);
+    brain.scan_local_libraries().await.unwrap();
+    assert!(source(extra).await.is_none());
+    assert_eq!(watch().await, 410);
+    assert_eq!(range(&held).await, StatusCode::GONE);
+    assert_eq!(range(&beside).await, StatusCode::PARTIAL_CONTENT);
+
+    // With that one gone it plays again, for whoever starts it again.
+    fs::remove_file(lib.cfg.path.join(&other)).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    let again = source(extra).await.unwrap();
+    assert_eq!(range(&again).await, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range(&held).await, StatusCode::GONE);
+
+    // A match by hand links anew as well, without a scan. What is being read
+    // stops there.
+    lib.video(&format!("{film}/Dune (2021) - 4K.mp4"));
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(range(&again).await, StatusCode::PARTIAL_CONTENT);
+    let whole = stream::relay(again.clone(), ByteRange::Full, false, None, |_| {}).await;
+    let mut body = whole.into_body().into_data_stream();
+    assert!(body.next().await.unwrap().is_ok());
+    let matched = format!("setup/local-libraries/files/{main}/match");
+    tv.post(&matched, json!({ "tmdb_id": 7 })).await;
+    assert!(body.next().await.is_none());
+    assert_eq!(range(&again).await, StatusCode::GONE);
+
+    // And it ends with its library, like everything in it.
+    tv.post(&matched, json!({ "tmdb_id": 5 })).await;
+    let last = source(extra).await.unwrap();
+    assert_eq!(range(&last).await, StatusCode::PARTIAL_CONTENT);
+    brain
+        .local_config_with_lease(&lib.cfg.id)
+        .unwrap()
+        .1
+        .revoke();
+    assert_eq!(range(&last).await, StatusCode::GONE);
 }
 
 /// Renamed it is the same extra. Gone it is gone, and back it is back.

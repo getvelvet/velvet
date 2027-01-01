@@ -14588,6 +14588,29 @@ test("moving a library to its own tab asks for the open Library grid again, and 
   assert.deepEqual([feeds.length, asked], [before, discoveries]);
 });
 
+test("a name shared with a library past the last switch keeps both tabs", async () => {
+  const entries = Array.from({ length: 65 }, (_, n) => ({ key: String(n + 1), name: n % 64 ? `Library ${n + 1}` : "Family" }));
+  let server = { ...SERVER_JELLY, library_entries: entries, tab_libraries: ["Family"] };
+  const sent = [];
+  const { api, sections } = sourcesRemote({
+    "GET /api/v1/setup/adapters": () => jsonReply(200, { adapters: [server] }),
+    "POST /api/v1/setup/adapters": (body) => {
+      sent.push(body.tab_libraries);
+      server = { ...server, tab_libraries: body.tab_libraries };
+      return jsonReply(200, { adapter: server });
+    },
+  });
+  await api.loadSource("servers");
+  const toggle = async (key) => {
+    byAction(byClass(sections.servers, "source-card")[0], `tab-${key}`).dispatch("click");
+    await settle();
+  };
+  await toggle("2");
+  assert.deepEqual(plain(sent.at(-1)), ["1", "2", "65"]);
+  await toggle("1");
+  assert.deepEqual(plain(sent.at(-1)), ["2", "65"]);
+});
+
 test("a tab of a library that isn't listed right now survives changing another one", async () => {
   const entries = Array.from({ length: 65 }, (_, n) => ({ key: String(n), name: `Library ${n}` }));
   let server = { ...SERVER_JELLY, library_entries: entries, tab_libraries: ["64", "Away", "library 3"] };

@@ -27,7 +27,7 @@ mod windows_policy;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -311,10 +311,14 @@ pub(crate) fn file_id(id: &str) -> Option<&str> {
     valid_id(raw).then_some(raw)
 }
 
-/// What [`file_id`] takes, for an extra a client calls `extra:<file id>`.
+/// What [`file_id`] takes, for an extra a client calls `extra:<file id>`. Space
+/// around an id of any kind goes first, so no caller can forget to trim it.
 pub(crate) fn canonical_id(id: &mut String) {
-    if let Some(raw) = id.strip_prefix("extra:").filter(|raw| valid_id(raw)) {
+    let trimmed = id.trim();
+    if let Some(raw) = trimmed.strip_prefix("extra:").filter(|raw| valid_id(raw)) {
         *id = format!("local:{raw}");
+    } else if trimmed.len() != id.len() {
+        *id = trimmed.to_owned();
     }
 }
 
@@ -392,6 +396,8 @@ pub(crate) struct LibraryLease {
     pub epoch: u64,
     revoked: AtomicBool,
     cancel: watch::Sender<bool>,
+    /// What plays each extra of the library. It also ends with the extra's title.
+    extras: Mutex<HashMap<String, Weak<LibraryLease>>>,
 }
 
 impl LibraryLease {
@@ -401,13 +407,35 @@ impl LibraryLease {
             epoch,
             revoked: AtomicBool::new(false),
             cancel,
+            extras: Mutex::default(),
         }
+    }
+
+    /// The lease of one extra, of the same epoch and revoked with this one.
+    fn for_extra(&self, file_id: &str) -> Arc<Self> {
+        let mut extras = self.extras.lock().expect("extra leases");
+        if let Some(lease) = extras.get(file_id).and_then(Weak::upgrade) {
+            return lease;
+        }
+        extras.retain(|_, lease| lease.strong_count() > 0);
+        let lease = Arc::new(Self::new(self.epoch));
+        // Under the lock: `revoke` either is seen here or finds the new lease.
+        if self.is_revoked() {
+            lease.revoke();
+        }
+        extras.insert(file_id.to_owned(), Arc::downgrade(&lease));
+        lease
     }
 
     pub(crate) fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
         // Unlike `send`, this also reaches whoever subscribes from now on.
         self.cancel.send_replace(true);
+        for (_, lease) in self.extras.lock().expect("extra leases").drain() {
+            if let Some(lease) = lease.upgrade() {
+                lease.revoke();
+            }
+        }
     }
 
     pub(crate) fn is_revoked(&self) -> bool {
@@ -1043,6 +1071,7 @@ impl BrainState {
         if !superseded {
             let publish_started = Instant::now();
             scanner::commit_prepared_scan(&self.db, &prepared).await?;
+            self.revoke_unlinked_extras().await;
             if prepared.availability_changed
                 || !prepared.updates.is_empty()
                 || !prepared.missing.is_empty()
@@ -1360,13 +1389,60 @@ impl BrainState {
         Ok(next)
     }
 
+    /// Stop what still plays an extra that lost its title. Call this after every
+    /// change of the inventory that can link extras anew.
+    pub(crate) async fn revoke_unlinked_extras(&self) {
+        let leases: Vec<Arc<LibraryLease>> = {
+            let libraries = self.local.libraries.read();
+            let libraries = libraries.unwrap_or_else(|e| e.into_inner());
+            libraries.leases.values().cloned().collect()
+        };
+        for library in leases {
+            let playing: Vec<(String, Arc<LibraryLease>)> = library
+                .extras
+                .lock()
+                .expect("extra leases")
+                .iter()
+                .filter_map(|(id, lease)| Some((id.clone(), lease.upgrade()?)))
+                .collect();
+            for (id, lease) in playing {
+                match self.db.local_extra_linked(&id).await {
+                    Ok(Some(true)) => continue,
+                    Ok(_) => {}
+                    // Nothing vouches for one that can't be checked either.
+                    Err(error) => {
+                        tracing::warn!(%error, "could not check the title of a playing extra");
+                    }
+                }
+                lease.revoke();
+                // Linked again it plays under a new lease.
+                let mut extras = library.extras.lock().expect("extra leases");
+                if extras
+                    .get(&id)
+                    .is_some_and(|current| current.as_ptr() == Arc::as_ptr(&lease))
+                {
+                    extras.remove(&id);
+                }
+            }
+        }
+    }
+
     async fn lookup_local_source(
         &self,
         file: LocalFile,
     ) -> Result<Option<Arc<stream::LocalSource>>> {
-        let Some((cfg, lease)) = self.local_config_with_lease(&file.library_id) else {
+        let Some((cfg, mut lease)) = self.local_config_with_lease(&file.library_id) else {
             return Ok(None);
         };
+        if file.media_kind == VIDEO_KIND {
+            // Before asking: whatever unlinks it after the answer finds the lease.
+            let own = lease.for_extra(&file.file_id);
+            match self.db.local_extra_linked(&file.file_id).await? {
+                Some(true) => lease = own,
+                Some(false) => return Ok(None),
+                None => {} // A home video.
+            }
+        }
         let library = self.db.local_libraries().await?.into_iter().find(|l| {
             l.library_id == cfg.id && Path::new(&l.root_path) == cfg.path && l.status == "online"
         });
