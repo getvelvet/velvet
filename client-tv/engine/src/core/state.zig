@@ -4095,7 +4095,12 @@ pub const AppState = struct {
         const q = if (self.playback_queue.payload) |*p| p else return;
         const s = snap or self.reduced_motion;
         const ep_focused = self.episode_tray.open and self.focus_zone == .playback_tray_episodes;
-        for (q.episodes, 0..) |*ep, ei| {
+        // Slots repeat every MAX_TRAY_ANIM episodes. Animate only that many around the focused card
+        // (about six fit on screen), so no episode further along overwrites a visible card's slot.
+        const n = q.episodes.len;
+        const first = @min(self.episode_tray.episode_idx -| MAX_TRAY_ANIM / 2, n -| MAX_TRAY_ANIM);
+        const last = @min(first + MAX_TRAY_ANIM, n);
+        for (q.episodes[first..last], first..) |*ep, ei| {
             const slot = trayAnimSlot(ei);
             const focused = ep_focused and ei == self.episode_tray.episode_idx;
             const is_playing_ep = ep.season == q.current_season and ep.episode == q.current_episode;

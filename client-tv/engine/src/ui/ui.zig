@@ -186,10 +186,34 @@ pub const VelvetUi = struct {
         return cur;
     }
 
-    /// Word-wraps `s` up to `max_lines` within `max_w`; if text overflows, truncates cleanly on a
-    /// word boundary and appends `…` so synopses never guillotine mid-sentence.
-    pub fn clampLines(self: *VelvetUi, s: []const u8, font: u16, size: u16, max_w: f32, max_lines: usize) []const u8 {
-        if (s.len == 0 or max_lines == 0) return "";
+    /// Joins paragraphs into one: every run of ASCII whitespace becomes a single space, and none is
+    /// left at either end. Returns `s` itself when there is nothing to change, else a frame-arena copy.
+    fn collapseWhitespace(self: *VelvetUi, s: []const u8) []const u8 {
+        const white = " \t\r\n";
+        const trimmed = std.mem.trim(u8, s, white);
+        for (trimmed, 0..) |c, i| {
+            if (c == '\t' or c == '\r' or c == '\n' or (c == ' ' and trimmed[i + 1] == ' ')) break;
+        } else return trimmed;
+        const out = self.ctx.frameAllocator().alloc(u8, trimmed.len) catch return "";
+        var len: usize = 0;
+        var words = std.mem.tokenizeAny(u8, trimmed, white);
+        while (words.next()) |word| {
+            if (len > 0) {
+                out[len] = ' ';
+                len += 1;
+            }
+            @memcpy(out[len..][0..word.len], word);
+            len += word.len;
+        }
+        return out[0..len];
+    }
+
+    /// Word-wraps `raw` up to `max_lines` within `max_w`; if text overflows, truncates cleanly on a
+    /// word boundary and appends `…` so synopses never guillotine mid-sentence. Line breaks in `raw`
+    /// become spaces, as Clay would otherwise start a new line at each one and exceed `max_lines`.
+    pub fn clampLines(self: *VelvetUi, raw: []const u8, font: u16, size: u16, max_w: f32, max_lines: usize) []const u8 {
+        if (max_lines == 0) return "";
+        const s = self.collapseWhitespace(raw);
         const safe_w = @max(40.0, max_w - 24.0);
         const sp_w = self.measure(" ", font, size);
         const ell_w = self.measure("…", font, size);
@@ -199,10 +223,9 @@ pub const VelvetUi = struct {
         var pos: usize = 0;
 
         while (pos < s.len) {
-            while (pos < s.len and (s[pos] == ' ' or s[pos] == '\n' or s[pos] == '\r' or s[pos] == '\t')) : (pos += 1) {}
-            if (pos >= s.len) break;
+            if (s[pos] == ' ') pos += 1;
             const w_start = pos;
-            while (pos < s.len and s[pos] != ' ' and s[pos] != '\n' and s[pos] != '\r' and s[pos] != '\t') : (pos += 1) {}
+            while (pos < s.len and s[pos] != ' ') : (pos += 1) {}
             const word = s[w_start..pos];
             const ww = self.measure(word, font, size);
             const needed = if (line_w > 0.0) sp_w + ww else ww;
@@ -5409,13 +5432,14 @@ pub const VelvetUi = struct {
 
         const still_key = ep.still_path orelse "";
         const is_slate = still_key.len == 0;
-        const slate_num = if (is_slate) self.fmt("{d}", .{ep.episode}) else "";
+        // Specials can sit between regular episodes, so they're marked as in the player's episode tray.
+        const number = if (ep.season == 0) self.fmt("SP{d}", .{ep.episode}) else self.fmt("{d}", .{ep.episode});
         const prog: f32 = if (ep.inProgress()) ep.progress.?.percent / 100.0 else -1.0;
         const seed = core.state.hashSeed(ep.title) +% @as(u32, ep.episode);
         const tint = if (app.series.item) |*it| it.palette else core.AdaptivePalette.default;
         self.customBox(still_w, still_h, .{ .kind = .media_card, .payload = .{ .media_card = .{
             .art_key = still_key,
-            .fallback_title = slate_num,
+            .fallback_title = if (is_slate) number else "",
             .fallback_title_size = if (is_slate) (if (e > 0.5) 48 else 32) else 0,
             .seed = seed,
             .is_landscape = true,
@@ -5470,10 +5494,13 @@ pub const VelvetUi = struct {
             } else if (watched) self.ring(26, 1.0, true, 0.90);
             close();
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(52) }, .childGap = 18, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT }, .clip = .{ .horizontal = true, .vertical = true } });
+            var title_w: f32 = 610;
             if (!is_slate) {
-                text(self.fmt("{d}", .{ep.episode}), theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, if (focused_row) self.dyeMuted(1.0) else theme.COLOR_PEWTER, 52);
+                text(number, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, if (focused_row) self.dyeMuted(1.0) else theme.COLOR_PEWTER, 52);
+                // The title's usual 560 leaves 50 for the number and its gap.
+                title_w = 560 - @max(0, self.measure(number, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS) + 18 - 50);
             }
-            text(self.fitText(ep.title, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, theme.SIZE_EPISODE_TITLE_FOCUS, if (is_slate) 610 else 560).s, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, if (focused_row) self.dyeInk(1.0) else theme.COLOR_INK, 52);
+            text(self.fitText(ep.title, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, theme.SIZE_EPISODE_TITLE_FOCUS, title_w).s, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, if (focused_row) self.dyeInk(1.0) else theme.COLOR_INK, 52);
             close();
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(99) } }, .clip = .{ .vertical = true } });
             textWrap(self.clampLines(ep.overview, theme.FONT_REGULAR, theme.SIZE_BODY, EP_LIST_W - 456.0, 3), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 33);
@@ -5481,8 +5508,8 @@ pub const VelvetUi = struct {
             close();
         } else {
             if (!is_slate) {
-                open(.{ .layout = .{ .sizing = fixed(44, 44), .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
-                text(self.fmt("{d}", .{ep.episode}), theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, theme.COLOR_PEWTER, 44);
+                open(.{ .layout = .{ .sizing = fixed(@max(44, self.measure(number, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE)), 44), .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
+                text(number, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, theme.COLOR_PEWTER, 44);
                 close();
             }
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(46) } }, .clip = .{ .horizontal = true, .vertical = true } });

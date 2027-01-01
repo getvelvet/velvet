@@ -381,6 +381,60 @@ test "an external track URL stays masked while its Audio control and rail row re
     try expect(std.mem.find(u8, rail_snapshot, "track.invalid") == null);
 }
 
+test "Specials between regular episodes are numbered SP in both row sizes, with and without a still" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "null", "\"/still.jpg\"" }) |still| {
+        var app = core.AppState.init(alloc);
+        defer app.deinit();
+        const cpu = try CpuHarness.init(alloc, &app);
+        defer cpu.deinit();
+        try app.setHomeJson(
+            \\{"rails":[{"id":"continue-tv","section":"tv","title":"Fixtures","items":[{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"Fixture"}]}]}
+        );
+        app.openSeries(&app.home.?.rails[0].items[0], .browse);
+        while (app.popCommand()) |cmd| alloc.free(cmd);
+        var detail: std.Io.Writer.Allocating = .init(alloc);
+        defer detail.deinit();
+        try detail.writer.print(
+            \\{{"item":{{"id":"series:7","ids":{{"tmdb":7}},"kind":"series","title":"Fixture"}},"seasons":[{{"season_number":1,"episode_count":3}}],"active_season":1,"episodes":[
+            \\{{"season":0,"episode":3,"display_season":1,"title":"Session Zero","still_path":{s}}},
+            \\{{"season":1,"episode":1,"title":"One","still_path":{s}}},{{"season":1,"episode":2,"title":"Two","still_path":{s}}},{{"season":1,"episode":3,"title":"Three","still_path":{s}}}]}}
+        , .{ still, still, still, still });
+        try app.setSeriesJson(detail.written());
+        // The focused row is the expanded one, so this covers the special in both sizes.
+        for (0..2) |_| {
+            try settle(cpu);
+            try expectRowNumbers(cpu, &.{ "SP3", "1", "2", "3" });
+            app.onDpad(.down);
+        }
+    }
+}
+
+/// Row numbers from the top, drawn as text beside a still or on the placeholder instead of one.
+fn expectRowNumbers(cpu: *CpuHarness, expected: []const []const u8) !void {
+    const cmds = cpu.commands();
+    var found: usize = 0;
+    for (0..@intCast(cmds.length)) |i| {
+        const cmd = cmds.internalArray[i];
+        const label = switch (cmd.commandType) {
+            clay.CLAY_RENDER_COMMAND_TYPE_TEXT => cmd.renderData.text.stringContents.chars[0..@intCast(cmd.renderData.text.stringContents.length)],
+            clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM => blk: {
+                const ptr = cmd.renderData.custom.customData orelse continue;
+                const elem: *const @import("ui/custom.zig").CustomElement = @ptrCast(@alignCast(ptr));
+                if (elem.kind != .media_card) continue;
+                break :blk elem.payload.media_card.fallback_title;
+            },
+            else => continue,
+        };
+        const digits = if (std.mem.startsWith(u8, label, "SP")) label[2..] else label;
+        if (digits.len != 1 or !std.ascii.isDigit(digits[0])) continue;
+        try expect(found < expected.len);
+        try expectEqualStrings(expected[found], label);
+        found += 1;
+    }
+    try expectEqual(expected.len, found);
+}
+
 test "Long Specials season keeps the focused episode and watched action visible" {
     const alloc = std.testing.allocator;
     var app = core.AppState.init(alloc);

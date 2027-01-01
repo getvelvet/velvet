@@ -4452,7 +4452,7 @@
         rec.numEl.textContent = numParts.join(" · ");
       }
       if (rec.titleRaw !== titleRaw || rec.epNum !== epNum) {
-        rec.titleEl.textContent = titleRaw || ("Episode " + ep.episode);
+        rec.titleEl.textContent = titleRaw || ((ep.season === 0 ? "Special " : "Episode ") + ep.episode);
         rec.titleRaw = titleRaw;
       }
       rec.epNum = epNum;
@@ -5046,7 +5046,7 @@
           trec.blur = tBlur;
         }
         if (trec.epNum !== tEpNum || trec.titleRaw !== tTitleRaw) {
-          trec.metaEl.textContent = tEpNum + " · " + (tTitleRaw || ("Episode " + tep.episode));
+          trec.metaEl.textContent = tEpNum + " · " + (tTitleRaw || ((tep.season === 0 ? "Special " : "Episode ") + tep.episode));
           trec.epNum = tEpNum;
           trec.titleRaw = tTitleRaw;
         }
