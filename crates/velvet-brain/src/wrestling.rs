@@ -1191,6 +1191,7 @@ pub async fn fetch_feed(
         section: SECTION.into(),
         page,
         has_more: false,
+        total_results: None,
         items,
     })
 }
@@ -1241,6 +1242,7 @@ async fn history_feed(state: &Arc<BrainState>, page: u32) -> Result<FeedPageResp
         section: SECTION.into(),
         page,
         has_more,
+        total_results: None,
         items,
     })
 }

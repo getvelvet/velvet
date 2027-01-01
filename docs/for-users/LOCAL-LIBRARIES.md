@@ -8,7 +8,7 @@ Keep your existing storage and video files. Local folders can live on Linux, mac
 
 ## What Velvet adds
 
-Velvet indexes your files into a unified **Library** section on supported TVs and your Phone Remote, sorted by recently added or A–Z and filterable by Movies, TV Shows, and Anime. Home videos and clips stay apart under **Collections**, and any library can have a tab of its own. When no streaming provider is configured, TVs and the Phone Remote open straight into your Library. Libraries can also sit beside other sources (where local copies are preferred automatically during playback), and Velvet keeps viewing progress across connected screens. Your phone can control the TV or play through Watch Here.
+Velvet indexes your files into a unified **Library** section on supported TVs and your Phone Remote, sorted by recently added or A–Z and filterable by Movies, TV Shows, and Anime. Home videos and clips stay apart under **Collections**, next to shelves made by your own [smart playlists](#smart-playlists), and any library can have a tab of its own. When no streaming provider is configured, TVs and the Phone Remote open straight into your Library. Libraries can also sit beside other sources (where local copies are preferred automatically during playback), and Velvet keeps viewing progress across connected screens. Your phone can control the TV or play through Watch Here.
 
 ## Name your files
 
@@ -94,7 +94,62 @@ tab_libraries = ["Home Videos", "Concerts"]
 
 In `velvet.toml` the setting for a folder is `own_tab = true`, and the kind is `kind = "videos"`.
 
-The Phone Remote shows own tabs, Collections and extras today. TVs don't have them yet.
+The Phone Remote shows own tabs, Collections, smart playlists and extras today. TVs don't have them yet.
+
+### Smart playlists
+
+A smart playlist is a shelf that fills itself: unwatched films, everything tagged Criterion, what was added this month. Velvet reads Kodi's `.xsp` files. Put them in a folder called `playlists` next to `velvet.toml`:
+
+| Where the Brain runs | Folder |
+| --- | --- |
+| Linux, macOS | `~/.config/velvet/playlists/` |
+| Windows | `%APPDATA%\Velvet\playlists\` |
+| Docker | `playlists/` in the folder mounted as `/config` |
+
+Each file is one shelf under **Collections** in your Library, in the order of the file names. New, changed and deleted files count the next time the Library loads; there is nothing to restart. This one, saved as `Date Night.xsp`, has the 25 best-rated comedies and romances you haven't watched:
+
+```xml
+<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>
+<smartplaylist type="movies">
+  <name>Date Night</name>
+  <match>all</match>
+  <rule field="genre" operator="is">
+    <value>Comedy</value>
+    <value>Romance</value>
+  </rule>
+  <rule field="playcount" operator="is">
+    <value>0</value>
+  </rule>
+  <limit>25</limit>
+  <order direction="descending">rating</order>
+</smartplaylist>
+```
+
+- `type` is `movies` or `tvshows`. Anime series are shows here.
+- `<name>` is the shelf's name. Without one it is the file's.
+- `<match>` is `all` (the default) when every rule has to fit, or `one` when any of them is enough. Without rules, every title of the type is in.
+- Several `<value>`s in a rule mean any of them. With `isnot`, `doesnotcontain` and `notinthelast` they mean none of them.
+- `<limit>` keeps that many titles from the top of the order.
+
+| Field | Compares | Operators |
+| --- | --- | --- |
+| `tag`, `country` | `<tag>` and `<country>` in `.nfo` files | `is`, `isnot`, `contains`, `doesnotcontain`, `startswith`, `endswith` |
+| `genre` | Genres from TMDb, your server and `.nfo` files | the same |
+| `title` | The title as Velvet shows it | the same |
+| `path` | Where the file is in its library, like `Kids/Bambi (1942).mkv` | the same |
+| `year` | Release year. An unknown one counts as 0 | `is`, `isnot`, `greaterthan`, `lessthan` |
+| `playcount` | `1` once you have watched the film, or every episode you have of the show, and `0` before | the same as `year` |
+| `dateadded` | The day a title was added, in UTC, like `2026-12-31` | the same as `year`, and `inthelast`, `notinthelast` with `30 days`, `2 weeks`, `6 months` or `1 year` |
+
+Text is compared in any case. A `path` starts below the library's own folder, or below the address of a WebDAV server, and takes `/` or `\`. Jellyfin and Plex don't tell Velvet where their files are, so no path fits their titles.
+
+`<order>` takes `title`, `sorttitle`, `year`, `dateadded`, `rating`, `playcount` or `random`, with `direction` `ascending` (the default) or `descending`. Without an order, the newest titles come first. A random order is different for each viewer and changes at midnight UTC.
+
+**What is on a shelf stays where it was.** A playlist only looks into your libraries: its titles are still under Movies and TV Shows. It also finds films and shows in libraries with a tab of their own. Home videos, folders of clips and extras are never on one.
+
+**Every viewer gets their own.** Age limits and the libraries a profile may use come before the rules, and `playcount` goes by what that viewer has watched. A shelf with nothing for a viewer isn't shown to them, not even its name.
+
+**A playlist Velvet doesn't fully understand is skipped.** That goes for any other type, field, operator or element, because leaving out one rule would show more than you asked for. Kodi writes `after` and `before` for dates: change them to `greaterthan` and `lessthan`. The Brain's log says which file was skipped and why. Files have to be UTF-8 and no larger than 64 KiB, links aren't followed, and the first 64 files count.
 
 ## What needs setup
 

@@ -2655,7 +2655,7 @@ async fn a_passing_failure_after_new_credentials_withdraws_the_old_library() {
 
 async fn library_page(state: &Arc<BrainState>, feed: &str) -> Vec<(String, String)> {
     let filter = Default::default();
-    let page = crate::library::fetch_library_feed_page(state, feed, 1, Some("az"), &filter);
+    let page = crate::library::fetch_library_feed_page(state, feed, 1, None, Some("az"), &filter);
     let items = page.await.unwrap().items;
     items
         .into_iter()

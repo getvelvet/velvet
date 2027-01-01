@@ -39,6 +39,7 @@ use velvet_proto::{OpticalAudioBadge, StreamCandidate, StreamResolveRequest};
 use crate::BrainState;
 pub(crate) use changes::{InventoryChanges, same_match};
 use config_edit::{LibraryEditError, LibraryPatch, TomlOp, commit_toml_edit, rollback_toml_edit};
+pub(crate) use fs_safe::normalize_display_text;
 pub(crate) use owned::{OwnedLookup, nfo_numbered};
 
 /// Wall-clock phase breakdown of one local scan (bench/diagnostics only).

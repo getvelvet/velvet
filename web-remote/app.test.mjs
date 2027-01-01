@@ -14337,6 +14337,189 @@ test("Library gains a chip per own tab and one for Collections, and stays as it 
   assert.equal(asked.at(-1), "collections");
 });
 
+const SHELVES = [
+  { id: "date-night", label: "Date Night", feed: "library:shelf:date-night" },
+  { id: "new", label: "<b>New</b>", feed: "library:shelf:new" },
+];
+
+/** A Library whose summary a test can change: what it returns is what the brain says from then on. */
+async function shelfLibrary({ library = {}, ...options } = {}) {
+  const now = { enabled: true, library_only: true, sections: ["movies"], ...library };
+  let discoveries = 0;
+  const lib = await openLibrary({
+    facets: () => ({}),
+    ...options,
+    respond: async (path, init) => {
+      const own = await options.respond?.(path, init);
+      if (own || path !== "/api/v1/discovery") return own || null;
+      discoveries++;
+      return { categories: LIBRARY_CATEGORY, library: now };
+    },
+  });
+  const checked = () => lib.node("library-shelves").children.filter((c) => c.getAttribute("aria-checked") === "true").map((c) => c.textContent);
+  return { ...lib, now, checked, discoveries: () => discoveries };
+}
+
+test("smart playlists share one Collections tab, next to the folders, and nothing shows without them", async () => {
+  const { api } = loadRemoteHelpers();
+  const keys = (library) => plain(api.shelfGroupsFor("library", [], { library })).map((group) => group.key);
+  const shelves = Array.from({ length: 15 }, (_, n) => ({ id: `s${n}`, label: `Shelf ${n}` }));
+  assert.deepEqual(keys({ enabled: true, sections: ["movies"], shelves }), ["all", "movies", "collections"]);
+  assert.deepEqual(keys({ enabled: true, sections: ["movies"], shelves: [] }), ["all", "movies"]);
+
+  const plainLibrary = await shelfLibrary({ library: { has_collections: true } });
+  await plainLibrary.tap("shelf-groups", "Collections");
+  assert.equal(plainLibrary.node("library-shelves").hidden, true);
+  assert.equal(plainLibrary.node("library-shelves").children.length, 0);
+  assert.equal(plainLibrary.feeds.at(-1).feed, "library:collections");
+
+  const { node, feeds, asked, tap, labels, checked } = await shelfLibrary({
+    library: { has_collections: true, shelves: [...SHELVES, { id: "a:b", label: "Odd" }, null] },
+  });
+  assert.deepEqual(labels("shelf-groups"), ["All", "Movies", "Collections"]);
+  assert.equal(node("library-shelves").hidden, true, "only under Collections");
+  await tap("shelf-groups", "Collections");
+  assert.equal(node("library-shelves").hidden, false);
+  assert.deepEqual(labels("library-shelves"), ["Folders", "Date Night", "<b>New</b>"]);
+  assert.deepEqual(checked(), ["Folders"]);
+  assert.equal(feeds.at(-1).feed, "library:collections");
+  const row = [...node("library-shelves").children];
+  await tap("library-shelves", "Date Night");
+  assert.equal(feeds.at(-1).feed, "library:shelf:date-night");
+  assert.equal(asked.at(-1), "shelf:date-night");
+  assert.deepEqual(checked(), ["Date Night"]);
+  assert.ok(row.every((chip, at) => chip === node("library-shelves").children[at]), "the pressed chip keeps the focus");
+  assert.equal(node("browse-grid").getAttribute("aria-label"), "Date Night, Shelf Order");
+  node("browse-more").dispatch("click");
+  await settle(25);
+  assert.deepEqual(plain(feeds.at(-1)), { feed: "library:shelf:date-night", page: "2" });
+  await tap("library-shelves", "Folders");
+  assert.equal(feeds.at(-1).feed, "library:collections", "the way back");
+  await tap("shelf-groups", "Movies");
+  assert.equal(node("library-shelves").hidden, true);
+});
+
+test("without folders Collections opens its first shelf, in the order the shelf has", async () => {
+  const { node, feeds, tap, pick, labels, checked } = await shelfLibrary({
+    library: { shelves: SHELVES },
+    facets: () => ({ genres: ["Drama"] }),
+  });
+  await tap("shelf-chips", "A–Z");
+  assert.equal(feeds.at(-1).feed, "library:all:az");
+  await tap("shelf-groups", "Collections");
+  assert.deepEqual(labels("library-shelves"), ["Date Night", "<b>New</b>"]);
+  assert.deepEqual(checked(), ["Date Night"]);
+  assert.deepEqual(labels("shelf-chips"), ["Shelf Order", "Recently Added", "A–Z"]);
+  assert.equal(feeds.at(-1).feed, "library:shelf:date-night", "A–Z was picked for the rest of the Library");
+  await tap("shelf-chips", "Recently Added");
+  assert.equal(feeds.at(-1).feed, "library:shelf:date-night:recent");
+  await pick("library-genre", "Drama");
+  assert.deepEqual(plain(feeds.at(-1)), { feed: "library:shelf:date-night:recent", page: "1", genre: "Drama" });
+  await tap("library-shelves", "<b>New</b>");
+  assert.equal(feeds.at(-1).feed, "library:shelf:new", "each shelf starts in its own order");
+  await tap("shelf-groups", "Movies");
+  assert.equal(feeds.at(-1).feed, "library:movies:az");
+  await tap("shelf-groups", "Collections");
+  assert.equal(feeds.at(-1).feed, "library:shelf:new", "the shelf that was open");
+  assert.equal(node("library-shelves").hidden, false);
+});
+
+test("watching something refreshes the open shelf, and shelves that run empty or fill again come and go", async () => {
+  const film = (n) => ({ id: `movie:${n}`, kind: "movie", title: `Film ${n}` });
+  let left = [1, 2];
+  const lib = await shelfLibrary({
+    library: { shelves: SHELVES, has_collections: true },
+    items: () => left.map(film),
+  });
+  const { remote, node, feeds, now, tap, labels, checked } = lib;
+  await remote.api.connect();
+  await settle(25);
+  const shown = () => plain(node("browse-grid").children.map((li) => li.dataset.id));
+  const changed = async () => {
+    remote.socket.receive({ type: "watched_changed", media_id: "movie:1", scope: "title", watched: true });
+    await settle(25);
+  };
+  await tap("shelf-groups", "Collections");
+  await tap("library-shelves", "<b>New</b>");
+  left = [2];
+  let before = feeds.length;
+  await changed();
+  assert.deepEqual(plain(feeds.slice(before)), [{ feed: "library:shelf:new", page: "1" }], "asked for once");
+  assert.deepEqual(shown(), ["movie:2"]);
+
+  // Another shelf has nothing left. The open one stands.
+  now.shelves = SHELVES.slice(1);
+  before = feeds.length;
+  await changed();
+  assert.equal(feeds.length, before + 1);
+  assert.deepEqual(labels("library-shelves"), ["Folders", "<b>New</b>"]);
+  assert.deepEqual(checked(), ["<b>New</b>"]);
+
+  // Now the open one: what is left of the tab opens instead.
+  delete now.shelves;
+  left = [];
+  await changed();
+  assert.equal(feeds.at(-1).feed, "library:collections");
+  assert.equal(node("library-shelves").hidden, true);
+
+  // From any place in the Library, one that has something again is back, and the grid stays.
+  await tap("shelf-groups", "Movies");
+  now.shelves = SHELVES;
+  before = feeds.length;
+  await changed();
+  assert.equal(feeds.length, before);
+  await tap("shelf-groups", "Collections");
+  assert.deepEqual(labels("library-shelves"), ["Folders", "Date Night", "<b>New</b>"]);
+});
+
+test("a shelf that is empty says so, and removing a title from history asks for it again", async () => {
+  const film = { id: "movie:1", kind: "movie", title: "Film", runtime_mins: 100, progress: { position_secs: 1800, duration_secs: 6000 } };
+  let items = [film];
+  const { remote, node, feeds, tap } = await shelfLibrary({
+    library: { shelves: SHELVES },
+    items: () => items,
+    respond: (path) => (path === "/api/v1/history/remove" ? { removal_id: "r1" } : null),
+  });
+  await tap("shelf-groups", "Collections");
+  remote.api.openTitle(remote.api.titleFromItem(film));
+  await settle(25);
+  const before = feeds.length;
+  items = [];
+  node("title-remove-history").dispatch("click");
+  await settle(25);
+  assert.deepEqual(plain(feeds.slice(before)), [{ feed: "library:shelf:date-night", page: "1" }]);
+  assert.match(node("browse-status").textContent, /Nothing on this shelf right now/);
+});
+
+test("a library without playlists asks for nothing more when something was watched", async () => {
+  const { remote, feeds, discoveries } = await shelfLibrary({ library: { has_collections: true } });
+  await remote.api.connect();
+  await settle(25);
+  const before = [feeds.length, discoveries()];
+  remote.socket.receive({ type: "watched_changed", media_id: "movie:1", scope: "title", watched: true });
+  await settle(25);
+  assert.deepEqual([feeds.length, discoveries()], before);
+});
+
+test("the next viewer sees nothing of the last one's shelves", async () => {
+  const { remote, node, feeds, now, tap, labels } = await shelfLibrary({ library: { shelves: SHELVES } });
+  const room = (audience) => remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: null, audience }] });
+  await remote.api.connect();
+  room({ kind: "everyone" });
+  await settle(25);
+  await tap("shelf-groups", "Collections");
+  await tap("library-shelves", "<b>New</b>");
+  now.shelves = SHELVES.slice(0, 1);
+  room(ALEX_AUDIENCE);
+  assert.equal(node("library-shelves").hidden, true);
+  assert.equal(node("library-shelves").children.length, 0, "gone before the next viewer's own have loaded");
+  await settle(25);
+  assert.equal(feeds.at(-1).feed, "library:all");
+  await tap("shelf-groups", "Collections");
+  assert.deepEqual(labels("library-shelves"), ["Date Night"]);
+  assert.equal(feeds.at(-1).feed, "library:shelf:date-night");
+});
+
 const FOLDER = { id: "collection:local:clips:0123456789abcdef", kind: "movie", title: "Italy", overview: "3 videos" };
 const FOLDER_PATH = `GET /api/v1/library/collection/${encodeURIComponent(FOLDER.id)}`;
 const CLIPS = [

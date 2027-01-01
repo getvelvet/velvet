@@ -432,6 +432,7 @@ pub async fn fetch_tonight_feed(
         section: section.clone(),
         page,
         has_more: false,
+        total_results: None,
         items: Vec::new(),
     };
     let Some(lens) = lens else {
@@ -479,6 +480,7 @@ pub async fn fetch_tonight_feed(
         section,
         page,
         has_more: built.has_more,
+        total_results: None,
         items,
     })
 }

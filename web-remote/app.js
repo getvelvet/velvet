@@ -4943,7 +4943,7 @@
       });
       const removalId = cleanString(res?.removal_id);
       // The Library behind the sheet changed even if the sheet was closed meanwhile.
-      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
+      if (epoch === profiles.epoch) refreshLibraryAfterWatching();
       if (gen !== detail.gen) return;
       detail.title = { ...detail.title, watched: false, progressPct: null, progressSecs: null };
       renderTitleHeader(detail.title);
@@ -4962,7 +4962,7 @@
             });
             loadContinue();
             if (browse.feed?.startsWith("history_")) loadFeed(browse.feed);
-            refreshWatchFilteredLibrary();
+            refreshLibraryAfterWatching();
             toast("Restored to history");
           } catch {
             if (epoch === profiles.epoch) toast("Couldn’t restore history");
@@ -6207,7 +6207,7 @@
     try {
       await postWatched({ media_id: clip.mediaId, kind: "movie", title: clip.title, watched, scope: "title" });
       loadContinue();
-      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
+      if (epoch === profiles.epoch) refreshLibraryAfterWatching();
     } catch {
       if (clip.watched === watched) {
         Object.assign(clip, before);
@@ -6354,7 +6354,7 @@
       });
       toast(watched ? "Marked as watched" : "Marked unwatched");
       loadContinue();
-      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
+      if (epoch === profiles.epoch) refreshLibraryAfterWatching();
     } catch {
       // Only put it back if this film is still the one on screen and nobody changed it since.
       if (detail.title === title && title.watched === watched) {
@@ -6948,7 +6948,7 @@
       await postWatched(episodeWatchedBody(ep, watched));
       toast(watched ? "Marked as watched" : "Marked unwatched");
       loadContinue();
-      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
+      if (epoch === profiles.epoch) refreshLibraryAfterWatching();
       refreshDetailNextUp(gen);
     } catch {
       if (gen === detail.gen && ep.watched === watched) {
@@ -6999,7 +6999,7 @@
       await postWatched(body);
       toast(watched ? `${season.label} marked as watched` : `${season.label} marked unwatched`);
       loadContinue();
-      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
+      if (epoch === profiles.epoch) refreshLibraryAfterWatching();
       refreshDetailNextUp(gen);
     } catch {
       if (gen === detail.gen && seasonGen === detail.seasonGen) {
@@ -7043,7 +7043,7 @@
    */
   function applyWatchedChanged(event) {
     loadContinue();
-    refreshWatchFilteredLibrary();
+    refreshLibraryAfterWatching();
     if (!titleSheet.open || !detail.title) return;
     const mediaId = cleanString(event.media_id);
     const workId = positiveInt(event.work_id);
@@ -7825,8 +7825,8 @@
     ];
   }
 
-  /** Libraries with a tab of their own. An id with a colon would read as another feed. */
-  function customTabsFrom(raw) {
+  /** Libraries with a tab of their own, or smart playlists. An id with a colon would read as another feed. */
+  function libraryPlacesFrom(raw) {
     return (Array.isArray(raw) ? raw : [])
       .map((tab) => ({ id: cleanString(tab?.id), label: cleanString(tab?.label) || cleanString(tab?.id) }))
       .filter((tab) => tab.id && !tab.id.includes(":"));
@@ -7851,7 +7851,8 @@
       const sections = Array.isArray(library?.sections) ? library.sections : [];
       const any = sections.length > 0;
       const tabs = Array.isArray(library?.tabs) ? library.tabs : [];
-      const apart = tabs.length > 0 || library?.collections === true;
+      const shelves = Array.isArray(library?.shelves) ? library.shelves : [];
+      const apart = tabs.length > 0 || library?.collections === true || shelves.length > 0;
       const groups = [];
       // What has a tab of its own is in none of these, so they can all be empty.
       if (any || !apart) {
@@ -7861,7 +7862,24 @@
         if (!any || sections.includes("anime")) groups.push(makeGroup("anime", "Anime", "anime"));
       }
       for (const tab of tabs) groups.push(makeGroup(`custom:${tab.id}`, tab.label, `custom:${tab.id}`));
-      if (library?.collections === true) groups.push(makeGroup("collections", "Collections", "collections"));
+      if (library?.collections === true || shelves.length) {
+        const group = makeGroup("collections", "Collections", "collections");
+        // However many playlists there are, they share this one tab.
+        if (shelves.length) {
+          group.places = shelves.map(({ id, label }) => ({
+            shelf: id,
+            label,
+            scope: `shelf:${id}`,
+            chips: [
+              { id: `library:shelf:${id}`, label: "Shelf Order" },
+              { id: `library:shelf:${id}:recent`, label: "Recently Added" },
+              { id: `library:shelf:${id}:az`, label: "A–Z" },
+            ],
+          }));
+          if (library?.collections === true) group.places.unshift({ shelf: "", label: "Folders" });
+        }
+        groups.push(group);
+      }
       return groups;
     }
     if (spec.saved) {
@@ -7940,8 +7958,12 @@
     userPickedSection: false,
     library: { enabled: false, libraryOnly: false, sections: [] },
     librarySort: "recent",
+    shelf: "", // the smart playlist open under Collections, or its folders
+    shelfSort: "", // what follows the shelf in its feed: nothing for its own order
+    sawShelves: false, // this viewer has had one, so watching something can bring one back
     filters: anyTitle(), // what the Library shelf is narrowed to
     facets: noFacets(), // what it can be narrowed by
+    facetsScope: "", // the section those lists are for
     facetsGen: 0,
     facetsAbort: null,
     facetsLoad: null, // settles once the newest facets request has
@@ -8152,7 +8174,9 @@
     const load = ++browse.loads;
     const epoch = profiles.epoch;
     const before = quiet ? JSON.stringify([browse.categories, browse.library]) : null;
-    const libraryBefore = JSON.stringify(browse.library);
+    // A shelf only shows what is elsewhere too: one that comes or goes moves no titles.
+    const titlesIn = (library) => JSON.stringify({ ...library, shelves: null });
+    const libraryBefore = titlesIn(browse.library);
     if (!quiet) {
       browse.warmTries = 0;
       loadContinue();
@@ -8203,9 +8227,11 @@
         enabled: libEnabled,
         libraryOnly: libEnabled && libRaw?.library_only === true,
         sections: libEnabled && Array.isArray(libRaw?.sections) ? libRaw.sections.filter((s) => typeof s === "string") : [],
-        tabs: libEnabled ? customTabsFrom(libRaw?.custom_tabs) : [],
+        tabs: libEnabled ? libraryPlacesFrom(libRaw?.custom_tabs) : [],
         collections: libEnabled && libRaw?.has_collections === true,
+        shelves: libEnabled ? libraryPlacesFrom(libRaw?.shelves) : [],
       };
+      browse.sawShelves ||= browse.library.shelves.length > 0;
       const libBtn = $("browse-section-library");
       if (libBtn) libBtn.hidden = !browse.library.enabled;
       if (!browse.library.enabled && browse.section === "library") {
@@ -8232,7 +8258,7 @@
       return;
     }
     if (quiet && before === JSON.stringify([browse.categories, browse.library])) return;
-    const libraryChanged = browse.section === "library" && libraryBefore !== JSON.stringify(browse.library);
+    const libraryChanged = browse.section === "library" && libraryBefore !== titlesIn(browse.library);
     selectSection(browse.section, { force: true, keepFeed: quiet && !libraryChanged });
   }
 
@@ -8368,7 +8394,53 @@
     row.scrollLeft += own.left + own.width / 2 - (box.left + box.width / 2);
   }
 
-  function selectGroup(group, chipId = null, { keepFeed = false } = {}) {
+  /** What is open in a tab that has more than one thing in it. */
+  function openPlace(group) {
+    if (!group.places) return group;
+    const place = group.places.find(({ shelf }) => shelf === browse.shelf) || group.places[0];
+    if (place.shelf !== browse.shelf) {
+      browse.shelf = place.shelf;
+      browse.shelfSort = "";
+    }
+    return { ...group, ...place };
+  }
+
+  /** The folders and smart playlists under Collections. Nothing at all without playlists. */
+  function renderLibraryShelves(group = null) {
+    const row = $("library-shelves");
+    const places = group?.places || [];
+    row.hidden = places.length === 0;
+    // Rebuilding the same row would take the focus from the shelf that was just opened.
+    const shown = JSON.stringify(places.map(({ shelf, label }) => [shelf, label]));
+    if (shown !== (row.dataset.places || "[]")) {
+      row.dataset.places = shown;
+      row.replaceChildren(...places.map(({ shelf, label }) => {
+        const chip = element("button", "chip", label);
+        chip.type = "button";
+        chip.title = label;
+        chip.dataset.shelf = shelf;
+        chip.setAttribute("role", "radio");
+        chip.addEventListener("click", () => {
+          haptic();
+          if (shelf !== browse.shelf) browse.shelfSort = "";
+          browse.shelf = shelf;
+          const tab = browse.groups.find((g) => g.key === browse.groupKey);
+          if (tab) selectGroup(tab);
+        });
+        return chip;
+      }));
+    }
+    for (const chip of row.children) {
+      const checked = chip.dataset.shelf === browse.shelf;
+      chip.setAttribute("aria-checked", String(checked));
+      chip.tabIndex = checked ? 0 : -1;
+      if (checked) centerChip(row, chip);
+    }
+  }
+
+  function selectGroup(tab, chipId = null, { keepFeed = false } = {}) {
+    const group = openPlace(tab);
+    renderLibraryShelves(group);
     const sameGroup = browse.groupKey === group.key;
     const shown = browse.selection.get(browse.section)?.chipId;
     browse.groupKey = group.key;
@@ -8383,7 +8455,9 @@
     const chipLeft = (id) => [...row.children].find((chip) => chip.dataset.id === id)?.getBoundingClientRect?.().left;
     row.hidden = group.chips.length === 0;
     row.setAttribute("aria-label", group.chipsLabel || group.label);
-    const active = browse.section === "library"
+    const active = group.shelf
+      ? group.chips[0].id + browse.shelfSort
+      : browse.section === "library"
       ? (group.chips.find((c) => (browse.librarySort === "az" ? c.id.endsWith(":az") : !c.id.endsWith(":az")))?.id || group.chips[0]?.id || null)
       : (group.chips.find((c) => c.id === chipId)?.id || group.defaultChip || null);
     const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime", wrestling: "wrestling", saved: "saved", library: "library" };
@@ -8391,7 +8465,8 @@
       const chipLabel = group.key === "tonight"
         ? id === "lights:off" ? "Tonight" : `Ending before ${group.chips.find((c) => c.id === id)?.label || ""}`
         : group.chips.find((c) => c.id === id)?.label;
-      $("browse-grid").setAttribute("aria-label", `${chipLabel || group.label} ${SECTION_NOUN[browse.section] || ""}`.trim());
+      const name = group.shelf ? `${group.label}, ${chipLabel}` : `${chipLabel || group.label} ${SECTION_NOUN[browse.section] || ""}`;
+      $("browse-grid").setAttribute("aria-label", name.trim());
     };
     labelGrid(active);
     const prevLeft = chipLeft(active);
@@ -8427,7 +8502,8 @@
         try { chip.scrollIntoView?.({ inline: "center", block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" }); } catch { /* stub */ }
         browse.selection.set(browse.section, { groupKey: group.key, chipId: c.id });
         browse.chipsPlace = `${browse.section} ${group.key} ${c.id}`;
-        if (browse.section === "library") {
+        if (group.shelf) browse.shelfSort = c.id.slice(group.chips[0].id.length);
+        else if (browse.section === "library") {
           browse.librarySort = c.id.endsWith(":az") ? "az" : "recent";
         }
         labelGrid(c.id);
@@ -8455,7 +8531,10 @@
     } else centerChip(row, [...row.children].find((chip) => chip.dataset.id === active));
     browse.chipsPlace = place;
     browse.selection.set(browse.section, { groupKey: group.key, chipId: active });
-    if (browse.section === "library") browse.facetsLoad = loadLibraryFacets(group.key);
+    if (browse.section === "library") {
+      browse.facetsScope = group.scope || group.key;
+      browse.facetsLoad = loadLibraryFacets(browse.facetsScope);
+    }
     // Same shelf as before the chips were rebuilt: its titles and scroll position still stand.
     if (keepFeed && sameGroup && shown === active) return;
     const feed = group.feed || active;
@@ -8484,15 +8563,22 @@
    */
   async function libraryPicksSettled(gen) {
     let load = null;
-    while (gen === browse.gen && libraryPicked() && browse.facets.scope !== browse.groupKey && load !== browse.facetsLoad) {
+    while (gen === browse.gen && libraryPicked() && browse.facets.scope !== browse.facetsScope && load !== browse.facetsLoad) {
       load = browse.facetsLoad;
       await load;
     }
   }
 
-  /** Watching something moves titles between watch states, and with them every page of the shelf. */
-  function refreshWatchFilteredLibrary() {
-    if (browse.filters.watch !== "all" && browse.feed?.startsWith("library:")) loadFeed(browse.feed);
+  /**
+   * Watching something moves titles between watch states, and with them every page of the shelf.
+   * A smart playlist can go by the watch state too. Which ones do, only the brain knows, and
+   * one can run empty or have something again.
+   */
+  function refreshLibraryAfterWatching() {
+    const filtered = browse.filters.watch !== "all" && browse.feed?.startsWith("library:");
+    if (filtered || browse.feed?.startsWith("library:shelf:")) loadFeed(browse.feed);
+    // A load that is still under way will tell anyway.
+    if (browse.sawShelves && browse.loaded && browse.settled === browse.loads) loadBrowse({ quiet: true, visit: true });
   }
 
   /** Forget the filters and what they were picked from: another viewer may not see either. */
@@ -8876,6 +8962,7 @@
         setText($("browse-status"), "No titles match these filters.");
         $("browse-unfilter").hidden = false;
       }
+      else if (feed.startsWith("library:shelf:")) setText($("browse-status"), "Nothing on this shelf right now.");
       else if (feed.startsWith("library:")) setText($("browse-status"), "Your library is empty. Scan a local folder or sync a media server from Velvet setup to see titles here.");
       else setText($("browse-status"), "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
     } catch (error) {
@@ -8948,6 +9035,7 @@
   });
   radioKeys($("browse-sections"));
   radioKeys($("shelf-groups"));
+  radioKeys($("library-shelves"));
   radioKeys($("shelf-chips"));
   radioKeys($("library-watch"));
 
@@ -21949,6 +22037,8 @@
     browse.anime = [];
     browse.feed = null;
     browse.groupKey = null;
+    Object.assign(browse, { shelf: "", shelfSort: "", sawShelves: false });
+    renderLibraryShelves();
     browse.selection.clear();
     browse.scrollY = 0;
     $("browse-grid").replaceChildren();

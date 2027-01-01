@@ -1252,6 +1252,8 @@ async fn home(
 #[derive(Debug, Default, Deserialize)]
 struct FeedPageParams {
     page: Option<u32>,
+    /// Titles on a page of a `library:*` feed, up to 100.
+    page_size: Option<u32>,
     /// The TV a Phone Remote browses for (a TV bearer always wins).
     device: Option<String>,
     /// Optional sort override for `library:*` feeds (`recent` | `az`).
@@ -1276,7 +1278,7 @@ async fn library_facets(
     let Some(section) = crate::library::LibrarySection::parse(section) else {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
-            "section must be all, movies, tv, anime, collections or custom:<id>",
+            "section must be all, movies, tv, anime, collections, custom:<id> or shelf:<id>",
         ));
     };
     let profile = state.content_profile().await?;
@@ -1343,6 +1345,7 @@ async fn feed_page(
             &state,
             &feed,
             params.page.unwrap_or(1),
+            params.page_size,
             params.sort.as_deref(),
             &filter,
         )

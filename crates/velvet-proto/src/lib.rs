@@ -413,6 +413,9 @@ pub struct FeedPageResponse {
     pub section: String,
     pub page: u32,
     pub has_more: bool,
+    /// How many titles all pages have together. Only `library:shelf:*` feeds say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_results: Option<u32>,
     pub items: Vec<MediaItem>,
 }
 
@@ -502,6 +505,21 @@ pub struct LibraryDiscoverySummary {
     /// without a tab of their own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_collections: bool,
+    /// The household's smart playlists. A shelf is a live view of titles that are
+    /// in other sections as well. One without anything the viewer may see is left
+    /// out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shelves: Vec<LibraryShelf>,
+}
+
+/// A smart playlist of the household, shown with the Collections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryShelf {
+    /// Names the shelf in `section=shelf:<id>` of `GET /api/v1/library/facets`.
+    pub id: String,
+    pub label: String,
+    /// `library:shelf:<id>`, for `GET /api/v1/feed/{feed}`.
+    pub feed: String,
 }
 
 /// A library with a tab of its own.
@@ -2325,12 +2343,13 @@ mod tests {
         );
     }
 
-    /// A library without tabs or collections is described as it always was.
+    /// A library without tabs, collections or shelves is described as it always was.
     #[test]
-    fn library_summary_leaves_out_tabs_and_collections_it_has_none_of() {
+    fn library_summary_leaves_out_what_it_has_none_of() {
         let old = serde_json::json!({ "enabled": true, "sections": ["movies"] });
         let mut summary: LibraryDiscoverySummary = serde_json::from_value(old.clone()).unwrap();
         assert!(summary.custom_tabs.is_empty() && !summary.has_collections);
+        assert!(summary.shelves.is_empty());
         assert_eq!(serde_json::to_value(&summary).unwrap(), old);
         summary.has_collections = true;
         summary.custom_tabs.push(LibraryCustomTab {
@@ -2338,9 +2357,17 @@ mod tests {
             label: "Kids".into(),
             feed: "library:custom:kids".into(),
         });
+        summary.shelves.push(LibraryShelf {
+            id: "top-rated".into(),
+            label: "Top rated".into(),
+            feed: "library:shelf:top-rated".into(),
+        });
         let wire = serde_json::to_value(&summary).unwrap();
         assert_eq!(wire["has_collections"], true);
         assert_eq!(wire["custom_tabs"][0]["feed"], "library:custom:kids");
+        assert_eq!(wire["shelves"][0]["feed"], "library:shelf:top-rated");
+        let back: LibraryDiscoverySummary = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, summary);
     }
 
     #[test]

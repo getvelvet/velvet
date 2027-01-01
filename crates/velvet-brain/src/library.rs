@@ -5,8 +5,11 @@
 //! - `library:{all,movies,tv,anime}:recent`
 //! - `library:{all,movies,tv,anime}:az`
 //! - `library:collections` and `library:custom:<tab id>`, sorted the same ways
+//! - `library:shelf:<id>`: a smart playlist, in an order of its own (see [`playlists`])
 //!
-//! Home videos and libraries with a tab of their own are in those last two only.
+//! Home videos are in Collections or a tab only, and the titles of a library with
+//! a tab of its own in that tab. Smart playlists are views: they pick from every
+//! film and show the viewer may see, tabs included.
 //! Files no show can list are one card per folder, which [`collection`] opens.
 //!
 //! [`LibraryFilter`] narrows any of them, and [`facets`] says what a section can be
@@ -15,6 +18,8 @@
 //! Also computes `LibraryDiscoverySummary` for `GET /api/v1/discovery` so TVs and
 //! Phone Remotes show the conditional `Library` section (and land there automatically
 //! on library-only Brains with no external streaming sources).
+
+pub(crate) mod playlists;
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -29,14 +34,15 @@ use velvet_proto::profiles::{AdapterLibraryEntry, Profile};
 use velvet_proto::{
     AdapterKind, AdaptivePalette, AliasState, CollectionDetail, CollectionEntry, DiscoveryCategory,
     ExtraItem, FeedPageResponse, LibraryCustomTab, LibraryDiscoverySummary, LibraryFacetsResponse,
-    LibrarySourceFacet, LibraryWatchFilter, MediaItem, MediaKind, UnitKind, WatchProgress,
-    WatchReceipt,
+    LibraryShelf, LibrarySourceFacet, LibraryWatchFilter, MediaItem, MediaKind, UnitKind,
+    WatchProgress, WatchReceipt,
 };
 
 use crate::BrainState;
 use crate::local::LocalLibraryKind;
 
 const LIBRARY_PAGE_SIZE: usize = 30;
+const LIBRARY_MAX_PAGE_SIZE: usize = 100;
 const LIBRARY_SYNC_HYDRATE_LIMIT: usize = 12;
 const LIBRARY_SYNC_HYDRATE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -50,6 +56,8 @@ pub(crate) enum LibrarySection {
     Collections,
     /// A library with a tab of its own, by [`Tab::id`].
     Custom(String),
+    /// A smart playlist, by [`playlists::Shelf::id`].
+    Playlist(String),
 }
 
 impl LibrarySection {
@@ -61,6 +69,7 @@ impl LibrarySection {
             Self::Anime => "anime",
             Self::Collections => "collections",
             Self::Custom(_) => "custom",
+            Self::Playlist(_) => "shelf",
         }
     }
 
@@ -72,10 +81,17 @@ impl LibrarySection {
             "tv" => Some(Self::Tv),
             "anime" => Some(Self::Anime),
             "collections" => Some(Self::Collections),
-            _ => raw
-                .strip_prefix("custom:")
-                .filter(|id| !id.is_empty() && !id.contains(':'))
-                .map(|id| Self::Custom(id.to_owned())),
+            _ => {
+                let (kind, id) = raw.split_once(':')?;
+                if id.is_empty() || id.contains(':') {
+                    return None;
+                }
+                match kind {
+                    "custom" => Some(Self::Custom(id.to_owned())),
+                    "shelf" => Some(Self::Playlist(id.to_owned())),
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -83,6 +99,7 @@ impl LibrarySection {
         match self {
             Self::All => "all".into(),
             Self::Custom(id) => format!("custom:{id}"),
+            Self::Playlist(id) => format!("shelf:{id}"),
             _ => self.as_str().into(),
         }
     }
@@ -94,13 +111,13 @@ impl LibrarySection {
             Self::Tv => "My TV Shows",
             Self::Anime => "My Anime",
             Self::Collections => "Collections",
-            Self::Custom(_) => "Library",
+            Self::Custom(_) | Self::Playlist(_) => "Library",
         }
     }
 
     fn matches_kind(&self, kind: MediaKind) -> bool {
         match self {
-            Self::All | Self::Collections | Self::Custom(_) => true,
+            Self::All | Self::Collections | Self::Custom(_) | Self::Playlist(_) => true,
             Self::Movies => kind == MediaKind::Movie,
             Self::Tv => kind == MediaKind::Series,
             Self::Anime => kind == MediaKind::Anime,
@@ -112,6 +129,7 @@ impl LibrarySection {
             Self::All | Self::Movies | Self::Tv | Self::Anime => Shelf::Main,
             Self::Collections => Shelf::Collections,
             Self::Custom(id) => Shelf::Tab(id.clone()),
+            Self::Playlist(_) => Shelf::Titles,
         }
     }
 }
@@ -124,6 +142,9 @@ enum Shelf {
     Main,
     Collections,
     Tab(String),
+    /// Every film and show of the viewer's libraries, wherever else it is shown,
+    /// but no home videos. Smart playlists pick from these.
+    Titles,
 }
 
 /// A library with a tab of its own that this viewer may use.
@@ -413,6 +434,8 @@ fn natural_key(name: &str) -> Vec<(bool, u64, String)> {
 pub(crate) enum LibrarySort {
     Recent,
     Az,
+    /// As [`browse_entries`] lists them: the order of the smart playlist.
+    Listed,
 }
 
 impl LibrarySort {
@@ -434,12 +457,18 @@ pub(crate) fn parse_library_feed(
     sort_override: Option<&str>,
 ) -> Option<(LibrarySection, LibrarySort)> {
     let rest = feed.strip_prefix("library:")?;
-    let (scope, base_sort) = match rest.rsplit_once(':') {
-        Some((scope, "recent")) if scope != "custom" => (scope, LibrarySort::Recent),
-        Some((scope, "az")) if scope != "custom" => (scope, LibrarySort::Az),
-        _ => (rest, LibrarySort::Recent),
+    let (scope, suffix) = match rest.rsplit_once(':') {
+        // `library:custom:az` is the tab called `az`.
+        Some(("custom" | "shelf", _)) => (rest, None),
+        Some((scope, "recent")) => (scope, Some(LibrarySort::Recent)),
+        Some((scope, "az")) => (scope, Some(LibrarySort::Az)),
+        _ => (rest, None),
     };
     let section = LibrarySection::parse(scope)?;
+    let base_sort = suffix.unwrap_or(match section {
+        LibrarySection::Playlist(_) => LibrarySort::Listed,
+        _ => LibrarySort::Recent,
+    });
     let sort = match sort_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => LibrarySort::parse(raw)?,
         None => base_sort,
@@ -600,6 +629,11 @@ struct BrowseEntry {
     genres: Vec<String>,
     /// Genres of `.nfo` files that have precedence over the catalog.
     nfo_genres: Vec<String>,
+    /// `<country>`s of its `.nfo` files.
+    countries: Vec<String>,
+    /// Where its files are in their libraries, as [`playlists::path_key`]. Only
+    /// read for smart playlists that ask for it, and never part of an answer.
+    paths: Vec<String>,
     sources: Vec<Arc<LibrarySourceFacet>>,
     /// Every media id a copy had before it was merged, with the `(season, episode)`
     /// of that copy's files. Progress can be saved under any of these ids. The
@@ -610,6 +644,8 @@ struct BrowseEntry {
     folder: Option<Arc<FolderCard>>,
     /// Set by [`resolve_watch_states`].
     watch: WatchState,
+    /// The catalog has no poster for it. A local one can hide that later.
+    unposted: bool,
 }
 
 struct FolderCard {
@@ -635,10 +671,13 @@ impl BrowseEntry {
             tags: Vec::new(),
             genres: Vec::new(),
             nfo_genres: Vec::new(),
+            countries: Vec::new(),
+            paths: Vec::new(),
             sources: vec![source],
             copies,
             folder: None,
             watch: WatchState::default(),
+            unposted: false,
         }
     }
 
@@ -701,8 +740,8 @@ fn push_labels(into: &mut Vec<String>, labels: &[String]) {
 }
 
 /// What a Library view is narrowed to. Every part has to match. The Quick
-/// Filters of `library:*` feeds fill this in from a request. Smart Playlists
-/// (#181) are meant to combine the same [`BrowseEntry`] predicates.
+/// Filters of `library:*` feeds fill this in from a request. They narrow a smart
+/// playlist further, which has rules of its own ([`playlists`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LibraryFilter {
     pub watch: LibraryWatchFilter,
@@ -1019,6 +1058,8 @@ fn merge_into(existing: &mut BrowseEntry, incoming: BrowseEntry) {
     push_labels(&mut existing.tags, &incoming.tags);
     push_labels(&mut existing.genres, &incoming.genres);
     push_labels(&mut existing.nfo_genres, &incoming.nfo_genres);
+    push_labels(&mut existing.countries, &incoming.countries);
+    existing.paths.extend(incoming.paths);
     for source in incoming.sources {
         if !existing.has_source(&source.id) {
             existing.sources.push(source);
@@ -1141,15 +1182,36 @@ pub(crate) async fn discovery_summary(
     }
 
     let shelves = Shelves::load(state, profile).await.ok()?;
+    let playlists = state.library_shelves().await;
     let wanted: Vec<Shelf> = [Shelf::Main, Shelf::Collections]
         .into_iter()
         .chain(shelves.tabs.iter().map(|tab| Shelf::Tab(tab.id.clone())))
+        .chain((!playlists.is_empty()).then_some(Shelf::Titles))
         .collect();
-    let mut filled = Vec::new();
-    for mut entries in browse_shelves(state, profile, &shelves, &wanted, false)
+    let needs = Needs::of(playlists.iter().map(|shelf| &*shelf.playlist));
+    let mut found = browse_shelves(state, profile, &shelves, &wanted, needs)
         .await
-        .ok()?
-    {
+        .ok()?;
+    let playlists = if playlists.is_empty() {
+        Vec::new()
+    } else {
+        let mut titles = found.pop().unwrap_or_default();
+        settle_titles(state, profile, &mut titles, needs)
+            .await
+            .ok()?;
+        let now = playlists::Now::current();
+        playlists
+            .into_iter()
+            .filter(|shelf| titles.iter().any(|t| shelf.playlist.matches(t, &now)))
+            .map(|shelf| LibraryShelf {
+                feed: format!("library:shelf:{}", shelf.id),
+                label: shelf.playlist.label.clone(),
+                id: shelf.id,
+            })
+            .collect()
+    };
+    let mut filled = Vec::new();
+    for mut entries in found {
         retain_permitted(state, profile, &mut entries).await.ok()?;
         filled.push(entries);
     }
@@ -1189,6 +1251,7 @@ pub(crate) async fn discovery_summary(
         sections,
         custom_tabs,
         has_collections,
+        shelves: playlists,
     })
 }
 
@@ -1291,7 +1354,7 @@ pub(crate) async fn facets(
     profile: &Profile,
     section: LibrarySection,
 ) -> Result<LibraryFacetsResponse> {
-    let (mut entries, _) = browse_entries(state, profile, &section, false).await?;
+    let (mut entries, _) = browse_entries(state, profile, &section, Needs::default()).await?;
     entries.retain(|entry| section.matches_kind(entry.card.kind));
     retain_permitted(state, profile, &mut entries).await?;
     fn distinct<'a>(labels: impl Iterator<Item = &'a String>) -> Vec<String> {
@@ -1318,13 +1381,82 @@ pub(crate) async fn facets(
     })
 }
 
+/// What [`browse_shelves`] only reads when something asks about it.
+#[derive(Clone, Copy, Default)]
+struct Needs {
+    /// Which episodes each show has, for [`resolve_watch_states`].
+    watch: bool,
+    /// [`BrowseEntry::paths`], on [`Shelf::Titles`].
+    paths: bool,
+}
+
+impl Needs {
+    fn of<'a>(playlists: impl Iterator<Item = &'a playlists::Playlist>) -> Self {
+        playlists.fold(Self::default(), |needs, playlist| Self {
+            watch: needs.watch || playlist.needs_watch_state(),
+            paths: needs.paths || playlist.needs_paths(),
+        })
+    }
+}
+
+/// Make [`Shelf::Titles`] ready for the rules of smart playlists: no folders,
+/// nothing the viewer may not see, and each title as it is shown.
+async fn settle_titles(
+    state: &BrainState,
+    profile: &Profile,
+    titles: &mut Vec<BrowseEntry>,
+    needs: Needs,
+) -> Result<()> {
+    titles.retain(|title| !title.is_folder());
+    retain_permitted(state, profile, titles).await?;
+    if needs.watch {
+        resolve_watch_states(state, titles).await?;
+    }
+    state
+        .overlay_local_nfo(profile, titles.iter_mut().map(|title| &mut title.card))
+        .await;
+    Ok(())
+}
+
+/// The titles of a smart playlist, with its name. One that has nothing for this
+/// viewer is nameless, just like one that doesn't exist.
+async fn playlist_entries(
+    state: &BrainState,
+    profile: &Profile,
+    id: &str,
+    needs: Needs,
+) -> Result<(Vec<BrowseEntry>, Option<String>)> {
+    let shelves = state.library_shelves().await;
+    let Some(shelf) = shelves.into_iter().find(|shelf| shelf.id == id) else {
+        return Ok((Vec::new(), None));
+    };
+    let own = Needs::of(std::iter::once(&*shelf.playlist));
+    let needs = Needs {
+        watch: needs.watch || own.watch,
+        paths: own.paths,
+    };
+    let places = Shelves::load(state, profile).await?;
+    let wanted = [Shelf::Titles];
+    let mut found = browse_shelves(state, profile, &places, &wanted, needs).await?;
+    let mut titles = found.pop().unwrap_or_default();
+    settle_titles(state, profile, &mut titles, needs).await?;
+    let now = playlists::Now::current();
+    let titles = shelf.playlist.select(&shelf.id, titles, &now);
+    let label = (!titles.is_empty()).then(|| shelf.playlist.label.clone());
+    Ok((titles, label))
+}
+
 /// The titles on the shelf of one section, with what the section is called.
 async fn browse_entries(
     state: &BrainState,
     profile: &Profile,
     section: &LibrarySection,
-    with_episodes: bool,
+    needs: Needs,
 ) -> Result<(Vec<BrowseEntry>, String)> {
+    if let LibrarySection::Playlist(id) = section {
+        let (entries, label) = playlist_entries(state, profile, id, needs).await?;
+        return Ok((entries, label.unwrap_or_else(|| section.title().to_owned())));
+    }
     let shelves = Shelves::load(state, profile).await?;
     let title = match section {
         LibrarySection::Custom(id) => shelves.tabs.iter().find(|tab| tab.id == *id),
@@ -1332,31 +1464,31 @@ async fn browse_entries(
     }
     .map_or_else(|| section.title().to_owned(), |tab| tab.label.clone());
     let wanted = [section.shelf()];
-    let mut found = browse_shelves(state, profile, &shelves, &wanted, with_episodes).await?;
+    let mut found = browse_shelves(state, profile, &shelves, &wanted, needs).await?;
     Ok((found.pop().unwrap_or_default(), title))
 }
 
 /// Discovery and feeds must classify the same permitted, deduplicated titles
 /// before filtering by section or slicing a page. Never hydrate over the network here.
-/// `with_episodes` also reads which episodes each show has, for
-/// [`resolve_watch_states`]. One list per shelf in `wanted`, in that order.
+/// One list per shelf in `wanted`, in that order.
 async fn browse_shelves(
     state: &BrainState,
     profile: &Profile,
     shelves: &Shelves,
     wanted: &[Shelf],
-    with_episodes: bool,
+    needs: Needs,
 ) -> Result<Vec<Vec<BrowseEntry>>> {
     let mut dedupers: Vec<EntryDeduper> = wanted.iter().map(|_| EntryDeduper::default()).collect();
     // Videos in folders of a media server. One can be in two folders, and is no
     // copy of itself then.
     let mut filed: Vec<Vec<BrowseEntry>> = wanted.iter().map(|_| Vec::new()).collect();
+    let titles_at = wanted.iter().position(|want| *want == Shelf::Titles);
 
     // 1. Live online local library files (filtered by library allowlist before dedup).
     if state.has_local_libraries() {
         let rows = state.db.local_browse_rows().await?;
         let unnumbered = state.db.local_unnumbered_files().await?;
-        let mut episodes = if with_episodes {
+        let mut episodes = if needs.watch {
             state.db.local_episode_numbers().await?
         } else {
             HashMap::new()
@@ -1392,9 +1524,13 @@ async fn browse_shelves(
                     always: video,
                 })
             });
-            let Some(at) = wanted.iter().position(|want| want == shelf) else {
+            let own = wanted.iter().position(|want| want == shelf);
+            let titles = titles_at.filter(|_| !video);
+            if own.is_none() && titles.is_none() {
                 continue;
-            };
+            }
+            let path =
+                (titles.is_some() && needs.paths).then(|| playlists::path_key(&row.file.rel_path));
             let added_epoch = local_added_epoch(row.file.revision.mtime_ns, &row.indexed_at);
             let sort_title = match row.file.local_show_id.as_deref() {
                 Some(id) => state
@@ -1418,6 +1554,7 @@ async fn browse_shelves(
             let nfo = &mut row.file.nfo;
             let tags = std::mem::take(&mut nfo.tags);
             let genres = std::mem::take(&mut nfo.genres);
+            let countries = std::mem::take(&mut nfo.countries);
             let nfo_wins = state.nfo_wins(&row.file.library_id, row.file.nfo.locked);
             let episodes = episodes.remove(&row.file.file_id).unwrap_or_default();
             let Some(mut card) = state.local_file_card(row.file) else {
@@ -1432,13 +1569,21 @@ async fn browse_shelves(
             let mut entry = BrowseEntry::new(card, added_epoch, source).with_episodes(episodes);
             entry.sort_title = sort_title;
             entry.tags = tags;
+            entry.countries = countries;
             if nfo_wins {
                 entry.nfo_genres = genres;
             } else {
                 entry.genres = genres;
             }
             entry.folder = folder;
-            dedupers[at].insert(entry);
+            if let Some(at) = titles {
+                let mut title = entry.clone();
+                title.paths.extend(path);
+                dedupers[at].insert(title);
+            }
+            if let Some(at) = own {
+                dedupers[at].insert(entry);
+            }
         }
     }
 
@@ -1448,7 +1593,7 @@ async fn browse_shelves(
         let online = state.adapters.available_inventory(&state.db).await?;
         let rows = state.db.adapter_browse_rows(&enabled_adapters).await?;
         let unnumbered = state.db.adapter_unnumbered_items().await?;
-        let mut episodes = if with_episodes {
+        let mut episodes = if needs.watch {
             state.db.adapter_episode_numbers().await?
         } else {
             HashMap::new()
@@ -1467,15 +1612,25 @@ async fn browse_shelves(
                 (id.as_str(), Arc::new(source))
             })
             .collect();
+        // Only these say where a file is.
+        let webdav: Vec<&str> = enabled_adapters
+            .iter()
+            .filter(|id| {
+                let secret = state.adapters.configured(id);
+                secret.is_some_and(|secret| secret.kind == AdapterKind::Webdav)
+            })
+            .map(String::as_str)
+            .collect();
         for (item, indexed_at) in rows {
-            let places: Vec<(usize, Option<&AdapterVideo>)> = shelves
-                .of_adapter(profile, &item)
+            let places = shelves.of_adapter(profile, &item);
+            let title = titles_at.filter(|_| places.iter().any(|(_, video)| video.is_none()));
+            let places: Vec<(usize, Option<&AdapterVideo>)> = places
                 .into_iter()
                 .filter_map(|(shelf, video)| {
                     Some((wanted.iter().position(|want| *want == shelf)?, video))
                 })
                 .collect();
-            if places.is_empty() {
+            if places.is_empty() && title.is_none() {
                 continue;
             }
             let Some(source) = sources.get(item.adapter_id.as_str()).cloned() else {
@@ -1491,6 +1646,13 @@ async fn browse_shelves(
             let episodes = episodes.remove(&item.item_uid).unwrap_or_default();
             let mut entry = BrowseEntry::new(card, added_epoch, source).with_episodes(episodes);
             entry.genres = item.genres.clone();
+            if let Some(at) = title {
+                let mut title = entry.clone();
+                if needs.paths && webdav.contains(&item.adapter_id.as_str()) {
+                    title.paths.push(playlists::path_key(&item.upstream_id));
+                }
+                dedupers[at].insert(title);
+            }
             for (at, video) in places {
                 let mut entry = entry.clone();
                 let Some(video) = video else {
@@ -1525,6 +1687,9 @@ async fn browse_shelves(
         entries.extend(deduper.into_vec());
         let mut entries = group_folders(state, profile, entries).await?;
         enrich_entries(state, &mut entries).await?;
+        for entry in &mut entries {
+            entry.unposted = entry.card.poster_path.is_none();
+        }
         out.push(entries);
     }
     Ok(out)
@@ -1604,6 +1769,7 @@ fn folder_entry(collection: Collection, title: &str, files: Vec<BrowseEntry>) ->
         push_labels(&mut entry.tags, &file.tags);
         push_labels(&mut entry.genres, &file.genres);
         push_labels(&mut entry.nfo_genres, &file.nfo_genres);
+        push_labels(&mut entry.countries, &file.countries);
         entry.copies.extend(file.copies);
     }
     entry
@@ -1743,12 +1909,37 @@ async fn enrich_entries(state: &BrainState, all: &mut [BrowseEntry]) -> Result<(
     Ok(())
 }
 
+/// Equal titles are told apart by their ids, so pages always fit together.
+fn sort_entries(entries: &mut [BrowseEntry], sort: LibrarySort) {
+    match sort {
+        LibrarySort::Listed => {}
+        LibrarySort::Recent => entries.sort_by(|a, b| {
+            b.added_epoch
+                .cmp(&a.added_epoch)
+                .then_with(|| {
+                    a.card
+                        .title
+                        .to_lowercase()
+                        .cmp(&b.card.title.to_lowercase())
+                })
+                .then_with(|| a.card.id.cmp(&b.card.id))
+        }),
+        LibrarySort::Az => entries.sort_by(|a, b| {
+            a.alphabetical()
+                .cmp(&b.alphabetical())
+                .then_with(|| b.card.year.cmp(&a.card.year))
+                .then_with(|| a.card.id.cmp(&b.card.id))
+        }),
+    }
+}
+
 /// Live unified Library feed page. Never written to `brain_kv` or in-memory
 /// feed cache so rescans, syncs, parental changes, and progress reflect immediately.
 pub(crate) async fn fetch_library_feed_page(
     state: &Arc<BrainState>,
     feed: &str,
     page: u32,
+    page_size: Option<u32>,
     sort_override: Option<&str>,
     filter: &LibraryFilter,
 ) -> Result<FeedPageResponse> {
@@ -1756,13 +1947,19 @@ pub(crate) async fn fetch_library_feed_page(
         bail!("unknown library feed");
     };
     let page = page.max(1);
+    let page_size = page_size.map_or(LIBRARY_PAGE_SIZE, |size| {
+        (size as usize).clamp(1, LIBRARY_MAX_PAGE_SIZE)
+    });
     let profile = state
         .content_profile()
         .await
         .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
 
-    let (mut all, title) =
-        browse_entries(state, &profile, &section, filter.needs_watch_state()).await?;
+    let needs = Needs {
+        watch: filter.needs_watch_state(),
+        paths: false,
+    };
+    let (mut all, title) = browse_entries(state, &profile, &section, needs).await?;
     all.retain(|entry| section.matches_kind(entry.card.kind));
     if filter.needs_watch_state() {
         resolve_watch_states(state, &mut all).await?;
@@ -1773,7 +1970,7 @@ pub(crate) async fn fetch_library_feed_page(
     // A local poster must not hide that TMDb was never asked for its own.
     let unposted: std::collections::HashSet<String> = all
         .iter()
-        .filter(|entry| entry.card.poster_path.is_none())
+        .filter(|entry| entry.unposted)
         .map(|entry| entry.card.id.clone())
         .collect();
     state
@@ -1781,41 +1978,17 @@ pub(crate) async fn fetch_library_feed_page(
         .await;
 
     // 4. Deterministic sort before parental filtering & pagination.
-    match sort {
-        LibrarySort::Recent => {
-            all.sort_by(|a, b| {
-                b.added_epoch
-                    .cmp(&a.added_epoch)
-                    .then_with(|| {
-                        a.card
-                            .title
-                            .to_lowercase()
-                            .cmp(&b.card.title.to_lowercase())
-                    })
-                    .then_with(|| a.card.id.cmp(&b.card.id))
-            });
-        }
-        LibrarySort::Az => {
-            all.sort_by(|a, b| {
-                a.alphabetical()
-                    .cmp(&b.alphabetical())
-                    .then_with(|| b.card.year.cmp(&a.card.year))
-                    .then_with(|| a.card.id.cmp(&b.card.id))
-            });
-        }
-    }
+    sort_entries(&mut all, sort);
 
     // 5. Apply household wrestling visibility & profile parental filtering BEFORE slicing
     //    so restricted/non-wrestling views never see short pages while `has_more` is true.
     retain_permitted(state, &profile, &mut all).await?;
 
-    let start = (page as usize - 1).saturating_mul(LIBRARY_PAGE_SIZE);
-    let has_more = all.len() > start.saturating_add(LIBRARY_PAGE_SIZE);
-    let mut all: Vec<_> = all
-        .into_iter()
-        .skip(start)
-        .take(LIBRARY_PAGE_SIZE)
-        .collect();
+    let total_results = matches!(section, LibrarySection::Playlist(_))
+        .then(|| u32::try_from(all.len()).unwrap_or(u32::MAX));
+    let start = (page as usize - 1).saturating_mul(page_size);
+    let has_more = all.len() > start.saturating_add(page_size);
+    let mut all: Vec<_> = all.into_iter().skip(start).take(page_size).collect();
     let mut folders: Vec<BrowseEntry> = all
         .iter()
         .filter(|entry| entry.is_folder())
@@ -1980,6 +2153,7 @@ pub(crate) async fn fetch_library_feed_page(
         section: section.as_str().into(),
         page,
         has_more,
+        total_results,
         items,
     })
 }
@@ -2231,7 +2405,7 @@ mod tests {
     use crate::config::BrainConfig;
     use crate::local::{LocalLibraryConfig, LocalLibraryKind};
 
-    async fn test_server(
+    pub(super) async fn test_server(
         locals: Vec<LocalLibraryConfig>,
         secrets: SecretConfig,
     ) -> (String, Arc<BrainState>, std::path::PathBuf) {
@@ -2252,6 +2426,7 @@ mod tests {
             ..Default::default()
         };
         config.local_libraries = locals;
+        config.config_path = Some(dir.join("velvet.toml"));
         let state = Arc::new(BrainState::new(config, secrets).await.unwrap());
         state.initialize().await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2266,7 +2441,7 @@ mod tests {
     /// Scratch parent for library roots that real root validation accepts on every OS.
     /// The system temp dir can itself be protected (Windows `AppData`, Linux `/var/tmp`),
     /// so use Cargo's target dir there and keep the native per-user temp dir on macOS.
-    fn library_scratch() -> tempfile::TempDir {
+    pub(super) fn library_scratch() -> tempfile::TempDir {
         if cfg!(target_os = "macos") {
             return tempfile::tempdir().unwrap();
         }
@@ -2275,7 +2450,7 @@ mod tests {
         tempfile::tempdir_in(target).unwrap()
     }
 
-    fn make_local_cfg(
+    pub(super) fn make_local_cfg(
         dir: &std::path::Path,
         id: &str,
         kind: LocalLibraryKind,
@@ -2295,7 +2470,7 @@ mod tests {
         }
     }
 
-    fn online_lib(cfg: &LocalLibraryConfig) -> LocalLibrary {
+    pub(super) fn online_lib(cfg: &LocalLibraryConfig) -> LocalLibrary {
         LocalLibrary {
             library_id: cfg.id.clone(),
             root_path: cfg.path.to_string_lossy().into_owned(),
@@ -2308,7 +2483,7 @@ mod tests {
         }
     }
 
-    fn local_file(
+    pub(super) fn local_file(
         file_id: &str,
         library_id: &str,
         media_kind: &str,
@@ -2348,7 +2523,7 @@ mod tests {
         file
     }
 
-    fn jellyfin_scope() -> AdapterScope {
+    pub(super) fn jellyfin_scope() -> AdapterScope {
         AdapterScope {
             adapter_id: "jf-home".into(),
             kind: "jellyfin".into(),
@@ -2368,7 +2543,7 @@ mod tests {
         }
     }
 
-    fn jellyfin_item() -> AdapterItem {
+    pub(super) fn jellyfin_item() -> AdapterItem {
         AdapterItem {
             videos: Vec::new(),
             item_uid: "jf-dune".into(),
@@ -2735,7 +2910,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    async fn get_json(base: &str, route: &str) -> serde_json::Value {
+    pub(super) async fn get_json(base: &str, route: &str) -> serde_json::Value {
         reqwest::get(format!("{base}/api/v1/{route}"))
             .await
             .unwrap()
@@ -3373,10 +3548,16 @@ mod tests {
             let default = get_json(&base, "series/91").await;
             assert_eq!(default["item"]["owned"], true);
             assert_eq!(default["item"]["ended"], true);
-            let page =
-                fetch_library_feed_page(&state, "library:tv", 1, None, &LibraryFilter::default())
-                    .await
-                    .unwrap();
+            let page = fetch_library_feed_page(
+                &state,
+                "library:tv",
+                1,
+                None,
+                None,
+                &LibraryFilter::default(),
+            )
+            .await
+            .unwrap();
             assert_eq!(page.items[0].owned, Some(true));
             assert_eq!(
                 numbers(&default, "seasons", "season_number"),
@@ -3669,6 +3850,35 @@ mod tests {
         assert_eq!(parse_library_feed("library:movies:bogus", None), None);
         assert_eq!(parse_library_feed("library:movies", Some("bogus")), None);
         assert_eq!(parse_library_feed("library:movies:az:extra", None), None);
+        // A playlist can be called `az`, and is in its own order until asked otherwise.
+        let shelf = |id: &str| LibrarySection::Playlist(id.into());
+        for (feed, sort, want) in [
+            (
+                "library:shelf:new",
+                None,
+                Some((shelf("new"), LibrarySort::Listed)),
+            ),
+            (
+                "library:shelf:az",
+                None,
+                Some((shelf("az"), LibrarySort::Listed)),
+            ),
+            (
+                "library:shelf:az:az",
+                None,
+                Some((shelf("az"), LibrarySort::Az)),
+            ),
+            (
+                "library:shelf:new",
+                Some("recent"),
+                Some((shelf("new"), LibrarySort::Recent)),
+            ),
+            ("library:shelf:new", Some("listed"), None),
+            ("library:shelf:", None, None),
+            ("library:shelf", None, None),
+        ] {
+            assert_eq!(parse_library_feed(feed, sort), want, "{feed} {sort:?}");
+        }
     }
 
     /// One file, a film in Films and a loose video in Home, and one in a folder.
@@ -3733,7 +3943,7 @@ mod tests {
         let owned = async || {
             let filter = Default::default();
             let feed = "library:collections";
-            let page = fetch_library_feed_page(&state, feed, 1, Some("az"), &filter);
+            let page = fetch_library_feed_page(&state, feed, 1, None, Some("az"), &filter);
             let items = page.await.unwrap().items;
             assert_eq!(items.len(), 2, "{items:?}");
             assert!(is_collection(&items[0].id));
@@ -4394,10 +4604,16 @@ mod tests {
             discovery_summary(&state, &profile).await.unwrap().sections,
             ["movies", "anime"]
         );
-        let page =
-            fetch_library_feed_page(&state, "library:anime", 1, None, &LibraryFilter::default())
-                .await
-                .unwrap();
+        let page = fetch_library_feed_page(
+            &state,
+            "library:anime",
+            1,
+            None,
+            None,
+            &LibraryFilter::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].ids.tmdb, Some(42));
         profile.source_policy.allowed_adapter_libraries = Some(vec![]);
@@ -4565,14 +4781,28 @@ mod tests {
             .await
             .unwrap();
         let page1 = velvet_db::viewer::scope("kids".into(), async {
-            fetch_library_feed_page(&state, "library:movies", 1, None, &LibraryFilter::default())
-                .await
+            fetch_library_feed_page(
+                &state,
+                "library:movies",
+                1,
+                None,
+                None,
+                &LibraryFilter::default(),
+            )
+            .await
         })
         .await
         .unwrap();
         let page2 = velvet_db::viewer::scope("kids".into(), async {
-            fetch_library_feed_page(&state, "library:movies", 2, None, &LibraryFilter::default())
-                .await
+            fetch_library_feed_page(
+                &state,
+                "library:movies",
+                2,
+                None,
+                None,
+                &LibraryFilter::default(),
+            )
+            .await
         })
         .await
         .unwrap();
@@ -4643,15 +4873,21 @@ mod tests {
             discovery_summary(&state, &profile).await.unwrap().sections,
             ["anime"]
         );
-        let anime =
-            fetch_library_feed_page(&state, "library:anime", 1, None, &LibraryFilter::default())
-                .await
-                .unwrap();
+        let anime = fetch_library_feed_page(
+            &state,
+            "library:anime",
+            1,
+            None,
+            None,
+            &LibraryFilter::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(anime.items.len(), 2);
         assert!(anime.items.iter().all(|card| card.kind == MediaKind::Anime));
         for feed in ["library:tv", "library:movies"] {
             assert!(
-                fetch_library_feed_page(&state, feed, 1, None, &LibraryFilter::default())
+                fetch_library_feed_page(&state, feed, 1, None, None, &LibraryFilter::default())
                     .await
                     .unwrap()
                     .items
@@ -4711,21 +4947,34 @@ mod tests {
             discovery_summary(&state, &profile).await.unwrap().sections,
             ["anime"]
         );
-        let page =
-            fetch_library_feed_page(&state, "library:anime", 1, None, &LibraryFilter::default())
-                .await
-                .unwrap();
+        let page = fetch_library_feed_page(
+            &state,
+            "library:anime",
+            1,
+            None,
+            None,
+            &LibraryFilter::default(),
+        )
+        .await
+        .unwrap();
         assert!(
             page.items
                 .iter()
                 .any(|item| item.ids.tmdb == Some(4321) && item.kind == MediaKind::Anime)
         );
         assert!(
-            fetch_library_feed_page(&state, "library:tv", 1, None, &LibraryFilter::default())
-                .await
-                .unwrap()
-                .items
-                .is_empty()
+            fetch_library_feed_page(
+                &state,
+                "library:tv",
+                1,
+                None,
+                None,
+                &LibraryFilter::default()
+            )
+            .await
+            .unwrap()
+            .items
+            .is_empty()
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4865,8 +5114,15 @@ mod tests {
             .unwrap();
 
         let page = velvet_db::viewer::scope("pg-allow".into(), async {
-            fetch_library_feed_page(&state, "library:anime", 1, None, &LibraryFilter::default())
-                .await
+            fetch_library_feed_page(
+                &state,
+                "library:anime",
+                1,
+                None,
+                None,
+                &LibraryFilter::default(),
+            )
+            .await
         })
         .await
         .unwrap();
@@ -4889,7 +5145,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn update(file: LocalFile, episodes: &[(i64, i64)]) -> LocalFileUpdate {
+    pub(super) fn update(file: LocalFile, episodes: &[(i64, i64)]) -> LocalFileUpdate {
         LocalFileUpdate {
             file,
             units: episodes
@@ -4905,13 +5161,13 @@ mod tests {
         }
     }
 
-    fn labelled(mut file: LocalFile, tags: &[&str], genres: &[&str]) -> LocalFile {
+    pub(super) fn labelled(mut file: LocalFile, tags: &[&str], genres: &[&str]) -> LocalFile {
         file.nfo.tags = tags.iter().map(|&t| t.into()).collect();
         file.nfo.genres = genres.iter().map(|&g| g.into()).collect();
         file
     }
 
-    async fn titles(base: &str, query: &str) -> Vec<String> {
+    pub(super) async fn titles(base: &str, query: &str) -> Vec<String> {
         let page = get_json(base, &format!("feed/library:{query}")).await;
         page["items"]
             .as_array()
@@ -4921,7 +5177,7 @@ mod tests {
             .collect()
     }
 
-    fn play(media: &str, at: Option<(u16, u16)>, percent: f32) -> WatchProgress {
+    pub(super) fn play(media: &str, at: Option<(u16, u16)>, percent: f32) -> WatchProgress {
         WatchProgress {
             media_id: media.into(),
             kind: if at.is_none() {
@@ -4940,7 +5196,7 @@ mod tests {
         }
     }
 
-    async fn save_profile(state: &BrainState, profile: &Profile) {
+    pub(super) async fn save_profile(state: &BrainState, profile: &Profile) {
         state
             .db
             .store_profile(&StoredProfile {
@@ -5091,7 +5347,7 @@ mod tests {
         for viewer in [velvet_db::viewer::GUEST, "profile:other"] {
             for (watch, want) in [("in_progress", 0), ("unwatched", 14)] {
                 let filter = LibraryFilter::parse(Some(watch), None, None, None).unwrap();
-                let feed = fetch_library_feed_page(&state, "library:all", 1, None, &filter);
+                let feed = fetch_library_feed_page(&state, "library:all", 1, None, None, &filter);
                 let page = velvet_db::viewer::scope(viewer.into(), feed).await.unwrap();
                 assert_eq!(page.items.len(), want, "{viewer} {watch}");
             }
@@ -5402,11 +5658,11 @@ mod tests {
             ] {
                 let filter = LibraryFilter::parse(Some("unwatched"), None, Some(tag), None);
                 let filter = filter.unwrap();
-                let page = fetch_library_feed_page(&state, "library:all", 1, None, &filter);
+                let page = fetch_library_feed_page(&state, "library:all", 1, None, None, &filter);
                 assert_eq!(page.await.unwrap().items.len(), want, "{tag}");
             }
             let filter = LibraryFilter::parse(None, None, None, Some("local:adults")).unwrap();
-            let page = fetch_library_feed_page(&state, "library:all", 1, None, &filter);
+            let page = fetch_library_feed_page(&state, "library:all", 1, None, None, &filter);
             assert!(page.await.unwrap().items.is_empty());
         })
         .await;
@@ -5461,7 +5717,7 @@ mod tests {
         save_profile(&state, &kids).await;
         for (viewer, more) in [("profile:kids", false), ("household", true)] {
             let filter = LibraryFilter::default();
-            let feed = fetch_library_feed_page(&state, "library:anime", 1, None, &filter);
+            let feed = fetch_library_feed_page(&state, "library:anime", 1, None, None, &filter);
             let page = velvet_db::viewer::scope(viewer.into(), feed).await.unwrap();
             assert_eq!((page.items.len(), page.has_more), (30, more), "{viewer}");
             assert_eq!(page.items.iter().any(|item| item.id == "anime:31"), more);

@@ -768,6 +768,7 @@ async fn fetch_addon_catalog_feed_page(
             section,
             page,
             has_more: false,
+            total_results: None,
             items: Vec::new(),
         });
     }
@@ -796,6 +797,7 @@ async fn fetch_addon_catalog_feed_page(
         section: loaded.section,
         page,
         has_more,
+        total_results: None,
         items,
     })
 }
@@ -996,6 +998,7 @@ pub async fn fetch_feed_page(
             section,
             page,
             has_more: false,
+            total_results: None,
             items: Vec::new(),
         });
     }
@@ -1049,6 +1052,7 @@ pub async fn fetch_feed_page(
         section,
         page,
         has_more,
+        total_results: None,
         items,
     })
 }
@@ -1168,6 +1172,7 @@ async fn fetch_history_feed_page(
         section: section.into(),
         page,
         has_more,
+        total_results: None,
         items,
     })
 }

@@ -194,6 +194,7 @@ pub struct BrainState {
     /// Adaptive palettes by cached artwork key: warm feeds never re-decode
     /// a poster just to recompute its palette.
     palette_cache: Mutex<HashMap<String, AdaptivePalette>>,
+    playlists: Arc<library::playlists::Playlists>,
     /// Brain artwork URLs handed out before their file was cached (deferred
     /// episode stills): `variant/sha256` -> upstream URL, fetched through on
     /// first request by the artwork route.
@@ -857,6 +858,7 @@ impl BrainState {
             home_payload: Mutex::new(None),
             catalog_lock: tokio::sync::Mutex::new(()),
             palette_cache: Mutex::new(HashMap::new()),
+            playlists: Arc::default(),
             pending_artwork: Mutex::new(HashMap::new()),
             artwork_sources_persisted: Mutex::new(HashSet::new()),
             #[cfg(test)]

@@ -1242,6 +1242,7 @@ pub async fn fetch_lens_feed(
             section: "anime".into(),
             page,
             has_more: false,
+            total_results: None,
             items: Vec::new(),
         });
     }
@@ -1342,6 +1343,7 @@ pub async fn fetch_lens_feed(
         section: "anime".into(),
         page,
         has_more: result.has_more,
+        total_results: None,
         items,
     })
 }

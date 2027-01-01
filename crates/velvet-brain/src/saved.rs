@@ -382,6 +382,7 @@ pub(crate) async fn fetch_saved_feed_page(
         },
         page,
         has_more,
+        total_results: None,
         items,
     })
 }
@@ -404,6 +405,7 @@ pub(crate) async fn fetch_radar_feed_page(
             section: "saved".into(),
             page,
             has_more: false,
+            total_results: None,
             items: Vec::new(),
         });
     }
@@ -435,6 +437,7 @@ pub(crate) async fn fetch_radar_feed_page(
         section: "saved".into(),
         page,
         has_more,
+        total_results: None,
         items,
     })
 }
@@ -458,6 +461,7 @@ pub(crate) async fn fetch_saved_wrestling_feed_page(
         section: "wrestling".into(),
         page,
         has_more,
+        total_results: None,
         items,
     })
 }

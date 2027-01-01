@@ -431,12 +431,14 @@ paths:
       description: >-
         `feed` is a category `id` from a discovery catalog, or a live feed (`history_*`, `saved_*`, `radar_*`,
         `library:<section>`, or `library:<section>:{recent,az}`, where `<section>` is `all`, `movies`, `tv`, `anime`,
-        `collections` or `custom:<id>`). `device` lets a phone ask for
+        `collections`, `custom:<id>` or `shelf:<id>`). `device` lets a phone ask for
         a TV's `print_ready` badges; a TV bearer always means its own TV. A `collection:…` card is a folder of videos: open
         it with `GET /api/v1/library/collection/{id}`. `library:*` feeds list the viewer's own local
         and media-server titles, most recently added first unless `:az` or `sort` says otherwise. They are read live on
         every request and sent with `Cache-Control: private, no-store`. `watch`, `genre`, `tag` and `source` narrow
-        them: a title has to match all that are given, and a blank value is no filter. `addoncat:<addon_id>:<type>:<catalog>` feeds are
+        them: a title has to match all that are given, and a blank value is no filter. `library:shelf:<id>` is a smart
+        playlist (`shelves` of `GET /api/v1/discovery`) in its own order, which `sort` can change but not its titles. An
+        unknown ID gives an empty page, and so does a shelf with nothing this viewer may see. `addoncat:<addon_id>:<type>:<catalog>` feeds are
         catalogs of custom Stremio addons. Treat the ID as opaque: it is at most 96 bytes, and `<catalog>` is a digest
         when the addon's own catalog ID would not fit. They are `private, no-store` too. While an addon or its
         manifest is unreachable, its last good page is served, or an empty one if there is none. Artwork is always a
@@ -447,6 +449,10 @@ paths:
       parameters:
         - {name: feed, in: path, required: true, description: Feed ID., schema: {type: string}}
         - {name: page, in: query, description: "1-based page. Default `1`.", schema: {type: integer}}
+        - name: page_size
+          in: query
+          description: "Titles per page of a `library:*` feed. Other feeds ignore it."
+          schema: {type: integer, minimum: 1, maximum: 100, default: 30}
         - {name: device, in: query, description: TV to evaluate for., schema: {type: string}}
         - name: sort
           in: query
@@ -501,7 +507,7 @@ paths:
       parameters:
         - name: section
           in: query
-          description: "`all` (the default), `movies`, `tv`, `anime`, `collections` or `custom:<id>`."
+          description: "`all` (the default), `movies`, `tv`, `anime`, `collections`, `custom:<id>` or `shelf:<id>`."
           schema: {type: string}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -5054,6 +5060,19 @@ components:
         has_collections:
           type: boolean
           description: "`library:collections` has something for this viewer. Absent when false."
+        shelves:
+          type: array
+          description: >-
+            Smart playlists with something for this viewer, in the order of their file names. Views of titles that are in
+            other sections as well. Absent when there are none.
+          items: {$ref: "#/components/schemas/LibraryShelf"}
+    LibraryShelf:
+      type: object
+      required: [id, label, feed]
+      properties:
+        id: {type: string}
+        label: {type: string}
+        feed: {type: string, description: "`library:shelf:<id>`."}
     LibraryCustomTab:
       type: object
       required: [id, label, feed]
@@ -5243,6 +5262,11 @@ components:
         section: {type: string}
         page: {type: integer, format: uint32, minimum: 0}
         has_more: {type: boolean}
+        total_results:
+          type: integer
+          format: uint32
+          minimum: 0
+          description: "Titles on all pages together. Only in `library:shelf:*` feeds."
         items: {type: array, items: {$ref: "#/components/schemas/MediaItem"}}
     FileDefect: {type: string, enum: [wrong_content, inventory_mismatch, corrupt_container]}
     FileIdentity:
