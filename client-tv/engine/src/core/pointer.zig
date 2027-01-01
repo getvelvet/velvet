@@ -90,6 +90,7 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
     }
 
     if (!zoneAllowedInActiveLayer(s, zone)) return false;
+    s.forgetLibraryPlace();
 
     const moved = applyHover(s, zone, index);
     if (!moved) return false;
@@ -109,6 +110,9 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
                 s.setTopTabIndex(index);
                 return true;
             }
+        } else if (zone == .category_strip and s.section == .library and index != s.libraryPlaceIndex()) {
+            s.openLibraryPlace(index);
+            return true;
         } else if (zone == .settings_options) {
             const row = s.focusedSettingsRow();
             if (row.optionCount() > 0) {
@@ -162,6 +166,8 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             const count = s.categoryCount(s.tab);
             if (index >= count) return false;
             s.focus_zone = .category_strip;
+            // As with the tabs, only a click opens another place in Collections.
+            if (s.section == .library) return true;
             if (s.section == .saved) {
                 s.radar_filter_idx = index;
             } else if (s.tab == .genres) {

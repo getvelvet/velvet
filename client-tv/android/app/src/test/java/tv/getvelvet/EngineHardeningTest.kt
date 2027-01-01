@@ -75,6 +75,29 @@ class EngineHardeningTest {
     }
 
     @Test
+    fun aCatalogReadAfterWatchingNeverHidesOneTheEngineHasNotSeen() {
+        val view = VelvetEngineView(RuntimeEnvironment.getApplication(), RecordingListener())
+        val calls = mutableListOf<String>()
+        view.renderRequester = {}
+        view.discoverySetter = { calls += it }
+        val quiet = """{"after_watching":true,"n":"""
+
+        view.setDiscoveryJson("""{"n":1}""")
+        view.applyViewerAndPlayback()
+        view.setDiscoveryAfterWatching("""{"n":2}""")
+        view.applyViewerAndPlayback()
+        assertEquals(listOf("""{"n":1}""", quiet + "2}"), calls)
+        calls.clear()
+
+        // Read for another reason and not applied yet: the newer one has to say all of it.
+        view.setDiscoveryJson("""{"n":3}""")
+        view.setDiscoveryAfterWatching("""{"n":4}""")
+        view.setDiscoveryAfterWatching("""{"n":5}""")
+        view.applyViewerAndPlayback()
+        assertEquals(listOf("""{"n":5}"""), calls)
+    }
+
+    @Test
     fun nativeInitFailureTriggersFallbackOnInitialInitAndDoesNotRender() {
         val listener = RecordingListener()
         val view = VelvetEngineView(RuntimeEnvironment.getApplication(), listener)

@@ -1912,8 +1912,28 @@ class MainActivity :
         main.postDelayed(addonWarmRetry, ADDON_WARM_RETRY_MS)
     }
 
-    private fun loadDiscovery(warmRetry: Boolean = false) {
-        if (!warmRetry) {
+    /**
+     * Something was watched, so a smart playlist may have run empty or have something for the first
+     * time. Nothing else of the catalog goes by that, and no answer changes nothing.
+     */
+    private fun refreshLibraryShelves() {
+        val owner = brain.viewer
+        progressGate.runAfterAllProgress {
+            if (owner === brain.viewer && !isDestroyed) loadDiscovery(afterWatching = true)
+        }
+    }
+
+    /** The catalog on screen with the Library of [catalog], or null when that is not all that changed. */
+    private fun withLibraryOf(catalog: JSONObject): String? {
+        val before = baseDiscoveryRaw?.takeIf { discoveryLoaded && !animeDiscoveryPending && !animeDiscoveryInterrupted }
+        val shown = lastDiscoveryJson
+        if (before == null || shown == null) return null
+        if (JSONObject(before).optJSONArray("categories")?.toString() != catalog.optJSONArray("categories")?.toString()) return null
+        return JSONObject(shown).put("library", catalog.optJSONObject("library")).toString()
+    }
+
+    private fun loadDiscovery(warmRetry: Boolean = false, afterWatching: Boolean = false) {
+        if (!warmRetry && !afterWatching) {
             main.removeCallbacks(addonWarmRetry)
             addonWarmRetriesLeft = ADDON_WARM_RETRIES
         }
@@ -1939,6 +1959,13 @@ class MainActivity :
                     }
                     return@onSuccess
                 }
+                if (afterWatching) {
+                    withLibraryOf(catalog)?.let {
+                        baseDiscoveryRaw = raw
+                        publishDiscovery(it, afterWatching = true)
+                        return@onSuccess
+                    }
+                }
                 val gen = ++catalogDiscoveryGeneration
                 discoveryLoaded = true
                 baseDiscoveryRaw = raw
@@ -1946,7 +1973,7 @@ class MainActivity :
                 animeDiscoveryInterrupted = false
                 // The viewer may be browsing the merged Anime tabs by now: a retry replaces them
                 // in one step, never with the base catalog in between.
-                val replaceAtOnce = warmRetry && lastDiscoveryJson != null
+                val replaceAtOnce = (warmRetry || afterWatching) && lastDiscoveryJson != null
                 if (!replaceAtOnce) publishDiscovery(raw)
                 // Additive anime-native discovery catalog: merges This Season, real Genres,
                 // Studios, and Films when the Brain exposes `/api/v1/anime/discovery`.
@@ -1958,7 +1985,8 @@ class MainActivity :
                 )
             }.onFailure {
                 Log.w(TAG, "Discovery unavailable: ${it.message}")
-                if (warmRetry) retryWhileAddonsWarm(true)
+                // It may have taken the place of a load or retry that was still under way.
+                if (warmRetry || afterWatching) retryWhileAddonsWarm(true)
             }
         }
     }
@@ -2008,10 +2036,10 @@ class MainActivity :
     }
 
     /** Hands the engine [catalogJson], plus the Wrestling categories only while the section is on. */
-    private fun publishDiscovery(catalogJson: String) {
+    private fun publishDiscovery(catalogJson: String, afterWatching: Boolean = false) {
         lastDiscoveryJson = catalogJson
-        val wrestling = if (wrestlingEnabled) wrestlingCategories else null
-        engine?.setDiscoveryJson(WrestlingSync.mergeDiscovery(catalogJson, wrestling))
+        val merged = WrestlingSync.mergeDiscovery(catalogJson, if (wrestlingEnabled) wrestlingCategories else null)
+        if (afterWatching) engine?.setDiscoveryAfterWatching(merged) else engine?.setDiscoveryJson(merged)
     }
 
     /** `GET /api/v1/wrestling/discovery`, only ever while the section is on. */
@@ -2743,6 +2771,7 @@ class MainActivity :
             }
             is EngineCommand.LoadFeed -> loadFeed(command)
             is EngineCommand.FetchLibraryFacets -> fetchLibraryFacets(command.section)
+            EngineCommand.RefreshLibraryShelves -> refreshLibraryShelves()
             is EngineCommand.LoadCollection -> loadClips(
                 collectionRequest,
                 fetch = { brain.fetchCollection(command.id, it) },
@@ -4040,10 +4069,10 @@ class MainActivity :
                 }
             }
         }
-        // Serialize live History feed loads, and Library pages filtered by watch state, behind any
-        // in-flight POST /api/v1/progress so exiting playback there always observes the newly
-        // committed progress row.
-        if ((command.feed.startsWith("history_") || command.filter.watch != null) && progressGate.hasAnyInFlight()) {
+        // Serialize live History feed loads, and Library pages that go by watch state (a smart
+        // playlist may without saying so), behind any in-flight POST /api/v1/progress so exiting
+        // playback there always observes the newly committed progress row.
+        if (command.feed.startsWith("history_") || command.feed.startsWith("library:shelf:") || command.filter.watch != null) {
             progressGate.runAfterAllProgress { executeFetch() }
         } else {
             executeFetch()
@@ -4056,6 +4085,7 @@ class MainActivity :
         val owner = brain.viewer
         libraryFacetsCall?.cancel()
         fun read() {
+            if (generation != libraryFacetsGeneration || owner !== brain.viewer || isDestroyed) return
             val saved = brain.savedRevision
             libraryFacetsCall = brain.fetchLibraryFacets(section) { result ->
                 if (generation != libraryFacetsGeneration || owner !== brain.viewer || isDestroyed) return@fetchLibraryFacets
@@ -4067,7 +4097,8 @@ class MainActivity :
                 engine?.setLibraryFacetsJson(result.getOrDefault(EnginePayloads.REQUEST_FAILED))
             }
         }
-        read()
+        // What a smart playlist holds, and with it what it can be narrowed by, may go by watch state.
+        if (section.startsWith("shelf:")) progressGate.runAfterAllProgress(::read) else read()
     }
 
     /** The newest request of one kind. Only it may answer. */

@@ -178,6 +178,10 @@
     discoveryRetry: 0,
     discoveryGen: 0,
     discoveryWarming: false,
+    discoveryBusy: false, // a whole catalog is on its way
+    discoveryRaw: "", // the catalog on screen, and what of it a retry compares
+    discoveryShown: "",
+    libraryGen: 0,
     activeWorkId: 0,
     workSpines: Object.create(null),
     seriesGen: 0,
@@ -245,6 +249,7 @@
     _drawerActiveKey: "",
     _browseTabKey: "",
     _tabsNeedFit: false,
+    _placesNeedFit: false,
     _browseStripKey: "",
     _hintsKey: "",
     _searchResKey: "",
@@ -1608,6 +1613,7 @@
     cancelPendingOkHold();
     cancelDiscoveryRetry();
     state.discoveryWarming = false;
+    state.discoveryRaw = state.discoveryShown = "";
     if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
     if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = 0; }
     var input = $("search-input");
@@ -1712,8 +1718,9 @@
           return brain.forViewer(function (value) { if (feedGen === state.feedGen) return callback(value); });
         };
         var fetchPage = function () { return brain.getFeedRaw(cmd.feed, cmd.page || 0, cmd); };
-        // Stopping a film asks for the unwatched ones while its last progress is still on the way.
-        (cmd.watch ? brain.progressSettled().then(ifNewest(fetchPage)) : fetchPage())
+        // Stopping a film asks for the unwatched ones while its last progress is still on the way. A
+        // smart playlist may go by what was watched without saying so.
+        (cmd.watch || /^library:shelf:/.test(cmd.feed) ? brain.progressSettled().then(ifNewest(fetchPage)) : fetchPage())
           .then(ifNewest(function (raw) {
             core.feed(FK.feed, raw, feedArg);
             requestFrame();
@@ -1728,7 +1735,10 @@
       case "fetch_library_facets":
         if (!brain.connected) return;
         (function (gen) {
-          brain.getLibraryFacetsRaw(cmd.section).then(brain.forViewer(function (raw) {
+          var fetchFacets = brain.forViewer(function () {
+            if (gen === state.facetsGen) return brain.getLibraryFacetsRaw(cmd.section);
+          });
+          (/^shelf:/.test(cmd.section) ? brain.progressSettled().then(fetchFacets) : fetchFacets()).then(brain.forViewer(function (raw) {
             if (gen !== state.facetsGen) return;
             core.feed(FK.library_facets, raw, 0);
             requestFrame();
@@ -1770,7 +1780,7 @@
 
       case "load_discovery":
         if (!brain.connected) return;
-        loadDiscovery().catch(function () {});
+        (cmd.after_watching ? refreshLibraryShelves() : loadDiscovery()).catch(function () {});
         break;
 
       case "fetch_service_status": fetchServiceStatus(); return;
@@ -3790,14 +3800,16 @@
     }
   }
 
+  var PLACE_GAP = 14;
+
   // A library can be called anything; its tab is not as wide as that.
   function tabText(label) {
     return label.length > 26 ? label.slice(0, 25).replace(/[\uD800-\uDBFF\s]+$/, "") + "…" : label;
   }
 
   // Every library can have a tab. When they don't fit, the whole ones around the open tab are
-  // shown, as in tabWindow of ui.zig, and Sort and Filter keep their place. A bar that is not on
-  // screen has no widths to go by, so applyFrameBlock fits it once it is.
+  // shown, and Sort and Filter keep their place. A bar that is not on screen has no widths to go
+  // by, so applyFrameBlock fits it once it is.
   function fitTabs(bar, count, active) {
     state._tabsNeedFit = !(bar.clientWidth > 0);
     if (state._tabsNeedFit) return;
@@ -3807,7 +3819,23 @@
     if (!(bar.scrollWidth > bar.clientWidth) || !(active < count)) return;
     var room = bar.clientWidth;
     for (i = count; i < kids.length; i++) room -= kids[i].offsetWidth + 14;
-    var width = function (at) { return kids[at].offsetWidth + 16; };
+    showAround(kids, count, active, room, 16);
+  }
+
+  // The places in Collections are in a row of their own, and fitted the same way.
+  function fitPlaces(row, active) {
+    var wrap = $("category-strip-wrap");
+    state._placesNeedFit = !(wrap.clientWidth > 0);
+    if (state._placesNeedFit) return;
+    for (var i = 0; i < row.children.length; i++) row.children[i].hidden = false;
+    // The last one has a gap after it too.
+    if (active < row.children.length) showAround(row.children, row.children.length, active, wrap.clientWidth + PLACE_GAP, PLACE_GAP);
+  }
+
+  // Hides all but the whole items around the active one that fit, as windowAround of ui.zig does.
+  function showAround(kids, count, active, room, gap) {
+    var i;
+    var width = function (at) { return kids[at].offsetWidth + gap; };
     var first = active;
     var last = active + 1;
     room -= width(active);
@@ -3879,7 +3907,11 @@
     var stripEl = $("category-strip");
     var vpEl = $("wall-viewport");
     var strip = b.strip || [];
-    var stripKey = strip.map(function (sw) { return sw.label; }).join("|");
+    // In Library the strip is the row of folders and smart playlists in Collections.
+    var places = !!b.library_sort;
+    var stripKey = (places ? "places|" : "") + strip.map(function (sw) { return sw.label; }).join("|");
+    var stripMoved = stripKey !== state._browseStripKey || state._browseStrip !== b.strip_idx;
+    state._browseStrip = b.strip_idx;
     if (stripKey !== state._browseStripKey) {
       state._browseStripKey = stripKey;
       clearEl(stripEl);
@@ -3887,7 +3919,7 @@
         stripWrap.hidden = false;
         vpEl.classList.add("has-strip");
         for (var si = 0; si < strip.length; si++) {
-          var sw = makeEl("div", "strip-word" + (si === b.strip_idx ? " active" : ""), strip[si].label);
+          var sw = makeEl("div", (places ? "strip-place" : "strip-word") + (si === b.strip_idx ? " active" : ""), strip[si].label);
           sw.dataset.z = String(FZ.category_strip);
           sw.dataset.i = String(si);
           stripEl.appendChild(sw);
@@ -3902,7 +3934,10 @@
         stripKids[sj].classList.toggle("active", sj === b.strip_idx);
       }
     }
-    if (strip.length > 0) scrollCategoryStripTo(b.strip_idx || 0);
+    if (strip.length > 0 && places) {
+      setTransform("category-strip", "translate3d(0px, 0, 0)");
+      if (stripMoved) fitPlaces(stripEl, b.strip_idx || 0);
+    } else if (strip.length > 0) scrollCategoryStripTo(b.strip_idx || 0);
 
     updateWallEmpty();
   }
@@ -3949,9 +3984,13 @@
       title = "Nothing saved here yet";
       body = "Choose Save on a film or series to find it here.";
     } else if (library) {
+      var place = (b.strip || [])[b.strip_idx];
       if (libCw) {
         title = "Nothing in progress";
         body = "Start something from All, Movies or TV Shows.";
+      } else if (place && place.id) {
+        title = "Nothing on this shelf right now";
+        body = "Titles show up here once they match this playlist.";
       } else {
         title = "Your library is empty";
         body = "Scan a local folder or sync a media server from Velvet setup to see titles here.";
@@ -5428,12 +5467,14 @@
     var guest = series && series.guest;
     var header = series && fz === FZ.series_episodes && /^(radar|mark_season|save_title)$/.test(series.ep_focus);
     var browse = state.snapshots.browse || {};
-    var control = fz !== FZ.top_tabs || sec !== SEC.library ? "" : browse.library_sort_focused ? "sort"
+    var places = sec === SEC.library && !!(browse.strip && browse.strip.length);
+    var control = places && fz === FZ.category_strip ? (browse.library_no_match ? "clear-place" : "place")
+      : fz !== FZ.top_tabs || sec !== SEC.library ? "" : browse.library_sort_focused ? "sort"
       : browse.library_filter && browse.library_filter.focused ? "filter" : browse.library_no_match ? "clear"
       : browse.library_sort ? "tab" : "";
     var hero = state.snapshots.hero || {};
     var ok = clipOkLabel(fz) || (fz === FZ.content_grid && hero.ok_label) || "";
-    var modeKey = sm + ":" + sec + ":" + fz + ":" + !!guest + ":" + !!header + ":" + control + ":" + ok + ":" + hero.has_details;
+    var modeKey = sm + ":" + sec + ":" + fz + ":" + !!guest + ":" + !!header + ":" + control + ":" + places + ":" + ok + ":" + hero.has_details;
     if (modeKey === state._hintsKey) return;
     state._hintsKey = modeKey;
 
@@ -5464,7 +5505,7 @@
     } else if (sm === SM.connection_wall) {
       hints = [["OK", "Open Title"], ["Up", "Other Connections"], ["Back", "Return"]];
     } else if (fz === FZ.content_grid) {
-      hints = [["OK", hero.ok_label || "Play / Episodes"], ["Hold OK", "Details"], ["Left", "Sections"], ["Back", "Tabs"]];
+      hints = [["OK", hero.ok_label || "Play / Episodes"], ["Hold OK", "Details"], ["Left", "Sections"], ["Back", places ? "Shelves" : "Tabs"]];
       // A folder opens; it has no details of its own.
       if (hero.has_details === false) hints.splice(1, 1);
     } else if (control === "sort") {
@@ -5474,7 +5515,11 @@
     } else if (control === "clear") {
       hints = [["OK", "Clear Filters"], ["Left / Right", "Switch"], ["Up", "Sort & Filter"]];
     } else if (control === "tab") {
-      hints = [["Left / Right", "Switch"], ["Up", "Sort & Filter"], ["Down", "Browse Wall"]];
+      hints = [["Left / Right", "Switch"], ["Up", "Sort & Filter"], ["Down", places ? "Shelves" : "Browse Wall"]];
+    } else if (control === "place") {
+      hints = [["Left / Right", "Switch Shelf"], ["Up", "Tabs"], ["Down", "Browse Wall"]];
+    } else if (control === "clear-place") {
+      hints = [["OK", "Clear Filters"], ["Left / Right", "Switch Shelf"], ["Up", "Tabs"]];
     } else if (fz === FZ.top_tabs || fz === FZ.category_strip) {
       hints = [["Left / Right", "Switch"], ["Down", "Browse Wall"], ["Left", "Sections"]];
     } else {
@@ -5704,6 +5749,10 @@
     setHidden("view-browse", !browseVisible);
     if (browseVisible && state._tabsNeedFit && snaps.browse) {
       fitTabs($("tab-bar"), (snaps.browse.tabs || []).length, snaps.browse.tab);
+    }
+    if (browseVisible && state._placesNeedFit && snaps.browse) {
+      if (snaps.browse.library_sort) fitPlaces($("category-strip"), snaps.browse.strip_idx || 0);
+      else state._placesNeedFit = false;
     }
     setHidden("view-detail", sm !== SM.detail);
     setHidden("view-series", sm !== SM.series_detail);
@@ -6521,7 +6570,40 @@
   function cancelDiscoveryRetry() {
     if (state.discoveryRetry) clearTimeout(state.discoveryRetry);
     state.discoveryRetry = 0;
+    state.discoveryBusy = false;
     state.discoveryGen += 1;
+  }
+
+  function showDiscovery(raw, catalog, afterWatching) {
+    var library = catalog.library;
+    state.discoveryRaw = raw;
+    state.discoveryShown = JSON.stringify([catalog.categories, library]);
+    state.hybridLibrary = !!library && library.enabled === true && library.library_only !== true;
+    syncEpisodeFilter(loadLocalTvPrefs().owned_only === true);
+    state.core.feed(ABI.FeedKind.discovery, afterWatching ? JSON.stringify(Object.assign({ after_watching: true }, catalog)) : raw, 0);
+    requestFrame();
+  }
+
+  // Something was watched, so a smart playlist may have run empty or have something for the first
+  // time. Nothing else of the catalog goes by that, and no answer changes nothing.
+  function refreshLibraryShelves() {
+    var brain = state.brain;
+    var gen = state.libraryGen += 1;
+    return brain.progressSettled().then(brain.forViewer(function () {
+      if (gen !== state.libraryGen) return;
+      // One on its way may have been put together before. Ask for all of it again.
+      if (state.discoveryBusy || !state.discoveryRaw) return loadDiscovery();
+      var catalogGen = state.discoveryGen;
+      return brain.getDiscoveryRaw().then(brain.forViewer(function (raw) {
+        // A catalog asked for since then knows better.
+        if (gen !== state.libraryGen || catalogGen !== state.discoveryGen) return;
+        var catalog = JSON.parse(state.discoveryRaw);
+        var library = JSON.parse(raw).library;
+        if (JSON.stringify(catalog.library) === JSON.stringify(library)) return;
+        catalog.library = library;
+        showDiscovery(JSON.stringify(catalog), catalog, true);
+      }));
+    }));
   }
 
   // On a cold start the Brain answers without the shelves of addons it has not
@@ -6535,30 +6617,29 @@
     var left = retry ? retry.left : DISCOVERY_RETRIES;
     if (!retry) cancelDiscoveryRetry();
     var gen = state.discoveryGen;
-    function again(shown) {
+    state.discoveryBusy = true;
+    // `seen`: this load or the one it retries has an answer on screen.
+    function again(seen) {
       if (left <= 0 || document.hidden) return;
       state.discoveryRetry = setTimeout(function () {
         state.discoveryRetry = 0;
-        if (brain.connected) loadDiscovery({ left: left - 1, shown: shown }).catch(function () {});
+        if (brain.connected) loadDiscovery({ left: left - 1, seen: seen }).catch(function () {});
       }, DISCOVERY_RETRY_MS);
     }
     return brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (raw) {
       if (gen !== state.discoveryGen) return;
+      state.discoveryBusy = false;
       var catalog = JSON.parse(raw);
-      var library = catalog.library;
-      state.hybridLibrary = !!library && library.enabled === true && library.library_only !== true;
-      syncEpisodeFilter(loadLocalTvPrefs().owned_only === true);
-      var shown = JSON.stringify([catalog.categories, library]);
       state.discoveryWarming = catalog.addon_catalogs_warming === true;
       // A retry that learned nothing new leaves the screen alone.
-      if (!retry || retry.shown !== shown) {
-        state.core.feed(ABI.FeedKind.discovery, raw, 0);
-        requestFrame();
-      }
-      if (state.discoveryWarming) again(shown);
+      if (!(retry && retry.seen) || state.discoveryShown !== JSON.stringify([catalog.categories, catalog.library])) showDiscovery(raw, catalog);
+      if (state.discoveryWarming) again(true);
     }), brain.forViewer(function (err) {
       // This load may have replaced a retry that was still due.
-      if (gen === state.discoveryGen) again(retry && retry.shown);
+      if (gen === state.discoveryGen) {
+        state.discoveryBusy = false;
+        again(retry && retry.seen);
+      }
       throw err;
     }));
   }

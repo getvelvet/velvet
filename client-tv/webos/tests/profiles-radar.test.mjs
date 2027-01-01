@@ -4642,3 +4642,148 @@ test("tabs drawn while Browse is hidden are fitted once it is on screen", () => 
   applyFrameBlock();
   assert.equal(bar.children[0].hidden, false);
 });
+
+// ---------------- Smart playlists in Collections ----------------
+
+const playlist = id => ({ id, label: id, feed: "library:shelf:" + id });
+const withShelves = (...ids) => ({ categories: [shelf("trending_movies")],
+  library: { enabled: true, sections: ["movies"], has_collections: true, shelves: ids.map(playlist) } });
+
+const shelfShell = async () => {
+  const tv = shell(sam);
+  tv.catalog = withShelves("new", "noir");
+  tv.server.route = req => req.path === "discovery" && response(tv.catalog);
+  tv.fed = () => tv.feeds.filter(f => f.kind === ABI.FeedKind.discovery).map(f => f.data);
+  tv.settle = async () => { for (let i = 0; i < 6; i++) await flush(); };
+  tv.watched = async () => { tv.executeCommand({ cmd: "load_discovery", after_watching: true }); await tv.settle(); };
+  await tv.start();
+  await tv.settle();
+  return tv;
+};
+
+test("watching something asks for the playlists again, and the engine hears of it only when they changed", async () => {
+  const tv = await shelfShell();
+  const fed = tv.fed().length;
+  const reads = () => ["discovery", "anime/discovery"].map(path => tv.requests(path).length);
+  const [base, anime] = reads();
+  await tv.watched();
+  assert.deepEqual(reads(), [base + 1, anime], "the anime catalog does not go by what was watched");
+  assert.equal(tv.fed().length, fed, "nothing came or went");
+
+  tv.catalog = { ...withShelves("noir"), categories: [] };
+  await tv.watched();
+  assert.equal(tv.fed().length, fed + 1);
+  const now = tv.fed().at(-1);
+  assert.equal(now.after_watching, true);
+  assert.deepEqual(now.library.shelves.map(s => s.id), ["noir"]);
+  assert.deepEqual(now.categories.map(c => c.id), ["trending_movies"], "the rest of the catalog stays");
+
+  // No answer changes nothing.
+  tv.server.route = req => req.path === "discovery" && response({ error: "down" }, 503);
+  await tv.watched();
+  assert.equal(tv.fed().length, fed + 1);
+  tv.server.route = req => req.path === "discovery" && response(tv.catalog);
+
+  // Read for any other reason, the catalog always reaches the engine, and says nothing of watching.
+  tv.executeCommand({ cmd: "load_discovery" });
+  await tv.settle();
+  assert.equal(tv.fed().length, fed + 2);
+  assert.ok(!("after_watching" in tv.fed().at(-1)));
+});
+
+test("the playlists are read after the progress just reported, and an older catalog never replaces them", async () => {
+  const tv = await shelfShell();
+  const saved = Promise.withResolvers();
+  const held = [];
+  tv.server.route = req => {
+    if (req.path === "progress") return saved.promise;
+    if (req.path !== "discovery") return;
+    const answer = Promise.withResolvers();
+    held.push(answer);
+    return answer.promise;
+  };
+  const before = tv.requests("discovery").length;
+  tv.brain.postProgress({ media_id: "movie:1", position_secs: 90, percent: 95, watched: true });
+  await tv.watched();
+  assert.equal(tv.requests("discovery").length, before);
+  tv.executeCommand({ cmd: "load_feed", feed: "library:shelf:new", page: 1 });
+  tv.executeCommand({ cmd: "fetch_library_facets", section: "shelf:new" });
+  await tv.settle();
+  const asked = prefix => tv.calls.filter(c => c.path.startsWith(prefix)).length;
+  assert.deepEqual([asked("feed/"), asked("library/facets")], [0, 0], "a playlist may go by that report as well");
+
+  // A whole catalog is on its way, asked for before the report arrived.
+  tv.executeCommand({ cmd: "load_discovery" });
+  await tv.settle();
+  assert.equal(held.length, 1);
+  const fed = tv.fed().length;
+  saved.resolve(response({ applied: true }));
+  await tv.settle();
+  assert.deepEqual([asked("feed/"), asked("library/facets")], [1, 1]);
+  assert.equal(held.length, 2);
+  held[1].resolve(response(withShelves("noir")));
+  await tv.settle();
+  held[0].resolve(response(withShelves("new", "noir")));
+  await tv.settle();
+  assert.deepEqual(tv.fed().slice(fed).map(c => c.library.shelves.map(s => s.id)), [["noir"]]);
+});
+
+test("the playlists of the previous viewer never reach the next one", async () => {
+  const tv = await shelfShell();
+  const held = Promise.withResolvers();
+  tv.server.route = req => req.path === "discovery" && held.promise;
+  await tv.watched();
+  const fed = tv.fed().length;
+  tv.server.route = req => req.path === "discovery" && response({ categories: [] });
+  tv.executeCommand(select("household"));
+  await tv.settle();
+  held.resolve(response(withShelves("secret")));
+  await tv.settle();
+  assert.doesNotMatch(JSON.stringify(tv.fed().slice(fed)), /secret/);
+});
+
+test("the places in Collections are whole pills around the open one, fitted once Browse is on screen", () => {
+  const { applySnapshots, applyFrameBlock, renderHints, state, frame, el } = shell();
+  const row = el("category-strip");
+  const appendChild = row.appendChild;
+  row.appendChild = function (child) { child.offsetWidth = 186; child.hidden = false; appendChild.call(this, child); };
+  Object.defineProperty(el("category-strip-wrap"), "clientWidth", { get: () => el("view-browse").hidden ? 0 : 986 });
+  const strip = ["", "a", "b", "c", "d", "e", "f", "g"].map(id => ({ id, label: id || "Folders" }));
+  const browse = { tabs: [{ id: 0, label: "Collections" }], tab: 0, initial_loaded: true, library_sort: "playlist",
+    library_sort_label: "Playlist", library_filter: { label: "Filter", active: false, focused: false }, strip, strip_idx: 4 };
+  const shown = () => row.children.map((c, i) => c.hidden ? -1 : i).filter(i => i >= 0);
+  frame.section = ABI.Section.library;
+  frame.focus_zone = ABI.FocusZone.category_strip;
+  frame.screen_mode = ABI.ScreenMode.detail;
+  applyFrameBlock();
+  applySnapshots({ browse });
+  applyFrameBlock();
+  assert.equal(shown().length, 8);
+  frame.screen_mode = ABI.ScreenMode.browse;
+  applyFrameBlock();
+  // Five pills of 186 and their gaps are exactly as wide as the row.
+  assert.deepEqual(shown(), [1, 2, 3, 4, 5]);
+  assert.match(row.children[4].className, /strip-place active/);
+  assert.deepEqual({ ...row.children[4].dataset }, { z: String(ABI.FocusZone.category_strip), i: "4" });
+  assert.equal(el("tab-bar").children[1].textContent, "Sort: Playlist");
+  assert.equal(el("empty-title").textContent, "Nothing on this shelf right now");
+  const kept = row.children[5];
+  for (const [at, want] of [[7, [3, 4, 5, 6, 7]], [0, [0, 1, 2, 3, 4]]]) {
+    applySnapshots({ browse: { ...browse, strip_idx: at } });
+    assert.deepEqual(shown(), want);
+  }
+  assert.equal(row.children[5], kept, "moving along the row keeps its elements");
+  assert.equal(el("empty-title").textContent, "Your library is empty");
+
+  const hints = () => { renderHints(); return el("hints-bar").children.map(c => c.children[0].textContent).join("|"); };
+  assert.equal(hints(), "Left / Right|Up|Down");
+  state.snapshots.browse = { ...browse, library_no_match: { title: "No titles match these filters", body: "Press OK to clear filters." } };
+  assert.match(hints(), /^OK\|/);
+
+  // Without playlists there is no row, and the wall is back up.
+  applySnapshots({ browse: { ...browse, strip: [], strip_idx: 0 } });
+  assert.equal(el("category-strip-wrap").hidden, true);
+  // Another section's strip is words again.
+  applySnapshots({ browse: { ...browse, library_sort: null, library_filter: null, strip: strip.slice(1), strip_idx: 0 } });
+  assert.match(row.children[0].className, /strip-word/);
+});

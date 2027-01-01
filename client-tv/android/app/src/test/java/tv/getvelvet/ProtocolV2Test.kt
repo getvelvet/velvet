@@ -35,6 +35,8 @@ class ProtocolV2Test {
         assertEquals(EngineCommand.LoadFeed("x", 1, false), parse("""{"cmd":"load_feed","feed":"x","genre":"Noir"}"""))
         assertEquals(EngineCommand.FetchLibraryFacets("movies"), parse("""{"cmd":"fetch_library_facets","section":"movies"}"""))
         assertNull(parse("""{"cmd":"fetch_library_facets"}"""))
+        assertEquals(EngineCommand.FetchLibraryFacets("shelf:noir"), parse("""{"cmd":"fetch_library_facets","section":"shelf:noir"}"""))
+        assertEquals(EngineCommand.RefreshLibraryShelves, parse("""{"cmd":"load_discovery","after_watching":true}"""))
         assertEquals(EngineCommand.FetchLibraryFacets("custom:kids"), parse("""{"cmd":"fetch_library_facets","section":"custom:kids"}"""))
         assertEquals(
             EngineCommand.LoadFeed("library:custom:kids:az", 1, false, LibraryFilter("unwatched", null, null, null)),

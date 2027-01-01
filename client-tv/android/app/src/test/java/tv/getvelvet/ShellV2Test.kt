@@ -14,6 +14,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -141,6 +142,7 @@ class ShellV2Test {
         override fun setDiscoveryJson(json: String) {
             discovery += json
         }
+        override fun setDiscoveryAfterWatching(json: String) = setDiscoveryJson(EnginePayloads.afterWatching(json))
         override fun setSeriesJson(json: String) {
             series += json
         }
@@ -185,6 +187,50 @@ class ShellV2Test {
         val after = discoveryReads()
         repeat(4) { passRetry() }
         assertEquals(after, discoveryReads())
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun watchingSomethingBringsOnlyTheSmartPlaylistsThatChanged() {
+        fun body(categories: String, vararg shelves: String) =
+            """{"categories":[$categories],"library":{"enabled":true,"has_collections":true,"shelves":[""" +
+                shelves.joinToString(",") { """{"id":"$it","label":"$it","feed":"library:shelf:$it"}""" } + "]}}"
+        fun shelves(json: String) =
+            JSONObject(json).getJSONObject("library").getJSONArray("shelves").let { list -> List(list.length()) { list.getJSONObject(it).getString("id") } }
+        val movies = """{"id":"trending_movies"}"""
+        discoveryBody = body(movies, "new", "noir")
+        animeBody = """{"categories":[{"id":"lens:season","section":"anime"}]}"""
+        val controller = boot()
+        val activity = controller.get()
+        val engine = Recorder().also { activity.engine = it }
+        await("the first merge") { engine.discovery.any { "lens:season" in it } }
+        engine.discovery.clear()
+        fun animeReads() = requests.count { it.first == "GET /api/v1/anime/discovery" }
+        val anime = animeReads()
+        fun watched() {
+            val before = discoveryReads()
+            activity.onEngineCommand("""{"cmd":"load_discovery","after_watching":true}""")
+            await("the playlists") { discoveryReads() == before + 1 }
+            settle()
+        }
+
+        watched()
+        assertEquals("nothing came or went", emptyList<String>(), engine.discovery)
+
+        discoveryBody = body(movies, "noir")
+        watched()
+        val now = engine.discovery.single()
+        assertEquals(listOf("noir"), shelves(now))
+        assertTrue(now, JSONObject(now).getBoolean("after_watching"))
+        assertTrue("the Anime tabs stay", "lens:season" in now)
+        assertEquals(anime, animeReads())
+
+        // An addon list arrived as well: that is a new catalog, and replaces the old one in one step.
+        discoveryBody = body("$movies,{\"id\":\"addoncat:lists:movie:top\"}", "noir")
+        watched()
+        await("the merged catalog") { engine.discovery.size == 2 }
+        assertTrue("addoncat:lists:movie:top" in engine.discovery[1] && "lens:season" in engine.discovery[1])
+        assertFalse(JSONObject(engine.discovery[1]).has("after_watching"))
         controller.pause().stop().destroy()
     }
 

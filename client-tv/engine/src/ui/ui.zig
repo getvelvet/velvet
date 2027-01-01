@@ -990,8 +990,7 @@ pub const VelvetUi = struct {
                     switch (app.focus_zone) {
                         .top_tabs => {
                             if (app.hasLibrarySortControl() and app.library_sort_focused) {
-                                const flip = if (app.library_sort == .recent) "Sort A–Z" else "Sort Recent";
-                                self.buildHintsEx("Back", "Menu", flip, "Right  Filter · Down  Tabs", 10);
+                                self.buildHintsEx("Back", "Menu", app.librarySortHint(), "Right  Filter · Down  Tabs", 10);
                             } else if (app.hasLibrarySortControl() and app.library_filter_focused) {
                                 self.buildHintsEx("Back", "Menu", "Filter", "Left  Sort · Down  Tabs", 10);
                             } else if (app.libraryFilteredEmpty()) {
@@ -1003,7 +1002,8 @@ pub const VelvetUi = struct {
                             }
                         },
                         .category_strip => {
-                            self.buildHintsEx("Back", "Tabs", if (focused != null) "Browse" else "", app.browseCopy(app.tab).switch_hint, 10);
+                            const ok = if (app.libraryFilteredEmpty()) "Clear filters" else if (focused != null) "Browse" else "";
+                            self.buildHintsEx("Back", "Tabs", ok, app.browseCopy(app.tab).switch_hint, 10);
                         },
                         else => {
                             const ok_label: []const u8 = if (focused) |it|
@@ -1015,7 +1015,7 @@ pub const VelvetUi = struct {
                             else
                                 "";
                             const back_to: []const u8 = if (app.tabHasCategoryStrip(app.tab))
-                                (if (app.selectedCategory(app.tab)) |cat| app.categoryLabel(cat) else "Tabs")
+                                (if (app.selectedCategory(app.tab)) |cat| self.tabLabel(app.categoryLabel(cat)) else "Tabs")
                             else
                                 "Tabs";
                             self.buildHintsEx("Back", back_to, ok_label, hold_label, 10);
@@ -1146,7 +1146,7 @@ pub const VelvetUi = struct {
         // Sort and Filter keep their place, however many libraries have a tab. The spacer before them
         // has a gap on both sides.
         var pill_buf: [32]u8 = undefined;
-        const sort_lbl = self.fmt("Sort: {s}", .{app.library_sort.label()});
+        const sort_lbl = self.fmt("Sort: {s}", .{app.librarySortLabel()});
         const filter_lbl = self.fmt("{s}", .{app.library_filter.pillLabel(&pill_buf)});
         const controls: f32 = if (app.hasLibrarySortControl()) self.libraryPillWidth(sort_lbl) + 14 + self.libraryPillWidth(filter_lbl) + TAB_GAP * 2 else 0;
         const shown = self.tabWindow(app, active_tab, CONTENT_W - controls);
@@ -1189,9 +1189,9 @@ pub const VelvetUi = struct {
         if (app.hasLibrarySortControl()) {
             growX();
             open(.{ .layout = .{ .childGap = 14, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
-            self.libraryPill("library.sort", sort_lbl, app.library_sort.wire(), tabs_focused and app.library_sort_focused, false);
+            self.libraryPill("library.sort", .button, sort_lbl, app.librarySortWire(), tabs_focused and app.library_sort_focused, false);
             const active = app.library_filter.active();
-            self.libraryPill("library.filter", filter_lbl, if (active) "active" else "", tabs_focused and app.library_filter_focused, active);
+            self.libraryPill("library.filter", .button, filter_lbl, if (active) "active" else "", tabs_focused and app.library_filter_focused, active);
             close();
         }
         close();
@@ -1214,16 +1214,26 @@ pub const VelvetUi = struct {
 
     /// The whole tabs around the active one that fit in `room`. All of them, as a rule.
     fn tabWindow(self: *VelvetUi, app: *const core.AppState, active: usize, room: f32) GridWindow {
-        const count = app.topTabCount();
+        const Tabs = struct {
+            ui: *VelvetUi,
+            app: *const core.AppState,
+            fn width(t: @This(), i: usize) f32 {
+                return t.ui.measure(t.ui.tabLabel(t.app.topTabLabelAt(i)), theme.FONT_BOLD, theme.SIZE_TAB);
+            }
+        };
+        return windowAround(Tabs{ .ui = self, .app = app }, app.topTabCount(), active, TAB_GAP, room);
+    }
+
+    /// The run of whole items around the active one that fits in `room`.
+    fn windowAround(items: anytype, count: usize, active: usize, gap: f32, room: f32) GridWindow {
         var first = @min(active, count - 1);
         var last = first + 1;
-        var used = self.measure(self.tabLabel(app.topTabLabelAt(first)), theme.FONT_BOLD, theme.SIZE_TAB);
-        // The next tab first, so there is always one to go to. Then to the left: the standard tabs
+        var used = items.width(first);
+        // The next item first, so there is always one to go to. Then to the left: the first ones
         // stay put for as long as they can.
         while (first > 0 or last < count) {
             const back = first > 0 and (last == count or last > active + 1);
-            const i = if (back) first - 1 else last;
-            const w = self.measure(self.tabLabel(app.topTabLabelAt(i)), theme.FONT_BOLD, theme.SIZE_TAB) + TAB_GAP;
+            const w = items.width(if (back) first - 1 else last) + gap;
             if (used + w > room) break;
             used += w;
             if (back) first -= 1 else last += 1;
@@ -1240,16 +1250,17 @@ pub const VelvetUi = struct {
         return self.clampLines(label, theme.FONT_BOLD, theme.SIZE_METADATA, 324, 1);
     }
 
-    /// Sort and Filter, right of the Library tabs. Basalt under a Quiet Champagne ring when focused;
-    /// a filter in effect keeps a fainter hairline of it.
-    fn libraryPill(self: *VelvetUi, id: []const u8, label: []const u8, value: []const u8, focused: bool, active: bool) void {
+    /// Sort and Filter, right of the Library tabs, and the places in Collections below them. Basalt
+    /// under a Quiet Champagne ring when focused; a filter in effect, like the open place, keeps a
+    /// fainter hairline of it.
+    fn libraryPill(self: *VelvetUi, id: []const u8, role: semantics.Role, label: []const u8, value: []const u8, focused: bool, active: bool) void {
         const font = if (focused) theme.FONT_BOLD else theme.FONT_REGULAR;
         const shown = self.pillText(label);
         open(.{
             .id = if (self.observing()) self.semanticId(.{
                 .id = id,
                 .label = label,
-                .role = .button,
+                .role = role,
                 .focused = focused,
                 .value = value,
                 .actions = activate,
@@ -1414,7 +1425,41 @@ pub const VelvetUi = struct {
         close();
     }
 
+    /// Folders and the smart playlists of Collections. Like the tabs above, whole ones only.
+    fn buildLibraryPlaces(self: *VelvetUi, app: *const core.AppState) void {
+        const Places = struct {
+            ui: *VelvetUi,
+            app: *const core.AppState,
+            fn label(p: @This(), i: usize) []const u8 {
+                return p.app.categoryAt(p.app.tab, i).?.label;
+            }
+            fn width(p: @This(), i: usize) f32 {
+                return p.ui.libraryPillWidth(p.label(i));
+            }
+        };
+        const places = Places{ .ui = self, .app = app };
+        const open_at = app.libraryPlaceIndex();
+        const focused = app.focus_zone == .category_strip and !app.drawerOpen();
+        const gap: f32 = 14;
+        const shown = windowAround(places, app.categoryCount(app.tab), open_at, gap, CONTENT_W);
+        open(.{
+            .layout = .{
+                .sizing = fixed(CONTENT_W, 56),
+                .childGap = @intFromFloat(gap),
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .floating = rootFloat(PAD_X, STRIP_Y, 10),
+        });
+        for (shown.first..shown.last) |i| {
+            const active = i == open_at;
+            self.libraryPill(self.fmt("library.place.{d}", .{i}), .tab, places.label(i), if (active) "selected" else "", focused and active, active);
+        }
+        close();
+    }
+
     fn buildCategoryStrip(self: *VelvetUi, app: *const core.AppState) void {
+        if (app.section == .library) return self.buildLibraryPlaces(app);
         const tab = app.tab;
         const sel = app.categoryIndex(tab);
         const focused = app.focus_zone == .category_strip and !app.drawerOpen();
@@ -4684,7 +4729,7 @@ pub const VelvetUi = struct {
                 .layout = .{ .sizing = fixed(EP_LIST_W, 38), .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT },
                 .floating = rootFloat(EP_LIST_X, CLIP_LIST_TOP - 62, 10),
             });
-            self.libraryPill("collection.sort", self.fmt("Sort: {s}", .{c.order.label()}), @tagName(c.order), app.focus_zone == .collection_sort, false);
+            self.libraryPill("collection.sort", .button, self.fmt("Sort: {s}", .{c.order.label()}), @tagName(c.order), app.focus_zone == .collection_sort, false);
             close();
         }
 

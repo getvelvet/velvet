@@ -765,21 +765,37 @@ pub const LibraryDiscovery = struct {
     has_anime: bool = false,
     /// `library:collections` has something for this viewer.
     has_collections: bool = false,
-    custom_tabs: []LibraryCustomTab = &.{},
+    /// Libraries the household gave a tab of their own. The feed of one is `library:custom:<id>`.
+    custom_tabs: []LibraryPlace = &.{},
+    /// Smart playlists, shown under Collections. The feed of one is `library:shelf:<id>`.
+    shelves: []LibraryPlace = &.{},
 
     pub fn deinit(self: *LibraryDiscovery, allocator: std.mem.Allocator) void {
-        for (self.custom_tabs) |*tab| tab.deinit(allocator);
-        allocator.free(self.custom_tabs);
+        for ([_][]LibraryPlace{ self.custom_tabs, self.shelves }) |places| {
+            for (places) |*place| place.deinit(allocator);
+            allocator.free(places);
+        }
         self.* = .{};
+    }
+
+    /// Whether both have the same tabs. A shelf only shows what is elsewhere too: one that comes or
+    /// goes moves no titles.
+    pub fn sameTabs(a: *const LibraryDiscovery, b: *const LibraryDiscovery) bool {
+        if (a.enabled != b.enabled or a.library_only != b.library_only or a.has_movies != b.has_movies or
+            a.has_tv != b.has_tv or a.has_anime != b.has_anime or a.has_collections != b.has_collections or
+            a.custom_tabs.len != b.custom_tabs.len) return false;
+        for (a.custom_tabs, b.custom_tabs) |*x, *y| {
+            if (!std.mem.eql(u8, x.id, y.id)) return false;
+        }
+        return true;
     }
 };
 
-/// A library the household gave a tab of its own. Its feed is `library:custom:<id>`.
-pub const LibraryCustomTab = struct {
+pub const LibraryPlace = struct {
     id: []u8 = &.{},
     label: []u8 = &.{},
 
-    pub fn deinit(self: *LibraryCustomTab, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *LibraryPlace, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
         allocator.free(self.label);
     }
@@ -1244,7 +1260,7 @@ pub const HistoryActionKind = enum {
     profiles,
     radar,
 
-    /// A title may now belong on another page of a Library filtered by watch state.
+    /// A title may now belong on another page of a Library that goes by watch state.
     pub fn changesWatchState(self: HistoryActionKind) bool {
         return switch (self) {
             .remove, .restore, .external_remove, .mark_watched, .external_watched, .watch_changed => true,
@@ -1310,6 +1326,8 @@ pub const DiscoveryCategory = struct {
 pub const DiscoveryCatalog = struct {
     categories: []DiscoveryCategory = &.{},
     library: LibraryDiscovery = .{},
+    /// Read again only because something was watched: the titles on screen are still good.
+    after_watching: bool = false,
 
     pub fn deinit(self: *DiscoveryCatalog, allocator: std.mem.Allocator) void {
         for (self.categories) |*c| c.deinit(allocator);

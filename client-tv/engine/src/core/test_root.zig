@@ -9,4 +9,5 @@ comptime {
     _ = @import("library_tests.zig");
     _ = @import("clips.zig");
     _ = @import("collection_tests.zig");
+    _ = @import("shelf_tests.zig");
 }

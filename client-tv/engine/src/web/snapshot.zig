@@ -443,9 +443,9 @@ fn writeBrowse(s: *const AppState, w: anytype) !void {
         try w.writeByte('}');
     }
     try w.writeAll("],\"library_sort\":");
-    try jopt(w, if (s.hasLibrarySortControl()) s.library_sort.wire() else null);
+    try jopt(w, if (s.hasLibrarySortControl()) s.librarySortWire() else null);
     try w.writeAll(",\"library_sort_label\":");
-    try jopt(w, if (s.hasLibrarySortControl()) s.library_sort.label() else null);
+    try jopt(w, if (s.hasLibrarySortControl()) s.librarySortLabel() else null);
     try w.writeAll(",\"library_sort_focused\":");
     try jbool(w, s.hasLibrarySortControl() and s.library_sort_focused and s.focus_zone == .top_tabs and !s.drawerOpen());
     try w.writeAll(",\"library_filter\":");
