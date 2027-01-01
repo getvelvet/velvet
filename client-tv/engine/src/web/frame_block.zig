@@ -9,8 +9,9 @@ const AppState = state_mod.AppState;
 /// v2: `hero` and `grid` split out of `browse`; `prev_backdrop` dropped from `chrome`.
 /// v3: personal viewer switcher, Radar actions, conditional Newly Ready tab.
 /// v4: the `feed` argument and `velvet_feed_failed` carry the `gen` of the answered `load_feed`.
-pub const ABI_VERSION: u32 = 4;
-pub const REGION_COUNT: usize = 12;
+/// v5: folder cards (`collection` screen and region), and extras in `detail` and `series`.
+pub const ABI_VERSION: u32 = 5;
+pub const REGION_COUNT: usize = 13;
 
 pub const Region = enum(u5) {
     chrome = 0,
@@ -27,6 +28,8 @@ pub const Region = enum(u5) {
     hero = 10,
     /// Slim poster-wall cards; null outside browsable sections.
     grid = 11,
+    /// The videos behind a folder card.
+    collection = 12,
 
     pub fn bit(self: Region) u32 {
         return @as(u32, 1) << @backingInt(self);
@@ -68,6 +71,8 @@ pub const FrameBlock = extern struct {
     ui_dye: u32 = 0,
     focus_dye: u32 = 0,
     focus_neutral: u32 = 1,
+    /// Focused row of an open folder card. Here, so moving it leaves the `collection` region alone.
+    clip_idx: u32 = 0,
 
     // Per-region monotonically increasing revisions (bumped only on content hash change)
     region_rev: [REGION_COUNT]u32 = @splat(0),
@@ -79,6 +84,7 @@ pub const FrameBlock = extern struct {
     picker_scroll_y: f32 = 0.0,
     rail_scroll_y: f32 = 0.0,
     wall_scroll_y: f32 = 0.0,
+    collection_scroll_y: f32 = 0.0,
     tray_scroll_x: f32 = 0.0,
 
     // Animated tweens & alphas (0..1)
@@ -157,6 +163,7 @@ pub const FrameBlock = extern struct {
         self.ui_dye = @backingInt(s.activeUiDyeId());
         self.focus_dye = @backingInt(s.focus_dye.target_id);
         self.focus_neutral = if (s.focus_neutral) 1 else 0;
+        self.clip_idx = @intCast(s.collection.idx);
 
         self.grid_scroll_y = s.grid_scroll_y.value;
         self.episode_scroll_y = s.episode_scroll_y.value;
@@ -164,6 +171,7 @@ pub const FrameBlock = extern struct {
         self.picker_scroll_y = s.source_picker.scroll_y.value;
         self.rail_scroll_y = s.playback_rail.scroll_y.value;
         self.wall_scroll_y = s.wall.scroll_y.value;
+        self.collection_scroll_y = s.collection.scroll_y.value;
         self.tray_scroll_x = s.episode_tray.scroll_x.value;
 
         self.drawer_t = s.drawer.eased();

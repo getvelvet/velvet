@@ -546,6 +546,7 @@
       work_native: true
     };
     if (fallbackMediaId) out.request_media_id = fallbackMediaId;
+    if (Array.isArray(work.extras)) out.extras = work.extras;
     if (work.next_up && typeof work.next_up === "object") {
       var nu = work.next_up;
       var nuWorkId = nu.work_id != null ? nu.work_id : activeWorkId;
@@ -850,6 +851,21 @@
     return item.progress !== incoming;
   };
 
+  // An extra, or a video of a folder card: it plays and reports under its own id, as a film.
+  BrainClient.prototype._indexClip = function (id, clip, read) {
+    if (!id) return false;
+    var item = {
+      id: id, kind: "movie", title: clip.title || clip.filename,
+      runtime_mins: clip.duration_secs > 0 ? Math.ceil(clip.duration_secs / 60) : null,
+      // The Brain leaves out what the viewer never started.
+      progress: clip.progress || null
+    };
+    this._indexMediaItem(item, read);
+    if (item.progress === (clip.progress || null)) return false;
+    clip.progress = item.progress;
+    return true;
+  };
+
   BrainClient.prototype.getIndexedMedia = function (mediaId) {
     if (!mediaId) return null;
     var live = this._liveProgress[this._progressTitle(mediaId)];
@@ -1019,6 +1035,12 @@
       }
       if (Array.isArray(data.results)) {
         for (var k = 0; k < data.results.length; k++) index(data.results[k]);
+      }
+      if (Array.isArray(data.extras)) {
+        data.extras.forEach(function (extra) { if (extra && self._indexClip(extra.id, extra, read)) changed = true; });
+      }
+      if (Array.isArray(data.items)) {
+        data.items.forEach(function (video) { if (video && self._indexClip(video.media_id, video, read)) changed = true; });
       }
       if (data.show && data.show.id) index(data.show);
       if (data.item && data.item.id) index(data.item);
@@ -1377,7 +1399,7 @@
   // Only Brain endpoints that read or mutate a viewer's data (including discovery,
   // whose `library` summary is profile-scoped). Artwork, subtitles, pairing, device
   // registration and external URLs stay untagged.
-  var PERSONAL_API = /^\/api\/v1\/(?:system\/status|library\/facets|home|discovery|anime\/discovery|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
+  var PERSONAL_API = /^\/api\/v1\/(?:system\/status|library\/(?:facets|collection)|home|discovery|anime\/discovery|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
 
   var LIBRARY_FILTERS = ["watch", "genre", "tag", "source"];
 
@@ -1616,6 +1638,25 @@
   BrainClient.prototype.getLibraryFacetsRaw = function (section) {
     return this.requestRaw("/api/v1/library/facets?section=" + encodeURIComponent(section),
       { cache: "no-store", timeoutMs: 10000 });
+  };
+
+  // The videos behind a `collection:*` card. Only for the viewer asking: see PERSONAL_API.
+  BrainClient.prototype.getCollectionRaw = function (id) {
+    return this.requestRaw("/api/v1/library/collection/" + encodeURIComponent(id), { cache: "no-store", timeoutMs: 10000 })
+      .then(this._progressRead("detail"));
+  };
+
+  // The extras of a title, from whichever detail lists them: a show by its number, a work of
+  // anime by its own id, anything else by its card's.
+  BrainClient.prototype.getExtrasRaw = function (opts) {
+    var path = opts.show_id ? "series/" + encodeURIComponent(opts.show_id)
+      : opts.work_id ? "works/" + encodeURIComponent(String(opts.work_id))
+      : /^(?:al|work):/.test(opts.media_id) ? "works/by-media/" + encodeURIComponent(opts.media_id)
+      : "media/" + encodeURIComponent(opts.media_id);
+    var index = this._progressRead("detail");
+    return this.requestRaw("/api/v1/" + path, { cache: "no-store" }).then(this.forViewer(function (raw) {
+      return index(JSON.stringify({ extras: JSON.parse(raw).extras || [] }));
+    }));
   };
 
   // Settles once every progress report this viewer has on its way is answered or has failed.

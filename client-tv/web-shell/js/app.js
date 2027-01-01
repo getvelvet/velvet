@@ -1645,6 +1645,11 @@
     clearEl($("series-episodes"));
     state.seriesEpRows = [];
     setZoneFocus("series-episodes", null);
+    // Home videos and extras are this viewer's alone.
+    ["detail-extras", "series-extras", "collection-list"].forEach(function (id) { renderClips(id, [], 0); });
+    setText("collection-title", "");
+    setText("collection-meta", "");
+    setText("collection-status", "");
     clearTrayRows();
     // The filter menu lists what this viewer alone tagged and may see.
     setHidden("modal-library-filter", true);
@@ -1731,6 +1736,29 @@
             requestFrame();
           }));
         })(++state.facetsGen);
+        break;
+
+      case "load_collection":
+      case "load_extras":
+        if (!brain.connected) return;
+        // What just stopped playing is among these, and its last progress may still be on the way.
+        // The engine checks `gen`, so an answer for a screen that was left changes nothing.
+        brain.progressSettled().then(brain.forViewer(function () {
+          return cmd.cmd === "load_collection" ? brain.getCollectionRaw(cmd.id) : brain.getExtrasRaw(cmd);
+        })).then(brain.forViewer(function (raw) {
+          core.feed(cmd.cmd === "load_collection" ? FK.collection : FK.extras, raw, cmd.gen || 0);
+          requestFrame();
+        })).catch(brain.forViewer(function (err) {
+          // A title without extras looks the same as one whose extras never came.
+          if (cmd.cmd === "load_extras") return;
+          if (err && err.status === 404) {
+            core.feed(FK.collection, '{"missing":true}', cmd.gen || 0);
+          } else {
+            notifyBlocked(err);
+            core.feedFailed(FK.collection, cmd.gen || 0);
+          }
+          requestFrame();
+        }));
         break;
 
       case "load_discovery":
@@ -3253,6 +3281,7 @@
     if (patch.settings !== undefined) renderSettings(patch.settings);
     if (patch.search !== undefined) renderSearch(patch.search);
     if (patch.wall !== undefined) renderWall(patch.wall);
+    if (patch.collection !== undefined) renderCollection(patch.collection);
     renderHints();
   }
 
@@ -3754,6 +3783,34 @@
     }
   }
 
+  // A library can be called anything; its tab is not as wide as that.
+  function tabText(label) {
+    return label.length > 26 ? label.slice(0, 25).replace(/[\uD800-\uDBFF\s]+$/, "") + "…" : label;
+  }
+
+  // Every library can have a tab. When they don't fit, the whole ones around the open tab are
+  // shown, as in tabWindow of ui.zig, and Sort and Filter keep their place.
+  function fitTabs(bar, count, active) {
+    var kids = bar.children;
+    var i;
+    for (i = 0; i < count; i++) kids[i].hidden = false;
+    if (!(bar.scrollWidth > bar.clientWidth) || !(active < count)) return;
+    var room = bar.clientWidth;
+    for (i = count; i < kids.length; i++) room -= kids[i].offsetWidth + 14;
+    var width = function (at) { return kids[at].offsetWidth + 16; };
+    var first = active;
+    var last = active + 1;
+    room -= width(active);
+    while (first > 0 || last < count) {
+      var back = first > 0 && (last === count || last > active + 1);
+      room -= width(back ? first - 1 : last);
+      if (room < 0) break;
+      if (back) first -= 1;
+      else last += 1;
+    }
+    for (i = 0; i < count; i++) kids[i].hidden = i < first || i >= last;
+  }
+
   function renderBrowse(b) {
     if (!b) return;
     if (b.poster_size) applyPosterSize(b.poster_size);
@@ -3770,7 +3827,7 @@
       clearEl(tabBar);
       for (var ti = 0; ti < tabs.length; ti++) {
         var t = tabs[ti];
-        var tEl = makeEl("div", "tab-item" + (t.id === b.tab ? " active" : ""), t.label);
+        var tEl = makeEl("div", "tab-item" + (t.id === b.tab ? " active" : ""), tabText(t.label));
         tEl.dataset.z = String(FZ.top_tabs);
         tEl.dataset.i = String(ti);
         tabBar.appendChild(tEl);
@@ -3792,6 +3849,7 @@
         filterEl.dataset.i = String(tabs.length + 1);
         tabBar.appendChild(filterEl);
       }
+      fitTabs(tabBar, tabs.length, b.tab);
     } else {
       var tabKids = tabBar.children;
       for (var tj = 0; tj < tabs.length && tj < tabKids.length; tj++) {
@@ -3803,7 +3861,9 @@
       if (filter && tabKids[tabs.length + 1]) {
         tabKids[tabs.length + 1].classList.toggle("focused", !!filter.focused);
       }
+      if (state._browseTab !== b.tab) fitTabs(tabBar, tabs.length, b.tab);
     }
+    state._browseTab = b.tab;
 
     var stripWrap = $("category-strip-wrap");
     var stripEl = $("category-strip");
@@ -4084,6 +4144,79 @@
     } else {
       connsEl.hidden = true;
     }
+
+    setHidden("detail-extras-wrap", !d.extra_count);
+    setText("detail-extras-count", d.extra_count ? d.extra_count + (d.extra_count === 1 ? " extra" : " extras") : "");
+    renderClips("detail-extras", d.extras || [], FZ.detail_extras);
+  }
+
+  // ---------------- Clips: extras, and the videos behind a folder card ----------------
+  // Rows stay in the DOM until one of them changes. Each names its own pointer index.
+  function renderClips(id, items, zone) {
+    var list = $(id);
+    var key = JSON.stringify(items);
+    if (list._clipKey === key) return;
+    list._clipKey = key;
+    setZoneFocus(id, null);
+    clearEl(list);
+    items.forEach(function (clip) {
+      var row = makeEl("div", "clip-row" + (clip.watched ? " watched" : ""));
+      row.dataset.z = String(zone);
+      row.dataset.i = String(clip.index);
+      var still = makeEl("div", "clip-still");
+      if (clip.still) {
+        var img = makeEl("img", "ep-still");
+        img.alt = "";
+        img.loading = "lazy";
+        img.src = state.brain.resolveArtUrl(clip.still, "backdrop");
+        still.appendChild(img);
+      } else still.appendChild(makeEl("span", "clip-play", "▶"));
+      row.appendChild(still);
+      var info = makeEl("div", "clip-info");
+      info.appendChild(makeEl("div", "clip-title", clip.title));
+      if (clip.meta) info.appendChild(makeEl("div", "clip-meta", clip.meta));
+      if (clip.percent > 0) {
+        var bar = makeEl("div", "clip-progress");
+        var fill = makeEl("div", "ep-progress-fill");
+        fill.style.transform = "scaleX(" + Math.min(1, clip.percent / 100).toFixed(3) + ")";
+        bar.appendChild(fill);
+        info.appendChild(bar);
+      }
+      row.appendChild(info);
+      list.appendChild(row);
+    });
+  }
+
+  function syncClipFocus(id, active, idx) {
+    var rows = $(id).children;
+    var at = rows.length ? idx - parseInt(rows[0].dataset.i, 10) : -1;
+    setZoneFocus(id, active ? (rows[at] || null) : null);
+  }
+
+  function renderCollection(c) {
+    if (!c) return renderClips("collection-list", [], 0);
+    var FZ = ABI.FocusZone;
+    var items = c.items || [];
+    setText("collection-title", c.title || "");
+    var watched = items.filter(function (clip) { return clip.watched; }).length;
+    setText("collection-meta", !items.length ? "" : items.length + (items.length === 1 ? " video" : " videos") +
+      (watched ? " · " + watched + " watched" : ""));
+    var sort = $("collection-sort");
+    setHidden("collection-sort", !c.sort_label);
+    setText("collection-sort", "Sort: " + (c.sort_label || ""));
+    sort.dataset.z = String(FZ.collection_sort);
+    sort.dataset.i = "0";
+    setHidden("collection-status", !c.status);
+    setText("collection-status", c.status || "");
+    var status = $("collection-status").dataset;
+    if (c.can_retry) {
+      status.z = String(FZ.collection_list);
+      status.i = "0";
+    } else {
+      delete status.z;
+      delete status.i;
+    }
+    renderClips("collection-list", items, FZ.collection_list);
   }
 
   // ---------------- Series & Episodes ----------------
@@ -4310,6 +4443,11 @@
       if (zoneFocus["series-episodes"] === staleEp.el) setZoneFocus("series-episodes", null);
       if (staleEp.el.parentElement === epsEl) epsEl.removeChild(staleEp.el);
     }
+
+    var extras = s.extras || [];
+    setHidden("series-extras-heading", !extras.length);
+    setText("series-extras-heading", "EXTRAS · " + extras.length);
+    renderClips("series-extras", extras, FZ.series_extras);
   }
 
   // ---------------- Source Picker ----------------
@@ -5247,6 +5385,27 @@
     }
   }
 
+  // What OK does to the focused clip.
+  function clipOkLabel(fz) {
+    var FZ = ABI.FocusZone;
+    var snaps = state.snapshots;
+    var list = null;
+    var idx = 0;
+    if (fz === FZ.collection_list && snaps.collection) {
+      if (snaps.collection.can_retry) return "Try Again";
+      list = snaps.collection.items;
+      idx = state.core.u32("clip_idx");
+    } else if (fz === FZ.detail_extras && snaps.detail) {
+      list = snaps.detail.extras;
+      idx = snaps.detail.extra_idx;
+    } else if (fz === FZ.series_extras && snaps.series) {
+      list = snaps.series.extras;
+      idx = snaps.series.extra_idx;
+    }
+    var clip = (list || []).filter(function (row) { return row.index === idx; })[0];
+    return clip ? (clip.resume ? "Resume" : "Play") : "";
+  }
+
   // ---------------- Contextual Bottom Hints Bar ----------------
   function renderHints() {
     var fz = state.core.u32("focus_zone");
@@ -5262,7 +5421,9 @@
     var control = fz !== FZ.top_tabs || sec !== SEC.library ? "" : browse.library_sort_focused ? "sort"
       : browse.library_filter && browse.library_filter.focused ? "filter" : browse.library_no_match ? "clear"
       : browse.library_sort ? "tab" : "";
-    var modeKey = sm + ":" + sec + ":" + fz + ":" + !!guest + ":" + !!header + ":" + control;
+    var hero = state.snapshots.hero || {};
+    var ok = clipOkLabel(fz) || (fz === FZ.content_grid && hero.ok_label) || "";
+    var modeKey = sm + ":" + sec + ":" + fz + ":" + !!guest + ":" + !!header + ":" + control + ":" + ok + ":" + hero.has_details;
     if (modeKey === state._hintsKey) return;
     state._hintsKey = modeKey;
 
@@ -5271,6 +5432,13 @@
     var hints;
     if (fz === FZ.drawer) {
       hints = [["OK", "Select"], ["Right / Back", "Close Drawer"]];
+    } else if (sm === SM.collection) {
+      hints = fz === FZ.collection_sort ? [["OK", "Change Sort"], ["Down", "Videos"]] : ok ? [["OK", ok]] : [];
+      hints.push(["Back", "Library"]);
+    } else if (fz === FZ.detail_extras) {
+      hints = [["OK", ok], ["Left / Right", "Extras"], ["Up", "Details"], ["Back", "Return"]];
+    } else if (fz === FZ.series_extras) {
+      hints = [["OK", ok], ["Up", "Episodes"], ["Left", "Seasons"], ["Back", "Return"]];
     } else if (sec === SEC.settings) {
       if (fz === FZ.settings_tabs) hints = [["Up / Down", "Category"], ["Right / OK", "Settings"], ["Left / Back", "Sections"]];
       else if (fz === FZ.settings_options) hints = [["Up / Down", "Choose Option"], ["Left / OK", "Done"]];
@@ -5286,7 +5454,9 @@
     } else if (sm === SM.connection_wall) {
       hints = [["OK", "Open Title"], ["Up", "Other Connections"], ["Back", "Return"]];
     } else if (fz === FZ.content_grid) {
-      hints = [["OK", "Play / Episodes"], ["Hold OK", "Details"], ["Left", "Sections"], ["Back", "Tabs"]];
+      hints = [["OK", hero.ok_label || "Play / Episodes"], ["Hold OK", "Details"], ["Left", "Sections"], ["Back", "Tabs"]];
+      // A folder opens; it has no details of its own.
+      if (hero.has_details === false) hints.splice(1, 1);
     } else if (control === "sort") {
       hints = [["OK", "Change Sort"], ["Right", "Filter"], ["Down", "Tabs"]];
     } else if (control === "filter") {
@@ -5525,6 +5695,7 @@
     setHidden("view-detail", sm !== SM.detail);
     setHidden("view-series", sm !== SM.series_detail);
     setHidden("view-wall", sm !== SM.connection_wall);
+    setHidden("view-collection", sm !== SM.collection);
     setHidden("view-settings", !(browsing && sec === SEC.settings));
     setHidden("view-search", !(browsing && sec === SEC.search));
     setHidden("drawer-edge-pull", !browseVisible || c.f32("drawer_t") > 0.01);
@@ -5538,6 +5709,9 @@
     } else if (sm === SM.series_detail) {
       setText("crumb-glyph", "←");
       setText("section-label", "Episodes");
+    } else if (sm === SM.collection) {
+      setText("crumb-glyph", "←");
+      setText("section-label", (snaps.chrome && snaps.chrome.section_label) || "Library");
     } else {
       setText("crumb-glyph", "≡");
       setText("section-label", (snaps.chrome && snaps.chrome.section_label) || "Movies");
@@ -5633,6 +5807,7 @@
     if (snaps.detail) {
       syncZoneFocus("detail-actions", fz === FZ.detail_actions, snaps.detail.action_idx);
       syncZoneFocus("detail-connections", fz === FZ.detail_connections, snaps.detail.conn_idx);
+      syncClipFocus("detail-extras", fz === FZ.detail_extras, snaps.detail.extra_idx);
     }
     if (snaps.series) {
       var sSeasons = $("series-seasons");
@@ -5657,7 +5832,8 @@
         var chip = epRows[ei].querySelector(".ep-mark-chip");
         if (chip) chip.classList.toggle("focused", epZone && epFocusMode === "mark_episode" && ei === snaps.series.episode_idx);
       }
-      setTransform("series-episodes", "translate3d(0, " + (-c.f32("episode_scroll_y")).toFixed(1) + "px, 0)");
+      syncClipFocus("series-extras", fz === FZ.series_extras, snaps.series.extra_idx);
+      setTransform("series-list", "translate3d(0, " + (-c.f32("episode_scroll_y")).toFixed(1) + "px, 0)");
     }
 
     // Settings 3-column focus + scroll transform
@@ -5688,6 +5864,16 @@
       syncZoneFocus("wall-items", fz === FZ.wall_grid, snaps.wall.focus_idx || 0);
       setTransform("wall-items", "translate3d(0, " + (-c.f32("wall_scroll_y")).toFixed(1) + "px, 0)");
     }
+
+    // Folder card focus + scroll transform
+    if (snaps.collection && sm === SM.collection) {
+      $("collection-sort").classList.toggle("focused", fz === FZ.collection_sort);
+      syncClipFocus("collection-list", fz === FZ.collection_list, c.u32("clip_idx"));
+      setTransform("collection-list", "translate3d(0, " + (-c.f32("collection_scroll_y")).toFixed(1) + "px, 0)");
+    }
+
+    // Focus also moves without a new snapshot. This returns at once while the hints stay the same.
+    renderHints();
 
     // Source Picker scroll transform
     if (snaps.picker) {

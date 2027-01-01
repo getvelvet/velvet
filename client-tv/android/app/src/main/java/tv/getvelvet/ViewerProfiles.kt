@@ -59,6 +59,7 @@ internal class ViewerScope(
         )
         private val PERSONAL_PREFIXES = listOf(
             "feed/", "media/", "connections/", "series/", "works/", "history/", "pins/",
+            "library/collection/",
         )
 
         /** Preserve legacy names within the engine's 128-byte profile id buffer. */

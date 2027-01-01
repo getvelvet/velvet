@@ -6,6 +6,13 @@ const clock = @import("clock.zig");
 const json_parse = @import("json_parse.zig");
 const personal = @import("household.zig");
 const library_filter = @import("library_filter.zig");
+const clips = @import("clips.zig");
+
+/// Room for the longest feed key: `library:custom:<id>:az`.
+pub const FEED_KEY_BYTES: usize = 192;
+comptime {
+    std.debug.assert("library:".len + library_filter.Scope.WIRE_BYTES + ":az".len <= FEED_KEY_BYTES);
+}
 
 pub const MAX_CARD_ANIM: usize = 64;
 pub const MAX_EPISODE_ANIM: usize = 64;
@@ -65,6 +72,19 @@ pub const EPISODE_ROW_COMPACT: f32 = 124.0;
 pub const EPISODE_ROW_EXPANDED: f32 = 236.0;
 pub const EPISODE_ROW_GAP: f32 = 22.0;
 pub const SEASON_ROW_H: f32 = 84.0;
+/// Extras below the episodes: a caption, then one row each.
+pub const EXTRAS_HEAD_H: f32 = 64.0;
+pub const EXTRA_ROW_H: f32 = 104.0;
+pub const EXTRA_ROW_GAP: f32 = 14.0;
+/// Extras on the Detail sheet are one line of slots.
+pub const DETAIL_EXTRAS_VISIBLE: usize = 3;
+/// Rows of an open folder card. The gap is wider than the clip's room for a focused row's glow,
+/// so a row that scrolled off leaves nothing behind.
+pub const CLIP_ROW_H: f32 = 116.0;
+pub const CLIP_ROW_GAP: f32 = 30.0;
+pub const CLIP_LIST_H: f32 = 740.0;
+/// The shorter of the two renderers' episode lists.
+const SERIES_LIST_H: f32 = 800.0;
 pub const SOURCE_ROW_PITCH: f32 = 98.0; // 86px row + 12px gap
 
 /// Right-hand 16:9 cinema trailer stage on the Detail sheet (x, y, w, h in 1920x1080 virtual coords).
@@ -762,6 +782,7 @@ pub const SeriesState = struct {
     media_id_len: usize = 0,
 
     work_native: bool = false,
+    extras: []clips.Clip = &.{},
 
     pub fn mediaId(self: *const SeriesState) []const u8 {
         return self.media_id_buf[0..self.media_id_len];
@@ -798,6 +819,8 @@ pub const SeriesState = struct {
         self.work_native = false;
         self.fallback_tmdb_id = 0;
         self.media_id_len = 0;
+        clips.free(allocator, self.extras);
+        self.extras = &.{};
     }
 
     pub fn activeSeasonIndex(self: *const SeriesState) usize {
@@ -850,6 +873,47 @@ pub const SeriesState = struct {
                 ep.progress = null;
         }
         if (initial and ep.progress == null) ep.progress = card.progress;
+    }
+};
+
+/// An open `collection:*` folder card: its videos, in the order the viewer wants them.
+pub const CollectionState = struct {
+    /// The card it was opened from. It lends the screen its art, and its name until the answer is here.
+    card: ?types.MediaItem = null,
+    folder: clips.Folder = .{},
+    loaded: bool = false,
+    order: clips.Order = .name,
+    idx: usize = 0,
+    /// The newest request, and the only one whose answer counts.
+    gen: u31 = 0,
+    loading: bool = false,
+    loading_secs: f32 = 0.0,
+    load_failed: bool = false,
+    return_zone: types.FocusZone = .content_grid,
+    scroll_y: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.22),
+
+    pub fn title(self: *const CollectionState) []const u8 {
+        if (self.folder.title.len > 0) return self.folder.title;
+        return if (self.card) |*card| card.title else "";
+    }
+
+    pub fn sortable(self: *const CollectionState) bool {
+        return self.folder.clips.len > 1;
+    }
+
+    /// What stands in for the rows, or null when there are some.
+    pub fn status(self: *const CollectionState) ?[]const u8 {
+        if (self.folder.clips.len > 0) return null;
+        if (self.loading) return "Gathering videos…";
+        if (self.load_failed) return "Couldn’t load this folder. Press OK to try again.";
+        return if (self.folder.missing) "This folder isn’t in your library any more." else "Nothing in this folder.";
+    }
+
+    fn clear(self: *CollectionState, allocator: std.mem.Allocator) void {
+        if (self.card) |*card| card.deinit(allocator);
+        self.folder.deinit(allocator);
+        // Kept, so an answer to an earlier visit never lands in a later one.
+        self.* = .{ .gen = self.gen +% 1 };
     }
 };
 
@@ -1074,7 +1138,7 @@ pub const AppState = struct {
     feed_loading: bool = false,
     feed_loading_secs: f32 = 0.0,
     /// Key of the feed request in flight (a reply for it clears `feed_loading` even if the tab moved on).
-    pending_feed_key_buf: [96]u8 = undefined,
+    pending_feed_key_buf: [FEED_KEY_BYTES]u8 = undefined,
     pending_feed_key_len: usize = 0,
     /// The feed request in flight asks for a first page, not the next one.
     pending_feed_replaces: bool = false,
@@ -1106,6 +1170,14 @@ pub const AppState = struct {
     detail_conns_want: bool = false,
     /// Full-screen Connection Wall and the Detail ⇄ Wall back trail.
     wall: WallState = .{},
+    /// Extras of the title on Detail, one focusable line under its connections.
+    detail_extras: []clips.Clip = &.{},
+    /// Focused extra, on Detail and on Seasons & Episodes alike: only one of them is ever on screen.
+    extra_idx: usize = 0,
+    /// The newest `load_extras`. Its answer belongs to the screen that asked.
+    extras_gen: u31 = 0,
+    extras_for: types.ScreenMode = .detail,
+    collection: CollectionState = .{},
     wall_return_zone: types.FocusZone = .search_hops,
     trail: [TRAIL_MAX]TrailFrame = undefined,
     trail_len: usize = 0,
@@ -1394,6 +1466,8 @@ pub const AppState = struct {
     pub fn deinit(self: *AppState) void {
         self.clearLibraryContinueRail();
         self.library_filter.reset(self.allocator);
+        self.collection.clear(self.allocator);
+        self.dropDetailExtras();
         self.household.deinit(self.allocator);
         if (self.home) |*h| h.deinit(self.allocator);
         self.home = null;
@@ -2148,7 +2222,7 @@ pub const AppState = struct {
     /// True while a page request for the feed the viewer is looking at is still in flight.
     pub fn feedPendingForCurrent(self: *const AppState) bool {
         if (!self.feed_loading) return false;
-        var want_buf: [96]u8 = undefined;
+        var want_buf: [FEED_KEY_BYTES]u8 = undefined;
         const want = self.desiredFeedKey(&want_buf);
         return want.len > 0 and std.mem.eql(u8, want, self.pendingFeedKey());
     }
@@ -2217,7 +2291,7 @@ pub const AppState = struct {
             self.pending_feed_key_len = 0;
         }
 
-        var want_buf: [96]u8 = undefined;
+        var want_buf: [FEED_KEY_BYTES]u8 = undefined;
         const want = self.desiredFeedKey(&want_buf);
         if (want.len == 0 or !std.mem.eql(u8, page.feed, want)) return; // stale page for another tab/section
         self.feed_failed = false;
@@ -2388,13 +2462,13 @@ pub const AppState = struct {
     }
 
     pub fn setDiscoveryJson(self: *AppState, json_bytes: []const u8) !void {
-        var old_key_buf: [96]u8 = undefined;
+        var old_key_buf: [FEED_KEY_BYTES]u8 = undefined;
         const old_key = self.desiredFeedKey(&old_key_buf);
         const old_key_len = old_key.len;
-        var old_key_copy: [96]u8 = undefined;
+        var old_key_copy: [FEED_KEY_BYTES]u8 = undefined;
         @memcpy(old_key_copy[0..old_key_len], old_key);
         // Addon shelves arrive one addon at a time, so a list is remembered by its id, not its place.
-        var list_id_buf: [96]u8 = undefined;
+        var list_id_buf: [FEED_KEY_BYTES]u8 = undefined;
         const list_id = if (self.categoryAt(.lists, self.list_idx)) |cat| blk: {
             const n = @min(cat.id.len, list_id_buf.len);
             @memcpy(list_id_buf[0..n], cat.id[0..n]);
@@ -2406,11 +2480,11 @@ pub const AppState = struct {
         const on_profiles = self.household.available() and self.drawer_idx == prev_sections.len;
         const keep_sec = if (!on_profiles and prev_sections.len > 0) prev_sections[@min(self.drawer_idx, prev_sections.len - 1)] else self.section;
         const had_discovery = self.discovery != null;
+        const was_library_enabled = self.library_enabled;
+        const prev_lib_tab = self.activeLibraryTab().scope();
         if (self.discovery) |*old| old.deinit(self.allocator);
         self.discovery = cat;
         const lib = self.discovery.?.library;
-        const was_library_enabled = self.library_enabled;
-        const prev_lib_tab = self.activeLibraryTabKind();
         self.library_enabled = lib.enabled;
         self.library_only = lib.enabled and lib.library_only;
         self.library_has_movies = lib.has_movies;
@@ -2428,9 +2502,10 @@ pub const AppState = struct {
                 self.blurLibraryControls();
                 self.closeLibraryFilters();
             }
-            const tab_changed = self.activeLibraryTabKind() != prev_lib_tab;
+            const tab = self.libraryScope();
+            const tab_changed = !library_filter.Scope.eql(tab, prev_lib_tab);
             if (tab_changed) self.focused_item_idx = 0;
-            if (self.activeLibraryTabKind() != .continue_watching and (tab_changed or had_discovery)) {
+            if (tab != null and (tab_changed or had_discovery)) {
                 if (self.screen_mode == .browse) {
                     self.requestFeed(1, false);
                 } else {
@@ -2440,10 +2515,12 @@ pub const AppState = struct {
                 }
                 // What the viewer may see can have changed, and with it what there is to filter by.
                 self.requestLibraryFacets();
-            } else if (self.libraryScope() == null) {
+            } else if (tab == null) {
                 self.onLibraryFacetsFailed();
             }
         }
+        // An open folder may hold what this viewer may no longer see, or be gone. So may extras.
+        if (had_discovery and !self.playback.active) self.refreshClips();
         if (was_library_enabled != self.library_enabled and self.drawer.open) {
             self.drawer_idx = if (on_profiles) self.drawerSections().len else self.drawerIndexOf(keep_sec);
         }
@@ -2459,7 +2536,7 @@ pub const AppState = struct {
         // active feed if its key changed: now on Browse, or on the way back when Details / Seasons
         // covers it.
         if (self.section.isBrowsable() and (self.tab == .trending or self.tab == .popular or self.tab == .lists)) {
-            var new_key_buf: [96]u8 = undefined;
+            var new_key_buf: [FEED_KEY_BYTES]u8 = undefined;
             const new_key = self.desiredFeedKey(&new_key_buf);
             if (new_key.len > 0 and !std.mem.eql(u8, old_key_copy[0..old_key_len], new_key)) {
                 if (self.screen_mode == .browse) self.requestFeed(1, false) else self.browse_feed_stale = true;
@@ -2555,6 +2632,9 @@ pub const AppState = struct {
                 self.series.arrival = arrival;
                 self.series.arrival_cleared = arrival_cleared;
                 self.series.active_season = d.active_season;
+                self.series.extras = d.extras;
+                self.extras_gen +%= 1; // an answer still on its way is older than these
+                self.settleExtraFocus();
                 self.series.tmdb_id = tmdb;
                 if (is_native_work) self.series.work_id = d.item.work_id;
                 if (adopt_native or adopt_tmdb) {
@@ -3273,7 +3353,10 @@ pub const AppState = struct {
         if (self.household.guest() and payload.action != .profiles) return;
 
         const detail_matches = if (self.detail_item) |*d| mediaIdsMatch(d.id, payload.media_id) else false;
-        if (payload.ok and payload.action.changesWatchState()) self.reloadWatchFilteredLibrary();
+        if (payload.ok and payload.action.changesWatchState()) {
+            self.reloadWatchFilteredLibrary();
+            self.refreshClipsWith(payload.media_id);
+        }
 
         switch (payload.action) {
             .watch_changed => {},
@@ -3500,9 +3583,12 @@ pub const AppState = struct {
             .series_detail => switch (z) {
                 .series_episodes => true,
                 .series_seasons => self.series.seasons.len > 0,
+                .series_extras => self.series.extras.len > 0,
                 else => false,
             },
-            .detail => z == .detail_actions or (z == .detail_connections and self.detail_conn_count > 0),
+            .detail => z == .detail_actions or (z == .detail_connections and self.detail_conn_count > 0) or
+                (z == .detail_extras and self.detail_extras.len > 0),
+            .collection => z == .collection_list or (z == .collection_sort and self.collection.sortable()),
             .connection_wall => z == .wall_grid or (z == .wall_siblings and self.wallStripNavigable()),
             .browse => if (self.drawer.open)
                 z == .drawer
@@ -3535,6 +3621,7 @@ pub const AppState = struct {
             .series_detail => .series_episodes,
             .detail => .detail_actions,
             .connection_wall => .wall_grid,
+            .collection => .collection_list,
             .browse => if (self.drawer.open)
                 .drawer
             else if (self.libraryFiltersOpen())
@@ -4525,6 +4612,7 @@ pub const AppState = struct {
                     self.requestFeed(1, false);
                 }
                 self.reloadWatchFilteredLibrary();
+                self.refreshClips();
             }
         }
         self.syncCaptionSafeRect();
@@ -4629,6 +4717,7 @@ pub const AppState = struct {
             self.requestFeed(1, false);
         }
         self.reloadWatchFilteredLibrary();
+        self.refreshClips();
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
     }
@@ -4759,71 +4848,127 @@ pub const AppState = struct {
         self.snapGridScroll();
     }
 
-    pub const LibraryTabKind = enum {
-        continue_watching,
-        all,
-        movies,
-        tv,
-        anime,
+    pub const LibraryTabKind = enum { continue_watching, all, movies, tv, anime, custom, collections };
 
-        pub fn label(self: LibraryTabKind) []const u8 {
-            return switch (self) {
+    pub const LibraryTab = struct {
+        kind: LibraryTabKind,
+        custom: ?*const types.LibraryCustomTab = null,
+
+        pub fn label(self: LibraryTab) []const u8 {
+            return switch (self.kind) {
                 .continue_watching => "Continue Watching",
                 .all => "All",
                 .movies => "Movies",
                 .tv => "TV Shows",
                 .anime => "Anime",
+                .custom => self.custom.?.label,
+                .collections => "Collections",
+            };
+        }
+
+        /// What its feed and facets are called. Continue Watching is a Home rail and has neither.
+        pub fn scope(self: LibraryTab) ?library_filter.Scope {
+            return switch (self.kind) {
+                .continue_watching => null,
+                .all => .all,
+                .movies => .movies,
+                .tv => .tv,
+                .anime => .anime,
+                .custom => .customTab(self.custom.?.id),
+                .collections => .collections,
             };
         }
     };
 
-    pub fn libraryTabs(self: *const AppState, buf: *[5]LibraryTabKind) []const LibraryTabKind {
+    /// The Library's tabs in order: the standard ones, each library with a tab of its own, Collections.
+    const LibraryTabs = struct {
+        s: *const AppState,
+        fixed: std.EnumSet(LibraryTabKind),
+        next_kind: usize = 0,
+        next_custom: usize = 0,
+
+        fn next(self: *LibraryTabs) ?LibraryTab {
+            while (self.next_kind < std.enums.values(LibraryTabKind).len) {
+                const kind: LibraryTabKind = @fromBackingInt(@intCast(self.next_kind));
+                if (kind == .custom) {
+                    const tabs = self.s.libraryCustomTabs();
+                    if (self.next_custom < tabs.len) {
+                        self.next_custom += 1;
+                        return .{ .kind = .custom, .custom = &tabs[self.next_custom - 1] };
+                    }
+                }
+                self.next_kind += 1;
+                if (kind != .custom and self.fixed.contains(kind)) return .{ .kind = kind };
+            }
+            return null;
+        }
+    };
+
+    fn libraryCustomTabs(self: *const AppState) []const types.LibraryCustomTab {
+        if (!self.library_enabled) return &.{};
+        return if (self.discovery) |*d| d.library.custom_tabs else &.{};
+    }
+
+    fn libraryHasCollections(self: *const AppState) bool {
+        return self.library_enabled and if (self.discovery) |*d| d.library.has_collections else false;
+    }
+
+    fn libraryTabs(self: *const AppState) LibraryTabs {
+        var fixed = std.EnumSet(LibraryTabKind).empty;
+        const any = self.library_has_movies or self.library_has_tv or self.library_has_anime;
+        const collections = self.libraryHasCollections();
+        const apart = collections or self.libraryCustomTabs().len > 0;
+        if (self.library_only) fixed.insert(.continue_watching);
+        // What has a tab of its own is in none of these, so they can all be empty.
+        if (any or !apart) {
+            fixed.insert(.all);
+            if (!any or self.library_has_movies) fixed.insert(.movies);
+            if (!any or self.library_has_tv) fixed.insert(.tv);
+            if (!any or self.library_has_anime) fixed.insert(.anime);
+        }
+        if (collections) fixed.insert(.collections);
+        return .{ .s = self, .fixed = fixed };
+    }
+
+    fn libraryTabCount(self: *const AppState) usize {
+        var it = self.libraryTabs();
         var n: usize = 0;
-        if (self.library_only) {
-            buf[n] = .continue_watching;
-            n += 1;
-        }
-        buf[n] = .all;
-        n += 1;
-        const any_section = self.library_has_movies or self.library_has_tv or self.library_has_anime;
-        if (!any_section or self.library_has_movies) {
-            buf[n] = .movies;
-            n += 1;
-        }
-        if (!any_section or self.library_has_tv) {
-            buf[n] = .tv;
-            n += 1;
-        }
-        if (!any_section or self.library_has_anime) {
-            buf[n] = .anime;
-            n += 1;
-        }
-        return buf[0..n];
+        while (it.next()) |_| n += 1;
+        return n;
+    }
+
+    /// The tab at `idx`, or the last one when there are fewer. There is always at least one.
+    fn libraryTabAt(self: *const AppState, idx: usize) LibraryTab {
+        var it = self.libraryTabs();
+        var tab = it.next().?;
+        for (0..idx) |_| tab = it.next() orelse break;
+        return tab;
+    }
+
+    pub fn activeLibraryTab(self: *const AppState) LibraryTab {
+        return self.libraryTabAt(self.library_tab_idx);
     }
 
     pub fn activeLibraryTabKind(self: *const AppState) LibraryTabKind {
-        var buf: [5]LibraryTabKind = undefined;
-        const tabs = self.libraryTabs(&buf);
-        return tabs[@min(self.library_tab_idx, tabs.len - 1)];
+        return self.activeLibraryTab().kind;
     }
 
+    /// Continue Watching while there is something in it, else the first wall.
     fn defaultLibraryTabIndex(self: *const AppState) usize {
-        var buf: [5]LibraryTabKind = undefined;
-        const tabs = self.libraryTabs(&buf);
-        if (self.library_only and self.library_continue_rail.items.len > 0) {
-            return 0;
-        }
-        for (tabs, 0..) |t, i| {
-            if (t == .all) return i;
+        if (self.library_only and self.library_continue_rail.items.len > 0) return 0;
+        var it = self.libraryTabs();
+        var i: usize = 0;
+        while (it.next()) |tab| : (i += 1) {
+            if (tab.kind != .continue_watching) return i;
         }
         return 0;
     }
 
-    fn reanchorLibraryTab(self: *AppState, want: LibraryTabKind) void {
-        var buf: [5]LibraryTabKind = undefined;
-        const tabs = self.libraryTabs(&buf);
-        for (tabs, 0..) |t, i| {
-            if (t == want) {
+    fn reanchorLibraryTab(self: *AppState, want: ?library_filter.Scope) void {
+        var it = self.libraryTabs();
+        var i: usize = 0;
+        while (it.next()) |tab| : (i += 1) {
+            if (library_filter.Scope.eql(tab.scope(), want)) {
                 self.library_tab_idx = i;
                 return;
             }
@@ -4846,6 +4991,7 @@ pub const AppState = struct {
     /// Watching resumes, movies play, and unmatched `local:` / `adapter:` files play directly
     /// even when the scanner typed them as a series (they have no episode list to open).
     pub fn selectPlaysDirectly(item: *const types.MediaItem, from_cw: bool) bool {
+        if (clips.isCollection(item.id)) return false;
         const direct_file_card = (std.mem.startsWith(u8, item.id, "local:") or
             std.mem.startsWith(u8, item.id, "adapter:")) and
             (item.work_id orelse 0) <= 0 and
@@ -4855,6 +5001,7 @@ pub const AppState = struct {
 
     /// The OK hint for a focused browse card; always names what `.select` does.
     pub fn browseOkLabel(item: *const types.MediaItem, from_cw: bool) []const u8 {
+        if (clips.isCollection(item.id)) return "Open";
         if (from_cw) return if (item.up_next != null) "Play" else "Resume";
         return if (selectPlaysDirectly(item, false)) "Play" else "Episodes";
     }
@@ -4899,14 +5046,7 @@ pub const AppState = struct {
 
     /// What `library:*` feeds and facets call the open tab. Null outside Library and on Continue Watching.
     pub fn libraryScope(self: *const AppState) ?library_filter.Scope {
-        if (self.section != .library) return null;
-        return switch (self.activeLibraryTabKind()) {
-            .continue_watching => null,
-            .all => .all,
-            .movies => .movies,
-            .tv => .tv,
-            .anime => .anime,
-        };
+        return if (self.section == .library) self.activeLibraryTab().scope() else null;
     }
 
     /// Continue Watching has no feed and nothing to filter by, so there this only ends the wait for facets.
@@ -4919,11 +5059,17 @@ pub const AppState = struct {
         const scope = self.libraryScope() orelse return self.onLibraryFacetsFailed();
         const f = &self.library_filter;
         // Another tab's lists say nothing about this one.
-        if (f.facets.scope != scope) f.dropFacets(self.allocator);
+        if (!library_filter.Scope.eql(f.facets.scope, scope)) f.dropFacets(self.allocator);
         f.pending = scope;
         f.pending_secs = 0;
-        var buf: [64]u8 = undefined;
-        self.pushCommand(std.fmt.bufPrint(&buf, "{{\"cmd\":\"fetch_library_facets\",\"section\":\"{s}\"}}", .{@tagName(scope)}) catch return);
+        // A tab's id is the Brain's, and may need escaping.
+        var buf: [64 + 6 * library_filter.Scope.WIRE_BYTES]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var name: [library_filter.Scope.WIRE_BYTES]u8 = undefined;
+        w.writeAll("{\"cmd\":\"fetch_library_facets\",\"section\":") catch return;
+        std.json.Stringify.encodeJsonString(scope.wireName(&name), .{}, &w) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(w.buffered());
     }
 
     /// `GET /api/v1/library/facets`. An answer for a tab the viewer has left is dropped.
@@ -4932,7 +5078,7 @@ pub const AppState = struct {
             self.onLibraryFacetsFailed();
             return err;
         };
-        if (facets.scope != self.libraryScope()) return facets.deinit(self.allocator);
+        if (!library_filter.Scope.eql(facets.scope, self.libraryScope())) return facets.deinit(self.allocator);
         if (self.library_filter.install(self.allocator, facets)) self.reloadFilteredLibrary();
     }
 
@@ -5010,7 +5156,7 @@ pub const AppState = struct {
         const f = &self.library_filter;
         self.stopTrailerIfActive();
         // The lists never came: ask again rather than offer only the watch state.
-        if (f.facets.scope != scope and f.pending == null) self.requestLibraryFacets();
+        if (!library_filter.Scope.eql(f.facets.scope, scope) and f.pending == null) self.requestLibraryFacets();
         f.openMenu();
         self.focusLibraryFilterPill();
         self.focus_zone = .library_filter;
@@ -5057,6 +5203,8 @@ pub const AppState = struct {
             .movies => "No movies in your library",
             .tv => "No shows in your library",
             .anime => "No anime in your library",
+            .custom => "Nothing in this library",
+            .collections => "No collections in your library",
         };
     }
 
@@ -5069,7 +5217,10 @@ pub const AppState = struct {
         else
             "Press OK to clear filters.";
         return switch (self.activeLibraryTabKind()) {
-            .continue_watching => "Start something from All, Movies or TV Shows.",
+            .continue_watching => if (self.libraryTabAt(1).kind == .all)
+                "Start something from All, Movies or TV Shows."
+            else
+                "Start something from another Library tab.",
             else => "Scan a local folder or sync a media server from Velvet setup to see titles here.",
         };
     }
@@ -5088,10 +5239,7 @@ pub const AppState = struct {
             const base: usize = if (self.wrestling_enabled) 5 else 4;
             return base + @as(usize, @intFromBool(self.household.canMonitor()));
         }
-        if (self.section == .library) {
-            var buf: [5]LibraryTabKind = undefined;
-            return self.libraryTabs(&buf).len;
-        }
+        if (self.section == .library) return self.libraryTabCount();
         return types.FilterTab.count - 1;
     }
 
@@ -5120,9 +5268,7 @@ pub const AppState = struct {
             };
         }
         if (self.section == .library) {
-            var buf: [5]LibraryTabKind = undefined;
-            const tabs = self.libraryTabs(&buf);
-            return if (idx < tabs.len) tabs[idx].label() else "";
+            return if (idx < self.libraryTabCount()) self.libraryTabAt(idx).label() else "";
         }
         if (idx >= self.topTabCount()) return "";
         return self.tabLabel(self.tabAt(idx));
@@ -5294,7 +5440,9 @@ pub const AppState = struct {
             return buf[0..n];
         }
         if (self.section == .library) {
-            const scope = @tagName(self.libraryScope() orelse return "");
+            const tab = self.libraryScope() orelse return "";
+            var name: [library_filter.Scope.WIRE_BYTES]u8 = undefined;
+            const scope = tab.wireName(&name);
             return if (self.library_sort == .az)
                 (std.fmt.bufPrint(buf, "library:{s}:az", .{scope}) catch "")
             else
@@ -5441,7 +5589,7 @@ pub const AppState = struct {
             if (self.activeLibraryTabKind() == .continue_watching) {
                 return &self.library_continue_rail;
             }
-            var key_buf: [96]u8 = undefined;
+            var key_buf: [FEED_KEY_BYTES]u8 = undefined;
             const want = self.desiredFeedKey(&key_buf);
             if (self.feed) |*f| {
                 if (want.len > 0 and std.mem.eql(u8, f.id, want)) return f;
@@ -5451,7 +5599,7 @@ pub const AppState = struct {
 
         if (self.tab == .newly_ready and self.section != .saved) return self.readyRail();
         if (self.section == .saved or self.tab != .continue_watching) {
-            var key_buf: [96]u8 = undefined;
+            var key_buf: [FEED_KEY_BYTES]u8 = undefined;
             const want = self.desiredFeedKey(&key_buf);
             if (self.feed) |*f| {
                 if (want.len > 0 and std.mem.eql(u8, f.id, want)) return f;
@@ -5571,6 +5719,7 @@ pub const AppState = struct {
             .series_detail => if (self.series.item) |*s| return s,
             // The wall stands on the Monolith canvas: no art backdrop.
             .connection_wall => return null,
+            .collection => if (self.collection.card) |*card| return card,
             .browse => {},
         }
         if (self.section == .settings) return null;
@@ -5683,6 +5832,9 @@ pub const AppState = struct {
         search_filter: types.SearchFilter,
         detail_action_idx: usize,
         detail_conn_idx: usize,
+        extra_idx: usize,
+        clip_idx: usize,
+        clip_order: clips.Order,
         wall_focus_idx: usize,
         wall_strip_focus: usize,
         search_hop_idx: usize,
@@ -5733,6 +5885,9 @@ pub const AppState = struct {
             .search_filter = self.search_filter,
             .detail_action_idx = self.detail_action_idx,
             .detail_conn_idx = self.detail_conn_idx,
+            .extra_idx = self.extra_idx,
+            .clip_idx = self.collection.idx,
+            .clip_order = self.collection.order,
             .wall_focus_idx = self.wall.focus_idx,
             .wall_strip_focus = self.wall.strip_focus,
             .search_hop_idx = self.search_hop_idx,
@@ -5923,6 +6078,9 @@ pub const AppState = struct {
             .post_episode_actions => self.handlePostEpisodeDpad(action),
             .household => self.handleHouseholdDpad(action),
             .library_filter => self.handleLibraryFilterDpad(action),
+            .detail_extras => self.handleDetailExtrasDpad(action),
+            .series_extras => self.handleSeriesExtrasDpad(action),
+            .collection_sort, .collection_list => self.handleCollectionDpad(action),
         }
     }
 
@@ -5955,7 +6113,9 @@ pub const AppState = struct {
         self.clearTrail();
         self.resetWallData();
         self.detail_conn_count = 0;
+        self.dropDetailExtras();
         self.series.clear(self.allocator);
+        self.collection.clear(self.allocator);
         self.screen_mode = .browse;
         self.drawer.set(false, self.reduced_motion);
         self.resetLibraryFilters();
@@ -6359,7 +6519,7 @@ pub const AppState = struct {
             if (t == .history) {
                 self.requestFeed(1, false);
             } else {
-                var key_buf: [96]u8 = undefined;
+                var key_buf: [FEED_KEY_BYTES]u8 = undefined;
                 const want = self.desiredFeedKey(&key_buf);
                 const cached = if (self.feed) |*f| std.mem.eql(u8, f.id, want) else false;
                 if (!cached) self.requestFeed(1, false);
@@ -6600,7 +6760,7 @@ pub const AppState = struct {
     fn retryFeedIfMissing(self: *AppState) void {
         if (!self.section.isBrowsable()) return;
         if (self.feedPendingForCurrent()) return;
-        var key_buf: [96]u8 = undefined;
+        var key_buf: [FEED_KEY_BYTES]u8 = undefined;
         const want = self.desiredFeedKey(&key_buf);
         if (want.len == 0) return;
         const cached = if (self.feed) |*f| std.mem.eql(u8, f.id, want) else false;
@@ -6608,7 +6768,7 @@ pub const AppState = struct {
     }
 
     fn requestFeed(self: *AppState, page: u32, append: bool) void {
-        var key_buf: [96]u8 = undefined;
+        var key_buf: [FEED_KEY_BYTES]u8 = undefined;
         const key = self.desiredFeedKey(&key_buf);
         if (key.len == 0) return;
         // Room for three filter values even when every byte has to be escaped as \u00XX.
@@ -7626,6 +7786,8 @@ pub const AppState = struct {
         return_mode: types.ScreenMode,
         trailer_muted: bool,
     ) void {
+        // A folder has no details of its own: whatever opens them opens the folder.
+        if (clips.isCollection(item.id)) return self.openCollection(item);
         self.stopTrailerIfActive();
         var copy = item.clone(self.allocator) catch return;
         self.resolveOpenedArrival(&copy, return_mode);
@@ -7671,6 +7833,7 @@ pub const AppState = struct {
         self.detail_item = null;
         self.resetDetailHistory();
         self.detail_conn_count = 0;
+        self.dropDetailExtras();
         self.clearTrail();
         if (self.detail_return_mode == .series_detail and self.series.item != null) {
             self.screen_mode = .series_detail;
@@ -7702,6 +7865,7 @@ pub const AppState = struct {
         self.detail_conn_idx = 0;
         self.detail_conn_return_action = 0;
         self.detail_conns_want = true;
+        self.dropDetailExtras();
     }
 
     /// Next-frame half of `beginDetailConnections`: the trailer cue always leaves first.
@@ -7710,6 +7874,7 @@ pub const AppState = struct {
         self.detail_conns_want = false;
         if (self.screen_mode != .detail) return;
         if (self.detail_item) |*d| self.emitLoadConnections(d.id);
+        self.requestExtras();
     }
 
     fn emitLoadConnections(self: *AppState, media_id: []const u8) void {
@@ -7765,7 +7930,7 @@ pub const AppState = struct {
     }
 
     fn enterDetailConnections(self: *AppState, action_idx: usize) void {
-        if (self.detail_conn_count == 0) return;
+        if (self.detail_conn_count == 0) return self.enterDetailExtras(action_idx);
         self.detail_conn_return_action = action_idx;
         self.detail_conn_idx = 0;
         self.focus_zone = .detail_connections;
@@ -7794,6 +7959,7 @@ pub const AppState = struct {
                 self.detail_conn_idx = idx + 1;
             },
             .up => self.returnToDetailActions(),
+            .down => self.enterDetailExtras(self.detail_conn_return_action),
             .select => self.openDetailConnection(idx),
             .play_pause => self.runDetailAction(.play),
             .trailer => self.runDetailAction(.trailer_audio),
@@ -7819,6 +7985,7 @@ pub const AppState = struct {
         } });
         self.detail_item = null;
         self.resetDetailHistory();
+        self.dropDetailExtras();
         const conn = self.detail_conns[idx];
         self.enterWall(conn, item.id, item.title, self.detail_conns[0..self.detail_conn_count]);
     }
@@ -8181,6 +8348,8 @@ pub const AppState = struct {
         self.trailer_muted = f.trailer_muted;
         self.screen_mode = .detail;
         self.focus_zone = if (f.conn_count > 0) .detail_connections else .detail_actions;
+        self.dropDetailExtras();
+        self.requestExtras();
         if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, self.trailer_muted, true);
         self.syncFocusTargets(false);
     }
@@ -8191,6 +8360,7 @@ pub const AppState = struct {
         self.detail_item = null;
         self.resetDetailHistory();
         self.detail_conn_count = 0;
+        self.dropDetailExtras();
         const warm = if (self.wall.data) |*d| d.conn.sameAs(&f.conn) and !self.wall.swapping else false;
         if (!warm) {
             self.resetWallData();
@@ -8319,9 +8489,9 @@ pub const AppState = struct {
     pub fn setLightsOut(self: *AppState, v: types.LightsOut, emit: bool) void {
         const changed = !v.eql(self.lights_out);
         const was_off = self.lights_out.isOff();
-        var old_key_buf: [96]u8 = undefined;
+        var old_key_buf: [FEED_KEY_BYTES]u8 = undefined;
         const old_key = self.desiredFeedKey(&old_key_buf);
-        var old_key_copy: [96]u8 = undefined;
+        var old_key_copy: [FEED_KEY_BYTES]u8 = undefined;
         @memcpy(old_key_copy[0..old_key.len], old_key);
         const old_key_len = old_key.len;
 
@@ -8346,7 +8516,7 @@ pub const AppState = struct {
         self.remapEndsBeforeStrip(.popular, &self.popular_strip_idx, v.isOff());
         self.refreshTonightBudget(true);
         if (self.screen_mode == .browse and self.section.isBrowsable() and self.tabHasCategoryStrip(self.tab)) {
-            var new_key_buf: [96]u8 = undefined;
+            var new_key_buf: [FEED_KEY_BYTES]u8 = undefined;
             const new_key = self.desiredFeedKey(&new_key_buf);
             if (!std.mem.eql(u8, new_key, old_key_copy[0..old_key_len])) self.onCategoryChanged();
         }
@@ -9043,6 +9213,7 @@ pub const AppState = struct {
 
     // ---------------------------------------------------------------- Seasons & Episodes
     pub fn openSeries(self: *AppState, item: *const types.MediaItem, return_mode: types.ScreenMode) void {
+        if (clips.isCollection(item.id)) return self.openCollection(item);
         self.stopTrailerIfActive();
         var copy = item.clone(self.allocator) catch return;
         self.resolveOpenedArrival(&copy, return_mode);
@@ -9062,6 +9233,7 @@ pub const AppState = struct {
         self.series.setMediaId(item.id);
         self.series.loading = true;
         self.series.loading_secs = 0.0;
+        self.extras_gen +%= 1;
         self.series_return_mode = return_mode;
         if (return_mode == .browse and self.screen_mode == .browse and self.isValidScreenZone(self.focus_zone)) {
             self.series_return_zone = self.focus_zone;
@@ -9152,6 +9324,288 @@ pub const AppState = struct {
         if (!self.browse_feed_stale) return;
         self.browse_feed_stale = false;
         if (self.section.isBrowsable()) self.requestFeed(1, false);
+    }
+
+    // ---------------------------------------------------------------- Folder cards
+    /// OK on a `collection:*` card: the videos behind it, in a list of their own.
+    pub fn openCollection(self: *AppState, item: *const types.MediaItem) void {
+        self.stopTrailerIfActive();
+        const copy = item.clone(self.allocator) catch return;
+        const c = &self.collection;
+        c.clear(self.allocator);
+        c.card = copy;
+        if (self.screen_mode == .browse and self.isValidScreenZone(self.focus_zone)) c.return_zone = self.focus_zone;
+        self.screen_mode = .collection;
+        self.focus_zone = .collection_list;
+        self.requestCollection();
+        self.syncFocusTargets(false);
+    }
+
+    /// Back on the wall, on the card and the scroll it was opened from.
+    fn closeCollection(self: *AppState) void {
+        const zone = self.collection.return_zone;
+        self.collection.clear(self.allocator);
+        self.screen_mode = .browse;
+        self.focus_zone = zone;
+        self.clampSelection();
+        self.ensureValidBrowseFocus();
+        self.reloadStaleBrowseFeed();
+        self.syncFocusTargets(false);
+    }
+
+    /// Asks for the open folder, for the first time or again. What is listed stays until the answer.
+    fn requestCollection(self: *AppState) void {
+        const c = &self.collection;
+        const card = if (c.card) |*card| card else return;
+        c.gen +%= 1;
+        c.loading = true;
+        c.loading_secs = 0.0;
+        c.load_failed = false;
+        self.pushClipRequest("load_collection", "id", card.id, c.gen, null, null);
+    }
+
+    fn pushClipRequest(self: *AppState, cmd: []const u8, key: []const u8, id: []const u8, gen: u31, show_id: ?[]const u8, work_id: ?i64) void {
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        const w = &out.writer;
+        w.print("{{\"cmd\":\"{s}\",\"{s}\":", .{ cmd, key }) catch return;
+        std.json.Stringify.encodeJsonString(id, .{}, w) catch return;
+        if (show_id) |show| {
+            w.writeAll(",\"show_id\":") catch return;
+            std.json.Stringify.encodeJsonString(show, .{}, w) catch return;
+        }
+        if (work_id) |work| w.print(",\"work_id\":{d}", .{work}) catch return;
+        w.print(",\"gen\":{d}}}", .{gen}) catch return;
+        self.pushCommand(out.written());
+    }
+
+    /// `GET /api/v1/library/collection/{id}`. `gen` is the one its `load_collection` carried: an
+    /// answer for a folder left, asked for again, or opened by another viewer is dropped.
+    pub fn answerCollection(self: *AppState, json_bytes: []const u8, gen: u32) !void {
+        const c = &self.collection;
+        if (gen != c.gen or c.card == null) return;
+        const folder = clips.parseFolder(self.allocator, json_bytes) catch |err| {
+            self.failCollection(gen);
+            return err;
+        };
+        const first = !c.loaded;
+        var old = c.folder;
+        defer old.deinit(self.allocator);
+        c.folder = folder;
+        c.order.apply(c.folder.clips);
+        c.loaded = true;
+        c.loading = false;
+        const kept = if (c.idx < old.clips.len) clips.indexOf(c.folder.clips, old.clips[c.idx].id) else null;
+        c.idx = kept orelse @min(c.idx, c.folder.clips.len -| 1);
+        // Its card on the wall leads nowhere now.
+        if (folder.missing) self.browse_feed_stale = true;
+        if (self.focus_zone == .collection_sort and !c.sortable()) self.focus_zone = .collection_list;
+        self.syncCollectionScroll(first);
+    }
+
+    pub fn failCollection(self: *AppState, gen: u32) void {
+        const c = &self.collection;
+        if (gen != c.gen or !c.loading) return;
+        c.loading = false;
+        c.load_failed = true;
+    }
+
+    fn syncCollectionScroll(self: *AppState, snap: bool) void {
+        const c = &self.collection;
+        // Whole rows only, and no further than the last one.
+        const visible: usize = @intFromFloat((CLIP_LIST_H + CLIP_ROW_GAP) / (CLIP_ROW_H + CLIP_ROW_GAP));
+        const first = @min(c.idx -| 2, c.folder.clips.len -| visible);
+        c.scroll_y.setTarget(@as(f32, @floatFromInt(first)) * (CLIP_ROW_H + CLIP_ROW_GAP), snap or self.reduced_motion);
+    }
+
+    fn toggleCollectionOrder(self: *AppState) void {
+        const c = &self.collection;
+        if (!c.sortable()) return;
+        c.order = if (c.order == .name) .added else .name;
+        c.order.apply(c.folder.clips);
+        c.idx = 0;
+        self.syncCollectionScroll(true);
+    }
+
+    fn handleCollectionDpad(self: *AppState, action: types.DpadAction) void {
+        const c = &self.collection;
+        const n = c.folder.clips.len;
+        if (action == .back) return self.closeCollection();
+        if (self.focus_zone == .collection_sort) {
+            switch (action) {
+                .down => self.focus_zone = .collection_list,
+                .select => self.toggleCollectionOrder(),
+                else => {},
+            }
+            return;
+        }
+        switch (action) {
+            .up => if (c.idx > 0) {
+                c.idx -= 1;
+                self.syncCollectionScroll(false);
+            } else if (c.sortable()) {
+                self.focus_zone = .collection_sort;
+            },
+            .down => if (c.idx + 1 < n) {
+                c.idx += 1;
+                self.syncCollectionScroll(false);
+            },
+            .select, .play_pause => if (c.idx < n)
+                self.playClip(&c.folder.clips[c.idx])
+            else if (c.load_failed)
+                self.requestCollection(),
+            else => {},
+        }
+    }
+
+    // ---------------------------------------------------------------- Extras
+    /// A clip plays under its own id, like a film, and asks about its bookmark the same way.
+    fn playClip(self: *AppState, clip: *const clips.Clip) void {
+        self.stopTrailerIfActive();
+        const movie = clip.asMovie();
+        self.requestPlayMedia(&movie);
+    }
+
+    fn dropDetailExtras(self: *AppState) void {
+        clips.free(self.allocator, self.detail_extras);
+        self.detail_extras = &.{};
+        self.extra_idx = 0;
+        self.extras_gen +%= 1; // nobody waits for the answer any more
+    }
+
+    /// The extras of the title on screen. Seasons & Episodes gets its first ones with the show.
+    /// Only the Brain's own folders hold extras, so without a Library there is nothing to ask for.
+    fn requestExtras(self: *AppState) void {
+        const on_series = self.screen_mode == .series_detail;
+        const shown = (if (on_series) self.series.item else self.detail_item) orelse return;
+        self.extras_gen +%= 1;
+        self.extras_for = self.screen_mode;
+        if (!self.library_enabled) return self.installExtras(&.{});
+        const id = if (on_series) self.series.mediaId() else shown.id;
+        const native = isNativeWorkId(id);
+        var digits: [20]u8 = undefined;
+        const show: ?[]const u8 = if (!on_series or native)
+            null
+        else if (parseLocalShowId(id)) |local|
+            local
+        else if (self.series.tmdb_id != 0)
+            (std.fmt.bufPrint(&digits, "{d}", .{self.series.tmdb_id}) catch unreachable)
+        else
+            parseImdbId(id);
+        const work = if (on_series) self.series.work_id else shown.work_id;
+        self.pushClipRequest("load_extras", "media_id", id, self.extras_gen, show, if (native and (work orelse 0) > 0) work else null);
+    }
+
+    /// The `extras` of a detail body, for the `load_extras` that carried `gen`.
+    pub fn answerExtras(self: *AppState, json_bytes: []const u8, gen: u32) !void {
+        if (gen != self.extras_gen) return;
+        self.installExtras(try clips.parseExtras(self.allocator, json_bytes));
+    }
+
+    fn installExtras(self: *AppState, next: []clips.Clip) void {
+        const slot = if (self.extras_for == .series_detail) &self.series.extras else &self.detail_extras;
+        const old = slot.*;
+        defer clips.free(self.allocator, old);
+        slot.* = next;
+        if (self.extra_idx < old.len) {
+            if (clips.indexOf(next, old[self.extra_idx].id)) |i| self.extra_idx = i;
+        }
+        self.settleExtraFocus();
+    }
+
+    /// Keeps focus on an extra that is there, or hands it back to the controls above.
+    fn settleExtraFocus(self: *AppState) void {
+        switch (self.focus_zone) {
+            .detail_extras => {
+                self.extra_idx = @min(self.extra_idx, self.detail_extras.len -| 1);
+                if (self.detail_extras.len == 0) self.returnToDetailActions();
+            },
+            .series_extras => {
+                self.extra_idx = @min(self.extra_idx, self.series.extras.len -| 1);
+                if (self.series.extras.len == 0) self.focus_zone = .series_episodes;
+                self.syncSeriesTargets(false);
+            },
+            else => {},
+        }
+    }
+
+    fn enterDetailExtras(self: *AppState, action_idx: usize) void {
+        if (self.detail_extras.len == 0) return;
+        self.detail_conn_return_action = action_idx;
+        self.extra_idx = 0;
+        self.focus_zone = .detail_extras;
+    }
+
+    fn handleDetailExtrasDpad(self: *AppState, action: types.DpadAction) void {
+        const n = self.detail_extras.len;
+        const idx = @min(self.extra_idx, n - 1);
+        switch (action) {
+            .left => if (idx > 0) {
+                self.extra_idx = idx - 1;
+            } else self.returnToDetailActions(),
+            .right => if (idx + 1 < n) {
+                self.extra_idx = idx + 1;
+            },
+            .up => if (self.detail_conn_count > 0) {
+                self.focus_zone = .detail_connections;
+            } else self.returnToDetailActions(),
+            .select, .play_pause => self.playClip(&self.detail_extras[idx]),
+            .trailer => self.runDetailAction(.trailer_audio),
+            .back => if (!self.trailBack()) self.closeDetail(),
+            else => {},
+        }
+    }
+
+    fn handleSeriesExtrasDpad(self: *AppState, action: types.DpadAction) void {
+        const n = self.series.extras.len;
+        const idx = @min(self.extra_idx, n - 1);
+        switch (action) {
+            .up => {
+                if (idx > 0) {
+                    self.extra_idx = idx - 1;
+                } else {
+                    self.focus_zone = .series_episodes;
+                    self.series_ep_focus = .row;
+                    self.episode_idx = self.series.episodes.len -| 1;
+                }
+                self.syncSeriesTargets(false);
+            },
+            .down => if (idx + 1 < n) {
+                self.extra_idx = idx + 1;
+                self.syncSeriesTargets(false);
+            },
+            .left => if (self.series.seasons.len > 0) {
+                self.focus_zone = .series_seasons;
+                self.season_idx = self.series.activeSeasonIndex();
+                self.syncSeriesTargets(false);
+            },
+            .select, .play_pause => self.playClip(&self.series.extras[idx]),
+            .back => self.closeSeries(),
+            .trailer => if (self.series.item) |item| self.openDetailForTrailer(&item, .series_detail),
+            else => {},
+        }
+    }
+
+    /// Reads the clips on screen again: playback may have moved their progress, or ended.
+    fn refreshClips(self: *AppState) void {
+        switch (self.screen_mode) {
+            .collection => self.requestCollection(),
+            .detail => if (self.detail_extras.len > 0) self.requestExtras(),
+            .series_detail => if (self.series.extras.len > 0) self.requestExtras(),
+            else => {},
+        }
+    }
+
+    /// Another screen watched `media_id`. What plays here now is read again once it ends.
+    fn refreshClipsWith(self: *AppState, media_id: []const u8) void {
+        if (self.playback.active) return;
+        const listed = switch (self.screen_mode) {
+            .collection => if (self.collection.loaded) self.collection.folder.clips else return self.requestCollection(),
+            .detail => self.detail_extras,
+            .series_detail => self.series.extras,
+            else => return,
+        };
+        if (clips.indexOf(listed, media_id) != null) self.refreshClips();
     }
 
     fn seriesMatches(self: *const AppState, media_id: []const u8, tmdb: u64, imdb: ?[]const u8, request_id: ?[]const u8) bool {
@@ -9291,6 +9745,10 @@ pub const AppState = struct {
                 if (self.episode_idx + 1 < n) {
                     self.episode_idx += 1;
                     self.syncSeriesTargets(false);
+                } else if (self.series.extras.len > 0) {
+                    self.extra_idx = 0;
+                    self.focus_zone = .series_extras;
+                    self.syncSeriesTargets(false);
                 }
             },
             .left => {
@@ -9405,6 +9863,13 @@ pub const AppState = struct {
         return self.episode_expand[slot].value;
     }
 
+    /// Where the extras start in the list: below every episode, or below the line that stands in for them.
+    pub fn seriesExtrasTop(self: *const AppState) f32 {
+        const n = self.series.episodes.len;
+        if (n == 0) return EXTRAS_HEAD_H;
+        return @as(f32, @floatFromInt(n)) * (EPISODE_ROW_COMPACT + EPISODE_ROW_GAP);
+    }
+
     fn syncSeriesTargets(self: *AppState, snap: bool) void {
         const s = snap or self.reduced_motion;
         const focus_slot = self.episode_idx % MAX_EPISODE_ANIM;
@@ -9413,12 +9878,19 @@ pub const AppState = struct {
             self.episode_expand_tag[focus_slot] = self.episode_idx;
             self.episode_expand[focus_slot].snap(0.0);
         }
+        const on_extras = self.focus_zone == .series_extras and self.series.extras.len > 0;
         for (0..MAX_EPISODE_ANIM) |i| {
-            const target: f32 = if (i == focus_slot and self.series.episodes.len > 0) 1.0 else 0.0;
+            const target: f32 = if (i == focus_slot and self.series.episodes.len > 0 and !on_extras) 1.0 else 0.0;
             if (s) self.episode_expand[i].snap(target) else self.episode_expand[i].setTarget(target, false);
         }
         const pitch = EPISODE_ROW_COMPACT + EPISODE_ROW_GAP;
-        const target_scroll: f32 = if (self.episode_idx >= 2) @as(f32, @floatFromInt(self.episode_idx - 1)) * pitch else 0.0;
+        var target_scroll: f32 = if (self.episode_idx >= 2) @as(f32, @floatFromInt(self.episode_idx - 1)) * pitch else 0.0;
+        if (on_extras) {
+            // Only as far as it takes to show the row whole, with a little of the next one.
+            const idx: f32 = @floatFromInt(@min(self.extra_idx, self.series.extras.len - 1));
+            const bottom = self.seriesExtrasTop() + EXTRAS_HEAD_H + idx * (EXTRA_ROW_H + EXTRA_ROW_GAP) + EXTRA_ROW_H;
+            target_scroll = @max(0.0, bottom + 60.0 - SERIES_LIST_H);
+        }
         if (s) self.episode_scroll_y.snap(target_scroll) else self.episode_scroll_y.setTarget(target_scroll, false);
         self.syncBackdrop(snap);
     }
@@ -11040,6 +11512,7 @@ pub const AppState = struct {
         self.refreshTonightBudget(false);
         for (&self.episode_expand) |*e| e.step(dt, self.reduced_motion);
         self.episode_scroll_y.step(dt, self.reduced_motion);
+        self.collection.scroll_y.step(dt, self.reduced_motion);
         self.drawer.step(dt, self.reduced_motion);
 
         self.palette.step(dt, self.reduced_motion);
@@ -11173,6 +11646,10 @@ pub const AppState = struct {
             self.series.loading_secs += dt_wall;
             if (self.series.loading_secs >= REQUEST_TIMEOUT_SECS) self.onSeriesFailed();
         }
+        if (self.collection.loading) {
+            self.collection.loading_secs += dt_wall;
+            if (self.collection.loading_secs >= REQUEST_TIMEOUT_SECS) self.failCollection(self.collection.gen);
+        }
         if (self.pairing.loading) {
             self.pairing.loading_secs += dt_wall;
             if (self.pairing.loading_secs >= REQUEST_TIMEOUT_SECS) {
@@ -11216,7 +11693,7 @@ pub const AppState = struct {
         {
             if (!self.focus_prefetched) {
                 if (self.focusedItem()) |item| {
-                    if (item.id.len > 0) {
+                    if (item.id.len > 0 and !clips.isCollection(item.id)) {
                         self.focus_dwell_secs += dt_wall;
                         if (self.focus_dwell_secs >= FOCUS_DWELL_THRESHOLD_SECS) {
                             self.focus_prefetched = true;
@@ -11440,7 +11917,7 @@ pub const AppState = struct {
         return self.house_veil.on or self.houseLightsEligible() or self.osdAutoHideRunning() or
             self.trailer_dwelling or self.focus_dwelling or
             (self.trailer_active and !self.trailer_surface_ready) or
-            self.household.saved_toast_secs > 0 or self.household.pending or self.household.locked() or self.feed_loading or self.library_filter.pending != null or self.series.loading or self.pairing.loading or
+            self.household.saved_toast_secs > 0 or self.household.pending or self.household.locked() or self.feed_loading or self.library_filter.pending != null or self.series.loading or self.collection.loading or self.pairing.loading or
             self.episode_tray.loading_season != null or (self.resume_prompt.open and self.resume_prompt.resolving);
     }
 
@@ -11511,7 +11988,7 @@ pub const AppState = struct {
         if (!self.drawer.isSettled() or !self.palette.focus.isSettled() or !self.palette.ambient.isSettled() or
             !self.focus_dye.isSettled() or !self.ui_dye.isSettled() or
             !self.backdrop_crossfade.isSettled() or !self.grid_scroll_y.isSettled() or
-            !self.episode_scroll_y.isSettled() or !self.settings_scroll_y.isSettled()) return true;
+            !self.episode_scroll_y.isSettled() or !self.collection.scroll_y.isSettled() or !self.settings_scroll_y.isSettled()) return true;
         for (&self.card_anims) |*card| {
             if (!card.scale.isSettled() or !card.luminance.isSettled() or !card.halo.isSettled()) return true;
         }
@@ -11526,6 +12003,7 @@ pub const AppState = struct {
     // =============================================================================
 
     fn requestPlayMedia(self: *AppState, item: *const types.MediaItem) void {
+        if (clips.isCollection(item.id)) return self.openCollection(item);
         if (item.resumesOnPlay()) {
             self.openResumePromptForMedia(item, item.progress.?);
             return;

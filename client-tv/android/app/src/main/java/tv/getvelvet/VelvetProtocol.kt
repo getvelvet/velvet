@@ -209,6 +209,12 @@ sealed interface EngineCommand {
     ) : EngineCommand
 
     data class FetchLibraryFacets(val section: String) : EngineCommand
+
+    /** The videos behind a `collection:*` folder card. [gen] goes back with the answer. */
+    data class LoadCollection(val id: String, val gen: Int) : EngineCommand
+
+    /** The extras of the title on screen, read from the detail of [showId], [workId] or else [mediaId]. */
+    data class LoadExtras(val mediaId: String, val showId: String?, val workId: Long?, val gen: Int) : EngineCommand
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
 
@@ -590,6 +596,10 @@ sealed interface EngineCommand {
                     )
                 }
                 "fetch_library_facets" -> o.str("section")?.let(::FetchLibraryFacets)
+                "load_collection" -> o.str("id")?.let { LoadCollection(it, o.intOrNull("gen") ?: 0) }
+                "load_extras" -> o.str("media_id")?.let {
+                    LoadExtras(it, o.str("show_id"), o.longOrNull("work_id")?.takeIf { id -> id > 0L }, o.intOrNull("gen") ?: 0)
+                }
                 "load_series" -> {
                     val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
                     val showId = MediaIds.commandShowId(o)
@@ -1445,6 +1455,9 @@ object EnginePayloads {
      * page or season would parse as a real, empty result.
      */
     const val REQUEST_FAILED = ""
+
+    /** The answer to a `load_collection` the Brain knows no folder for: a 404, which no retry helps. */
+    const val COLLECTION_MISSING = """{"missing":true}"""
 
     /** Idempotent close for the engine's source picker; no-op when already closed. */
     const val CLOSE_PICKER = """{"close":true}"""
@@ -3401,6 +3414,7 @@ object WorkDetailAdapter {
             // for a legacy `anime:<tmdb>` open, which request it answers.
             .put("work_native", true)
         if (fallbackMediaId != null) out.put("request_media_id", fallbackMediaId)
+        workDetail.optJSONArray("extras")?.let { out.put("extras", it) }
 
         workDetail.optJSONObject("next_up")?.let { nu ->
             val nuWorkId = nu.longOrNull("work_id") ?: activeWorkId

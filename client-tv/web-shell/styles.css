@@ -498,6 +498,8 @@ body.playing .app {
   font-weight: 500;
   color: var(--pewter);
   cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .tab-item.active {
@@ -524,6 +526,7 @@ body.playing .app {
 }
 
 .tab-sort {
+  flex-shrink: 0;
   margin-left: auto;
   display: inline-flex;
   align-items: center;
@@ -1216,6 +1219,50 @@ body.playing .app {
   color: var(--dye-ink);
 }
 
+/* One line of extras under the connections, three at a time. */
+.detail-extras-wrap {
+  display: flex;
+  align-items: center;
+  margin-top: 14px;
+}
+
+.detail-extras-count {
+  flex-shrink: 0;
+  width: 126px;
+  font-size: 21px;
+  color: var(--stone);
+}
+
+.detail-extras {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+
+.detail-extras .clip-row {
+  width: 300px;
+  height: 72px;
+  margin-right: 18px;
+  padding: 0 14px;
+}
+
+.detail-extras .clip-still {
+  display: none;
+}
+
+.detail-extras .clip-title {
+  font-size: 24px;
+}
+
+.detail-extras .clip-meta {
+  margin-top: 0;
+  font-size: 20px;
+}
+
+.detail-extras .clip-progress {
+  margin-top: 2px;
+}
+
 /* ---------------- Series View ---------------- */
 .view-series {
   padding: 120px var(--pad-x) 72px var(--pad-x);
@@ -1397,10 +1444,123 @@ body.playing .app {
   overflow: hidden;
 }
 
+.series-list,
+.collection-list {
+  will-change: transform;
+}
+
 .series-episodes {
   display: flex;
   flex-direction: column;
-  will-change: transform;
+}
+
+/* Extras and the videos of a folder card. Heights and gaps are the Zig core's:
+   EXTRAS_HEAD_H=64, EXTRA_ROW_H=104, EXTRA_ROW_GAP=14, CLIP_ROW_H=116, CLIP_ROW_GAP=30. */
+.series-extras-heading {
+  height: 64px;
+  padding-top: 20px;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--pewter);
+}
+
+.clip-row {
+  display: flex;
+  align-items: center;
+  border: 2px solid transparent;
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.series-extras .clip-row {
+  height: 104px;
+  margin-bottom: 14px;
+  padding: 0 26px 0 10px;
+  background: var(--plate);
+}
+
+.collection-list .clip-row {
+  height: 116px;
+  margin-bottom: 30px;
+  padding: 0 26px 0 10px;
+  background: var(--plate);
+}
+
+.clip-row.focused {
+  border-color: var(--focus-ring);
+}
+
+.clip-still {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 142px;
+  height: 80px;
+  margin-right: 26px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--basalt);
+}
+
+.collection-list .clip-still {
+  width: 164px;
+  height: 92px;
+}
+
+.clip-play {
+  font-size: 26px;
+  color: var(--stone);
+}
+
+.clip-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.clip-title {
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-row.watched .clip-title {
+  color: var(--body);
+}
+
+.clip-row.focused .clip-title {
+  color: var(--dye-ink);
+}
+
+.clip-meta {
+  margin-top: 2px;
+  font-size: 21px;
+  color: var(--stone);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-row.focused .clip-meta {
+  color: var(--dye-muted);
+}
+
+.clip-progress {
+  height: 3px;
+  margin-top: 6px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: rgba(242, 239, 234, 0.22);
+}
+
+.collection-header {
+  justify-content: flex-end;
 }
 
 /* Exact Zig core heights: EPISODE_ROW_COMPACT=124, EPISODE_ROW_EXPANDED=236, EPISODE_ROW_GAP=22 */
@@ -3706,6 +3866,7 @@ body.playing .app {
 .conn-chip.focused,
 .season-row.focused,
 .episode-row.focused,
+.clip-row.focused,
 .settings-tab-item.focused,
 .settings-row.focused,
 .option-item.focused,

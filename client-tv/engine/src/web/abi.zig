@@ -38,6 +38,9 @@ pub const FeedKind = enum(u32) {
     brain_update = 20,
     service_status = 21,
     library_facets = 22,
+    /// Both answer the `load_*` whose `gen` comes back as `arg`.
+    collection = 23,
+    extras = 24,
 
     pub fn fromCode(code: u32) ?FeedKind {
         inline for (@typeInfo(FeedKind).@"enum".field_values) |f_value| {
@@ -97,8 +100,8 @@ pub const WasmCore = struct {
         return self.input_buf.items.ptr;
     }
 
-    /// `arg` is for `.feed` alone: bit 0 says the page is an append, the rest is the `gen` of the
-    /// `load_feed` it answers.
+    /// `arg` hands back the `gen` of the command a body answers. For `.feed` that is above bit 0,
+    /// which says the page is an append.
     pub fn feed(self: *WasmCore, kind: FeedKind, len: usize, arg: u32) i32 {
         if (len > self.input_buf.items.len) return -1;
         const payload = self.input_buf.items[0..len];
@@ -108,6 +111,8 @@ pub const WasmCore = struct {
             .feed => self.state.answerFeed(payload, arg & 1 != 0, arg >> 1),
             .discovery => self.state.setDiscoveryJson(payload),
             .library_facets => self.state.setLibraryFacetsJson(payload),
+            .collection => self.state.answerCollection(payload, arg),
+            .extras => self.state.answerExtras(payload, arg),
             .series => self.state.setSeriesJson(payload),
             .streams => self.state.setStreamsJson(payload),
             .pairing => self.state.setPairingJson(payload),
@@ -181,6 +186,7 @@ pub const WasmCore = struct {
             .feed => self.state.failFeed(arg >> 1),
             .series => self.state.onSeriesFailed(),
             .library_facets => self.state.onLibraryFacetsFailed(),
+            .collection => self.state.failCollection(arg),
             else => {},
         }
         self.dirty_mask = ALL_REGIONS;

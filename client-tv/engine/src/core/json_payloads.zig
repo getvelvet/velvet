@@ -700,8 +700,9 @@ pub fn parseSeriesPayload(a: Allocator, bytes: []const u8) !types.SeriesPayload 
     var active_season: ?u16 = null;
     var obj = Object{};
     defer obj.deinit(a);
-    const Key = enum { item, owned, ended, status, seasons, episodes, next_up, active_season, work_native, request_media_id, media_id, name, tmdb_id, season };
+    const Key = enum { item, owned, ended, status, seasons, episodes, next_up, active_season, work_native, request_media_id, media_id, name, tmdb_id, season, extras };
     while (try r.field(Key, &obj)) |key| switch (key) {
+        .extras => detail.extras = try @import("clips.zig").read(&r, true),
         .item => if (try r.begin('{')) {
             has_item = true;
             try mediaItem(&r, &detail.item);

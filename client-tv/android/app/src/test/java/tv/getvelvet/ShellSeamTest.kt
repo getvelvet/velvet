@@ -18,6 +18,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -85,6 +86,17 @@ class ShellSeamTest {
 
         override fun setLibraryFacetsJson(json: String) {
             libraryFacets += json
+        }
+
+        val collections = CopyOnWriteArrayList<Pair<String, Int>>()
+        val extras = CopyOnWriteArrayList<Pair<String, Int>>()
+
+        override fun setCollectionJson(json: String, gen: Int) {
+            collections += json to gen
+        }
+
+        override fun setExtrasJson(json: String, gen: Int) {
+            extras += json to gen
         }
 
         override fun setSeriesJson(json: String) {
@@ -198,6 +210,8 @@ class ShellSeamTest {
     }
     @Volatile private var feedReply: ((String) -> MockResponse?)? = null
     @Volatile private var facetsReply: (String?) -> MockResponse = { json("""{"section":"$it"}""") }
+    @Volatile private var folderReply: () -> MockResponse = { json(FOLDER) }
+    @Volatile private var filmReply: () -> MockResponse = { json("{}") }
     @Volatile private var searchReply: () -> MockResponse = { json("[]") }
     @Volatile private var recallReply: () -> MockResponse = { json("{}") }
     @Volatile private var household: Household? = null
@@ -307,6 +321,8 @@ class ShellSeamTest {
                     path == "/api/v1/home" -> homeReply()
                     path == "/api/v1/pairing" -> pairingReply()
                     path.startsWith("/api/v1/library/facets") -> facetsReply(request.requestUrl?.queryParameter("section"))
+                    path == "/api/v1/library/collection/collection:local:trips" -> folderReply()
+                    path == "/api/v1/media/movie:77" -> filmReply()
                     path.startsWith("/api/v1/search") -> searchReply()
                     path.startsWith("/api/v1/recall") -> recallReply()
                     path == "/api/v1/media/movie:693134/connections" -> json(
@@ -4618,6 +4634,160 @@ class ShellSeamTest {
         assertEquals(2, asked.get())
     }
 
+    // ---- Folder cards and extras ------------------------------------------------------------
+
+    private val openFolder = """{"cmd":"load_collection","id":"collection:local:trips","gen":%d}"""
+
+    @Test
+    fun aFolderOpensForThisViewerAndItsVideoResumesUnderItsOwnId() {
+        val room = withProfiles("profile:a")
+        command(openFolder.format(4))
+        await("folder answered") { engine.collections.size == 1 }
+        assertEquals(FOLDER to 4, engine.collections.single())
+        val asked = room.log.single { it.route == "GET /api/v1/library/collection/collection:local:trips" }
+        assertEquals("profile:a", asked.viewer)
+        assertEquals(activity.currentProfile.deviceId, asked.device)
+
+        resolveReply = ::playableResolve
+        requests.clear()
+        command("""{"cmd":"play_media","media_id":"local:a","resume_confirmed":true}""")
+        await("video playing") { playback.session != null }
+        assertEquals("Alps", playback.session!!.context!!.title)
+        assertEquals(315.0, playback.snapshot().positionSecs, 0.5)
+        val resolve = resolveBodies().single()
+        assertEquals("local:a", resolve.getString("media_id"))
+        assertEquals("movie", resolve.getString("kind"))
+        // Known from the folder, so there is nothing to look up.
+        assertFalse(saw("GET /api/v1/media/local:a"))
+    }
+
+    @Test
+    fun aMissingFolderAndAFailedOneAreToldApart() {
+        folderReply = { json("""{"error":"collection not found"}""").setResponseCode(404) }
+        command(openFolder.format(1))
+        await("missing") { engine.collections.size == 1 }
+        folderReply = { MockResponse().setResponseCode(500) }
+        command(openFolder.format(2))
+        await("failed") { engine.collections.size == 2 }
+        assertEquals(
+            listOf(EnginePayloads.COLLECTION_MISSING to 1, EnginePayloads.REQUEST_FAILED to 2),
+            engine.collections.toList(),
+        )
+    }
+
+    @Test
+    fun aFolderOrExtrasOfThePreviousViewerNeverReachTheNextOne() {
+        withProfiles("profile:a")
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(2)
+        fun held(body: String): () -> MockResponse = {
+            arrived.countDown()
+            gate.await(5, TimeUnit.SECONDS)
+            json(body)
+        }
+        folderReply = held(FOLDER)
+        filmReply = held("""{"extras":[{"id":"local:x","title":"Private"}]}""")
+        command(openFolder.format(1))
+        command("""{"cmd":"load_extras","media_id":"movie:77","gen":1}""")
+        assertTrue("asked as profile a", arrived.await(5, TimeUnit.SECONDS))
+        selectProfile("profile:a", "profile:b")
+        awaitViewer("profile:b")
+        gate.countDown()
+        settle()
+        assertTrue(engine.collections.isEmpty())
+        assertTrue(engine.extras.isEmpty())
+    }
+
+    @Test
+    fun aFolderReadAgainAfterPlaybackWaitsForTheProgressOfItsVideo() {
+        command(openFolder.format(1))
+        await("first read") { engine.collections.size == 1 }
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        val saved = java.util.concurrent.atomic.AtomicBoolean(false)
+        val sawSaved = java.util.concurrent.atomic.AtomicBoolean(false)
+        progressReply = {
+            arrived.countDown()
+            gate.await(5, TimeUnit.SECONDS)
+            saved.set(true)
+            json("{}")
+        }
+        folderReply = {
+            sawSaved.set(saved.get())
+            json(FOLDER.replace("315.0", "700.0"))
+        }
+        val context = PlayContext("local:a", "movie", "Alps", null, null, null)
+        activity.onMediaClosing(VelvetPlaybackController.Session("https://cdn.example/a.mp4", "Alps", "", context), 700.0, 1190.0, ended = false)
+        assertTrue("progress POST started", arrived.await(5, TimeUnit.SECONDS))
+        command(openFolder.format(2))
+        settle()
+        assertEquals(1, engine.collections.size)
+        gate.countDown()
+        await("read after progress") { engine.collections.size == 2 }
+        assertTrue(sawSaved.get())
+        assertEquals(2, engine.collections.last().second)
+    }
+
+    @Test
+    fun extrasOfAFilmCarryOnlyTheExtrasAndAFailureStaysSilent() {
+        val extras = """[{"id":"local:x","title":"Making Of","kind":"behind_the_scenes","duration_secs":480}]"""
+        filmReply = { json("""{"item":{"id":"movie:77","kind":"movie","title":"Film"},"extras":$extras}""") }
+        command("""{"cmd":"load_extras","media_id":"movie:77","gen":3}""")
+        await("extras") { engine.extras.size == 1 }
+        val (body, gen) = engine.extras.single()
+        assertEquals(3, gen)
+        assertEquals(listOf("extras"), JSONObject(body).keys().asSequence().toList())
+        assertEquals("Making Of", JSONObject(body).getJSONArray("extras").getJSONObject(0).getString("title"))
+
+        resolveReply = ::playableResolve
+        command("""{"cmd":"play_media","media_id":"local:x"}""")
+        await("extra playing") { playback.session != null }
+        assertEquals("Making Of", playback.session!!.context!!.title)
+        assertFalse(saw("GET /api/v1/media/local:x"))
+
+        filmReply = { MockResponse().setResponseCode(500) }
+        command("""{"cmd":"load_extras","media_id":"movie:77","gen":4}""")
+        settle()
+        assertEquals(1, engine.extras.size)
+    }
+
+    @Test
+    fun aShowKeptInTheResponseCacheIsReadAgainOnceOneOfItsExtrasWasWatched() {
+        fun show(progress: String) = JSONObject(SERIES)
+            .put("extras", JSONArray("""[{"id":"local:x","title":"Bloopers","kind":"other"$progress}]""")).toString()
+        series7Reply = { json(show("")) }
+        val open = """{"cmd":"load_series","tmdb_id":7,"media_id":"series:7"}"""
+        fun reads() = requests.count { it.first == "GET /api/v1/series/7" }
+        requests.clear()
+        engine.series.clear()
+        command(open)
+        await("first open") { engine.series.size == 1 }
+        command(open)
+        await("second open") { engine.series.size == 2 }
+        assertEquals("the second came from the cache", 1, reads())
+
+        series7Reply = { json(show(""","progress":{"position_secs":90.0,"percent":50.0,"watched":false}""")) }
+        val context = PlayContext("local:x", "movie", "Bloopers", null, null, null)
+        activity.onMediaClosing(VelvetPlaybackController.Session("https://cdn.example/x.mp4", "Bloopers", "", context), 90.0, 180.0, ended = false)
+        await("progress saved") { saw("POST /api/v1/progress") }
+        settle()
+        command(open)
+        await("third open") { engine.series.size == 3 }
+        assertEquals(2, reads())
+        assertTrue(engine.series.last().contains("90"))
+    }
+
+    @Test
+    fun customTabsReachTheEngineAsTheBrainSentThem() {
+        val library = """{"enabled":true,"sections":["movies"],"has_collections":true,"custom_tabs":[{"id":"kids","label":"Kids"}]}"""
+        val anime = JSONArray("""[{"id":"anime_season:now","section":"anime","group":"anime_season","label":"This Season"}]""")
+        val merged = WrestlingSync.mergeDiscovery(
+            AnimeDiscovery.mergeDiscovery(JSONObject("""{"categories":[],"library":$library}"""), anime).toString(),
+            JSONArray(),
+        )
+        assertEquals(JSONObject(library).toString(), JSONObject(merged).getJSONObject("library").toString())
+    }
+
     @Test
     fun anotherScreensProgressTellsTheEngineOnlyWhenTheTitleChangesWatchState() {
         engine.historyActions.clear()
@@ -5664,6 +5834,10 @@ class ShellSeamTest {
 
     private companion object {
         const val HOME = """{"brain_name":"b","rails":[{"id":"popular","section":"movies","title":"Popular","items":[]}]}"""
+        const val FOLDER = """{"id":"collection:local:trips","title":"Trips","count":2,"items":[
+            {"media_id":"local:a","title":"Alps","filename":"Alps.mp4","duration_secs":1190,"added_at":"2026-05-01T10:00:00Z",
+             "progress":{"position_secs":315.0,"duration_secs":1190.0,"percent":26.5,"watched":false}},
+            {"media_id":"local:b","title":"Beach","filename":"Beach.mp4","duration_secs":600,"added_at":"2026-07-01T10:00:00Z"}]}"""
         const val SERIES = """{"item":{"id":"series:7","ids":{"tmdb":7},"kind":"series","title":"The Show"},
           "seasons":[],"active_season":1,"episodes":[{"season":1,"episode":1,"title":"Pilot"}],"next_up":null}"""
         const val SEASON_TWO = """{"media_id":"series:7","tmdb_id":7,"season":2,"name":"Season 2",

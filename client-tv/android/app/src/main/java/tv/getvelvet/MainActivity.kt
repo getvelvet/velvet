@@ -418,6 +418,8 @@ class MainActivity :
     private var feedAppendGeneration = 0
     private var libraryFacetsGeneration = 0
     private var libraryFacetsCall: okhttp3.Call? = null
+    private val collectionRequest = ClipRequest()
+    private val extrasRequest = ClipRequest()
     private var seriesGeneration = 0
     private var seasonGeneration = 0
     private var seriesRefreshGeneration = 0
@@ -2127,6 +2129,8 @@ class MainActivity :
         feedGeneration++
         feedAppendGeneration++
         libraryFacetsGeneration++
+        collectionRequest.drop()
+        extrasRequest.drop()
         seriesGeneration++
         seasonGeneration++
         artwork.reset(brainUrl)
@@ -2736,6 +2740,29 @@ class MainActivity :
             }
             is EngineCommand.LoadFeed -> loadFeed(command)
             is EngineCommand.FetchLibraryFacets -> fetchLibraryFacets(command.section)
+            is EngineCommand.LoadCollection -> loadClips(
+                collectionRequest,
+                fetch = { brain.fetchCollection(command.id, it) },
+            ) { result ->
+                result.onSuccess { indexClips(it.json.optJSONArray("items")) }
+                    .onFailure { contentBlockedNotice(it)?.let(::showNotice) }
+                engine?.setCollectionJson(
+                    result.fold({ it.raw }) {
+                        if (brain.isNotFound(it)) EnginePayloads.COLLECTION_MISSING else EnginePayloads.REQUEST_FAILED
+                    },
+                    command.gen,
+                )
+            }
+            is EngineCommand.LoadExtras -> loadClips(
+                extrasRequest,
+                fetch = { brain.fetchExtras(command, it) },
+            ) { result ->
+                // A title without extras looks the same as one whose extras never came.
+                result.onSuccess {
+                    indexClips(it.json.optJSONArray("extras"))
+                    engine?.setExtrasJson(it.raw, command.gen)
+                }
+            }
             is EngineCommand.LoadSeries -> loadSeries(command)
             is EngineCommand.LoadSeason -> loadSeason(command)
             is EngineCommand.LoadSeriesByShowId -> loadSeriesByShowId(command)
@@ -3934,7 +3961,7 @@ class MainActivity :
     /** Only an answer with something in it: an empty one should be asked for again. */
     private fun showTitles(tmdbId: Long, body: JSONObject): Set<String>? =
         if (body.has("item") || (body.optJSONArray("episodes")?.length() ?: 0) > 0) {
-            setOf(ResponseCache.showTag(tmdbId))
+            setOf(ResponseCache.showTag(tmdbId)) + extraTags(body)
         } else {
             null
         }
@@ -4023,6 +4050,71 @@ class MainActivity :
         read()
     }
 
+    /** The newest request of one kind. Only it may answer. */
+    private class ClipRequest {
+        var generation = 0
+        var call: okhttp3.Call? = null
+
+        fun drop() {
+            generation++
+            call?.cancel()
+            call = null
+        }
+    }
+
+    /**
+     * Reads a folder's videos or a title's extras. What just stopped playing may be among them, so
+     * this waits for the progress on its way to the Brain.
+     */
+    private fun loadClips(
+        request: ClipRequest,
+        fetch: ((Result<VelvetBrainClient.ParsedPayload>) -> Unit) -> okhttp3.Call?,
+        done: (Result<VelvetBrainClient.ParsedPayload>) -> Unit,
+    ) {
+        request.drop()
+        val generation = request.generation
+        val owner = brain.viewer
+        fun isCurrent() = generation == request.generation && owner === brain.viewer && !isDestroyed
+        fun read() {
+            if (!isCurrent()) return
+            val saved = brain.savedRevision
+            request.call = fetch { result ->
+                if (!isCurrent()) return@fetch
+                // Tightened since it was asked: the list may name what this viewer may no longer see.
+                if (saved != brain.savedRevision) {
+                    read()
+                    return@fetch
+                }
+                done(result)
+                result.onSuccess { if (engine != null) artwork.prefetchNext(it.artPlan) }
+            }
+        }
+        progressGate.runAfterAllProgress(::read)
+    }
+
+    /**
+     * Each of [clips] (`CollectionEntry` or `ExtraItem`) plays under its own id, as a film. The
+     * Brain leaves out the progress of one never started, so an absent one clears what was known.
+     */
+    private fun indexClips(clips: JSONArray?) {
+        for (clip in clips?.objects().orEmpty()) {
+            val id = clip.str("media_id") ?: clip.str("id") ?: continue
+            val item = mediaIndex[id] ?: JSONObject().put("id", id).put("kind", "movie")
+                .putOpt("title", clip.str("title") ?: clip.str("filename"))
+                .putOpt("runtime_mins", clip.intOrNull("duration_secs")?.takeIf { it > 0 }?.let { (it + 59) / 60 })
+            // An answer that left before the report on its way knows less than the report does.
+            if (!progressGate.hasInFlight(MediaIds.canonicalTitleKey(id, null))) {
+                item.put("progress", clip.optJSONObject("progress"))
+            }
+            mediaIndex[id] = item
+            browsedItems[id] = item
+        }
+    }
+
+    /** Tags that drop a cached detail once one of its extras was watched. */
+    private fun extraTags(body: JSONObject): List<String> =
+        body.optJSONArray("extras")?.objects().orEmpty().mapNotNull { it.str("id")?.let(MediaIds::normalize) }
+
     private fun loadSeries(command: EngineCommand.LoadSeries) {
         if (shownSeries?.tmdbId != command.tmdbId) detailNavGeneration++
         val generation = ++seriesGeneration
@@ -4094,7 +4186,7 @@ class MainActivity :
             fetch = { brain.fetchSeries(command.showId, onResult = it) },
             titles = { payload ->
                 tmdbIdOf(payload.json)?.let { showTitles(it, payload.json) }
-                    ?: setOf(MediaIds.normalize(command.mediaId)).takeIf { payload.json.has("item") }
+                    ?: (setOf(MediaIds.normalize(command.mediaId)) + extraTags(payload.json)).takeIf { payload.json.has("item") }
             },
             artPlanForHit = ArtworkPlan::forSeries,
             isCurrent = { generation == seriesGeneration },
@@ -4107,6 +4199,7 @@ class MainActivity :
                     indexSeries(tmdbId, command.mediaId, payload.json)
                 } else {
                     item?.let(::indexBrowsed)
+                    indexClips(payload.json.optJSONArray("extras"))
                     episodeProgress.rememberAll(null, payload.json.optJSONArray("episodes"), command.mediaId)
                 }
                 shownSeries = ShownSeries(
@@ -4164,6 +4257,7 @@ class MainActivity :
         if (map.isNotEmpty()) {
             workSpineByMediaId[mediaId] = map
         }
+        indexClips(adapted.optJSONArray("extras"))
         adapted.optJSONObject("item")?.let { item ->
             indexBrowsed(item)
             // Only native ids alias the spine item; a legacy `anime:<tmdb>` card keeps its own
@@ -4239,6 +4333,7 @@ class MainActivity :
                 tags += ResponseCache.showTag(it)
             }
         }
+        tags += extraTags(body)
         return tags
     }
 
@@ -4403,6 +4498,7 @@ class MainActivity :
             indexBrowsed(item)
             MediaIds.seriesAlias(requestedId, item)?.let(::indexBrowsed)
         }
+        indexClips(series.optJSONArray("extras"))
         episodeProgress.rememberAll(tmdbId, series.optJSONArray("episodes"))
     }
 
@@ -4482,8 +4578,12 @@ class MainActivity :
             if (!isCurrent()) return@fetchSeries
             val payload = result.getOrNull() ?: return@fetchSeries
             val detail = payload.json
-            if (tmdbId != null) indexSeries(tmdbId, shown.mediaId, detail)
-            else episodeProgress.rememberAll(null, detail.optJSONArray("episodes"), shown.mediaId)
+            if (tmdbId != null) {
+                indexSeries(tmdbId, shown.mediaId, detail)
+            } else {
+                indexClips(detail.optJSONArray("extras"))
+                episodeProgress.rememberAll(null, detail.optJSONArray("episodes"), shown.mediaId)
+            }
             val onScreen = shownSeries?.season
             if (onScreen == null || onScreen == detail.intOrNull("active_season")) {
                 engine?.setSeriesJson(payload.raw)

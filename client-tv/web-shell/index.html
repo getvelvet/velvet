@@ -104,6 +104,10 @@
             <div id="detail-trailer-caption" class="detail-trailer-caption" hidden></div>
           </div>
           <div id="detail-connections" class="detail-connections" hidden></div>
+          <div id="detail-extras-wrap" class="detail-extras-wrap" hidden>
+            <div id="detail-extras-count" class="detail-extras-count"></div>
+            <div id="detail-extras" class="detail-extras"></div>
+          </div>
         </div>
       </section>
 
@@ -131,7 +135,11 @@
           </div>
           <div id="series-ep-status" class="series-ep-status" hidden></div>
           <div class="series-episodes-viewport">
-            <div id="series-episodes" class="series-episodes"></div>
+            <div id="series-list" class="series-list">
+              <div id="series-episodes" class="series-episodes"></div>
+              <div id="series-extras-heading" class="series-extras-heading" hidden></div>
+              <div id="series-extras" class="series-extras"></div>
+            </div>
           </div>
         </div>
       </section>
@@ -233,6 +241,23 @@
         <div id="wall-view-empty" class="series-ep-status" hidden></div>
         <div class="wall-items-viewport">
           <div id="wall-items" class="wall-items"></div>
+        </div>
+      </section>
+
+      <!-- Folder card (`collection:*`): its name on the left, its videos on the right -->
+      <section id="view-collection" class="view view-series" hidden>
+        <div class="series-left">
+          <h1 id="collection-title" class="series-title"></h1>
+          <div id="collection-meta" class="series-meta"></div>
+        </div>
+        <div class="series-right">
+          <div class="series-ep-header collection-header">
+            <div id="collection-sort" class="tab-sort" hidden></div>
+          </div>
+          <div id="collection-status" class="series-ep-status" hidden></div>
+          <div class="series-episodes-viewport">
+            <div id="collection-list" class="collection-list"></div>
+          </div>
         </div>
       </section>
 

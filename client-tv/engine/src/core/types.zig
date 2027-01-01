@@ -1,4 +1,5 @@
 const std = @import("std");
+const clips = @import("clips.zig");
 
 pub const MediaKind = enum {
     movie,
@@ -762,6 +763,26 @@ pub const LibraryDiscovery = struct {
     has_movies: bool = false,
     has_tv: bool = false,
     has_anime: bool = false,
+    /// `library:collections` has something for this viewer.
+    has_collections: bool = false,
+    custom_tabs: []LibraryCustomTab = &.{},
+
+    pub fn deinit(self: *LibraryDiscovery, allocator: std.mem.Allocator) void {
+        for (self.custom_tabs) |*tab| tab.deinit(allocator);
+        allocator.free(self.custom_tabs);
+        self.* = .{};
+    }
+};
+
+/// A library the household gave a tab of its own. Its feed is `library:custom:<id>`.
+pub const LibraryCustomTab = struct {
+    id: []u8 = &.{},
+    label: []u8 = &.{},
+
+    pub fn deinit(self: *LibraryCustomTab, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.label);
+    }
 };
 
 pub const FilterTab = enum(usize) {
@@ -800,6 +821,8 @@ pub const ScreenMode = enum {
     detail,
     /// Full-screen Crew/Connection Wall (Monolith canvas, no video hole).
     connection_wall,
+    /// The videos behind a `collection:*` folder card.
+    collection,
 };
 
 pub const FocusZone = enum {
@@ -832,6 +855,12 @@ pub const FocusZone = enum {
     post_episode_actions,
     household,
     library_filter,
+    /// Extras of the title on Detail, and below the episodes on Seasons & Episodes.
+    detail_extras,
+    series_extras,
+    /// Sort pill and rows of an open folder card.
+    collection_sort,
+    collection_list,
 };
 
 pub const SettingsTab = enum(usize) {
@@ -1283,7 +1312,7 @@ pub const DiscoveryCatalog = struct {
         for (self.categories) |*c| c.deinit(allocator);
         if (self.categories.len > 0) allocator.free(self.categories);
         self.categories = &.{};
-        self.library = .{};
+        self.library.deinit(allocator);
     }
 };
 
@@ -1417,6 +1446,7 @@ pub const SeriesDetail = struct {
     work_native: bool = false,
     /// The media id this detail answers when it differs from `item.id` (a legacy `anime:<tmdb>` open).
     request_media_id: ?[]u8 = null,
+    extras: []clips.Clip = &.{},
 
     pub fn deinit(self: *SeriesDetail, allocator: std.mem.Allocator) void {
         self.item.deinit(allocator);
@@ -1425,6 +1455,7 @@ pub const SeriesDetail = struct {
         if (self.seasons.len > 0) allocator.free(self.seasons);
         freeEpisodes(allocator, self.episodes);
         if (self.next_up) |*n| n.deinit(allocator);
+        clips.free(allocator, self.extras);
     }
 };
 

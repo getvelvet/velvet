@@ -1,5 +1,6 @@
 package tv.getvelvet
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Largest decoded width per artwork variant, sized for the 1920x1080 UI canvas. */
@@ -130,6 +131,13 @@ object ArtworkPlan {
         for (season in seriesJson.optJSONArray("seasons")?.objects().orEmpty()) {
             plan.add(season, ArtVariant.POSTER)
         }
+        return plan.take(MAX_SCREEN_PREFETCH)
+    }
+
+    /** The videos of a folder card, or the extras of a title, which carry no still yet. */
+    fun forClips(clips: JSONArray?): List<ArtRequest> {
+        val plan = Plan()
+        for (clip in clips?.objects().orEmpty()) plan.add(clip.str("still_path"), ArtVariant.LANDSCAPE)
         return plan.take(MAX_SCREEN_PREFETCH)
     }
 

@@ -279,6 +279,20 @@ pub const VelvetEngine = struct {
         };
     }
 
+    /// The folder behind a `collection:*` card. `gen` is the one the answered `load_collection` carried.
+    pub fn setCollectionJson(self: *VelvetEngine, json: []const u8, gen: u32) void {
+        self.mutableState().answerCollection(json, gen) catch |err| {
+            std.log.warn("Velvet setCollectionJson failed: {}", .{err});
+        };
+    }
+
+    /// A detail body with the `extras` a `load_extras` asked for.
+    pub fn setExtrasJson(self: *VelvetEngine, json: []const u8, gen: u32) void {
+        self.mutableState().answerExtras(json, gen) catch |err| {
+            std.log.warn("Velvet setExtrasJson failed: {}", .{err});
+        };
+    }
+
     pub fn setSeriesJson(self: *VelvetEngine, json: []const u8) void {
         self.mutableState().setSeriesJson(json) catch |err| {
             std.log.warn("Velvet setSeriesJson failed: {}", .{err});

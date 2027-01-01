@@ -100,6 +100,11 @@ pub fn main(init: std.process.Init) !void {
     try w.print("    EPISODE_ROW_COMPACT: {d},\n", .{state_mod.EPISODE_ROW_COMPACT});
     try w.print("    EPISODE_ROW_EXPANDED: {d},\n", .{state_mod.EPISODE_ROW_EXPANDED});
     try w.print("    EPISODE_ROW_GAP: {d},\n", .{state_mod.EPISODE_ROW_GAP});
+    try w.print("    EXTRAS_HEAD_H: {d},\n", .{state_mod.EXTRAS_HEAD_H});
+    try w.print("    EXTRA_ROW_H: {d},\n", .{state_mod.EXTRA_ROW_H});
+    try w.print("    EXTRA_ROW_GAP: {d},\n", .{state_mod.EXTRA_ROW_GAP});
+    try w.print("    CLIP_ROW_H: {d},\n", .{state_mod.CLIP_ROW_H});
+    try w.print("    CLIP_ROW_GAP: {d},\n", .{state_mod.CLIP_ROW_GAP});
     try w.print("    SOURCE_ROW_PITCH: {d},\n", .{state_mod.SOURCE_ROW_PITCH});
     try w.print("    RAIL_W: {d},\n", .{state_mod.RAIL_W});
     try w.print("    RAIL_ROW_PITCH: {d},\n", .{state_mod.RAIL_ROW_PITCH});

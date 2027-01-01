@@ -542,6 +542,7 @@ pub const VelvetUi = struct {
             },
             .detail => self.buildDetailSheet(app),
             .series_detail => self.buildSeriesScreen(app),
+            .collection => self.buildCollectionScreen(app),
             .connection_wall => {
                 const modal_dye = self.ui_dye;
                 self.ui_dye = core.DyeColors.fromId(app.default_felt_dye);
@@ -1009,7 +1010,7 @@ pub const VelvetUi = struct {
                                 core.AppState.browseOkLabel(it, from_cw)
                             else
                                 "";
-                            const hold_label: []const u8 = if (focused != null)
+                            const hold_label: []const u8 = if (focused != null and !core.clips.isCollection(focused.?.id))
                                 (if (from_cw or from_history) "Hold OK  Details · Remove" else "Hold OK for details")
                             else
                                 "";
@@ -1134,7 +1135,7 @@ pub const VelvetUi = struct {
         open(.{
             .layout = .{
                 .sizing = fixed(CONTENT_W, 47),
-                .childGap = 48,
+                .childGap = TAB_GAP,
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
             .floating = rootFloat(PAD_X, TABS_Y, 10),
@@ -1142,9 +1143,16 @@ pub const VelvetUi = struct {
         const tabs_focused = app.focus_zone == .top_tabs and !app.drawerOpen();
         const control_focused = app.hasLibrarySortControl() and app.libraryControlFocused();
         const active_tab = app.activeTopTabIndex();
-        for (0..app.topTabCount()) |i| {
+        // Sort and Filter keep their place, however many libraries have a tab.
+        var pill_buf: [32]u8 = undefined;
+        const sort_lbl = self.fmt("Sort: {s}", .{app.library_sort.label()});
+        const filter_lbl = self.fmt("{s}", .{app.library_filter.pillLabel(&pill_buf)});
+        const controls: f32 = if (app.hasLibrarySortControl()) self.libraryPillWidth(sort_lbl) + 14 + self.libraryPillWidth(filter_lbl) + TAB_GAP else 0;
+        const shown = self.tabWindow(app, active_tab, CONTENT_W - controls);
+        for (shown.first..shown.last) |i| {
             const active = (active_tab == i);
-            const lbl = app.topTabLabelAt(i);
+            const full = app.topTabLabelAt(i);
+            const lbl = self.tabLabel(full);
             // Every cell is sized to its BOLD width so moving focus never reflows its neighbours.
             const cell_w = self.measure(lbl, theme.FONT_BOLD, theme.SIZE_TAB);
             open(.{ .id = if (self.observing()) self.semanticId(.{
@@ -1154,7 +1162,7 @@ pub const VelvetUi = struct {
                     self.fmt("library.tab.{d}", .{i})
                 else
                     self.fmt("browse.tab.{s}", .{@tagName(app.tabAt(i))}),
-                .label = lbl,
+                .label = full,
                 .role = .tab,
                 .focused = tabs_focused and !control_focused and active,
                 .value = if (active) "selected" else "",
@@ -1180,11 +1188,8 @@ pub const VelvetUi = struct {
         if (app.hasLibrarySortControl()) {
             growX();
             open(.{ .layout = .{ .childGap = 14, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
-            const sort_lbl = self.fmt("Sort: {s}", .{app.library_sort.label()});
             self.libraryPill("library.sort", sort_lbl, app.library_sort.wire(), tabs_focused and app.library_sort_focused, false);
-            var buf: [32]u8 = undefined;
             const active = app.library_filter.active();
-            const filter_lbl = self.fmt("{s}", .{app.library_filter.pillLabel(&buf)});
             self.libraryPill("library.filter", filter_lbl, if (active) "active" else "", tabs_focused and app.library_filter_focused, active);
             close();
         }
@@ -1199,12 +1204,46 @@ pub const VelvetUi = struct {
         close();
     }
 
+    const TAB_GAP: f32 = 48;
+
+    /// A library can be called anything; its tab is not as wide as that.
+    fn tabLabel(self: *VelvetUi, label: []const u8) []const u8 {
+        return self.fitText(label, theme.FONT_BOLD, theme.SIZE_TAB, theme.SIZE_TAB, 300).s;
+    }
+
+    /// The whole tabs around the active one that fit in `room`. All of them, as a rule.
+    fn tabWindow(self: *VelvetUi, app: *const core.AppState, active: usize, room: f32) GridWindow {
+        const count = app.topTabCount();
+        var first = @min(active, count - 1);
+        var last = first + 1;
+        var used = self.measure(self.tabLabel(app.topTabLabelAt(first)), theme.FONT_BOLD, theme.SIZE_TAB);
+        // The next tab first, so there is always one to go to. Then to the left: the standard tabs
+        // stay put for as long as they can.
+        while (first > 0 or last < count) {
+            const back = first > 0 and (last == count or last > active + 1);
+            const i = if (back) first - 1 else last;
+            const w = self.measure(self.tabLabel(app.topTabLabelAt(i)), theme.FONT_BOLD, theme.SIZE_TAB) + TAB_GAP;
+            if (used + w > room) break;
+            used += w;
+            if (back) first -= 1 else last += 1;
+        }
+        return .{ .first = first, .last = last };
+    }
+
+    fn libraryPillWidth(self: *VelvetUi, label: []const u8) f32 {
+        return self.measure(self.pillText(label), theme.FONT_BOLD, theme.SIZE_METADATA) + 32.0;
+    }
+
+    /// Sized to the bold width, so focus never moves the other pill. A long .nfo tag is cut.
+    fn pillText(self: *VelvetUi, label: []const u8) []const u8 {
+        return self.clampLines(label, theme.FONT_BOLD, theme.SIZE_METADATA, 324, 1);
+    }
+
     /// Sort and Filter, right of the Library tabs. Basalt under a Quiet Champagne ring when focused;
     /// a filter in effect keeps a fainter hairline of it.
     fn libraryPill(self: *VelvetUi, id: []const u8, label: []const u8, value: []const u8, focused: bool, active: bool) void {
         const font = if (focused) theme.FONT_BOLD else theme.FONT_REGULAR;
-        // Sized to the bold width, so focus never moves the other pill. A long .nfo tag is cut.
-        const shown = self.clampLines(label, theme.FONT_BOLD, theme.SIZE_METADATA, 324, 1);
+        const shown = self.pillText(label);
         open(.{
             .id = if (self.observing()) self.semanticId(.{
                 .id = id,
@@ -1215,7 +1254,7 @@ pub const VelvetUi = struct {
                 .actions = activate,
             }) else .{},
             .layout = .{
-                .sizing = fixed(self.measure(shown, theme.FONT_BOLD, theme.SIZE_METADATA) + 32.0, 38),
+                .sizing = fixed(self.libraryPillWidth(label), 38),
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
             },
             .backgroundColor = if (focused or active) theme.COLOR_BASALT else theme.withAlpha(theme.COLOR_ESPRESSO, 180),
@@ -4422,8 +4461,11 @@ pub const VelvetUi = struct {
         close();
 
         self.buildConnectionStrip(app, item);
+        self.buildDetailExtras(app);
 
-        const ok_hint: []const u8 = if (app.focus_zone == .detail_connections)
+        const ok_hint: []const u8 = if (app.focus_zone == .detail_extras and app.extra_idx < app.detail_extras.len)
+            clipOkLabel(&app.detail_extras[app.extra_idx])
+        else if (app.focus_zone == .detail_connections)
             (if (item.kind == .movie) "See all films" else "See all titles")
         else if (app.focus_zone == .detail_actions and has_remove and sel == grid_count)
             switch (app.detail_history_state) {
@@ -4455,7 +4497,8 @@ pub const VelvetUi = struct {
         const conns = app.detailConnections();
         if (conns.len == 0) return;
         const band_x: f32 = 750.0;
-        const band_y: f32 = 880.0;
+        // Extras take the line below.
+        const band_y: f32 = if (app.detail_extras.len > 0) 850.0 else 880.0;
         const band_w: f32 = 1080.0;
         const gap: f32 = 48.0;
         const slot_w = (band_w - gap * @as(f32, @floatFromInt(conns.len - 1))) / @as(f32, @floatFromInt(conns.len));
@@ -4493,6 +4536,187 @@ pub const VelvetUi = struct {
             close();
         }
         close();
+    }
+
+    /// Extras of the title: one line of slots under the connections, three at a time.
+    fn buildDetailExtras(self: *VelvetUi, app: *const core.AppState) void {
+        const extras = app.detail_extras;
+        if (extras.len == 0) return;
+        const head_w: f32 = 126;
+        const gap: f32 = 18;
+        const visible = S.DETAIL_EXTRAS_VISIBLE;
+        const slot_w = (1080.0 - head_w - gap * @as(f32, @floatFromInt(visible))) / @as(f32, @floatFromInt(visible));
+        const in_strip = app.focus_zone == .detail_extras;
+        const first = core.clips.windowStart(extras.len, if (in_strip) app.extra_idx else 0, visible);
+        openAbs(750, if (app.detail_conn_count > 0) 926 else 880, 1080, 70, 10, clay.CLAY_LEFT_TO_RIGHT, @intFromFloat(gap));
+        open(.{ .layout = .{ .sizing = fixed(head_w, 70), .padding = .{ .top = 8 }, .childGap = 6, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
+        microCaps("EXTRAS", theme.COLOR_PEWTER);
+        const at = if (in_strip) self.fmt("{d} of {d}", .{ app.extra_idx + 1, extras.len }) else self.fmt("{d}", .{extras.len});
+        text(at, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 26);
+        close();
+        for (first..@min(first + visible, extras.len)) |i| {
+            const clip = &extras[i];
+            const focused = in_strip and i == app.extra_idx;
+            const inner = slot_w - 28;
+            open(.{
+                .id = self.clipId("detail.extra", i, clip, focused),
+                .layout = .{
+                    .sizing = fixed(slot_w, 70),
+                    .padding = .{ .left = 14, .right = 14, .top = 4 },
+                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                },
+                .custom = .{ .customData = if (focused) self.lamp(12, 14, 0.065, 1.0) else null },
+            });
+            const name = self.fitText(clip.title, theme.FONT_SERIF, 26, 24, inner);
+            text(name.s, theme.FONT_SERIF, name.size, if (focused) self.dyeInk(1.0) else if (clip.isWatched()) theme.COLOR_STONE else theme.COLOR_INK, 34);
+            var buf: [96]u8 = undefined;
+            const meta = self.fitText(self.dupeStr(clip.metaLine(&buf, .brief)), theme.FONT_REGULAR, 20, 18, inner);
+            text(meta.s, theme.FONT_REGULAR, meta.size, if (focused) self.dyeMuted(1.0) else theme.COLOR_PEWTER, 26);
+            if (clip.startedFraction()) |frac| filament(inner, frac);
+            close();
+        }
+        close();
+    }
+
+    /// Quiet Champagne progress on a hairline of ivory.
+    fn filament(w: f32, frac: f32) void {
+        open(.{ .layout = .{ .sizing = fixed(w, 3) }, .backgroundColor = theme.withAlpha(theme.COLOR_INK, 56), .cornerRadius = clay_wrap.cornerRadius(1.5) });
+        rect(@max(3.0, w * frac), 3, theme.COLOR_LAMP, 1.5);
+        close();
+    }
+
+    fn clipOkLabel(clip: *const core.clips.Clip) []const u8 {
+        return if (clip.hasResume()) "Resume" else "Play";
+    }
+
+    fn clipId(self: *VelvetUi, prefix: []const u8, i: usize, clip: *const core.clips.Clip, focused: bool) clay.Clay_ElementId {
+        if (!self.observing()) return .{};
+        var buf: [96]u8 = undefined;
+        return self.semanticId(.{
+            .id = self.fmt("{s}.{d}", .{ prefix, i }),
+            .role = .list_item,
+            .label = clip.title,
+            .value = self.dupeStr(clip.metaLine(&buf, .full)),
+            .focused = focused,
+            .actions = activate,
+        });
+    }
+
+    /// One clip of a folder card or of a show's extras: a still, its name, and how far the viewer got.
+    fn clipRow(self: *VelvetUi, app: *const core.AppState, prefix: []const u8, i: usize, clip: *const core.clips.Clip, focused: bool, h: f32) void {
+        const still_h = h - 24;
+        const still_w = @round(still_h * 16.0 / 9.0);
+        // Left and right padding, the gaps, and the watched mark.
+        const inner = EP_LIST_W - still_w - 12 - 36 - 28 * 3 - 30;
+        const watched = clip.isWatched();
+        open(.{
+            .id = self.clipId(prefix, i, clip, focused),
+            .layout = .{
+                .sizing = fixed(EP_LIST_W, h),
+                .padding = .{ .left = 12, .right = 36 },
+                .childGap = 28,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.COLOR_PLATE,
+            .cornerRadius = clay_wrap.cornerRadius(14),
+            .custom = .{ .customData = if (focused) self.lamp(14, 22, 0.065, 1.0) else null },
+        });
+        const still = clip.still_path orelse "";
+        open(.{
+            .layout = .{ .sizing = fixed(still_w, still_h), .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER } },
+            .custom = .{ .customData = self.allocCustom(.{ .kind = .media_card, .payload = .{ .media_card = .{
+                .art_key = still,
+                .fallback_title = "",
+                .fallback_title_size = 0,
+                .seed = core.state.hashSeed(clip.id),
+                .is_landscape = true,
+                .scale = 1.0,
+                .luminance = if (watched and !focused) 0.62 else if (focused) 1.0 else 0.86,
+                .halo = 0.0,
+                .focus_rgb = core.Rgb.fromU8(core.AdaptivePalette.default.focus_rgb),
+                .ambient_rgb = core.Rgb.fromU8(core.AdaptivePalette.default.ambient_rgb),
+                .corner_radius = 10.0,
+                .reduced_motion = app.reduced_motion,
+                .bottom_scrim = 0.0,
+                .progress = -1.0,
+                .hairline = true,
+                .slate = still.len == 0,
+            } } }) },
+        });
+        if (still.len == 0) self.icon(.play, 30, if (focused) theme.N_INK else theme.N_STONE);
+        close();
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFixed(inner), .height = clay_wrap.sizingFit() }, .childGap = 6, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
+        text(self.fitText(clip.title, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, theme.SIZE_EPISODE_TITLE, inner).s, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, if (focused) self.dyeInk(1.0) else if (watched) theme.COLOR_BODY else theme.COLOR_INK, 40);
+        var buf: [96]u8 = undefined;
+        const meta = clip.metaLine(&buf, .full);
+        if (meta.len > 0) text(self.dupeStr(meta), theme.FONT_REGULAR, theme.SIZE_HINT, if (focused) self.dyeMuted(1.0) else theme.COLOR_STONE, 28);
+        if (clip.startedFraction()) |frac| filament(inner, frac);
+        close();
+        growX();
+        if (watched) self.ring(30, 1.0, true, if (focused) 0.95 else 0.85);
+        close();
+    }
+
+    const CLIP_LIST_TOP: f32 = 212;
+
+    /// The videos behind a folder card, laid out like Seasons & Episodes: the name on the left, the list on the right.
+    fn buildCollectionScreen(self: *VelvetUi, app: *const core.AppState) void {
+        const c = &app.collection;
+        const rows = c.folder.clips;
+        self.buildBackdrop(app, .editorial);
+        self.buildTopBar(app, app.section.label(), .arrow_left, 10);
+
+        openAbs(SERIES_LEFT_X, 160, SERIES_LEFT_W, 420, 10, clay.CLAY_TOP_TO_BOTTOM, 0);
+        textWrap(self.clampLines(c.title(), theme.FONT_SERIF, 56, SERIES_LEFT_W, 3), theme.FONT_SERIF, 56, theme.COLOR_INK, 66);
+        space(1, 18);
+        if (rows.len > 0) {
+            var watched: usize = 0;
+            for (rows) |*clip| watched += @intFromBool(clip.isWatched());
+            const count = self.fmt("{d} {s}", .{ rows.len, if (rows.len == 1) "video" else "videos" });
+            text(if (watched > 0) self.fmt("{s} · {d} watched", .{ count, watched }) else count, theme.FONT_REGULAR, theme.SIZE_METADATA, theme.COLOR_STONE, 35);
+        }
+        close();
+
+        if (c.sortable()) {
+            open(.{
+                .layout = .{ .sizing = fixed(EP_LIST_W, 38), .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT },
+                .floating = rootFloat(EP_LIST_X, CLIP_LIST_TOP - 62, 10),
+            });
+            self.libraryPill("collection.sort", self.fmt("Sort: {s}", .{c.order.label()}), @tagName(c.order), app.focus_zone == .collection_sort, false);
+            close();
+        }
+
+        if (c.status()) |message| {
+            openAbs(EP_LIST_X, CLIP_LIST_TOP, EP_LIST_W, 80, 10, clay.CLAY_TOP_TO_BOTTOM, 0);
+            textWrap(message, theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.COLOR_STONE, 40);
+            close();
+        } else {
+            const pitch = S.CLIP_ROW_H + S.CLIP_ROW_GAP;
+            const win = openGridClip(EP_LIST_X, CLIP_LIST_TOP, EP_LIST_W, EP_LIST_BOTTOM, c.scroll_y.value, pitch, S.CLIP_ROW_GAP, rows.len);
+            for (win.first..win.last) |i| {
+                self.clipRow(app, "collection.item", i, &rows[i], app.focus_zone == .collection_list and i == c.idx, S.CLIP_ROW_H);
+            }
+            close();
+            const end = @as(f32, @floatFromInt(rows.len)) * pitch - c.scroll_y.target;
+            if (CLIP_LIST_TOP + end > EP_LIST_BOTTOM) self.listFade();
+        }
+
+        const ok_label: []const u8 = if (app.focus_zone == .collection_sort)
+            (if (c.order == .name) "Sort by date added" else "Sort by name")
+        else if (c.idx < rows.len)
+            clipOkLabel(&rows[c.idx])
+        else if (c.load_failed) "Try again" else "";
+        self.buildHintsEx("Back", app.section.label(), ok_label, "", 10);
+    }
+
+    /// Obsidian fade over the bottom edge of the right-hand list, down to the bottom of the screen
+    /// (above the list at z=10, behind the hints at z=12).
+    fn listFade(self: *VelvetUi) void {
+        const clear = [4]f32{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 };
+        const solid = [4]f32{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 };
+        self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM - 64, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), 65, clear, solid, false, 11);
+        self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), theme.VIRTUAL_HEIGHT - EP_LIST_BOTTOM, solid, solid, false, 11);
     }
 
     // =========================================================================
@@ -5018,6 +5242,7 @@ pub const VelvetUi = struct {
             else
                 "No episodes listed yet";
             text(msg, theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.COLOR_PEWTER, 40);
+            self.seriesExtras(app, 0);
         } else {
             const scroll = app.episode_scroll_y.value;
             const viewport = EP_LIST_BOTTOM - EP_LIST_TOP;
@@ -5038,19 +5263,22 @@ pub const VelvetUi = struct {
                 }
                 self.episodeRow(app, ep, ei, e, h);
                 y += h + S.EPISODE_ROW_GAP;
+            } else {
+                if (skipped > 0.0) space(1, skipped - S.EPISODE_ROW_GAP);
+                self.seriesExtras(app, y);
             }
         }
         close();
-        // Seamless obsidian fade over the list's bottom edge extending cleanly to screen bottom (above list z=10, behind hints z=12).
         // Only with rows to fade: over "Loading episodes…" it would read as a stray darker rectangle.
-        if (series.episodes.len > 0) {
-            self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM - 64, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), 65, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, false, 11);
-            self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), theme.VIRTUAL_HEIGHT - EP_LIST_BOTTOM, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, false, 11);
+        if (series.episodes.len > 0 or series.extras.len > 0) {
+            self.listFade();
         }
 
         const back_label = self.fmt("Back to {s}", .{app.section.label()});
         const focused_ep = app.focusedEpisode();
-        if (app.focus_zone == .series_episodes and app.series_ep_focus == .radar and series.item != null) {
+        if (app.focus_zone == .series_extras and app.extra_idx < series.extras.len) {
+            self.buildHints(back_label, clipOkLabel(&series.extras[app.extra_idx]), "", 10);
+        } else if (app.focus_zone == .series_episodes and app.series_ep_focus == .radar and series.item != null) {
             const summary = app.radarSummary(&series.item.?) orelse "Release Radar";
             self.buildHintsEx("Back", "Episodes", self.fitText(summary, theme.FONT_REGULAR, theme.SIZE_HINT, theme.SIZE_HINT, 850).s, "", 10);
         } else if (app.focus_zone == .series_episodes and focused_ep != null and !app.household.guest()) {
@@ -5078,6 +5306,26 @@ pub const VelvetUi = struct {
         } else {
             self.buildHints(back_label, "Play", "Hold OK for sources", 10);
         }
+    }
+
+    /// Extras of the show, below its episodes in the same list. `top` is where they start in it.
+    fn seriesExtras(self: *VelvetUi, app: *const core.AppState, top: f32) void {
+        const extras = app.series.extras;
+        const scroll = app.episode_scroll_y.value;
+        const pitch = S.EXTRA_ROW_H + S.EXTRA_ROW_GAP;
+        if (extras.len == 0 or top > scroll + EP_LIST_BOTTOM - EP_LIST_TOP + 40.0) return;
+        open(.{ .layout = .{ .childGap = @intFromFloat(S.EXTRA_ROW_GAP), .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
+        open(.{ .layout = .{ .sizing = fixed(EP_LIST_W, S.EXTRAS_HEAD_H - S.EXTRA_ROW_GAP), .padding = .{ .top = 18 } } });
+        microCaps(self.fmt("EXTRAS  ·  {d}", .{extras.len}), theme.COLOR_PEWTER);
+        close();
+        const from = scroll - top - S.EXTRAS_HEAD_H;
+        const first = @min(extras.len, @as(usize, @intFromFloat(@max(0.0, @floor((from - 40.0) / pitch)))));
+        const last = @min(extras.len, first + 10);
+        if (first > 0) space(1, @as(f32, @floatFromInt(first)) * pitch - S.EXTRA_ROW_GAP);
+        for (first..last) |i| {
+            self.clipRow(app, "series.extra", i, &extras[i], app.focus_zone == .series_extras and i == app.extra_idx, S.EXTRA_ROW_H);
+        }
+        close();
     }
 
     fn episodeRow(self: *VelvetUi, app: *const core.AppState, ep: *const core.types.EpisodeItem, idx: usize, e: f32, h: f32) void {

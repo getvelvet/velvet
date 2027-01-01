@@ -911,6 +911,90 @@ fn libraryFilterShots(sim: *Sim, allocator: std.mem.Allocator, eng: *engine_mod.
     sim.dpad(.home);
 }
 
+/// Library 2.0: more tabs than fit, an open folder card in both orders, and the extras of a film
+/// with connections and of a show.
+fn libraryFolderShots(sim: *Sim, eng: *engine_mod.VelvetEngine) !void {
+    eng.setDiscoveryJson(
+        \\{"categories":[],"library":{"enabled":true,"library_only":true,"sections":["movies","tv","anime"],"has_collections":true,"custom_tabs":[
+        \\ {"id":"kids","label":"Kids"},{"id":"home","label":"Home Videos"},{"id":"concerts","label":"Concerts & Festivals Recorded Live"},{"id":"doc","label":"Documentaries"}]}}
+    );
+    const app = eng.mutableState();
+    app.openDrawer();
+    app.drawer_idx = std.mem.findScalar(core.Section, app.drawerSections(), .library) orelse return error.LibraryMissing;
+    sim.dpad(.select);
+    app.setTopTabIndex(6);
+    eng.setFeedJson(
+        \\{"feed":"library:custom:home","title":"Home Videos","section":"library","page":1,"has_more":false,"items":[
+        \\ {"id":"collection:local:home:0011223344556677","kind":"movie","title":"Summer at the Lake House 2026","overview":"7 videos","poster_path":"/sim/poster/w3a0","backdrop_path":"/sim/backdrop/w3a0"},
+        \\ {"id":"collection:local:home:0011223344556678","kind":"movie","title":"Birthdays","overview":"4 videos","poster_path":"/sim/poster/w3a1"},
+        \\ {"id":"movie:693134","kind":"movie","title":"Dune: Part Two","year":2024,"runtime_mins":166,"overview":"Paul Atreides unites with the Fremen.","poster_path":"/sim/poster/w3a2","backdrop_path":"/sim/backdrop/w3a2"},
+        \\ {"id":"series:95396","kind":"series","title":"Severance","year":2022,"ids":{"tmdb":95396},"overview":"Mark leads a team whose memories have been surgically divided.","poster_path":"/sim/poster/w3a3","backdrop_path":"/sim/backdrop/w3a3"}]}
+    , false);
+    app.focus_zone = .content_grid;
+    sim.settle(30);
+    try sim.shot("library_custom_tab.png", .none, null);
+
+    sim.dpad(.select);
+    if (app.screen_mode != .collection) return error.FolderNotOpen;
+    eng.setCollectionJson(
+        \\{"id":"collection:local:home:0011223344556677","title":"Summer at the Lake House 2026","count":7,"items":[
+        \\ {"media_id":"local:1","title":"Arrival","filename":"1.mp4","duration_secs":184,"added_at":"2026-06-01T10:00:00Z","still_path":"/sim/backdrop/w3a0","progress":{"percent":100,"watched":true}},
+        \\ {"media_id":"local:2","title":"First swim of the year, and the dog that would not come out of the water","filename":"2.mp4","duration_secs":1754,"added_at":"2026-06-02T10:00:00Z","still_path":"/sim/backdrop/w3a1","progress":{"position_secs":620,"percent":35.3,"watched":false}},
+        \\ {"media_id":"local:3","title":"Campfire","filename":"3.mp4","duration_secs":4310,"added_at":"2026-06-03T10:00:00Z"},
+        \\ {"media_id":"local:4","title":"Fireworks","filename":"4.mp4","duration_secs":402,"added_at":"2026-07-04T22:00:00Z","still_path":"/sim/backdrop/w3a2"},
+        \\ {"media_id":"local:5","title":"GOPR0231","filename":"5.mp4","added_at":"2026-07-05T10:00:00Z"},
+        \\ {"media_id":"local:6","title":"GOPR0232","filename":"6.mp4","duration_secs":61,"added_at":"2026-07-05T11:00:00Z"},
+        \\ {"media_id":"local:7","title":"Packing up","filename":"7.mp4","duration_secs":95,"added_at":"2026-07-06T10:00:00Z"}]}
+    , app.collection.gen);
+    sim.dpad(.down);
+    sim.settle(30);
+    try sim.shot("library_folder.png", .none, null);
+    for (0..9) |_| sim.dpad(.down);
+    sim.settle(30);
+    try sim.shot("library_folder_end.png", .none, null);
+    for (0..9) |_| sim.dpad(.up);
+    sim.dpad(.select);
+    sim.settle(30);
+    if (app.collection.order != .added) return error.FolderNotSorted;
+    try sim.shot("library_folder_sort.png", .none, null);
+    sim.dpad(.back);
+
+    const extras =
+        \\"extras":[
+        \\ {"id":"local:a","title":"The Sound of Arrakis","kind":"behind_the_scenes","duration_secs":1260,"progress":{"position_secs":410,"percent":32.5,"watched":false}},
+        \\ {"id":"local:b","title":"Arena, extended","kind":"deleted_scene","duration_secs":214,"progress":{"percent":100,"watched":true}},
+        \\ {"id":"local:c","title":"Denis Villeneuve and Hans Zimmer in conversation","kind":"interview","duration_secs":2712},
+        \\ {"id":"local:d","title":"Gag Reel","kind":"extra"}]}
+    ;
+    sim.dpad(.right);
+    sim.dpad(.right);
+    sim.dpad(.long_select);
+    sim.settle(5);
+    eng.setConnectionsJson(W3A_DUNE2_CONNECTIONS);
+    eng.setExtrasJson("{\"id\":\"movie:693134\"," ++ extras, app.extras_gen);
+    for (0..10) |_| sim.dpad(.down);
+    sim.settle(30);
+    if (app.focus_zone != .detail_extras) return error.ExtrasNotFocused;
+    try sim.shot("detail_extras.png", .none, null);
+    sim.dpad(.back);
+
+    sim.dpad(.right);
+    sim.dpad(.select);
+    if (app.screen_mode != .series_detail) return error.SeriesNotOpen;
+    eng.setSeriesJson(
+        \\{"item":{"id":"series:95396","kind":"series","title":"Severance","year":2022,"ids":{"tmdb":95396},"overview":"Mark leads a team whose memories have been surgically divided."},
+        \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":2}],"active_season":1,"episodes":[
+        \\ {"season":1,"episode":1,"title":"Good News About Hell","runtime_mins":57,"overview":"Mark is promoted."},
+        \\ {"season":1,"episode":2,"title":"Half Loop","runtime_mins":53,"overview":"The team trains Helly."}],
+    ++ "\n" ++ extras);
+    sim.dpad(.down);
+    sim.dpad(.down);
+    sim.settle(40);
+    if (app.focus_zone != .series_extras) return error.ExtrasNotFocused;
+    try sim.shot("series_extras.png", .none, null);
+    sim.dpad(.home);
+}
+
 /// Wave 3A captures: the Tonight lens with its bold reason, the Detail Connection Strip with
 /// focus, and the full-screen Connection Wall (stable origin strip + Champagne dot).
 fn wave3aShots(sim: *Sim, allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine) !void {
@@ -1898,6 +1982,7 @@ pub fn main(init: std.process.Init) !void {
 
     try wave3aShots(&sim, allocator, eng);
     try libraryFilterShots(&sim, allocator, eng);
+    try libraryFolderShots(&sim, eng);
 
     std.debug.print("[velvet-sim] Clay peak across capture frames: {d} elements\n", .{sim.peak_elements});
     try sim.checkTransparentPlayback();

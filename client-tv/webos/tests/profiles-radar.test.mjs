@@ -4306,3 +4306,194 @@ test("Undo on another screen brings a series back to an In Progress Library, eve
   assert.deepEqual(await episode(2, 0.6, 2), { told: [], reloads: [] });
   assert.deepEqual(await episode(2, 0.9, 3), { told: [], reloads: [] });
 });
+
+test("a folder card's videos are read for this viewer, after the progress just reported, and answer with their gen", async () => {
+  const { start, server, requests, feeds, brain, executeCommand } = shell(sam);
+  await start();
+  const answers = () => feeds.filter(f => f.kind === ABI.FeedKind.collection);
+  const saved = Promise.withResolvers();
+  const path = "library/collection/" + encodeURIComponent("collection:home/vidéos");
+  server.route = req => req.path === "progress" ? saved.promise : req.path === path && response({ title: "Trips", items: [
+    { media_id: "local:a", title: "Alps", duration_secs: 1190, progress: { position_secs: 300, duration_secs: 1190, percent: 25, watched: false } },
+    { media_id: "adapter:b", title: "Beach" }] });
+  brain.postProgress({ media_id: "local:a", position_secs: 300, percent: 25, watched: false });
+  executeCommand({ cmd: "load_collection", id: "collection:home/vidéos", gen: 4 });
+  await flush();
+  assert.equal(requests(path).length, 0);
+  saved.resolve(response({ applied: true }));
+  await flush();
+  const [req] = requests(path);
+  assert.equal(req.headers["X-Velvet-Profile"], sam);
+  assert.equal(req.headers["X-Velvet-Device"], device);
+  assert.equal(req.cache, "no-store");
+  assert.equal(answers().length, 1);
+  assert.equal(answers()[0].arg, 4);
+  assert.deepEqual(answers()[0].data.items.map(v => v.media_id), ["local:a", "adapter:b"]);
+
+  // Each plays like a film of its own, so the player finds its name, length and place.
+  const clip = brain.getIndexedMedia("local:a");
+  assert.equal(clip.kind, "movie");
+  assert.equal(clip.title, "Alps");
+  assert.equal(clip.runtime_mins, 20);
+  assert.equal(clip.progress.position_secs, 300);
+  assert.equal(brain.getIndexedMedia("adapter:b").title, "Beach");
+
+  server.route = req => req.path === path && response({ error: "not_found" }, 404);
+  executeCommand({ cmd: "load_collection", id: "collection:home/vidéos", gen: 5 });
+  await flush();
+  assert.deepEqual(answers().at(-1), { kind: ABI.FeedKind.collection, data: { missing: true }, arg: 5 });
+  server.route = req => req.path === path && response({ error: "offline" }, 503);
+  executeCommand({ cmd: "load_collection", id: "collection:home/vidéos", gen: 6 });
+  await flush();
+  assert.deepEqual(answers().at(-1), { kind: ABI.FeedKind.collection, failed: true, arg: 6 });
+});
+
+test("a folder or extras asked for by the previous viewer never reach the next one", async () => {
+  const { start, server, feeds, el, connectBrain, applySnapshots, executeCommand } = shell(sam);
+  await start();
+  const waiting = [];
+  server.route = req => {
+    if (!/^(library\/collection|media)\//.test(req.path)) return;
+    const pending = Promise.withResolvers();
+    waiting.push(pending);
+    return pending.promise;
+  };
+  applySnapshots({ collection: { title: "Sam's trips", status: null, can_retry: false, sort_label: "Name",
+    items: [{ index: 0, title: "Alps", meta: "20m", still: null, watched: false, resume: false, percent: 0 }] } });
+  assert.equal(el("collection-list").children.length, 1);
+  executeCommand({ cmd: "load_collection", id: "collection:trips", gen: 1 });
+  executeCommand({ cmd: "load_extras", media_id: "movie:7", gen: 1 });
+  await flush();
+  assert.equal(waiting.length, 2);
+  server.route = () => null;
+  server.active = "guest";
+  await connectBrain("http://brain.test:7575/");
+  await flush();
+  assert.equal(el("collection-list").children.length, 0);
+  assert.equal(el("collection-title").textContent, "");
+  waiting[0].resolve(response({ title: "Sam's trips", items: [{ media_id: "local:a" }] }));
+  waiting[1].resolve(response({ extras: [{ id: "local:x", title: "Private" }] }));
+  await flush();
+  assert.ok(!feeds.some(f => f.kind === ABI.FeedKind.collection || f.kind === ABI.FeedKind.extras));
+});
+
+test("extras come from the detail that lists them, carry only the extras, and fail silently", async () => {
+  const { start, server, calls, feeds, brain, executeCommand } = shell(sam);
+  await start();
+  const extras = [{ id: "local:x", title: "Making of", kind: "behind_the_scenes", duration_secs: 480 }];
+  for (const [cmd, path] of [
+    [{ media_id: "movie:7" }, "media/movie:7"],
+    [{ media_id: "series:42", show_id: "95396" }, "series/95396"],
+    [{ media_id: "work:9", work_id: 77 }, "works/77"],
+    [{ media_id: "al:21" }, "works/by-media/al:21"],
+  ]) {
+    server.route = req => decodeURIComponent(req.path) === path && response({ title: "T", overview: "long", extras });
+    executeCommand({ cmd: "load_extras", gen: 3, ...cmd });
+    await flush();
+    assert.equal(decodeURIComponent(calls.at(-1).path), path);
+    assert.equal(calls.at(-1).headers["X-Velvet-Profile"], sam);
+    assert.deepEqual(feeds.at(-1), { kind: ABI.FeedKind.extras, data: { extras }, arg: 3 });
+  }
+  assert.equal(brain.getIndexedMedia("local:x").kind, "movie");
+  const before = feeds.length;
+  server.route = req => req.path.startsWith("media/") && response({ error: "offline" }, 503);
+  executeCommand({ cmd: "load_extras", media_id: "movie:7", gen: 4 });
+  await flush();
+  assert.equal(feeds.length, before);
+});
+
+test("the folder screen renders its videos, sort, empty and retry states, and hints at Resume", () => {
+  const { applySnapshots, applyFrameBlock, state, frame, el } = shell();
+  frame.screen_mode = ABI.ScreenMode.collection;
+  frame.focus_zone = ABI.FocusZone.collection_list;
+  frame.clip_idx = 1;
+  const items = [
+    { index: 0, title: "<Alps>", meta: "20m · Watched", still: "/api/v1/artwork/still/a.jpg", watched: true, resume: false, percent: 0 },
+    { index: 1, title: "Beach", meta: "10m · 4m left", still: null, watched: false, resume: true, percent: 60 }];
+  const folder = { title: "Trips", status: null, can_retry: false, sort_label: "Date Added", items };
+  const show = patch => { applySnapshots({ collection: { ...folder, ...patch } }); applyFrameBlock(); };
+  const hints = () => el("hints-bar").children.map(c => c.children[0].textContent + " " + c.children.slice(1).map(x => x.textContent).join("") + (c.textContent || "")).join("|");
+  show({});
+  assert.equal(el("view-collection").hidden, false);
+  assert.equal(el("view-browse").hidden, true);
+  assert.equal(el("collection-meta").textContent, "2 videos · 1 watched");
+  assert.equal(el("collection-sort").textContent, "Sort: Date Added");
+  const rows = el("collection-list").children;
+  assert.equal(rows[0].children[1].children[0].textContent, "<Alps>");
+  assert.equal(rows[1].children[1].children[2].children[0].style.transform, "scaleX(0.600)");
+  assert.deepEqual({ ...rows[1].dataset }, { z: String(ABI.FocusZone.collection_list), i: "1" });
+  assert.match(rows[1].className, /focused/);
+  assert.doesNotMatch(rows[0].className, /focused/);
+  assert.match(hints(), /Resume/);
+  // A focus move keeps the same rows and follows with its hint.
+  frame.clip_idx = 0;
+  applyFrameBlock();
+  assert.equal(el("collection-list").children[0], rows[0]);
+  assert.match(rows[0].className, /focused/);
+  assert.match(hints(), /Play/);
+  show({ items: [], sort_label: null, status: "Couldn't load", can_retry: true });
+  assert.equal(el("collection-sort").hidden, true);
+  assert.equal(el("collection-status").dataset.z, String(ABI.FocusZone.collection_list));
+  assert.match(hints(), /Try Again/);
+  show({ items: [], sort_label: null, status: "This folder is empty", can_retry: false });
+  assert.deepEqual({ ...el("collection-status").dataset }, {});
+  assert.equal(state.snapshots.collection.items.length, 0);
+});
+
+test("Extras rows show on a film and a show only when there are any, and a folder card offers Open alone", () => {
+  const { renderDetail, renderSeries, renderHints, state, frame, el } = shell();
+  const clip = { index: 3, title: "Making of", meta: "Behind the Scenes", still: null, watched: false, resume: false, percent: 0 };
+  const detail = { item: { id: "movie:7", title: "Seven" }, actions: [], connections: [], extra_idx: 3, extra_count: 5, extras: [clip] };
+  renderDetail(detail);
+  assert.equal(el("detail-extras-wrap").hidden, false);
+  assert.equal(el("detail-extras-count").textContent, "5 extras");
+  assert.deepEqual({ ...el("detail-extras").children[0].dataset }, { z: String(ABI.FocusZone.detail_extras), i: "3" });
+  renderDetail({ ...detail, extra_count: 0, extras: [] });
+  assert.equal(el("detail-extras-wrap").hidden, true);
+  assert.equal(el("detail-extras").children.length, 0);
+
+  const series = { title: "Show", seasons: [], episodes: [], extras: [{ ...clip, index: 0 }], extra_idx: 0 };
+  renderSeries(series);
+  assert.equal(el("series-extras-heading").textContent, "EXTRAS · 1");
+  assert.equal(el("series-extras").children[0].dataset.z, String(ABI.FocusZone.series_extras));
+  renderSeries({ ...series, extras: [] });
+  assert.equal(el("series-extras-heading").hidden, true);
+  assert.equal(el("series-extras").children.length, 0);
+
+  frame.section = ABI.Section.library;
+  frame.focus_zone = ABI.FocusZone.content_grid;
+  const text = node => (node.textContent || "") + (node.children || []).map(text).join(" ");
+  state.snapshots.hero = { ok_label: "Open", has_details: false };
+  renderHints();
+  let shown = el("hints-bar").children.map(text).join("|");
+  assert.match(shown, /Open/);
+  assert.doesNotMatch(shown, /Details/);
+  state.snapshots.hero = { ok_label: "Play", has_details: true };
+  renderHints();
+  shown = el("hints-bar").children.map(text).join("|");
+  assert.match(shown, /Details/);
+});
+
+test("with more libraries than fit, whole tabs around the open one show and Sort and Filter stay", () => {
+  const { renderBrowse, el } = shell();
+  const bar = el("tab-bar");
+  const appendChild = bar.appendChild;
+  bar.appendChild = function (child) { child.offsetWidth = 150; child.hidden = false; appendChild.call(this, child); };
+  bar.clientWidth = 1000;
+  Object.defineProperty(bar, "scrollWidth", { get() { return this.children.filter(c => !c.hidden).length * 166; } });
+  const long = "A library name nobody would fit on a tab";
+  const tabs = Array.from({ length: 10 }, (_, id) => ({ id, label: id === 9 ? long : "Tab " + id }));
+  const show = tab => {
+    renderBrowse({ tabs, tab, initial_loaded: true, library_sort: "recent", library_sort_label: "Recent",
+      library_filter: { label: "Filter", active: false, focused: false } });
+    return bar.children.map((c, i) => c.hidden ? -1 : i).filter(i => i >= 0);
+  };
+  for (const tab of [0, 5, 9]) {
+    const visible = show(tab);
+    assert.ok(visible.includes(tab), `tab ${tab} is on screen`);
+    assert.deepEqual(visible.slice(-2), [10, 11]);
+    assert.ok(visible.length < 10);
+  }
+  assert.ok(bar.children[9].textContent.length <= 26);
+  assert.match(bar.children[9].textContent, /…$/);
+});

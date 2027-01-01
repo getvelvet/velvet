@@ -117,7 +117,7 @@ class ViewerProfilesTest {
             "home", "discovery", "anime/discovery", "playback/prefs", "progress", "radar", "saved",
             "watched", "history/remove", "search?q=test", "media/movie:1", "feed/saved_movies",
             "works/1/units?offset=40", "series/2/season/1", "streams/play", "streams/resolve",
-            "playback/outcome", "profiles/select", "library/facets?section=all",
+            "playback/outcome", "profiles/select", "library/facets?section=all", "library/collection/collection:home",
         )) {
             val request = request("$api/$route")
             assertEquals(route, "profile:a", request.header("X-Velvet-Profile"))
@@ -126,7 +126,7 @@ class ViewerProfilesTest {
         for (url in listOf(
             "https://brain.example.evil/tv/api/v1/home", "https://brain.example:8000/tv/api/v1/home",
             "https://brain.example/api/v1/home", "http://brain.example/tv/api/v1/home",
-            "$base/movie.mp4", "$api/home-preview", "$api/household/prefs", "$api/pairing",
+            "$base/movie.mp4", "$api/home-preview", "$api/library/collections", "$api/household/prefs", "$api/pairing",
             "$api/devices/register", "$api/identity/challenge", "$api/system/update", "$api/trailer/movie/1",
             "$api/series/2/season/1/episode/1/segments", "$api/works/1/units/1/timeline",
         )) {
