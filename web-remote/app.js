@@ -101,6 +101,7 @@
     scrubbing: false,
     catchPlan: null, // { key, at, failed?, preview, ... } for the truth line
     planning: null,
+    shortEnd: null, // where an Event stream last stopped short, in title seconds
     pausedAt: 0, // when the phone last paused, so an idled-out event session resumes first
     audience: null, // the audience this phone inherited (`velvet.audience`), kept past 4 AM
   };
@@ -111,6 +112,12 @@
   const WATCH_REPORT_MS = 10000;
   const WATCH_FORWARD_SECS = 30;
   const WATCH_BEHIND_SECS = 20;
+  /** Waits before each reconnect of a stream that got no further; then the feeder gives up. */
+  const STREAM_RETRY_MS = [0, 500, 1500, 3000];
+  /** A reconnect that buffers less than this past the old tail made no progress. */
+  const STREAM_PROGRESS_SECS = 0.5;
+  /** The same for an Event /resume, which starts at a keyframe and so maps its end a GOP late. */
+  const EVENT_PROGRESS_SECS = 12;
   const CATCH_PLAN_RETRY_MS = 30000;
   // A catch plan probes the print the TV is playing, and its commit may probe it again.
   // A stream the brain relays from an addon answers slower than a CDN (the probe alone
@@ -17904,9 +17911,8 @@
       earlyPlaylist = null;
       abortFetches();
       abortUpdate?.();
-      try {
-        if (mediaSource.readyState === "open") mediaSource.endOfStream();
-      } catch { /* closing anyway */ }
+      // No endOfStream() here: it would cut the duration to the buffered tail while the video is
+      // still attached (failWatch, /resume), and a playhead resting there would fire "ended".
       URL.revokeObjectURL(objectUrl);
     }
     // Start fetching the playlist immediately so it overlaps MediaSource sourceopen.
@@ -17953,6 +17959,7 @@
     const {
       streamUrl, src, mime, vod = true, startAt, offsetSecs = 0, eventDuration = null,
       inlineStream = null, wantsPlay, pendingSeek, onBuffered, onReady, onActivity, onFatal, onOutside,
+      sameEnd,
     } = opts;
     const MS = mediaSourceCtor();
     if (!MS || !streamUrl || typeof globalThis.ReadableStream !== "function") {
@@ -17979,6 +17986,7 @@
     let wakeResolve = null;
     let forwardSecs = WATCH_FORWARD_SECS;
     let pendingInline = inlineStream;
+    let updates = Promise.resolve();
 
     const ranges = () => (buffer ? buffer.buffered : video.buffered);
     function cursor() {
@@ -17996,6 +18004,19 @@
       }
       return 0;
     }
+    /** Where the media around the playhead stops, or null when none is buffered there. */
+    function bufferedEnd() {
+      const t = cursor();
+      const r = ranges();
+      const gap = pendingSeek() === null ? 0.3 : 2;
+      let behind = null;
+      for (let i = 0; i < r.length; i++) {
+        if (r.start(i) < t + gap && r.end(i) > t) return r.end(i);
+        // A playhead that ran dry rests at, or a hair past, the end of its range.
+        if (r.end(i) <= t && t - r.end(i) < 1) behind = r.end(i);
+      }
+      return behind;
+    }
     function streamUrlFor(mediaSecs) {
       const sep = baseStreamUrl.includes("?") ? "&" : "?";
       const titleSecs = Math.max(0, (Number(mediaSecs) || 0) + (vod ? 0 : (Number(offsetSecs) || 0)));
@@ -18008,9 +18029,10 @@
         fn();
       }
     }
-    function waitWake(ms) {
+    /** Until the next wake(), or at most `ms` when given. */
+    function waitWake(ms = null) {
       return new Promise((resolve) => {
-        const id = setTimeout(() => {
+        const id = ms === null ? 0 : setTimeout(() => {
           if (wakeResolve === done) wakeResolve = null;
           resolve();
         }, ms);
@@ -18021,7 +18043,13 @@
         wakeResolve = done;
       });
     }
+    /** SourceBuffer updates run one at a time, even when a seek's stream overtakes an append. */
     function update(run) {
+      const result = updates.then(() => runUpdate(run));
+      updates = result.catch(() => {});
+      return result;
+    }
+    function runUpdate(run) {
       return new Promise((resolve, reject) => {
         if (stopped || !buffer) {
           reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
@@ -18126,9 +18154,7 @@
       abortUpdate?.();
       fallback?.destroy();
       fallback = null;
-      try {
-        if (mediaSource.readyState === "open") mediaSource.endOfStream();
-      } catch { /* closing anyway */ }
+      // No endOfStream() here either (see createFeeder).
       URL.revokeObjectURL(objectUrl);
     }
     function fallbackToHls() {
@@ -18143,18 +18169,93 @@
       controller?.abort();
       controller = null;
       abortUpdate?.();
-      try {
-        if (mediaSource.readyState === "open") mediaSource.endOfStream();
-      } catch { /* ignore */ }
       URL.revokeObjectURL(objectUrl);
-      fallback = createFeeder(video, opts);
+      fallback = createFeeder(video, { ...opts, startAt: pendingSeek() ?? startAt });
     }
 
     let sourceOpenResolve;
     const sourceOpenPromise = new Promise((resolve) => { sourceOpenResolve = resolve; });
 
+    /**
+     * Play the stream from `fromSecs` until the title's real end, a seek or teardown. The brain
+     * drops a stream nobody reads for a minute, and a network can cut one: both stop short of the
+     * title's end, so the feeder reconnects at the buffered tail once playback needs more media.
+     */
     async function pumpFrom(fromSecs, version) {
       const current = () => !stopped && version === seekVersion;
+      const timed = Number.isFinite(eventDuration) && eventDuration > 10;
+      let from = fromSecs;
+      let furthest = null; // the furthest tail a connection reached
+      let stalls = 0; // connections in a row that got no further
+      try {
+        while (current()) {
+          const cut = await readStream(from, version, current);
+          if (!current() || cut === null) return;
+          await updates;
+          if (!current()) return;
+          const end = bufferedEnd();
+          const at = end ?? cursor();
+          const left = timed ? eventDuration - at : null;
+          const empty = end === null && !readyFired;
+          // A container can claim a little more than its media holds.
+          const nearEnd = timed && left <= Math.max(30, eventDuration * 0.05);
+          const stuck = furthest !== null && at <= furthest + STREAM_PROGRESS_SECS;
+          furthest = Math.max(at, furthest ?? at);
+          stalls = stuck ? stalls + 1 : 0;
+          const verified = nearEnd && (stalls > 0 || (!vod && sameEnd?.(at)));
+          if (!cut.error && !empty && (!timed || left <= 5 || verified)) {
+            finishStream();
+            return;
+          }
+
+          // Reconnect early while that may help; after that, play out the buffer before giving up.
+          const early = vod && stalls < 2 && !cut.final;
+          const enough = early ? Math.max(4, forwardSecs - 5) : vod ? 4 : 3;
+          while (current() && readyFired && (!wantsPlay() || !streamingAllowed || bufferedAhead() >= enough)) {
+            await waitWake();
+          }
+          if (!current()) return;
+          const failure = cut.error || new Error("stream ended early");
+          if (!vod) {
+            // Each Event generation restarts its timestamps at zero, so only /resume can go on.
+            if (!readyFired || sameEnd?.(at)) throw failure;
+            onOutside(cursor(), at);
+            return;
+          }
+          if (stalls >= STREAM_RETRY_MS.length || cut.final) {
+            if (timed && left <= 5 && !empty) finishStream();
+            else throw failure;
+            return;
+          }
+          if (stalls > 0) {
+            await new Promise((resolve) => { setTimeout(resolve, STREAM_RETRY_MS[stalls]); });
+            if (!current()) return;
+          }
+          const tail = bufferedEnd();
+          from = Math.max(0, tail === null ? cursor() : tail - 1);
+        }
+      } catch (err) {
+        if (!current()) return;
+        if (!readyFired && src) {
+          fallbackToHls();
+        } else {
+          onFatal?.(err);
+        }
+      }
+    }
+
+    function finishStream() {
+      if (mediaSource.readyState === "open" && !buffer.updating) {
+        try { mediaSource.endOfStream(); } catch { /* ignore */ }
+      }
+    }
+
+    /**
+     * Append one `/stream.mp4` reply. Resolves when it stops: `error` is null for a clean end,
+     * `final` marks a refusal no retry can change. Null means the HLS feeder took over.
+     * Throws only what a new connection cannot fix (a rejected append, a failed first request).
+     */
+    async function readStream(fromSecs, version, current) {
       const inline = version === 0 ? pendingInline : null;
       if (inline) pendingInline = null;
       const req = controller = inline?.controller || new AbortController();
@@ -18165,21 +18266,33 @@
           reader = inline.reader;
           if (inline.leftover?.byteLength) acc = inline.leftover;
           await sourceOpenPromise;
-          if (!current() || !buffer) return;
+          if (!current() || !buffer) return null;
         } else {
-          const resp = await fetch(streamUrlFor(fromSecs), {
-            signal: req.signal,
-            credentials: "same-origin",
-            cache: "no-store",
-          });
-          if (!current()) return;
-          if (resp.status === 404 || resp.status === 501 || typeof resp.body?.getReader !== "function") {
-            fallbackToHls();
-            return;
+          let resp;
+          try {
+            resp = await fetch(streamUrlFor(fromSecs), {
+              signal: req.signal,
+              credentials: "same-origin",
+              cache: "no-store",
+            });
+          } catch (error) {
+            if (!current() || readyFired) return { error };
+            throw error;
           }
-          if (!resp.ok) throw Object.assign(new Error(`HTTP ${resp.status}`), { status: resp.status });
+          if (!current()) return null;
+          const unsupported = resp.status === 404 || resp.status === 501 || typeof resp.body?.getReader !== "function";
+          // Once playing, a swap to HLS would restart the video element at 0:00.
+          if (unsupported && !readyFired) {
+            fallbackToHls();
+            return null;
+          }
+          if (unsupported || !resp.ok) {
+            const error = Object.assign(new Error(`HTTP ${resp.status}`), { status: resp.status });
+            if (!readyFired) throw error;
+            return { error, final: unsupported || resp.status < 500 };
+          }
           await sourceOpenPromise;
-          if (!current() || !buffer) return;
+          if (!current() || !buffer) return null;
           reader = resp.body.getReader();
         }
 
@@ -18280,35 +18393,22 @@
             await waitWake(250);
           }
           if (!current()) break;
-          const { done, value } = await reader.read();
-          if (!current()) break;
-          if (done) {
-            if (sawMoof && pendingFrag.byteLength > 0) {
-              await appendBytes(pendingFrag, current);
-              pendingFrag = new Uint8Array(0);
-              onBuffered?.(ranges());
-              if (!readyFired && bufferedAhead() > 0) {
-                readyFired = true;
-                onReady?.();
-              }
-            }
-            if (mediaSource.readyState === "open" && !buffer.updating) {
-              try { mediaSource.endOfStream(); } catch { /* ignore */ }
-            }
-            break;
+          let chunk;
+          try {
+            chunk = await reader.read();
+          } catch (error) {
+            return { error };
           }
-          if (!value || !value.byteLength) continue;
-          acc = concatBytes(acc, value);
+          if (!current()) break;
+          // Only whole fragments were appended, so a new connection starts on a clean parser.
+          if (chunk.done) return { error: null };
+          if (!chunk.value?.byteLength) continue;
+          acc = concatBytes(acc, chunk.value);
           await drainBoxes();
         }
-      } catch (err) {
-        if (!current() || err?.name === "AbortError") return;
-        if (!readyFired && src) {
-          fallbackToHls();
-        } else {
-          onFatal?.(err);
-        }
+        return null;
       } finally {
+        req.abort();
         if (controller === req) controller = null;
       }
     }
@@ -18719,7 +18819,18 @@
         },
         onActivity: () => touchStallTimer(media),
         onFatal: () => recoverWatch(media),
-        onOutside: (target) => resumeHere(target + watchOffset()),
+        // `end` is set when an Event stream stopped short. It is kept across the /resume, so a
+        // generation that stops at the same place again is not resumed forever.
+        onOutside: (target, end = null) => {
+          const offset = watchOffset();
+          if (end !== null) watch.shortEnd = { sid: session.sid, from: target + offset, end: end + offset };
+          resumeHere(target + offset);
+        },
+        sameEnd: (at) => {
+          const seen = watch.shortEnd;
+          const end = at + watchOffset();
+          return seen?.sid === session.sid && end >= seen.from - 1 && end <= seen.end + EVENT_PROGRESS_SECS;
+        },
       };
       watch.feeder = feederOpts.streamUrl
         ? createStreamFeeder(watchVideo, feederOpts)
@@ -23039,6 +23150,7 @@
       needsResume,
       audienceRenderKey,
       createFeeder,
+      createStreamFeeder,
       fireSleep,
       get watchState() { return watch; },
       get watchDiag() { return watchDiag; },

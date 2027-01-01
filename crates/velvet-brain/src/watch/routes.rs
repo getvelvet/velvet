@@ -102,11 +102,7 @@ impl WatchService {
     fn playing(&self, viewer: Option<&str>) -> bool {
         self.sessions.lock().unwrap().values().any(|s| {
             !s.is_closed()
-                && (s.media_idle() <= super::IDLE_TEARDOWN
-                    || s.last_progress
-                        .lock()
-                        .unwrap()
-                        .is_some_and(|at| at.elapsed() <= super::IDLE_TEARDOWN))
+                && (s.media_idle() <= super::IDLE_TEARDOWN || s.reported_playing())
                 && viewer.is_none_or(|id| id == crate::profiles::viewer_for(&s.meta.audience))
         })
     }
@@ -458,6 +454,10 @@ pub(crate) fn screen_prefers_mse_stream(screen: &ScreenCaps) -> bool {
     !(screen.native_hls && screen.prefer_native_hls) && screen.mse
 }
 
+/// The body of `/stream.mp4`. It ends cleanly only once `ffmpeg` finished the title and every
+/// fragment went out. Anything else that stops it (idle teardown, a cancel, a newer revision,
+/// a stalled source) is an error, so hyper aborts the chunked reply and the player knows to
+/// reconnect instead of taking a clean end for the end of the title.
 fn pipe_body_stream(
     pipe: Arc<super::stream::StreamPipe>,
     watch_svc: Arc<WatchService>,
@@ -478,9 +478,11 @@ fn pipe_body_stream(
         shutdown: tokio::sync::watch::Receiver<bool>,
         cancel: tokio::sync::watch::Receiver<bool>,
         prewarmed_subs: bool,
+        _reading: super::stream::ReaderGuard,
     }
 
     let body_state = StreamBodyState {
+        _reading: super::stream::ReaderGuard::new(&pipe),
         pipe,
         rx,
         seq: 0,
@@ -492,14 +494,18 @@ fn pipe_body_stream(
         prewarmed_subs: false,
     };
 
-    futures::stream::unfold(body_state, |mut st| async move {
+    let interrupted = || Err(std::io::Error::other("remux stream interrupted"));
+
+    // `None` after an error: the body is over.
+    futures::stream::unfold(Some(body_state), move |st| async move {
+        let mut st = st?;
         loop {
             if *st.shutdown.borrow()
                 || *st.cancel.borrow()
                 || st.session.is_closed()
                 || st.session.revision() != st.revision
             {
-                return None;
+                return (!st.pipe.complete_at(st.seq)).then(|| (interrupted(), None));
             }
             let pace_sess = st.session.clone();
             if let Some(chunk) = st
@@ -514,14 +520,14 @@ fn pipe_body_stream(
                     st.watch_svc
                         .maybe_prewarm_auto_embedded_subtitle(&st.session);
                 }
-                return Some((Ok::<_, std::io::Error>(chunk), st));
+                return Some((Ok::<_, std::io::Error>(chunk), Some(st)));
             }
             let prog = *st.rx.borrow_and_update();
             if prog.next_seq > st.seq {
                 continue;
             }
             if prog.failed {
-                return Some((Err(std::io::Error::other("remux stream failed")), st));
+                return Some((Err(std::io::Error::other("remux stream failed")), None));
             }
             if prog.done {
                 return None;
@@ -537,13 +543,13 @@ fn pipe_body_stream(
             };
             let changed = tokio::select! {
                 biased;
-                _ = st.shutdown.wait_for(|s| *s) => return None,
-                _ = st.cancel.wait_for(|s| *s) => return None,
+                _ = st.shutdown.wait_for(|s| *s) => return Some((interrupted(), None)),
+                _ = st.cancel.wait_for(|s| *s) => return Some((interrupted(), None)),
                 res = tokio::time::timeout(proxy::RELAY_IDLE, next) => res,
             };
             match changed {
                 Ok(Ok(())) => continue,
-                _ => return None,
+                _ => return Some((interrupted(), None)),
             }
         }
     })
@@ -606,6 +612,8 @@ pub(crate) fn framed_watch_stream_response<T: serde::Serialize>(
                             ));
                             phase = Phase::Streaming(inner);
                         }
+                        // No media went out, which the player reads as a failed start. An
+                        // error here could drop the control frame if it is still unflushed.
                         Err(_) => return None,
                     },
                     Phase::Streaming(mut inner) => {
@@ -3624,6 +3632,262 @@ pub(crate) fn sort_subtitles(subtitles: &mut [ExternalSubtitle], preferred: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::watch::stream::StreamPipe;
+    use crate::watch::{NewSession, SessionMeta, SourceRecord};
+    use futures::StreamExt;
+    use std::time::Duration;
+    use tokio::io::{AsyncWriteExt, DuplexStream};
+
+    type MediaBody = std::pin::Pin<
+        Box<dyn futures::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>,
+    >;
+
+    /// A session whose current generation is a `/stream.mp4` pipe fed by the test, not `ffmpeg`.
+    struct StreamRig {
+        watch: Arc<WatchService>,
+        session: Arc<Session>,
+        _root: tempfile::TempDir,
+    }
+
+    impl StreamRig {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let watch = Arc::new(WatchService::new(root.path()).unwrap());
+            let session = watch
+                .create_session(NewSession {
+                    source: SourceRecord::new(
+                        "stream".into(),
+                        "http://127.0.0.1:9/unused".into(),
+                        vec![],
+                        None,
+                        None,
+                        None,
+                        None,
+                        (Some("movie:42".into()), None, None),
+                    ),
+                    plan: LanePlan {
+                        lane: Lane::Direct {
+                            via: DirectVia::Brain,
+                        },
+                        handoff_reason: None,
+                        truth: String::new(),
+                        print: String::new(),
+                        mime: None,
+                    },
+                    keyframes_ms: None,
+                    cue_index: None,
+                    start_secs: 0.0,
+                    meta: SessionMeta::default(),
+                    owner_principal: "test".into(),
+                    playback_id: "stream".into(),
+                    audio_channels: None,
+                    debrid_lease: None,
+                    addon_hold: None,
+                })
+                .unwrap();
+            Self {
+                watch,
+                session,
+                _root: root,
+            }
+        }
+
+        /// Install a claimed pipe holding an init segment and `fragments` fragments.
+        async fn pipe(&self, fragments: usize) -> (Arc<StreamPipe>, DuplexStream) {
+            let (mut ffmpeg, stdout) = tokio::io::duplex(64 * 1024);
+            let pipe = StreamPipe::start_reader(
+                0,
+                None,
+                stdout,
+                Default::default(),
+                |_| {},
+                self.watch.shutdown_rx(),
+                self.session.cancel_rx(),
+            );
+            pipe.claim_reader();
+            for name in [b"ftyp", b"moov"] {
+                ffmpeg.write_all(&mp4_box(name)).await.unwrap();
+            }
+            for _ in 0..fragments {
+                for name in [b"moof", b"mdat"] {
+                    ffmpeg.write_all(&mp4_box(name)).await.unwrap();
+                }
+            }
+            let mut progress = pipe.subscribe();
+            progress
+                .wait_for(|p| p.next_seq == fragments + 1)
+                .await
+                .unwrap();
+            self.session.slot.lock().await.stream = Some(pipe.clone());
+            (pipe, ffmpeg)
+        }
+
+        fn body(&self, pipe: &Arc<StreamPipe>) -> MediaBody {
+            Box::pin(pipe_body_stream(
+                pipe.clone(),
+                self.watch.clone(),
+                self.session.clone(),
+                self.session.revision(),
+            ))
+        }
+
+        async fn has_stream(&self) -> bool {
+            self.session.slot.lock().await.stream.is_some()
+        }
+    }
+
+    fn mp4_box(name: &[u8; 4]) -> Vec<u8> {
+        [&12u32.to_be_bytes()[..], name, &[0; 4]].concat()
+    }
+
+    /// Chunks left in a body, and whether it ended cleanly (`true`) or with an error.
+    async fn drain(mut body: MediaBody) -> (usize, bool) {
+        let mut chunks = 0;
+        while let Some(item) = body.next().await {
+            if item.is_err() {
+                assert!(body.next().await.is_none(), "nothing follows the error");
+                return (chunks, false);
+            }
+            chunks += 1;
+        }
+        (chunks, true)
+    }
+
+    #[tokio::test]
+    async fn a_finished_stream_ends_cleanly_even_when_reaped_before_the_last_poll() {
+        let rig = StreamRig::new();
+        let (pipe, ffmpeg) = rig.pipe(2).await;
+        drop(ffmpeg);
+        assert_eq!(drain(rig.body(&pipe)).await, (3, true));
+
+        for ending in ["terminate", "cancel"] {
+            let rig = StreamRig::new();
+            let (pipe, ffmpeg) = rig.pipe(2).await;
+            let mut body = rig.body(&pipe);
+            drop(ffmpeg);
+            pipe.subscribe().wait_for(|p| p.done).await.unwrap();
+            for _ in 0..3 {
+                body.next().await.unwrap().unwrap();
+            }
+            match ending {
+                "terminate" => pipe.terminate().await,
+                _ => rig.session.cancel_relays(),
+            }
+            assert_eq!(drain(body).await, (0, true), "{ending}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_stopped_before_the_title_is_over_aborts_its_body() {
+        for ending in ["terminate", "cancel", "shutdown", "revision", "unread tail"] {
+            let rig = StreamRig::new();
+            let (pipe, ffmpeg) = rig.pipe(3).await;
+            let mut body = rig.body(&pipe);
+            for _ in 0..2 {
+                body.next().await.unwrap().unwrap();
+            }
+            match ending {
+                "terminate" => pipe.terminate().await,
+                "cancel" => rig.session.cancel_relays(),
+                "shutdown" => rig.watch.cancel_relays(),
+                "revision" => {
+                    rig.session
+                        .rev
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                // ffmpeg finished, but the reader had not got to the end yet.
+                _ => {
+                    drop(ffmpeg);
+                    pipe.subscribe().wait_for(|p| p.done).await.unwrap();
+                    pipe.terminate().await;
+                }
+            }
+            assert_eq!(drain(body).await, (0, false), "{ending}");
+        }
+
+        // The same while the reader is already waiting for the next fragment.
+        for ending in ["terminate", "cancel"] {
+            let rig = StreamRig::new();
+            let (pipe, _ffmpeg) = rig.pipe(1).await;
+            let waiting = tokio::spawn(drain(rig.body(&pipe)));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            match ending {
+                "terminate" => pipe.terminate().await,
+                _ => rig.session.cancel_relays(),
+            }
+            assert_eq!(waiting.await.unwrap(), (2, false), "{ending}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_goes_silent_aborts_its_body() {
+        let rig = StreamRig::new();
+        let (pipe, _ffmpeg) = rig.pipe(1).await;
+        let started = tokio::time::Instant::now();
+        assert_eq!(drain(rig.body(&pipe)).await, (2, false));
+        assert!(started.elapsed() >= proxy::RELAY_IDLE);
+    }
+
+    /// What the browser sees: hyper leaves out the terminating chunk, so the read fails.
+    #[tokio::test]
+    async fn an_interrupted_stream_is_a_failed_read_over_http() {
+        for finished in [true, false] {
+            let rig = StreamRig::new();
+            let (pipe, ffmpeg) = rig.pipe(1).await;
+            let body = axum::body::Body::from_stream(rig.body(&pipe));
+            let body = Arc::new(std::sync::Mutex::new(Some(body)));
+            let app = Router::new().route(
+                "/",
+                get(move || async move { Response::new(body.lock().unwrap().take().unwrap()) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let mut reply = reqwest::get(url).await.unwrap();
+            assert!(reply.chunk().await.unwrap().is_some());
+            if finished {
+                drop(ffmpeg);
+            } else {
+                pipe.terminate().await;
+            }
+            assert_eq!(reply.bytes().await.is_ok(), finished);
+            server.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_teardown_spares_a_connected_player_that_reports_playback() {
+        let idle = crate::watch::IDLE_TEARDOWN + Duration::from_secs(1);
+        let rig = StreamRig::new();
+        let (pipe, _ffmpeg) = rig.pipe(1).await;
+        let body = rig.body(&pipe);
+
+        // Just opened for a viewer who had been away: the idle clock is still the old one.
+        rig.session.age_media_for_tests(idle);
+        rig.watch.reap_once().await;
+        assert!(rig.has_stream().await, "a fresh stream gets its start");
+
+        tokio::time::advance(idle).await;
+        rig.session.report_activity(false);
+        rig.watch.reap_once().await;
+        assert!(rig.has_stream().await, "playing from its buffer");
+
+        // Paused, the reports stop.
+        rig.session.report_activity(true);
+        rig.watch.reap_once().await;
+        assert!(!rig.has_stream().await, "a paused player lets ffmpeg go");
+        assert!(!drain(body).await.1, "and its body does not end cleanly");
+
+        // Reports alone do not keep a stream nobody is connected to.
+        rig.session.age_media_for_tests(idle);
+        let (pipe, _ffmpeg) = rig.pipe(1).await;
+        drop(rig.body(&pipe));
+        tokio::time::advance(idle).await;
+        rig.session.report_activity(false);
+        rig.watch.reap_once().await;
+        assert!(!rig.has_stream().await);
+    }
 
     #[tokio::test]
     async fn a_session_keeps_its_own_viewer_after_the_tv_switches() {

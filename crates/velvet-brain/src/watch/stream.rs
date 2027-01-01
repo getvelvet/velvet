@@ -32,6 +32,8 @@ pub(crate) struct StreamProgress {
     /// Sequence number of the next chunk to be pushed (`0` = `ftyp+moov`, `1..` = `moof+mdat`).
     pub next_seq: usize,
     pub done: bool,
+    /// The stream stopped before `ffmpeg` finished the title, or before its reader got it all:
+    /// an error, a cancel or a teardown. `done` without `failed` is the title's real end.
     pub failed: bool,
 }
 
@@ -46,11 +48,28 @@ struct StreamRing {
     failed: bool,
 }
 
+/// Held by the HTTP body reading a pipe, so the idle reaper can tell a connected player
+/// that is letting its buffer drain from one that left.
+pub(crate) struct ReaderGuard(Arc<StreamPipe>);
+
+impl ReaderGuard {
+    pub(crate) fn new(pipe: &Arc<StreamPipe>) -> Self {
+        pipe.reading.store(true, Ordering::Release);
+        Self(pipe.clone())
+    }
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        self.0.reading.store(false, Ordering::Release);
+    }
+}
+
 /// One live streaming fMP4 `ffmpeg` generation feeding MSE over chunked HTTP.
 pub(crate) struct StreamPipe {
     /// Key matching the start position (VOD segment index, or quantized start seconds for Event).
     pub start_key: u64,
-    created: Instant,
+    created: tokio::time::Instant,
     ring: Mutex<StreamRing>,
     progress_tx: watch::Sender<StreamProgress>,
     cancel_tx: watch::Sender<bool>,
@@ -58,6 +77,8 @@ pub(crate) struct StreamPipe {
     reader_seq: AtomicUsize,
     /// True once an HTTP client has attached to this pipe (prevents double-attaching a stale cursor).
     reader_attached: AtomicBool,
+    /// True while an HTTP body holds this pipe ([`ReaderGuard`]).
+    reading: AtomicBool,
     child: tokio::sync::Mutex<Option<Supervised>>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -83,7 +104,7 @@ impl StreamPipe {
         )
     }
 
-    fn start_reader<R>(
+    pub(super) fn start_reader<R>(
         start_key: u64,
         child: Option<Supervised>,
         reader: R,
@@ -102,7 +123,7 @@ impl StreamPipe {
         };
         let pipe = Arc::new(Self {
             start_key,
-            created: Instant::now(),
+            created: tokio::time::Instant::now(),
             ring: Mutex::new(StreamRing {
                 init: None,
                 fragments: VecDeque::new(),
@@ -115,6 +136,7 @@ impl StreamPipe {
             cancel_tx: watch::channel(false).0,
             reader_seq: AtomicUsize::new(0),
             reader_attached: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
             child: tokio::sync::Mutex::new(child),
             reader_task: Mutex::new(None),
         });
@@ -148,6 +170,20 @@ impl StreamPipe {
     /// True when a pre-ignited pipe was never claimed by an HTTP reader and has sat idle past `ttl`.
     pub(crate) fn is_unclaimed_stale(&self, ttl: Duration) -> bool {
         !self.reader_attached.load(Ordering::Acquire) && self.created.elapsed() > ttl
+    }
+
+    /// True while this pipe still has a viewer although no chunk went out lately: it was only
+    /// just opened for one, or a connected one reports that it is `playing`.
+    pub(crate) fn serves_viewer(&self, startup: Duration, playing: bool) -> bool {
+        self.reader_attached.load(Ordering::Acquire)
+            && (self.created.elapsed() <= startup
+                || (playing && self.reading.load(Ordering::Acquire)))
+    }
+
+    /// True when `ffmpeg` finished the title and a reader waiting for `seq` has all of it.
+    pub(crate) fn complete_at(&self, seq: usize) -> bool {
+        let g = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        g.done && !g.failed && seq >= g.base_seq + g.fragments.len()
     }
 
     /// Read chunk `seq` (`0` = init `ftyp+moov`, `1..` = media fragment `moof+mdat`).
@@ -217,6 +253,11 @@ impl StreamPipe {
         }
         let snap = {
             let mut g = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+            // Only a finished stream whose reader already has every fragment ends cleanly.
+            let end_seq = g.base_seq + g.fragments.len();
+            if !g.done || end_seq > self.reader_seq.load(Ordering::Acquire) + 1 {
+                g.failed = true;
+            }
             g.fragments.clear();
             g.buffered_bytes = 0;
             g.done = true;
@@ -293,7 +334,7 @@ impl StreamPipe {
 
         loop {
             if *shutdown.borrow() || *session_cancel.borrow() || *cancel_rx.borrow() {
-                self.finish(false);
+                self.finish(true);
                 break;
             }
             // Apply backpressure if the ring is full so RAM stays strictly bounded.
@@ -308,18 +349,18 @@ impl StreamPipe {
                 pace_cb(true);
                 tokio::select! {
                     biased;
-                    _ = shutdown.wait_for(|s| *s) => { self.finish(false); return; }
-                    _ = session_cancel.wait_for(|s| *s) => { self.finish(false); return; }
-                    _ = cancel_rx.wait_for(|s| *s) => { self.finish(false); return; }
+                    _ = shutdown.wait_for(|s| *s) => { self.finish(true); return; }
+                    _ = session_cancel.wait_for(|s| *s) => { self.finish(true); return; }
+                    _ = cancel_rx.wait_for(|s| *s) => { self.finish(true); return; }
                     _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                 }
             }
 
             let read_res = tokio::select! {
                 biased;
-                _ = shutdown.wait_for(|s| *s) => { self.finish(false); return; }
-                _ = session_cancel.wait_for(|s| *s) => { self.finish(false); return; }
-                _ = cancel_rx.wait_for(|s| *s) => { self.finish(false); return; }
+                _ = shutdown.wait_for(|s| *s) => { self.finish(true); return; }
+                _ = session_cancel.wait_for(|s| *s) => { self.finish(true); return; }
+                _ = cancel_rx.wait_for(|s| *s) => { self.finish(true); return; }
                 res = stdout.read(&mut read_tmp) => res,
             };
 
