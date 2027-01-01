@@ -625,6 +625,39 @@ body.playing .app {
   background: var(--focus-ring);
 }
 
+/* The places in Collections, drawn like Sort and Filter: the open one keeps a faint Champagne hairline. */
+.strip-place {
+  flex-shrink: 0;
+  max-width: 340px;
+  height: 38px;
+  margin-right: 14px;
+  padding: 0 18px;
+  line-height: 36px;
+  border-radius: 19px;
+  font-size: 20px;
+  font-weight: 500;
+  color: var(--pewter);
+  background: rgba(19, 17, 16, 0.72);
+  border: 1px solid var(--hairline);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.strip-place.active {
+  color: var(--ink);
+  background: var(--basalt);
+  border-color: rgba(233, 218, 187, 0.7);
+}
+
+.strip-place.focused {
+  line-height: 34px;
+  color: var(--ink);
+  background: var(--basalt);
+  border: 2px solid var(--focus-ring);
+}
+
 /* Wall Viewport & Single-Transform Track */
 .wall-viewport {
   position: absolute;

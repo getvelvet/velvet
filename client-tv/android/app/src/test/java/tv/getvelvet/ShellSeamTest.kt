@@ -4587,6 +4587,38 @@ class ShellSeamTest {
     }
 
     @Test
+    fun aSmartPlaylistAndItsFiltersWaitForTheProgressOfTheFilmThatJustStopped() {
+        val gate = CountDownLatch(1)
+        val arrived = CountDownLatch(1)
+        progressReply = {
+            arrived.countDown()
+            gate.await(5, TimeUnit.SECONDS)
+            json("{}")
+        }
+        feedReply = { json("""{"feed":"library:shelf:new","section":"library","page":1,"has_more":false,"items":[]}""") }
+        facetsReply = { json("""{"section":"$it"}""") }
+        val context = PlayContext("movie:9", "movie", "Nine", null, null, null)
+        activity.onMediaClosing(VelvetPlaybackController.Session("https://cdn.example/a.mkv", "Nine", "", context), 600.0, 1200.0, ended = false)
+        assertTrue("progress POST started", arrived.await(5, TimeUnit.SECONDS))
+        engine.feeds.clear()
+        requests.clear()
+        // The end of playback and the Brain's word on it each ask for the playlists.
+        repeat(3) { command("""{"cmd":"load_discovery","after_watching":true}""") }
+        command("""{"cmd":"load_feed","feed":"library:shelf:new","page":1,"append":false}""")
+        command("""{"cmd":"fetch_library_facets","section":"shelf:new"}""")
+        settle()
+        val waiting = listOf("GET /api/v1/discovery", "GET /api/v1/feed/library:shelf:new?page=1", "GET /api/v1/library/facets?section=shelf%3Anew")
+        assertEquals(emptyList<String>(), waiting.filter { path -> requests.any { it.first == path } })
+        gate.countDown()
+        await("all three") { waiting.all { path -> requests.any { it.first == path } } }
+        // In its own order, which only the Brain knows.
+        assertTrue(requests.none { "sort" in it.first })
+        await("page and lists") { engine.feeds.isNotEmpty() && engine.libraryFacets.isNotEmpty() }
+        settle()
+        assertEquals("one read does for all of them", 1, requests.count { it.first == waiting[0] })
+    }
+
+    @Test
     fun everyFeedAnswerCarriesTheGenerationOfItsRequestPageAndFailureAlike() {
         engine.feeds.clear()
         engine.feedGens.clear()

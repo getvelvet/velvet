@@ -120,6 +120,9 @@ interface EngineLink {
 
     fun setDiscoveryJson(json: String)
 
+    /** The same catalog with other smart playlists in it, because something was watched. */
+    fun setDiscoveryAfterWatching(json: String) = setDiscoveryJson(json)
+
     /** What the open Library tab can be filtered by. */
     fun setLibraryFacetsJson(json: String) = Unit
 
@@ -304,7 +307,11 @@ class VelvetEngineView(
     internal var commandPoller: () -> String? = VelvetNativeBridge::nativePollCommand
 
     // Sticky state: only the latest value matters, and it is replayed after a context loss.
-    @Volatile private var discovery: Pair<Long, String>? = null
+    private class Discovery(val viewer: Long, val json: String, val afterWatching: Boolean) {
+        @Volatile var applied = false
+    }
+
+    @Volatile private var discovery: Discovery? = null
     @Volatile private var discoveryDirty = false
     @Volatile private var pairingJson: String? = null
     @Volatile private var pairingDirty = false
@@ -522,8 +529,14 @@ class VelvetEngineView(
     }
 
     /** Sticky, so it is replayed after a context loss, atomically paired with the active viewer generation. */
-    override fun setDiscoveryJson(json: String) {
-        discovery = requestedViewer to json
+    override fun setDiscoveryJson(json: String) = setDiscovery(json, afterWatching = false)
+
+    /** One that takes the place of a catalog the engine has not seen yet has more to say than what was watched. */
+    override fun setDiscoveryAfterWatching(json: String) =
+        setDiscovery(json, afterWatching = discovery?.let { it.applied || it.afterWatching } == true)
+
+    private fun setDiscovery(json: String, afterWatching: Boolean) {
+        discovery = Discovery(requestedViewer, json, afterWatching)
         discoveryDirty = true
         scheduleRender()
     }
@@ -835,7 +848,7 @@ class VelvetEngineView(
             lastFrameStatus = 0
             // Home is not replayed here: a home that leads with search results would pull the
             // viewer back to Search. onEngineRecreated republishes it without that.
-            if (discovery?.first == requestedViewer) discoveryDirty = true
+            if (discovery?.viewer == requestedViewer) discoveryDirty = true
             pairingDirty = pairingJson != null
             playbackQueueDirty = playbackQueueJson != null
             playbackDirty = playback != null
@@ -860,11 +873,14 @@ class VelvetEngineView(
         if (discoveryDirty) {
             discoveryDirty = false
             val entry = discovery
-            if (viewer != requestedViewer || (entry != null && entry.first > renderedViewer)) {
+            if (viewer != requestedViewer || (entry != null && entry.viewer > renderedViewer)) {
                 discoveryDirty = true
                 return
             }
-            if (entry != null && entry.first == renderedViewer) discoverySetter(entry.second)
+            if (entry != null && entry.viewer == renderedViewer) {
+                entry.applied = true
+                discoverySetter(if (entry.afterWatching) EnginePayloads.afterWatching(entry.json) else entry.json)
+            }
         }
         if (playbackDirty) {
             playbackDirty = false

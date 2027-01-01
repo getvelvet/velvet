@@ -1171,3 +1171,93 @@ test("Wasm32 core opens a folder card from a custom tab, sorts it, plays a video
   click("detail_extras", 0);
   assert.ok(sent.some(c => JSON.stringify(c).includes('"local:x"')), "OK plays the extra under its own id");
 });
+
+test("Wasm32 core walks Collections, its smart playlists and the wall with the D-pad alone", async () => {
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(readWasm("velvet_core.wasm"), 0);
+  const { Region, FocusZone: FZ, DpadAction: DPAD, PointerKind } = ABI;
+  let sent = [];
+  const settle = () => { host.tick(0.016); sent = sent.concat(host.drainCommands()); };
+  const give = (kind, body, arg = 0) => { assert.equal(host.feed(ABI.FeedKind[kind], JSON.stringify(body), arg), 0); settle(); };
+  const press = action => { host.dpad(DPAD[action], false); settle(); };
+  const last = cmd => sent.filter(c => c.cmd === cmd).at(-1);
+  const browse = () => host.readSnapshot(1 << Region.browse).browse;
+  const zone = () => host.u32("focus_zone");
+  const places = () => browse().strip.map(p => p.label);
+  const page = () => {
+    const load = last("load_feed");
+    give("feed", { feed: load.feed, section: "library", page: 1, has_more: false, items: [
+      { id: "movie:1", kind: "movie", title: "One" }, { id: "movie:2", kind: "movie", title: "Two" }] }, feedArg(load));
+    return load;
+  };
+  const shelf = (id, label) => ({ id, label, feed: "library:shelf:" + id });
+  const catalog = library => ({ categories: [], library: { enabled: true, library_only: true, sections: ["movies"], ...library } });
+  const both = { has_collections: true, shelves: [shelf("new", "New to You"), shelf("noir", "Noir")] };
+
+  give("home", { rails: [] });
+  // Folders alone are the whole tab, as before.
+  give("discovery", catalog({ has_collections: true }));
+  while (browse().tabs[browse().tab].label !== "Collections") press("right");
+  page();
+  assert.deepEqual(browse().strip, []);
+  press("down");
+  assert.equal(zone(), FZ.content_grid);
+  press("up");
+  assert.equal(zone(), FZ.top_tabs);
+
+  give("discovery", catalog(both));
+  assert.equal(browse().tabs.filter(t => /Collections|New|Noir/.test(t.label)).length, 1, "the top bar stays as it is");
+  assert.deepEqual(places(), ["Folders", "New to You", "Noir"]);
+  assert.equal(page().feed, "library:collections");
+  press("down");
+  assert.equal(zone(), FZ.category_strip);
+  press("right");
+  assert.equal(browse().strip_idx, 1);
+  const own = last("load_feed");
+  assert.equal(own.feed, "library:shelf:new");
+  assert.ok(!("sort" in own), "its own order is the Brain's to know");
+  assert.equal(last("fetch_library_facets").section, "shelf:new");
+  assert.deepEqual([browse().library_sort, browse().library_sort_label], ["playlist", "Playlist"]);
+  give("library_facets", { section: "shelf:new", genres: ["Noir"], tags: [], sources: [] });
+  page();
+  press("down");
+  assert.equal(zone(), FZ.content_grid);
+  press("up");
+  assert.equal(zone(), FZ.category_strip);
+  press("up");
+  assert.equal(zone(), FZ.top_tabs);
+  press("up");
+  assert.equal(browse().library_sort_focused, true);
+  press("select");
+  assert.equal(page().feed, "library:shelf:new:recent");
+  press("right");
+  press("select");
+  press("down");
+  press("right");
+  press("select");
+  press("back");
+  const filtered = last("load_feed");
+  assert.deepEqual([filtered.feed, filtered.genre], ["library:shelf:new:recent", "Noir"]);
+  page();
+
+  // Its last title was watched: the folders are next, and focus is somewhere that is there.
+  press("down");
+  press("down");
+  press("down");
+  assert.equal(zone(), FZ.content_grid);
+  sent = [];
+  give("history_action", { action: "watch_changed", ok: true, media_id: "movie:1" });
+  assert.deepEqual(last("load_discovery"), { cmd: "load_discovery", after_watching: true });
+  assert.equal(last("load_feed").feed, "library:shelf:new:recent");
+  give("discovery", { after_watching: true, ...catalog({ ...both, shelves: both.shelves.slice(1) }) });
+  assert.deepEqual([places(), browse().strip_idx], [["Folders", "Noir"], 0]);
+  assert.equal(last("load_feed").feed, "library:collections");
+  assert.equal(zone(), FZ.category_strip);
+
+  host.pointer(PointerKind.click, FZ.category_strip, 1);
+  settle();
+  assert.equal(last("load_feed").feed, "library:shelf:noir");
+  // Only playlists: no folders to go to.
+  give("discovery", catalog({ shelves: both.shelves }));
+  assert.deepEqual([places(), browse().strip_idx], [["New to You", "Noir"], 1]);
+});

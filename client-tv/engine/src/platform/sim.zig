@@ -995,6 +995,46 @@ fn libraryFolderShots(sim: *Sim, eng: *engine_mod.VelvetEngine) !void {
     sim.dpad(.home);
 }
 
+/// Smart playlists in Collections: the row with focus on a playlist, more of them than fit with the
+/// open one in the middle, and one that is empty.
+fn libraryShelfShots(sim: *Sim, eng: *engine_mod.VelvetEngine) !void {
+    eng.setDiscoveryJson(
+        \\{"categories":[],"library":{"enabled":true,"library_only":true,"sections":["movies","tv","anime"],"has_collections":true,"shelves":[
+        \\ {"id":"new","label":"New to You"},{"id":"noir","label":"Noir Nights"},{"id":"short","label":"Under 100 Minutes"},
+        \\ {"id":"restored","label":"4K Restorations & Criterion Editions We Own"},{"id":"rewatch","label":"Rewatch Pile"},{"id":"kids","label":"Saturday Morning Cartoons"},
+        \\ {"id":"villeneuve","label":"Denis Villeneuve"},{"id":"nineties","label":"Nineties Thrillers"},{"id":"halloween","label":"Halloween"},
+        \\ {"id":"winter","label":"Winter Comfort"},{"id":"docs","label":"Documentaries"},{"id":"miniseries","label":"Miniseries"}]}}
+    );
+    const app = eng.mutableState();
+    app.openDrawer();
+    app.drawer_idx = std.mem.findScalar(core.Section, app.drawerSections(), .library) orelse return error.LibraryMissing;
+    sim.dpad(.select);
+    while (app.activeLibraryTabKind() != .collections) sim.dpad(.right);
+    sim.dpad(.down);
+    sim.dpad(.right);
+    const items =
+        \\ {"id":"movie:693134","kind":"movie","title":"Dune: Part Two","year":2024,"runtime_mins":166,"overview":"Paul Atreides unites with the Fremen.","poster_path":"/sim/poster/w3a2","backdrop_path":"/sim/backdrop/w3a2"},
+        \\ {"id":"series:95396","kind":"series","title":"Severance","year":2022,"ids":{"tmdb":95396},"overview":"Mark leads a team.","poster_path":"/sim/poster/w3a3","backdrop_path":"/sim/backdrop/w3a3"},
+        \\ {"id":"movie:1","kind":"movie","title":"Arrival","year":2016,"poster_path":"/sim/poster/w3a0"},
+        \\ {"id":"movie:2","kind":"movie","title":"Sicario","year":2015,"poster_path":"/sim/poster/w3a1"}]}
+    ;
+    eng.setFeedJson("{\"feed\":\"library:shelf:new\",\"items\":[" ++ items, false);
+    sim.settle(30);
+    if (app.focus_zone != .category_strip) return error.PlacesNotFocused;
+    try sim.shot("library_shelf.png", .none, null);
+    for (0..5) |_| sim.dpad(.right);
+    eng.setFeedJson("{\"feed\":\"library:shelf:kids\",\"items\":[" ++ items, false);
+    sim.dpad(.down);
+    sim.settle(30);
+    try sim.shot("library_shelf_wall.png", .none, null);
+    sim.dpad(.up);
+    sim.dpad(.right);
+    eng.setFeedJson("{\"feed\":\"library:shelf:villeneuve\",\"items\":[]}", false);
+    sim.settle(30);
+    try sim.shot("library_shelf_empty.png", .none, null);
+    sim.dpad(.home);
+}
+
 /// Wave 3A captures: the Tonight lens with its bold reason, the Detail Connection Strip with
 /// focus, and the full-screen Connection Wall (stable origin strip + Champagne dot).
 fn wave3aShots(sim: *Sim, allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine) !void {
@@ -1983,6 +2023,7 @@ pub fn main(init: std.process.Init) !void {
     try wave3aShots(&sim, allocator, eng);
     try libraryFilterShots(&sim, allocator, eng);
     try libraryFolderShots(&sim, eng);
+    try libraryShelfShots(&sim, eng);
 
     std.debug.print("[velvet-sim] Clay peak across capture frames: {d} elements\n", .{sim.peak_elements});
     try sim.checkTransparentPlayback();

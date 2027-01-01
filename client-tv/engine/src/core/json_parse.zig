@@ -405,10 +405,10 @@ pub fn parseResumePrompt(a: Allocator, bytes: []const u8) !types.ResumePromptPay
     return out;
 }
 
-/// `custom_tabs` of the Library summary. A tab whose feed the engine could not name is left out.
-fn customTabs(r: *Cursor) Error![]types.LibraryCustomTab {
+/// `custom_tabs` or `shelves` of the Library summary. One whose feed the engine could not name is left out.
+fn libraryPlaces(r: *Cursor) Error![]types.LibraryPlace {
     if (!try r.begin('[')) return &.{};
-    var list: std.ArrayList(types.LibraryCustomTab) = .empty;
+    var list: std.ArrayList(types.LibraryPlace) = .empty;
     errdefer {
         for (list.items) |*tab| tab.deinit(r.a);
         list.deinit(r.a);
@@ -446,7 +446,9 @@ pub fn parseDiscovery(a: Allocator, bytes: []const u8) !types.DiscoveryCatalog {
     errdefer library.deinit(a);
     var obj = Object{};
     defer obj.deinit(a);
-    while (try r.field(enum { categories, library }, &obj)) |top_key| switch (top_key) {
+    var after_watching = false;
+    while (try r.field(enum { categories, library, after_watching }, &obj)) |top_key| switch (top_key) {
+        .after_watching => after_watching = (try r.boolean()) orelse false,
         .categories => {
             if (!try r.begin('[')) continue;
             var arr = Array{};
@@ -477,11 +479,12 @@ pub fn parseDiscovery(a: Allocator, bytes: []const u8) !types.DiscoveryCatalog {
             if (!try r.begin('{')) continue;
             var lib_obj = Object{};
             defer lib_obj.deinit(a);
-            while (try r.field(enum { enabled, library_only, sections, custom_tabs, has_collections }, &lib_obj)) |lk| switch (lk) {
+            while (try r.field(enum { enabled, library_only, sections, custom_tabs, has_collections, shelves }, &lib_obj)) |lk| switch (lk) {
                 .enabled => library.enabled = (try r.boolean()) orelse false,
                 .library_only => library.library_only = (try r.boolean()) orelse false,
                 .has_collections => library.has_collections = (try r.boolean()) orelse false,
-                .custom_tabs => library.custom_tabs = try customTabs(&r),
+                .custom_tabs => library.custom_tabs = try libraryPlaces(&r),
+                .shelves => library.shelves = try libraryPlaces(&r),
                 .sections => {
                     if (!try r.begin('[')) continue;
                     var sarr = Array{};
@@ -503,7 +506,7 @@ pub fn parseDiscovery(a: Allocator, bytes: []const u8) !types.DiscoveryCatalog {
         },
     };
     try r.finish();
-    return .{ .categories = try list.toOwnedSlice(a), .library = library };
+    return .{ .categories = try list.toOwnedSlice(a), .library = library, .after_watching = after_watching };
 }
 
 /// Parses `velvet_proto::PairingInfo` JSON.

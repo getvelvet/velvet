@@ -210,6 +210,9 @@ sealed interface EngineCommand {
 
     data class FetchLibraryFacets(val section: String) : EngineCommand
 
+    /** Something was watched, so the Library may have other smart playlists to show now. */
+    data object RefreshLibraryShelves : EngineCommand
+
     /** The videos behind a `collection:*` folder card. [gen] goes back with the answer. */
     data class LoadCollection(val id: String, val gen: Int) : EngineCommand
 
@@ -596,6 +599,7 @@ sealed interface EngineCommand {
                     )
                 }
                 "fetch_library_facets" -> o.str("section")?.let(::FetchLibraryFacets)
+                "load_discovery" -> RefreshLibraryShelves.takeIf { o.optBoolean("after_watching") }
                 "load_collection" -> o.str("id")?.let { LoadCollection(it, o.intOrNull("gen") ?: 0) }
                 "load_extras" -> o.str("media_id")?.let {
                     LoadExtras(it, o.str("show_id"), o.longOrNull("work_id")?.takeIf { id -> id > 0L }, o.intOrNull("gen") ?: 0)
@@ -1461,6 +1465,9 @@ object EnginePayloads {
 
     /** The same for the `load_extras` of such a title. */
     const val NO_EXTRAS = """{"extras":[]}"""
+
+    /** [catalog], a JSON object, read again only because something was watched: what is on screen stays good. */
+    fun afterWatching(catalog: String): String = """{"after_watching":true,""" + catalog.substringAfter('{')
 
     /** Idempotent close for the engine's source picker; no-op when already closed. */
     const val CLOSE_PICKER = """{"close":true}"""

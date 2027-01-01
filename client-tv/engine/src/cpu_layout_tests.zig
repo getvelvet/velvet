@@ -710,3 +710,50 @@ test "the tabs that fit never push Sort and Filter out of the bar, however wide 
         try expect(pill.bounds.x + pill.bounds.w <= 88 + 1744 + 0.5);
     }
 }
+
+test "the places in Collections are one row of whole pills around the open one, clear of the wall" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    app.setReducedMotion(true);
+    var json: std.Io.Writer.Allocating = .init(alloc);
+    defer json.deinit();
+    try json.writer.writeAll("{\"categories\":[],\"library\":{\"enabled\":true,\"has_collections\":true,\"shelves\":[");
+    for (0..20) |i| try json.writer.print("{s}{{\"id\":\"s{d}\",\"label\":\"Smart playlist number {d}, with a name that goes on\"}}", .{ if (i > 0) "," else "", i, i });
+    try json.writer.writeAll("]}}");
+    try app.setDiscoveryJson(json.written());
+    app.openDrawer();
+    app.drawer_idx = std.mem.findScalar(core.types.Section, app.drawerSections(), .library).?;
+    app.onDpad(.select);
+    app.onDpad(.down);
+    for (0..21) |at| {
+        if (at > 0) app.onDpad(.right);
+        try expectEqual(at, app.libraryPlaceIndex());
+        try app.setFeedJson(try std.fmt.bufPrint(&feed_buf, "{{\"feed\":\"library:{s}{s}\",\"items\":[{{\"id\":\"movie:1\",\"kind\":\"movie\",\"title\":\"One\"}}]}}", .{
+            if (at == 0) "collections" else "shelf:", if (at == 0) "" else app.categoryAt(app.tab, at).?.id,
+        }), false);
+        try settle(cpu);
+        var shown: usize = 0;
+        var open_seen = false;
+        var next_seen = at == 20;
+        for (0..21) |i| {
+            var id: [32]u8 = undefined;
+            const pill = cpu.driver.find(try std.fmt.bufPrint(&id, "library.place.{d}", .{i})) orelse continue;
+            shown += 1;
+            try expect(pill.bounds.x >= 88 - 0.5 and pill.bounds.x + pill.bounds.w <= 88 + 1744 + 0.5);
+            try expect(pill.bounds.y > 479 and pill.bounds.y + pill.bounds.h < 592);
+            if (i == at) {
+                open_seen = true;
+                try expect(pill.focused);
+                try expectEqualStrings("selected", pill.value);
+            }
+            if (i == at + 1) next_seen = true;
+        }
+        try expect(open_seen and next_seen and shown >= 3 and shown < 21);
+    }
+    try expectEqualStrings("Sort: Playlist", (try node(cpu, "library.sort")).label);
+}
+
+var feed_buf: [256]u8 = undefined;

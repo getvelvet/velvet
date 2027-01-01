@@ -7,7 +7,7 @@ const types = @import("types.zig");
 const Text = @import("household.zig").Text;
 const Allocator = std.mem.Allocator;
 
-/// A longer id would not fit the feed key whole. Such a tab is left out, never cut short.
+/// A longer id would not fit the feed key whole. Such a tab or shelf is left out, never cut short.
 pub const TAB_ID_BYTES = 128;
 
 /// The Library tab a feed or a list of facets belongs to, as in `library:<scope>` and `section=<scope>`.
@@ -19,13 +19,17 @@ pub const Scope = union(enum) {
     collections,
     /// A library with a tab of its own, by its id.
     custom: Text(TAB_ID_BYTES),
+    /// A smart playlist under Collections, by its id.
+    shelf: Text(TAB_ID_BYTES),
 
     const CUSTOM = "custom:";
-    pub const WIRE_BYTES = CUSTOM.len + TAB_ID_BYTES;
+    const SHELF = "shelf:";
+    pub const WIRE_BYTES = CUSTOM.len + TAB_ID_BYTES; // the longer of the two
 
     pub fn wireName(self: *const Scope, buf: *[WIRE_BYTES]u8) []const u8 {
         return switch (self.*) {
             .custom => |*id| std.fmt.bufPrint(buf, CUSTOM ++ "{s}", .{id.get()}) catch unreachable,
+            .shelf => |*id| std.fmt.bufPrint(buf, SHELF ++ "{s}", .{id.get()}) catch unreachable,
             else => @tagName(self.*),
         };
     }
@@ -34,6 +38,10 @@ pub const Scope = union(enum) {
         if (std.mem.startsWith(u8, s, CUSTOM)) {
             const id = s[CUSTOM.len..];
             return if (validTabId(id)) customTab(id) else null;
+        }
+        if (std.mem.startsWith(u8, s, SHELF)) {
+            const id = s[SHELF.len..];
+            return if (validTabId(id)) playlist(id) else null;
         }
         inline for (.{ .all, .movies, .tv, .anime, .collections }) |fixed| {
             if (std.mem.eql(u8, s, @tagName(fixed))) return fixed;
@@ -47,11 +55,21 @@ pub const Scope = union(enum) {
         return out;
     }
 
+    pub fn playlist(id: []const u8) Scope {
+        var out = Scope{ .shelf = .{} };
+        out.shelf.set(id);
+        return out;
+    }
+
     pub fn eql(a: ?Scope, b: ?Scope) bool {
         const x = &(a orelse return b == null);
         const y = &(b orelse return false);
         if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*)) return false;
-        return x.* != .custom or std.mem.eql(u8, x.custom.get(), y.custom.get());
+        return switch (x.*) {
+            .custom => |*id| std.mem.eql(u8, id.get(), y.custom.get()),
+            .shelf => |*id| std.mem.eql(u8, id.get(), y.shelf.get()),
+            else => true,
+        };
     }
 };
 

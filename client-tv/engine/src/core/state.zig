@@ -8,10 +8,10 @@ const personal = @import("household.zig");
 const library_filter = @import("library_filter.zig");
 const clips = @import("clips.zig");
 
-/// Room for the longest feed key: `library:custom:<id>:az`.
+/// Room for the longest feed key: `library:custom:<id>:recent`.
 pub const FEED_KEY_BYTES: usize = 192;
 comptime {
-    std.debug.assert("library:".len + library_filter.Scope.WIRE_BYTES + ":az".len <= FEED_KEY_BYTES);
+    std.debug.assert("library:".len + library_filter.Scope.WIRE_BYTES + ":recent".len <= FEED_KEY_BYTES);
 }
 
 pub const MAX_CARD_ANIM: usize = 64;
@@ -1223,6 +1223,12 @@ pub const AppState = struct {
     library_tab_idx: usize = 0,
     /// Active sort order inside `Library` (`Recent` vs `A–Z`).
     library_sort: types.LibrarySort = .recent,
+    /// The smart playlist open in Collections, by its id. Empty for the folders.
+    library_shelf: personal.Text(library_filter.TAB_ID_BYTES) = .{},
+    /// The order picked for that playlist. Null keeps its own.
+    library_shelf_sort: ?types.LibrarySort = null,
+    /// The title to be on again once a wall reloaded after watching has it.
+    library_return: ?LibraryReturn = null,
     /// True when focus in `.top_tabs` is parked on the right-aligned Library sort pill.
     library_sort_focused: bool = false,
     /// The same for the Filter pill next to it. At most one of the two is set.
@@ -2324,6 +2330,10 @@ pub const AppState = struct {
             self.feed_has_more = page.has_more;
             self.feed_loading = false;
             self.syncSavedArrivalFlags();
+            if (self.returnToLibraryPlace()) {
+                self.syncFocusTargets(false);
+                self.snapGridScroll();
+            }
             if (dropped) self.topUpThinFeed();
             return;
         }
@@ -2357,6 +2367,7 @@ pub const AppState = struct {
         {
             self.focus_zone = .content_grid;
         }
+        _ = self.returnToLibraryPlace();
         self.clampSelection();
         self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
@@ -2469,7 +2480,8 @@ pub const AppState = struct {
         @memcpy(old_key_copy[0..old_key_len], old_key);
         // Addon shelves arrive one addon at a time, so a list is remembered by its id, not its place.
         var list_id_buf: [FEED_KEY_BYTES]u8 = undefined;
-        const list_id = if (self.categoryAt(.lists, self.list_idx)) |cat| blk: {
+        const list_cat = if (self.section == .library) null else self.categoryAt(.lists, self.list_idx);
+        const list_id = if (list_cat) |cat| blk: {
             const n = @min(cat.id.len, list_id_buf.len);
             @memcpy(list_id_buf[0..n], cat.id[0..n]);
             break :blk list_id_buf[0..n];
@@ -2482,6 +2494,9 @@ pub const AppState = struct {
         const had_discovery = self.discovery != null;
         const was_library_enabled = self.library_enabled;
         const prev_lib_tab = self.activeLibraryTab().scope();
+        const prev_lib_scope = self.libraryScope();
+        // After watching, whatever goes by the watch state has been asked for again already.
+        const same_titles = cat.after_watching and if (self.discovery) |*old| old.library.sameTabs(&cat.library) else false;
         if (self.discovery) |*old| old.deinit(self.allocator);
         self.discovery = cat;
         const lib = self.discovery.?.library;
@@ -2498,16 +2513,22 @@ pub const AppState = struct {
             if (self.tab != .continue_watching and self.tab != .newly_ready) self.requestFeed(1, false);
         } else if (self.section == .library) {
             self.reanchorLibraryTab(prev_lib_tab);
+            self.settleLibraryShelf();
             if (!self.hasLibrarySortControl()) {
                 self.blurLibraryControls();
                 self.closeLibraryFilters();
             }
             const tab = self.libraryScope();
-            const tab_changed = !library_filter.Scope.eql(tab, prev_lib_tab);
-            if (tab_changed) self.focused_item_idx = 0;
-            if (tab != null and (tab_changed or had_discovery)) {
+            const tab_changed = !library_filter.Scope.eql(tab, prev_lib_scope);
+            if (tab_changed) {
+                self.focused_item_idx = 0;
+                self.library_return = null;
+            }
+            if (tab != null and (tab_changed or (had_discovery and !same_titles))) {
                 if (self.screen_mode == .browse) {
+                    const returning = self.returningToLibraryPlace();
                     self.requestFeed(1, false);
+                    if (returning) self.followLibraryPlace();
                 } else {
                     self.clearFeed();
                     self.feed_has_more = false;
@@ -2521,7 +2542,7 @@ pub const AppState = struct {
         }
         // An open folder may hold what this viewer may no longer see, or be gone. So may extras. The
         // first catalog brings the Library, and a title opened from a cached Home asks for its extras now.
-        if (!self.playback.active and (had_discovery or self.screen_mode != .collection)) self.refreshClips();
+        if (!same_titles and !self.playback.active and (had_discovery or self.screen_mode != .collection)) self.refreshClips();
         if (was_library_enabled != self.library_enabled and self.drawer.open) {
             self.drawer_idx = if (on_profiles) self.drawerSections().len else self.drawerIndexOf(keep_sec);
         }
@@ -3355,7 +3376,7 @@ pub const AppState = struct {
 
         const detail_matches = if (self.detail_item) |*d| mediaIdsMatch(d.id, payload.media_id) else false;
         if (payload.ok and payload.action.changesWatchState()) {
-            self.reloadWatchFilteredLibrary();
+            self.refreshLibraryAfterWatching();
             self.refreshClipsWith(payload.media_id);
         }
 
@@ -4613,7 +4634,7 @@ pub const AppState = struct {
                 if (self.isHistoryTab()) {
                     self.requestFeed(1, false);
                 }
-                self.reloadWatchFilteredLibrary();
+                self.refreshLibraryAfterWatching();
                 self.refreshClips();
             }
         }
@@ -4718,7 +4739,7 @@ pub const AppState = struct {
         if (self.isHistoryTab()) {
             self.requestFeed(1, false);
         }
-        self.reloadWatchFilteredLibrary();
+        self.refreshLibraryAfterWatching();
         self.refreshClips();
         self.syncCaptionSafeRect();
         self.syncPlaybackOverlayState();
@@ -4854,7 +4875,7 @@ pub const AppState = struct {
 
     pub const LibraryTab = struct {
         kind: LibraryTabKind,
-        custom: ?*const types.LibraryCustomTab = null,
+        custom: ?*const types.LibraryPlace = null,
 
         pub fn label(self: LibraryTab) []const u8 {
             return switch (self.kind) {
@@ -4868,7 +4889,8 @@ pub const AppState = struct {
             };
         }
 
-        /// What its feed and facets are called. Continue Watching is a Home rail and has neither.
+        /// What its feed and facets are called. Continue Watching is a Home rail and has neither. In
+        /// Collections a smart playlist can be open instead (see `libraryScope`).
         pub fn scope(self: LibraryTab) ?library_filter.Scope {
             return switch (self.kind) {
                 .continue_watching => null,
@@ -4906,9 +4928,14 @@ pub const AppState = struct {
         }
     };
 
-    fn libraryCustomTabs(self: *const AppState) []const types.LibraryCustomTab {
+    fn libraryCustomTabs(self: *const AppState) []const types.LibraryPlace {
         if (!self.library_enabled) return &.{};
         return if (self.discovery) |*d| d.library.custom_tabs else &.{};
+    }
+
+    fn libraryShelves(self: *const AppState) []const types.LibraryPlace {
+        if (!self.library_enabled) return &.{};
+        return if (self.discovery) |*d| d.library.shelves else &.{};
     }
 
     fn libraryHasCollections(self: *const AppState) bool {
@@ -4918,7 +4945,8 @@ pub const AppState = struct {
     fn libraryTabs(self: *const AppState) LibraryTabs {
         var fixed = std.EnumSet(LibraryTabKind).empty;
         const any = self.library_has_movies or self.library_has_tv or self.library_has_anime;
-        const collections = self.libraryHasCollections();
+        // However many smart playlists there are, they share this one tab with the folders.
+        const collections = self.libraryHasCollections() or self.libraryShelves().len > 0;
         const apart = collections or self.libraryCustomTabs().len > 0;
         if (self.library_only) fixed.insert(.continue_watching);
         // What has a tab of its own is in none of these, so they can all be empty.
@@ -4978,6 +5006,59 @@ pub const AppState = struct {
         self.library_tab_idx = self.defaultLibraryTabIndex();
     }
 
+    // ---- Smart playlists in Collections: a row of places under the tabs, the folders first
+
+    /// Whether Collections is open and has that row. Without playlists it is just the folders.
+    pub fn hasLibraryPlaces(self: *const AppState) bool {
+        return self.section == .library and self.libraryShelves().len > 0 and self.activeLibraryTabKind() == .collections;
+    }
+
+    fn libraryShelfAt(self: *const AppState) ?usize {
+        for (self.libraryShelves(), 0..) |*shelf, i| {
+            if (std.mem.eql(u8, shelf.id, self.library_shelf.get())) return i;
+        }
+        return null;
+    }
+
+    /// The smart playlist on screen, or null for anything else. Without folders the first one opens.
+    fn openLibraryShelf(self: *const AppState) ?*const types.LibraryPlace {
+        if (!self.hasLibraryPlaces()) return null;
+        const at = self.libraryShelfAt() orelse if (self.libraryHasCollections()) return null else 0;
+        return &self.libraryShelves()[at];
+    }
+
+    /// Where the open place is in the row.
+    pub fn libraryPlaceIndex(self: *const AppState) usize {
+        const at = self.libraryShelfAt() orelse return 0;
+        return at + @intFromBool(self.libraryHasCollections());
+    }
+
+    pub fn openLibraryPlace(self: *AppState, idx: usize) void {
+        self.user_navigated = true;
+        if (!self.hasLibraryPlaces() or idx == self.libraryPlaceIndex()) return;
+        const folders = @intFromBool(self.libraryHasCollections());
+        const shelves = self.libraryShelves();
+        if (idx >= folders + shelves.len) return;
+        self.stopTrailerIfActive();
+        self.blurLibraryControls();
+        self.library_shelf.set(if (idx < folders) "" else shelves[idx - folders].id);
+        self.library_shelf_sort = null;
+        self.focused_item_idx = 0;
+        self.loadLibraryTab();
+        self.syncFocusTargets(false);
+        self.snapGridScroll();
+    }
+
+    /// Forgets a playlist that is gone, so that one back later takes nobody away from what they
+    /// opened since, and remembers the one on screen, so that it stays when others arrive before it.
+    fn settleLibraryShelf(self: *AppState) void {
+        if (self.libraryShelfAt() == null) {
+            self.library_shelf = .{};
+            self.library_shelf_sort = null;
+        }
+        if (self.openLibraryShelf()) |shelf| self.library_shelf.set(shelf.id);
+    }
+
     pub fn isContinueWatchingTab(self: *const AppState) bool {
         if (self.section == .saved) return false;
         if (self.section == .library) return self.activeLibraryTabKind() == .continue_watching;
@@ -5012,11 +5093,44 @@ pub const AppState = struct {
         return self.section == .library and self.activeLibraryTabKind() != .continue_watching;
     }
 
+    /// The order of the open wall. Null is a smart playlist in its own.
+    fn shownLibrarySort(self: *const AppState) ?types.LibrarySort {
+        return if (self.openLibraryShelf() != null) self.library_shelf_sort else self.library_sort;
+    }
+
+    pub fn librarySortLabel(self: *const AppState) []const u8 {
+        return if (self.shownLibrarySort()) |sort| sort.label() else "Playlist";
+    }
+
+    pub fn librarySortWire(self: *const AppState) []const u8 {
+        return if (self.shownLibrarySort()) |sort| sort.wire() else "playlist";
+    }
+
+    /// What OK on the Sort pill does next.
+    pub fn librarySortHint(self: *const AppState) []const u8 {
+        return switch (self.nextLibrarySort() orelse return "Playlist order") {
+            .recent => "Sort Recent",
+            .az => "Sort A–Z",
+        };
+    }
+
+    fn nextLibrarySort(self: *const AppState) ?types.LibrarySort {
+        const sort = self.shownLibrarySort() orelse return .recent;
+        if (sort == .recent) return .az;
+        return if (self.openLibraryShelf() != null) null else .recent;
+    }
+
     pub fn toggleLibrarySort(self: *AppState) void {
         if (!self.hasLibrarySortControl()) return;
         self.stopTrailerIfActive();
-        self.library_sort = if (self.library_sort == .recent) .az else .recent;
-        self.emitLibrarySort();
+        const next = self.nextLibrarySort();
+        if (self.openLibraryShelf() != null) {
+            // Only for as long as this playlist is open: the rest of the Library keeps its order.
+            self.library_shelf_sort = next;
+        } else {
+            self.library_sort = next.?;
+            self.emitLibrarySort();
+        }
         self.reloadSortedLibrary();
     }
 
@@ -5026,7 +5140,8 @@ pub const AppState = struct {
         if (self.library_sort == sort) return;
         self.library_sort = sort;
         const f = &(self.feed orelse return);
-        if (!std.mem.startsWith(u8, f.id, "library:")) return;
+        // A smart playlist is not sorted by it.
+        if (!std.mem.startsWith(u8, f.id, "library:") or std.mem.startsWith(u8, f.id, "library:shelf:")) return;
         if (self.screen_mode == .browse and self.hasLibrarySortControl()) {
             self.reloadSortedLibrary();
         } else {
@@ -5048,11 +5163,14 @@ pub const AppState = struct {
 
     /// What `library:*` feeds and facets call the open tab. Null outside Library and on Continue Watching.
     pub fn libraryScope(self: *const AppState) ?library_filter.Scope {
-        return if (self.section == .library) self.activeLibraryTab().scope() else null;
+        if (self.section != .library) return null;
+        if (self.openLibraryShelf()) |shelf| return .playlist(shelf.id);
+        return self.activeLibraryTab().scope();
     }
 
     /// Continue Watching has no feed and nothing to filter by, so there this only ends the wait for facets.
     fn loadLibraryTab(self: *AppState) void {
+        self.settleLibraryShelf();
         self.requestFeed(1, false);
         self.requestLibraryFacets();
     }
@@ -5096,6 +5214,7 @@ pub const AppState = struct {
         self.clearFeed();
         self.feed_has_more = false;
         self.focused_item_idx = 0;
+        self.library_return = null; // another list of titles starts at its first
         if (self.screen_mode != .browse) {
             self.browse_feed_stale = true;
             return;
@@ -5106,14 +5225,87 @@ pub const AppState = struct {
         self.snapGridScroll();
     }
 
-    /// Watching something moves titles between watch states, and with them every page of the shelf.
-    fn reloadWatchFilteredLibrary(self: *AppState) void {
-        if (self.library_filter.watch == .all or self.libraryScope() == null) return;
-        if (self.screen_mode == .browse and !self.playback.active) {
-            self.requestFeed(1, false);
-        } else {
-            self.browse_feed_stale = true;
+    /// Watching something moves titles between watch states, and with them every page that goes by
+    /// those. A smart playlist can too. Which ones do, only the Brain knows, and one can run empty or
+    /// have something for the first time. What a guest watches is not kept, so it moves nothing.
+    fn refreshLibraryAfterWatching(self: *AppState) void {
+        if (self.household.guest()) return;
+        // The end of playback comes through here as well.
+        if (!self.playback.active) self.refreshLibraryShelves();
+        const shelf = self.openLibraryShelf() != null;
+        if (!shelf and (self.library_filter.watch == .all or self.libraryScope() == null)) return;
+        self.keepLibraryPlace();
+        self.browse_feed_stale = true;
+        if (self.playback.active) return;
+        if (self.screen_mode == .browse) self.reloadStaleBrowseFeed();
+        if (shelf) self.requestLibraryFacets();
+    }
+
+    pub const LibraryReturn = struct {
+        scope: library_filter.Scope,
+        id: personal.Text(256),
+        idx: usize,
+        /// The first page that answers, or null while it has not been asked for.
+        gen: ?u32 = null,
+        /// The last page to look on, once one has reached `idx`.
+        last_page: ?u32 = null,
+    };
+
+    /// The reload after watching starts from the first page again, which may end before the title
+    /// that was just played. Remembers that title, unless the last reload is still looking for it.
+    fn keepLibraryPlace(self: *AppState) void {
+        const scope = self.libraryScope() orelse return;
+        if (self.returningToLibraryPlace()) return;
+        const item = self.focusedItem() orelse return;
+        self.library_return = .{ .scope = scope, .id = .{}, .idx = self.focused_item_idx };
+        self.library_return.?.id.set(item.id);
+    }
+
+    /// Whether the last reload of the open list is still looking for its title, or has yet to start.
+    fn returningToLibraryPlace(self: *const AppState) bool {
+        const kept = if (self.library_return) |*k| k else return false;
+        return library_filter.Scope.eql(kept.scope, self.libraryScope()) and (kept.gen == null or kept.gen == self.feed_gen);
+    }
+
+    /// The list starts over from its first page, and the search for the title with it.
+    fn followLibraryPlace(self: *AppState) void {
+        if (self.library_return) |*kept| {
+            kept.gen = self.feed_gen;
+            kept.last_page = null;
         }
+    }
+
+    /// A page of that reload is here: onto the title, or where it was when it is gone. Titles that
+    /// arrived before it may have pushed it onto the next page, so that one is asked for as well, and
+    /// no more than that. Returns whether focus may have moved.
+    fn returnToLibraryPlace(self: *AppState) bool {
+        const kept = if (self.library_return) |*k| k else return false;
+        if (kept.gen != self.feed_gen or !library_filter.Scope.eql(kept.scope, self.libraryScope())) return false;
+        const count = self.gridCount();
+        self.focused_item_idx = @min(kept.idx, count -| 1);
+        for (0..count) |i| {
+            if (!mediaIdsMatch(self.gridItem(i).?.id, kept.id.get())) continue;
+            self.focused_item_idx = i;
+            self.library_return = null;
+            return true;
+        }
+        if (kept.last_page == null and kept.idx < count) kept.last_page = self.feed_page + 1;
+        if (self.feed_has_more and self.feed_page < kept.last_page orelse std.math.maxInt(u32)) {
+            if (!self.feedPendingForCurrent()) self.requestFeed(self.feed_page + 1, true);
+        } else {
+            self.library_return = null;
+        }
+        return true;
+    }
+
+    /// Whoever moves on Browse goes on from there.
+    pub fn forgetLibraryPlace(self: *AppState) void {
+        if (self.screen_mode == .browse and !self.playback.active) self.library_return = null;
+    }
+
+    /// Asks which smart playlists have something now. The shell answers only if that changed.
+    fn refreshLibraryShelves(self: *AppState) void {
+        if (self.library_enabled and !self.household.guest()) self.pushCommand("{\"cmd\":\"load_discovery\",\"after_watching\":true}");
     }
 
     pub fn clearLibraryFilters(self: *AppState) void {
@@ -5122,7 +5314,11 @@ pub const AppState = struct {
         self.reloadFilteredLibrary();
     }
 
+    /// Forgets the filters and the open smart playlist: another viewer may see neither.
     fn resetLibraryFilters(self: *AppState) void {
+        self.library_shelf = .{};
+        self.library_shelf_sort = null;
+        self.library_return = null;
         if (self.library_filter.active()) {
             // The wall goes with its filters: kept, it would be back under a pill that says nothing is filtered.
             self.clearFeed();
@@ -5199,6 +5395,7 @@ pub const AppState = struct {
 
     pub fn libraryEmptyHeadline(self: *const AppState) []const u8 {
         if (self.libraryFilteredEmpty()) return "No titles match these filters";
+        if (self.openLibraryShelf() != null) return "Nothing on this shelf right now";
         return switch (self.activeLibraryTabKind()) {
             .continue_watching => "Nothing in progress yet",
             .all => "Your library is empty",
@@ -5211,13 +5408,14 @@ pub const AppState = struct {
     }
 
     pub fn libraryEmptySub(self: *const AppState) []const u8 {
-        // OK does what the focused control says, so only a tab can promise to clear the filters.
+        // OK does what the focused control says, so only a tab or place can promise to clear the filters.
         if (self.libraryFilteredEmpty()) return if (self.library_filter_focused)
             "Press OK to adjust filters."
         else if (self.library_sort_focused)
             "Open Filter to adjust or clear them."
         else
             "Press OK to clear filters.";
+        if (self.openLibraryShelf() != null) return "Titles show up here once they match this playlist.";
         return switch (self.activeLibraryTabKind()) {
             .continue_watching => if (self.libraryTabAt(1).kind == .all)
                 "Start something from All, Movies or TV Shows."
@@ -5338,7 +5536,7 @@ pub const AppState = struct {
 
     pub fn tabHasCategoryStrip(self: *const AppState, tab: types.FilterTab) bool {
         if (self.section == .saved) return self.isSavedRadarTab();
-        if (self.section == .library) return false;
+        if (self.section == .library) return self.hasLibraryPlaces();
         return tab.hasCategoryStrip() or self.activeTabPromotion(tab) != null;
     }
 
@@ -5405,6 +5603,7 @@ pub const AppState = struct {
         if (!self.tabHasCategoryStrip(tab)) {
             return .{ .switch_hint = "Left / Right  Switch category", .waiting_sub = fresh, .empty_sub = "Try another tab, genre or list." };
         }
+        if (self.section == .library) return .{ .switch_hint = "Left / Right  Switch shelf", .waiting_sub = fresh, .empty_sub = "Try another shelf." };
         const noun = self.categoryNoun(tab);
         if (std.mem.eql(u8, noun, "studio")) return .{
             .switch_hint = "Left / Right  Switch studio",
@@ -5445,10 +5644,10 @@ pub const AppState = struct {
             const tab = self.libraryScope() orelse return "";
             var name: [library_filter.Scope.WIRE_BYTES]u8 = undefined;
             const scope = tab.wireName(&name);
-            return if (self.library_sort == .az)
-                (std.fmt.bufPrint(buf, "library:{s}:az", .{scope}) catch "")
-            else
-                (std.fmt.bufPrint(buf, "library:{s}", .{scope}) catch "");
+            // Without a sort everything is Recently Added, except a smart playlist: that is in its own order.
+            const sort = self.shownLibrarySort();
+            const suffix = if (sort == .az) ":az" else if (tab == .shelf and sort == .recent) ":recent" else "";
+            return std.fmt.bufPrint(buf, "library:{s}{s}", .{ scope, suffix }) catch "";
         }
         const sec = self.section.railSectionKey();
         if (self.tabHasCategoryStrip(self.tab)) {
@@ -5482,6 +5681,9 @@ pub const AppState = struct {
         .{ .id = "radar_anime", .label = "Anime" },
     };
 
+    /// The first place in Collections. The others are smart playlists, by their own id.
+    const LIBRARY_FOLDERS = [_]CategoryRef{.{ .id = "", .label = "Folders" }};
+
     pub fn categories(self: *const AppState, tab: types.FilterTab) CategoryIterator {
         if (self.isSavedRadarTab()) {
             return .{
@@ -5489,6 +5691,16 @@ pub const AppState = struct {
                 .static_items = &RADAR_FILTERS,
                 .section = "saved",
                 .group = "radar",
+            };
+        }
+        if (self.section == .library) {
+            const row = self.hasLibraryPlaces();
+            return .{
+                .discovered = &.{},
+                .static_items = if (row and self.libraryHasCollections()) &LIBRARY_FOLDERS else &.{},
+                .places = if (row) self.libraryShelves() else &.{},
+                .section = "library",
+                .group = "places",
             };
         }
         const discovered = if (self.discovery) |d| d.categories else &.{};
@@ -5511,6 +5723,8 @@ pub const AppState = struct {
     pub const CategoryIterator = struct {
         discovered: []const types.DiscoveryCategory,
         static_items: ?[]const CategoryRef = null,
+        /// Smart playlists of the Library, after `static_items`.
+        places: []const types.LibraryPlace = &.{},
         section: []const u8,
         group: []const u8,
         /// Lights out is Off: the Ends Before lens leaves the strip (Under 95 / Miniseries stay).
@@ -5521,10 +5735,12 @@ pub const AppState = struct {
 
         pub fn next(self: *CategoryIterator) ?CategoryRef {
             if (self.static_items) |items| {
-                if (self.index >= items.len) return null;
-                const item = items[self.index];
+                const i = self.index;
+                if (i >= items.len + self.places.len) return null;
                 self.index += 1;
-                return item;
+                if (i < items.len) return items[i];
+                const place = &self.places[i - items.len];
+                return .{ .id = place.id, .label = place.label };
             }
             if (self.discovered.len > 0) {
                 while (self.index < self.discovered.len) {
@@ -5564,6 +5780,7 @@ pub const AppState = struct {
 
     pub fn categoryIndex(self: *const AppState, tab: types.FilterTab) usize {
         if (self.section == .saved) return self.radar_filter_idx;
+        if (self.section == .library) return self.libraryPlaceIndex();
         return switch (tab) {
             .lists => self.list_idx,
             .trending => self.trending_strip_idx,
@@ -5815,6 +6032,7 @@ pub const AppState = struct {
         saved_tab_idx: usize,
         radar_filter_idx: usize,
         library_tab_idx: usize,
+        library_place: usize,
         library_sort: types.LibrarySort,
         library_sort_focused: bool,
         library_filter_focused: bool,
@@ -5860,7 +6078,7 @@ pub const AppState = struct {
         post_action: PostEpisodeAction,
     };
 
-    fn captureFocus(self: *const AppState) FocusSnapshot {
+    pub fn captureFocus(self: *const AppState) FocusSnapshot {
         return .{
             .screen_mode = self.screen_mode,
             .section = self.section,
@@ -5868,6 +6086,7 @@ pub const AppState = struct {
             .saved_tab_idx = self.saved_tab_idx,
             .radar_filter_idx = self.radar_filter_idx,
             .library_tab_idx = self.library_tab_idx,
+            .library_place = self.libraryPlaceIndex(),
             .library_sort = self.library_sort,
             .library_sort_focused = self.library_sort_focused,
             .library_filter_focused = self.library_filter_focused,
@@ -5931,6 +6150,7 @@ pub const AppState = struct {
         }
         // Any key press is input: the House Lights idle timer starts over.
         self.house_idle_secs = 0.0;
+        self.forgetLibraryPlace();
         const directional = action == .up or action == .down or action == .left or action == .right;
         const was_playing = self.playback.active;
         const before: ?FocusSnapshot = if (directional and !was_playing and self.nav_sound != .off)
@@ -6106,6 +6326,7 @@ pub const AppState = struct {
             self.playback.paused = false;
             self.playback_stop_pending = true;
             self.playback_stop_pending_secs = 0.0;
+            self.refreshLibraryShelves();
         }
         self.teardownPlaybackState(true);
         if (self.detail_item) |*d| d.deinit(self.allocator);
@@ -6583,6 +6804,15 @@ pub const AppState = struct {
 
     fn handleCategoryStripDpad(self: *AppState, action: types.DpadAction) void {
         const count = self.categoryCount(self.tab);
+        if (self.section == .library) {
+            const at = self.libraryPlaceIndex();
+            switch (action) {
+                .left => return if (at > 0) self.openLibraryPlace(at - 1) else self.openDrawer(),
+                .right => return if (at + 1 < count) self.openLibraryPlace(at + 1),
+                .select => if (self.libraryFilteredEmpty()) return self.clearLibraryFilters(),
+                else => {},
+            }
+        }
         const idx_ptr: *usize = if (self.section == .saved)
             &self.radar_filter_idx
         else switch (self.tab) {
@@ -9329,6 +9559,7 @@ pub const AppState = struct {
         if (!self.browse_feed_stale) return;
         self.browse_feed_stale = false;
         if (self.section.isBrowsable()) self.requestFeed(1, false);
+        self.followLibraryPlace();
     }
 
     // ---------------------------------------------------------------- Folder cards

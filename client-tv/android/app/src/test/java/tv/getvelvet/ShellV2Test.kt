@@ -14,6 +14,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -24,6 +25,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /** The v2 engine commands, driven through the real activity against a fake brain. */
@@ -35,6 +37,8 @@ class ShellV2Test {
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
     @Volatile private var discoveryBody = """{"categories":[]}"""
     @Volatile private var animeBody = "{}"
+    /** Holds back the answer to the next catalog read. Null again once that read has its body. */
+    @Volatile private var discoveryHold: CountDownLatch? = null
 
     @Before
     fun startBrain() {
@@ -55,7 +59,9 @@ class ShellV2Test {
                         """{"work_id":42,"total_units":1,"units":[],"item":{"id":"al:42","kind":"anime","title":"Show"}}"""
                     "/api/v1/works/42/units?inline_specials=1&owned_only=1&from=1&limit=100" ->
                         """{"units":[{"unit":1}],"total":1}"""
-                    "/api/v1/discovery" -> discoveryBody
+                    "/api/v1/discovery" -> discoveryBody.also {
+                        discoveryHold?.also { discoveryHold = null }?.await(5, TimeUnit.SECONDS)
+                    }
                     "/api/v1/anime/discovery" -> animeBody
                     "/api/v1/series/105248?inline_specials=1" -> SERIES
                     "/api/v1/series/tt0944947?inline_specials=1" -> IMDB_SERIES
@@ -141,6 +147,7 @@ class ShellV2Test {
         override fun setDiscoveryJson(json: String) {
             discovery += json
         }
+        override fun setDiscoveryAfterWatching(json: String) = setDiscoveryJson(EnginePayloads.afterWatching(json))
         override fun setSeriesJson(json: String) {
             series += json
         }
@@ -185,6 +192,102 @@ class ShellV2Test {
         val after = discoveryReads()
         repeat(4) { passRetry() }
         assertEquals(after, discoveryReads())
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun watchingSomethingBringsOnlyTheSmartPlaylistsThatChanged() {
+        fun body(categories: String, vararg shelves: String) =
+            """{"categories":[$categories],"library":{"enabled":true,"has_collections":true,"shelves":[""" +
+                shelves.joinToString(",") { """{"id":"$it","label":"$it","feed":"library:shelf:$it"}""" } + "]}}"
+        fun shelves(json: String) =
+            JSONObject(json).getJSONObject("library").getJSONArray("shelves").let { list -> List(list.length()) { list.getJSONObject(it).getString("id") } }
+        val movies = """{"id":"trending_movies"}"""
+        discoveryBody = body(movies, "new", "noir")
+        animeBody = """{"categories":[{"id":"lens:season","section":"anime"}]}"""
+        val controller = boot()
+        val activity = controller.get()
+        val engine = Recorder().also { activity.engine = it }
+        await("the first merge") { engine.discovery.any { "lens:season" in it } }
+        engine.discovery.clear()
+        fun animeReads() = requests.count { it.first == "GET /api/v1/anime/discovery" }
+        val anime = animeReads()
+        fun watched() {
+            val before = discoveryReads()
+            activity.onEngineCommand("""{"cmd":"load_discovery","after_watching":true}""")
+            await("the playlists") { discoveryReads() == before + 1 }
+            settle()
+        }
+
+        watched()
+        assertEquals("nothing came or went", emptyList<String>(), engine.discovery)
+
+        discoveryBody = body(movies, "noir")
+        watched()
+        val now = engine.discovery.single()
+        assertEquals(listOf("noir"), shelves(now))
+        assertTrue(now, JSONObject(now).getBoolean("after_watching"))
+        assertTrue("the Anime tabs stay", "lens:season" in now)
+        assertEquals(anime, animeReads())
+
+        // An addon list arrived as well: that is a new catalog, and replaces the old one in one step.
+        discoveryBody = body("$movies,{\"id\":\"addoncat:lists:movie:top\"}", "noir")
+        watched()
+        await("the merged catalog") { engine.discovery.size == 2 }
+        assertTrue("addoncat:lists:movie:top" in engine.discovery[1] && "lens:season" in engine.discovery[1])
+        assertFalse(JSONObject(engine.discovery[1]).has("after_watching"))
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun whatWasWatchedNeverTakesAWholeCatalogsPlaceWithLess() {
+        fun body(vararg shelves: String) = """{"categories":[{"id":"trending_movies"}],"library":{"enabled":true,"shelves":[""" +
+            shelves.joinToString(",") { """{"id":"$it","label":"$it","feed":"library:shelf:$it"}""" } + "]}}"
+        discoveryBody = body("new", "noir")
+        animeBody = """{"categories":[{"id":"lens:season","section":"anime"}]}"""
+        val controller = boot()
+        val activity = controller.get()
+        val engine = Recorder().also { activity.engine = it }
+        await("the first merge") { engine.discovery.any { "lens:season" in it } }
+        settle()
+        engine.discovery.clear()
+        fun watched() = activity.onEngineCommand("""{"cmd":"load_discovery","after_watching":true}""")
+
+        // A reconnect asks for all of it, and the film that just ended for the playlists, twice.
+        val hold = CountDownLatch(1)
+        discoveryHold = hold
+        val before = discoveryReads()
+        activity.onBrainVerified()
+        await("the whole catalog is asked for") { discoveryReads() == before + 1 && discoveryHold == null }
+        discoveryBody = body("noir")
+        watched()
+        watched()
+        await("the newest catalog") { engine.discovery.isNotEmpty() }
+        hold.countDown()
+        settle()
+        val now = engine.discovery.single()
+        assertFalse(now, JSONObject(now).has("after_watching"))
+        assertTrue("with the Anime tabs, in one step", "lens:season" in now)
+        assertFalse("the older answer never comes back", "library:shelf:new" in now)
+
+        // It has settled, so the next one is about the playlists alone again.
+        discoveryBody = body("new")
+        watched()
+        await("the playlists") { engine.discovery.size == 2 }
+        assertTrue(JSONObject(engine.discovery[1]).getBoolean("after_watching"))
+
+        // Nor does one that was interrupted count as still on its way.
+        val cut = CountDownLatch(1)
+        discoveryHold = cut
+        val reads = discoveryReads()
+        activity.onBrainVerified()
+        await("another whole catalog is asked for") { discoveryReads() == reads + 1 && discoveryHold == null }
+        MainActivity::class.java.getDeclaredMethod("interruptPendingDiscovery").apply { isAccessible = true }.invoke(activity)
+        discoveryBody = body("noir")
+        watched()
+        await("the playlists after that") { engine.discovery.size == 3 }
+        cut.countDown()
+        assertTrue(JSONObject(engine.discovery[2]).getBoolean("after_watching"))
         controller.pause().stop().destroy()
     }
 

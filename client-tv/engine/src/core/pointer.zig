@@ -78,11 +78,13 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
         .leave => return true,
         .wheel_up => {
             s.focus_from_pointer = false;
+            s.forgetLibraryPlace();
             s.dispatchDpad(.up, false);
             return true;
         },
         .wheel_down => {
             s.focus_from_pointer = false;
+            s.forgetLibraryPlace();
             s.dispatchDpad(.down, false);
             return true;
         },
@@ -90,9 +92,11 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
     }
 
     if (!zoneAllowedInActiveLayer(s, zone)) return false;
-
+    const before = s.captureFocus();
     const moved = applyHover(s, zone, index);
     if (!moved) return false;
+    // A pointer that only rests where focus already is has gone nowhere.
+    if (kind == .click or !std.meta.eql(before, s.captureFocus())) s.forgetLibraryPlace();
 
     if (kind == .click) {
         s.focus_from_pointer = false;
@@ -109,6 +113,9 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
                 s.setTopTabIndex(index);
                 return true;
             }
+        } else if (zone == .category_strip and s.section == .library and index != s.libraryPlaceIndex()) {
+            s.openLibraryPlace(index);
+            return true;
         } else if (zone == .settings_options) {
             const row = s.focusedSettingsRow();
             if (row.optionCount() > 0) {
@@ -162,6 +169,9 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             const count = s.categoryCount(s.tab);
             if (index >= count) return false;
             s.focus_zone = .category_strip;
+            s.blurLibraryControls();
+            // As with the tabs, only a click opens another place in Collections.
+            if (s.section == .library) return true;
             if (s.section == .saved) {
                 s.radar_filter_idx = index;
             } else if (s.tab == .genres) {
@@ -191,6 +201,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             const changed = s.focus_zone != zone or s.focused_item_idx != index;
             s.focus_zone = zone;
             s.focused_item_idx = index;
+            s.blurLibraryControls();
             if (changed) {
                 s.onFocusedCardMoved();
                 s.syncFocusTargets(false);
