@@ -3509,13 +3509,16 @@ class ShellSeamTest {
 
         val generic = order("stream", "application/octet-stream")
         assertEquals(factory.createExtractors().map { it.javaClass }, generic)
-        assertTrue(AviExtractor::class.java in generic)
+        assertEquals(1, generic.count { it == VelvetAviExtractor::class.java })
+        assertFalse(AviExtractor::class.java in generic)
+        val avi = factory.createExtractors().filterIsInstance<VelvetAviExtractor>().single()
+        assertTrue(avi.underlyingImplementation is AviExtractor)
         assertTrue(Mp3Extractor::class.java in generic)
         assertEquals(1, generic.count { it == BoundedDtsMatroskaExtractor::class.java })
         assertFalse(MatroskaExtractor::class.java in generic)
         for (hinted in listOf(order("stream", "video/x-msvideo"), order("movie.avi", "application/octet-stream"))) {
             assertEquals(generic.groupingBy { it }.eachCount(), hinted.groupingBy { it }.eachCount())
-            assertTrue(hinted.indexOf(AviExtractor::class.java) < hinted.indexOf(Mp3Extractor::class.java))
+            assertTrue(hinted.indexOf(VelvetAviExtractor::class.java) < hinted.indexOf(Mp3Extractor::class.java))
         }
     }
 
