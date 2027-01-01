@@ -4975,6 +4975,19 @@ components:
         rating: {type: [number, "null"], format: float}
         still_path: {type: [string, "null"]}
         progress: {anyOf: [{$ref: "#/components/schemas/WatchProgress"}, {type: "null"}]}
+    EpisodePart:
+      type: object
+      required: [candidate_id, part]
+      properties:
+        candidate_id: {type: string, description: The `id` of this part in `candidates`.}
+        part: {type: integer, minimum: 1}
+        title: {type: string}
+    EpisodeParts:
+      type: object
+      required: [total, parts]
+      properties:
+        total: {type: integer, minimum: 2, description: Larger than the number of `parts` when a file is missing.}
+        parts: {type: array, items: {$ref: "#/components/schemas/EpisodePart"}}
     EpisodeSegmentsResponse:
       type: object
       required: [segments]
@@ -7275,6 +7288,12 @@ components:
           items: {type: integer, minimum: 0}
           description: "If present, only these positions in `candidates` may be retried automatically."
         candidates: {type: array, items: {$ref: "#/components/schemas/StreamCandidate"}}
+        episode_parts:
+          type: array
+          items: {$ref: "#/components/schemas/EpisodeParts"}
+          description: >-
+            Household copies of this episode stored as several files. `auto_play` starts at the first part; play the
+            others in order.
         original_language: {type: string}
     StreamRoute:
       description: >-

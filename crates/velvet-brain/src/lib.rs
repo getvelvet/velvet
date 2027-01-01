@@ -24,6 +24,7 @@ pub mod library;
 mod local;
 pub mod mdns;
 pub mod parental;
+mod parts;
 pub mod pin_auth;
 mod pins;
 pub(crate) mod plans;
@@ -3784,6 +3785,7 @@ impl BrainState {
             } else {
                 Vec::new()
             };
+            parts::start_at_part_one(&mut response);
             // Defects belong to the bytes, including for guests, non-default
             // cuts and browser resolves where the TV planner isn't available.
             let selected_hint = radar::play::apply(
@@ -3796,6 +3798,7 @@ impl BrainState {
                 required,
             )
             .await;
+            parts::limit_retries(&mut response);
             if let Some(check) = exact
                 && generation == self.plugins.provider_generation()
             {
@@ -4463,7 +4466,7 @@ impl BrainState {
         gathered: &GatheredResolve,
         required: (bool, bool),
     ) -> prefetch::Ranked {
-        let (candidates, confirmed_movies) = if gathered.candidates.is_empty() {
+        let (mut candidates, confirmed_movies) = if gathered.candidates.is_empty() {
             (Vec::new(), Vec::new())
         } else {
             self.rank_with_goose_v2_signals(
@@ -4480,6 +4483,7 @@ impl BrainState {
             )
             .await
         };
+        let split = parts::arrange(self, gathered.request.kind, &mut candidates).await;
         // Only auto-play a top pick that is instantly cached and scored positive
         // (never a CAM-only or penalized release).
         let auto_play = candidates
@@ -4495,6 +4499,8 @@ impl BrainState {
             preferred_audio_lang,
             preferred_subtitle_lang,
             season_plan: None,
+            episode_parts: split.copies,
+            continuations: split.continuations,
             auto_fallback_indices: None,
             elapsed_ms: gathered.started.elapsed().as_millis() as u64,
             auto_play,
@@ -7536,6 +7542,8 @@ mod tests {
                     preferred_audio_lang: None,
                     preferred_subtitle_lang: None,
                     season_plan: None,
+                    episode_parts: Vec::new(),
+                    continuations: Vec::new(),
                     auto_fallback_indices: None,
                     elapsed_ms: 0,
                     auto_play: ranked.first().cloned(),

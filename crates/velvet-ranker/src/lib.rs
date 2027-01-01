@@ -32,6 +32,7 @@ const DV_PROFILES: [(u8, DolbyVisionProfile); 7] = [
 mod codes;
 mod legacy;
 mod parser;
+pub mod parts;
 use codes::*;
 
 const MOVIE_DEFAULT_DURATION_SECS: u32 = 7200;
@@ -562,5 +563,7 @@ pub use v2::*;
 mod tests;
 #[cfg(test)]
 mod tests_invariants;
+#[cfg(test)]
+mod tests_parts;
 #[cfg(test)]
 mod tests_v2;

@@ -109,6 +109,7 @@ config. Set `VELVET_BRAIN_URL` to that brain’s URL. Ambient admin, setup and b
 | `VELVET_MCP_TOKEN` | `mcp --http` | Dedicated inbound bearer token required by Streamable HTTP mode (at least 32 visible ASCII chars, distinct from outbound Brain credentials). Overrides `<data_dir>/mcp.token`. |
 | `VELVET_TRAKT_CLIENT_SECRET` | brain, `auth trakt` (loopback only) | Secret for the user's own Trakt app (with `VELVET_TRAKT_CLIENT_ID`), when it isn't in `secrets.toml`. Never forwarded to remote `--brain` URLs. |
 | `VELVET_BUILTIN_SCRAPERS` | brain | `true` / `false`. Overrides `[scrapers] builtin`; `false` runs only custom Stremio addons |
+| `VELVET_ADAPTER_SYNC_INTERVAL_MINS` | brain | Overrides `[catalog] adapter_sync_interval_mins`; `0` turns the background adapter sync off |
 | `VELVET_ADDON_<ID>_URL` | brain | A [custom Stremio addon](PLUGINS.md#custom-stremio-addons)'s URL (a secret). `<ID>` is the addon id upper-cased with `_` for `-`: `home-comet` → `VELVET_ADDON_HOME_COMET_URL` |
 | `VELVET_ADDON_<ID>_NAME` | brain | Optional label for that addon (defaults to the id) |
 | `VELVET_ADDON_<ID>_TIMEOUT_MS` | brain | Optional per-addon timeout, 500–15000 ms (default 5000) |
@@ -245,7 +246,7 @@ velvet-brain adapter sync ID [--brain URL] [--config PATH] [--json]
 
 Run `list`, `add`, `remove` and `test` on the brain host. `list --probe` checks the configured servers, and `test ID` checks one connection and reports its status and visible libraries. The **user** runs `add` in their terminal with the server base URL and enters the Jellyfin/Plex token, WebDAV bearer token, or WebDAV password (with `--username`) at the hidden stdin prompt. For private servers, include `--allow-private-network`. Public HTTPS servers can also be added on the user’s `setup-url` page.
 
-`add` validates before saving by default. `remove` detaches a file-configured adapter and preserves Velvet watch history. Both request a local hot reload. `sync` asks a running brain to index the adapter and returns an inventory receipt with `state`, `scanned`, `matched`, and `unmatched`. Watch-state import and outbound sync are separate opt-ins. WebDAV does not support outbound watch-state sync.
+`add` validates before saving by default. `remove` detaches a file-configured adapter and preserves Velvet watch history. Both request a local hot reload. `sync` asks a running brain to index the adapter and returns an inventory receipt with `state`, `scanned`, `matched`, and `unmatched`. A running brain also syncs every enabled adapter by itself, first a minute after startup and then every `catalog.adapter_sync_interval_mins`. After a failure it retries sooner, then backs off. If a server is only briefly unreachable during a background sync, its library stays available; changed or rejected credentials, a different server, or a failed `sync` you asked for withdraw it until the next good sync. Watch-state import and outbound sync are separate opt-ins. WebDAV does not support outbound watch-state sync.
 
 ### `plugin list` / `plugin install` / `plugin remove`
 
@@ -294,6 +295,7 @@ whole effective config. Useful keys:
 | `brain.enable_web_remote` | `true` |
 | `brain.update_check` | `true` (periodic background GitHub Releases check, zero telemetry; disable with `false` or `VELVET_NO_UPDATE_CHECK=1`) |
 | `catalog.warm_interval_mins` | `30` |
+| `catalog.adapter_sync_interval_mins` | `15` (background sync of every enabled Jellyfin/Plex/WebDAV adapter; `0` syncs only on request). Restart the brain to apply. |
 | `catalog.prewarm_artwork` | `true` |
 | `scrapers.builtin` | `true` (bundled Torrentio/Comet/Torz). `false` scrapes only custom Stremio addons. Restart the brain to apply. |
 

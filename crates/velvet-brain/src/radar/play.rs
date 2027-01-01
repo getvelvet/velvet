@@ -281,11 +281,29 @@ pub(super) fn choose(
         return;
     }
     let candidates = &response.candidates;
-    let allowed = |i: usize| !proof.blocked.contains(&i) && candidates.get(i).is_some_and(eligible);
+    let allowed = |i: usize| {
+        !proof.blocked.contains(&i)
+            && candidates
+                .get(i)
+                .is_some_and(|c| eligible(c) && !response.continuations.contains(&c.id))
+    };
     let first = (0..candidates.len()).find(|&i| allowed(i));
     let pinned = remembered(response).filter(|&i| allowed(i));
     let matched =
         hint.and_then(|h| (0..candidates.len()).find(|&i| allowed(i) && h.matches(&candidates[i])));
+    // Radar plans one file per episode and may have picked a later part of a
+    // split one. Part 1 of that very copy stands in for it, in the same tier.
+    // Exact asks for the planned file itself, and that can't start.
+    let matched = matched.or_else(|| {
+        let hint = hint.filter(|_| mode != SourceMatching::Exact)?;
+        let planned = candidates.iter().find(|c| hint.matches(c))?;
+        let first = crate::parts::start_of(response, &planned.id)?;
+        (0..candidates.len()).find(|&i| {
+            candidates[i].id == first
+                && allowed(i)
+                && tier(&candidates[i]) == hint.quality.or_else(|| tier(planned))
+        })
+    });
     // A fresh scraper can omit the torrent index that keyed the probe used
     // by Radar. For that file keep the assessed tier through every retry.
     let quality_at = |i: usize| {

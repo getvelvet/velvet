@@ -593,3 +593,73 @@ async fn publish_hint(
     );
     state.radar.record(&job, room, policy, &ready, vec![hint]);
 }
+
+/// Radar knows one file per episode, and the household's copy can be split.
+#[tokio::test]
+async fn a_planned_later_part_starts_its_copy_only_on_the_same_evidence() {
+    use crate::season::radar::test_hint;
+
+    let (_dir, state) = brain().await;
+    let mut files = [disk(1), disk(2), disk(3)];
+    for (f, name) in files.iter_mut().zip([
+        "Split/Story S01E08 pt1 1080p.mkv",
+        "Split/Story S01E08 pt2 1080p.mkv",
+        "Whole/Story S01E08 2160p.mkv",
+    ]) {
+        f.file.rel_path = name.into();
+        f.units[0].episode = 8;
+        f.facts = None;
+    }
+    publish(&state, &files).await;
+    let ranked = state.resolve_streams(request(8)).await.unwrap();
+    let at = |n: usize| {
+        let id = format!("local:{}", files[n].file.file_id);
+        ranked.candidates.iter().position(|c| c.id == id).unwrap()
+    };
+    let (one, two, whole) = (at(0), at(1), at(2));
+    let pick = |mode, hint: &Hint, edit: &dyn Fn(&mut StreamResolveResponse)| {
+        let mut r = ranked.clone();
+        r.auto_play = Some(r.candidates[whole].clone());
+        r.auto_fallback_indices = None;
+        edit(&mut r);
+        choose(&mut r, mode, Some(hint), None);
+        crate::parts::limit_retries(&mut r);
+        let at = r
+            .auto_play
+            .map(|p| r.candidates.iter().position(|c| c.id == p.id).unwrap());
+        (at, r.auto_fallback_indices)
+    };
+    let as_is: &dyn Fn(&mut StreamResolveResponse) = &|_| {};
+    let hint = test_hint(8, &ranked.candidates[two]);
+    assert_eq!(pick(Balanced, &hint, as_is), (Some(one), Some(vec![])));
+    assert_eq!(pick(Flexible, &hint, as_is), (Some(one), Some(vec![whole])));
+    // Exact means the planned file, which is no start.
+    assert_eq!(pick(Exact, &hint, as_is), (None, Some(vec![])));
+
+    // Part 1 in another tier, or not playable, can't stand in for it.
+    let lower: &dyn Fn(&mut StreamResolveResponse) =
+        &|r| r.candidates[one].why = source_why("Story.S01E08.720p.mkv");
+    assert_eq!(pick(Balanced, &hint, lower), (None, Some(vec![])));
+    let vetoed: &dyn Fn(&mut StreamResolveResponse) = &|r| r.candidates[one].veto = 1;
+    assert_eq!(pick(Balanced, &hint, vetoed), (None, Some(vec![])));
+    assert_eq!(pick(Flexible, &hint, vetoed), (Some(whole), Some(vec![])));
+
+    // A plan for part 1 itself needs no stand-in.
+    let hint = test_hint(8, &ranked.candidates[one]);
+    for mode in [Exact, Balanced, Flexible] {
+        assert_eq!(pick(mode, &hint, as_is).0, Some(one), "{mode:?}");
+    }
+}
+
+fn source_why(name: &str) -> u32 {
+    let mut rows = [source(8, A, "720p")];
+    rows[0].raw_title = name.into();
+    rows[0].filename = Some(name.into());
+    velvet_ranker::rank_candidates_v2(
+        &mut rows,
+        &velvet_ranker::DeviceCaps::from(&DeviceProfile::fire_tv_aftdct31("fire")),
+        &Default::default(),
+        &[],
+    );
+    rows[0].why
+}

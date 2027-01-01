@@ -1042,7 +1042,7 @@ impl SourceQueue {
 
 /// Apply the same automatic selection constraints as on TV before choosing
 /// browser probe candidates. Manual picks never come through this path.
-fn automatic_shortlist(
+pub(crate) fn automatic_shortlist(
     resolved: &velvet_proto::StreamResolveResponse,
     screen: &ScreenCaps,
     ffmpeg: bool,
@@ -1056,6 +1056,16 @@ fn automatic_shortlist(
                 .cloned()
                 .collect::<Vec<_>>();
             return browser_shortlist(&reordered, screen, ffmpeg);
+        }
+        if !resolved.continuations.is_empty() {
+            // Without a pick the browser may still try an over-cap file.
+            let starts: Vec<_> = resolved
+                .candidates
+                .iter()
+                .filter(|c| !resolved.continuations.contains(&c.id))
+                .cloned()
+                .collect();
+            return browser_shortlist(&starts, screen, ffmpeg);
         }
         return browser_shortlist(&resolved.candidates, screen, ffmpeg);
     };
@@ -3764,6 +3774,8 @@ mod tests {
             preferred_audio_lang: None,
             preferred_subtitle_lang: None,
             auto_play: Some(candidate("chosen")),
+            episode_parts: Vec::new(),
+            continuations: Vec::new(),
             auto_fallback_indices: Some(vec![]),
             candidates: vec![
                 candidate("other"),

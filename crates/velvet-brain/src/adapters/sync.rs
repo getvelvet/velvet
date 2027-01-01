@@ -67,6 +67,15 @@ impl CatalogIdentity {
     }
 }
 
+/// Who wants a sync to happen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Trigger {
+    /// A person, who sees the result.
+    Requested,
+    /// The schedule. A server that is briefly away keeps its library.
+    Background,
+}
+
 /// Belongs to one runtime (including its credentials). A persisted snapshot
 /// alone cannot establish that it was indexed with the current credentials.
 #[derive(Default)]
@@ -505,7 +514,17 @@ pub(crate) async fn sync_adapter_timed(
     // Acquire the per-adapter sync lock BEFORE snapshotting runtime credentials/generation.
     let lock = state.adapters.sync_lock(adapter_id);
     let _guard = lock.lock().await;
-    let mut publication = Publication::begin(state, adapter_id).await?;
+    sync_locked(state, adapter_id, Trigger::Requested, times).await
+}
+
+/// The caller holds this adapter's sync lock.
+pub(super) async fn sync_locked(
+    state: &BrainState,
+    adapter_id: &str,
+    trigger: Trigger,
+    times: &mut SyncPhaseTimes,
+) -> Result<AdapterSyncReceipt, AdapterError> {
+    let mut publication = Publication::begin(state, adapter_id, trigger).await?;
     let secret = publication.runtime.secret.clone();
 
     let started = Instant::now();
@@ -585,7 +604,9 @@ pub(crate) async fn sync_adapter_timed(
                 _ => "unreachable",
             };
             let msg = remote_err.to_string();
-            publication.failure(status, &msg, &err).await;
+            publication
+                .failure(status, &msg, &err, err.is_transient())
+                .await;
             receipt_guard.finish(AdapterSyncReceipt {
                 id: adapter_id.to_owned(),
                 state: AdapterSyncState::Error,
@@ -605,7 +626,7 @@ pub(crate) async fn sync_adapter_timed(
     if !complete {
         let msg = "adapter scan was incomplete; retained previous library snapshot".to_owned();
         publication
-            .failure("invalid", &msg, &AdapterError::InvalidResponse)
+            .failure("invalid", &msg, &AdapterError::InvalidResponse, true)
             .await;
         receipt_guard.finish(AdapterSyncReceipt {
             id: adapter_id.to_owned(),

@@ -158,6 +158,14 @@ positions in `candidates` are eligible for automatic retries. An empty
 array disables retries. Omission preserves the existing fallback behavior.
 The manual source picker keeps the full list.
 
+`episode_parts` is present when the household stores this episode as several
+files (`Show S01E08 pt1.mkv`, `pt2`, …). Each entry is one copy with its parts
+in playback order. `auto_play` and the automatic retries never start at a
+later part. To play the whole episode, find the copy whose `parts` contain
+the playing candidate and continue with the next `candidate_id` when a part
+ends. `parts` can be shorter than `total` when a file is missing. A client
+that ignores the field starts at part 1.
+
 ## Headless-First & Swappable UI Contract
 
 - **Zero UI coupling in `velvet-brain`:** The brain only exposes versioned `velvet-proto` HTTP and WebSocket contracts over LAN or Tailscale. A Zig/Clay TV client, a future Swift/Apple TV app, a desktop client, or a CLI can connect or swap in without changing brain, database, ranker, or plugin code.

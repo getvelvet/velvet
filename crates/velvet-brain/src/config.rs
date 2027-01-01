@@ -40,6 +40,8 @@ pub struct BrainConfig {
     pub tailscale_url: Option<String>,
     pub web_remote_dir: PathBuf,
     pub warm_interval_mins: u64,
+    /// Minutes between background inventory syncs of each media-server adapter. `0` is off.
+    pub adapter_sync_interval_mins: u64,
     pub prewarm_artwork: bool,
     pub secrets_path: PathBuf,
     /// Enforce `Authorization: Bearer <token>` (from the pairing exchange) on
@@ -85,6 +87,7 @@ impl Default for BrainConfig {
             tailscale_url: None,
             web_remote_dir: PathBuf::from("./web-remote"),
             warm_interval_mins: 30,
+            adapter_sync_interval_mins: 15,
             prewarm_artwork: true,
             secrets_path: PathBuf::from("./secrets.toml"),
             require_auth: false,
@@ -740,6 +743,7 @@ require_auth = false
 
 [catalog]
 warm_interval_mins = 30
+adapter_sync_interval_mins = 15
 prewarm_artwork = true
 
 [scrapers]
@@ -885,6 +889,7 @@ struct BrainSection {
 #[derive(Debug, Default, Deserialize)]
 struct CatalogSection {
     warm_interval_mins: Option<i64>,
+    adapter_sync_interval_mins: Option<i64>,
     prewarm_artwork: Option<bool>,
 }
 
@@ -1007,6 +1012,10 @@ fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
     if let Some(v) = file.catalog.warm_interval_mins {
         config.warm_interval_mins =
             u64::try_from(v).map_err(|_| anyhow!("catalog.warm_interval_mins must be positive"))?;
+    }
+    if let Some(v) = file.catalog.adapter_sync_interval_mins {
+        config.adapter_sync_interval_mins = u64::try_from(v)
+            .map_err(|_| anyhow!("catalog.adapter_sync_interval_mins must be positive"))?;
     }
     if let Some(v) = file.catalog.prewarm_artwork {
         config.prewarm_artwork = v;
@@ -1289,6 +1298,11 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
         config.warm_interval_mins = v
             .parse::<u64>()
             .map_err(|_| anyhow!("VELVET_WARM_INTERVAL_MINS must be a positive integer"))?;
+    }
+    if let Some(v) = env_string("VELVET_ADAPTER_SYNC_INTERVAL_MINS") {
+        config.adapter_sync_interval_mins = v
+            .parse::<u64>()
+            .map_err(|_| anyhow!("VELVET_ADAPTER_SYNC_INTERVAL_MINS must be a positive integer"))?;
     }
     if let Some(v) = env_bool("VELVET_PREWARM_ARTWORK") {
         config.prewarm_artwork = v;
@@ -1685,6 +1699,12 @@ mod tests {
                 .as_integer(),
             Some(30)
         );
+        assert_eq!(
+            get_config_value(&doc, "catalog", "adapter_sync_interval_mins")
+                .unwrap()
+                .as_integer(),
+            Some(BrainConfig::default().adapter_sync_interval_mins as i64)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1727,6 +1747,7 @@ lan_url = "http://example.test:17420"
 
 [catalog]
 warm_interval_mins = 12
+adapter_sync_interval_mins = 0
 prewarm_artwork = false
 
 [secrets]
@@ -1756,6 +1777,7 @@ torz = "torz-test"
         assert_eq!(loaded.brain.name, "Test Brain");
         assert_eq!(loaded.brain.bind_addr, "127.0.0.1:17420");
         assert_eq!(loaded.brain.warm_interval_mins, 12);
+        assert_eq!(loaded.brain.adapter_sync_interval_mins, 0);
         assert_eq!(loaded.secrets.tmdb_api_key.as_deref(), Some("tmdb-test"));
         assert_eq!(
             loaded.secrets.realdebrid_api_key.as_deref(),

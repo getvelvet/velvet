@@ -147,6 +147,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     let state = Arc::new(BrainState::new(loaded.brain, loaded.secrets).await?);
     state.initialize().await?;
     state.spawn_local_scanner();
+    let adapter_sync_handle = state.spawn_adapter_sync();
     #[cfg(unix)]
     listen_for_reload(state.clone());
     // Background, throttled: legacy lossless artwork -> JPEG q84 in place.
@@ -219,6 +220,9 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
         if let Some(handle) = introdb_sync_handle {
             handle.abort();
         }
+        if let Some(handle) = adapter_sync_handle {
+            handle.abort();
+        }
         if let Err(error) = served {
             tracing::error!(%error, "brain stopped");
             return Ok(1);
@@ -233,6 +237,9 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
         handle.abort();
     }
     if let Some(handle) = introdb_sync_handle {
+        handle.abort();
+    }
+    if let Some(handle) = adapter_sync_handle {
         handle.abort();
     }
     served.map(|()| 0)
