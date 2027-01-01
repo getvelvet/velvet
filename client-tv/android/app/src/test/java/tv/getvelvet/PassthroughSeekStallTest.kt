@@ -29,6 +29,7 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.extractor.Ac3Util
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
@@ -41,6 +42,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -124,7 +126,8 @@ class PassthroughSeekStallTest {
 
         /** Holds 250 ms. Accepts partial frames, like a non-blocking `AudioTrack` write. */
         inner class Track : AudioOutput {
-            val firstBytes = mutableListOf<Byte>()
+            val bytes = mutableListOf<Byte>()
+            val firstBytes: List<Byte> get() = bytes.take(6)
             var released = false
             private val listeners = mutableListOf<AudioOutput.Listener>()
             private var writtenBytes = 0L
@@ -161,10 +164,7 @@ class PassthroughSeekStallTest {
             override fun write(buffer: ByteBuffer, encodedAccessUnitCount: Int, presentationTimeUs: Long): Boolean {
                 val room = BUFFER_BYTES - (writtenBytes - consumedUs() * BYTES_PER_SECOND / 1_000_000L)
                 val count = minOf(buffer.remaining().toLong(), maxOf(0L, room)).toInt()
-                repeat(count) {
-                    val byte = buffer.get()
-                    if (firstBytes.size < 6) firstBytes += byte
-                }
+                repeat(count) { bytes += buffer.get() }
                 writtenBytes += count
                 return !buffer.hasRemaining()
             }
@@ -338,10 +338,10 @@ class PassthroughSeekStallTest {
         assertEquals(3, hal.tracks.size)
     }
 
-    private fun sink(hal: DirectHal): PcmPreferringAudioSink {
+    private fun sink(hal: DirectHal, format: Format = AC3): PcmPreferringAudioSink {
         val route = RouteHoldingOutputProvider(hal)
         val stock = DefaultAudioSink.Builder(context).setAudioOutputProvider(route).build()
-        return PcmPreferringAudioSink(stock, { false }, route).apply { configure(AC3, 0, null) }
+        return PcmPreferringAudioSink(stock, { false }, route).apply { configure(format, 0, null) }
     }
 
     private fun buffer(bytes: ByteArray): ByteBuffer =
@@ -427,6 +427,52 @@ class PassthroughSeekStallTest {
         assertEquals(20, hal.failedOpens)
     }
 
+    /** Another player has its own sink and provider, but Media3 waits for the releases of both. */
+    @Test
+    fun aTrackThatCantOpenBehindTheHungReleaseOfAnotherPlayerIsRetried() {
+        val hal = DirectHal()
+        val first = sink(hal)
+        assertTrue(first.handleBuffer(buffer(FRAME), 0, 1))
+        hal.releasesHang = true
+        first.reset()
+
+        val second = sink(hal)
+        val offered = buffer(FRAME)
+        hal.failingOpens = 3
+        assertFalse(second.handleBuffer(offered, 0, 1))
+        ShadowSystemClock.advanceBy(Duration.ofMillis(1_900))
+        assertFalse(second.handleBuffer(offered, 0, 1))
+        assertEquals("The release may still finish", 1, hal.failedOpens)
+        ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+        repeat(3) {
+            assertFalse(second.handleBuffer(offered, 0, 1))
+            ShadowSystemClock.advanceBy(Duration.ofMillis(50))
+        }
+        assertEquals(3, hal.failedOpens)
+        assertTrue(second.handleBuffer(offered, 0, 1))
+        assertEquals(2, hal.tracks.size)
+    }
+
+    @Test
+    fun aTrackThatNeverOpensBehindTheHungReleaseOfAnotherPlayerEndsInAnError() {
+        val hal = DirectHal()
+        val first = sink(hal)
+        assertTrue(first.handleBuffer(buffer(FRAME), 0, 1))
+        hal.releasesHang = true
+        first.reset()
+
+        val second = sink(hal)
+        val offered = buffer(FRAME)
+        hal.failingOpens = Int.MAX_VALUE
+        assertThrows(AudioSink.InitializationException::class.java) {
+            repeat(400) {
+                assertFalse(second.handleBuffer(offered, 0, 1))
+                ShadowSystemClock.advanceBy(Duration.ofMillis(STEP_MS))
+            }
+        }
+        assertEquals(20, hal.failedOpens)
+    }
+
     @Test
     fun anAc3TrackStartsOnASyncWord() {
         val hal = DirectHal()
@@ -493,12 +539,70 @@ class PassthroughSeekStallTest {
     @Test
     fun byteSwappedAc3StartsWhereItsFramesDo() {
         // With what looks like a frame in the usual order further in.
-        val bytes = ByteArray(200)
-        for (i in bytes.indices) bytes[i] = FRAME[i xor 1]
         val hal = DirectHal()
-        assertTrue(sink(hal).handleBuffer(buffer(bytes + FRAME.copyOf(200)), 0, 1))
-        assertEquals(listOf<Byte>(0x77, 0x0B, 0, 0, 0x40, 0x14), hal.tracks.single().firstBytes)
+        assertTrue(sink(hal).handleBuffer(buffer(swapped(FRAME.copyOf(200)) + FRAME.copyOf(200)), 0, 1))
+        assertEquals((FRAME.copyOf(200) + swapped(FRAME.copyOf(200))).toList(), hal.tracks.single().bytes)
     }
+
+    @Test
+    fun byteSwappedAc3CountsAllSamplesOfAFrame() {
+        // The sample rate and frame size codes, where Media3 looks for the bitstream ID if left swapped.
+        for ((sampleRate, codes) in listOf(32_000 to 0x94, 44_100 to 0x5A)) {
+            val frame = FRAME.copyOf().also { it[4] = codes.toByte() }
+            assertEquals("Media3 still misreads it", 256, Ac3Util.parseAc3SyncframeAudioSampleCount(buffer(swapped(frame))))
+            val hal = DirectHal()
+            val sink = sink(hal, AC3.buildUpon().setSampleRate(sampleRate).build())
+            val offered = buffer(swapped(frame))
+            assertTrue(sink.handleBuffer(offered, 0, 1))
+            assertFalse(offered.hasRemaining())
+            val track = hal.tracks.single()
+            assertEquals(frame.toList(), track.bytes)
+            assertEquals(1_536, Ac3Util.parseAc3SyncframeAudioSampleCount(buffer(track.bytes.toByteArray())))
+            // The position is capped at what the sink counted as written, here at the 48 kHz of the HAL.
+            track.loseSync()
+            assertEquals(1_536 * 1_000_000L / 48_000, sink.getCurrentPositionUs(false))
+        }
+    }
+
+    @Test
+    fun byteSwappedAc3KeepsItsPlaceHoweverItIsCutAndTaken() {
+        val hal = DirectHal()
+        val sink = sink(hal)
+        val stream = ByteArray(FRAME.size * 12) { if (it % FRAME.size < 6) FRAME[it % FRAME.size] else it.toByte() }
+        val source = swapped(stream)
+        sink.play()
+        var at = 0
+        var refusals = 0
+        // Odd sizes split words between buffers, and the track takes the later ones in parts as it plays.
+        for (size in generateSequence { listOf(767, 1, 769, 333) }.flatten()) {
+            if (at == source.size) break
+            val end = minOf(at + size, source.size)
+            val offered = buffer(source.copyOfRange(at, end))
+            while (!sink.handleBuffer(offered, at * 1_000_000L / BYTES_PER_SECOND, 1)) {
+                refusals++
+                val taken = at + offered.position()
+                assertTrue("$taken, ${hal.tracks.single().bytes.size}", hal.tracks.single().bytes.size - taken in -1..1)
+                ShadowSystemClock.advanceBy(Duration.ofMillis(STEP_MS))
+            }
+            assertFalse(offered.hasRemaining())
+            at = end
+        }
+        assertTrue(refusals > 0)
+        assertEquals(stream.toList(), hal.tracks.single().bytes)
+    }
+
+    @Test
+    fun theNextItemInATrackHasItsOwnByteOrder() {
+        val hal = DirectHal()
+        val sink = sink(hal)
+        for ((i, item) in listOf(swapped(FRAME), FRAME, FRAME, swapped(FRAME)).withIndex()) {
+            sink.configure(AC3, 0, null)
+            assertTrue(sink.handleBuffer(buffer(item), i * FRAME_US, 1))
+        }
+        assertEquals(List(4) { FRAME.toList() }.flatten(), hal.tracks.single().bytes)
+    }
+
+    private fun swapped(bytes: ByteArray) = ByteArray(bytes.size) { bytes[it xor 1] }
 
     /** Two minutes of AC-3, seekable to any frame. */
     private class Ac3Extractor : Extractor {

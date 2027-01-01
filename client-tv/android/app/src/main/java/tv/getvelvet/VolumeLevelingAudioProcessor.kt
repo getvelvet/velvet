@@ -426,6 +426,8 @@ internal class PcmPreferringAudioSink(
         this.inputFormat = inputFormat
         isBitstream = inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW
         hasDolbySyncWords = inputFormat.sampleMimeType in DOLBY_SYNC_WORD_TYPES
+        // The next item may play on in the same track, but need not have its bytes in the same order.
+        isByteOrderKnown = false
     }
 
     // Media3 resets the audio renderer, and so this sink, when an item has no audio to play.
@@ -454,6 +456,17 @@ internal class PcmPreferringAudioSink(
     private var playing = false
     private var inputFormat: Format? = null
     private var hasDolbySyncWords = false
+
+    /** Whether the audio is AC-3 stored as little-endian words, which [inByteOrder] puts right. */
+    private var isByteSwapped = false
+    private var isByteOrderKnown = false
+
+    /** The first byte of a word that the last buffer ended in the middle of. */
+    private var splitWord: Byte? = null
+
+    /** The reordered copy of the buffer on offer, until the sink has taken all of it. */
+    private var reordered: ByteBuffer? = null
+    private var reorderedStorage: ByteBuffer = ByteBuffer.allocateDirect(0)
 
     /** Buffers dropped since the last [flush] for want of a sync word. */
     private var unsyncedBuffers = 0
@@ -494,6 +507,10 @@ internal class PcmPreferringAudioSink(
         fullSinceMs = C.TIME_UNSET
         stalledTracks = 0
         failedOpens = 0
+        isByteSwapped = false
+        isByteOrderKnown = false
+        splitWord = null
+        reordered = null
     }
 
     /**
@@ -534,7 +551,7 @@ internal class PcmPreferringAudioSink(
         if (!hasDolbySyncWords || takenFromUs != C.TIME_UNSET || refusedLast) return true
         val start = buffer.position()
         for (i in start..buffer.limit() - DOLBY_HEADER_SIZE) {
-            // Some files store AC-3 as little-endian words, which receivers also take.
+            // Some files store AC-3 as little-endian words; see [inByteOrder].
             if (isDolbyHeader(buffer, i) || (i == start && isDolbyHeader(buffer, i, swapped = true))) {
                 buffer.position(i)
                 return true
@@ -542,6 +559,60 @@ internal class PcmPreferringAudioSink(
         }
         // After that many, not a stream this can judge.
         return unsyncedBuffers++ >= MAX_UNSYNCED_BUFFERS && buffer.remaining() >= DOLBY_HEADER_SIZE
+    }
+
+    /**
+     * What to give Media3 for [buffer]: the same bytes, but AC-3 stored as little-endian words as the
+     * big-endian ones that Media3 and Android expect. Media3 only half knows the other order. It takes the
+     * sample rate and frame size for the bitstream ID, so it can count 256 samples in a frame of 1,536.
+     *
+     * Media3 wants the very same buffer again until it has taken all of it, so a copy lasts until then.
+     */
+    private fun inByteOrder(buffer: ByteBuffer): ByteBuffer {
+        if (!hasDolbySyncWords) return buffer
+        reordered?.let { return it }
+        if (!isByteOrderKnown && buffer.remaining() >= DOLBY_HEADER_SIZE) {
+            val start = buffer.position()
+            val swapped = isDolbyHeader(buffer, start, swapped = true)
+            // An item that starts in the middle of a frame is taken to be like the one before.
+            if (swapped || isDolbyHeader(buffer, start)) {
+                isByteSwapped = swapped
+                splitWord = null
+            }
+            isByteOrderKnown = true
+        }
+        if (!isByteSwapped) return buffer
+        val source = buffer.duplicate()
+        if (reorderedStorage.capacity() <= source.remaining()) {
+            reorderedStorage = ByteBuffer.allocateDirect(source.remaining() + 1)
+        }
+        val words = reorderedStorage
+        words.clear()
+        words.order(buffer.order())
+        while (source.hasRemaining()) {
+            val first = splitWord ?: source.get()
+            splitWord = null
+            if (source.hasRemaining()) words.put(source.get()).put(first) else splitWord = first
+        }
+        words.flip()
+        reordered = words
+        return words
+    }
+
+    /** Passes on [buffer] by way of [inByteOrder], and moves its position by as much as was taken. */
+    private fun offer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+        val bytes = inByteOrder(buffer)
+        if (bytes === buffer) return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        val before = bytes.position()
+        val taken = super.handleBuffer(bytes, presentationTimeUs, encodedAccessUnitCount)
+        if (taken) {
+            reordered = null
+            buffer.position(buffer.limit())
+        } else {
+            // With a byte from the buffer before, the copy can be one longer.
+            buffer.position(minOf(buffer.position() + bytes.position() - before, buffer.limit()))
+        }
+        return taken
     }
 
     /**
@@ -566,7 +637,7 @@ internal class PcmPreferringAudioSink(
         val offered = buffer.remaining()
         refusedLast = false
         try {
-            val taken = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            val taken = offer(buffer, presentationTimeUs, encodedAccessUnitCount)
             refusedLast = !taken
             if (isStalled(moved = taken || buffer.remaining() < offered, nowMs)) {
                 Log.w(VelvetPlaybackController.TAG, "Audio track stalled; replacing it")
@@ -584,7 +655,7 @@ internal class PcmPreferringAudioSink(
                 // never sees. It offers this buffer again, and playback buffers until it is taken.
                 reopenLater(nowMs)
             } else {
-                route?.openFailureBehindHungRelease?.let { recoverOpening(it, nowMs) }
+                route?.openFailureBehindHungRelease(recovering = failedOpens > 0)?.let { recoverOpening(it, nowMs) }
             }
             if (taken) {
                 if (takenFromUs == C.TIME_UNSET) takenFromUs = presentationTimeUs
@@ -595,7 +666,7 @@ internal class PcmPreferringAudioSink(
             if (held) return false
             // Media3 handles recoverable ones itself. Out of attempts, this is the error from [recoverOpening].
             if (e.isRecoverable || failedOpens >= MAX_FAILED_OPENS) throw e
-            if (route?.openFailureBehindHungRelease == null) throw e
+            if (route?.openFailureBehindHungRelease(recovering = failedOpens > 0) == null) throw e
             recoverOpening(e, nowMs)
             return false
         } catch (e: AudioSink.WriteException) {

@@ -207,6 +207,7 @@ internal class RouteHoldingOutputProvider(
     /** Those that took over [MAX_CLOSE_MS], and may never finish. */
     private val hungReleases = mutableSetOf<AudioOutput>()
     private var openFailure: Exception? = null
+    private var openFailedAtMs = 0L
 
     /**
      * Whether a bitstream `AudioTrack` is still on its way out, so that another must not open yet.
@@ -227,12 +228,18 @@ internal class RouteHoldingOutputProvider(
     /**
      * Why the last attempt to open an `AudioTrack` failed, if a release that hangs keeps Media3 from ever
      * making another: it waits for all releases first, and starts counting down to an error only then.
+     *
+     * Media3 counts the releases of the whole process, and never hears of one that outlives its player's
+     * thread. So the release may be one this provider knows nothing about. Media3 otherwise tries again
+     * within 50 ms, so a failure that is still the last one after [MAX_CLOSE_MS] gives it away. Once the
+     * caller is [recovering] from that, it need not wait as long for each further failure.
      */
-    val openFailureBehindHungRelease: Exception?
-        get() {
-            expireClosing()
-            return openFailure.takeIf { hungReleases.isNotEmpty() }
-        }
+    fun openFailureBehindHungRelease(recovering: Boolean): Exception? {
+        expireClosing()
+        val hangs = recovering || hungReleases.isNotEmpty() ||
+            SystemClock.elapsedRealtime() - openFailedAtMs >= MAX_CLOSE_MS
+        return openFailure.takeIf { hangs }
+    }
 
     private fun expireClosing() {
         val nowMs = SystemClock.elapsedRealtime()
@@ -246,6 +253,7 @@ internal class RouteHoldingOutputProvider(
             super.getAudioOutput(config)
         } catch (e: AudioOutputProvider.InitializationException) {
             openFailure = e
+            openFailedAtMs = SystemClock.elapsedRealtime()
             throw e
         }
         openFailure = null
