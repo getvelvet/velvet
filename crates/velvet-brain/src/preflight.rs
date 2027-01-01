@@ -1584,6 +1584,8 @@ pub struct VerifiedLanguage {
     pub audio_complete: bool,
     /// Whether the absence of a dialogue subtitle can be established.
     pub subtitles_complete: bool,
+    /// Whether the subtitle list was read in full, whatever its tags say.
+    pub subtitles_read: bool,
     /// Non-commentary audio matching the viewer's explicitly requested audio language.
     pub has_preferred_audio: bool,
     /// Non-commentary audio matching a language the viewer understands (`audio` or `subtitle`).
@@ -1607,6 +1609,7 @@ impl VerifiedLanguage {
             complete: audio_complete && subtitles_complete,
             audio_complete,
             subtitles_complete,
+            subtitles_read,
             has_preferred_audio: audio.preferred,
             has_understood_audio: audio.understood,
             has_original_audio: audio.original,
@@ -1640,6 +1643,13 @@ impl VerifiedLanguage {
             Self::from_evidence(&audio, &subs, tracks_complete, tracks_complete),
             audio.target,
         )
+    }
+
+    /// Whether nothing this viewer depends on is still unread. An untagged
+    /// subtitle is no open question once dialogue is optional, but a partial
+    /// inventory or untagged audio still is.
+    pub(crate) fn complete_for(self, dialogue_optional: bool) -> bool {
+        self.complete || (dialogue_optional && self.audio_complete && self.subtitles_read)
     }
 
     /// Use the same track requirements for a release check, a season plan

@@ -71,10 +71,13 @@ pub(super) async fn report(State(state): State<Arc<BrainState>>) -> Result<Json<
     else {
         return Ok(Json(result));
     };
-    let profile = preferences(&state, &id).await.map_err(storage)?;
+    let (profile, dialogue_optional) = criteria(&state, &id).await.map_err(storage)?;
     let samples = state
         .db
-        .radar_samples(&screen, &policy(&state, &profile, &screen))
+        .radar_samples(
+            &screen,
+            &policy(&state, &profile, &screen, dialogue_optional),
+        )
         .await
         .map_err(storage)?;
     let now = Utc::now().timestamp();

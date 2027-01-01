@@ -563,17 +563,20 @@ pub(crate) struct Evaluation {
     pub(crate) sources: velvet_db::radar::Sources,
 }
 
+/// `dialogue_optional` has to be the value the caller fingerprints the result
+/// with, so a setting changed meanwhile can't file it under the wrong policy.
 pub(crate) async fn evaluate(
     state: &BrainState,
     observation: &Observation,
     request: &StreamResolveRequest,
     matching: SourceMatching,
+    dialogue_optional: bool,
 ) -> Result<Evaluation> {
     ensure!(
         observation.request == RequestKey::from(request),
         "Radar target changed"
     );
-    let result = fit::assess(state, observation, request, matching).await?;
+    let result = fit::assess(state, observation, request, matching, dialogue_optional).await?;
     ensure!(
         observation.generation == state.plugins.provider_generation(),
         "source configuration changed"
@@ -593,7 +596,7 @@ async fn compare(
         hints,
         policies,
         ..
-    } = evaluate(state, observation, request, matching).await?;
+    } = tests::evaluate(state, observation, request, matching).await?;
     Ok((active, hints, policies))
 }
 

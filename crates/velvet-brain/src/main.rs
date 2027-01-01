@@ -152,7 +152,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     listen_for_reload(state.clone());
     // Background, throttled: legacy lossless artwork -> JPEG q84 in place.
     state.spawn_maintenance();
-    state.db.recheck_ready_after_restart().await?;
+    state.recheck_radar_after_restart().await?;
     state.spawn_radar();
     let health_handle = state.spawn_account_health();
     let update_checker_handle = state.spawn_update_checker();

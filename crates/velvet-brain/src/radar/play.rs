@@ -483,11 +483,17 @@ pub(crate) async fn apply(
     let key = state.db.saved_key(&request.media_id, request.work_id);
     let mut hint = if let Some(screen) = screen
         && let Some(key) = key.as_deref()
+        && let Ok(prefs) = crate::household::load_playback_prefs(state).await
         && let Some((hint, revision, generation)) = state.radar.hint(
             &p.id,
             key,
             screen,
-            &super::policy(state, p, screen),
+            &super::policy(
+                state,
+                p,
+                screen,
+                !preflight::wants_dialogue_subtitles(&prefs),
+            ),
             request,
         )
         && state

@@ -905,6 +905,48 @@ impl VelvetDb {
         }).await
     }
 
+    pub async fn radar_viewers(&self) -> Result<Vec<String>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query("SELECT DISTINCT viewer_id FROM radar_requests", ())
+            .await?;
+        let mut viewers = Vec::new();
+        while let Some(row) = rows.next().await? {
+            viewers.push(row.get(0)?);
+        }
+        Ok(viewers)
+    }
+
+    /// Retire this screen's results made under any other policy, and check
+    /// their titles now. Keep miss counts, dismissals and every result that
+    /// still matches.
+    pub async fn radar_retire_policies(
+        &self,
+        viewer: &str,
+        screen: &str,
+        current: &str,
+    ) -> Result<()> {
+        self.write_tx("retire outdated Radar policies", async |conn| {
+            conn.execute(
+                "UPDATE radar_requests SET next_at=0 WHERE viewer_id=?1 AND EXISTS (
+                    SELECT 1 FROM radar_results s
+                    WHERE s.viewer_id=radar_requests.viewer_id AND s.title_key=radar_requests.title_key
+                      AND s.revision=radar_requests.revision AND s.generation=radar_requests.generation
+                      AND s.device_id=?2 AND s.policy<>?3)",
+                (viewer, screen, current),
+            )
+            .await?;
+            conn.execute(
+                "UPDATE radar_results SET generation=-1
+                 WHERE viewer_id=?1 AND device_id=?2 AND policy<>?3 AND generation>=0",
+                (viewer, screen, current),
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn wake_radar(&self, viewer: Option<&str>) -> Result<BTreeSet<String>> {
         let conn = self.lock_write_conn().await?;
         let mut rows = conn

@@ -13,7 +13,10 @@ use velvet_ranker::{
 use super::{
     BrainState, Evaluation, File, Hint, Observation, Origin, inventory, preflight, select,
 };
-use crate::{season::Quality, subtitles::normalize_lang_code};
+use crate::{
+    season::{Quality, TrackFit},
+    subtitles::normalize_lang_code,
+};
 
 const POLICIES: [SourceMatching; 3] = [
     SourceMatching::Exact,
@@ -90,8 +93,9 @@ pub(super) struct Fit<'a> {
     pub unmeasured_plausible: bool,
     codec: Option<TruthCodec>,
     measured_picture: bool,
-    // Only measured, complete tracks can corroborate other files in the
-    // same edition. A sidecar is local to its own unit.
+    // Only measured, complete tracks that suit the viewer on their own can
+    // corroborate other files in the same edition. A sidecar is local to its
+    // own unit, so it neither makes a witness nor disqualifies one.
     corroborates: bool,
     can_infer: bool,
 }
@@ -107,6 +111,7 @@ pub(super) struct Viewer {
     room: RoomPrefs,
     langs: preflight::TrackLanguages,
     required: (bool, bool),
+    dialogue_optional: bool,
     title_tokens: HashSet<String>,
     duration_secs: u32,
     obs_mode: velvet_proto::radar::Mode,
@@ -164,8 +169,15 @@ fn passes_bitrate_floor(kind: MediaKind, bytes: u64, height: u16, duration_secs:
 }
 
 impl Viewer {
-    fn accepts(&self, truth: &ContainerTruth, tracks: preflight::VerifiedLanguage) -> bool {
-        tracks.satisfies(&self.langs, self.room.audio_mode, truth, self.required)
+    fn suits(&self, truth: &ContainerTruth, tracks: preflight::VerifiedLanguage) -> TrackFit {
+        TrackFit::new(
+            tracks,
+            &self.langs,
+            self.room.audio_mode,
+            truth,
+            self.required,
+            self.dialogue_optional,
+        )
     }
 
     pub(super) fn is_foreign_only(
@@ -241,6 +253,7 @@ fn score<'a>(
             Some("alt") => CurationTier::Alt,
             _ => CurationTier::None,
         },
+        dialogue_optional: viewer.dialogue_optional,
         outcome,
         ..Default::default()
     };
@@ -253,26 +266,23 @@ fn score<'a>(
     if let Some(row) = fact {
         let (mut truth, mut tracks) =
             preflight::truth_and_language_from_facts(row, &viewer.langs, request.kind, true);
-        let has_sidecar = !tracks.has_target_sub
+        let mut suited = viewer.suits(&truth, tracks);
+        corroborates = suited.fits && suited.complete && truth.audio_codec_mask != 0;
+        if !tracks.has_target_sub
             && file
                 .sidecars
                 .iter()
-                .any(|lang| normalize_lang_code(lang).as_deref() == Some(&viewer.langs.subtitle));
-        if has_sidecar {
+                .any(|lang| normalize_lang_code(lang).as_deref() == Some(&viewer.langs.subtitle))
+        {
             truth.has_target_sub = true;
             tracks.has_target_sub = true;
+            suited = viewer.suits(&truth, tracks);
         }
-        tracks_fit = viewer.accepts(&truth, tracks) && truth.audio_codec_mask != 0;
-        confirmed_tracks = tracks.complete && tracks_fit;
-        corroborates = confirmed_tracks && !has_sidecar;
+        tracks_fit = suited.fits && truth.audio_codec_mask != 0;
+        confirmed_tracks = suited.complete && tracks_fit;
         measured = crate::season::measured_picture(&truth);
-        signals.lang_unfit = tracks.conflicts(
-            &viewer.langs,
-            viewer.room.audio_mode,
-            truth.has_target_audio,
-            viewer.required,
-            true,
-        );
+        signals.lang_unfit = suited.conflicts;
+        signals.dialogue_optional = suited.dialogue_optional;
         if truth.verified_duration_secs != 0 {
             truth.verified_size_bytes = file.hint.bytes;
         }
@@ -288,7 +298,7 @@ fn score<'a>(
             })
         {
             tracks.has_target_sub = true;
-            hinted_sub = viewer.accepts(&truth, tracks);
+            hinted_sub = viewer.suits(&truth, tracks).fits;
         }
         can_infer = row.evidence & preflight::EVIDENCE_TRACKS_COMPLETE == 0
             && row.audio_tracks_json == "[]"
@@ -348,7 +358,8 @@ fn score<'a>(
     // Guarded metadata-only `Likely` for single-unit Copy-mode files whose
     // identity is already proven (inspected TorBox/RD-account pack or owned
     // file without facts). Preserves Exact=Confirmed and Season corroboration.
-    let implicit_sub_needed = viewer.room.audio_mode == AudioMode::Original
+    let implicit_sub_needed = !viewer.dialogue_optional
+        && viewer.room.audio_mode == AudioMode::Original
         && viewer
             .langs
             .original
@@ -490,6 +501,7 @@ pub(super) async fn assess(
     obs: &Observation,
     request: &StreamResolveRequest,
     matching: SourceMatching,
+    dialogue_optional: bool,
 ) -> Result<Evaluation> {
     let device = match request.device_id.as_deref().filter(|s| !s.is_empty()) {
         Some(id) => state.db.get_device(id).await?,
@@ -535,8 +547,9 @@ pub(super) async fn assess(
         langs,
         required: (
             request.preferred_audio_lang.is_some(),
-            request.preferred_subtitle_lang.is_some(),
+            !dialogue_optional && request.preferred_subtitle_lang.is_some(),
         ),
+        dialogue_optional,
         title_tokens: crate::release_tokens(&request.title).collect(),
         duration_secs: duration.0,
         obs_mode: obs.mode,

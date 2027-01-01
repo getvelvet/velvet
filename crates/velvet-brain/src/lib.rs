@@ -4517,7 +4517,7 @@ impl BrainState {
         };
         (
             response,
-            season::Context::for_rank(gathered, required, confirmed_movies),
+            season::Context::for_rank(gathered, required, dialogue_optional, confirmed_movies),
             gathered.status.clone(),
         )
     }
@@ -4842,13 +4842,16 @@ impl BrainState {
                     && let (Some(truth), Some(tracks)) = (&truth, verified_lang)
                     && season::measured_picture(truth)
                     && truth.audio_codec_mask != 0
-                    && tracks.complete
-                    && tracks.satisfies(
+                    && let suited = season::TrackFit::new(
+                        tracks,
                         &langs,
                         room.audio_mode,
                         truth,
                         (require_audio, require_subtitles),
+                        dialogue_optional,
                     )
+                    && suited.fits
+                    && suited.complete
                     && radar::play::movie_identity(request, c, anime_titles)
                 {
                     confirmed.insert(c.id.clone());

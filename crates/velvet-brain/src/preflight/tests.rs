@@ -1514,6 +1514,21 @@ fn undetermined_tracks_never_prove_a_target_track_is_missing() {
     assert!(!corrupt_truth.tracks_complete);
     assert!(!corrupt_lang.complete);
 
+    // An untagged subtitle only matters to a viewer who wants dialogue. A list
+    // that could not be read, or untagged audio, matters to everyone.
+    let complete_for = |row: &ReleaseFactsRow| {
+        let (_, lang) = truth_and_language_from_facts(row, &langs, MediaKind::Movie, true);
+        [false, true].map(|optional| lang.complete_for(optional))
+    };
+    assert_eq!(complete_for(&row), [false, true]);
+    assert_eq!(complete_for(&tagged), [true, true]);
+    assert_eq!(complete_for(&corrupt), [false, false]);
+    let mut unread = row.clone();
+    unread.sub_tracks_json = "[{bad json".into();
+    assert_eq!(complete_for(&unread), [false, false]);
+    let no_audio_tag = row_with(&[audio(1, "flac", 2, None, false)], &[]);
+    assert_eq!(complete_for(&no_audio_tag), [false, false]);
+
     // Italian-only audio with zero subs on a Japanese movie for an English viewer.
     let ita_only = row_with(&[audio(2, "ac3", 6, Some("ita"), false)], &[]);
     let (_, ita_lang) = truth_and_language_from_facts(&ita_only, &langs, MediaKind::Movie, true);

@@ -91,6 +91,29 @@ pub(crate) async fn brain() -> (tempfile::TempDir, Arc<BrainState>) {
     (dir, b)
 }
 
+pub(crate) async fn default_subtitles(b: &BrainState, mode: &str) {
+    let patch = velvet_proto::PlaybackPrefsPatch {
+        subtitle_default: Some(mode.into()),
+        ..Default::default()
+    };
+    crate::household::apply_playback_prefs_patch(b, patch)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Judge with the viewer's own subtitle setting, as the worker does.
+pub(super) async fn evaluate(
+    b: &BrainState,
+    obs: &Observation,
+    r: &StreamResolveRequest,
+    matching: SourceMatching,
+) -> Result<Evaluation> {
+    let prefs = crate::household::load_playback_prefs(b).await?;
+    let dialogue_optional = !preflight::wants_dialogue_subtitles(&prefs);
+    super::evaluate(b, obs, r, matching, dialogue_optional).await
+}
+
 pub(crate) fn request(unit: u16) -> StreamResolveRequest {
     let series = unit != 0;
     StreamResolveRequest {
@@ -1001,6 +1024,197 @@ async fn verified_audio_subtitle_and_playback_vetoes_always_win_over_quality() {
     check(&b, &o, &r, Flexible, State::Waiting).await;
     r.device_id = Some("cast".into());
     check(&b, &o, &r, Exact, State::Ready).await;
+}
+
+const JAPANESE: &str = r#"[{"track_idx":1,"codec":"aac","lang":"jpn","channels":2}]"#;
+const ITALIAN: &str = r#"[{"track_idx":1,"codec":"aac","lang":"ita","channels":2}]"#;
+
+#[tokio::test]
+async fn missing_dialogue_only_holds_back_a_viewer_with_full_subtitles_on() {
+    let (_dir, b) = brain().await;
+    let mut r = request(0);
+    r.original_language = Some("ja".into());
+    r.preferred_subtitle_lang = Some("en".into());
+    let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[0])).await;
+    let mut f = facts(HASH, 0, 0);
+    for (mode, expected) in [
+        ("on", State::Waiting),
+        ("forced_only", State::Ready),
+        ("off", State::Ready),
+        ("on", State::Waiting),
+    ] {
+        default_subtitles(&b, mode).await;
+        for audio_mode in ["original", "sub", "dual"] {
+            r.audio_mode = Some(audio_mode.into());
+            r.preferred_audio_lang = None;
+            f.audio_tracks_json = JAPANESE.into();
+            b.db.upsert_release_facts(&f).await.unwrap();
+            let (a, _) = check(&b, &o, &r, Exact, expected).await;
+            if expected == State::Ready {
+                assert_eq!(a.confidence, Confidence::Confirmed);
+            } else {
+                assert!(a.summary.contains("audio or subtitles"), "{a:?}");
+            }
+
+            // The soundtrack is still held to what the viewer would play.
+            f.audio_tracks_json = ITALIAN.into();
+            b.db.upsert_release_facts(&f).await.unwrap();
+            check(&b, &o, &r, Flexible, State::Waiting).await;
+        }
+        // So is a saved audio language, whatever the original is.
+        f.audio_tracks_json = JAPANESE.into();
+        b.db.upsert_release_facts(&f).await.unwrap();
+        for audio_mode in ["original", "dub"] {
+            r.audio_mode = Some(audio_mode.into());
+            r.preferred_audio_lang = Some("fr".into());
+            check(&b, &o, &r, Flexible, State::Waiting).await;
+        }
+    }
+
+    // Without a known original, an unreadable language proves nothing.
+    default_subtitles(&b, "off").await;
+    r.original_language = None;
+    r.audio_mode = Some("original".into());
+    r.preferred_audio_lang = None;
+    f.audio_tracks_json = r#"[{"track_idx":1,"codec":"aac","channels":2}]"#.into();
+    b.db.upsert_release_facts(&f).await.unwrap();
+    check(&b, &o, &r, Flexible, State::Found).await;
+    f.audio_tracks_json = ITALIAN.into();
+    b.db.upsert_release_facts(&f).await.unwrap();
+    check(&b, &o, &r, Flexible, State::Waiting).await;
+}
+
+#[tokio::test]
+async fn an_untagged_subtitle_only_leaves_a_viewer_who_needs_dialogue_unsure() {
+    let (_dir, b) = brain().await;
+    let mut r = request(0);
+    r.preferred_subtitle_lang = Some("fr".into());
+    let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[0])).await;
+    let mut f = facts(HASH, 0, 0);
+    f.sub_tracks_json =
+        r#"[{"track_idx":2,"codec":"srt","lang":"eng"},{"track_idx":3,"codec":"srt"}]"#.into();
+    b.db.upsert_release_facts(&f).await.unwrap();
+    check(&b, &o, &r, Exact, State::Found).await;
+    for mode in ["forced_only", "off"] {
+        default_subtitles(&b, mode).await;
+        let (a, _) = check(&b, &o, &r, Exact, State::Ready).await;
+        assert_eq!(a.confidence, Confidence::Confirmed, "{mode}");
+    }
+    // The audio still has to be known, and the track list read in full.
+    let untagged_audio = r#"[{"track_idx":1,"codec":"aac","lang":"eng","channels":2},{"track_idx":4,"codec":"aac","channels":2}]"#;
+    for (audio, evidence) in [(untagged_audio, f.evidence), (&f.audio_tracks_json, 0)] {
+        let mut f = f.clone();
+        f.audio_tracks_json = audio.into();
+        f.evidence = evidence;
+        b.db.upsert_release_facts(&f).await.unwrap();
+        check(&b, &o, &r, Exact, State::Found).await;
+    }
+}
+
+#[tokio::test]
+async fn a_sidecar_nobody_needs_does_not_stop_an_episode_vouching_for_its_edition() {
+    let (_dir, b) = brain().await;
+    let mut r = request(1);
+    r.original_language = Some("ja".into());
+    r.preferred_subtitle_lang = Some("en".into());
+    let mut files = [disk(1), disk(2), disk(3)];
+    for f in &mut files[..2] {
+        f.facts.as_mut().unwrap().audio_tracks_json = JAPANESE.into();
+        f.sidecars.push(LocalSidecar {
+            rel_path: f.file.rel_path.replace(".mkv", ".en.srt"),
+            format: "srt".into(),
+            lang: Some("en".into()),
+            forced: false,
+            sdh: false,
+            is_default: false,
+            size_bytes: 99,
+            mtime_ns: 2,
+        });
+    }
+    files[2].facts = None;
+    publish(&b, &files).await;
+    let o = observe(&b, &r, &[1, 2, 3], Mode::Season).await.unwrap();
+    // With dialogue wanted, each match rests on a sidecar E3 may not have.
+    for (mode, expected) in [
+        ("on", State::Found),
+        ("forced_only", State::Ready),
+        ("off", State::Ready),
+    ] {
+        default_subtitles(&b, mode).await;
+        for policy in [Balanced, Flexible] {
+            check(&b, &o, &r, policy, expected).await;
+        }
+        check(&b, &o, &r, Exact, State::Found).await;
+    }
+}
+
+#[tokio::test]
+async fn an_unprobed_copy_is_likely_once_no_dialogue_subtitle_is_left_to_verify() {
+    let (_dir, b) = brain().await;
+    // A saved subtitle language, then one a foreign original implies.
+    for (original, saved) in [("en", Some("en")), ("ko", None)] {
+        let mut r = request(0);
+        r.original_language = Some(original.into());
+        r.preferred_subtitle_lang = saved.map(str::to_owned);
+        let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+        o.set_digital_released(true);
+        add(&b, &mut o, &r, HASH, &inventory(&[0])).await;
+        for (mode, expected) in [
+            ("on", State::Found),
+            ("forced_only", State::Ready),
+            ("off", State::Ready),
+        ] {
+            default_subtitles(&b, mode).await;
+            let (a, _) = check(&b, &o, &r, Balanced, expected).await;
+            assert_ne!(a.confidence, Confidence::Confirmed);
+        }
+        // An audio language that isn't the original still has to be read.
+        r.preferred_audio_lang = Some("fr".into());
+        check(&b, &o, &r, Balanced, State::Found).await;
+    }
+}
+
+#[tokio::test]
+async fn an_anime_raw_is_a_match_once_full_subtitles_are_off() {
+    let (_dir, b) = brain().await;
+    let mut r = request(1);
+    r.kind = MediaKind::Anime;
+    r.media_id = "anime:4321".into();
+    r.original_language = Some("ja".into());
+    r.audio_mode = Some("sub".into());
+    r.preferred_subtitle_lang = Some("en".into());
+    let mut inv = inventory(&[1]);
+    inv.files[0].file_path = "Story.S01E01.1080p.RAW.WEB-DL.H264.mkv".into();
+    let mut o = observe(&b, &r, &[1], Mode::Copy).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inv).await;
+    assert_eq!(o.file_count(), 1);
+    // By name alone a raw is only ruled out while dialogue is wanted.
+    let (a, _) = check(&b, &o, &r, Balanced, State::Waiting).await;
+    assert!(a.summary.contains("audio or subtitles"), "{a:?}");
+    default_subtitles(&b, "off").await;
+    let (a, _) = check(&b, &o, &r, Balanced, State::Found).await;
+    assert!(a.summary.contains("Play once to confirm"), "{a:?}");
+
+    let mut f = facts(HASH, 1, 1);
+    f.audio_tracks_json = JAPANESE.into();
+    b.db.upsert_release_facts(&f).await.unwrap();
+    for (mode, expected) in [
+        ("off", State::Ready),
+        ("forced_only", State::Ready),
+        ("on", State::Waiting),
+    ] {
+        default_subtitles(&b, mode).await;
+        check(&b, &o, &r, Exact, expected).await;
+    }
+    default_subtitles(&b, "off").await;
+    r.audio_mode = Some("dub".into());
+    check(&b, &o, &r, Flexible, State::Waiting).await;
+    r.audio_mode = Some("sub".into());
+    f.audio_tracks_json = ITALIAN.into();
+    b.db.upsert_release_facts(&f).await.unwrap();
+    check(&b, &o, &r, Flexible, State::Waiting).await;
 }
 
 #[tokio::test]
