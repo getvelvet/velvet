@@ -3,6 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import ABI from "../../web-shell/js/abi_layout.js";
+import coreHost from "../../web-shell/js/core-host.js";
 
 const read = file => fs.readFileSync(new URL(file, import.meta.url), "utf8");
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -4233,7 +4234,8 @@ test("another screen's progress tells the engine only when it moves the title be
   };
   const film = (position_secs, watched = false) =>
     report("movie:7", { kind: "movie", position_secs, percent: position_secs / 60, watched });
-  assert.deepEqual(film(30), [], "under 1% is no resume point yet");
+  assert.deepEqual(film(30), [["watch_changed", "movie:7"]], "the first heard of it");
+  assert.deepEqual(film(40), [], "under 1% is no resume point yet");
   assert.deepEqual(film(90), [["watch_changed", "movie:7"]]);
   assert.deepEqual(film(100), []);
   assert.deepEqual(film(5900, true), [["external_watched", "movie:7"]]);
@@ -4244,4 +4246,63 @@ test("another screen's progress tells the engine only when it moves the title be
   assert.deepEqual(episode(1, 60), []);
   assert.deepEqual(episode(1, 99, true), [["watch_changed", "series:7"]]);
   assert.deepEqual(episode(2, 20), [["watch_changed", "series:7"]]);
+});
+
+test("Undo on another screen brings a series back to an In Progress Library, even from under 1%", async () => {
+  const { start, server, state, calls, handleWsEvent, executeCommand } = shell(sam);
+  // The real core decides whether a history action reloads the wall.
+  const host = new coreHost.CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(fs.readFileSync(new URL("../../web-shell/wasm/velvet_core.wasm", import.meta.url)), 0);
+  const actions = [], give = host.feed;
+  host.feed = function (kind, raw, arg) {
+    if (kind === ABI.FeedKind.history_action) actions.push(JSON.parse(raw));
+    return give.call(this, kind, raw, arg);
+  };
+  state.core = host;
+  let items = [{ id: "series:7", kind: "series", title: "Seven" }];
+  server.route = req => {
+    if (req.path === "discovery") return response({ categories: [], library: { enabled: true, library_only: true, sections: ["movies", "tv"] } });
+    if (req.path === "library/facets") return response({ section: "all", genres: [], tags: [], sources: [] });
+    if (req.path.startsWith("feed/")) return response({ feed: decodeURIComponent(req.path.slice(5)), title: "L", section: "library", page: 1, has_more: false, items });
+  };
+  // Runs what the core asks for, and returns the watch filter of each Library page among it.
+  const settle = async () => {
+    const from = calls.length;
+    for (let i = 0; i < 5; i++) {
+      host.tick(0.016);
+      host.drainCommands().forEach(executeCommand);
+      await flush();
+    }
+    return calls.slice(from).filter(c => c.path.startsWith("feed/")).map(c => new URLSearchParams(c.search).get("watch"));
+  };
+  const sent = async event => {
+    const before = actions.length;
+    handleWsEvent({ viewer_id: sam, ...event });
+    const reloads = await settle();
+    return { told: actions.slice(before).filter(a => a.action !== "radar").map(a => [a.action, a.media_id]), reloads };
+  };
+  const episode = (number, percent, second, watched = false) => sent({ type: "watch_progress", progress: {
+    media_id: "series:7", kind: "series", season: 1, episode: number, position_secs: percent * 60, duration_secs: 6000,
+    percent, watched, last_played: new Date(Date.UTC(2026, 11, 1, 20, 0, second)).toISOString() } });
+  await start();
+  await settle();
+  host.pointer(ABI.PointerKind.click, ABI.FocusZone.top_tabs, host.readSnapshot(1 << ABI.Region.browse).browse.tabs.length + 1);
+  host.pointer(ABI.PointerKind.click, ABI.FocusZone.library_filter, 2);
+  assert.deepEqual(await settle(), ["in_progress"]);
+  await episode(1, 99, 0, true);
+  await episode(2, 0.5, 1);
+  assert.equal(host.u32("grid_count"), 1);
+
+  items = [];
+  assert.deepEqual(await sent({ type: "history_removed", media_id: "series:7" }),
+    { told: [["external_remove", "series:7"]], reloads: ["in_progress"] });
+  assert.equal(host.u32("grid_count"), 0);
+
+  // The Brain broadcasts only the latest row it restored, not the watched episode before it.
+  items = [{ id: "series:7", kind: "series", title: "Seven" }];
+  assert.deepEqual(await episode(2, 0.5, 1), { told: [["watch_changed", "series:7"]], reloads: ["in_progress"] });
+  assert.equal(host.u32("grid_count"), 1);
+  // The next reports from under 1% change nothing.
+  assert.deepEqual(await episode(2, 0.6, 2), { told: [], reloads: [] });
+  assert.deepEqual(await episode(2, 0.9, 3), { told: [], reloads: [] });
 });

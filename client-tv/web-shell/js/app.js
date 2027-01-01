@@ -6909,7 +6909,7 @@
             latest_progress: progress
           });
         } else if (brain.watchStateOf(progress) !== wasAt) {
-          // Started, finished or started over on another screen. Later reports only move the position.
+          // First heard of, started, finished or started over on another screen. Later reports only move the position.
           historyAction({ action: "watch_changed", ok: true, media_id: progress.media_id });
         }
       }

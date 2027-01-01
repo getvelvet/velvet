@@ -955,10 +955,11 @@
 
   // Where the last known report leaves its episode or film, as Library's watch filters see it.
   // A resume point starts where the Brain's does (`has_resume_point`), not at the first second.
+  // Null is unknown, as after a removal: unlike "", the Brain may have it anywhere.
   BrainClient.prototype.watchStateOf = function (progress) {
-    if (!progress || !progress.media_id) return "";
+    if (!progress || !progress.media_id) return null;
     var receipt = progressReceipt(this._liveProgress[this._progressTitle(progress.media_id)], progress.season, progress.episode);
-    if (!receipt) return "";
+    if (!receipt) return null;
     var row = receipt.row;
     if (row.watched) return "watched";
     return row.percent > 1 || (row.duration_secs == null && !row.percent && row.position_secs > 0) ? "started" : "";
