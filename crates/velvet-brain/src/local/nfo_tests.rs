@@ -1476,6 +1476,17 @@ async fn work_pages_overlay_local_sessions_and_page_through_canonical_specials()
                 .all(|ep| ep["unit_kind"] == "episode")
         );
     }
+    // A single confirmed 1:1 span is as unambiguous as a whole-show link.
+    let mut link = EntityAlias::new("tmdb", "tv", "30991", id);
+    link.span = Some(velvet_proto::AliasSpan {
+        season: Some(1),
+        ep_start: Some(1),
+        ep_end: Some(26),
+        work_ep_start: Some(1),
+    });
+    brain.db.upsert_alias(&link).await.unwrap();
+    let spanned = tv.get(&format!("{path}/units?from=6&limit=1")).await;
+    assert_eq!(spanned["units"][0]["title"], "Six");
     let mut preferred = lib.cfg.clone();
     preferred.nfo_precedence = NfoPrecedence::PreferNfo;
     brain
@@ -1517,6 +1528,65 @@ async fn work_pages_overlay_local_sessions_and_page_through_canonical_specials()
     assert_eq!(hidden.total, 26);
     assert_eq!(hidden.units[0].title, "Provider Twenty Two");
     assert_eq!(hidden.units[1].title, "Provider Twenty Three");
+}
+
+#[tokio::test]
+async fn native_special_progress_is_independent_of_regular_episode_one() {
+    use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord, WorkStatus};
+    let lib = Library::new(LocalLibraryKind::Anime);
+    lib.write(
+        "Bebop/tvshow.nfo",
+        "<tvshow><title>Bebop</title><tmdbid>30991</tmdbid></tvshow>",
+    );
+    lib.episode(
+        "Bebop/Bebop S00E01.mp4",
+        "<title>Movie</title><season>0</season><episode>1</episode>",
+    );
+    let brain = lib.open().await;
+    let mut record = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Bebop");
+    record.episode_count = Some(2);
+    record.status = Some(WorkStatus::Finished);
+    let work = brain.db.create_work(&record).await.unwrap();
+    brain
+        .db
+        .upsert_alias(&EntityAlias::new("tmdb", "tv", "30991", work))
+        .await
+        .unwrap();
+    let tv = Client::new(&brain).await;
+    let now = chrono::Utc::now();
+    for (percent, watched) in [(40, false), (97, true)] {
+        brain
+            .db
+            .upsert_watch_progress(&WatchProgress {
+                media_id: format!("work:{work}"),
+                kind: MediaKind::Anime,
+                title: "Bebop".into(),
+                season: Some(0),
+                episode: Some(1),
+                position_secs: f64::from(percent) * 10.,
+                duration_secs: Some(1000.),
+                percent: percent as f32,
+                watched: false,
+                last_played: now + chrono::Duration::seconds(i64::from(percent)),
+            })
+            .await
+            .unwrap();
+        let detail = tv.get(&format!("works/{work}?inline_specials=1")).await;
+        assert_eq!(detail["spine"][0]["watched_count"], 0);
+        assert!(detail["spine"][0]["in_progress_unit"].is_null());
+        assert_eq!(detail["next_up"]["unit"], 1, "{detail}");
+        assert_eq!(detail["next_up"]["is_resume"], false);
+        assert!(detail["units"][0]["progress"].is_null());
+        let special = &detail["units"][2];
+        assert_eq!(special["unit_kind"], "special");
+        assert_eq!(special["progress"]["season"], 0, "{detail}");
+        assert_eq!(special["progress"]["percent"], f64::from(percent));
+        assert_eq!(special["progress"]["watched"], watched);
+        let page = tv
+            .get(&format!("works/{work}/units?inline_specials=true"))
+            .await;
+        assert_eq!(page["units"], detail["units"]);
+    }
 }
 
 #[tokio::test]
