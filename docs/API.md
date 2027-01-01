@@ -1219,12 +1219,15 @@ For a split episode, `resume_part` pairs the viewer's episode position (`bookmar
 inside one file (`start_secs`). Resume only that candidate, even when the seek is under 30 seconds.
 If it can't autoplay, start the first part at zero. When the saved file is missing or filtered out,
 `resume_from_start: true` tells the player to ignore the episode position even for a whole-file copy.
-Start Fresh and explicit seeks take precedence.
+A positive `start_secs` within one second of the episode bookmark counts as Resume.
+Zero means Start Fresh. Other explicit seeks take precedence.
 
 - **Auth:** Household.
 - **Body:** [`StreamResolveRequest`](#shared-types) plus `cut?`.
-- **Returns:** `200` `StreamResolveResponse`. Ranked sources. An empty list is a normal answer; `204`
-  speculative request declined (`X-Velvet-Prefetch: 1` only).
+- **Returns:** `200` `ViewerStreamResolveResponse` flattens the ranked sources and optional
+  `resume_part` or `resume_from_start` into one [`StreamResolveResponse`](#shared-types) object.
+  An empty list is a normal answer. `204` means the Brain declined a speculative request
+  (`X-Velvet-Prefetch: 1` only).
 - **Errors:**
   - `400` `episode` and `unit` disagree.
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title.

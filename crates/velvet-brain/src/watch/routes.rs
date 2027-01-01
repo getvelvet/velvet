@@ -2071,9 +2071,27 @@ async fn start_for_viewer(
         epoch: existing.as_ref().map(|p| p.epoch),
         ..Default::default()
     });
-    let start_secs = request
-        .start_secs
-        .filter(|s| s.is_finite() && *s >= 0.0)
+    let explicit_start = request.start_secs.filter(|s| s.is_finite() && *s >= 0.0);
+    // A phone can send Resume as the episode position. Only the saved file
+    // can translate that position into a seek, even when the queue retries.
+    let resume_part = if let Some(ep) = wire_episode
+        && explicit_start != Some(0.0)
+    {
+        let season =
+            wire_season.or_else(|| velvet_db::is_native_media_id(&wire_media_id).then_some(1));
+        match state.db.resume_part(&wire_media_id, season, ep).await {
+            Ok(saved) => saved.filter(|part| {
+                explicit_start.is_none_or(|s| (s - part.bookmark_secs).abs() <= 1.0)
+            }),
+            Err(err) => {
+                return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err)
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+    let default_start = explicit_start
         .or_else(|| {
             existing
                 .as_ref()
@@ -2335,6 +2353,7 @@ async fn start_for_viewer(
     };
 
     struct PlannedCandidate {
+        start_secs: f64,
         source: SourceRecord,
         admission: crate::http::Admission,
         probed: Option<Arc<ProbedSource>>,
@@ -2398,6 +2417,16 @@ async fn start_for_viewer(
                 candidate,
                 over_cap,
             } => (Some(&**candidate), None, *over_cap),
+        };
+        let start_secs = match &resume_part {
+            Some(saved)
+                if candidate.map(|c| c.id.as_str()).or(stream_id)
+                    == Some(saved.candidate_id.as_str()) =>
+            {
+                saved.start_secs
+            }
+            Some(_) => 0.0,
+            None => default_start,
         };
         let Some(resolved) = finish_by(
             replace_by,
@@ -2563,6 +2592,7 @@ async fn start_for_viewer(
         };
         let is_browser_playable = matches!(plan.lane, Lane::Direct { .. } | Lane::Remux { .. });
         let candidate_plan = PlannedCandidate {
+            start_secs,
             source,
             admission,
             probed,
@@ -2698,7 +2728,7 @@ async fn start_for_viewer(
             plan: chosen.plan,
             keyframes_ms: chosen.probed.as_ref().and_then(|p| p.keyframes_ms.clone()),
             cue_index: chosen.probed.as_ref().and_then(|p| p.cue_index.clone()),
-            start_secs,
+            start_secs: chosen.start_secs,
             meta: SessionMeta {
                 title: title.unwrap_or_else(|| wire_media_id.clone()),
                 subtitle: subtitle_line,
@@ -4259,6 +4289,112 @@ mod tests {
         resolved.auto_play = None;
         assert!(picks(&resolved).is_empty());
         assert_eq!(resolved.candidates.len(), 3);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn watch_here_seeks_only_the_saved_part_of_a_split_episode() -> anyhow::Result<()> {
+        use crate::season::radar::tests::{brain, request};
+        use velvet_db::{FencedProgress, LeaseOwner, ProgressFence};
+        use velvet_proto::{PartBookmark, PlanMedia, WatchProgress};
+
+        let (dir, state) = brain().await;
+        let media = dir.path().join("media/Story {tmdb-4321}/Season 01");
+        std::fs::create_dir_all(&media)?;
+        let fixture = crate::preflight::mp4::local_fixture();
+        for n in 1..=2 {
+            std::fs::write(media.join(format!("Story S01E08 Part {n}.mp4")), &fixture)?;
+        }
+        state.scan_local_libraries().await?;
+        let mut r = request(8);
+        r.device_id = None;
+        let screen = ScreenCaps {
+            audio_decode: vec!["aac".into()],
+            containers: vec!["mp4".into()],
+            max_height: Some(1080),
+            ..Default::default()
+        };
+        r.screen = Some(screen.clone());
+        let ranked = state.resolve_streams(r.clone()).await?;
+        let parts = &ranked.episode_parts[0].parts;
+        let second = parts[1].candidate_id.clone();
+        assert_eq!(ranked.auto_play.unwrap().id, parts[0].candidate_id);
+        let now = chrono::Utc::now();
+        state
+            .db
+            .apply_fenced_progress(FencedProgress {
+                viewer_id: "household".into(),
+                progress: WatchProgress {
+                    media_id: r.media_id.clone(),
+                    kind: r.kind,
+                    title: r.title.clone(),
+                    season: r.season,
+                    episode: r.episode,
+                    position_secs: 115.0,
+                    duration_secs: Some(1200.0),
+                    percent: 9.6,
+                    watched: false,
+                    last_played: now,
+                },
+                part_bookmark: Some(PartBookmark {
+                    candidate_id: second.clone(),
+                    start_secs: 7.0,
+                }),
+                fence: ProgressFence::Lease {
+                    playback_id: "previous".into(),
+                    event_seq: Some(1),
+                },
+                writer: LeaseOwner {
+                    device: Some("tv".into()),
+                    ..Default::default()
+                },
+                timer_bookmark_secs: None,
+                stopped: true,
+                received_at: now,
+            })
+            .await?;
+
+        for (stream_id, start_secs, expected) in [
+            (None, None, 0.0),
+            (None, Some(115.0), 0.0),
+            (Some(second.clone()), None, 7.0),
+            (Some(second.clone()), Some(116.0), 7.0),
+            (Some(second), Some(0.0), 0.0),
+            (None, Some(42.0), 42.0),
+        ] {
+            let request = WatchStartRequest {
+                media: PlanMedia {
+                    media_id: r.media_id.clone(),
+                    kind: Some(r.kind),
+                    title: Some(r.title.clone()),
+                    ids: Some(r.ids.clone()),
+                    season: r.season,
+                    episode: r.episode,
+                    stream_id,
+                    ..Default::default()
+                },
+                screen: screen.clone(),
+                start_secs,
+                ..Default::default()
+            };
+            let response = start_watch(
+                State(state.clone()),
+                None,
+                None,
+                HeaderMap::new(),
+                Json(WatchInput {
+                    request,
+                    device_id: None,
+                }),
+            )
+            .await;
+            let body = axum::body::to_bytes(response.into_body(), 65536).await?;
+            let session: WatchSession = serde_json::from_slice(&body)
+                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&body)));
+            assert_eq!(session.start_secs, expected);
+        }
+        state.watch.shutdown().await;
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

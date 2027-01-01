@@ -3626,6 +3626,8 @@ class MainActivity :
      */
     private fun onProgressBroadcast(progress: JSONObject) {
         val mediaId = progress.str("media_id") ?: return
+        // A pending play may already have adopted the in-flight resolve.
+        if (!playPending) cancelMatchingPreparedPlay(MediaIds.canonicalTitleKey(mediaId))
         val snapshot = playback.snapshot()
         val session = snapshot.session.takeIf { snapshot.mode == VelvetPlaybackController.Mode.MEDIA }
         val playing = session?.context
@@ -3649,6 +3651,7 @@ class MainActivity :
      * responses and refresh Home + any open matching series while idle.
      */
     private fun onWatchedChanged(event: RemoteCommand.WatchedChanged) {
+        cancelMatchingPreparedPlay(MediaIds.canonicalTitleKey(event.mediaId))
         val tmdbId = if (MediaIds.isNativeWork(event.mediaId)) null else MediaRef.parse(event.mediaId).tmdbId
         val kind = event.kind ?: if (MediaIds.isNativeWork(event.mediaId)) "anime" else "series"
         responses.invalidate(ResponseCache.titleTag(kind, tmdbId, event.mediaId))
@@ -4621,6 +4624,10 @@ class MainActivity :
         brain.postMarkWatched(wireCommand, wireCommand.workId) { result ->
             if (generation != historyGeneration) return@postMarkWatched
             result.onSuccess {
+                cancelMatchingPreparedPlay(MediaIds.canonicalTitleKey(command.mediaId))
+                if (wireCommand.mediaId != command.mediaId) {
+                    cancelMatchingPreparedPlay(MediaIds.canonicalTitleKey(wireCommand.mediaId))
+                }
                 applyLocalMark(command, wireCommand)
                 engine?.setHistoryActionJson(EnginePayloads.markWatchedResult(command, ok = true))
             }.onFailure { err ->
@@ -4964,7 +4971,7 @@ class MainActivity :
         seasonIsSpine: Boolean = false,
         bingeOrigin: Boolean = false,
         displaySeason: Int? = null,
-        /** An exact start (a phone sending its playhead back): no resume prompt, no bookmark. */
+        /** A phone or takeover supplies a position without opening the TV resume prompt. */
         startAtOverride: Double? = null,
     ) {
         if (!resumed) {
@@ -5109,13 +5116,20 @@ class MainActivity :
         context: PlayContext,
         resolved: VelvetBrainClient.ResolvedStreams,
         generation: Int,
-        initialStart: Double?,
+        requestedStart: Double?,
         streamId: String? = null,
         startFromBeginning: Boolean = false,
     ) {
         val response = resolved.json
         val engineJson = ServiceNotices.pickerJson(resolved.engineJson, streamId)
         val saved = partBookmark(context, response)
+        // Phone Resume and takeover send the episode position, which can name a different file.
+        val resumePosition = saved?.bookmarkSecs ?: if (response.optBoolean("resume_from_start")) {
+            context.bookmarkSecs().takeIf { it > 0.0 }
+        } else null
+        val initialStart = requestedStart?.takeUnless {
+            it > 0.0 && resumePosition != null && abs(it - resumePosition) <= 1.0
+        }
         val protectedBookmarkSecs = if (startFromBeginning) protectedStart(context, response, saved) else 0.0
         val primary = if (streamId == null) {
             response.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)
@@ -5419,9 +5433,14 @@ class MainActivity :
         "${brain.viewer?.profileId}|${MediaIds.normalize(context.mediaId)}|${context.season}|${context.episode}"
 
     private fun partBookmark(context: PlayContext, response: JSONObject?): PartBookmark? {
-        if (brain.viewer?.guest == true || response?.optBoolean("resume_from_start") == true) return null
-        return partBookmarks[partBookmarkKey(context)]?.takeIf { abs(it.bookmarkSecs - context.bookmarkSecs()) < 1.0 }
-            ?: PartBookmark.from(response)
+        if (brain.viewer?.guest == true) return null
+        val remote = PartBookmark.from(response)
+        val key = MediaIds.canonicalTitleKey(context.effectiveWireMediaId, EpisodeProgress.tmdbIdOf(context))
+        if (progressGate.hasInFlight(key) || (response?.optBoolean("resume_from_start") != true && remote == null)) {
+            partBookmarks[partBookmarkKey(context)]?.takeIf { abs(it.bookmarkSecs - context.bookmarkSecs()) < 1.0 }
+                ?.let { return it }
+        }
+        return remote
     }
 
     private fun protectedStart(context: PlayContext?, response: JSONObject?, saved: PartBookmark?): Double =

@@ -1117,11 +1117,8 @@ async fn split_bookmarks_follow_edits_history_and_viewer_deletion() -> Result<()
     Ok(())
 }
 
-#[tokio::test]
-async fn split_bookmarks_share_native_work_aliases_and_check_the_current_receipt() -> Result<()> {
+async fn native_split(db: &VelvetDb) -> Result<(i64, FencedProgress)> {
     use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
-    let dir = TestDir::new();
-    let db = dir.open().await;
     let work = db
         .create_work(&WorkRecord::new(
             EntityKind::Cour,
@@ -1131,10 +1128,82 @@ async fn split_bookmarks_share_native_work_aliases_and_check_the_current_receipt
         .await?;
     db.upsert_alias(&EntityAlias::new("anilist", "anime", "123", work))
         .await?;
-    let work_id = format!("work:{work}");
     let mut write = split(HOUSEHOLD_VIEWER, 1);
     write.progress.media_id = "al:123".into();
     write.progress.kind = MediaKind::Anime;
+    Ok((work, write))
+}
+
+#[tokio::test]
+async fn removing_work_history_keeps_anilist_progress_and_its_part_together() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let (work, write) = native_split(&db).await?;
+    db.apply_fenced_progress(write).await?;
+    db.remove_history(&format!("work:{work}")).await?;
+    assert!(
+        db.watch_progress("al:123", Some(1), Some(4))
+            .await?
+            .is_some()
+    );
+    assert!(db.resume_part("al:123", Some(1), 4).await?.is_some());
+    db.remove_history("al:123").await?;
+    assert_eq!(bookmark_count(&db).await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_timer_stop_past_the_watched_cutoff_keeps_the_native_part() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let (work, mut write) = native_split(&db).await?;
+    write.progress.position_secs = 900.0;
+    write.progress.percent = 90.0;
+    write.timer_bookmark_secs = Some(900.0);
+    db.apply_fenced_progress(write).await?;
+    let work_id = format!("work:{work}");
+    assert!(db.resume_part(&work_id, Some(1), 4).await?.is_some());
+    db.lock_write_conn()
+        .await?
+        .execute("UPDATE watch_receipts SET timer_stopped=0", ())
+        .await?;
+    assert!(db.resume_part(&work_id, Some(1), 4).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_split_shares_one_bookmark_with_or_without_season_one() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let (work, mut write) = native_split(&db).await?;
+    let work_id = format!("work:{work}");
+    write.progress.season = None;
+    db.apply_fenced_progress(write).await?;
+    assert!(db.resume_part(&work_id, Some(1), 4).await?.is_some());
+    assert!(db.resume_part(&work_id, Some(2), 4).await?.is_none());
+    let mut replacement = split(HOUSEHOLD_VIEWER, 2);
+    replacement.progress.media_id = work_id.clone();
+    replacement.progress.kind = MediaKind::Anime;
+    replacement.part_bookmark.as_mut().unwrap().start_secs = 12.0;
+    db.apply_fenced_progress(replacement).await?;
+    assert_eq!(bookmark_count(&db).await, 1);
+    assert_eq!(
+        db.resume_part("al:123", None, 4).await?.unwrap().start_secs,
+        12.0
+    );
+    db.delete_watch_progress_units(&work_id, &[(None, Some(4))])
+        .await?;
+    assert_eq!(bookmark_count(&db).await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_bookmarks_share_native_work_aliases_and_check_the_current_receipt() -> Result<()> {
+    use velvet_proto::EntityAlias;
+    let dir = TestDir::new();
+    let db = dir.open().await;
+    let (work, write) = native_split(&db).await?;
+    let work_id = format!("work:{work}");
     db.apply_fenced_progress(write).await?;
     drop(db);
     let db = dir.open().await;

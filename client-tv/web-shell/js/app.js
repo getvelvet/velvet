@@ -1043,12 +1043,15 @@
   }
 
   function partBookmark(unit, res) {
-    if ((state.brain.viewer && state.brain.viewer.id === "guest") || (res && res.resume_from_start)) return null;
+    var brain = state.brain;
+    if (brain.viewer && brain.viewer.id === "guest") return null;
+    var remote = root.VelvetBrain.resumePart(res);
+    if ((remote || (res && res.resume_from_start)) && !brain._pendingProgress[brain._progressTitle(unit.media_id)]) return remote;
     var p = unitProgress(unit.media_id, unit.season, unit.episode);
     var player = state.player;
     var local = p && !p.watched && player && player.partBookmark
       ? player.partBookmark(state.brain.viewer, unit.media_id, unit.season, unit.episode, p.position_secs) : null;
-    return local || root.VelvetBrain.resumePart(res);
+    return local || remote;
   }
 
   // A validated file seek also works before the ordinary 30-second resume threshold.
@@ -2409,8 +2412,6 @@
     var unit = wireUnit(cmd.media_id, cmd.season, cmd.episode, partId);
     var resumeInfo = computeResumeSecs(unit.media_id, unit.season, unit.episode, fresh);
     var exactStart = typeof cmd.start_secs === "number" && isFinite(cmd.start_secs) && cmd.start_secs >= 0;
-    if (exactStart) resumeInfo.startSecs = cmd.start_secs;
-    var protectBookmark = resumeInfo.startSecs === 0 && resumeInfo.hadBookmark;
     var title = (meta && meta.title) || cmd.title || "";
     var kind = (meta && meta.kind) || (/^(?:al|work):/.test(cmd.media_id) ? "anime" : (cmd.season != null ? "series" : "movie"));
 
@@ -2420,6 +2421,14 @@
       var res = JSON.parse(raw);
       seasonEvidence(res);
       var saved = partBookmark(unit, res);
+      // Phone Resume and takeover send the episode position, which can name a different file.
+      if (exactStart && cmd.start_secs > 0 && !fresh) {
+        var progress = res.resume_from_start && unitProgress(unit.media_id, unit.season, unit.episode);
+        var at = saved ? saved.at : progress && !progress.watched && progress.position_secs;
+        if (typeof at === "number" && Math.abs(cmd.start_secs - at) <= 1) exactStart = false;
+      }
+      if (exactStart) resumeInfo.startSecs = cmd.start_secs;
+      var protectBookmark = resumeInfo.startSecs === 0 && resumeInfo.hadBookmark;
       if ((fresh || exactStart) && !resumeInfo.startSecs && (saved || res.resume_from_start)) protectBookmark = true;
       // A named source is an explicit choice, just like picking a row.
       var named = cmd.stream_id && namedCandidate(res.candidates || [], cmd.stream_id);

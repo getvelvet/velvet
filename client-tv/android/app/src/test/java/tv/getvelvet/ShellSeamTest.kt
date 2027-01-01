@@ -314,6 +314,7 @@ class ShellSeamTest {
                     path.startsWith("/split.mp4") -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                     path == "/api/v1/media/movie:444" -> staleMediaReply()
                     path == "/api/v1/progress" -> progressReply()
+                    path == "/api/v1/watched" -> json("""{"ok":true,"watched":${JSONObject(bodyText).getBoolean("watched")},"updated":1}""")
                     path == "/api/v1/history/remove" -> historyRemoveReply(bodyText)
                     path == "/api/v1/history/restore" -> historyRestoreReply(bodyText)
                     path == "/api/v1/media/series:1" -> json(
@@ -3837,6 +3838,50 @@ class ShellSeamTest {
         open("whole", 0.0, early, ""","stream_id":"local:whole"""")
         open("p2", 0.0, ""","resume_part":{"candidate_id":"local:p2","start_secs":0,"bookmark_secs":115}""")
         open("p1", 0.0, ""","resume_from_start":true""")
+    }
+
+    @Test
+    fun phoneResumeUsesTheBrainsNewerFileEvenWhenTheLocalPartHasTheSamePosition() {
+        stopInPartTwo()
+        fun phone(start: Double?, file: String, seek: Double, missing: Boolean = false) {
+            val resume = if (missing) ""","resume_from_start":true""" else
+                ""","resume_part":{"candidate_id":"local:p3","start_secs":7,"bookmark_secs":40}"""
+            offerFiles("p1", "p1 p2 p3", "p1 p2 p3", resume = resume)
+            activity.onRemoteCommand(RemoteCommand.PlayMedia("series:1", 3, 5, null, startSecs = start))
+            awaitSplitPlay("local:$file")
+            assertEquals(seek, splitPlays.last().getDouble("start_secs"), 0.0)
+            command("""{"cmd":"stop"}""")
+            settle()
+        }
+        phone(null, "p3", 7.0)
+        phone(41.0, "p3", 7.0)
+        phone(40.0, "p1", 0.0, missing = true)
+        phone(0.0, "p1", 0.0)
+        phone(42.0, "p1", 42.0)
+    }
+
+    @Test
+    fun markingWatchedThenUnwatchedDiscardsPreparedPartBeforePlay() {
+        offerFiles("p1", "p1 p2", "p1 p2", resume =
+            ""","resume_part":{"candidate_id":"local:p2","start_secs":7,"bookmark_secs":40}""")
+        command("""{"cmd":"prepare_play","media_id":"series:1","season":3,"episode":5}""")
+        await("part 2 prepared") { activity.hasPreparedPlay }
+        for (watched in listOf(true, false)) {
+            command("""{"cmd":"mark_watched","media_id":"series:1","kind":"series","scope":"episode","season":3,"episode":5,"watched":$watched}""")
+            await("watched=$watched saved") {
+                engine.historyActions.any { it.optString("action") == "mark_watched" && it.optBoolean("ok") && it.optBoolean("watched") == watched }
+            }
+            assertFalse(activity.hasPreparedPlay)
+        }
+        offerFiles("p1", "p1 p2", "p1 p2")
+        playStreamReply = { body ->
+            splitPlays += JSONObject(body)
+            json("""{"url":"${server.url("/split.mp4")}","playback_id":"split-1"}""")
+        }
+        command("""{"cmd":"play_media","media_id":"series:1","season":3,"episode":5,"resume_confirmed":true}""")
+        awaitSplitPlay("local:p1")
+        assertEquals(0.0, splitPlays.single().getDouble("start_secs"), 0.0)
+        assertEquals(2, resolveBodies().size)
     }
 
     @Test

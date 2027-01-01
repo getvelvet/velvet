@@ -521,6 +521,35 @@ test("a new TV resumes the next file at the boundary and ten seconds into it", a
   }
 });
 
+test("phone Resume follows the Brain's file over a stale local part and preserves genuine seeks", async () => {
+  for (const [start_secs, missing, pending, id, start] of [
+    [undefined, false, false, "p2", 7],
+    [401, false, false, "p2", 7],
+    [400, true, false, "p1", 0],
+    [0, false, false, "p1", 0],
+    [402, false, false, "p1", 402],
+    [undefined, false, true, "p1", 400],
+  ]) {
+    const s = await splitShell();
+    s.show(400);
+    s.executeCommand({ cmd: "stop" });
+    await flush();
+    assert.equal(s.reports.at(-1).part_bookmark.candidate_id, "local:p1");
+    const resolve = s.brain.resolveStreamsRaw;
+    const saved = missing ? { resume_from_start: true } :
+      { resume_part: { candidate_id: "local:p2", start_secs: 7, bookmark_secs: 400 } };
+    s.brain.resolveStreamsRaw = async () => JSON.stringify({ ...JSON.parse(await resolve()), ...saved });
+    if (pending) {
+      s.brain.requestJson = () => new Promise(() => {});
+      s.brain.postProgress(s.reports.at(-1));
+    }
+    s.executeCommand({ ...splitEpisode, start_secs });
+    await flush();
+    await flush();
+    assert.deepEqual([s.plays.at(-1).stream_id, s.plays.at(-1).start_secs], ["local:" + id, start]);
+  }
+});
+
 test("a missing, vetoed or manually replaced part never transfers its time", async () => {
   for (const mode of ["missing", "vetoed", "manual", "picker"]) {
     const s = await splitShell();

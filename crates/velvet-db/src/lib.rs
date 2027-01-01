@@ -1611,8 +1611,14 @@ impl VelvetDb {
                 for spelling in &spellings {
                     let spelling_targets = targets_by_spelling.get(spelling);
                     for row in map.get(spelling).into_iter().flatten() {
-                        if spelling_targets.is_some_and(|t| t.contains(&(row.season, row.episode)))
-                        {
+                        if spelling_targets.is_some_and(|t| {
+                            t.contains(&(row.season, row.episode))
+                                || (is_native_media_id(spelling)
+                                    && row.episode.is_some()
+                                    && matches!(row.season, None | Some(1))
+                                    && (t.contains(&(None, row.episode))
+                                        || t.contains(&(Some(1), row.episode))))
+                        }) {
                             deleted.push(row.clone());
                             title_deleted = true;
                         } else {
@@ -4185,7 +4191,6 @@ impl VelvetDb {
     /// and write a per-title tombstone so stale heartbeats or imports cannot resurrect it.
     pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
         self.know_title(media_id).await?;
-        let bookmark_keys = self.part_title_keys(media_id).await?;
         let conn = self.lock_write_conn().await?;
         viewer::writable(&conn, &viewer::current()).await?;
         let title_keys = self.cache.title_keys(media_id);
@@ -4233,24 +4238,24 @@ impl VelvetDb {
         let result: Result<()> = async {
             // Undo must never restore a file-local time without its file.
             let mut parts = HashMap::new();
-            for key in &bookmark_keys {
-                let mut removed = conn.query(
-                    "DELETE FROM part_bookmarks WHERE viewer_id = ?1 AND title_key = ?2
-                     RETURNING season_num, unit_num, updated_at, candidate_id, start_secs, media_id",
-                    (viewer::current(), key.as_str()),
-                ).await?;
-                while let Some(row) = removed.next().await? {
-                    let coord = ProgressVersion(row.get(5)?, non_negative_u16(row.get(0)?), non_negative_u16(row.get(1)?),
-                        parse_timestamp(&row.get::<String>(2)?));
-                    parts.insert(coord, velvet_proto::PartBookmark {
-                        candidate_id: row.get(3)?, start_secs: row.get(4)?,
-                    });
-                }
-            }
-            let del_sql = format!(
-                "DELETE FROM watch_progress WHERE media_id {} AND viewer_id = ?{}",
+            let scope = format!(
+                "media_id {} AND viewer_id = ?{}",
                 in_clause(aliases.len()), aliases.len() + 1
             );
+            let mut removed = conn.query(
+                &format!("DELETE FROM part_bookmarks WHERE {scope}
+                 RETURNING season_num, unit_num, updated_at, candidate_id, start_secs, media_id"),
+                params.clone(),
+            ).await?;
+            while let Some(row) = removed.next().await? {
+                let coord = ProgressVersion(row.get(5)?, non_negative_u16(row.get(0)?), non_negative_u16(row.get(1)?),
+                    parse_timestamp(&row.get::<String>(2)?));
+                parts.insert(coord, velvet_proto::PartBookmark {
+                    candidate_id: row.get(3)?, start_secs: row.get(4)?,
+                });
+            }
+            drop(removed);
+            let del_sql = format!("DELETE FROM watch_progress WHERE {scope}");
             conn.execute(&del_sql, params)
                 .await
                 .context("failed to delete watch progress rows")?;

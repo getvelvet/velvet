@@ -4,6 +4,16 @@ use super::{Connection, PlayheadKey, VelvetDb, viewer, works};
 use anyhow::{Result, ensure};
 use velvet_proto::{PartBookmark, ResumePart, WatchProgress};
 
+// Native episodes can arrive without a season or with the TV's default season 1.
+// Keep the actual season on disk so the join to watch_progress stays exact.
+fn sibling_season(title: &str, season: i64) -> Option<i64> {
+    match season {
+        -1 if title.starts_with("work:") => Some(1),
+        1 if title.starts_with("work:") => Some(-1),
+        _ => None,
+    }
+}
+
 impl VelvetDb {
     pub(crate) async fn part_title_keys(&self, media_id: &str) -> Result<Vec<String>> {
         if crate::is_native_media_id(media_id)
@@ -35,7 +45,24 @@ impl VelvetDb {
             self.cache.title_keys(&key.title_key)
         };
         for (index, title) in titles.iter().enumerate() {
-            if let Some(part) = part.filter(|_| index == 0 && !row.watched) {
+            let part = part.filter(|_| index == 0 && !row.watched);
+            let sibling = sibling_season(title, key.season_num);
+            if part.is_none() || sibling.is_some() {
+                conn.prepare_cached(
+                    "DELETE FROM part_bookmarks WHERE viewer_id=?1 AND title_key=?2
+                     AND season_num IN (?3, ?4) AND unit_num=?5",
+                )
+                .await?
+                .execute((
+                    key.viewer_id.as_str(),
+                    title.as_str(),
+                    key.season_num,
+                    sibling,
+                    key.unit_num,
+                ))
+                .await?;
+            }
+            if let Some(part) = part {
                 ensure!(
                     part.is_valid() && row.position_secs.is_finite() && row.position_secs >= 0.0,
                     "invalid part bookmark"
@@ -56,18 +83,6 @@ impl VelvetDb {
                     part.start_secs,
                     row.position_secs,
                     row.last_played.to_rfc3339(),
-                ))
-                .await?;
-            } else {
-                conn.prepare_cached(
-                    "DELETE FROM part_bookmarks WHERE viewer_id=?1 AND title_key=?2 AND season_num=?3 AND unit_num=?4"
-                )
-                .await?
-                .execute((
-                    key.viewer_id.as_str(),
-                    title.as_str(),
-                    key.season_num,
-                    key.unit_num,
                 ))
                 .await?;
             }
@@ -91,13 +106,15 @@ impl VelvetDb {
         let conn = self.lock_conn().await?;
         let key = self.playhead_key(&viewer, media_id, season, Some(episode));
         for title in &titles {
+            let sibling = sibling_season(title, key.season_num);
             let mut rows = conn
                 .prepare_cached(
                     "SELECT b.candidate_id, b.start_secs, b.bookmark_secs FROM part_bookmarks b
                      JOIN watch_progress p ON p.viewer_id=b.viewer_id AND p.media_id=b.media_id
                           AND p.season=b.season_num AND p.episode=b.unit_num
-                     WHERE b.viewer_id=?1 AND b.title_key=?2 AND b.season_num=?3 AND b.unit_num=?4
-                       AND p.watched=0 AND abs(p.position_secs - b.bookmark_secs) <= 1.0",
+                     WHERE b.viewer_id=?1 AND b.title_key=?2 AND b.season_num IN (?3, ?5) AND b.unit_num=?4
+                       AND p.watched=0 AND abs(p.position_secs - b.bookmark_secs) <= 1.0
+                     ORDER BY b.updated_at DESC LIMIT 1",
                 )
                 .await?
                 .query((
@@ -105,6 +122,7 @@ impl VelvetDb {
                     title.as_str(),
                     key.season_num,
                     key.unit_num,
+                    sibling,
                 ))
                 .await?;
             let Some(row) = rows.next().await? else {
@@ -124,7 +142,7 @@ impl VelvetDb {
                 // The receipt projection is the winner across work: and al: spellings.
                 let mut receipts = conn
                     .prepare_cached(
-                        "SELECT position_secs, watched, percent, last_played FROM watch_receipts
+                        "SELECT position_secs, watched, percent, last_played, timer_stopped FROM watch_receipts
                          WHERE viewer_id=?1 AND work_id=?2 AND unit_kind=?3 AND season_num IN (?4,-1)
                          AND unit_start <= ?5 AND unit_end >= ?5 ORDER BY last_played DESC LIMIT 1",
                     )
@@ -137,14 +155,16 @@ impl VelvetDb {
                         } else {
                             "episode"
                         },
-                        key.season_num,
+                        if sibling.is_some() { 1 } else { key.season_num },
                         key.unit_num,
                     ))
                     .await?;
                 let Some(r) = receipts.next().await? else {
                     return Ok(None);
                 };
-                if !matches(r.get(0)?, r.get::<i64>(1)? != 0 || r.get::<f64>(2)? >= 88.0) {
+                let watched =
+                    r.get::<i64>(1)? != 0 || (r.get::<i64>(4)? == 0 && r.get::<f64>(2)? >= 88.0);
+                if !matches(r.get(0)?, watched) {
                     return Ok(None);
                 }
                 // Anime detail also overlays newer TMDb progress through confirmed crosswalks.
@@ -152,7 +172,7 @@ impl VelvetDb {
                 drop(receipts);
                 drop(rows);
                 drop(conn);
-                if season == Some(1)
+                if sibling.is_some()
                     && let Some(mapped) = self
                         .legacy_overlay(&[work])
                         .await?
