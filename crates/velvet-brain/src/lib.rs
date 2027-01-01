@@ -3767,7 +3767,9 @@ impl BrainState {
                     },
                     |gathered| {
                         let brain = self.clone();
-                        Box::pin(async move { Ok(brain.rank_gathered(gathered, required).await) })
+                        Box::pin(async move {
+                            Ok(brain.rank_gathered(gathered, required, !dialogue).await)
+                        })
                     },
                     &mut after_rank,
                 )
@@ -4473,6 +4475,7 @@ impl BrainState {
         &self,
         gathered: &GatheredResolve,
         required: (bool, bool),
+        dialogue_optional: bool,
     ) -> prefetch::Ranked {
         let (mut candidates, confirmed_movies) = if gathered.candidates.is_empty() {
             (Vec::new(), Vec::new())
@@ -4488,6 +4491,7 @@ impl BrainState {
                 gathered.active_pin.as_ref(),
                 &gathered.anime_titles,
                 required,
+                dialogue_optional,
             )
             .await
         };
@@ -4548,6 +4552,7 @@ impl BrainState {
             None,
             &[],
             (false, false),
+            false,
         )
         .await
         .0
@@ -4635,6 +4640,9 @@ impl BrainState {
         active_pin: Option<&(String, Option<String>)>,
         anime_titles: &[String],
         (require_audio, require_subtitles): (bool, bool),
+        // The same reading of `Default subtitles` as the cache key. Never read
+        // it again here: a change made meanwhile belongs to the next resolve.
+        dialogue_optional: bool,
     ) -> (Vec<StreamCandidate>, Vec<usize>) {
         use velvet_ranker::{CandidateSignals, CurationTier, IdentityTier, OutcomeSignal};
         let kind = request.kind;
@@ -4703,33 +4711,8 @@ impl BrainState {
                 .or(request.preferred_audio_lang.as_deref()),
         )
         .unwrap_or_else(|| "en".to_string());
-        // A series file index keys facts only when a play confirmed it served
-        // that file; otherwise the play stored them under the episode key, so
-        // read both (the index first).
-        let keys: Vec<Vec<(String, i64)>> = candidates
-            .iter()
-            .map(|c| {
-                let Some(hash) = c.info_hash.as_deref().map(preflight::normalize_hash) else {
-                    return Vec::new();
-                };
-                let primary =
-                    preflight::file_key(kind, c.file_idx, request.season, request.episode);
-                let episode = preflight::file_key(kind, None, request.season, request.episode);
-                // The episode key describes what plays for this request (an
-                // episode match beats a stale index), so it is read first.
-                if local::is_candidate(c) || adapters::is_candidate(c) {
-                    vec![(hash, 0)]
-                } else if kind == MediaKind::Movie && c.file_idx == Some(0) {
-                    // Single-file movies may have facts probed under either index 0 (Torrentio)
-                    // or unindexed -1 (Torz); prefer index 0 and fall back to -1.
-                    vec![(hash.clone(), 0), (hash, -1)]
-                } else if kind != MediaKind::Movie && c.file_idx.is_some() && episode != -1 {
-                    vec![(hash.clone(), episode), (hash, primary)]
-                } else {
-                    vec![(hash, primary)]
-                }
-            })
-            .collect();
+        let keys: Vec<Vec<(String, i64)>> =
+            candidates.iter().map(|c| fact_keys(c, request)).collect();
         let unique: Vec<(String, i64)> = keys
             .iter()
             .flatten()
@@ -4777,14 +4760,6 @@ impl BrainState {
             }
         }
 
-        // Anime modes ask for dialogue subtitles without a saved language.
-        // That isn't a reason to refuse a file for a viewer who has them off.
-        let dialogue_optional = kind == MediaKind::Anime
-            && !preflight::wants_dialogue_subtitles(
-                &household::load_playback_prefs(self)
-                    .await
-                    .unwrap_or_default(),
-            );
         let title_tokens: HashSet<String> = release_tokens(&request.title).collect();
         let wanted_episodes = wanted_episodes(request, scrape_season.zip(scrape_episode));
         let mut confirmed = HashSet::new();
@@ -4969,13 +4944,10 @@ impl BrainState {
                                     kind == MediaKind::Anime && request.audio_mode.is_some(),
                                 )
                             }));
-                let truth = truth.map(|mut t| {
-                    t.has_target_sub |= dialogue_optional
-                        && t.tracks_complete
-                        && verified_lang
-                            .is_some_and(|vl| vl.has_original_audio || vl.has_understood_audio);
-                    t
-                });
+                let dialogue_optional = dialogue_optional
+                    && verified_lang.is_none_or(|vl| {
+                        !vl.audio_complete || vl.has_original_audio || vl.has_understood_audio
+                    });
                 let curation = match hint.and_then(|h| h.curation.as_deref()) {
                     Some("best") => CurationTier::Best,
                     Some("alt") => CurationTier::Alt,
@@ -5004,6 +4976,7 @@ impl BrainState {
                     // Verified tracks outrank the release-name language guess.
                     lang_fit,
                     lang_unfit,
+                    dialogue_optional,
                     suspected_upscale: false,
                     curation,
                     pin_lineage_match,
@@ -6858,6 +6831,33 @@ fn generate_device_token() -> String {
     sha256_hex(&entropy)
 }
 
+/// Where a candidate's stored facts can be, the most specific first.
+///
+/// A series file index keys facts only when a play confirmed it served
+/// that file; otherwise the play stored them under the episode key, so
+/// read both (the index first).
+pub(crate) fn fact_keys(c: &StreamCandidate, request: &StreamResolveRequest) -> Vec<(String, i64)> {
+    let kind = request.kind;
+    let Some(hash) = c.info_hash.as_deref().map(preflight::normalize_hash) else {
+        return Vec::new();
+    };
+    let primary = preflight::file_key(kind, c.file_idx, request.season, request.episode);
+    let episode = preflight::file_key(kind, None, request.season, request.episode);
+    // The episode key describes what plays for this request (an
+    // episode match beats a stale index), so it is read first.
+    if local::is_candidate(c) || adapters::is_candidate(c) {
+        vec![(hash, 0)]
+    } else if kind == MediaKind::Movie && c.file_idx == Some(0) {
+        // Single-file movies may have facts probed under either index 0 (Torrentio)
+        // or unindexed -1 (Torz); prefer index 0 and fall back to -1.
+        vec![(hash.clone(), 0), (hash, -1)]
+    } else if kind != MediaKind::Movie && c.file_idx.is_some() && episode != -1 {
+        vec![(hash.clone(), episode), (hash, primary)]
+    } else {
+        vec![(hash, primary)]
+    }
+}
+
 fn parse_tmdb_id(media_id: &str) -> Option<u64> {
     let (prefix, raw) = media_id.rsplit_once(':')?;
     if !matches!(prefix, "movie" | "series" | "anime" | "tv" | "show") {
@@ -8140,36 +8140,53 @@ mod tests {
             audio_mode: Some("sub".into()),
             ..v2_request(MediaKind::Anime, "Show", Some(1), Some(1))
         };
-        for (mode, japanese_vetoed) in [("on", true), ("forced_only", false), ("off", false)] {
+        for optional in [false, true] {
+            // The setting now says the opposite, as when it is changed during
+            // a scrape. Ranking keeps to what its cache key was made from.
             household::apply_playback_prefs_patch(
                 &brain,
                 velvet_proto::PlaybackPrefsPatch {
-                    subtitle_default: Some(mode.into()),
+                    subtitle_default: Some(if optional { "on" } else { "off" }.into()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap()
             .unwrap();
-            let ranked = brain
-                .rank_with_goose_v2(
+            let (ranked, _) = brain
+                .rank_with_goose_v2_signals(
                     vec![
                         v2_candidate("ja", "Show.S01E01.1080p.WEB-DL.H264", 'a', 1_400_000_000),
                         v2_candidate("it", "Show.S01E01.1080p.WEB-DL.H264", 'b', 1_400_000_000),
+                        v2_candidate(
+                            "raw",
+                            "[Ohys-Raws] Show - 01 (BS11 1280x720 x264 AAC).mp4",
+                            'c',
+                            400_000_000,
+                        ),
                     ],
                     &request,
                     &device,
                     Some("ja"),
                     (1440, true),
                     (Some(1), Some(1)),
+                    &HashMap::new(),
+                    None,
+                    &[],
+                    (false, false),
+                    optional,
                 )
                 .await;
             let vetoed = |id: &str| {
                 let c = ranked.iter().find(|c| c.id == id).unwrap();
                 c.veto & velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO != 0
             };
-            assert_eq!(vetoed("ja"), japanese_vetoed, "{mode}");
-            assert!(vetoed("it"), "{mode}: the wrong soundtrack still counts");
+            assert_eq!(vetoed("ja"), !optional);
+            assert_eq!(vetoed("raw"), !optional, "an unread raw");
+            assert!(
+                vetoed("it"),
+                "{optional}: the wrong soundtrack still counts"
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -8546,6 +8563,7 @@ mod tests {
                 None,
                 &["Hauru no Ugoku Shiro".to_string()],
                 (false, false),
+                false,
             )
             .await;
 

@@ -1040,33 +1040,98 @@ impl SourceQueue {
     }
 }
 
-/// Sources an automatic start may try when none is refused for the viewer's
+/// Sources an automatic start may open when none is refused for the viewer's
 /// language preferences, and the most it opens when some are.
 const SHORTLIST: usize = 3;
 const MAX_AUTOMATIC_SOURCES: usize = 10;
-/// No replacement for a refused source is opened after this long. Web Remote
-/// stops waiting for a start at 45 seconds.
-const REPLACEMENT_WINDOW: std::time::Duration = std::time::Duration::from_secs(20);
+/// A replacement for a refused source is opened and looked at within this
+/// long of the tap, ranking included. Web Remote stops waiting for a start at
+/// 45 seconds, and the session still has to be created.
+const REPLACE_WITHIN: std::time::Duration = std::time::Duration::from_secs(35);
+/// With less than this left, no replacement is started.
+const REPLACEMENT_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The shortlist, then the remaining ready sources in the same order. Those
-/// are only opened in place of a source the viewer's languages ruled out.
+/// How far an automatic start may still go through its queue. A source whose
+/// tracks miss the viewer's languages gives its place back, so the next ready
+/// one is opened instead. Passing over a source is free.
+///
+/// A custom addon's ticket can cost its owner an indexer download each time
+/// one is opened (`docs/AIOSTREAMS.md`). Once a source has been refused, a
+/// ticket is never opened in its stead: only one that was in the shortlist
+/// anyway, and only as the first ticket of the tap. Copies from the viewer's
+/// own debrid, library and media servers cost nothing to try.
+struct Attempts {
+    started: tokio::time::Instant,
+    left: usize,
+    opened: usize,
+    ticket_opened: bool,
+    /// What the refused sources failed, together.
+    refused: Option<Unmet>,
+    /// Whether a ready source was left without a look at its tracks.
+    unopened: bool,
+}
+
+impl Attempts {
+    fn new(started: tokio::time::Instant) -> Self {
+        Self {
+            started,
+            left: SHORTLIST,
+            opened: 0,
+            ticket_opened: false,
+            refused: None,
+            unopened: false,
+        }
+    }
+
+    /// When a replacement has to be done, `None` before any refusal.
+    fn replace_by(&self) -> Option<tokio::time::Instant> {
+        self.refused.map(|_| self.started + REPLACE_WITHIN)
+    }
+
+    fn spent(&self, now: tokio::time::Instant) -> bool {
+        self.left == 0
+            || self.opened == MAX_AUTOMATIC_SOURCES
+            || self
+                .replace_by()
+                .is_some_and(|by| now + REPLACEMENT_MIN > by)
+    }
+
+    fn may_open_ticket(&self, place: usize) -> bool {
+        self.refused.is_none() || (place < SHORTLIST && !self.ticket_opened)
+    }
+
+    fn open(&mut self, ticket: bool) {
+        self.left -= 1;
+        self.opened += 1;
+        self.ticket_opened |= ticket;
+    }
+
+    fn refuse(&mut self, unmet: Unmet) {
+        self.left += 1;
+        self.refused.get_or_insert_default().add(unmet);
+    }
+}
+
+/// `work`, given up at `by` if there is such a time.
+async fn finish_by<T>(
+    by: Option<tokio::time::Instant>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match by {
+        Some(by) => tokio::time::timeout_at(by, work).await.ok(),
+        None => Some(work.await),
+    }
+}
+
+/// The shortlist, then every other ready source, best first. What excludes an
+/// addon or a provider is only known once one of its sources has been opened,
+/// so the whole list is kept.
 fn automatic_queue(
     resolved: &velvet_proto::StreamResolveResponse,
     screen: &ScreenCaps,
     ffmpeg: bool,
 ) -> Vec<StreamCandidate> {
-    let mut pool = automatic_pool(resolved);
-    let mut queue = Vec::new();
-    // One past the limit still tells the caller that some were left.
-    while queue.len() <= MAX_AUTOMATIC_SOURCES {
-        let next = browser_shortlist(&pool, screen, ffmpeg);
-        if next.is_empty() {
-            break;
-        }
-        pool.retain(|c| next.iter().all(|n| n.id != c.id));
-        queue.extend(next);
-    }
-    queue
+    browser_order(&automatic_pool(resolved), screen, ffmpeg, usize::MAX)
 }
 
 /// Apply the same automatic selection constraints as on TV before choosing
@@ -1077,9 +1142,7 @@ pub(crate) fn automatic_shortlist(
     screen: &ScreenCaps,
     ffmpeg: bool,
 ) -> Vec<StreamCandidate> {
-    let mut queue = automatic_queue(resolved, screen, ffmpeg);
-    queue.truncate(SHORTLIST);
-    queue
+    browser_shortlist(&automatic_pool(resolved), screen, ffmpeg)
 }
 
 fn automatic_pool(resolved: &velvet_proto::StreamResolveResponse) -> Vec<StreamCandidate> {
@@ -1120,6 +1183,11 @@ struct Unmet {
 }
 
 impl Unmet {
+    fn add(&mut self, other: Self) {
+        self.audio |= other.audio;
+        self.subtitles |= other.subtitles;
+    }
+
     /// The requirement in words, such as "French audio".
     fn describe(self, audio: Option<&str>, subtitle: &str) -> Option<String> {
         let name = |lang: Option<&str>| super::language_display_name(lang);
@@ -1134,24 +1202,25 @@ impl Unmet {
     }
 }
 
-/// How the log names a source: by its release name, and by nothing but the
-/// word for one from a custom addon, whose file names never reach the log.
-/// An unexpected link could carry a key.
-fn log_name(name: Option<&str>, addon: bool) -> String {
-    if addon {
-        return "addon source".into();
+/// What the log may say about a source: where it comes from. Release and file
+/// names are an addon's or a tracker's words, tickets and media ids arrive
+/// from outside, and any of them could carry a key.
+fn source_kind(c: &StreamCandidate) -> &'static str {
+    if crate::local::is_candidate(c) {
+        "library"
+    } else if crate::adapters::is_candidate(c) {
+        "media server"
+    } else if velvet_plugins::PluginHost::is_playback_stream(&c.id) {
+        "addon"
+    } else {
+        match c.debrid_provider.as_deref() {
+            Some("torbox") => "torbox",
+            Some("realdebrid") => "realdebrid",
+            Some("premiumize") => "premiumize",
+            Some(_) => "debrid",
+            None => "direct",
+        }
     }
-    let line = name
-        .and_then(|n| n.lines().next())
-        .unwrap_or_default()
-        .trim();
-    if line.is_empty() {
-        return "unnamed source".into();
-    }
-    if line.contains("://") {
-        return "[redacted]".into();
-    }
-    line.chars().filter(|c| !c.is_control()).take(160).collect()
 }
 
 /// An automatic pick may be the first time we can inspect this file.
@@ -1174,7 +1243,7 @@ impl AutomaticTracks {
         mut request: StreamResolveRequest,
         resolved: &velvet_proto::StreamResolveResponse,
         dialogue: bool,
-    ) -> Option<Self> {
+    ) -> Self {
         let required = (
             request.preferred_audio_lang.is_some(),
             dialogue && request.preferred_subtitle_lang.is_some(),
@@ -1200,9 +1269,6 @@ impl AutomaticTracks {
                     .await
                     .1
                     .is_some()));
-        if !enforce_mode && !required.0 && !required.1 {
-            return None;
-        }
         // The resolver has applied per-work and viewer mode preferences.
         request.audio_mode.clone_from(&resolved.audio_mode);
         let (room, langs) = BrainState::room_preferences(
@@ -1210,14 +1276,19 @@ impl AutomaticTracks {
             resolved.original_language.as_deref(),
             (0, false),
         );
-        Some(Self {
+        Self {
             kind: request.kind,
             langs,
             mode: room.audio_mode,
             required,
             enforce_mode,
             dialogue,
-        })
+        }
+    }
+
+    /// Whether an opened file is held to anything here.
+    fn enforces(&self) -> bool {
+        self.enforce_mode || self.required.0 || self.required.1
     }
 
     /// The audio language an unmet audio requirement asked for.
@@ -1234,16 +1305,49 @@ impl AutomaticTracks {
         unmet.describe(self.wanted_audio(), &self.langs.subtitle)
     }
 
-    /// What ranking can have ruled sources out for. An anime mode brings
-    /// requirements of its own, so it doesn't say which one failed.
-    fn ranked_out(&self) -> Unmet {
-        if self.enforce_mode {
+    /// What these tracks are known to lack, apart from subtitles in a file of
+    /// their own. Nothing, when they fit or might.
+    fn lacks(
+        &self,
+        mut tracks: crate::preflight::VerifiedLanguage,
+        target_audio: bool,
+        enforce_mode: bool,
+    ) -> Unmet {
+        let conflict = |tracks: crate::preflight::VerifiedLanguage| {
+            tracks.conflicts(
+                &self.langs,
+                self.mode,
+                target_audio,
+                self.required,
+                enforce_mode,
+            )
+        };
+        tracks.has_target_sub |= !self.dialogue;
+        if !conflict(tracks) {
             return Unmet::default();
         }
+        let no_dialogue = !tracks.has_target_sub && tracks.subtitles_complete;
+        // A sidecar can cover missing dialogue, never a missing soundtrack.
+        tracks.has_target_sub = true;
+        let audio = conflict(tracks);
         Unmet {
-            audio: self.required.0,
-            subtitles: self.required.1,
+            audio,
+            subtitles: !audio || (self.required.1 && no_dialogue),
         }
+    }
+
+    fn matches_subtitle(&self, lang: Option<&str>) -> bool {
+        lang.and_then(crate::subtitles::normalize_lang_code)
+            .as_deref()
+            == Some(&self.langs.subtitle)
+    }
+
+    async fn local_sidecar(&self, state: &BrainState, file_id: &str) -> bool {
+        // An unreadable index proves nothing missing.
+        state.db.local_sidecars(file_id).await.map_or(true, |subs| {
+            subs.iter()
+                .any(|s| !s.forced && self.matches_subtitle(s.lang.as_deref()))
+        })
     }
 
     /// The saved requirements this file is known to fail, if any.
@@ -1253,58 +1357,82 @@ impl AutomaticTracks {
         source: &SourceRecord,
         facts: &lanes::SourceFacts,
     ) -> Option<Unmet> {
-        if !facts.tracks_complete {
+        if !facts.tracks_complete || !self.enforces() {
             return None;
         }
-        let (mut tracks, target_audio) = crate::preflight::VerifiedLanguage::from_probe(
+        let (tracks, target_audio) = crate::preflight::VerifiedLanguage::from_probe(
             &facts.audio_tracks,
             &facts.sub_tracks,
             facts.tracks_complete,
             &self.langs,
             self.kind,
         );
-        let conflict = |tracks: crate::preflight::VerifiedLanguage| {
-            tracks.conflicts(
-                &self.langs,
-                self.mode,
-                target_audio,
-                self.required,
-                self.enforce_mode,
-            )
-        };
-        tracks.has_target_sub |= !self.dialogue;
-        if !conflict(tracks) {
-            return None;
+        let mut unmet = self.lacks(tracks, target_audio, self.enforce_mode);
+        if unmet.subtitles {
+            let covered = match source.origin() {
+                SourceOrigin::Local(local) => self.local_sidecar(state, &local.file.file_id).await,
+                SourceOrigin::Adapter { source, .. } => state
+                    .db
+                    .adapter_sidecars(&source.variant_uid)
+                    .await
+                    .map_or(true, |subs| {
+                        subs.iter()
+                            .any(|s| !s.forced && self.matches_subtitle(s.lang.as_deref()))
+                    }),
+                SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => false,
+            };
+            unmet.subtitles = !covered;
         }
-        // A sidecar can cover missing dialogue, never a missing soundtrack.
-        let no_dialogue = !tracks.has_target_sub && tracks.subtitles_complete;
-        tracks.has_target_sub = true;
-        let audio = conflict(tracks);
-        if audio && !(self.required.1 && no_dialogue) {
-            return Some(Unmet {
-                audio,
-                subtitles: false,
-            });
+        (unmet != Unmet::default()).then_some(unmet)
+    }
+
+    /// Why ranking ruled these sources out, from the facts it used. Empty for
+    /// one it can't explain.
+    async fn ranked_out(
+        &self,
+        state: &BrainState,
+        request: &StreamResolveRequest,
+        candidates: &[&StreamCandidate],
+    ) -> Vec<Unmet> {
+        let keys: Vec<_> = candidates
+            .iter()
+            .map(|c| crate::fact_keys(c, request))
+            .collect();
+        let facts = state
+            .db
+            .release_facts(&keys.concat())
+            .await
+            .unwrap_or_default();
+        // Ranking holds every anime to its mode, saved or not.
+        let anime = self.kind == MediaKind::Anime;
+        let mut out = Vec::with_capacity(candidates.len());
+        for (c, keys) in candidates.iter().zip(&keys) {
+            let mut unmet = Unmet::default();
+            if let Some(row) = keys.iter().find_map(|k| facts.get(k)) {
+                let (truth, tracks) = crate::preflight::truth_and_language_from_facts(
+                    row,
+                    &self.langs,
+                    self.kind,
+                    true,
+                );
+                unmet = self.lacks(tracks, truth.has_target_audio, self.enforce_mode || anime);
+                if unmet.subtitles
+                    && let Some(id) = crate::local::file_id(&c.id)
+                {
+                    unmet.subtitles = !self.local_sidecar(state, id).await;
+                }
+            }
+            if anime && unmet == Unmet::default() {
+                // Named as a raw: it has neither subtitles nor a dub.
+                if self.mode == velvet_ranker::AudioMode::Dub {
+                    unmet.audio = true;
+                } else {
+                    unmet.subtitles = self.dialogue;
+                }
+            }
+            out.push(unmet);
         }
-        let matches = |lang: Option<&str>| {
-            lang.and_then(crate::subtitles::normalize_lang_code)
-                .as_deref()
-                == Some(&self.langs.subtitle)
-        };
-        let subtitles = match source.origin() {
-            SourceOrigin::Local(local) => state
-                .db
-                .local_sidecars(&local.file.file_id)
-                .await
-                .is_ok_and(|subs| !subs.iter().any(|s| !s.forced && matches(s.lang.as_deref()))),
-            SourceOrigin::Adapter { source, .. } => state
-                .db
-                .adapter_sidecars(&source.variant_uid)
-                .await
-                .is_ok_and(|subs| !subs.iter().any(|s| !s.forced && matches(s.lang.as_deref()))),
-            SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => true,
-        };
-        (audio || subtitles).then_some(Unmet { audio, subtitles })
+        out
     }
 }
 
@@ -1330,11 +1458,11 @@ fn select_browser_audio(
 /// when one is known to be the reason. `all` is whether every ready source was
 /// looked at, so the message never claims more than was checked.
 fn no_matching_source(
-    requirements: Option<&AutomaticTracks>,
+    requirements: &AutomaticTracks,
     unmet: Unmet,
     all: bool,
 ) -> crate::http::ApiError {
-    let Some(missing) = requirements.and_then(|r| r.describe(unmet)) else {
+    let Some(missing) = requirements.describe(unmet) else {
         return crate::http::coded_error(
             StatusCode::NOT_FOUND,
             "NO_SOURCE",
@@ -1361,10 +1489,21 @@ fn no_matching_source(
     )
 }
 
+#[cfg(test)]
 pub(super) fn browser_shortlist(
     candidates: &[StreamCandidate],
     screen: &ScreenCaps,
     ffmpeg: bool,
+) -> Vec<StreamCandidate> {
+    browser_order(candidates, screen, ffmpeg, SHORTLIST)
+}
+
+/// The first [`SHORTLIST`] are the same whatever the `cap`.
+fn browser_order(
+    candidates: &[StreamCandidate],
+    screen: &ScreenCaps,
+    ffmpeg: bool,
+    cap: usize,
 ) -> Vec<StreamCandidate> {
     const SOFT_BROWSER_VETOS: u32 =
         velvet_ranker::VETO_OVER_RESOLUTION | velvet_ranker::VETO_OVER_LINK;
@@ -1393,9 +1532,13 @@ pub(super) fn browser_shortlist(
         .iter()
         .copied()
         .find(|c| predict_browser_playable(c, screen));
-    let primary_cap = if reserved_soft.is_some() { 2 } else { 3 };
+    let primary_cap = if reserved_soft.is_some() {
+        SHORTLIST - 1
+    } else {
+        SHORTLIST
+    };
 
-    let mut picked = Vec::with_capacity(3);
+    let mut picked = Vec::with_capacity(SHORTLIST);
     let mut seen = std::collections::HashSet::new();
     let mut push_up_to = |cand: &StreamCandidate, cap: usize| {
         if picked.len() < cap && seen.insert(cand.id.clone()) {
@@ -1426,7 +1569,7 @@ pub(super) fn browser_shortlist(
         push_up_to(c, primary_cap);
     }
     if let Some(fallback) = reserved_soft {
-        push_up_to(fallback, 3);
+        push_up_to(fallback, SHORTLIST);
     }
     // Refill any remaining slots from unvetoed, then soft-vetoed (lightest first), then probe-resolvable.
     if !ffmpeg {
@@ -1437,29 +1580,29 @@ pub(super) fn browser_shortlist(
                 && predict_browser_playable(c, screen)
                 && is_likely_direct_mp4(c)
         }) {
-            push_up_to(c, 3);
+            push_up_to(c, cap);
         }
     }
     for c in candidates
         .iter()
         .filter(|c| c.cached && c.veto == 0 && c.score > 0 && predict_browser_playable(c, screen))
     {
-        push_up_to(c, 3);
+        push_up_to(c, cap);
     }
     for c in candidates
         .iter()
         .filter(|c| c.cached && c.veto == 0 && c.score > 0)
     {
-        push_up_to(c, 3);
+        push_up_to(c, cap);
     }
     for c in soft_candidates {
-        push_up_to(c, 3);
+        push_up_to(c, cap);
     }
     for c in candidates
         .iter()
         .filter(|c| c.cached && (c.veto & !PROBE_RESOLVABLE_VETOS) == 0)
     {
-        push_up_to(c, 3);
+        push_up_to(c, cap);
     }
     picked
 }
@@ -1633,6 +1776,94 @@ async fn start_watch(
     .into_response()
 }
 
+/// Stands in for the scrapers and debrid accounts in a test of the start
+/// itself: the ranking, and what a source opens as (`None` for the real way).
+#[cfg(test)]
+pub(super) struct Script {
+    pub(super) ranked: velvet_proto::StreamResolveResponse,
+    /// How long the ranking takes.
+    pub(super) ranking: std::time::Duration,
+    #[allow(clippy::type_complexity)]
+    pub(super) open: Box<
+        dyn Fn(
+                &StreamCandidate,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<crate::http::WatchResolvedSource, crate::http::WatchResolveError>,
+            > + Send
+            + Sync,
+    >,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static SCRIPT: Arc<Script>;
+}
+
+/// An automatic start of `movie:603` from `script`.
+#[cfg(test)]
+pub(super) async fn scripted_start(
+    state: &Arc<BrainState>,
+    script: Script,
+) -> (StatusCode, serde_json::Value) {
+    let request = serde_json::from_value(json!({
+        "media": {"media_id": "movie:603", "kind": "movie", "title": "Film"},
+        "screen": {"audio_decode": ["aac"], "containers": ["mp4"], "max_height": 1080}
+    }))
+    .unwrap();
+    let input = WatchInput {
+        request,
+        device_id: None,
+    };
+    let start = start_watch(
+        State(state.clone()),
+        None,
+        None,
+        HeaderMap::new(),
+        Json(input),
+    );
+    let response = SCRIPT.scope(Arc::new(script), Box::pin(start)).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+async fn rank_sources(
+    state: &Arc<BrainState>,
+    request: StreamResolveRequest,
+    bitrate: u16,
+) -> anyhow::Result<velvet_proto::StreamResolveResponse> {
+    #[cfg(test)]
+    if let Ok((ranked, wait)) = SCRIPT.try_with(|s| (s.ranked.clone(), s.ranking)) {
+        tokio::time::sleep(wait).await;
+        return Ok(ranked);
+    }
+    state
+        .resolve_streams_with_bitrate(request, Some(bitrate))
+        .await
+}
+
+async fn open_source(
+    state: &Arc<BrainState>,
+    candidate: Option<&StreamCandidate>,
+    stream_id: Option<&str>,
+    (media_id, season, episode): (&str, Option<u16>, Option<u16>),
+    choice: crate::http::WatchChoice,
+) -> Result<crate::http::WatchResolvedSource, crate::http::WatchResolveError> {
+    #[cfg(test)]
+    if let Some(candidate) = candidate
+        && let Ok(opened) = SCRIPT.try_with(|s| (s.open)(candidate))
+    {
+        return opened.await;
+    }
+    crate::http::resolve_candidate_for_watch(
+        state, candidate, stream_id, media_id, season, episode, choice,
+    )
+    .await
+}
+
 async fn start_for_viewer(
     state: Arc<BrainState>,
     principal: crate::playhead::Principal,
@@ -1640,6 +1871,8 @@ async fn start_for_viewer(
     headers: HeaderMap,
     request: WatchStartRequest,
 ) -> Response {
+    // One clock for the whole tap: finding the sources counts as well.
+    let started = tokio::time::Instant::now();
     let raw_media_id = request.media.media_id.trim();
     if raw_media_id.is_empty() {
         return crate::http::api_error(StatusCode::BAD_REQUEST, "watch requires media.media_id")
@@ -1912,7 +2145,9 @@ async fn start_for_viewer(
     let mut skipped_heavy_for_form = false;
     let mut resolved_audio = None;
     let mut automatic_tracks = None;
-    let mut ranked_out = false;
+    // What ranking ruled sources out for, and whether all of it is explained.
+    let mut ranked_out: Option<Unmet> = None;
+    let mut explained = true;
     let choices: Vec<CandidateChoice> = if let Some(stream_id) = explicit_stream_id {
         let mut targets = vec![(wire_media_id.as_str(), wire_season, wire_episode)];
         if rewritten_part {
@@ -1985,18 +2220,15 @@ async fn start_for_viewer(
             audio_mode: request.media.audio_mode.clone(),
             screen: Some(request.screen.clone()),
         };
-        let resolved = match state
-            .resolve_streams_with_bitrate(resolve_req.clone(), Some(screen_bitrate))
-            .await
-        {
+        let resolved = match rank_sources(&state, resolve_req.clone(), screen_bitrate).await {
             Ok(resp) => resp,
             Err(err) => {
                 return crate::http::api_error(StatusCode::BAD_GATEWAY, err).into_response();
             }
         };
-        automatic_tracks = AutomaticTracks::for_resolve(
+        let tracks = AutomaticTracks::for_resolve(
             &state,
-            resolve_req,
+            resolve_req.clone(),
             &resolved,
             crate::preflight::wants_dialogue_subtitles(&playback_prefs),
         )
@@ -2010,39 +2242,40 @@ async fn start_for_viewer(
             .iter()
             .any(|c| c.cached && (c.veto & velvet_ranker::VETO_OVER_LINK) != 0);
         // Ranking already knows the tracks of a file opened before.
-        for c in resolved
+        let (ranks, out): (Vec<_>, Vec<_>) = resolved
             .candidates
             .iter()
-            .filter(|c| c.cached && c.veto & velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO != 0)
-        {
-            ranked_out = true;
-            tracing::info!(
-                media_id = %wire_media_id,
-                candidate = %log_name(
-                    Some(&c.raw_title),
-                    velvet_plugins::PluginHost::is_playback_stream(&c.id),
-                ),
-                requirement = %automatic_tracks
-                    .as_ref()
-                    .and_then(|t| t.describe(t.ranked_out()))
-                    .unwrap_or_else(|| "an understood language".into()),
-                "watch here skipped a source: known tracks miss the viewer's languages"
-            );
+            .enumerate()
+            .filter(|(_, c)| c.cached && c.veto & velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO != 0)
+            .unzip();
+        if !out.is_empty() {
+            let reasons = tracks.ranked_out(&state, &resolve_req, &out).await;
+            for ((rank, c), unmet) in ranks.iter().zip(&out).zip(reasons) {
+                ranked_out.get_or_insert_default().add(unmet);
+                let requirement = tracks.describe(unmet);
+                explained &= requirement.is_some();
+                tracing::info!(
+                    tmdb = crate::parse_tmdb_id(&wire_media_id),
+                    rank = rank + 1,
+                    source = source_kind(c),
+                    requirement = requirement.as_deref().unwrap_or("an understood language"),
+                    "watch here skipped a source: known tracks miss the viewer's languages"
+                );
+            }
         }
         let queue = automatic_queue(&resolved, &request.screen, env.ffmpeg);
-        if queue.is_empty() && (resolved.auto_fallback_indices.is_some() || ranked_out) {
+        if queue.is_empty() && (resolved.auto_fallback_indices.is_some() || ranked_out.is_some()) {
             // Exact matching can also hold back sources that fit, and then
             // the languages aren't why nothing plays.
             let cached = || resolved.candidates.iter().filter(|c| c.cached);
-            let unmet = match &automatic_tracks {
-                Some(tracks) if ranked_out && !cached().any(|c| c.veto == 0 && c.score > 0) => {
-                    tracks.ranked_out()
-                }
-                _ => Unmet::default(),
-            };
-            let all = cached().all(|c| c.veto & velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO != 0);
-            return no_matching_source(automatic_tracks.as_ref(), unmet, all).into_response();
+            let unmet = ranked_out
+                .filter(|_| !cached().any(|c| c.veto == 0 && c.score > 0))
+                .unwrap_or_default();
+            let all = explained
+                && cached().all(|c| c.veto & velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO != 0);
+            return no_matching_source(&tracks, unmet, all).into_response();
         }
+        automatic_tracks = Some(tracks);
         queue
             .into_iter()
             .map(|c| {
@@ -2108,13 +2341,7 @@ async fn start_for_viewer(
 
     let mut winner: Option<PlannedCandidate> = None;
     let mut fallback_handoff: Option<PlannedCandidate> = None;
-    // What every refused source failed, and whether any was left unopened.
-    let mut refused: Option<Unmet> = None;
-    let mut unopened = false;
-    // A refused source gives its try back, so the next ready one is opened.
-    let mut tries = SHORTLIST;
-    let mut opened = 0;
-    let started = tokio::time::Instant::now();
+    let mut attempts = Attempts::new(started);
     let mut last_error: Option<crate::http::ApiError> = None;
     let mut queue = SourceQueue::default();
     let mut skipped = std::collections::HashSet::new();
@@ -2124,12 +2351,9 @@ async fn start_for_viewer(
     } else {
         crate::http::WatchChoice::Automatic(wire_work_id)
     };
-    for choice in &choices {
-        if tries == 0
-            || opened == MAX_AUTOMATIC_SOURCES
-            || (opened >= SHORTLIST && started.elapsed() >= REPLACEMENT_WINDOW)
-        {
-            unopened = true;
+    for (place, choice) in choices.iter().enumerate() {
+        if attempts.spent(tokio::time::Instant::now()) {
+            attempts.unopened = true;
             break;
         }
         // The addon behind a ticketed source: failures are judged per addon.
@@ -2141,55 +2365,45 @@ async fn start_for_viewer(
             CandidateChoice::Resolved { candidate, .. } => candidate.debrid_provider.as_deref(),
             _ => None,
         };
+        let ticket = matches!(choice, CandidateChoice::Ticketed(_));
         if explicit_stream_id.is_none()
-            && (debrid.is_some_and(|d| skipped.contains(d)) || !queue.admit(addon))
+            && ((ticket && !attempts.may_open_ticket(place))
+                || debrid.is_some_and(|d| skipped.contains(d))
+                || !queue.admit(addon))
         {
-            unopened = true;
-            // Passing over a source is free: only without a refusal does it
-            // use up a place in the shortlist.
-            if refused.is_none() {
-                tries -= 1;
-            }
+            attempts.unopened = true;
             continue;
         }
-        tries -= 1;
-        opened += 1;
+        let replace_by = attempts.replace_by();
+        attempts.open(ticket);
         // A start on an addon's stream is answered by one deadline, as a
         // TV's play is: what the resolve leaves of it is what a look at the
-        // file may take.
+        // file may take. A replacement has what is left of the tap's.
         let answer_by = tokio::time::Instant::now() + crate::addon_media::PLAY_DEADLINE;
+        let answer_by = replace_by.map_or(answer_by, |by| by.min(answer_by));
         // Always resolve through `resolve_candidate_for_watch` so file selection (`file_key`)
         // and Brain's LAN egress route reservation (`debrid_routes`) are enforced consistently.
-        let (resolved, over_cap) = match choice {
-            CandidateChoice::Ticketed(id) => (
-                crate::http::resolve_candidate_for_watch(
-                    &state,
-                    None,
-                    Some(id),
-                    &wire_media_id,
-                    wire_season,
-                    wire_episode,
-                    selection,
-                )
-                .await,
-                false,
-            ),
+        let (candidate, stream_id, over_cap) = match choice {
+            CandidateChoice::Ticketed(id) => (None, Some(id.as_str()), false),
             CandidateChoice::Resolved {
-                candidate: cand,
+                candidate,
                 over_cap,
-            } => (
-                crate::http::resolve_candidate_for_watch(
-                    &state,
-                    Some(cand),
-                    None,
-                    &wire_media_id,
-                    wire_season,
-                    wire_episode,
-                    selection,
-                )
-                .await,
-                *over_cap,
+            } => (Some(&**candidate), None, *over_cap),
+        };
+        let Some(resolved) = finish_by(
+            replace_by,
+            open_source(
+                &state,
+                candidate,
+                stream_id,
+                (&wire_media_id, wire_season, wire_episode),
+                selection,
             ),
+        )
+        .await
+        else {
+            attempts.unopened = true;
+            break;
         };
         let (source, reservation, addon_hold, admission) = match resolved {
             Ok(out) => {
@@ -2222,20 +2436,29 @@ async fn start_for_viewer(
                 {
                     skipped.insert(id.to_owned());
                 }
-                last_error = Some(err.error);
+                // What stopped a whole provider is worth more to the viewer
+                // than what was wrong with one source after it.
+                let provider_failed = |e: &crate::http::ApiError| {
+                    e.2.as_ref().is_some_and(|f| f["skip_provider"] == true)
+                };
+                if !last_error.as_ref().is_some_and(provider_failed) {
+                    last_error = Some(err.error);
+                }
                 continue;
             }
         };
 
         if !state.watch.upstream_allowed(&source).await {
+            attempts.unopened = true;
             continue;
         }
         // One resolve per tap (`docs/AIOSTREAMS.md`, section 5). A stream
         // the brain relays from an addon has been paid for by now: the
         // resolve may have cost its owner an indexer download, and the next
         // source of that addon would cost another. A timeout or browser
-        // incompatibility allows hand-off. A proven language conflict
-        // stops the queue without resolving another candidate.
+        // incompatibility allows hand-off. A proven language conflict only
+        // moves on to sources that cost nothing ([`Attempts`]). The viewer's
+        // own debrid is relayed the same way, and isn't an addon's ticket.
         let relayed = source.addon_relay().is_some();
         let probed = if relayed {
             // With under a second left to answer in, no look is started.
@@ -2246,29 +2469,28 @@ async fn start_for_viewer(
                 crate::plans::probe_source_by(&state, &source, Some(answer_by)).await
             }
         } else {
-            crate::plans::probe_source_for_watch(&state, &source, start_secs <= 0.5).await
+            finish_by(
+                replace_by,
+                crate::plans::probe_source_for_watch(&state, &source, start_secs <= 0.5),
+            )
+            .await
+            .flatten()
         };
         if let (Some(requirements), Some(probe)) = (&automatic_tracks, &probed)
             && let Some(unmet) = requirements.unmet(&state, &source, &probe.facts).await
         {
             state.watch.discard_probed_span(&source.source_id);
             tracing::info!(
-                media_id = %wire_media_id,
-                position = opened,
-                candidate = %log_name(source.filename.as_deref(), addon.is_some() || relayed),
-                requirement = %requirements
+                tmdb = crate::parse_tmdb_id(&wire_media_id),
+                position = place + 1,
+                source = candidate.map_or("addon", source_kind),
+                requirement = requirements
                     .describe(unmet)
-                    .unwrap_or_else(|| "the original audio".into()),
+                    .as_deref()
+                    .unwrap_or("the original audio"),
                 "watch here refused a source: its tracks miss the viewer's languages"
             );
-            let seen = refused.get_or_insert_default();
-            seen.audio |= unmet.audio;
-            seen.subtitles |= unmet.subtitles;
-            if relayed {
-                unopened |= opened < choices.len();
-                break;
-            }
-            tries += 1;
+            attempts.refuse(unmet);
             continue;
         }
         state.watch.remember_source(source.clone());
@@ -2325,12 +2547,9 @@ async fn start_for_viewer(
         };
         if !is_browser_playable {
             tracing::debug!(
-                media_id = %wire_media_id,
-                position = opened,
-                candidate = %log_name(
-                    candidate_plan.source.filename.as_deref(),
-                    addon.is_some() || relayed,
-                ),
+                tmdb = crate::parse_tmdb_id(&wire_media_id),
+                position = place + 1,
+                source = candidate.map_or("addon", source_kind),
                 requirement = "playable in this browser",
                 reason = ?candidate_plan.plan.handoff_reason,
                 "watch here source needs another player"
@@ -2354,19 +2573,17 @@ async fn start_for_viewer(
     }
 
     let Some(mut chosen) = winner.or(fallback_handoff) else {
-        if let Some(mut unmet) = refused {
-            if ranked_out && let Some(tracks) = &automatic_tracks {
-                let known = tracks.ranked_out();
-                unmet.audio |= known.audio;
-                unmet.subtitles |= known.subtitles;
-            }
-            let all = !unopened && last_error.is_none();
-            return no_matching_source(automatic_tracks.as_ref(), unmet, all).into_response();
-        }
+        // A source that failed to open was never looked at, and its error can
+        // be one the viewer has to act on. A refusal doesn't hide it.
         if let Some(err) = last_error {
             return crate::http::playback_error_for_viewer(&state, &headers, err)
                 .await
                 .into_response();
+        }
+        if let (Some(mut unmet), Some(tracks)) = (attempts.refused, &automatic_tracks) {
+            unmet.add(ranked_out.unwrap_or_default());
+            let all = explained && !attempts.unopened;
+            return no_matching_source(tracks, unmet, all).into_response();
         }
         return crate::http::coded_error(
             StatusCode::NOT_FOUND,
@@ -3900,9 +4117,7 @@ mod tests {
                 "elapsed_ms":1, "candidates":[]
             }))
             .unwrap();
-            let dual = AutomaticTracks::for_resolve(&state, req.clone(), &resolved, true)
-                .await
-                .unwrap();
+            let dual = AutomaticTracks::for_resolve(&state, req.clone(), &resolved, true).await;
             let hints = crate::plans::CatchTrackHints {
                 is_anime: true,
                 preferred_audio_lang: resolved.preferred_audio_lang.clone(),
@@ -3964,11 +4179,8 @@ mod tests {
             "audio_mode":"sub", "original_language":"ja", "elapsed_ms":1, "candidates":[]
         }))
         .unwrap();
-        assert!(
-            AutomaticTracks::for_resolve(&state, request.clone(), &resolved, true)
-                .await
-                .is_none()
-        );
+        let inferred = AutomaticTracks::for_resolve(&state, request.clone(), &resolved, true).await;
+        assert!(!inferred.enforces());
         state
             .db
             .store_profile(&velvet_db::profiles::StoredProfile {
@@ -3977,9 +4189,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let saved = AutomaticTracks::for_resolve(&state, request, &resolved, true)
-            .await
-            .unwrap();
+        let saved = AutomaticTracks::for_resolve(&state, request, &resolved, true).await;
         assert!(saved.enforce_mode);
         assert!(matches!(saved.mode, velvet_ranker::AudioMode::Sub));
     }
@@ -4359,16 +4569,17 @@ mod tests {
                 body["hint"],
                 "Change your subtitle language or open Choose Source to pick a copy manually."
             );
-            // Each copy is named with the requirement it failed.
+            // Each copy is there with the requirement it failed, and no name.
             let log = std::mem::take(&mut *sink.0.lock().unwrap());
             let log = String::from_utf8(log).unwrap();
-            for n in 0..SubtitleRig::COPIES {
-                assert!(
-                    log.lines().any(|line| line.contains("watch here")
-                        && line.contains(&format!("COPY{n}"))
-                        && line.contains("requirement=English subtitles")),
-                    "known: {known}, copy {n}: {log}"
-                );
+            let lines: Vec<_> = log.lines().filter(|l| l.contains("watch here")).collect();
+            assert_eq!(lines.len(), usize::from(SubtitleRig::COPIES), "{log}");
+            let place = if known { "rank" } else { "position" };
+            for (n, line) in lines.iter().enumerate() {
+                assert!(line.contains(&format!("{place}={}", n + 1)), "{line}");
+                assert!(line.contains("source=\"library\"") && line.contains("tmdb=4321"));
+                assert!(line.contains("requirement=\"English subtitles\""), "{line}");
+                assert!(!line.contains("COPY") && !line.contains("movie:"), "{line}");
             }
         }
 
@@ -4395,7 +4606,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_names_what_was_missing_and_never_logs_a_link() {
+    fn a_refusal_names_what_was_missing() {
         let (audio, subtitles) = (true, true);
         let say = |audio, subtitles, lang| Unmet { audio, subtitles }.describe(lang, "en");
         assert_eq!(
@@ -4412,44 +4623,115 @@ mod tests {
         );
         assert_eq!(say(audio, false, None), None);
         assert_eq!(say(false, false, Some("fr")), None);
-
-        assert_eq!(
-            log_name(Some("Film.2024.mkv\nhttps://x/?key=1"), false),
-            "Film.2024.mkv"
-        );
-        assert_eq!(log_name(Some("https://x/f.mkv?key=1"), false), "[redacted]");
-        assert_eq!(log_name(Some("Film.2024.mkv"), true), "addon source");
-        assert_eq!(log_name(Some(" "), false), "unnamed source");
-        assert_eq!(log_name(None, false), "unnamed source");
-        assert_eq!(log_name(Some(&"a".repeat(500)), false).len(), 160);
     }
 
     #[test]
-    fn automatic_queue_keeps_the_shortlist_first_and_is_bounded() {
+    fn automatic_queue_is_the_shortlist_then_every_other_ready_source() {
         let screen = ScreenCaps {
             mse: true,
             ..Default::default()
         };
-        let candidates: Vec<_> = (0..40)
+        let mut candidates: Vec<_> = (0..40)
             .map(|n| {
                 let id = format!("c{n}");
                 test_candidate(&id, "Movie.2025.1080p.WEB-DL", "AVC", "SDR", 0, 100 - n)
             })
             .collect();
+        candidates[30].veto = velvet_ranker::VETO_OVER_LINK;
+        candidates[31].veto = velvet_ranker::VETO_CAM;
+        candidates[32].cached = false;
         let resolved: velvet_proto::StreamResolveResponse = serde_json::from_value(json!({
             "elapsed_ms": 1, "candidates": candidates
         }))
         .unwrap();
-        let queue = automatic_queue(&resolved, &screen, true);
-        assert!(queue.len() > MAX_AUTOMATIC_SOURCES, "{}", queue.len());
-        assert!(queue.len() <= MAX_AUTOMATIC_SOURCES + SHORTLIST);
-        let ids = |list: &[StreamCandidate]| list.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
-        assert_eq!(
-            ids(&queue[..SHORTLIST]),
-            ids(&browser_shortlist(&candidates, &screen, true))
+        for ffmpeg in [true, false] {
+            let ids =
+                |list: &[StreamCandidate]| list.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+            let queue = ids(&automatic_queue(&resolved, &screen, ffmpeg));
+            assert_eq!(
+                queue[..SHORTLIST],
+                ids(&browser_shortlist(&candidates, &screen, ffmpeg))
+            );
+            assert_eq!(queue[..4], ["c0", "c1", "c30", "c2"]);
+            assert_eq!(queue.len(), 38, "all but the CAM and the uncached one");
+            let unique: std::collections::HashSet<_> = queue.iter().collect();
+            assert_eq!(unique.len(), queue.len());
+        }
+    }
+
+    /// The reason an anime was ruled out by ranking comes from its tracks.
+    #[tokio::test]
+    async fn ranked_out_anime_keep_the_reason_they_failed() {
+        use crate::season::radar::tests::{brain, request};
+        let (_dir, state) = brain().await;
+        let mut req = request(1);
+        req.kind = MediaKind::Anime;
+        req.media_id = "anime:4321".into();
+        req.original_language = Some("ja".into());
+        req.audio_mode = None;
+        let mut candidates = Vec::new();
+        for (hash, audio, sub) in [
+            ("a", "jpn", None),
+            ("b", "ita", Some("eng")),
+            ("c", "", None),
+        ] {
+            let mut c = test_candidate(hash, "Show", "AVC", "SDR", 0, 1);
+            c.info_hash = Some(hash.repeat(40));
+            c.file_idx = Some(0);
+            if !audio.is_empty() {
+                let row: velvet_db::ReleaseFactsRow = velvet_db::ReleaseFactsRow {
+                    info_hash: hash.repeat(40),
+                    file_idx: 0,
+                    audio_tracks_json: json!([{"track_idx":1,"codec":"aac","channels":2,
+                        "lang":audio,"is_default":true,"is_commentary":false}])
+                    .to_string(),
+                    sub_tracks_json: sub.map_or("[]".into(), |lang| {
+                        json!([{"track_idx":2,"codec":"ass","lang":lang,
+                            "is_default":false,"is_forced":false,"is_sdh":false}])
+                        .to_string()
+                    }),
+                    evidence: crate::preflight::EVIDENCE_TRACKS_COMPLETE,
+                    ..crate::season::radar::tests::facts(&hash.repeat(40), 0, 1)
+                };
+                state.db.upsert_release_facts(&row).await.unwrap();
+            }
+            candidates.push(c);
+        }
+        let out: Vec<_> = candidates.iter().collect();
+        let (audio, subtitles) = (
+            Unmet {
+                audio: true,
+                subtitles: false,
+            },
+            Unmet {
+                audio: false,
+                subtitles: true,
+            },
         );
-        let unique: std::collections::HashSet<_> = ids(&queue).into_iter().collect();
-        assert_eq!(unique.len(), queue.len());
+        // The third was never read: only its name says it is a raw.
+        for (mode, dialogue, want) in [
+            ("sub", true, [subtitles, audio, subtitles]),
+            ("sub", false, [Unmet::default(), audio, Unmet::default()]),
+            ("dub", true, [audio, audio, audio]),
+        ] {
+            let resolved = serde_json::from_value(json!({
+                "audio_mode": mode, "original_language": "ja", "elapsed_ms": 1, "candidates": []
+            }))
+            .unwrap();
+            let tracks =
+                AutomaticTracks::for_resolve(&state, req.clone(), &resolved, dialogue).await;
+            assert_eq!(
+                tracks.ranked_out(&state, &req, &out).await,
+                want,
+                "{mode}, dialogue: {dialogue}"
+            );
+            let name = if mode == "dub" {
+                "English audio"
+            } else {
+                "Japanese audio"
+            };
+            assert_eq!(tracks.describe(audio).as_deref(), Some(name));
+        }
     }
 
     #[test]

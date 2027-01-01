@@ -174,7 +174,10 @@ the play deadline. FFmpeg gets a 25-second input timeout for an addon.
 It writes segments in its working directory, so a relative Brain data path
 works too. If the probe times out or the browser cannot decode the selected
 video, Watch Here offers an external player for that file. Searching for
-another release at this point could spend another grab. External subtitle
+another release at this point could spend another grab. If the file's tracks
+miss a language the viewer requires, Watch Here goes on to sources that cost
+nothing: the library, media servers and the viewer's own debrid account.
+It doesn't open another ticket in its place, from any addon. External subtitle
 search uses the title. Addon streams have no library sidecar directory.
 
 ### 6. TV apps

@@ -388,7 +388,10 @@ pub(super) fn fields(
         CurationTier::Best => 2,
     };
     let bits = if room.domain == Domain::Anime {
-        let sub = subtitle_fit(r.tags, room.audio_mode, truth);
+        let mut sub = subtitle_fit(r.tags, room.audio_mode, truth);
+        if sub == 0 && s.dialogue_optional && room.audio_mode != AudioMode::Dub {
+            sub = 3;
+        }
         if sub == 0 {
             veto |= VETO_NO_TARGET_SUB_OR_AUDIO;
         }

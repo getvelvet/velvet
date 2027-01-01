@@ -52,6 +52,7 @@ pub(crate) async fn rank(
                 anime_titles: Vec::new(),
             },
             (false, req.preferred_subtitle_lang.is_some()),
+            false,
         )
         .await;
     (r, c)

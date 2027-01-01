@@ -396,6 +396,20 @@ fn every_veto_bit_fires_on_its_evidence() {
         VETO_NO_TARGET_SUB_OR_AUDIO
     );
     assert_eq!(score(raw, &fire, &room, &plain()).veto, 0);
+    // With full subtitles off a raw is fine, but it is still no dub.
+    let optional = CandidateSignals {
+        dialogue_optional: true,
+        ..plain()
+    };
+    for (mode, veto) in [
+        (AudioMode::Sub, 0),
+        (AudioMode::Original, 0),
+        (AudioMode::DualPreferred, 0),
+        (AudioMode::Dub, VETO_NO_TARGET_SUB_OR_AUDIO),
+    ] {
+        let scored = score(raw, &fire, &anime(mode), &optional);
+        assert_eq!(scored.veto, veto, "{mode:?}");
+    }
     let mute = with_truth(ContainerTruth {
         vcodec: Some(TruthCodec::Avc),
         bit_depth: 8,
