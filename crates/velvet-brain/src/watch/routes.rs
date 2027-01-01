@@ -1394,9 +1394,11 @@ impl AutomaticTracks {
         request: &StreamResolveRequest,
         candidates: &[&StreamCandidate],
     ) -> Vec<Unmet> {
+        let mut request = request.clone();
+        crate::normalize_unit(&mut request);
         let keys: Vec<_> = candidates
             .iter()
-            .map(|c| crate::fact_keys(c, request))
+            .map(|c| crate::fact_keys(c, &request))
             .collect();
         let facts = state
             .db
@@ -1408,6 +1410,7 @@ impl AutomaticTracks {
         let mut out = Vec::with_capacity(candidates.len());
         for (c, keys) in candidates.iter().zip(&keys) {
             let mut unmet = Unmet::default();
+            let mut read = false;
             if let Some(row) = keys.iter().find_map(|k| facts.get(k)) {
                 let (truth, tracks) = crate::preflight::truth_and_language_from_facts(
                     row,
@@ -1415,6 +1418,7 @@ impl AutomaticTracks {
                     self.kind,
                     true,
                 );
+                read = tracks.complete;
                 unmet = self.lacks(tracks, truth.has_target_audio, self.enforce_mode || anime);
                 if unmet.subtitles
                     && let Some(id) = crate::local::file_id(&c.id)
@@ -1422,8 +1426,12 @@ impl AutomaticTracks {
                     unmet.subtitles = !self.local_sidecar(state, id).await;
                 }
             }
-            if anime && unmet == Unmet::default() {
-                // Named as a raw: it has neither subtitles nor a dub.
+            if anime
+                && !read
+                && unmet == Unmet::default()
+                && velvet_ranker::parse_kernel_fields(&c.raw_title, c.filename.as_deref()).is_raw()
+            {
+                // Ranking went by the name: a raw has neither subtitles nor a dub.
                 if self.mode == velvet_ranker::AudioMode::Dub {
                     unmet.audio = true;
                 } else {
@@ -1731,6 +1739,8 @@ async fn start_watch(
     headers: HeaderMap,
     Json(input): Json<WatchInput>,
 ) -> Response {
+    // One clock for the whole tap: who asks and finding the sources count too.
+    let started = tokio::time::Instant::now();
     let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
     if principal.tv.is_some() {
         return crate::http::api_error(
@@ -1767,7 +1777,7 @@ async fn start_watch(
             // Keep the large player/resolver future off the task-local wrapper's
             // stack. The database parser also needs headroom during local lookup.
             Box::pin(start_for_viewer(
-                state, principal, connect, headers, request,
+                state, principal, connect, headers, request, started,
             )),
         )
         .await)
@@ -1870,9 +1880,8 @@ async fn start_for_viewer(
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     request: WatchStartRequest,
+    started: tokio::time::Instant,
 ) -> Response {
-    // One clock for the whole tap: finding the sources counts as well.
-    let started = tokio::time::Instant::now();
     let raw_media_id = request.media.media_id.trim();
     if raw_media_id.is_empty() {
         return crate::http::api_error(StatusCode::BAD_REQUEST, "watch requires media.media_id")
@@ -2448,9 +2457,16 @@ async fn start_for_viewer(
             }
         };
 
-        if !state.watch.upstream_allowed(&source).await {
-            attempts.unopened = true;
-            continue;
+        match finish_by(replace_by, state.watch.upstream_allowed(&source)).await {
+            Some(true) => {}
+            Some(false) => {
+                attempts.unopened = true;
+                continue;
+            }
+            None => {
+                attempts.unopened = true;
+                break;
+            }
         }
         // One resolve per tap (`docs/AIOSTREAMS.md`, section 5). A stream
         // the brain relays from an addon has been paid for by now: the
@@ -2476,22 +2492,33 @@ async fn start_for_viewer(
             .await
             .flatten()
         };
-        if let (Some(requirements), Some(probe)) = (&automatic_tracks, &probed)
-            && let Some(unmet) = requirements.unmet(&state, &source, &probe.facts).await
-        {
-            state.watch.discard_probed_span(&source.source_id);
-            tracing::info!(
-                tmdb = crate::parse_tmdb_id(&wire_media_id),
-                position = place + 1,
-                source = candidate.map_or("addon", source_kind),
-                requirement = requirements
-                    .describe(unmet)
-                    .as_deref()
-                    .unwrap_or("the original audio"),
-                "watch here refused a source: its tracks miss the viewer's languages"
-            );
-            attempts.refuse(unmet);
-            continue;
+        if let (Some(requirements), Some(probe)) = (&automatic_tracks, &probed) {
+            let checked = finish_by(
+                replace_by,
+                requirements.unmet(&state, &source, &probe.facts),
+            )
+            .await;
+            let Some(unmet) = checked else {
+                // Out of time before its sidecars could settle it.
+                state.watch.discard_probed_span(&source.source_id);
+                attempts.unopened = true;
+                break;
+            };
+            if let Some(unmet) = unmet {
+                state.watch.discard_probed_span(&source.source_id);
+                tracing::info!(
+                    tmdb = crate::parse_tmdb_id(&wire_media_id),
+                    position = place + 1,
+                    source = candidate.map_or("addon", source_kind),
+                    requirement = requirements
+                        .describe(unmet)
+                        .as_deref()
+                        .unwrap_or("the original audio"),
+                    "watch here refused a source: its tracks miss the viewer's languages"
+                );
+                attempts.refuse(unmet);
+                continue;
+            }
         }
         state.watch.remember_source(source.clone());
         let facts = probed
@@ -4670,12 +4697,18 @@ mod tests {
         req.original_language = Some("ja".into());
         req.audio_mode = None;
         let mut candidates = Vec::new();
-        for (hash, audio, sub) in [
-            ("a", "jpn", None),
-            ("b", "ita", Some("eng")),
-            ("c", "", None),
+        for (hash, name, audio, sub) in [
+            ("a", "Show", "jpn", None),
+            ("b", "[Ohys-Raws] Show", "ita", Some("eng")),
+            (
+                "c",
+                "[Ohys-Raws] Show - 01 (BS11 1280x720 x264 AAC)",
+                "",
+                None,
+            ),
+            ("d", "Show", "", None),
         ] {
-            let mut c = test_candidate(hash, "Show", "AVC", "SDR", 0, 1);
+            let mut c = test_candidate(hash, name, "AVC", "SDR", 0, 1);
             c.info_hash = Some(hash.repeat(40));
             c.file_idx = Some(0);
             if !audio.is_empty() {
@@ -4708,11 +4741,13 @@ mod tests {
                 subtitles: true,
             },
         );
-        // The third was never read: only its name says it is a raw.
+        // The last two were never read. The name of one says it is a raw, and
+        // nothing explains the other.
+        let none = Unmet::default();
         for (mode, dialogue, want) in [
-            ("sub", true, [subtitles, audio, subtitles]),
-            ("sub", false, [Unmet::default(), audio, Unmet::default()]),
-            ("dub", true, [audio, audio, audio]),
+            ("sub", true, [subtitles, audio, subtitles, none]),
+            ("sub", false, [none, audio, none, none]),
+            ("dub", true, [audio, audio, audio, none]),
         ] {
             let resolved = serde_json::from_value(json!({
                 "audio_mode": mode, "original_language": "ja", "elapsed_ms": 1, "candidates": []
@@ -4732,6 +4767,33 @@ mod tests {
             };
             assert_eq!(tracks.describe(audio).as_deref(), Some(name));
         }
+
+        // A native unit has no season, and a play stored its facts under
+        // season 1. Even a file named as a raw is then judged by its tracks.
+        let mut native = req.clone();
+        (native.media_id, native.season) = ("al:4321".into(), None);
+        (native.episode, native.unit) = (Some(2), Some(2));
+        let hash = "e".repeat(40);
+        let mut c = test_candidate("e", "[Ohys-Raws] Show", "AVC", "SDR", 0, 1);
+        (c.info_hash, c.file_idx) = (Some(hash.clone()), None);
+        let key = crate::preflight::file_key(MediaKind::Anime, None, Some(1), Some(2));
+        let row = velvet_db::ReleaseFactsRow {
+            audio_tracks_json: json!([{"track_idx":1,"codec":"aac","channels":2,
+                "lang":"ita","is_default":true,"is_commentary":false}])
+            .to_string(),
+            sub_tracks_json: json!([{"track_idx":2,"codec":"ass","lang":"eng",
+                "is_default":false,"is_forced":false,"is_sdh":false}])
+            .to_string(),
+            evidence: crate::preflight::EVIDENCE_TRACKS_COMPLETE,
+            ..crate::season::radar::tests::facts(&hash, key, 2)
+        };
+        state.db.upsert_release_facts(&row).await.unwrap();
+        let resolved = serde_json::from_value(json!({
+            "audio_mode": "sub", "original_language": "ja", "elapsed_ms": 1, "candidates": []
+        }))
+        .unwrap();
+        let tracks = AutomaticTracks::for_resolve(&state, native.clone(), &resolved, true).await;
+        assert_eq!(tracks.ranked_out(&state, &native, &[&c]).await, [audio]);
     }
 
     #[test]

@@ -3932,19 +3932,7 @@ impl BrainState {
         let native_anilist_id = parse_anilist_id(&request.media_id);
         let is_native_anime =
             is_native_media_id && (native_work_id.is_some() || native_anilist_id.is_some());
-        if is_native_anime {
-            if let Some(u) = request.unit.filter(|&u| u > 0) {
-                if request.episode.is_none() {
-                    request.episode = u16::try_from(u).ok();
-                }
-                if request.season.is_none() && request.kind != MediaKind::Movie {
-                    request.season = Some(1);
-                }
-            }
-        } else {
-            // Legacy `anime:<tmdb>` / `series:<tmdb>` uses `(season, episode)`, not `unit`.
-            request.unit = None;
-        }
+        normalize_unit(&mut request);
 
         // Scrapers (Torrentio, Comet, Torz) resolve by IMDb ID. Catalog feed items #4..20
         // don't include IMDb IDs until details are fetched, so hydrate on demand and cache.
@@ -6831,7 +6819,26 @@ fn generate_device_token() -> String {
     sha256_hex(&entropy)
 }
 
-/// Where a candidate's stored facts can be, the most specific first.
+/// The coordinates a request is scraped and ranked by: a native `al:` or
+/// `work:` unit is an episode of season 1.
+pub(crate) fn normalize_unit(request: &mut StreamResolveRequest) {
+    if parse_work_id(&request.media_id).is_none() && parse_anilist_id(&request.media_id).is_none() {
+        // Legacy `anime:<tmdb>` / `series:<tmdb>` uses `(season, episode)`, not `unit`.
+        request.unit = None;
+        return;
+    }
+    if let Some(u) = request.unit.filter(|&u| u > 0) {
+        if request.episode.is_none() {
+            request.episode = u16::try_from(u).ok();
+        }
+        if request.season.is_none() && request.kind != MediaKind::Movie {
+            request.season = Some(1);
+        }
+    }
+}
+
+/// Where a candidate's stored facts can be, the most specific first. Takes
+/// the coordinates of [`normalize_unit`].
 ///
 /// A series file index keys facts only when a play confirmed it served
 /// that file; otherwise the play stored them under the episode key, so

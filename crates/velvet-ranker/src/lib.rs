@@ -441,6 +441,7 @@ fn track_evidence_resolves_anime_group_and_episode_ambiguity() {
     const RAW: u16 = 4;
     let filename = "[Anvil-Raws] Feature [720p].mkv";
     assert_ne!(parse_kernel_fields("Feature", Some(filename)).tags & RAW, 0);
+    assert!(parse_kernel_fields("Feature", Some(filename)).is_raw());
     let subtitled = parse_kernel_fields("Feature [720p][Multi-Subs]", Some(filename));
     assert_eq!(subtitled.tags & (MULTI_SUB | RAW), MULTI_SUB);
     assert_eq!(
@@ -477,6 +478,13 @@ pub struct KernelFields {
     pub revision: u8,
     /// `TAG_*` bits.
     pub tags: u16,
+}
+
+impl KernelFields {
+    /// Named as an anime raw: no subtitles and no dub, going by its name.
+    pub fn is_raw(&self) -> bool {
+        self.tags & TAG_RAW != 0
+    }
 }
 
 /// A release parsed once by the kernel, for scoring many times (benchmarks
