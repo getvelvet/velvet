@@ -8,11 +8,14 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.Util
+import androidx.media3.exoplayer.audio.AudioOutput
 import androidx.media3.exoplayer.audio.AudioOutputProvider
 import androidx.media3.exoplayer.audio.AudioOutputProvider.FormatConfig
 import androidx.media3.exoplayer.audio.AudioOutputProvider.FormatSupport
 import androidx.media3.exoplayer.audio.AudioOutputProvider.OutputConfig
 import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
+import androidx.media3.exoplayer.audio.ForwardingAudioOutput
 import androidx.media3.exoplayer.audio.ForwardingAudioOutputProvider
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
@@ -198,6 +201,44 @@ internal class RouteHoldingOutputProvider(
         return output
     }
 
+    private var closingBitstreams = 0
+    private var closingSinceMs = 0L
+
+    /**
+     * Whether a bitstream `AudioTrack` is still on its way out, so that another must not open yet.
+     *
+     * Media3 flushes and releases a track on another thread, 20 ms after a seek is done with it. A seek
+     * inside the buffer has audio for the next one at once. Android gives both the same HAL stream, as they
+     * share an audio session, and the old track's flush then empties that stream under the new one. What is
+     * left starts mid-frame, and the stream's position no longer matches what the new track was given.
+     *
+     * Gives up after [MAX_CLOSE_MS], in case a release hangs.
+     */
+    val isBitstreamClosing: Boolean
+        get() = closingBitstreams > 0 && SystemClock.elapsedRealtime() - closingSinceMs < MAX_CLOSE_MS
+
+    override fun getAudioOutput(config: OutputConfig): AudioOutput {
+        val output = super.getAudioOutput(config)
+        if (Util.isEncodingLinearPcm(config.encoding)) return output
+        return object : ForwardingAudioOutput(output) {
+            override fun release() {
+                closingBitstreams++
+                closingSinceMs = SystemClock.elapsedRealtime()
+                addListener(object : AudioOutput.Listener {
+                    override fun onReleased() {
+                        closingBitstreams--
+                    }
+
+                    override fun onPositionAdvancing(playoutStartSystemTimeMs: Long) = Unit
+                    override fun onOffloadDataRequest() = Unit
+                    override fun onOffloadPresentationEnded() = Unit
+                    override fun onUnderrun() = Unit
+                })
+                super.release()
+            }
+        }
+    }
+
     override fun addListener(listener: AudioOutputProvider.Listener) {
         if (listeners.isEmpty()) super.addListener(delegateListener)
         listeners += listener
@@ -219,6 +260,7 @@ internal class RouteHoldingOutputProvider(
         /** Minimum HDMI grace period. A longer display pause extends both the route and noisy holds. */
         const val HOLD_MS = 5_000L
         const val RECHECK_MS = 2_000L
+        private const val MAX_CLOSE_MS = 500L
 
         private val FormatSupport.isPlayable get() = supportLevel != AudioOutputProvider.FORMAT_UNSUPPORTED
     }

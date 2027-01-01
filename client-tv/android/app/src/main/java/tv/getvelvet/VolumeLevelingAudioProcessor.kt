@@ -392,6 +392,9 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
  *
  * Also decides how DTS-HD tracks play on this device; see [playableFormat]. While [route] is held for a
  * display mode switch, it waits for HDMI to come back instead of failing playback.
+ *
+ * Keeps bitstreams from getting stuck, which Media3 leaves to the platform: see
+ * [RouteHoldingOutputProvider.isBitstreamClosing], [hasPendingData] and [isStalled].
  */
 internal class PcmPreferringAudioSink(
     delegate: AudioSink,
@@ -420,12 +423,15 @@ internal class PcmPreferringAudioSink(
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
         super.configure(inputFormat, specifiedBufferSize, outputChannels)
         isBitstream = inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW
+        hasDolbySyncWords = inputFormat.sampleMimeType in DOLBY_SYNC_WORD_TYPES
     }
 
     // Media3 resets the audio renderer, and so this sink, when an item has no audio to play.
     override fun reset() {
         super.reset()
         isBitstream = false
+        playing = false
+        forgetTrack()
     }
 
     /** Whether playback started since Media3 last recovered from a lost `AudioTrack`. Playback thread only. */
@@ -443,22 +449,109 @@ internal class PcmPreferringAudioSink(
         route?.hold(playback, durationMs)
     }
 
+    private var playing = false
+    private var hasDolbySyncWords = false
+
+    /** Buffers dropped since the last [flush] for want of a sync word. */
+    private var unsyncedBuffers = 0
+
+    /** Whether the sink has yet to take all of the last buffer it was offered. */
+    private var refusedLast = false
+
+    /** When a playing `AudioTrack` last went from taking audio to taking none, or [C.TIME_UNSET]. */
+    private var fullSinceMs = C.TIME_UNSET
+
+    /** Tracks replaced in a row by [isStalled] without one having played. */
+    private var stalledTracks = 0
+
     override fun play() {
         super.play()
         startedSinceRecovery = true
+        playing = true
+    }
+
+    override fun pause() {
+        super.pause()
+        playing = false
+        fullSinceMs = C.TIME_UNSET
     }
 
     override fun flush() {
         super.flush()
+        forgetTrack()
+    }
+
+    private fun forgetTrack() {
         takenFromUs = C.TIME_UNSET
+        unsyncedBuffers = 0
+        refusedLast = false
+        fullSinceMs = C.TIME_UNSET
+        stalledTracks = 0
+    }
+
+    /**
+     * A bitstream `AudioTrack` too full to take more always has audio left to play.
+     *
+     * Media3 compares what it wrote with the track's position instead. For bitstreams Android reports the
+     * position of the HAL's stream, which can run ahead of the track after a flush or a parser error. Media3
+     * then takes a full track for an empty one and pauses it to buffer. Paused, the track never has room for
+     * the audio that would end the buffering, so playback hangs for good.
+     */
+    override fun hasPendingData(): Boolean = super.hasPendingData() ||
+        (isBitstream && refusedLast && super.getCurrentPositionUs(false) != AudioSink.CURRENT_POSITION_NOT_SET)
+
+    /**
+     * Whether a bitstream `AudioTrack` has to be replaced: it is playing, full, and has not taken a byte for
+     * [STALL_MS]. The time doubles for each replacement that stalls too, up to eight times, as a receiver
+     * may take a while to lock on.
+     */
+    private fun isStalled(moved: Boolean, nowMs: Long): Boolean {
+        if (moved) {
+            if (fullSinceMs != C.TIME_UNSET) stalledTracks = 0
+            fullSinceMs = C.TIME_UNSET
+            return false
+        }
+        if (!isBitstream || !playing) return false
+        if (fullSinceMs == C.TIME_UNSET) fullSinceMs = nowMs
+        return nowMs - fullSinceMs >= STALL_MS shl minOf(stalledTracks, 3)
+    }
+
+    /**
+     * Moves the first [buffer] of a new AC-3 or E-AC-3 track to its first sync word, so that the receiver
+     * starts on a whole frame. Containers such as AVI may cut frames anywhere. Later buffers continue the
+     * same stream of bytes and are left alone. Returns false to drop a [buffer] that has no sync word.
+     */
+    private fun startsOnSyncWord(buffer: ByteBuffer): Boolean {
+        if (!hasDolbySyncWords || takenFromUs != C.TIME_UNSET || refusedLast) return true
+        for (i in buffer.position() until buffer.limit() - 1) {
+            if (buffer.get(i) == 0x0B.toByte() && buffer.get(i + 1) == 0x77.toByte()) {
+                buffer.position(i)
+                return true
+            }
+        }
+        // Not a stream this can judge.
+        return unsyncedBuffers++ >= MAX_UNSYNCED_BUFFERS
     }
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
         val held = route?.isHeld == true
         val nowMs = SystemClock.elapsedRealtime()
         if (held && nowMs < nextTrackAtMs) return false
+        if (isBitstream && route?.isBitstreamClosing == true) return false
+        if (!startsOnSyncWord(buffer)) return true
+        val offered = buffer.remaining()
+        refusedLast = false
         try {
             val taken = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            refusedLast = !taken
+            if (isStalled(moved = taken || buffer.remaining() < offered, nowMs)) {
+                Log.w(VelvetPlaybackController.TAG, "Audio track stalled; replacing it")
+                val stalled = stalledTracks + 1
+                flush()
+                stalledTracks = stalled
+                // The buffer may be partly written, so drop it with the track, as Media3 does.
+                return true
+            }
             if (held && !taken && super.getCurrentPositionUs(false) == AudioSink.CURRENT_POSITION_NOT_SET) {
                 // The AudioTrack can't open while HDMI is down. Clear the failure, so that Media3 neither
                 // gives up after 200 ms nor waits for the track of a released player, whose release it
@@ -532,6 +625,14 @@ internal class PcmPreferringAudioSink(
         if (shouldDecodeToPcm(format)) AudioOffloadSupport.DEFAULT_UNSUPPORTED else super.getFormatOffloadSupport(format)
 
     internal companion object {
+        private val DOLBY_SYNC_WORD_TYPES = setOf(MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC)
+
+        /** About a second of AC-3, after which a stream without sync words is passed on as it is. */
+        private const val MAX_UNSYNCED_BUFFERS = 32
+
+        /** How long a playing bitstream `AudioTrack` may take nothing. It normally has room every few tens of ms. */
+        private const val STALL_MS = 2_000L
+
         /** Pause between attempts to open an `AudioTrack` during a display mode switch. */
         private const val TRACK_RETRY_MS = 50L
 
