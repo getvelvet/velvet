@@ -414,59 +414,79 @@ pub(super) async fn authorize(
     let mutation = !matches!(*request.method(), Method::GET | Method::HEAD);
     let protected =
         mutation || path.starts_with("/api/v1/setup/") || path.starts_with("/api/v1/admin/");
-    if (protected || headers.contains_key(header::AUTHORIZATION))
-        && let Some(length) = crate::profiles::guardian_length(state).await?
+    let guardian = if protected || headers.contains_key(header::AUTHORIZATION) {
+        crate::profiles::guardian_length(state).await?
+    } else {
+        None
+    };
+    // No credential opens setup for a TV that is on a restricted profile.
+    if let Some(length) = guardian
+        && let Some(EnrolledRole::Tv(id)) = bearer_role(state, headers).await
+        && state.profile_for_device(&id).await.is_restricted()
     {
-        if let Some(EnrolledRole::Tv(id)) = bearer_role(state, headers).await
-            && state.profile_for_device(&id).await.is_restricted()
-        {
-            return Err(crate::profiles::required("household", length));
-        }
-        if protected
-            && !privileged(state, headers)
-            && !crate::profiles::granted(state, headers, "household")
-        {
-            return Err(crate::profiles::required("household", length));
-        }
-        // A parental grant does not replace pairing or authorize minting admin credentials.
-        if protected
-            && !matches!(access, Access::Token)
-            && (!state.config.require_auth || bearer_token_matches(state, headers).await)
-        {
-            return Ok(());
-        }
+        return Err(crate::profiles::required("household", length));
     }
-    if admin_token_matches(state, headers) {
-        return Ok(());
-    }
-    if !matches!(access, Access::Token) && setup_token_header_matches(state, headers) {
-        return Ok(());
-    }
-    // Only trust enrolled bearer tokens for admin scopes when require_auth is
-    // enabled; on open LAN brains `/api/v1/pairing` exposes the pair code to
-    // every caller.
-    if bearer_token_matches(state, headers).await {
+    if admin_token_matches(state, headers)
+        || !matches!(access, Access::Token) && setup_token_header_matches(state, headers)
+    {
         return Ok(());
     }
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| *addr);
-    if matches!(access, Access::FirstRunLan) && first_run_lan_allowed(state, headers, host, peer) {
-        return Ok(());
+    // Only trust enrolled bearer tokens for admin scopes when require_auth is
+    // enabled; on open LAN brains `/api/v1/pairing` exposes the pair code to
+    // every caller.
+    let authorized = bearer_token_matches(state, headers).await
+        || matches!(access, Access::FirstRunLan)
+            && first_run_lan_allowed(state, headers, host, peer);
+    // Answer 401 before the PIN gate, so that a caller without a credential never
+    // learns whether a Guardian PIN exists. An unlock token isn't a credential.
+    if !authorized {
+        return Err(if matches!(access, Access::Token) {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "an admin token or bearer token is required",
+            )
+        } else {
+            setup_credential_required()
+        });
     }
-    if matches!(access, Access::Token) {
-        return Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "an admin token or bearer token is required",
-        ));
+    // Paired phones and first-run LAN callers also need the Guardian PIN.
+    if let Some(length) = guardian
+        && protected
+        && !privileged(state, headers)
+        && !crate::profiles::granted(state, headers, "household")
+    {
+        return Err(crate::profiles::required("household", length));
     }
-    Err(coded_error(
+    Ok(())
+}
+
+pub(crate) fn setup_credential_required() -> ApiError {
+    coded_error(
         StatusCode::UNAUTHORIZED,
         "SETUP_TOKEN_REQUIRED",
         "an admin, setup, or bearer token is required",
         Some("Use the first-run setup link or run velvet-brain setup-url on the Brain host."),
-    ))
+    )
+}
+
+/// True when the caller holds a credential for first-run setup routes: an admin
+/// or setup token, a paired phone on a `require_auth` Brain, or an open first-run
+/// LAN connection. A Guardian PIN grant never counts.
+pub(crate) async fn setup_authorized(
+    state: &BrainState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    peer: Option<SocketAddr>,
+) -> bool {
+    let host = host_from_parts(headers, uri);
+    scoped_origin_allowed(state, headers, host)
+        && (privileged(state, headers)
+            || bearer_token_matches(state, headers).await
+            || first_run_lan_allowed(state, headers, host, peer))
 }
 
 fn setup_token_header_matches(state: &BrainState, headers: &HeaderMap) -> bool {
@@ -485,7 +505,7 @@ fn first_run_lan_allowed(
     !state.config.require_auth
         && !state.setup_ever_completed()
         && state.needs_setup()
-        && !forwarded(headers)
+        && !super::forwarded(headers)
         && local_authority(host)
         && peer.is_some_and(|addr| {
             let ip = addr.ip().to_canonical();
@@ -864,20 +884,13 @@ async fn setup_status(
     let host = host_from_parts(&headers, &uri);
     let peer = connect.map(|axum::extract::Extension(ConnectInfo(addr))| addr);
     let first_run_open = first_run_lan_allowed(&state, &headers, host, peer);
-    status.setup_token_required = !first_run_open;
-    status.setup_unlocked = scoped_origin_allowed(&state, &headers, host)
-        && (admin_token_matches(&state, &headers)
-            || setup_token_header_matches(&state, &headers)
-            || bearer_token_matches(&state, &headers).await
-            || first_run_open);
-    if guardian.is_some() {
-        status.setup_token_required = true;
-        status.setup_unlocked = scoped_origin_allowed(&state, &headers, host)
-            && (privileged(&state, &headers)
-                || crate::profiles::granted(&state, &headers, "household")
-                    && (!state.config.require_auth
-                        || bearer_token_matches(&state, &headers).await));
-    }
+    let authorized = setup_authorized(&state, &headers, &uri, peer).await;
+    let pin_open = guardian.is_none()
+        || privileged(&state, &headers)
+        || crate::profiles::granted(&state, &headers, "household");
+    // A caller who is authorized but PIN-locked needs the PIN, not a setup token.
+    status.setup_token_required = !first_run_open && (pin_open || !authorized);
+    status.setup_unlocked = authorized && pin_open;
     if status.setup_unlocked {
         state.warm_trakt_account_if_missing();
     } else {
@@ -2154,6 +2167,27 @@ mod tests {
         granted_headers.insert(
             header::HeaderName::from_static("x-velvet-parental-token"),
             header::HeaderValue::from_str(&grant.token).unwrap(),
+        );
+        // The unlock token alone is not a setup credential, so the account stays hidden.
+        let pin_only_resp = setup_status(
+            State(state.clone()),
+            None,
+            uri.clone(),
+            granted_headers.clone(),
+        )
+        .await
+        .into_response();
+        let pin_only_bytes = axum::body::to_bytes(pin_only_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let pin_only: SetupStatusResponse = serde_json::from_slice(&pin_only_bytes).unwrap();
+        assert!(pin_only.setup_token_required);
+        assert!(!pin_only.setup_unlocked);
+        assert!(pin_only.slots.iter().all(|slot| slot.account.is_none()));
+
+        granted_headers.insert(
+            &SETUP_HEADER,
+            header::HeaderValue::from_str(&state.mint_setup_token().unwrap().token).unwrap(),
         );
         let unlocked_resp = setup_status(State(state.clone()), None, uri, granted_headers)
             .await

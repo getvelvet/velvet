@@ -147,7 +147,7 @@ Every endpoint below names one of these tiers. `openapi.yaml` carries the same l
 | **Household** | Anyone on an open Brain. With `require_auth = true`, an enrolled phone or TV. |
 | **Bearer** | An enrolled phone or TV, always. |
 | **First-run** | Same as Setup. Until setup first completes on an open Brain, also a direct [local request](#first-run-access). |
-| **Setup** | Admin token, setup token, or an enrolled phone on a `require_auth` Brain. On an open Brain with a household PIN, an [unlock token](#pins) also works on most of these routes. |
+| **Setup** | Admin token, setup token, or an enrolled phone on a `require_auth` Brain. A phone also needs an [unlock token](#pins) while a household PIN is set. |
 | **Admin** | Admin token, or an enrolled phone on a `require_auth` Brain. |
 | **Watch capability** | The capability of one Watch Here session: `c=` in the URL or the `velvet_watch` cookie. |
 | **Media ticket** | A signed `t=` ticket that is already part of the URL. |
@@ -190,17 +190,20 @@ must match the Brain. Without an accepted credential, setup routes answer `401 S
 A new Brain accepts provider credentials without a token, so that someone on the LAN can set it up. This covers
 only the endpoints marked **First-run**, and only while all of these are true:
 
-- `require_auth` is off and there is no household PIN.
+- `require_auth` is off.
 - Setup has never completed, and `needs_setup` is still `true`.
 - The connection comes from the same machine or from a private or link-local LAN address. Tailscale addresses
   don't count.
 - `Host` is `localhost`, or a loopback or private IP address such as `192.168.1.20:7420`. The Brain's `.local` name
   doesn't qualify, so use its address.
-- The request wasn't forwarded: it has no `Forwarded`, `X-Forwarded-*` or `X-Real-IP` header.
+- The request wasn't forwarded: it has no `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Tailscale-User-Login`
+  header.
 
-`GET /api/v1/setup/status` applies the same rules and reports `setup_token_required: false` when they all hold. That
-doesn't cover the request's `Origin`, which can still be refused. Check `setup_unlocked` instead: it is `true` only
-when the `Origin` is accepted too.
+A household PIN set this early still has to be [unlocked](#pins) first.
+
+`GET /api/v1/setup/status` applies the same rules and reports `setup_token_required: false` when they all hold, or
+when only the household PIN is missing. That doesn't cover the request's `Origin`, which can still be refused. Check
+`setup_unlocked` instead: it is `true` only when the `Origin` is accepted and the PIN is unlocked too.
 
 ### PINs
 
@@ -209,15 +212,19 @@ A household PIN locks setup routes and profile changes. A locked request gets `4
 trade it for a 15-minute token at `POST /api/v1/profiles/unlock` and send that as `X-Velvet-Parental-Token`.
 An admin or setup token skips the household PIN on setup routes and profile edits, but not when switching viewers.
 
-What a household unlock token is worth on setup routes depends on the Brain:
+On setup and admin routes the PIN is an extra lock, never a credential:
 
-- **Open Brain.** The token is enough on its own for `/api/v1/setup/…`, `/api/v1/admin/reload`,
-  `POST /api/v1/devices/{device_id}/profile` and `DELETE /api/v1/devices/{device_id}`.
-- **`require_auth` Brain.** The token opens the lock, and an enrolled phone's bearer is still needed.
+- **No credential.** The answer is `401` whether or not a PIN is set, and an unlock token doesn't change that.
+- **Enrolled phone on a `require_auth` Brain, or [first-run access](#first-run-access).** `403 PIN_REQUIRED` until
+  the request also carries an unlock token.
+- **Admin or setup token.** Works without the PIN, on the routes that accept that token.
 
-It never stands in for a credential on the **Admin** endpoints, `GET /api/v1/diagnostics`, `GET /api/v1/devices` or
-`GET /api/v1/streams/lan/telemetry`. Reloading plugins or libraries through `/api/v1/admin/reload` always takes the
-admin token. A TV on a restricted profile is refused with or without an unlock token.
+`GET /api/v1/diagnostics`, `GET /api/v1/devices` and `GET /api/v1/streams/lan/telemetry` need a setup credential but
+not the PIN. Reloading plugins or libraries through `/api/v1/admin/reload` always takes the admin token. A TV on a
+restricted profile is refused with or without an unlock token.
+
+While no household PIN is set, nobody can prove one, so setting the first takes a setup credential or first-run
+access. See [`POST /api/v1/profiles/pin`](#post-apiv1profilespin).
 
 ### Media URLs
 
@@ -1784,7 +1791,9 @@ token. Body limit 8 KiB.
 **Set, change or clear a PIN.** `profile_id: "household"` is the household PIN that protects settings. Omit
 `new_pin` to clear. PINs are 4 to 6 digits. Body limit 8 KiB.
 
-- **Auth:** Household.
+- **Auth:** Household. While no household PIN is set, `profile_id: "household"` also takes an admin or setup token,
+  an enrolled phone on a `require_auth` Brain, or [first-run access](#first-run-access). Once it is set, change or
+  clear it with `current_pin`, an unlock token, or an admin or setup token.
 - **Body:** `ProfilePinRequest`
 
   ```ts
@@ -1799,6 +1808,7 @@ token. Body limit 8 KiB.
 
 - **Errors:**
   - `400` Bad PIN format, or a profile that can't have one.
+  - `401` `SETUP_TOKEN_REQUIRED`: no household PIN is set and the caller has no setup credential.
   - `403` `PIN_REQUIRED` (with `pin_target`, `pin_length`) or `PIN_INVALID` (with `attempts_left`,
     `pin_length`).
   - `413` Body over the limit.

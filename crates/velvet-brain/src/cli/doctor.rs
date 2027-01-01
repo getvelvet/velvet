@@ -426,6 +426,10 @@ async fn parental_pin_stays_private_in_profiles_diagnostics_and_doctor() {
     let client = reqwest::Client::new();
     client
         .post(format!("{base}/api/v1/profiles/pin"))
+        .header(
+            "x-velvet-setup-token",
+            state.mint_setup_token().unwrap().token,
+        )
         .json(&serde_json::json!({"profile_id":"household","new_pin":"8472"}))
         .send()
         .await
