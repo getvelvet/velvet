@@ -5507,13 +5507,16 @@ pub const VelvetUi = struct {
             close();
             close();
         } else {
+            var title_w: f32 = 560;
             if (!is_slate) {
-                open(.{ .layout = .{ .sizing = fixed(@max(44, self.measure(number, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE)), 44), .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
+                const number_w = @max(44, self.measure(number, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE));
+                title_w -= number_w - 44;
+                open(.{ .layout = .{ .sizing = fixed(number_w, 44), .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
                 text(number, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, theme.COLOR_PEWTER, 44);
                 close();
             }
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(46) } }, .clip = .{ .horizontal = true, .vertical = true } });
-            text(self.fitText(ep.title, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, theme.SIZE_EPISODE_TITLE, 560).s, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, if (watched) theme.COLOR_BODY else theme.COLOR_INK, 46);
+            text(self.fitText(ep.title, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, theme.SIZE_EPISODE_TITLE, title_w).s, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, if (watched) theme.COLOR_BODY else theme.COLOR_INK, 46);
             close();
             if (ep.displayRating()) |r| {
                 open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(34) }, .childGap = 6, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });

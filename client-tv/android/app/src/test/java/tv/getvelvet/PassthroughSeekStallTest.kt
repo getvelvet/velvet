@@ -11,6 +11,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.Clock
@@ -67,14 +68,29 @@ class PassthroughSeekStallTest {
     private val context: Context = RuntimeEnvironment.getApplication()
     private var player: ExoPlayer? = null
 
+    /** Releases that hang. Media3 counts them for the whole process, so they end with the test at the latest. */
+    private val hungReleases = mutableListOf<() -> Unit>()
+
+    private fun finishReleases() {
+        hungReleases.toList().also { hungReleases.clear() }.forEach { it() }
+    }
+
     @After
     fun release() {
+        finishReleases()
         player?.release()
     }
 
     private inner class DirectHal : AudioOutputProvider {
         val tracks = mutableListOf<Track>()
         var overlapped = false
+
+        /** Whether tracks stay in their release until [finishReleases]. */
+        var releasesHang = false
+
+        /** How many of the next attempts to open a track fail. */
+        var failingOpens = 0
+        var failedOpens = 0
 
         /** Whether the stream stops taking data, as if its parser never found another frame. */
         var wedged = false
@@ -92,6 +108,11 @@ class PassthroughSeekStallTest {
                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setBufferSize(20_000).setAudioSessionId(7).build()
 
         override fun getAudioOutput(config: AudioOutputProvider.OutputConfig): AudioOutput {
+            if (failingOpens > 0) {
+                failingOpens--
+                failedOpens++
+                throw AudioOutputProvider.InitializationException()
+            }
             if (tracks.any { !it.released }) overlapped = true
             return Track().also(tracks::add)
         }
@@ -142,7 +163,7 @@ class PassthroughSeekStallTest {
                 val count = minOf(buffer.remaining().toLong(), maxOf(0L, room)).toInt()
                 repeat(count) {
                     val byte = buffer.get()
-                    if (firstBytes.size < 2) firstBytes += byte
+                    if (firstBytes.size < 6) firstBytes += byte
                 }
                 writtenBytes += count
                 return !buffer.hasRemaining()
@@ -151,14 +172,13 @@ class PassthroughSeekStallTest {
             /** `AudioTrackAudioOutput` pauses at once, then flushes and releases 20 ms later. */
             override fun release() {
                 pause()
-                Handler(checkNotNull(Looper.myLooper())).postDelayed(
-                    {
-                        released = true
-                        tracks.lastOrNull { it !== this && !it.released && it.writtenBytes > 0 }?.skewUs = 5_000_000L
-                        listeners.toList().forEach { it.onReleased() }
-                    },
-                    20,
-                )
+                val finish = {
+                    released = true
+                    tracks.lastOrNull { it !== this && !it.released && it.writtenBytes > 0 }?.skewUs = 5_000_000L
+                    listeners.toList().forEach { it.onReleased() }
+                }
+                if (releasesHang) hungReleases += finish
+                else Handler(checkNotNull(Looper.myLooper())).postDelayed(finish, 20)
             }
 
             fun loseSync() {
@@ -339,11 +359,72 @@ class PassthroughSeekStallTest {
         assertTrue(sink.handleBuffer(buffer(FRAME), 1_000_000, 1))
         assertFalse(hal.overlapped)
 
-        // A release that hangs, which Media3 would not notice either.
+        // A slow release, and then one that hangs, which Media3 would not notice either.
+        hal.releasesHang = true
         sink.flush()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(1_900))
         assertFalse(sink.handleBuffer(buffer(FRAME), 2_000_000, 1))
-        ShadowSystemClock.advanceBy(Duration.ofMillis(600))
+        ShadowSystemClock.advanceBy(Duration.ofMillis(100))
         assertTrue(sink.handleBuffer(buffer(FRAME), 2_000_000, 1))
+
+        // The next skip waits for its own track only.
+        hal.releasesHang = false
+        sink.flush()
+        assertFalse(sink.handleBuffer(buffer(FRAME), 3_000_000, 1))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
+        assertTrue(sink.handleBuffer(buffer(FRAME), 3_000_000, 1))
+    }
+
+    @Test
+    fun releasingATrackTwiceCountsOnce() {
+        val hal = DirectHal()
+        val route = RouteHoldingOutputProvider(hal)
+        val format = AudioOutputProvider.FormatConfig.Builder(AC3).build()
+        val output = route.getAudioOutput(route.getOutputConfig(format))
+        hal.releasesHang = true
+        output.release()
+        output.release()
+        assertTrue(route.isBitstreamClosing)
+        hungReleases.removeAt(0)()
+        assertFalse(route.isBitstreamClosing)
+        // Not even if the second call comes too late to be answered.
+        output.release()
+        assertFalse(route.isBitstreamClosing)
+    }
+
+    @Test
+    fun aTrackThatCantOpenBehindAHungReleaseIsRetried() {
+        val hal = DirectHal()
+        val player = play(hal, velvet = true)
+        hal.releasesHang = true
+        hal.failingOpens = 3
+        player.seekTo(30_000)
+        runFor(1_900)
+        assertEquals("Nothing opens while the old track may still go away", 0, hal.failedOpens)
+        runFor(3_000)
+        assertEquals(3, hal.failedOpens)
+        assertPlaysFrom(player, 30_000)
+
+        // With that release still hanging, later skips neither wait for it nor get stuck on a failure.
+        hal.releasesHang = false
+        hal.failingOpens = 1
+        player.seekTo(60_000)
+        runFor(1_500)
+        assertPlaysFrom(player, 60_000)
+    }
+
+    @Test
+    fun aTrackThatNeverOpensBehindAHungReleaseEndsInAnError() {
+        val hal = DirectHal()
+        val player = play(hal, velvet = true)
+        hal.releasesHang = true
+        hal.failingOpens = Int.MAX_VALUE
+        player.seekTo(30_000)
+        runFor(2_500)
+        assertNull(player.playerError)
+        runFor(1_500)
+        assertEquals(PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED, player.playerError?.errorCode)
+        assertEquals(20, hal.failedOpens)
     }
 
     @Test
@@ -354,7 +435,7 @@ class PassthroughSeekStallTest {
         assertTrue(sink.handleBuffer(buffer(ByteArray(300) { 1 }), 0, 1))
         assertTrue("Dropped before a track opens", hal.tracks.isEmpty())
         assertTrue(sink.handleBuffer(buffer(ByteArray(300) { 1 } + FRAME), 32_000, 1))
-        assertEquals(listOf<Byte>(0x0B, 0x77), hal.tracks.single().firstBytes)
+        assertEquals(FRAME.take(6), hal.tracks.single().firstBytes)
         // From there on the bytes are one stream, however they are cut.
         assertTrue(sink.handleBuffer(buffer(ByteArray(300) { 1 }), 64_000, 1))
 
@@ -364,6 +445,59 @@ class PassthroughSeekStallTest {
         sink.configure(AC3, 0, null)
         repeat(40) { assertTrue(sink.handleBuffer(buffer(ByteArray(64) { 1 }), it * 2_666L, 1)) }
         assertEquals(2, hal.tracks.size)
+    }
+
+    @Test
+    fun aSyncWordCutOffFromItsHeaderIsNotPassedOn() {
+        // Media3 reads six bytes of a track's first buffer, however few there are.
+        for (size in 2..5) {
+            val hal = DirectHal()
+            val sink = sink(hal)
+            assertTrue(sink.handleBuffer(buffer(ByteArray(300) { 1 } + FRAME.copyOf(size)), 0, 1))
+            assertTrue(sink.handleBuffer(buffer(FRAME.copyOf(size)), 32_000, 1))
+            assertTrue("Dropped with $size bytes left", hal.tracks.isEmpty())
+            assertTrue(sink.handleBuffer(buffer(FRAME.drop(size).toByteArray() + FRAME), 64_000, 1))
+            assertEquals(FRAME.take(6), hal.tracks.single().firstBytes)
+        }
+    }
+
+    @Test
+    fun aBufferShorterThanAHeaderNeverStartsATrack() {
+        // Not even once there has been no sync word for so long that anything goes.
+        val hal = DirectHal()
+        val sink = sink(hal)
+        repeat(40) { assertTrue(sink.handleBuffer(buffer(ByteArray(5) { 1 }), it * 200L, 1)) }
+        assertTrue(hal.tracks.isEmpty())
+        assertTrue(sink.handleBuffer(buffer(ByteArray(6) { 1 }), 8_000, 1))
+        assertEquals(1, hal.tracks.size)
+    }
+
+    @Test
+    fun aSyncWordInsideCompressedAudioIsPassedOver() {
+        val eac3 = byteArrayOf(0x0B, 0x77, 0x01, 0xFF.toByte(), 0x34, 0x86.toByte()) // 1,024 bytes, 48 kHz.
+        val fakes = listOf(
+            byteArrayOf(0x0B, 0x77, 0, 0, 0x14, 0x88.toByte()), // Bitstream ID 17.
+            byteArrayOf(0x0B, 0x77, 0, 0, 0xD4.toByte(), 0x40), // AC-3 with sample rate code 3,
+            byteArrayOf(0x0B, 0x77, 0, 0, 0x26, 0x40), // and with frame size code 38.
+            byteArrayOf(0x0B, 0x77, 0xC1.toByte(), 0xFF.toByte(), 0x34, 0x86.toByte()), // E-AC-3 of stream type 3,
+            byteArrayOf(0x0B, 0x77, 0, 1, 0x34, 0x86.toByte()), // in a frame of four bytes,
+            byteArrayOf(0x0B, 0x77, 0x01, 0xFF.toByte(), 0xF4.toByte(), 0x86.toByte()), // and at no sample rate.
+        )
+        for (real in listOf(FRAME.copyOf(6), eac3)) for (fake in fakes) {
+            val hal = DirectHal()
+            assertTrue(sink(hal).handleBuffer(buffer(byteArrayOf(1, 1) + fake + real + ByteArray(100)), 0, 1))
+            assertEquals(real.toList(), hal.tracks.single().firstBytes)
+        }
+    }
+
+    @Test
+    fun byteSwappedAc3StartsWhereItsFramesDo() {
+        // With what looks like a frame in the usual order further in.
+        val bytes = ByteArray(200)
+        for (i in bytes.indices) bytes[i] = FRAME[i xor 1]
+        val hal = DirectHal()
+        assertTrue(sink(hal).handleBuffer(buffer(bytes + FRAME.copyOf(200)), 0, 1))
+        assertEquals(listOf<Byte>(0x77, 0x0B, 0, 0, 0x40, 0x14), hal.tracks.single().firstBytes)
     }
 
     /** Two minutes of AC-3, seekable to any frame. */

@@ -201,8 +201,12 @@ internal class RouteHoldingOutputProvider(
         return output
     }
 
-    private var closingBitstreams = 0
-    private var closingSinceMs = 0L
+    /** Bitstream outputs whose release is under way, by when it began. */
+    private val closing = mutableMapOf<AudioOutput, Long>()
+
+    /** Those that took over [MAX_CLOSE_MS], and may never finish. */
+    private val hungReleases = mutableSetOf<AudioOutput>()
+    private var openFailure: Exception? = null
 
     /**
      * Whether a bitstream `AudioTrack` is still on its way out, so that another must not open yet.
@@ -212,21 +216,52 @@ internal class RouteHoldingOutputProvider(
      * share an audio session, and the old track's flush then empties that stream under the new one. What is
      * left starts mid-frame, and the stream's position no longer matches what the new track was given.
      *
-     * Gives up after [MAX_CLOSE_MS], in case a release hangs.
+     * Gives up on each after [MAX_CLOSE_MS], in case its release hangs.
      */
     val isBitstreamClosing: Boolean
-        get() = closingBitstreams > 0 && SystemClock.elapsedRealtime() - closingSinceMs < MAX_CLOSE_MS
+        get() {
+            expireClosing()
+            return closing.isNotEmpty()
+        }
+
+    /**
+     * Why the last attempt to open an `AudioTrack` failed, if a release that hangs keeps Media3 from ever
+     * making another: it waits for all releases first, and starts counting down to an error only then.
+     */
+    val openFailureBehindHungRelease: Exception?
+        get() {
+            expireClosing()
+            return openFailure.takeIf { hungReleases.isNotEmpty() }
+        }
+
+    private fun expireClosing() {
+        val nowMs = SystemClock.elapsedRealtime()
+        val expired = closing.filterValues { nowMs - it >= MAX_CLOSE_MS }.keys
+        hungReleases += expired
+        closing -= expired
+    }
 
     override fun getAudioOutput(config: OutputConfig): AudioOutput {
-        val output = super.getAudioOutput(config)
+        val output = try {
+            super.getAudioOutput(config)
+        } catch (e: AudioOutputProvider.InitializationException) {
+            openFailure = e
+            throw e
+        }
+        openFailure = null
         if (Util.isEncodingLinearPcm(config.encoding)) return output
         return object : ForwardingAudioOutput(output) {
+            private var releasing = false
+
             override fun release() {
-                closingBitstreams++
-                closingSinceMs = SystemClock.elapsedRealtime()
+                if (releasing) return super.release()
+                releasing = true
+                val closed = this
+                closing[closed] = SystemClock.elapsedRealtime()
                 addListener(object : AudioOutput.Listener {
                     override fun onReleased() {
-                        closingBitstreams--
+                        closing -= closed
+                        hungReleases -= closed
                     }
 
                     override fun onPositionAdvancing(playoutStartSystemTimeMs: Long) = Unit
@@ -260,7 +295,9 @@ internal class RouteHoldingOutputProvider(
         /** Minimum HDMI grace period. A longer display pause extends both the route and noisy holds. */
         const val HOLD_MS = 5_000L
         const val RECHECK_MS = 2_000L
-        private const val MAX_CLOSE_MS = 500L
+
+        /** A release normally takes some 20 ms, but slow HALs need far longer. */
+        private const val MAX_CLOSE_MS = 2_000L
 
         private val FormatSupport.isPlayable get() = supportLevel != AudioOutputProvider.FORMAT_UNSUPPORTED
     }

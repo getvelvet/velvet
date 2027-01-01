@@ -3,6 +3,7 @@
 package tv.getvelvet
 
 import android.content.Context
+import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -394,7 +395,7 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
  * display mode switch, it waits for HDMI to come back instead of failing playback.
  *
  * Keeps bitstreams from getting stuck, which Media3 leaves to the platform: see
- * [RouteHoldingOutputProvider.isBitstreamClosing], [hasPendingData] and [isStalled].
+ * [RouteHoldingOutputProvider.isBitstreamClosing], [hasPendingData], [isStalled] and [reopenLater].
  */
 internal class PcmPreferringAudioSink(
     delegate: AudioSink,
@@ -422,6 +423,7 @@ internal class PcmPreferringAudioSink(
 
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
         super.configure(inputFormat, specifiedBufferSize, outputChannels)
+        this.inputFormat = inputFormat
         isBitstream = inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW
         hasDolbySyncWords = inputFormat.sampleMimeType in DOLBY_SYNC_WORD_TYPES
     }
@@ -450,6 +452,7 @@ internal class PcmPreferringAudioSink(
     }
 
     private var playing = false
+    private var inputFormat: Format? = null
     private var hasDolbySyncWords = false
 
     /** Buffers dropped since the last [flush] for want of a sync word. */
@@ -463,6 +466,9 @@ internal class PcmPreferringAudioSink(
 
     /** Tracks replaced in a row by [isStalled] without one having played. */
     private var stalledTracks = 0
+
+    /** Attempts in a row to open an `AudioTrack` that failed behind a release that hangs. */
+    private var failedOpens = 0
 
     override fun play() {
         super.play()
@@ -487,6 +493,7 @@ internal class PcmPreferringAudioSink(
         refusedLast = false
         fullSinceMs = C.TIME_UNSET
         stalledTracks = 0
+        failedOpens = 0
     }
 
     /**
@@ -520,23 +527,40 @@ internal class PcmPreferringAudioSink(
      * Moves the first [buffer] of a new AC-3 or E-AC-3 track to its first sync word, so that the receiver
      * starts on a whole frame. Containers such as AVI may cut frames anywhere. Later buffers continue the
      * same stream of bytes and are left alone. Returns false to drop a [buffer] that has no sync word.
+     *
+     * Media3 reads the whole header of the first buffer without checking its size, so never pass it less.
      */
     private fun startsOnSyncWord(buffer: ByteBuffer): Boolean {
         if (!hasDolbySyncWords || takenFromUs != C.TIME_UNSET || refusedLast) return true
-        for (i in buffer.position() until buffer.limit() - 1) {
-            if (buffer.get(i) == 0x0B.toByte() && buffer.get(i + 1) == 0x77.toByte()) {
+        val start = buffer.position()
+        for (i in start..buffer.limit() - DOLBY_HEADER_SIZE) {
+            // Some files store AC-3 as little-endian words, which receivers also take.
+            if (isDolbyHeader(buffer, i) || (i == start && isDolbyHeader(buffer, i, swapped = true))) {
                 buffer.position(i)
                 return true
             }
         }
-        // Not a stream this can judge.
-        return unsyncedBuffers++ >= MAX_UNSYNCED_BUFFERS
+        // After that many, not a stream this can judge.
+        return unsyncedBuffers++ >= MAX_UNSYNCED_BUFFERS && buffer.remaining() >= DOLBY_HEADER_SIZE
+    }
+
+    /**
+     * Clears a failure to open an `AudioTrack`, so that the next buffer after a pause tries again. Media3
+     * would wait for all earlier tracks to be released first, which one of them may never be.
+     */
+    private fun reopenLater(nowMs: Long) {
+        val unsynced = unsyncedBuffers
+        val failed = failedOpens
+        flush()
+        unsyncedBuffers = unsynced
+        failedOpens = failed
+        nextTrackAtMs = nowMs + TRACK_RETRY_MS
     }
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
         val held = route?.isHeld == true
         val nowMs = SystemClock.elapsedRealtime()
-        if (held && nowMs < nextTrackAtMs) return false
+        if (nowMs < nextTrackAtMs) return false
         if (isBitstream && route?.isBitstreamClosing == true) return false
         if (!startsOnSyncWord(buffer)) return true
         val offered = buffer.remaining()
@@ -552,12 +576,15 @@ internal class PcmPreferringAudioSink(
                 // The buffer may be partly written, so drop it with the track, as Media3 does.
                 return true
             }
-            if (held && !taken && super.getCurrentPositionUs(false) == AudioSink.CURRENT_POSITION_NOT_SET) {
+            if (taken || super.getCurrentPositionUs(false) != AudioSink.CURRENT_POSITION_NOT_SET) {
+                failedOpens = 0
+            } else if (held) {
                 // The AudioTrack can't open while HDMI is down. Clear the failure, so that Media3 neither
                 // gives up after 200 ms nor waits for the track of a released player, whose release it
                 // never sees. It offers this buffer again, and playback buffers until it is taken.
-                flush()
-                nextTrackAtMs = nowMs + TRACK_RETRY_MS
+                reopenLater(nowMs)
+            } else {
+                route?.openFailureBehindHungRelease?.let { recoverOpening(it, nowMs) }
             }
             if (taken) {
                 if (takenFromUs == C.TIME_UNSET) takenFromUs = presentationTimeUs
@@ -565,7 +592,11 @@ internal class PcmPreferringAudioSink(
             }
             return taken
         } catch (e: AudioSink.InitializationException) {
-            if (!held) throw e
+            if (held) return false
+            // Media3 handles recoverable ones itself. Out of attempts, this is the error from [recoverOpening].
+            if (e.isRecoverable || failedOpens >= MAX_FAILED_OPENS) throw e
+            if (route?.openFailureBehindHungRelease == null) throw e
+            recoverOpening(e, nowMs)
             return false
         } catch (e: AudioSink.WriteException) {
             if (e.isRecoverable && (startedSinceRecovery || !held)) {
@@ -581,6 +612,15 @@ internal class PcmPreferringAudioSink(
             nextTrackAtMs = nowMs + TRACK_RETRY_MS
             return true
         }
+    }
+
+    /** Has another attempt made at what failed with [cause], or ends playback after [MAX_FAILED_OPENS]. */
+    private fun recoverOpening(cause: Exception, nowMs: Long) {
+        if (++failedOpens < MAX_FAILED_OPENS) return reopenLater(nowMs)
+        throw cause as? AudioSink.InitializationException ?: AudioSink.InitializationException(
+            "AudioTrack can't open while an earlier one hangs in its release",
+            AudioTrack.STATE_UNINITIALIZED, checkNotNull(inputFormat), /* isRecoverable = */ false, cause,
+        )
     }
 
     private fun shouldDecodeToPcm(format: Format): Boolean {
@@ -627,14 +667,40 @@ internal class PcmPreferringAudioSink(
     internal companion object {
         private val DOLBY_SYNC_WORD_TYPES = setOf(MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC)
 
+        /** Sync word, CRC or frame size, sample rate and bitstream ID. */
+        private const val DOLBY_HEADER_SIZE = 6
+
+        /** The highest `frmsizecod` of AC-3. */
+        private const val MAX_AC3_FRAME_SIZE_CODE = 37
+
+        /**
+         * Whether the [DOLBY_HEADER_SIZE] bytes of [buffer] from index [at] are a valid AC-3 or E-AC-3
+         * header. A sync word alone turns up in compressed audio too. With [swapped], the two bytes of each word are in reverse order.
+         */
+        private fun isDolbyHeader(buffer: ByteBuffer, at: Int, swapped: Boolean = false): Boolean {
+            fun byte(i: Int) = buffer.get(at + if (swapped) i xor 1 else i).toInt() and 0xFF
+            if (byte(0) != 0x0B || byte(1) != 0x77) return false
+            val sampleRateCode = byte(4) shr 6
+            return when (byte(5) shr 3) {
+                in 0..10 -> sampleRateCode != 3 && (byte(4) and 0x3F) <= MAX_AC3_FRAME_SIZE_CODE
+                // E-AC-3: the stream type, the half sample rates, and a size that exceeds the header's.
+                in 11..16 -> byte(2) shr 6 != 3 && (sampleRateCode != 3 || (byte(4) shr 4 and 3) != 3) &&
+                    (((byte(2) and 7) shl 8 or byte(3)) + 1) * 2 > DOLBY_HEADER_SIZE
+                else -> false
+            }
+        }
+
         /** About a second of AC-3, after which a stream without sync words is passed on as it is. */
         private const val MAX_UNSYNCED_BUFFERS = 32
 
         /** How long a playing bitstream `AudioTrack` may take nothing. It normally has room every few tens of ms. */
         private const val STALL_MS = 2_000L
 
-        /** Pause between attempts to open an `AudioTrack` during a display mode switch. */
+        /** Pause between attempts to open an `AudioTrack` that this, rather than Media3, makes. */
         private const val TRACK_RETRY_MS = 50L
+
+        /** About a second of them. Playback has by then waited longer still for the release to finish. */
+        private const val MAX_FAILED_OPENS = 20
 
         /** How much audio has to play without a break before another lost `AudioTrack` counts as a new problem. */
         private const val SUSTAINED_PLAYBACK_US = 30_000_000L

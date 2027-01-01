@@ -73,7 +73,10 @@ class VelvetAviExtractorTest {
         return list("strl", chunk("strh", header) + chunk("strf", format) + index)
     }
 
-    /** One video frame before each audio chunk so seeks exercise the interleaved index. */
+    /**
+     * One video frame before each audio chunk so seeks exercise the interleaved index. The first
+     * [audioPreload] audio chunks come before all video, and the rest stay as far ahead of it.
+     */
     private fun avi(
         chunks: List<ByteArray>,
         vbr: Boolean = false,
@@ -84,6 +87,7 @@ class VelvetAviExtractorTest {
         suggestedBufferSize: Int = 0,
         videoOnlyIndex: Boolean = false,
         keyframeInterval: Int = 1,
+        audioPreload: Int = 0,
     ): ByteArray {
         val bytesPerSecond = if (pcm) sampleRate * 4 else 16_000
         val sampleSize = if (vbr) 0 else if (pcm) 4 else 1
@@ -120,9 +124,10 @@ class VelvetAviExtractorTest {
             }
             media.write(chunk(id, bytes))
         }
-        for ((i, bytes) in chunks.withIndex()) {
+        chunks.take(audioPreload).forEach { add("01wb", it) }
+        for (i in chunks.indices) {
             add("00dc", little(4) { putInt(i) }, keyframe = i % keyframeInterval == 0)
-            add("01wb", bytes)
+            chunks.getOrNull(i + audioPreload)?.let { add("01wb", it) }
         }
         val idx1 = if (indexed) chunk("idx1", index.toByteArray()) else byteArrayOf()
         return chunk("RIFF", "AVI ".toByteArray() + header + list("movi", media.toByteArray()) + idx1)
@@ -131,11 +136,13 @@ class VelvetAviExtractorTest {
     /**
      * An OpenDML file with one RIFF per element of [riffs], each a list of audio chunks with a 24 ms video
      * frame before each. Every RIFF ends with an `ix##` per stream, which the `indx` in the headers point to.
-     * With [rec], each pair of chunks is in a `LIST rec ` of its own.
+     * With [rec], each pair of chunks is in a `LIST rec ` of its own. With [indexAfterMovi], each `ix##`
+     * comes after the `LIST movi` rather than at its end.
      */
     private fun openDml(
         riffs: List<List<ByteArray>>, idx1: Boolean = true, indx: Boolean = true, rec: Boolean = false,
-        pcm: Boolean = false, keyframeInterval: Int = 1, badAudioIndexIn: Int = -1,
+        pcm: Boolean = false, keyframeInterval: Int = 1, badAudioIndexIn: Int = -1, unsortedAudioIndexIn: Int = -1,
+        indexAfterMovi: Boolean = false,
     ): ByteArray {
         val total = riffs.sumOf { it.size }
         val bytesPerSecond = if (pcm) 192_000 else 16_000
@@ -188,16 +195,19 @@ class VelvetAviExtractorTest {
                     entries[1] += media.size() + 8 to audio.size
                     media.write(chunk("01wb", audio))
                 }
+                if (n == unsortedAudioIndexIn) entries[1].reverse()
+                val indexes = ByteArrayOutputStream()
                 for ((stream, id) in listOf("00dc", "01wb").withIndex()) {
-                    next[stream][n] = (bodyStart + media.size()).toLong()
-                    media.write(chunk("ix0$stream", little(24 + 8 * riff.size) {
+                    next[stream][n] = (bodyStart + media.size() + indexes.size()).toLong()
+                    indexes.write(chunk("ix0$stream", little(24 + 8 * riff.size) {
                         val type = if (stream == 1 && n == badAudioIndexIn) 9 else 1
                         putShort(2).put(0).put(type.toByte()).putInt(riff.size).put(id.toByteArray())
                         putLong(bodyStart.toLong()).putInt(0)
                         for ((offset, size) in entries[stream]) putInt(offset).putInt(size)
                     }))
                 }
-                val body = list("movi", media.toByteArray())
+                if (!indexAfterMovi) media.write(indexes.toByteArray())
+                val body = list("movi", media.toByteArray()) + if (indexAfterMovi) indexes.toByteArray() else byteArrayOf()
                 out.write(
                     if (first) {
                         chunk("RIFF", "AVI ".toByteArray() + header + body + if (idx1) chunk("idx1", old.toByteArray()) else byteArrayOf())
@@ -212,11 +222,17 @@ class VelvetAviExtractorTest {
 
     private class Playback(
         private val file: ByteArray, private val stock: Boolean = false, partialReads: Boolean = false,
-        failIndexAt: Int = -1, retryInPlace: Boolean = false,
+        failIndexAt: Int = -1, retryInPlace: Boolean = false, unknownLength: Boolean = false,
+        maxIndexEntries: Int? = null,
     ) {
         private val delegate = AviExtractor(0, SubtitleParser.Factory.UNSUPPORTED)
-        private val extractor: Extractor = if (stock) delegate else VelvetAviExtractor(delegate)
-        private val source = FakeExtractorInput.Builder().setData(file).setSimulatePartialReads(partialReads).build()
+        private val extractor: Extractor = when {
+            stock -> delegate
+            maxIndexEntries != null -> VelvetAviExtractor(delegate, maxIndexEntries)
+            else -> VelvetAviExtractor(delegate)
+        }
+        private val source = FakeExtractorInput.Builder().setData(file).setSimulatePartialReads(partialReads)
+            .setSimulateUnknownLength(unknownLength).build()
         var largestRead = 0
         var retried = false
             private set
@@ -310,8 +326,9 @@ class VelvetAviExtractorTest {
         assertEquals(2_358_857L, stock.getSampleTimeUs(4))
         val player = Playback(file)
         player.seek(2_400_000)
-        assertFrames(frames, player.readUntil(), first = 117)
-        assertEquals(2_808_000L, player.audio.getSampleTimeUs(0))
+        // From the chunk that is playing at the last keyframe, 2,358,856 us, even though it comes before that.
+        assertFrames(frames, player.readUntil(), first = 85)
+        assertEquals(2_040_000L, player.audio.getSampleTimeUs(0))
         assertEquals(2_358_856L, player.video.getSampleTimeUs(0))
         player.seek(0)
         assertFrames(frames, player.readUntil())
@@ -394,8 +411,8 @@ class VelvetAviExtractorTest {
         val file = avi(chunks)
         val player = Playback(file, failIndexAt = file.size - chunks.size * 2 * 16)
         assertTrue(player.retried)
-        player.seek(75_000)
-        assertFrames(frames, player.readUntil(), first = 5)
+        player.seek(150_000)
+        assertFrames(frames, player.readUntil(), first = 6)
     }
 
     @Test
@@ -490,13 +507,16 @@ class VelvetAviExtractorTest {
         chunks.forEachIndexed { i, data -> assertArrayEquals(data, audio.getSampleData(i)) }
     }
 
-    private fun assertVideo(player: Playback, frames: IntRange, keyframeInterval: Int = 1) {
+    /** Frames after [lastIndexed] aren't known to be keyframes. */
+    private fun assertVideo(
+        player: Playback, frames: IntRange, keyframeInterval: Int = 1, lastIndexed: Int = Int.MAX_VALUE,
+    ) {
         val video = player.video
         assertEquals(frames.count(), video.sampleCount)
         for ((i, frame) in frames.withIndex()) {
             assertArrayEquals(little(4) { putInt(frame) }, video.getSampleData(i))
             assertEquals(frame * 24_000L, video.getSampleTimeUs(i))
-            val isKeyframe = frame % keyframeInterval == 0
+            val isKeyframe = frame % keyframeInterval == 0 && frame <= lastIndexed
             assertEquals("frame $frame", if (isKeyframe) C.BUFFER_FLAG_KEY_FRAME else 0, video.getSampleFlags(i))
         }
     }
@@ -576,6 +596,113 @@ class VelvetAviExtractorTest {
                 assertFrames(frames, player.readUntil(), first = first)
                 assertVideo(player, first..29)
             }
+        }
+    }
+
+    @Test
+    fun unsortedIndexIsRejectedWhole() {
+        val frames = List(30) { frame(it) }
+        for (unsorted in 0..2) {
+            val player = Playback(openDml(frames.chunked(10), idx1 = false, unsortedAudioIndexIn = unsorted))
+            for (first in listOf(5, 15, 25)) {
+                player.seek(first * 24_000L)
+                assertFrames(frames, player.readUntil(), first = first)
+                assertVideo(player, first..29)
+            }
+        }
+    }
+
+    @Test
+    fun chunksThatBothIndexesListCountOnce() {
+        val frames = List(30) { frame(it) }
+        // The ix## of the first RIFF comes after its LIST movi, so nothing tells that idx1 covers it.
+        for (idx1 in listOf(true, false)) {
+            val player = Playback(openDml(frames.chunked(10), idx1 = idx1, indexAfterMovi = true))
+            assertEquals(30 * 24_000L, player.durationUs)
+            for (first in listOf(25, 15, 5, 0)) {
+                player.seek(first * 24_000L)
+                assertFrames(frames, player.readUntil(), first = first)
+                assertVideo(player, first..29)
+            }
+        }
+    }
+
+    @Test
+    fun ofTooManyIndexesTheFirstOnesAreUsed() {
+        val frames = List(40) { frame(it) }
+        for (idx1 in listOf(true, false)) {
+            val player = Playback(openDml(frames.chunked(1), idx1 = idx1))
+            assertTrue(player.isSeekable)
+            // 64 of them make 32 for each stream, after the first RIFF if idx1 lists that.
+            val last = if (idx1) 32 else 31
+            for ((target, first) in listOf(20 to 20, last to last, 39 to last)) {
+                player.seek(target * 24_000L)
+                assertFrames(frames, player.readUntil(), first = first)
+                assertVideo(player, first..39, lastIndexed = last)
+            }
+        }
+    }
+
+    @Test
+    fun indexEntriesAreCappedAcrossTracksAndIndexes() {
+        val frames = List(40) { frame(it) }
+        // Each pair of chunks takes two entries: in idx1, in the ix## of several RIFFs, and in both.
+        val files = listOf(avi(frames), openDml(frames.chunked(10), idx1 = false), openDml(frames.chunked(10)))
+        for (file in files) {
+            for ((cap, last) in listOf(80 to 39, 60 to 29, 20 to 9)) {
+                val player = Playback(file, maxIndexEntries = cap)
+                assertFrames(frames, player.readUntil())
+                for ((target, first) in listOf(5 to 5, 39 to last)) {
+                    player.seek(target * 24_000L)
+                    assertFrames(frames, player.readUntil(), first = first)
+                    assertVideo(player, first..39, lastIndexed = last)
+                }
+            }
+            assertEquals(false, Playback(file, maxIndexEntries = 0).isSeekable)
+        }
+    }
+
+    @Test
+    fun audioWrittenAheadOfItsVideoSurvivesSeeks() {
+        val frames = List(40) { frame(it) }
+        for (pcm in listOf(false, true)) {
+            val chunks = if (pcm) List(40) { ByteArray(4608) { _ -> it.toByte() } } else frames
+            val player = Playback(avi(chunks, pcm = pcm, keyframeInterval = 10, audioPreload = 12))
+            for (key in listOf(0, 20, 30)) {
+                player.seek(key * 24_000L + 50_000)
+                val audio = player.readUntil()
+                assertEquals(key * 24_000L, audio.getSampleTimeUs(0))
+                assertEquals(40 - key, audio.sampleCount)
+                assertArrayEquals(chunks[key], audio.getSampleData(0))
+                // ExoPlayer drops the frames in between on its way to the keyframe.
+                assertEquals(maxOf(0, key - 11) * 24_000L, player.video.getSampleTimeUs(0))
+            }
+        }
+        // Without an index of the audio there is only the video to go by.
+        val player = Playback(avi(frames, absolute = true, videoOnlyIndex = true, audioPreload = 12))
+        player.seek(20 * 24_000L)
+        assertEquals(20 * 24_000L, player.readUntil().getSampleTimeUs(0))
+        assertVideo(player, 20..39)
+    }
+
+    @Test
+    fun inputOfUnknownLengthPlaysPastTheFirstIndexToItsRealEnd() {
+        val frames = List(60) { frame(it) }
+        for (idx1 in listOf(true, false)) for (partialReads in listOf(false, true)) {
+            val player = Playback(
+                openDml(frames.chunked(20), idx1 = idx1), partialReads = partialReads, unknownLength = true,
+            )
+            assertFrames(frames, player.readUntil())
+            assertVideo(player, 0..59)
+            player.seek(50 * 24_000L)
+            assertFrames(frames, player.readUntil(), first = 50)
+        }
+        // An index at the very end, too long to skip without a request if more were known to follow. Then
+        // with some stray bytes after it, and cut short in a file that doesn't announce it.
+        val long = avi(List(9_000) { ByteArray(4) }, pcm = true)
+        val cut = long.copyOf(long.size - 100).also { it[44] = 0 }
+        for (file in listOf(long, long + ByteArray(5), cut)) {
+            assertEquals(9_000, Playback(file, unknownLength = true).readUntil().sampleCount)
         }
     }
 

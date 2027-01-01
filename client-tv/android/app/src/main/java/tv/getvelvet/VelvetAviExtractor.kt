@@ -21,6 +21,7 @@ import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.avi.AviExtractor
 import java.io.EOFException
+import java.math.RoundingMode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -36,12 +37,18 @@ import java.nio.ByteOrder
  * All chunk IDs are unique, so the media is read as one flat run of chunks: containers are entered by
  * skipping just their header, and everything that isn't media is skipped whole.
  */
-internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(delegate) {
+internal class VelvetAviExtractor(
+    delegate: AviExtractor,
+    private val maxIndexEntries: Int = MAX_INDEX_ENTRIES,
+) : ForwardingExtractor(delegate) {
     private enum class Phase { FIND_MOVI, FIND_IDX1, READ_CHUNK_INDEXES, READ_MEDIA }
 
     private lateinit var output: ExtractorOutput
     private val headers = mutableMapOf<Int, StreamHeader>()
     private val tracks = mutableListOf<AviTrack>()
+
+    /** The track whose chunks can be sought to. */
+    private var seekTrack: AviTrack? = null
 
     /** Tracks by the ID of their chunks. */
     private val trackOf = mutableMapOf<Int, AviTrack>()
@@ -56,6 +63,9 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
     /** Whether the next read is of the body of an index, as after a read that failed. */
     private var inIndexBody = false
     private val chunkIndexes = ArrayDeque<ChunkIndexRef>()
+
+    /** How many more chunks the indexes of all tracks together may list. */
+    private var indexEntriesLeft = 0
     private var seekPoints: IndexSeekMap? = null
     private var seekMapSent = false
 
@@ -71,6 +81,7 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
         this.output = output
         headers.clear()
         tracks.clear()
+        seekTrack = null
         trackOf.clear()
         headersDone = false
         seekMapSent = false
@@ -87,6 +98,9 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
 
             override fun endTracks() {
                 headersDone = true
+                // Video has to start at a keyframe. Without it, any chunk of audio will do.
+                seekTrack = tracks.firstOrNull { it.isVideo } ?: tracks.firstOrNull()
+                seekTrack?.hasSeekPoints = true
                 output.endTracks()
             }
         })
@@ -110,6 +124,7 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
         moviStart = 0L
         inIndexBody = false
         chunkIndexes.clear()
+        indexEntriesLeft = maxIndexEntries
         seekPoints = null
         tracks.forEach { it.clearIndex() }
     }
@@ -117,8 +132,13 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
         if (!headersDone) return super.read(HeaderInput(input), seekPosition)
         // Never request data from past the end, which servers answer with an error.
-        if (target != NOWHERE && (input.length == C.LENGTH_UNSET.toLong() || target < input.length)) {
+        if (target != NOWHERE && (input.hasUnknownLength || target < input.length)) {
             val distance = target - input.position
+            if (phase == Phase.READ_MEDIA && input.hasUnknownLength && distance > 0) {
+                // The chunk being skipped may be the last one, so read to its end to find out.
+                val skipped = input.skip(minOf(distance, MAX_SKIP).toInt())
+                return if (skipped == C.RESULT_END_OF_INPUT) finishMedia() else RESULT_CONTINUE
+            }
             if (distance !in 0..MAX_SKIP) {
                 seekPosition.position = target
                 target = NOWHERE
@@ -131,12 +151,15 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
             Phase.FIND_MOVI -> findMovi(input)
             Phase.FIND_IDX1 -> findIdx1(input)
             Phase.READ_CHUNK_INDEXES -> readChunkIndex(input)
-            Phase.READ_MEDIA -> if (!readMedia(input)) {
-                tracks.forEach { it.finish() }
-                return RESULT_END_OF_INPUT
-            }
+            Phase.READ_MEDIA -> if (!readMedia(input)) return finishMedia()
         }
         return RESULT_CONTINUE
+    }
+
+    private fun finishMedia(): Int {
+        target = NOWHERE
+        tracks.forEach { it.finish() }
+        return RESULT_END_OF_INPUT
     }
 
     /**
@@ -150,7 +173,7 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
         }
         // Chunks are padded to even sizes.
         if (input.position and 1L == 1L && !input.skipFully(1, /* allowEndOfInput = */ true)) return false
-        val left = if (input.length == C.LENGTH_UNSET.toLong()) Long.MAX_VALUE else input.length - input.position
+        val left = if (input.hasUnknownLength) Long.MAX_VALUE else input.length - input.position
         if (left < 8 || !peekHeader(input, 8)) return false
         // The size of a container only matters if it is skipped, and interrupted recordings get it wrong.
         if (chunkId == RIFF || chunkId == LIST) return left >= 12 && peekHeader(input, 12)
@@ -158,7 +181,13 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
     }
 
     private fun peekHeader(input: ExtractorInput, size: Int): Boolean {
-        val found = input.peekFully(header.array(), 0, size, /* allowEndOfInput = */ true)
+        val found = try {
+            input.peekFully(header.array(), 0, size, /* allowEndOfInput = */ true)
+        } catch (e: EOFException) {
+            // Ends within the header, which only an input of known length tells in advance.
+            if (!input.hasUnknownLength) throw e
+            false
+        }
         input.resetPeekPosition()
         if (!found) return false
         chunkId = header.getInt(0)
@@ -218,7 +247,10 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
             val flags = data.int
             val position = base + data.int.unsigned()
             val size = data.int
-            if (size >= 0) track?.index(position, size, isKeyframe = flags and AVIIF_KEYFRAME != 0)
+            if (track == null || size < 0) continue
+            if (indexEntriesLeft == 0) return
+            indexEntriesLeft--
+            track.index(position, size, isKeyframe = flags and AVIIF_KEYFRAME != 0)
         }
     }
 
@@ -232,9 +264,9 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
                 chunkIndexes += track.header.chunkIndexes
             }
         }
-        // Each one can take a request of its own. Rather start with part of the index than after minutes.
-        if (chunkIndexes.size > MAX_CHUNK_INDEXES) chunkIndexes.clear()
         chunkIndexes.sortBy { it.position }
+        // Each one can take a request of its own. Rather start with part of the index than after minutes.
+        while (chunkIndexes.size > MAX_CHUNK_INDEXES) chunkIndexes.removeLast()
         nextChunkIndex()
     }
 
@@ -254,8 +286,9 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
     }
 
     /**
-     * Adds an OpenDML index of chunks to its track. [data] is the body of an `ix##` or `indx` chunk.
-     * Returns false if it can't be used.
+     * Adds an OpenDML index of chunks to its track, except for those that idx1 already listed, as when an
+     * `ix##` of the first RIFF comes after its media. [data] is the body of an `ix##` or `indx` chunk.
+     * Returns false if it can't be used, or only in part.
      */
     private fun addChunkIndex(data: ByteBuffer): Boolean {
         if (data.limit() < INDEX_HEADER_SIZE || data.get(3).toInt() != INDEX_OF_CHUNKS) return false
@@ -266,12 +299,22 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
         if (count > (data.limit() - INDEX_HEADER_SIZE) / entrySize) return false
         val track = trackOf[data.getInt(8)] ?: return false
         val base = data.getLong(12)
+        // Points to the data, past the chunk's own header.
+        fun positionOf(entry: Int) = base + data.getInt(INDEX_HEADER_SIZE + entry * entrySize).unsigned() - 8
+        // Chunks are found by binary search, so check all of them before adding any.
+        var previous = -1L
         for (i in 0 until count.toInt()) {
-            val at = INDEX_HEADER_SIZE + i * entrySize
-            // Points to the data, past the chunk's own header. The top bit marks frames that need others.
-            val position = base + data.getInt(at).unsigned() - 8
-            val size = data.getInt(at + 4)
-            if (i == 0 && position <= track.lastIndexed) return false
+            val position = positionOf(i)
+            if (position <= previous) return false
+            previous = position
+        }
+        for (i in 0 until count.toInt()) {
+            val position = positionOf(i)
+            if (position <= track.lastIndexed) continue
+            if (indexEntriesLeft == 0) return false
+            indexEntriesLeft--
+            // The top bit marks frames that need others.
+            val size = data.getInt(INDEX_HEADER_SIZE + i * entrySize + 4)
             track.index(position, size and Int.MAX_VALUE, isKeyframe = size >= 0)
         }
         return true
@@ -282,8 +325,7 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
         target = moviStart
         seekMapSent = true
         val durationUs = maxOf(0L, headerDurationUs, tracks.maxOfOrNull { it.durationUs } ?: 0L)
-        // Video has to start at a keyframe. Audio follows from there, at its own exact time.
-        seekPoints = (tracks.firstOrNull { it.isVideo } ?: tracks.firstOrNull())?.seekPoints(durationUs)
+        seekPoints = seekTrack?.seekPoints(durationUs, tracks.filter { !it.isVideo && it != seekTrack })
         output.seekMap(seekPoints ?: SeekMap.Unseekable(durationUs))
     }
 
@@ -298,8 +340,6 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
         when {
             // Further files, as appended by some tools, have headers of their own.
             chunkId == RIFF && listType != AVIX && input.position > 0L -> return false
-            // Without a known length there is no telling whether anything follows.
-            chunkId == IDX1 && input.length == C.LENGTH_UNSET.toLong() -> return false
             chunkId == RIFF || (chunkId == LIST && (listType == MOVI || listType == REC)) -> input.skipFully(12)
             track == null || chunkSize > Int.MAX_VALUE -> skipChunk(input)
             else -> {
@@ -397,6 +437,9 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
         ForwardingTrackOutput(output) {
         private val clock = AviClock(header.scale, header.rate, header.sampleSize)
         private val media = output
+
+        /** Whether [seekPoints] will be asked for. Only then, audio needs to list its chunks as keyframes. */
+        var hasSeekPoints = false
         private var frames: MpegFrames? = null
 
         /** Positions and numbers of the chunks that can be decoded on their own. */
@@ -429,19 +472,27 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
 
         fun index(position: Long, size: Int, isKeyframe: Boolean) {
             // All audio can be decoded on its own. An empty chunk repeats the frame before it.
-            if (size > 0 && (isKeyframe || !isVideo)) {
+            if (size > 0 && (if (isVideo) isKeyframe else hasSeekPoints)) {
                 keyframes.add(position)
                 keyframeNumbers.add(clock.chunks.toLong())
             }
             clock.append(position, size)
         }
 
-        fun seekPoints(durationUs: Long): IndexSeekMap? {
+        /**
+         * The keyframes by time. Muxers may write audio well ahead of the video it goes with, so each one is
+         * sought to where the first of it or its [audio] is, as far as the index of that says.
+         */
+        fun seekPoints(durationUs: Long, audio: List<AviTrack>): IndexSeekMap? {
             if (!isIndexed) return null
             // Without any keyframe all there is to do is to start from the top.
             if (keyframes.size() == 0) return IndexSeekMap(longArrayOf(0L), longArrayOf(0L), durationUs)
             val timesUs = LongArray(keyframeNumbers.size()) { clock.chunkTimeUs(keyframeNumbers[it].toInt()) }
-            return IndexSeekMap(keyframes.toArray(), timesUs, durationUs)
+            val positions = keyframes.toArray()
+            for (track in audio) {
+                for (i in positions.indices) positions[i] = minOf(positions[i], track.clock.positionAt(timesUs[i]))
+            }
+            return IndexSeekMap(positions, timesUs, durationUs)
         }
 
         fun seek(position: Long, pointUs: Long) {
@@ -484,6 +535,7 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
     private companion object {
         fun fourCc(value: String) = Integer.reverseBytes(Util.getIntegerCodeForString(value))
         fun Int.unsigned() = toLong() and 0xFFFFFFFFL
+        val ExtractorInput.hasUnknownLength get() = length == C.LENGTH_UNSET.toLong()
 
         val RIFF = fourCc("RIFF")
         val AVIX = fourCc("AVIX")
@@ -508,11 +560,17 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
         /** As in Media3: up to here, reading on is cheaper than another request. */
         const val MAX_SKIP = 256L * 1024
 
-        /** Over a million chunks, or twelve hours of film with audio. */
+        /** Two million entries of idx1, some of them for `LIST rec ` or streams that aren't played. */
         const val MAX_INDEX_BYTES = 32L * 1024 * 1024
 
         /** Muxers start an `ix##` per stream every gigabyte or so. */
         const val MAX_CHUNK_INDEXES = 64
+
+        /**
+         * Six hours of film with audio. What comes later plays, but can't be sought to. Takes 8 to 24 MB,
+         * as TV boxes may have little more than 100 MB for the whole app.
+         */
+        const val MAX_INDEX_ENTRIES = 1 shl 20
     }
 }
 
@@ -565,6 +623,15 @@ private class AviClock(scale: Int, rate: Int, sampleSize: Int) {
         chunk == 0 -> 0L
         cbr -> bytesThrough[chunk - 1]
         else -> chunk.toLong()
+    }
+
+    /** Where the chunk that plays at [timeUs] is, or [Long.MAX_VALUE] if the index doesn't say. */
+    fun positionAt(timeUs: Long): Long {
+        if (!valid) return Long.MAX_VALUE
+        // The last unit to start by then. Like all times here, its own is rounded down.
+        val unit = Util.scaleLargeValue(timeUs + 1, denominator, numerator, RoundingMode.CEILING) - 1
+        val chunk = if (cbr) Util.binarySearchFloor(bytesThrough, unit, true, false) + 1L else unit
+        return if (chunk < chunks) positions[chunk.toInt()] else Long.MAX_VALUE
     }
 
     fun chunkTimeUs(chunk: Int): Long = unitsUs(unitsBefore(chunk))
