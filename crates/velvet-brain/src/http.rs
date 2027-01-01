@@ -4467,10 +4467,14 @@ async fn resolve_heuristic(
     // cour 2 E2 = S01E30 in a S01E01..S01E38 pack) or the cour's own (a SeaDex
     // or Nyaa find). The resolve recorded which; try that first, then the other.
     let native_plan: Vec<FileCoords> = match (request.media, req_episode) {
-        // A special already uses the show's coordinates. Neither a recorded
+        // A special is numbered as its own show does. Neither a recorded
         // regular unit nor the cour-local S01 fallback can identify it.
-        (Some(_), Some(unit)) if is_native_media && request.season == Some(0) => {
-            vec![(Some(0), Some(unit))]
+        (Some(media_id), Some(unit)) if is_native_media && request.season == Some(0) => {
+            let (season, number) = state
+                .native_special_coords(media_id, unit)
+                .await
+                .unwrap_or((0, unit));
+            vec![(Some(season), Some(number))]
         }
         (Some(media_id), Some(unit)) if is_native_media => {
             let local = (Some(1u16), Some(unit));

@@ -1888,6 +1888,8 @@ pub(crate) struct ShowLink {
     /// One per TMDb season for long-running entries. `[None]` is the whole
     /// show: explicit spans always take precedence over it.
     pub spans: Vec<Option<AliasSpan>>,
+    /// Its oldest alias. Lower is older.
+    pub since: i64,
 }
 
 /// Every TMDb show a work is linked to, the one [`tmdb_link_for_work`] names
@@ -1911,10 +1913,14 @@ pub(crate) async fn tmdb_links_for_work(state: &BrainState, work_id: i64) -> Vec
             continue;
         };
         match links.iter_mut().find(|l| l.tmdb == tmdb) {
-            Some(link) => link.spans.push(alias.span),
+            Some(link) => {
+                link.spans.push(alias.span);
+                link.since = link.since.min(alias.alias_id);
+            }
             None => links.push(ShowLink {
                 tmdb,
                 spans: vec![alias.span],
+                since: alias.alias_id,
             }),
         }
     }

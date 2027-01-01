@@ -1176,8 +1176,11 @@ the Brain shows them even when the option is off. The full catalog adds only ext
 `.nfo` file describes or places.
 
 A work can be linked to several TMDb shows, each with its own `S00E01`. The first show's specials keep their
-numbers. Those of the second count from 10001 and those of the third from 20001, so show `unit % 10000` and send
-`unit` as it is. A special is listed by one part of the franchise, and only that work resolves and plays it.
+numbers. Those of the second count from 10001 and those of the third from 20001, up to the sixth, so show
+`unit % 10000` and send `unit` as it is. Shows count in the order they were first linked, and keep their place when
+another link comes or goes: a work whose first show is no longer linked can have specials from 10001 only. A special
+is listed by one part of the franchise, and only that work resolves and plays it. Streams are looked up under the
+show's own ids and number (`S00E01` for 10001).
 
 Clients with a place of their own for specials add `split_specials=1` (or `true`). `units` and `total_units`
 then hold the regular episodes and, with `inline_specials=1`, only the specials an `.nfo` file places between
@@ -1193,11 +1196,14 @@ part, and resolves and plays like any other unit. Its `title` starts with its ow
 `unit` is never one of the work's own episodes, or another file's:
 
 - Season times 1000 plus episode, so `S02E05` is 2005, as long as nothing else can have that number.
-- Otherwise a number from 60000 to 65535. That happens from episode 1000 and season 60 on, for files of the work's
-  second TMDb show, for seasons whose thousand the work's own episodes reach (`S01E01` of a work with 1100
-  episodes), and when a file named `S01E15` and another named just `15` are both unmatched.
+- 60000 plus the number, up to 61999, for a file named just `15`. An `S01E15` next to it is still 1015.
+- Otherwise a number from 62000 to 65535. That happens from episode 1000 and season 60 on, for files of the work's
+  second TMDb show, and for seasons whose thousand the work's own episodes reach (`S01E01` of a work with 1100
+  episodes). In a work with more than one TMDb show it happens from season 10 on: 10000 to 59999 are only ever
+  specials there.
 
-Don't compute a file's season or episode from `unit`.
+Don't compute a file's season or episode from `unit`. What was watched under such a number never counts toward
+`watched_count` or `in_progress_unit` of the full catalog, not even once the file or its library is gone.
 
 - **Auth:** Household.
 - **Returns:** `200` `WorkDetailResponse`. Work detail; `204` speculative request declined

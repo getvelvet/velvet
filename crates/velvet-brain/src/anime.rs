@@ -33,7 +33,7 @@ use velvet_proto::{
 
 use crate::BrainState;
 use crate::anime_crosswalk::ShowLink;
-use crate::anime_numbering::{Indexed, Place, WorkNumbering};
+use crate::anime_numbering::{self, Indexed, Place, WorkNumbering};
 use crate::library::EpisodeScope;
 use crate::local::overlay::EpisodeIdentity;
 
@@ -1578,6 +1578,41 @@ pub(crate) fn regular_unit_count(work: &WorkRecord, schedule: Option<&WorkSchedu
         .clamp(1, 5000)
 }
 
+/// The furthest unit known without looking at any file. An airing work can have
+/// no count and no next date: then TMDb's seasons say how far a long one goes.
+/// That only matters to somebody who watched a number that high.
+async fn furthest_unit(
+    state: &BrainState,
+    work: &WorkRecord,
+    receipts: &[velvet_proto::WatchReceipt],
+) -> u32 {
+    let schedule = state.db.work_schedule(work.work_id).await.ok().flatten();
+    let scheduled = regular_unit_count(work, schedule.as_ref());
+    let known = work.episode_count.is_some() || schedule.is_some_and(|s| s.next_episode.is_some());
+    let past = |r: &velvet_proto::WatchReceipt| {
+        r.unit_end
+            .is_some_and(|end| !anime_numbering::is_regular(end, scheduled))
+    };
+    if known || !receipts.iter().any(past) {
+        return scheduled;
+    }
+    let mut furthest = scheduled;
+    for link in crate::anime_crosswalk::tmdb_links_for_work(state, work.work_id).await {
+        let seasons = crate::anime_crosswalk::regular_seasons(state, link.tmdb).await;
+        for span in &link.spans {
+            let season = span.and_then(|s| s.season).unwrap_or(1);
+            let count = seasons.iter().find(|(s, _)| *s == season).map(|(_, n)| *n);
+            let end = span.and_then(|s| s.ep_end).or(count);
+            if let Some(end) = end.and_then(|n| u16::try_from(n).ok())
+                && let Some(unit) = crate::anime_crosswalk::span_unit(span.as_ref(), season, end)
+            {
+                furthest = furthest.max(unit);
+            }
+        }
+    }
+    furthest
+}
+
 /// How a page shows the Season 0 episodes of a work's show.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SpecialsView {
@@ -1620,6 +1655,8 @@ struct LocalWorkUnits {
     regular: u32,
     /// The last unit of a finished work.
     last: Option<u32>,
+    /// The furthest unit known to be a regular one, in any library.
+    furthest: u32,
     /// Specials this work lists, before a page leaves any out.
     hosted: usize,
     /// The page lists owned units only.
@@ -1633,6 +1670,11 @@ impl LocalWorkUnits {
         receipts: &[velvet_proto::WatchReceipt],
     ) -> Result<Self> {
         let mut local = Self::default();
+        if work.entity_kind != EntityKind::Movie {
+            // Receipts of files outlive them, and the libraries too.
+            local.last = anime_numbering::last_unit(work);
+            local.furthest = furthest_unit(state, work, receipts).await;
+        }
         if !state.has_local_libraries() && !state.adapters.has_enabled_adapters() {
             return Ok(local);
         }
@@ -1679,7 +1721,7 @@ impl LocalWorkUnits {
         }
         let numbering = WorkNumbering::load(state, work).await?;
         local.regular = numbering.scheduled();
-        local.last = numbering.last();
+        local.furthest = local.furthest.max(numbering.regular());
         let shows: Vec<Option<&ShowLink>> = match numbering.links().collect::<Vec<_>>() {
             links if links.is_empty() => vec![None],
             links => links.into_iter().map(Some).collect(),
@@ -1849,7 +1891,9 @@ impl LocalWorkUnits {
     /// is known to be. Those are no part of its count or order, not even once
     /// their file is gone.
     fn is_regular(&self, unit: u32) -> bool {
-        !self.extras.contains_key(&unit) && self.last.is_none_or(|last| unit <= last)
+        !self.extras.contains_key(&unit)
+            && self.last.is_none_or(|last| unit <= last)
+            && anime_numbering::is_regular(unit, self.furthest)
     }
 
     fn has_owned(&self) -> bool {
@@ -2705,7 +2749,10 @@ async fn fetch_work_detail_inner(
             .watch_receipts_for_work(&viewer_id, wid)
             .await
             .unwrap_or_default();
-        let local = LocalWorkUnits::load(state, w, &receipts).await?;
+        let mut local = LocalWorkUnits::load(state, w, &receipts).await?;
+        // Mapped TMDb progress is of regular units only.
+        let mapped = overlay.get(&wid).and_then(|units| units.keys().max());
+        local.furthest = local.furthest.max(mapped.copied().unwrap_or(0));
         // Specials neither advance the main run nor supersede its newest
         // legacy bookmark. Standalone specials and OVAs keep their receipts.
         if crate::anime_crosswalk::is_episodic(w.entity_kind) {

@@ -253,10 +253,10 @@ impl EpisodeIdentity {
         if let Some(at) = other(&same_day) {
             return ProviderMatch::Other(at);
         }
-        // A title in another script is a translation for all we know.
-        let translated = title.is_some() && own_title.is_some();
+        // A title in another script is a translation for all we know, but not
+        // of an episode that aired some other time.
         if titles_conflict(title, own_title)
-            || (!translated && own_days.is_some_and(|days| days > OTHER_BROADCAST_DAYS))
+            || own_days.is_some_and(|days| days > OTHER_BROADCAST_DAYS)
         {
             ProviderMatch::Unknown
         } else {
@@ -557,6 +557,13 @@ mod tests {
         assert_eq!(find((Some("Red"), None), 1, &season), Same);
         assert_eq!(find((Some("Red"), None), 2, &season), Unknown);
         assert_eq!(find((None, Some("2021-01-01")), 3, &season), Unknown);
+        // Another script, and the day settles it: months apart is no
+        // translation, a few days can be.
+        assert_eq!(
+            find((Some("Dawn"), Some("2020-06-01")), 4, &season),
+            Unknown
+        );
+        assert_eq!(find((Some("Dawn"), Some("2020-01-27")), 4, &season), Same);
         // Two of that name.
         let twice = [(1, "", ""), (2, "Recap", ""), (3, "Recap", "")];
         assert_eq!(find((Some("Recap"), None), 1, &twice), Same);

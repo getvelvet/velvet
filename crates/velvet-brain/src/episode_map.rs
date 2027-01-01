@@ -557,7 +557,6 @@ fn identified_episode(
         // TMDb's name belongs to the other episode.
         context.name = None;
     }
-    let mut repeated = false;
     if let Some(title) = title {
         let mut named: BTreeMap<(u16, u16), &CinemetaEpisode> = BTreeMap::new();
         for ep in cinemeta.iter().filter(|ep| ep.season > 0 && ep.episode > 0) {
@@ -565,7 +564,7 @@ fn identified_episode(
                 named.entry((ep.season, ep.episode)).or_insert(ep);
             }
         }
-        repeated = named.len() > 1;
+        let repeated = named.len() > 1;
         if repeated {
             // A title used twice: the same number if the day is right, or else
             // the only one of that day.
@@ -581,6 +580,11 @@ fn identified_episode(
                 absolute: context.absolute_episode,
                 remapped: (s, e) != (season, episode),
             });
+        }
+        if repeated {
+            // Neither the number nor another episode of that day says which
+            // of them it is.
+            return None;
         }
         if titles_conflict(Some(title), context.name.as_deref()) {
             // TMDb's date belongs to the other episode.
@@ -601,7 +605,7 @@ fn identified_episode(
     }
     let name = real_title(found.name.as_deref());
     let agrees = if tmdb_conflict {
-        !repeated && title.zip(name).is_some_and(|(a, b)| similar_titles(a, b))
+        title.zip(name).is_some_and(|(a, b)| similar_titles(a, b))
     } else {
         !titles_conflict(title, name)
     };
@@ -1012,8 +1016,26 @@ mod tests {
         let found = identified_episode(2, 2, None, &identity, &double).unwrap();
         assert_eq!((found.season, found.episode), (2, 2));
         // And neither has this number.
-        let mut twins = listed;
+        let mut twins = listed.clone();
         twins[3].released = Some("2020-01-15".into());
         assert_eq!(skip(other, recap(Some("2020-01-15")), &twins), None);
+        // TMDb calls its second episode that too, and so does IMDb. Without a
+        // day of its own the file can still be any of them.
+        let same = (Some("Recap"), Some("2020-01-08"));
+        assert_eq!(skip(same, recap(None), &listed), None);
+        assert_eq!(skip((Some("Recap"), None), recap(None), &listed), None);
+    }
+
+    #[test]
+    fn a_repeated_title_is_no_other_episode_of_that_day() {
+        let listed = [
+            cm(1, 1, Some("2020-01-01"), Some("Start")),
+            cm(1, 2, Some("2020-02-01"), Some("Another Story")),
+            cm(1, 3, Some("2020-01-15"), Some("Recap")),
+            cm(1, 4, Some("2020-03-01"), Some("Recap")),
+        ];
+        let tmdb = (Some("Another Story"), Some("2020-02-01"));
+        let nfo = (Some("Recap"), Some("2020-02-01"));
+        assert_eq!(skip(tmdb, nfo, &listed), None);
     }
 }

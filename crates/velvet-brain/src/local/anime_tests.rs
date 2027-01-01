@@ -385,9 +385,9 @@ async fn files_of_two_linked_shows_keep_their_own_rows_and_bookmarks() {
 
     let page = tv.get(&format!("works/{work}/units")).await;
     let numbers: Vec<_> = rows(&page).iter().map(|r| r.0).collect();
-    assert_eq!(numbers, [1, 2, 2001, 62_001], "{page}");
+    assert_eq!(numbers, [1, 2, 2001, 64_233], "{page}");
     assert_eq!(plays(&tv, "al:7", 1, 2001).await, "Main S02E01.mp4");
-    assert_eq!(plays(&tv, "al:7", 1, 62_001).await, "Spin S02E01.mp4");
+    assert_eq!(plays(&tv, "al:7", 1, 64_233).await, "Spin S02E01.mp4");
 }
 
 /// Resolving and playing a special asks for its host as the page does.
@@ -444,11 +444,11 @@ async fn a_bare_number_and_a_numbered_file_never_play_as_each_other() {
     let page = tv.get(&format!("works/{first}/units")).await;
     assert_eq!(
         rows(&page),
-        [(1, "Episode 1".to_owned()), (1015, "E15".to_owned())]
+        [(1, "Episode 1".to_owned()), (60_015, "E15".to_owned())]
     );
     let work = brain.db.get_work(first).await.unwrap().unwrap();
     for (work, unit, name) in [
-        (work.clone(), 1015, "Story - 15.mp4"),
+        (work.clone(), 60_015, "Story - 15.mp4"),
         (
             brain.db.get_work(second).await.unwrap().unwrap(),
             3,
@@ -1156,4 +1156,312 @@ async fn media_details_say_what_is_owned_and_ended_like_their_pages() {
         assert_eq!((owned, over), (false, Some(true)));
     })
     .await;
+}
+
+/// The work was linked to the show of its third season first.
+#[tokio::test]
+async fn another_linked_show_never_moves_the_specials_already_there() {
+    let lib = Library::new(LocalLibraryKind::Anime);
+    for (folder, tmdb) in [("Third", 300), ("First", 100)] {
+        show(&lib, folder, tmdb);
+        lib.episode(
+            &path(folder, 0, 1),
+            &format!("<title>{folder} extra</title><season>0</season><episode>1</episode>"),
+        );
+    }
+    let brain = lib.open().await;
+    let work = part(&brain, "Third", 3, WorkStatus::Finished, 7).await;
+    let specials = async |brain: &Arc<BrainState>| {
+        let tv = Client::new(brain).await;
+        rows(&tv.get(&format!("works/{work}/units?scope=specials")).await)
+    };
+    let unlink = async |brain: &Arc<BrainState>, tmdb: &str| {
+        for alias in brain.db.get_aliases_for_work(work).await.unwrap() {
+            if alias.external_id == tmdb {
+                brain.db.delete_alias(alias.alias_id).await.unwrap();
+            }
+        }
+    };
+    let third = (1, "Third extra".to_owned());
+    let first = (10_001, "First extra".to_owned());
+    span(&brain, 300, work, 3, 1, 3, 1).await;
+    assert_eq!(specials(&brain).await, std::slice::from_ref(&third));
+    span(&brain, 100, work, 1, 1, 3, 1).await;
+    let both = [third.clone(), first.clone()];
+    assert_eq!(specials(&brain).await, both);
+    // New spans replace the rows, and the older show has the newer one.
+    unlink(&brain, "300").await;
+    assert_eq!(specials(&brain).await, std::slice::from_ref(&first));
+    span(&brain, 300, work, 3, 1, 2, 1).await;
+    assert_eq!(specials(&brain).await, both);
+    unlink(&brain, "100").await;
+    assert_eq!(specials(&brain).await, [third]);
+    let tv = Client::new(&brain).await;
+    assert_eq!(plays(&tv, "al:7", 0, 1).await, "Third S00E01.mp4");
+    assert!(!owns(&tv, "al:7", 0, 10_001).await);
+}
+
+/// The show has no card, and only the work knows its IMDb id.
+#[tokio::test]
+async fn a_work_s_imdb_id_finds_the_listing_its_files_follow() {
+    let lib = Library::new(LocalLibraryKind::Anime);
+    show(&lib, "Super", 62715);
+    episodes(&lib, "Super", &[(1, 4), (2, 2)]);
+    let brain = lib.open().await;
+    let first = part(&brain, "Super", 6, WorkStatus::Finished, 1).await;
+    let second = part(&brain, "Super 2", 6, WorkStatus::Finished, 2).await;
+    sequel(&brain, second, first).await;
+    span(&brain, 62715, first, 1, 1, 6, 1).await;
+    span(&brain, 62715, second, 1, 7, 12, 1).await;
+    tmdb_seasons(&brain, 62715, "Ended", &[(1, 12)]).await;
+    brain
+        .db
+        .upsert_alias(&EntityAlias::new("imdb", "tv", "tt0062715", first))
+        .await
+        .unwrap();
+    let tv = Client::new(&brain).await;
+    let units = async |work: i64| -> Vec<u64> {
+        let page = tv.get(&format!("works/{work}/units")).await;
+        rows(&page).iter().map(|r| r.0).collect()
+    };
+    // Nothing says where the second season starts.
+    assert_eq!(units(first).await, [1, 2, 3, 4, 2001, 2002]);
+    let listed: Vec<_> = [(1, 4), (2, 3), (3, 5)]
+        .iter()
+        .flat_map(|&(s, n)| (1..=n).map(move |e| json!({"s": s, "e": e})))
+        .collect();
+    brain
+        .db
+        .kv_set("cinemeta:series:tt0062715", &json!(listed).to_string())
+        .await
+        .unwrap();
+    assert_eq!(units(first).await, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(plays(&tv, "al:1", 1, 5).await, "Super S02E01.mp4");
+    // Every part of the show numbers the files alike.
+    lib.video(&path("Super", 2, 3));
+    brain.scan_local_libraries().await.unwrap();
+    assert_eq!(units(first).await, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(units(second).await, [1]);
+}
+
+fn seen(media: &str, episode: u16, percent: f32) -> WatchProgress {
+    WatchProgress {
+        media_id: media.into(),
+        kind: MediaKind::Anime,
+        title: "Story".into(),
+        season: Some(1),
+        episode: Some(episode),
+        position_secs: 14. * f64::from(percent),
+        duration_secs: Some(1400.),
+        percent,
+        watched: percent > 90.,
+        last_played: chrono::Utc::now(),
+    }
+}
+
+/// What was watched is remembered under a number that is no episode's.
+#[tokio::test]
+async fn a_removed_extra_counts_for_nothing_airing_or_finished() {
+    for status in [WorkStatus::Releasing, WorkStatus::Finished] {
+        let lib = Library::new(LocalLibraryKind::Anime);
+        show(&lib, "Story", 4321);
+        episodes(&lib, "Story", &[(1, 2), (7, 2)]);
+        lib.video("Story/Story - 15.mp4");
+        let brain = lib.open().await;
+        Library::stream(&brain);
+        let work = part(&brain, "Story", 12, status, 1).await;
+        span(&brain, 4321, work, 1, 1, 12, 1).await;
+        tmdb_seasons(&brain, 4321, "Returning Series", &[(1, 12)]).await;
+        if status == WorkStatus::Releasing {
+            let next = velvet_proto::lenses::WorkSchedule {
+                work_id: work,
+                season: None,
+                season_year: None,
+                next_airing_at: None,
+                next_episode: Some(12),
+            };
+            brain.db.upsert_work_schedules(&[next]).await.unwrap();
+        }
+        let counts = async |brain: &Arc<BrainState>| {
+            let detail = Client::new(brain).await.get(&format!("works/{work}")).await;
+            let part = &detail["spine"][0];
+            (
+                part["watched_count"].as_u64().unwrap(),
+                part["in_progress_unit"].as_u64(),
+                detail["next_up"]["unit"].as_u64(),
+                detail["total_units"].as_u64().unwrap(),
+            )
+        };
+        for (unit, percent) in [(7001, 100.), (7002, 40.), (1, 100.)] {
+            brain
+                .db
+                .upsert_watch_progress(&seen("al:1", unit, percent))
+                .await
+                .unwrap();
+        }
+        let owned = counts(&brain).await;
+        assert_eq!(owned.0, 1, "{status:?}");
+        assert_eq!(owned.1, None, "{status:?}");
+        // The files go, and the library stays.
+        std::fs::remove_dir_all(lib.cfg.path.join("Story/Season 07")).unwrap();
+        brain.scan_local_libraries().await.unwrap();
+        assert_eq!(counts(&brain).await, (1, None, Some(2), 13), "{status:?}");
+        drop(brain);
+        // No library at all.
+        let brain = lib.restart(vec![], None).await;
+        Library::stream(&brain);
+        assert!(!brain.has_local_libraries());
+        assert_eq!(counts(&brain).await, (1, None, Some(2), 12), "{status:?}");
+        // An episode past the schedule is still one.
+        brain
+            .db
+            .upsert_watch_progress(&seen("al:1", 13, 100.))
+            .await
+            .unwrap();
+        let more = if status == WorkStatus::Releasing {
+            2
+        } else {
+            1
+        };
+        assert_eq!(counts(&brain).await.0, more, "{status:?}");
+    }
+}
+
+/// On a break, a long run has no count and no next date.
+#[tokio::test]
+async fn a_long_run_without_a_known_length_keeps_its_count() {
+    let brain = Library::new(LocalLibraryKind::Anime).open().await;
+    Library::stream(&brain);
+    let mut record = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Long");
+    record.status = Some(WorkStatus::Releasing);
+    let work = brain.db.create_work(&record).await.unwrap();
+    span(&brain, 37854, work, 1, 1, 61, 1).await;
+    span(&brain, 37854, work, 2, 1, 1100, 62).await;
+    let media = format!("work:{work}");
+    for unit in [1100, 5001] {
+        brain
+            .db
+            .upsert_watch_progress(&seen(&media, unit, 100.))
+            .await
+            .unwrap();
+    }
+    let detail = Client::new(&brain)
+        .await
+        .get(&format!("works/{work}"))
+        .await;
+    assert_eq!(detail["spine"][0]["watched_count"], 1, "{detail}");
+}
+
+/// An addon that has one release of every episode it is asked for, and one of
+/// a regular episode.
+#[derive(Default)]
+struct Releases(std::sync::Mutex<Vec<String>>);
+
+impl velvet_plugins::HttpTransport for Releases {
+    fn send(
+        &self,
+        req: velvet_plugins::OutboundRequest,
+    ) -> futures::future::BoxFuture<'static, Result<velvet_plugins::OutboundResponse, String>> {
+        let path = req.url.path().to_owned();
+        let body = if path.ends_with("/manifest.json") {
+            json!({"id": "test.releases", "name": "Releases", "version": "1.0.0",
+                "resources": ["stream"], "types": ["series"], "idPrefixes": ["tt"], "catalogs": []})
+        } else {
+            let asked = path.rsplit('/').next().unwrap().replace("%3A", ":");
+            let asked = asked.trim_end_matches(".json").to_owned();
+            let mut parts = asked.split(':').skip(1).map(|n| n.parse::<u32>().unwrap());
+            let (season, episode) = (parts.next().unwrap(), parts.next().unwrap());
+            self.0.lock().unwrap().push(asked);
+            let release = |name: String, digit: &str| {
+                json!({"name": "1080p", "title": name, "infoHash": digit.repeat(40),
+                    "behaviorHints": {"filename": format!("{name}.mkv")}})
+            };
+            json!({"streams": [
+                release(format!("Spin.S{season:02}E{episode:02}.1080p.WEB-DL"), "a"),
+                release("Spin.S01E01.1080p.WEB-DL".into(), "b"),
+            ]})
+        };
+        Box::pin(async move {
+            Ok(velvet_plugins::OutboundResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        })
+    }
+}
+
+/// `SP01` of the second show is unit 10001, and `S00E01` to everyone else.
+#[tokio::test]
+async fn a_second_show_s_special_is_scraped_by_its_own_number_and_ids() {
+    let lib = Library::new(LocalLibraryKind::Anime);
+    let releases = Arc::new(Releases::default());
+    let config = crate::BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: lib.dir.path().join("data"),
+        plugins_dir: lib.dir.path().join("plugins"),
+        secrets_path: lib.dir.path().join("secrets.toml"),
+        builtin_scrapers: false,
+        require_auth: false,
+        ..Default::default()
+    };
+    let addon = velvet_plugins::AddonSecret {
+        url: "https://releases.velvet.test/manifest.json".into(),
+        ..Default::default()
+    };
+    let secrets = velvet_plugins::SecretConfig {
+        addons: [("releases".to_owned(), addon)].into(),
+        ..Default::default()
+    };
+    let brain = BrainState::new_with_plugin_transport(config, secrets, releases.clone())
+        .await
+        .unwrap();
+    brain.initialize().await.unwrap();
+    let brain = Arc::new(brain);
+    let work = part(&brain, "Main", 3, WorkStatus::Finished, 7).await;
+    let later = part(&brain, "Main 2", 3, WorkStatus::Finished, 8).await;
+    sequel(&brain, later, work).await;
+    for tmdb in [100, 200] {
+        span(&brain, tmdb, work, 1, 1, 3, 1).await;
+        let card = serde_json::from_value(json!({
+            "id": format!("anime:{tmdb}"), "kind": "anime", "title": "Show", "overview": "x",
+            "genres": [], "palette": velvet_proto::AdaptivePalette::default(),
+            "ids": {"tmdb": tmdb, "imdb": format!("tt0000{tmdb}")}
+        }))
+        .unwrap();
+        brain.db.upsert_catalog_item(&card).await.unwrap();
+    }
+    span(&brain, 200, later, 2, 1, 3, 1).await;
+    let tv = Client::new(&brain).await;
+    let scraped = async |media: &str, unit: u16| {
+        releases.0.lock().unwrap().clear();
+        let request = json!({"media_id": media, "kind": "anime", "title": "Main",
+            "season": 0, "episode": unit, "unit": unit, "ids": {}});
+        let found = tv.post("streams/resolve", request).await;
+        let names: Vec<_> = found["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["filename"].as_str().unwrap().to_owned())
+            .collect();
+        (releases.0.lock().unwrap().clone(), names)
+    };
+    let release = |n: u16| vec![format!("Spin.S00E{n:02}.1080p.WEB-DL.mkv")];
+    for (unit, asked, number) in [
+        (1, "tt0000100:0:1", 1),
+        (10_001, "tt0000200:0:1", 1),
+        (10_012, "tt0000200:0:12", 12),
+    ] {
+        let found = scraped("al:7", unit).await;
+        assert_eq!(found, (vec![asked.to_owned()], release(number)), "{unit}");
+        // A torrent's files are picked by the same number.
+        assert_eq!(
+            brain.native_special_coords("al:7", unit).await,
+            Some((0, number))
+        );
+    }
+    // Listed by the other part, or for a show that isn't there.
+    for (media, unit) in [("al:8", 1), ("al:7", 20_001)] {
+        assert_eq!(scraped(media, unit).await, (vec![], vec![]), "{media}");
+    }
 }
