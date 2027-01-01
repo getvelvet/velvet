@@ -5486,6 +5486,11 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .app[data-mode="browse"] {
     max-width: 2800px;
   }
+  .app[data-mode="browse"] .devices {
+    margin: -4px 0 0;
+    padding: 0;
+    max-width: 720px;
+  }
   .app[data-mode="browse"] .search-open {
     max-width: 560px;
   }
@@ -5540,14 +5545,20 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .app[data-here="true"]:has(.room-bar:not([hidden])) .watch {
     width: min(100%, clamp(632px, calc((100dvh - 432px) * 16 / 9), 2400px));
   }
-  .app[data-here="true"] .watch-stage {
+  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage {
     width: 100%;
     margin: 0;
     border-radius: 12px;
     box-shadow: 0 0 0 1px var(--hairline);
   }
-  .app[data-here="true"] .watch-stage:fullscreen { border-radius: 0; box-shadow: none; }
-  .app[data-here="true"] .watch-stage:-webkit-full-screen { border-radius: 0; box-shadow: none; }
+  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage:fullscreen { border-radius: 0; box-shadow: none; }
+  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage:-webkit-full-screen { border-radius: 0; box-shadow: none; }
+  .app[data-here="true"] .watch[data-rotate="90"] .watch-stage,
+  .app[data-here="true"] .watch[data-rotate="270"] .watch-stage {
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
   .app[data-here="true"] .watch-body {
     max-width: none;
     margin: 0;
@@ -5555,7 +5566,7 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
-    column-gap: 12px;
+    column-gap: 10px;
     row-gap: 4px;
   }
   .app[data-here="true"] .watch-head { grid-column: 1 / -1; }
@@ -5564,7 +5575,7 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .app[data-here="true"] .seek-ruler-band { margin: 8px 0 6px; }
   .app[data-here="true"] .watch .scrub { grid-column: 1 / -1; margin-top: 2px; height: 34px; }
   .app[data-here="true"] .watch .times { grid-column: 1 / -1; margin-bottom: 6px; }
-  .app[data-here="true"] .watch-transport { grid-column: 2; grid-row: 4; margin-top: 0; gap: 10px; }
+  .app[data-here="true"] .watch-transport { grid-column: 2; grid-row: 4; margin-top: 0; gap: 8px; }
   .app[data-here="true"] .watch-transport .round-button { width: 44px; height: 44px; }
   .app[data-here="true"] .watch-transport .watch-ring { width: 52px; height: 52px; }
   .app[data-here="true"] .watch-bedside {
@@ -5603,21 +5614,26 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     justify-content: flex-end;
     margin: 0;
     border-bottom: 0;
-    gap: 5px;
+    gap: 4px;
     flex-wrap: nowrap;
   }
   .app[data-here="true"] .watch-chips .chip-button {
     flex-direction: row;
-    gap: 5px;
+    gap: 4px;
     min-height: 40px;
     min-width: auto;
-    padding: 0 10px;
+    padding: 0 8px;
     border-radius: 999px;
     border: 1px solid var(--divider);
-    font-size: 12.5px;
+    font-size: 12px;
   }
+  .app[data-here="true"] .watch-chips .chip-button .icon { width: 15px; height: 15px; }
   .app[data-here="true"] .watch-chips .chip-button + .chip-button::before { display: none; }
   .app[data-here="true"] .watch-chips .chip-value { display: none; }
+  /* Share the outer shell width on Remote starting at 768px so the header stays rock-steady across tabs. */
+  .app[data-mode="remote"]:not([data-here="true"]) {
+    max-width: 2800px;
+  }
   .app[data-here="true"] .watch-resume { grid-column: 1 / -1; margin-top: 4px; }
   .app[data-here="true"] .watch-actions {
     grid-column: 1;
@@ -5789,9 +5805,30 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   }
 }
 
+@media (min-width: 768px) and (max-width: 899px) and (min-height: 540px) {
+  /* Portrait tablets share the full shell width so .top never jumps across tabs,
+     while centering the single-column Remote controls at a comfortable pocket measure. */
+  .app[data-mode="remote"]:not([data-here="true"]) > :not(.top):not(.ptr-indicator) {
+    width: min(100%, 520px);
+    align-self: center;
+  }
+  .app[data-mode="remote"]:not([data-here="true"]) .devices {
+    margin: -4px 0 0;
+    padding: 0;
+  }
+}
+
 @media (min-width: 768px) and (hover: hover) and (pointer: fine) {
   /* Bedside portrait-to-landscape rotation is a phone-only affordance. */
   #watch-rotate { display: none; }
+  /* With Rotate hidden on pointer-fine desktops, give Subs and Audio roomier pill padding. */
+  .app[data-here="true"] .watch-chips { gap: 6px; }
+  .app[data-here="true"] .watch-chips .chip-button {
+    gap: 5px;
+    padding: 0 11px;
+    font-size: 12.5px;
+  }
+  .app[data-here="true"] .watch-chips .chip-button .icon { width: 17px; height: 17px; }
 }
 
 /* Desktop Remote Console & Top-Center Floating Capsule (>=900px wide AND >=540px tall so landscape phones stay clean). */
@@ -5868,7 +5905,7 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
       clamp(32px, 3vw, 56px)
       minmax(300px, 352px)
       minmax(0, 1fr);
-    grid-template-rows: auto auto auto 1fr;
+    grid-template-rows: auto auto auto auto 1fr;
     column-gap: 0;
     row-gap: 14px;
     align-content: start;
@@ -5877,14 +5914,13 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .app[data-mode="remote"]:not([data-here="true"]) .away-recovery-hint,
   .app[data-mode="remote"]:not([data-here="true"]) .setup-banner,
   .app[data-mode="remote"]:not([data-here="true"]) .devices,
-  .app[data-mode="remote"]:not([data-here="true"]) .now { grid-column: 2; }
+  .app[data-mode="remote"]:not([data-here="true"]) .now { grid-column: 2; align-self: start; }
   .app[data-mode="remote"]:not([data-here="true"]) .devices { margin: -4px 0 0; padding: 0; }
-  .app[data-mode="remote"]:not([data-here="true"]) .now { align-self: start; }
   .app[data-mode="remote"]:not([data-here="true"]) .now-idle-detail { max-width: 52ch; }
   .app[data-mode="remote"]:not([data-here="true"]) .transport { max-width: 520px; }
   .app[data-mode="remote"]:not([data-here="true"]) .thumb-zone {
     grid-column: 4;
-    grid-row: 2 / span 3;
+    grid-row: 2 / -1;
     margin-top: 0;
     justify-content: flex-start;
     align-self: start;
