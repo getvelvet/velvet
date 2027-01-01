@@ -15,6 +15,7 @@ import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.ForwardingExtractor
 import androidx.media3.extractor.ForwardingExtractorInput
 import androidx.media3.extractor.ForwardingTrackOutput
+import androidx.media3.extractor.IndexSeekMap
 import androidx.media3.extractor.MpegAudioUtil
 import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
@@ -26,7 +27,8 @@ import java.nio.ByteOrder
 
 /**
  * Media3 1.9.5 sends each AVI chunk as one decoder sample and assumes equal chunk durations.
- * Keep its sniffing, demux and seek map. Observe only the header/index reads it already makes:
+ * Keep its sniffing, demux and seek map unless a missing audio index invalidates the map.
+ * Observe only the header/index reads it already makes:
  * Format omits dwSampleSize and ChunkReader discards the idx1 lengths needed after a seek.
  */
 internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(delegate) {
@@ -35,18 +37,29 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
     private var headersDone = false
     private var moviStart = 0L
     private var indexBody = false
+    private var videoId = -1
+    private var videoOnlyIndex: IndexSeekMap? = null
 
     override fun init(output: ExtractorOutput) {
+        clocks.clear()
+        audio.clear()
+        headersDone = false
+        moviStart = 0L
+        indexBody = false
+        videoId = -1
+        videoOnlyIndex = null
         super.init(object : ExtractorOutput by output {
             override fun track(id: Int, type: Int): TrackOutput {
                 val track = output.track(id, type)
+                if (type == C.TRACK_TYPE_VIDEO && videoId == -1) videoId = id
                 if (type != C.TRACK_TYPE_AUDIO) return track
                 return AviAudioOutput(track, clocks[id]).also(audio::add)
             }
 
             override fun seekMap(seekMap: SeekMap) {
                 headersDone = true
-                output.seekMap(seekMap)
+                videoOnlyIndex?.setDurationUs(seekMap.durationUs)
+                output.seekMap(videoOnlyIndex ?: seekMap)
             }
         })
     }
@@ -58,6 +71,7 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
     }
 
     override fun seek(position: Long, timeUs: Long) {
+        indexBody = false
         audio.forEach { it.seek(position, timeUs) }
         super.seek(position, timeUs)
     }
@@ -93,11 +107,12 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
             if (type == LIST && end - data.position() >= 4 && data.int == STRL) {
                 data.chunks(end) { child, limit ->
                     val start = data.position()
-                    if (child == STRH && limit - start >= 48 && data.int == AUDS) {
+                    if (child == STRH && limit - start >= 48) {
+                        val stream = data.int
                         val scale = data.getInt(start + 20)
                         val rate = data.getInt(start + 24)
-                        val sampleSize = data.getInt(start + 44)
-                        if (scale > 0 && rate > 0 && sampleSize >= 0) {
+                        val sampleSize = if (stream == VIDS) 0 else data.getInt(start + 44)
+                        if ((stream == AUDS || stream == VIDS) && scale > 0 && rate > 0 && sampleSize >= 0) {
                             clocks.put(id, AviClock(scale, rate, sampleSize))
                         }
                     }
@@ -111,15 +126,44 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
         if (data.remaining() < 16) return
         // Match AviExtractor.peekSeekOffset: absolute file positions or relative to the movi fourCC.
         val base = if (data.getInt(data.position() + 8) > moviStart) 0L else moviStart + 8
+        val start = data.position()
+        var hasAudio = false
         while (data.remaining() >= 16) {
             val chunk = data.int
             data.int // flags: count even chunks without AVIIF_KEYFRAME
             val position = base + data.int
             val size = data.int
             if (chunk ushr 16 != 0x6277 || size < 0) continue // ##wb
+            hasAudio = true
             val tens = (chunk and 255) - '0'.code
             val ones = ((chunk ushr 8) and 255) - '0'.code
             if (tens in 0..9 && ones in 0..9) clocks[tens * 10 + ones]?.append(position, size)
+        }
+        if (hasAudio || audio.isEmpty()) return
+        // With no ##wb entries Media3 picks the audio reader's -1 offset over every video
+        // keyframe. Recover just the video seek points from the same idx1 in that case.
+        val video = clocks[videoId] ?: return
+        val id = videoId.toString().padStart(2, '0')
+        val dc = fourCc(id + "dc")
+        val db = fourCc(id + "db")
+        val positions = LongList()
+        val timesUs = LongList()
+        var frame = 0L
+        data.position(start)
+        while (data.remaining() >= 16) {
+            val chunk = data.int
+            val flags = data.int
+            val position = base + data.int
+            data.int // size
+            if (chunk != dc && chunk != db) continue
+            if (flags and 0x10 != 0 && position >= moviStart + 12) {
+                positions.add(position)
+                timesUs.add(video.timeUs(frame))
+            }
+            frame++
+        }
+        if (positions.size() > 0) {
+            videoOnlyIndex = IndexSeekMap(positions.toArray(), timesUs.toArray(), C.TIME_UNSET)
         }
     }
 
@@ -142,6 +186,7 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
         val STRL = fourCc("strl")
         val STRH = fourCc("strh")
         val AUDS = fourCc("auds")
+        val VIDS = fourCc("vids")
         val IDX1 = fourCc("idx1")
     }
 }
@@ -149,6 +194,8 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
 /** dwSampleSize > 0 counts fixed-size samples. A VBR stream instead counts chunks. */
 private class AviClock(scale: Int, rate: Int, sampleSize: Int) {
     val cbr = sampleSize > 0
+    var anchored = true
+        private set
     private val numerator = scale * C.MICROS_PER_SECOND
     private val denominator = rate.toLong() * maxOf(1, sampleSize)
     private val positions = LongList()
@@ -165,6 +212,7 @@ private class AviClock(scale: Int, rate: Int, sampleSize: Int) {
     }
 
     fun seek(position: Long) {
+        anchored = position == 0L || positions.size() > 0
         // A video keyframe can land BETWEEN two audio chunks. Count only chunks strictly before it.
         val previous = Util.binarySearchFloor(positions, position, false, false)
         start = when {
@@ -174,10 +222,9 @@ private class AviClock(scale: Int, rate: Int, sampleSize: Int) {
         }
     }
 
-    fun timeUs(bytes: Long): Long {
-        val units = if (cbr) start + bytes else start
-        return Util.scaleLargeTimestamp(units, numerator, denominator)
-    }
+    fun durationUs(units: Long): Long = Util.scaleLargeTimestamp(units, numerator, denominator)
+
+    fun timeUs(units: Long): Long = durationUs(start + units)
 }
 
 private class AviAudioOutput(
@@ -188,10 +235,11 @@ private class AviAudioOutput(
     private var bytes = 0L
 
     override fun format(format: Format) {
-        frames = if (format.sampleMimeType == MimeTypes.AUDIO_MPEG) {
-            MpegFrames(output, clock, format.sampleRate)
-        } else null
-        super.format(format)
+        frames = if (format.sampleMimeType == MimeTypes.AUDIO_MPEG) MpegFrames(output, clock) else null
+        val maxFrame = MpegAudioUtil.MAX_FRAME_SIZE_BYTES
+        if (frames != null && format.maxInputSize != Format.NO_VALUE && format.maxInputSize < maxFrame) {
+            super.format(format.buildUpon().setMaxInputSize(maxFrame).build())
+        } else super.format(format)
     }
 
     fun seek(position: Long, timeUs: Long) {
@@ -208,41 +256,55 @@ private class AviAudioOutput(
 
     override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
         if (frames != null) return
-        val timestamp = if (clock?.cbr == true) clock.timeUs(bytes) else timeUs
+        val timestamp = if (clock?.cbr == true && clock.anchored) clock.timeUs(bytes) else timeUs
         super.sampleMetadata(timestamp, flags, size, offset, cryptoData)
         bytes += size
     }
 }
 
-/** One reusable frame plus a lookahead header. A split header or payload survives any number of chunks. */
+/** A split header or payload survives any number of chunks. */
 private class MpegFrames(
     private val output: TrackOutput,
     private val clock: AviClock?,
-    private val sampleRate: Int,
 ) {
     private val buffer = ParsableByteArray(MpegAudioUtil.MAX_FRAME_SIZE_BYTES + 4)
+    private val pending = ParsableByteArray()
+    private var pendingUs = C.TIME_UNSET
+    // Keep VBR chunk membership through split reads, lookahead and resync. Only chunks
+    // entirely between frames (including empty ones) contribute extra time.
+    private val chunkIds = if (clock?.cbr == false) IntArray(buffer.capacity()) else null
+    private var chunk = 0
+    private var lastFrameChunk = -1
     private val header = MpegAudioUtil.Header()
     private var count = 0
     private var synced = false
     private var skipped = 0L
-    private var baseUs = 0L
+    private var seekUs = 0L
     private var samples = 0L
 
     fun reset(timeUs: Long) {
         count = 0
+        pendingUs = C.TIME_UNSET
+        chunk = 0
+        lastFrameChunk = -1
         synced = false
         skipped = 0
-        baseUs = timeUs
+        seekUs = timeUs
         samples = 0
     }
 
     fun read(input: DataReader, length: Int, allowEndOfInput: Boolean): Int {
-        if (length == 0) return 0
+        if (length == 0) {
+            chunk++
+            return 0
+        }
         val n = input.read(buffer.data, count, minOf(length, buffer.capacity() - count))
         if (n == C.RESULT_END_OF_INPUT) {
             if (allowEndOfInput) return n
             throw EOFException()
         }
+        chunkIds?.fill(chunk, count, count + n)
+        if (n == length) chunk++
         count += n
         drain(end = false)
         return n
@@ -250,10 +312,11 @@ private class MpegFrames(
 
     fun drain(end: Boolean) {
         var pos = 0
+        var frameEnd = 0
         while (count - pos >= 4) {
             buffer.position = pos
             val bits = buffer.readInt()
-            if (!header.setForHeaderData(bits) || (sampleRate > 0 && header.sampleRate != sampleRate)) {
+            if (!header.setForHeaderData(bits)) {
                 synced = false
                 pos++
                 continue
@@ -265,30 +328,57 @@ private class MpegFrames(
                 pos++
                 continue
             }
-            if (!synced && !end && remaining < size + 4) break
+            val lost = if (chunkIds == null) pos - frameEnd else maxOf(0, chunkIds[pos] - lastFrameChunk - 1)
             // After landing inside a frame, reject accidental sync words in the remaining payload.
-            if (!synced && remaining >= size + 4) {
+            if (!synced && !end) {
+                if (remaining < size + 4) break
                 buffer.position = pos + size
                 val next = buffer.readInt()
                 // Match MPEG version, layer and sample rate, allowing variable bitrate and padding.
                 if ((bits xor next) and 0xFFFE0C00.toInt() != 0 || MpegAudioUtil.getFrameSize(next) < 0) {
+                    // EOF comes on a later read. Retain just the last complete candidate
+                    // across trailing padding, unless we find a stronger sync first.
+                    pending.reset(size)
+                    buffer.data.copyInto(pending.data, 0, pos, pos + size)
+                    pendingUs = frameTimeUs(skipped + lost)
                     pos++
                     continue
                 }
             }
             synced = true
-            // Anchor once, including a partial frame discarded on seek. Scale total samples so
-            // 44.1 kHz frames neither accumulate rounding error nor follow individual padding bytes.
-            if (samples == 0L && clock != null) baseUs = clock.timeUs(skipped + pos)
-            val timeUs = baseUs + Util.scaleLargeTimestamp(samples, C.MICROS_PER_SECOND, header.sampleRate.toLong())
+            pendingUs = C.TIME_UNSET
+            skipped += lost
+            if (chunkIds != null) lastFrameChunk = chunkIds[pos + size - 1]
             buffer.position = pos
-            output.sampleData(buffer, size)
-            output.sampleMetadata(timeUs, C.BUFFER_FLAG_KEY_FRAME, size, 0, null)
+            emit(buffer, size, frameTimeUs(skipped))
             samples += header.samplesPerFrame
             pos += size
+            frameEnd = pos
         }
-        if (samples == 0L) skipped += pos
-        if (pos > 0 && pos < count) buffer.data.copyInto(buffer.data, 0, pos, count)
+        if (end && pendingUs != C.TIME_UNSET) {
+            emit(pending, pending.limit(), pendingUs)
+            pendingUs = C.TIME_UNSET
+        }
+        if (chunkIds == null) skipped += pos - frameEnd
+        if (pos > 0 && pos < count) {
+            buffer.data.copyInto(buffer.data, 0, pos, count)
+            chunkIds?.copyInto(chunkIds, 0, pos, count)
+        }
         count = if (end) 0 else count - pos
+    }
+
+    // Scale cumulative losses and decoded samples separately to avoid rounding drift.
+    private fun frameTimeUs(lostUnits: Long): Long {
+        val baseUs = when {
+            clock == null -> seekUs
+            clock.anchored -> clock.timeUs(lostUnits)
+            else -> seekUs + clock.durationUs(lostUnits)
+        }
+        return baseUs + Util.scaleLargeTimestamp(samples, C.MICROS_PER_SECOND, header.sampleRate.toLong())
+    }
+
+    private fun emit(data: ParsableByteArray, size: Int, timeUs: Long) {
+        output.sampleData(data, size)
+        output.sampleMetadata(timeUs, C.BUFFER_FLAG_KEY_FRAME, size, 0, null)
     }
 }

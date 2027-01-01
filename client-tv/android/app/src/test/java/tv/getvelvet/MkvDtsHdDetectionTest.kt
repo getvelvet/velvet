@@ -959,6 +959,13 @@ class MkvDtsHdDetectionTest {
     }
 
     @Test
+    fun streamedFlacWithUnknownFrameSizeAllowsAVerbatim51BlockAndOverhead() {
+        val flac = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_FLAC)
+            .setInitializationData(listOf(flacHeader(0))).build()
+        assertEquals(4096 * 6 * 3 + 64, withFlacInputSize(flac).maxInputSize)
+    }
+
+    @Test
     fun flacSizeRequiresCompleteStreamInfoAndNeverOverridesAnExplicitSize() {
         val header = flacHeader(56_000)
         val flac = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_FLAC)
@@ -970,7 +977,7 @@ class MkvDtsHdDetectionTest {
             flac.buildUpon().setInitializationData(emptyList()).build(),
         )) assertSame(format, withFlacInputSize(format))
         for (bad in listOf(
-            header.copyOf(41), header.copyOfRange(8, 42), flacHeader(0),
+            header.copyOf(41), header.copyOfRange(8, 42), flacHeader(0).apply { fill(0, 8, 12) },
             header.clone().apply { this[0] = 0 },
             header.clone().apply { this[4] = 1 },
             header.clone().apply { this[7] = 33 },

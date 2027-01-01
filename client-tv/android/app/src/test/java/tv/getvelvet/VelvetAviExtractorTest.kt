@@ -23,6 +23,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.random.Random
@@ -57,12 +58,16 @@ class VelvetAviExtractorTest {
 
     private fun list(type: String, payload: ByteArray) = chunk("LIST", type.toByteArray() + payload)
 
-    private fun stream(type: String, scale: Int, rate: Int, length: Int, sampleSize: Int, format: ByteArray): ByteArray {
+    private fun stream(
+        type: String, scale: Int, rate: Int, length: Int, sampleSize: Int, format: ByteArray,
+        suggestedBufferSize: Int = 0,
+    ): ByteArray {
         val header = little(56) {
             put(type.toByteArray())
             putInt(20, scale)
             putInt(24, rate)
             putInt(32, length)
+            putInt(36, suggestedBufferSize)
             putInt(44, sampleSize)
         }
         return list("strl", chunk("strh", header) + chunk("strf", format))
@@ -76,6 +81,8 @@ class VelvetAviExtractorTest {
         absolute: Boolean = false,
         indexed: Boolean = true,
         sampleRate: Int = 48_000,
+        suggestedBufferSize: Int = 0,
+        videoOnlyIndex: Boolean = false,
     ): ByteArray {
         val bytesPerSecond = if (pcm) sampleRate * 4 else 16_000
         val sampleSize = if (vbr) 0 else if (pcm) 4 else 1
@@ -100,13 +107,15 @@ class VelvetAviExtractorTest {
             putShort(if (pcm) 4 else 1)
             putShort(if (pcm) 16 else 0)
             putShort(0)
-        })
+        }, suggestedBufferSize)
         val header = list("hdrl", main + video + audio)
         val media = ByteArrayOutputStream()
         val index = ByteArrayOutputStream()
         fun add(id: String, bytes: ByteArray) {
             val offset = (if (absolute) 12 + header.size + 12 else 4) + media.size()
-            index.write(little(16) { put(id.toByteArray()).putInt(16).putInt(offset).putInt(bytes.size) })
+            if (!videoOnlyIndex || id == "00dc") {
+                index.write(little(16) { put(id.toByteArray()).putInt(16).putInt(offset).putInt(bytes.size) })
+            }
             media.write(chunk(id, bytes))
         }
         for ((i, bytes) in chunks.withIndex()) {
@@ -117,12 +126,22 @@ class VelvetAviExtractorTest {
         return chunk("RIFF", "AVI ".toByteArray() + header + list("movi", media.toByteArray()) + idx1)
     }
 
-    private class Playback(file: ByteArray, stock: Boolean = false, partialReads: Boolean = false) {
+    private class Playback(
+        file: ByteArray, stock: Boolean = false, partialReads: Boolean = false,
+        failIndexAt: Int = -1,
+    ) {
         private val delegate = AviExtractor(0, SubtitleParser.Factory.UNSUPPORTED)
         private val extractor: Extractor = if (stock) delegate else VelvetAviExtractor(delegate)
         private val source = FakeExtractorInput.Builder().setData(file).setSimulatePartialReads(partialReads).build()
         var largestRead = 0
+        var retried = false
+            private set
         private val input = object : ForwardingExtractorInput(source) {
+            override fun readFully(target: ByteArray, offset: Int, length: Int) {
+                if (!retried && position == failIndexAt.toLong()) throw IOException("Interrupted idx1")
+                super.readFully(target, offset, length)
+            }
+
             override fun read(target: ByteArray, offset: Int, length: Int): Int {
                 largestRead = maxOf(largestRead, length)
                 return super.read(target, offset, length)
@@ -144,7 +163,15 @@ class VelvetAviExtractorTest {
                     output.seekMap(seekMap)
                 }
             })
-            while (!::map.isInitialized) check(step())
+            try {
+                while (!::map.isInitialized) check(step())
+            } catch (e: IOException) {
+                if (input.position != failIndexAt.toLong()) throw e
+                retried = true
+                source.setPosition(0)
+                extractor.seek(0, 0)
+                while (!::map.isInitialized) check(step())
+            }
         }
 
         private fun step(): Boolean {
@@ -235,6 +262,78 @@ class VelvetAviExtractorTest {
         assertFrames(frames, player.readUntil())
         player.seek(99_000)
         assertFrames(frames, player.readUntil(), first = 4)
+    }
+
+    @Test
+    fun emptyVbrChunksKeepTheSameGapAcrossLinearPlaybackAndSeek() {
+        val chunks = listOf(byteArrayOf(), frame(1), frame(2)) + List(42) { byteArrayOf() } +
+            listOf(frame(45), frame(46))
+        val player = Playback(avi(chunks, vbr = true))
+        val linear = player.readUntil().sampleTimesUs.toList()
+        assertEquals(listOf(24_000L, 48_000L, 1_080_000L, 1_104_000L), linear)
+        player.seek(1_080_000)
+        assertEquals(linear.takeLast(2), player.readUntil().sampleTimesUs)
+    }
+
+    @Test
+    fun resyncCountsDamagedCbrBytesEvenWithinAChunkAndAcrossReads() {
+        val chunks = listOf(frame(0) + frame(1) + ByteArray(384 * 15) + frame(17) + frame(18))
+        val audio = Playback(avi(chunks), partialReads = true).readUntil()
+        assertEquals(listOf(0L, 24_000L, 408_000L, 432_000L), audio.sampleTimesUs)
+    }
+
+    @Test
+    fun resyncCountsWholeDamagedVbrChunksRegardlessOfSizeOrReadBoundaries() {
+        val chunks = listOf(frame(0), frame(1), ByteArray(288), ByteArray(576), frame(4), frame(5))
+        val audio = Playback(avi(chunks, vbr = true), partialReads = true).readUntil()
+        assertEquals(listOf(0L, 24_000L, 96_000L, 120_000L), audio.sampleTimesUs)
+    }
+
+    @Test
+    fun mpegHeadersOverrideAMistaggedWaveFormatSampleRate() {
+        val frames = List(6) { frame(it) }
+        assertFrames(frames, Playback(avi(frames, sampleRate = 44_100)).readUntil())
+    }
+
+    @Test
+    fun restartingAfterAnInterruptedIndexReadRestoresTheByteClock() {
+        val frames = List(9) { frame(it) }
+        val chunks = listOf(frames.take(5).joinBytes(), frames[5], frames.drop(6).joinBytes())
+        val file = avi(chunks)
+        val player = Playback(file, failIndexAt = file.size - chunks.size * 2 * 16)
+        assertTrue(player.retried)
+        player.seek(75_000)
+        assertFrames(frames, player.readUntil(), first = 5)
+    }
+
+    @Test
+    fun subFrameBufferHintAllowsAWholeReassembledMpegFrame() {
+        val frames = listOf(frame(0), frame(1))
+        val data = frames.joinBytes()
+        val chunks = (data.indices step 128).map { data.copyOfRange(it, it + 128) }
+        val audio = Playback(avi(chunks, suggestedBufferSize = 128)).readUntil()
+        assertEquals(MpegAudioUtil.MAX_FRAME_SIZE_BYTES, audio.lastFormat?.maxInputSize)
+        assertFrames(frames, audio)
+    }
+
+    @Test
+    fun seekToVideoKeyframeWithoutAudioEntriesKeepsRequestedTime() {
+        val frames = List(6) { frame(it) }
+        for (absolute in listOf(false, true)) {
+            val player = Playback(avi(frames, absolute = absolute, videoOnlyIndex = true))
+            player.seek(72_000)
+            assertFrames(frames, player.readUntil(), first = 3)
+            assertEquals(72_000L, player.video.getSampleTimeUs(0))
+        }
+    }
+
+    @Test
+    fun unsyncedFinalFrameSurvivesTrailingNonHeaderBytes() {
+        val last = frame(0)
+        for (trailing in listOf(4, 12, 128, 8192)) {
+            val audio = Playback(avi(listOf(last + ByteArray(trailing))), partialReads = true).readUntil()
+            assertFrames(listOf(last), audio)
+        }
     }
 
     @Test

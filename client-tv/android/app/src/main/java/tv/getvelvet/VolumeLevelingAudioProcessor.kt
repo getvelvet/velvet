@@ -597,11 +597,17 @@ internal fun withFlacInputSize(format: Format): Format {
     // Ignore the last-metadata-block flag. STREAMINFO has type 0 and length 34.
     if (prefix.int != 0x664C6143 || (prefix.int and Int.MAX_VALUE) != 34) return format
     val info = FlacStreamMetadata(header, 8)
-    if (info.maxFrameSize == 0 || info.maxFrameSize < info.minFrameSize ||
-        info.minBlockSizeSamples < 16 || info.maxBlockSizeSamples < info.minBlockSizeSamples ||
+    if (info.minBlockSizeSamples < 16 || info.maxBlockSizeSamples < info.minBlockSizeSamples ||
         info.sampleRate == 0 || info.bitsPerSample < 4
     ) return format
-    return format.buildUpon().setMaxInputSize(info.maxFrameSize).build()
+    // Encoders writing to a pipe can't backfill the maximum. Allow a verbatim block plus framing.
+    val size = if (info.maxFrameSize == 0) {
+        val decoded = info.maxDecodedFrameSize
+        if (decoded !in 1..(Int.MAX_VALUE - 64)) return format
+        decoded + 64
+    } else info.maxFrameSize
+    if (size < info.minFrameSize) return format
+    return format.buildUpon().setMaxInputSize(size).build()
 }
 
 /**
