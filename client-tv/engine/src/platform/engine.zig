@@ -255,15 +255,27 @@ pub const VelvetEngine = struct {
         };
     }
 
+    /// The simulator's own pages, which always answer the newest request.
     pub fn setFeedJson(self: *VelvetEngine, json: []const u8, append: bool) void {
-        self.mutableState().setFeedJson(json, append) catch |err| {
-            std.log.warn("Velvet setFeedJson failed: {}", .{err});
+        self.answerFeed(json, append, self.mutableState().feed_gen);
+    }
+
+    /// `gen` is the one the answered `load_feed` carried.
+    pub fn answerFeed(self: *VelvetEngine, json: []const u8, append: bool, gen: u32) void {
+        self.mutableState().answerFeed(json, append, gen) catch |err| {
+            std.log.warn("Velvet answerFeed failed: {}", .{err});
         };
     }
 
     pub fn setDiscoveryJson(self: *VelvetEngine, json: []const u8) void {
         self.mutableState().setDiscoveryJson(json) catch |err| {
             std.log.warn("Velvet setDiscoveryJson failed: {}", .{err});
+        };
+    }
+
+    pub fn setLibraryFacetsJson(self: *VelvetEngine, json: []const u8) void {
+        self.mutableState().setLibraryFacetsJson(json) catch |err| {
+            std.log.warn("Velvet setLibraryFacetsJson failed: {}", .{err});
         };
     }
 

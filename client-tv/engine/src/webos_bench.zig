@@ -133,7 +133,8 @@ fn buildFeed(allocator: std.mem.Allocator, out: *std.ArrayList(u8), feed_key: []
 fn feed(core: *abi.WasmCore, kind: abi.FeedKind, bytes: []const u8) !void {
     const ptr = core.ensureInputBuffer(bytes.len) orelse return error.InputBufferTooLarge;
     @memcpy(ptr[0..bytes.len], bytes);
-    if (core.feed(kind, bytes.len, 0) != 0) return error.FeedRejected;
+    const arg: u32 = if (kind == .feed) @as(u32, core.state.feed_gen) << 1 else 0;
+    if (core.feed(kind, bytes.len, arg) != 0) return error.FeedRejected;
 }
 
 fn snapshotPtr(core: *abi.WasmCore, mask: u32) [*]const u8 {

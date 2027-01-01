@@ -168,8 +168,8 @@
     return rc;
   };
 
-  CoreHost.prototype.feedFailed = function (kind) {
-    this.exports.velvet_feed_failed(kind >>> 0);
+  CoreHost.prototype.feedFailed = function (kind, arg) {
+    this.exports.velvet_feed_failed(kind >>> 0, (arg || 0) >>> 0);
     this._syncViews();
   };
 

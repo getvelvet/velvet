@@ -866,6 +866,51 @@ fn w3aDownToStrip(sim: *Sim) void {
     }
 }
 
+/// Quick Library filters: both pills, the menu on a tag list wider than its row, and the
+/// wall no title is left on.
+fn libraryFilterShots(sim: *Sim, allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine) !void {
+    eng.setDiscoveryJson("{\"categories\":[],\"library\":{\"enabled\":true,\"library_only\":false,\"sections\":[\"movies\",\"tv\",\"anime\"]}}");
+    const app = eng.mutableState();
+    app.openDrawer();
+    app.drawer_idx = std.mem.findScalar(core.Section, app.drawerSections(), .library) orelse return error.LibraryMissing;
+    sim.dpad(.select);
+    const wall = try buildShelfFeedJson(allocator, "library:all", "My Library", "library", "movie", 0, 12);
+    defer allocator.free(wall);
+    eng.setFeedJson(wall, false);
+    eng.setLibraryFacetsJson(
+        \\{"section":"all","genres":["Action","Adventure","Animation","Comedy","Crime","Documentary","Drama","Family","Fantasy","Horror","Mystery","Noir","Romance","Science Fiction","Thriller","Western"],
+        \\ "tags":["Christmas","Date Night","Directed by women","Kids","Rainy Day","Watched with Dad"],
+        \\ "sources":[{"id":"adapter:jf","label":"Jellyfin"},{"id":"local:nas","label":"Living Room NAS"}]}
+    );
+    sim.dpad(.up);
+    app.focusLibraryFilterPill();
+    sim.settle(30);
+    try sim.shot("library_filter_pill.png", .none, null);
+
+    sim.dpad(.select);
+    sim.dpad(.right);
+    sim.dpad(.select); // Unwatched
+    eng.setFeedJson(wall, false);
+    sim.dpad(.down);
+    for (0..12) |_| sim.dpad(.right); // Noir
+    sim.settle(30);
+    if (!app.libraryFiltersOpen()) return error.LibraryFilterNotOpen;
+    try sim.shot("library_filter_menu.png", .none, null);
+
+    sim.dpad(.select);
+    sim.dpad(.down);
+    sim.settle(10);
+    try sim.shot("library_filter_menu_two.png", .none, null);
+    eng.setFeedJson("{\"feed\":\"library:all\",\"title\":\"My Library\",\"section\":\"library\",\"page\":1,\"has_more\":false,\"items\":[]}", false);
+    sim.dpad(.back);
+    sim.dpad(.left);
+    sim.dpad(.left);
+    sim.settle(30);
+    if (!app.libraryFilteredEmpty()) return error.LibraryFilterNotEmpty;
+    try sim.shot("library_filter_empty.png", .none, null);
+    sim.dpad(.home);
+}
+
 /// Wave 3A captures: the Tonight lens with its bold reason, the Detail Connection Strip with
 /// focus, and the full-screen Connection Wall (stable origin strip + Champagne dot).
 fn wave3aShots(sim: *Sim, allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine) !void {
@@ -1852,6 +1897,7 @@ pub fn main(init: std.process.Init) !void {
     try sim.shot("history_empty.png", .none, null);
 
     try wave3aShots(&sim, allocator, eng);
+    try libraryFilterShots(&sim, allocator, eng);
 
     std.debug.print("[velvet-sim] Clay peak across capture frames: {d} elements\n", .{sim.peak_elements});
     try sim.checkTransparentPlayback();

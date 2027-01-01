@@ -1,5 +1,6 @@
 package tv.getvelvet
 
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -110,6 +111,29 @@ data class TrailerRect(val x: Float, val y: Float, val w: Float, val h: Float) {
     }
 }
 
+/** What a `library:*` feed is narrowed by, as the Brain's query parameters. Null asks for nothing. */
+data class LibraryFilter(
+    val watch: String? = null,
+    val genre: String? = null,
+    val tag: String? = null,
+    val source: String? = null,
+) {
+    fun addTo(url: HttpUrl.Builder): HttpUrl.Builder = url.apply {
+        watch?.let { addQueryParameter("watch", it) }
+        genre?.let { addQueryParameter("genre", it) }
+        tag?.let { addQueryParameter("tag", it) }
+        source?.let { addQueryParameter("source", it) }
+    }
+
+    companion object {
+        val NONE = LibraryFilter()
+
+        fun parse(feed: String, o: JSONObject): LibraryFilter =
+            if (!feed.startsWith("library:")) NONE
+            else LibraryFilter(o.str("watch"), o.str("genre"), o.str("tag"), o.str("source"))
+    }
+}
+
 /** Commands the Zig UI returns from `nativePollCommand()`. */
 sealed interface EngineCommand {
     data class PlayMedia(
@@ -175,7 +199,16 @@ sealed interface EngineCommand {
 
     data object StopTrailer : EngineCommand
     data class SetTrailerMuted(val muted: Boolean) : EngineCommand
-    data class LoadFeed(val feed: String, val page: Int, val append: Boolean) : EngineCommand
+    data class LoadFeed(
+        val feed: String,
+        val page: Int,
+        val append: Boolean,
+        val filter: LibraryFilter = LibraryFilter.NONE,
+        /** Goes back with the answer, so the engine can tell it from an older request's. */
+        val gen: Int = 0,
+    ) : EngineCommand
+
+    data class FetchLibraryFacets(val section: String) : EngineCommand
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
 
@@ -548,8 +581,15 @@ sealed interface EngineCommand {
                 // No sensible default: guessing could blast audio out of a silent preview.
                 "set_trailer_muted" -> (o.opt("muted") as? Boolean)?.let { SetTrailerMuted(it) }
                 "load_feed" -> o.str("feed")?.let {
-                    LoadFeed(it, (o.intOrNull("page") ?: 1).coerceAtLeast(1), o.optBoolean("append", false))
+                    LoadFeed(
+                        it,
+                        (o.intOrNull("page") ?: 1).coerceAtLeast(1),
+                        o.optBoolean("append", false),
+                        LibraryFilter.parse(it, o),
+                        o.intOrNull("gen") ?: 0,
+                    )
                 }
+                "fetch_library_facets" -> o.str("section")?.let(::FetchLibraryFacets)
                 "load_series" -> {
                     val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
                     val showId = MediaIds.commandShowId(o)
@@ -1549,6 +1589,13 @@ object EnginePayloads {
         .apply {
             if (latestProgress != null) put("latest_progress", latestProgress)
         }
+        .toString()
+
+    /** Something of [mediaId] was watched or unwatched: a Library filtered by watch state reloads. */
+    fun watchChanged(mediaId: String): String = JSONObject()
+        .put("action", "watch_changed")
+        .put("ok", true)
+        .put("media_id", mediaId)
         .toString()
 
     /** Target media ID for a movie playback watched echo: the played film itself, never a parent franchise. */
@@ -3788,6 +3835,38 @@ class YieldedPlayhead {
         unit = null to null
         lastPlayed = Instant.EPOCH
     }
+}
+
+/**
+ * Where other screens last left each episode and film, as the Library's watch filters see it.
+ * A playing screen reports every few seconds, and only a few of those reports move a title
+ * between Unwatched, In Progress and watched.
+ */
+internal class RemoteWatchStates {
+    private enum class State { NOT_STARTED, STARTED, WATCHED }
+
+    private val titles = HashMap<String, HashMap<Pair<Int?, Int?>, State>>()
+
+    /** True when [progress] moves its unit to another state, or is the first heard of it. */
+    fun changedBy(mediaId: String, progress: JSONObject): Boolean {
+        val percent = progress.doubleOrNull("percent") ?: 0.0
+        val state = when {
+            progress.optBoolean("watched") -> State.WATCHED
+            // The Brain's own rule for a resume point, `has_resume_point`.
+            percent > 1.0 || (progress.doubleOrNull("duration_secs") == null && percent == 0.0 &&
+                (progress.doubleOrNull("position_secs") ?: 0.0) > 0.0) -> State.STARTED
+            else -> State.NOT_STARTED
+        }
+        val units = titles.getOrPut(MediaIds.canonicalTitleKey(mediaId)) { HashMap() }
+        return units.put(progress.intOrNull("season") to progress.intOrNull("episode"), state) != state
+    }
+
+    /** Something other than a report from another screen changed [mediaId]. */
+    fun forget(mediaId: String) {
+        titles.remove(MediaIds.canonicalTitleKey(mediaId))
+    }
+
+    fun clear() = titles.clear()
 }
 
 internal object ServiceNotices {

@@ -831,6 +831,7 @@ pub const FocusZone = enum {
     playback_tray_episodes,
     post_episode_actions,
     household,
+    library_filter,
 };
 
 pub const SettingsTab = enum(usize) {
@@ -1207,8 +1208,18 @@ pub const HistoryActionKind = enum {
     external_saved,
     /// Cross-screen WebSocket `watched_changed` broadcast (title scope).
     external_watched,
+    /// Something was watched or unwatched, in any scope, and no card needs to be told.
+    watch_changed,
     profiles,
     radar,
+
+    /// A title may now belong on another page of a Library filtered by watch state.
+    pub fn changesWatchState(self: HistoryActionKind) bool {
+        return switch (self) {
+            .remove, .restore, .external_remove, .mark_watched, .external_watched, .watch_changed => true,
+            .set_saved, .external_saved, .profiles, .radar => false,
+        };
+    }
 
     pub fn fromStr(s: []const u8) ?HistoryActionKind {
         if (std.mem.eql(u8, s, "remove")) return .remove;
@@ -1218,6 +1229,7 @@ pub const HistoryActionKind = enum {
         if (std.mem.eql(u8, s, "set_saved")) return .set_saved;
         if (std.mem.eql(u8, s, "external_saved")) return .external_saved;
         if (std.mem.eql(u8, s, "external_watched")) return .external_watched;
+        if (std.mem.eql(u8, s, "watch_changed")) return .watch_changed;
         if (std.mem.eql(u8, s, "profiles")) return .profiles;
         if (std.mem.eql(u8, s, "radar")) return .radar;
         return null;

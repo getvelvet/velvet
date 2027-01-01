@@ -7,6 +7,7 @@ pub const qr = @import("qr.zig");
 pub const state = @import("state.zig");
 pub const pointer = @import("pointer.zig");
 pub const household = @import("household.zig");
+pub const library_filter = @import("library_filter.zig");
 
 pub const AppState = state.AppState;
 pub const DyeId = dye.DyeId;

@@ -984,16 +984,21 @@ pub const VelvetUi = struct {
                 const focused = app.focusedItem();
                 const from_cw = app.isContinueWatchingTab();
                 const from_history = app.isHistoryTab();
-                if (app.drawerT() < 0.35) {
+                if (app.drawerT() < 0.35 and !app.libraryFiltersOpen()) {
                     // Back names the tier it steps out to: grid -> category (or tabs) -> tabs -> menu.
                     switch (app.focus_zone) {
                         .top_tabs => {
                             if (app.hasLibrarySortControl() and app.library_sort_focused) {
                                 const flip = if (app.library_sort == .recent) "Sort A–Z" else "Sort Recent";
-                                self.buildHintsEx("Back", "Menu", flip, "Left  Tabs · Down  Browse", 10);
+                                self.buildHintsEx("Back", "Menu", flip, "Right  Filter · Down  Tabs", 10);
+                            } else if (app.hasLibrarySortControl() and app.library_filter_focused) {
+                                self.buildHintsEx("Back", "Menu", "Filter", "Left  Sort · Down  Tabs", 10);
+                            } else if (app.libraryFilteredEmpty()) {
+                                self.buildHintsEx("Back", "Menu", "Clear filters", "Left / Right  Switch tab · Up  Sort & Filter", 10);
                             } else {
                                 const can_enter = app.tabHasCategoryStrip(app.tab) or focused != null;
-                                self.buildHintsEx("Back", "Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
+                                const move = if (app.hasLibrarySortControl()) "Left / Right  Switch tab · Up  Sort & Filter" else "Left / Right  Switch tab";
+                                self.buildHintsEx("Back", "Menu", if (can_enter) "Browse" else "", move, 10);
                             }
                         },
                         .category_strip => {
@@ -1019,6 +1024,7 @@ pub const VelvetUi = struct {
             },
         }
 
+        if (app.libraryFiltersOpen()) self.overlay(app, true, buildLibraryFilters);
         self.overlay(app, app.drawerOpen(), buildDrawer);
     }
 
@@ -1134,7 +1140,7 @@ pub const VelvetUi = struct {
             .floating = rootFloat(PAD_X, TABS_Y, 10),
         });
         const tabs_focused = app.focus_zone == .top_tabs and !app.drawerOpen();
-        const sort_focused = tabs_focused and app.hasLibrarySortControl() and app.library_sort_focused;
+        const control_focused = app.hasLibrarySortControl() and app.libraryControlFocused();
         const active_tab = app.activeTopTabIndex();
         for (0..app.topTabCount()) |i| {
             const active = (active_tab == i);
@@ -1150,7 +1156,7 @@ pub const VelvetUi = struct {
                     self.fmt("browse.tab.{s}", .{@tagName(app.tabAt(i))}),
                 .label = lbl,
                 .role = .tab,
-                .focused = tabs_focused and !sort_focused and active,
+                .focused = tabs_focused and !control_focused and active,
                 .value = if (active) "selected" else "",
                 .actions = activate,
             }) else .{}, .layout = .{
@@ -1161,8 +1167,8 @@ pub const VelvetUi = struct {
             } });
             const col = if (active) theme.COLOR_INK else theme.COLOR_STONE;
             text(lbl, if (active) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_TAB, col, 34);
-            const ul = if (active and tabs_focused and !sort_focused) theme.COLOR_FOCUS_RING else if (active) self.dyeLine(1.0) else theme.COLOR_TRANSPARENT;
-            const ul_h: f32 = if (active and tabs_focused and !sort_focused) 4.0 else 3.0;
+            const ul = if (active and tabs_focused and !control_focused) theme.COLOR_FOCUS_RING else if (active) self.dyeLine(1.0) else theme.COLOR_TRANSPARENT;
+            const ul_h: f32 = if (active and tabs_focused and !control_focused) 4.0 else 3.0;
             open(.{
                 .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(ul_h) } },
                 .backgroundColor = ul,
@@ -1173,29 +1179,13 @@ pub const VelvetUi = struct {
         }
         if (app.hasLibrarySortControl()) {
             growX();
+            open(.{ .layout = .{ .childGap = 14, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
             const sort_lbl = self.fmt("Sort: {s}", .{app.library_sort.label()});
-            const pill_w = self.measure(sort_lbl, theme.FONT_BOLD, theme.SIZE_METADATA) + 32.0;
-            open(.{
-                .id = if (self.observing()) self.semanticId(.{
-                    .id = "library.sort",
-                    .label = sort_lbl,
-                    .role = .button,
-                    .focused = sort_focused,
-                    .value = app.library_sort.wire(),
-                    .actions = activate,
-                }) else .{},
-                .layout = .{
-                    .sizing = fixed(pill_w, 38),
-                    .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
-                },
-                .backgroundColor = if (sort_focused) theme.COLOR_BASALT else theme.withAlpha(theme.COLOR_ESPRESSO, 180),
-                .cornerRadius = clay_wrap.cornerRadius(19),
-                .border = .{
-                    .color = if (sort_focused) theme.COLOR_FOCUS_RING else theme.COLOR_DIVIDER,
-                    .width = .{ .left = if (sort_focused) 2 else 1, .right = if (sort_focused) 2 else 1, .top = if (sort_focused) 2 else 1, .bottom = if (sort_focused) 2 else 1 },
-                },
-            });
-            text(sort_lbl, if (sort_focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_METADATA, if (sort_focused) theme.COLOR_INK else theme.COLOR_STONE, 28);
+            self.libraryPill("library.sort", sort_lbl, app.library_sort.wire(), tabs_focused and app.library_sort_focused, false);
+            var buf: [32]u8 = undefined;
+            const active = app.library_filter.active();
+            const filter_lbl = self.fmt("{s}", .{app.library_filter.pillLabel(&buf)});
+            self.libraryPill("library.filter", filter_lbl, if (active) "active" else "", tabs_focused and app.library_filter_focused, active);
             close();
         }
         close();
@@ -1206,6 +1196,181 @@ pub const VelvetUi = struct {
             .backgroundColor = theme.COLOR_DIVIDER,
             .floating = rootFloat(PAD_X, DIVIDER_Y, 9),
         });
+        close();
+    }
+
+    /// Sort and Filter, right of the Library tabs. Basalt under a Quiet Champagne ring when focused;
+    /// a filter in effect keeps a fainter hairline of it.
+    fn libraryPill(self: *VelvetUi, id: []const u8, label: []const u8, value: []const u8, focused: bool, active: bool) void {
+        const font = if (focused) theme.FONT_BOLD else theme.FONT_REGULAR;
+        // Sized to the bold width, so focus never moves the other pill. A long .nfo tag is cut.
+        const shown = self.clampLines(label, theme.FONT_BOLD, theme.SIZE_METADATA, 324, 1);
+        open(.{
+            .id = if (self.observing()) self.semanticId(.{
+                .id = id,
+                .label = label,
+                .role = .button,
+                .focused = focused,
+                .value = value,
+                .actions = activate,
+            }) else .{},
+            .layout = .{
+                .sizing = fixed(self.measure(shown, theme.FONT_BOLD, theme.SIZE_METADATA) + 32.0, 38),
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = if (focused or active) theme.COLOR_BASALT else theme.withAlpha(theme.COLOR_ESPRESSO, 180),
+            .cornerRadius = clay_wrap.cornerRadius(19),
+            .border = .{
+                .color = if (focused) theme.COLOR_FOCUS_RING else if (active) theme.withAlpha(theme.COLOR_LAMP, 180) else theme.COLOR_DIVIDER,
+                .width = clay_wrap.borderAll(if (focused) 2 else 1),
+            },
+        });
+        text(shown, font, theme.SIZE_METADATA, if (focused or active) theme.COLOR_INK else theme.COLOR_STONE, 28);
+        close();
+    }
+
+    const FILTER_LABEL_W: f32 = 150;
+    const FILTER_ROW_W: f32 = 1010;
+    /// Room around the words, so the focused one keeps its glow at either end of the row.
+    const FILTER_BLEED: f32 = 16;
+
+    /// Quick Library filters: one line of words per list, like the tabs they came from. What is in
+    /// effect is underlined; only the focused word is lit.
+    fn buildLibraryFilters(self: *VelvetUi, app: *const core.AppState) void {
+        const f = &app.library_filter;
+        const rows = core.library_filter.ROWS;
+        var shown: usize = 0;
+        for (rows) |row| {
+            // Clear comes and goes with the filters, so its line is always kept free.
+            if (row == .clear or f.optionCount(row) > 0) shown += 1;
+        }
+        open(.{
+            .id = if (self.observing()) self.semanticId(.{
+                .id = "library.filters",
+                .role = .dialog,
+                .label = "Filter Library",
+                .modal = true,
+            }) else .{},
+            .layout = .{
+                .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT),
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = theme.rgba(10, 9, 8, 205),
+            .floating = rootFloat(0, 0, 50),
+        });
+        open(.{
+            .layout = .{
+                .sizing = fixed(FILTER_LABEL_W + FILTER_ROW_W + 80, 34 + 50 + 18 + 72 * @as(f32, @floatFromInt(shown)) + 20 + 32 + 30),
+                .padding = .{ .left = 40, .right = 40, .top = 34, .bottom = 30 },
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = theme.rgba(24, 19, 16, 252),
+            .cornerRadius = clay_wrap.cornerRadius(20),
+            .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 36), .width = clay_wrap.borderAll(1) },
+        });
+        text("Filter Library", theme.FONT_SERIF, theme.SIZE_SEASON, theme.COLOR_INK, 50);
+        space(1, 18);
+        for (rows) |row| {
+            if (row == .clear or f.optionCount(row) > 0) self.libraryFilterRow(f, row);
+        }
+        growY();
+        open(.{ .layout = .{ .sizing = fixed(FILTER_LABEL_W + FILTER_ROW_W, 32), .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+        text("OK Select  ·  Back Close", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 32);
+        const count = f.optionCount(f.row);
+        if (count > 8) {
+            growX();
+            text(self.fmt("{d} of {d}", .{ f.focusedIdx() + 1, count }), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 32);
+        }
+        close();
+        close();
+        close();
+    }
+
+    fn libraryFilterRow(self: *VelvetUi, f: *const core.library_filter.LibraryFilter, row: core.library_filter.Row) void {
+        const count = f.optionCount(row);
+        const in_row = f.row == row;
+        const cursor = f.cols.get(row);
+        const selected = f.selected(row);
+        const pad: f32 = 20;
+        const gap: f32 = 8;
+
+        // Every word is sized to its bold width: neither focus nor choosing moves its neighbours.
+        const Word = struct { label: []const u8, w: f32 };
+        const words = self.ctx.frameAllocator().alloc(Word, count) catch return;
+        var total: f32 = 0;
+        var right: f32 = 0;
+        for (words, 0..) |*word, i| {
+            const label = self.clampLines(f.optionLabel(row, i), theme.FONT_BOLD, theme.SIZE_BUTTON, 484, 1);
+            word.* = .{ .label = label, .w = self.measure(label, theme.FONT_BOLD, theme.SIZE_BUTTON) + pad * 2 };
+            total += word.w + if (i > 0) gap else 0;
+            if (i == cursor) right = total;
+        }
+        // Keep the cursor's word whole, with part of the next one showing there is more.
+        const offset = @round(@max(0, @min(total, right + 90) - FILTER_ROW_W));
+
+        open(.{ .layout = .{
+            .sizing = fixed(FILTER_LABEL_W + FILTER_ROW_W + FILTER_BLEED, 72),
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        open(.{ .layout = .{ .sizing = fixed(FILTER_LABEL_W - FILTER_BLEED, 30), .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
+        if (row != .clear) microCaps(row.title(), if (in_row) theme.COLOR_BODY else theme.COLOR_PEWTER);
+        close();
+        open(.{
+            .layout = .{
+                .sizing = fixed(FILTER_ROW_W + FILTER_BLEED * 2, 72),
+                .padding = .{ .left = FILTER_BLEED, .right = FILTER_BLEED },
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .clip = .{ .horizontal = true, .childOffset = .{ .x = -offset, .y = 0 } },
+        });
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(72) },
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        var x: f32 = -offset;
+        var skipped: f32 = 0;
+        for (words, 0..) |word, i| {
+            defer x += word.w + gap;
+            // Whatever is off to the left is one spacer, and nothing off to the right is laid out.
+            if (x + word.w <= -FILTER_BLEED) {
+                skipped = x + word.w + gap + offset;
+                continue;
+            }
+            if (x >= FILTER_ROW_W + FILTER_BLEED) break;
+            if (skipped > 0) space(skipped, 1);
+            skipped = 0;
+            const focused = in_row and i == cursor;
+            const in_effect = row != .clear and i == selected;
+            const whole = x >= 0 and x + word.w <= FILTER_ROW_W;
+            const ink = if (focused or in_effect) theme.COLOR_INK else theme.COLOR_STONE;
+            open(.{
+                .id = if (self.observing()) self.semanticId(.{
+                    .id = self.fmt("library.filter.{s}.{d}", .{ @tagName(row), i }),
+                    .role = if (row == .clear) .button else .list_item,
+                    .label = word.label,
+                    .value = if (in_effect) "Selected" else "",
+                    .focused = focused,
+                    .actions = activate,
+                }) else .{},
+                .layout = .{
+                    .sizing = fixed(word.w, 52),
+                    .padding = .{ .top = 9 },
+                    .childGap = 3,
+                    .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
+                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                },
+                .cornerRadius = clay_wrap.cornerRadius(12),
+                .custom = .{ .customData = if (focused) self.focusedButtonPill(12, 10, 1.0) else null },
+            });
+            text(word.label, if (focused or in_effect) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, if (whole) ink else theme.withAlpha(ink, 110), 30);
+            if (in_effect) rect(word.w - pad * 2, 3, if (whole) theme.COLOR_LAMP else theme.withAlpha(theme.COLOR_LAMP, 110), 1.5);
+            close();
+            if (i + 1 < count) space(gap, 1);
+        }
+        close();
+        close();
         close();
     }
 

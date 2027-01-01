@@ -11,6 +11,7 @@ const types = @import("types.zig");
 const state_mod = @import("state.zig");
 const AppState = state_mod.AppState;
 const keypad = @import("household.zig");
+const library_filter = @import("library_filter.zig");
 
 pub const PointerKind = enum(u32) {
     hover = 0,
@@ -54,6 +55,7 @@ fn zoneAllowedInActiveLayer(s: *const AppState, zone: types.FocusZone) bool {
     }
 
     if (s.drawer.open) return zone == .drawer;
+    if (s.libraryFiltersOpen()) return zone == .library_filter;
 
     return switch (s.screen_mode) {
         .detail => zone == .detail_actions or zone == .detail_connections,
@@ -98,6 +100,10 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
                 s.toggleLibrarySort();
                 return true;
             }
+            if (s.library_filter_focused) {
+                s.openLibraryFilters();
+                return true;
+            }
             if (index != s.activeTopTabIndex()) {
                 s.setTopTabIndex(index);
                 return true;
@@ -131,6 +137,11 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             s.household.focus(index);
             return true;
         },
+        .library_filter => {
+            const row = index / library_filter.ROW_STRIDE;
+            if (row >= library_filter.ROWS.len) return false;
+            return s.library_filter.focus(library_filter.ROWS[row], index % library_filter.ROW_STRIDE);
+        },
         .drawer => {
             if (index >= s.drawerCount()) return false;
             s.focus_zone = .drawer;
@@ -138,14 +149,12 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .top_tabs => {
-            if (s.hasLibrarySortControl() and index == s.topTabCount()) {
-                s.focus_zone = .top_tabs;
-                s.library_sort_focused = true;
-                return true;
-            }
-            if (index >= s.topTabCount()) return false;
+            // Sort and Filter follow the last tab.
+            const controls: usize = if (s.hasLibrarySortControl()) 2 else 0;
+            if (index >= s.topTabCount() + controls) return false;
             s.focus_zone = .top_tabs;
-            s.library_sort_focused = false;
+            s.library_sort_focused = index == s.topTabCount();
+            s.library_filter_focused = index == s.topTabCount() + 1;
             return true;
         },
         .category_strip => {

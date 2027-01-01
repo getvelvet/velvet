@@ -247,6 +247,9 @@ test("buildStreamResolvePayload populates required ids, kind, title, and year fo
 // ---------------- ABI v2: split hero / grid regions (the D-pad scroll contract) ----------------
 const bit = (region) => 1 << region;
 
+// What the shell hands back with the answer to `load`, a page and a failure alike.
+const feedArg = load => load.gen * 2 + (load.append ? 1 : 0);
+
 function trendingFeed(key, count, hasMore) {
   const items = [];
   for (let i = 0; i < count; i++) {
@@ -285,7 +288,7 @@ async function wallHost(wasmName, count, hasMore) {
   // non-zero page as an append (the core drops an append that has nothing to extend).
   assert.equal(load.page, 1);
   assert.equal(load.append, false);
-  assert.equal(host.feed(ABI.FeedKind.feed, trendingFeed(load.feed, count, hasMore), load.append ? 1 : 0), 0);
+  assert.equal(host.feed(ABI.FeedKind.feed, trendingFeed(load.feed, count, hasMore), feedArg(load)), 0);
   host.tick(0.016);
   host.dpad(ABI.DpadAction.down, false);
   host.tick(0.016);
@@ -301,7 +304,7 @@ function snapshotBytes(host, mask) {
 }
 
 test("ABI v3 appends household focus and preserves all twelve snapshot regions", () => {
-  assert.equal(ABI.ABI_VERSION, 3);
+  assert.equal(ABI.ABI_VERSION, 4);
   assert.equal(ABI.FocusZone.household, ABI.FocusZone.post_episode_actions + 1);
   assert.equal(ABI.REGION_COUNT, 12);
   assert.deepEqual(
@@ -353,10 +356,11 @@ for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
     host.tick(0.016);
     const more = host.drainCommands().find((c) => c.cmd === "load_feed");
     assert.ok(more && more.append === true && more.page === 2, "paging must request an explicit append");
+    assert.equal(more.gen, 1, "the next page belongs to the first page it follows");
     host.dirtyRegionMask();
     assert.equal(host.readSnapshot(bit(ABI.Region.browse)).browse.loading, true);
 
-    host.feedFailed(ABI.FeedKind.feed);
+    host.feedFailed(ABI.FeedKind.feed, feedArg(more));
     host.tick(0.016);
     const mask = host.dirtyRegionMask();
     assert.ok((mask & bit(ABI.Region.browse)) !== 0, "the loading flip must dirty browse");
@@ -961,7 +965,7 @@ test("Wasm32 core hydrates the stored Library sort from settings and asks the sh
   const load = host.drainCommands().filter((c) => c.cmd === "load_feed").at(-1);
   assert.equal(load && load.feed, "library:all:az", "the first Library feed uses the stored sort");
   host.feed(ABI.FeedKind.feed, JSON.stringify({ feed: load.feed, title: "My Library", section: "library", page: 1,
-    has_more: false, items: [{ id: "movie:1", kind: "movie", title: "Alpha" }] }), 0);
+    has_more: false, items: [{ id: "movie:1", kind: "movie", title: "Alpha" }] }), feedArg(load));
   host.tick(0.016);
   assert.equal(host.readSnapshot(1 << ABI.Region.browse).browse.library_sort, "az");
 
@@ -1007,4 +1011,94 @@ test("service status renders a bounded System inspector and clears account warni
   host.tick(0.016);
   assert.equal(settings().rows[idx].warning, undefined);
   assert.doesNotMatch(JSON.stringify(settings().inspector), /Premiumize/);
+});
+
+test("Wasm32 core filters the Library: facets in, filtered pages out, and one snapshot for the pill and the menu (#189)", async () => {
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(readWasm("velvet_core.wasm"), 0);
+  assert.equal(ABI.FeedKind.library_facets, 22);
+  assert.equal(ABI.FocusZone.library_filter, 28);
+  let load;
+  const drain = () => { const cmds = host.drainCommands(); load = cmds.filter(c => c.cmd === "load_feed").at(-1) || load; return cmds; };
+  const feed = (kind, body, arg = kind === "feed" ? feedArg(load) : 0) => {
+    assert.equal(host.feed(ABI.FeedKind[kind], JSON.stringify(body), arg), 0);
+    host.tick(0.016);
+  };
+  const snap = () => host.readSnapshot((1 << ABI.Region.browse) | (1 << ABI.Region.overlays));
+  const click = (zone, i) => { host.pointer(ABI.PointerKind.click, ABI.FocusZone[zone], i); host.tick(0.016); return drain(); };
+  feed("home", { rails: [] });
+  feed("discovery", { categories: [], library: { enabled: true, library_only: true, sections: ["movies", "tv"] } });
+  const landed = drain();
+  assert.deepEqual(landed.find(c => c.cmd === "fetch_library_facets"), { cmd: "fetch_library_facets", section: "all" });
+  assert.deepEqual(landed.filter(c => c.cmd === "load_feed").at(-1), { cmd: "load_feed", feed: "library:all", page: 1, append: false, gen: load.gen });
+  const unfiltered = load;
+  feed("library_facets", { section: "all", genres: ["Noir"], tags: [], sources: [{ id: "local:a", label: "A" }] });
+  feed("feed", { feed: "library:all", title: "L", section: "library", page: 1, has_more: false, items: [{ id: "movie:1", kind: "movie", title: "Alpha" }] });
+  const tabs = snap().browse.tabs.length;
+  assert.deepEqual(snap().browse.library_filter, { label: "Filter", active: false, focused: false });
+  assert.equal(snap().overlays.library_filter, null);
+
+  click("top_tabs", tabs + 1);
+  let menu = snap().overlays.library_filter;
+  assert.deepEqual(menu.rows.map(r => [r.id, r.base, r.options]),
+    [["status", 0, ["All", "Unwatched", "In Progress"]], ["genre", 1024, ["All", "Noir"]]]);
+  assert.ok(host.u32("overlay_mask") & ABI.OVERLAY.LIBRARY_FILTER);
+  assert.deepEqual(click("library_filter", 1025).filter(c => c.cmd === "load_feed"),
+    [{ cmd: "load_feed", feed: "library:all", page: 1, append: false, gen: unfiltered.gen + 1, genre: "Noir" }]);
+  // What was asked for before the pick answers under the same key, and too late.
+  feed("feed", { feed: "library:all", title: "L", section: "library", page: 1, has_more: false, items: [{ id: "movie:1", kind: "movie", title: "Alpha" }] }, feedArg(unfiltered));
+  host.feedFailed(ABI.FeedKind.feed, feedArg(unfiltered));
+  assert.equal(snap().browse.failed, false);
+  assert.equal(host.u32("grid_count"), 0);
+  menu = snap().overlays.library_filter;
+  assert.deepEqual(menu.rows.map(r => [r.id, r.selected, r.cursor, r.focused]),
+    [["status", 0, 0, false], ["genre", 1, 1, true], ["clear", 0, 0, false]]);
+  assert.equal(snap().browse.loading, true);
+
+  feed("feed", { feed: "library:all", title: "L", section: "library", page: 1, has_more: false, items: [] });
+  host.dpad(ABI.DpadAction.back, false);
+  host.tick(0.016);
+  let browse = snap().browse;
+  assert.deepEqual(browse.library_filter, { label: "Noir", active: true, focused: true });
+  assert.deepEqual(browse.library_no_match, { title: "No titles match these filters", body: "Press OK to adjust filters." });
+  // The empty wall is a click on its tab.
+  assert.deepEqual(click("top_tabs", browse.tab).filter(c => c.cmd === "load_feed"),
+    [{ cmd: "load_feed", feed: "library:all", page: 1, append: false, gen: load.gen }]);
+  browse = snap().browse;
+  assert.equal(browse.library_filter.active, false);
+  assert.equal(browse.library_no_match, null);
+
+  // A failed facets request ends the wait.
+  host.feedFailed(ABI.FeedKind.library_facets);
+  host.feedFailed(ABI.FeedKind.feed, feedArg(load));
+  host.tick(0.016);
+  assert.equal(snap().browse.failed, true);
+});
+
+test("a facets body the core refuses still ends the wait and redraws at once", async () => {
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(readWasm("velvet_core.wasm"), 0);
+  const give = (kind, body, arg) => host.feed(ABI.FeedKind[kind], body, arg || 0);
+  give("home", JSON.stringify({ rails: [] }));
+  give("discovery", JSON.stringify({ categories: [], library: { enabled: true, library_only: true, sections: ["movies", "tv"] } }));
+  host.tick(0.016);
+  give("library_facets", JSON.stringify({ section: "all", genres: ["Noir"] }));
+  host.pointer(ABI.PointerKind.click, ABI.FocusZone.top_tabs, host.readSnapshot(1 << ABI.Region.browse).browse.tabs.length + 1);
+  host.pointer(ABI.PointerKind.click, ABI.FocusZone.library_filter, 1025);
+  host.pointer(ABI.PointerKind.click, ABI.FocusZone.top_tabs, 0);
+  host.dpad(ABI.DpadAction.back, false);
+  host.pointer(ABI.PointerKind.click, ABI.FocusZone.top_tabs, host.readSnapshot(1 << ABI.Region.browse).browse.tab + 1);
+  host.tick(0.016);
+  // The next tab answers with nothing under the pick, which may still go with that tab's facets.
+  const load = host.drainCommands().filter(c => c.cmd === "load_feed").at(-1);
+  assert.equal(load.genre, "Noir");
+  give("feed", JSON.stringify({ feed: load.feed, title: "L", section: "library", page: 1, has_more: false, items: [] }), feedArg(load));
+  host.tick(0.016);
+  assert.equal(host.readSnapshot(1 << ABI.Region.browse).browse.loading, true);
+  host.dirtyRegionMask();
+  assert.notEqual(give("library_facets", "{}"), 0);
+  // No input and no timer in between.
+  host.tick(0.001);
+  assert.ok(host.dirtyRegionMask() & (1 << ABI.Region.browse));
+  assert.equal(host.readSnapshot(1 << ABI.Region.browse).browse.loading, false);
 });

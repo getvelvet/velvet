@@ -840,8 +840,8 @@ test("Play on graduated Saved arrival resolves the followed episode and resumes 
     host.dpad(ABI.DpadAction[key], false);
     host.tick(1 / 60);
   }
-  host.drainCommands();
-  assert.equal(host.feed(ABI.FeedKind.feed, brain._indexMediaFromRaw(JSON.stringify(savedFeed)), 0), 0);
+  const load = host.drainCommands().filter(c => c.cmd === "load_feed").at(-1);
+  assert.equal(host.feed(ABI.FeedKind.feed, brain._indexMediaFromRaw(JSON.stringify(savedFeed)), load.gen * 2), 0);
   host.tick(1 / 60);
   host.drainCommands();
   for (const key of ["down", "play_pause", "select"]) {
@@ -894,14 +894,15 @@ async function seriesInput() {
   const host = state.core = await loadCore();
   const { journeys, feeds, fixtures } = JSON.parse(read("../../engine/src/dpad_journeys.json"));
   const journey = journeys.find(j => j.name === "series-playback-rail");
+  let gen = 0;
   for (const step of journey.steps) {
     if (step.key) host.dpad(ABI.DpadAction[step.key], false);
     else {
       const feed = feeds[fixtures[journey.fixture][step.feed || "initial"]];
-      assert.equal(host.feed(ABI.FeedKind[feed.kind], JSON.stringify(feed.payload), 0), 0);
+      assert.equal(host.feed(ABI.FeedKind[feed.kind], JSON.stringify(feed.payload), feed.kind === "feed" ? gen * 2 : 0), 0);
     }
     host.tick(1 / 60);
-    host.drainCommands();
+    gen = host.drainCommands().filter(c => c.cmd === "load_feed").at(-1)?.gen ?? gen;
     if (step.feed === "series") break;
   }
   bindInput();

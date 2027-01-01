@@ -8,7 +8,8 @@ const AppState = state_mod.AppState;
 /// Bumped whenever the FrameBlock layout, the region list, or a region's JSON shape changes.
 /// v2: `hero` and `grid` split out of `browse`; `prev_backdrop` dropped from `chrome`.
 /// v3: personal viewer switcher, Radar actions, conditional Newly Ready tab.
-pub const ABI_VERSION: u32 = 3;
+/// v4: the `feed` argument and `velvet_feed_failed` carry the `gen` of the answered `load_feed`.
+pub const ABI_VERSION: u32 = 4;
 pub const REGION_COUNT: usize = 12;
 
 pub const Region = enum(u5) {
@@ -45,6 +46,7 @@ pub const OVERLAY_POST_EPISODE: u32 = 1 << 9;
 pub const OVERLAY_HOUSE_LIGHTS: u32 = 1 << 10;
 pub const OVERLAY_TRANSPARENT: u32 = 1 << 11;
 pub const OVERLAY_HOUSEHOLD: u32 = 1 << 12;
+pub const OVERLAY_LIBRARY_FILTER: u32 = 1 << 13;
 
 pub const FrameBlock = extern struct {
     abi_version: u32 = ABI_VERSION,
@@ -134,6 +136,7 @@ pub const FrameBlock = extern struct {
         if (s.house_veil.on or s.house_veil.level > 0.001) mask |= OVERLAY_HOUSE_LIGHTS;
         if (s.transparentPlayback()) mask |= OVERLAY_TRANSPARENT;
         if (s.household.open()) mask |= OVERLAY_HOUSEHOLD;
+        if (s.libraryFiltersOpen()) mask |= OVERLAY_LIBRARY_FILTER;
         self.overlay_mask = mask;
 
         self.clock_hour = s.clock.hour;

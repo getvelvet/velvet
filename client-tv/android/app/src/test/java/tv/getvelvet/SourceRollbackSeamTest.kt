@@ -52,7 +52,7 @@ class SourceRollbackSeamTest {
         override fun setStreamsJson(json: String) {
             streams += JSONObject(json)
         }
-        override fun setFeedJson(json: String, append: Boolean) = Unit
+        override fun setFeedJson(json: String, append: Boolean, gen: Int) = Unit
         override fun setDiscoveryJson(json: String) = Unit
         override fun setSeriesJson(json: String) = Unit
         override fun setPairingJson(json: String) = Unit

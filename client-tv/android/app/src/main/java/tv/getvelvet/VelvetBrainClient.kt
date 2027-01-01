@@ -1181,14 +1181,20 @@ class VelvetBrainClient(
     }
 
     /** `FeedPageResponse`. The brain fans out to plugins, so these get the patient client. */
-    fun fetchFeed(feed: String, page: Int, onResult: (Result<ParsedPayload>) -> Unit): Call? {
+    fun fetchFeed(
+        feed: String,
+        page: Int,
+        filter: LibraryFilter = LibraryFilter.NONE,
+        onResult: (Result<ParsedPayload>) -> Unit,
+    ): Call? {
         // A dot segment would climb out of /feed/.
         if (feed == "." || feed == "..") {
             onResult(Result.failure(IOException("Bad feed id")))
             return null
         }
         // Path-segment encoding leaves the ":" in "genre:movie:53" alone.
-        val url = apiUrl("feed", feed)?.newBuilder()?.addQueryParameter("page", page.toString())?.build()
+        val url = apiUrl("feed", feed)?.newBuilder()?.addQueryParameter("page", page.toString())
+            ?.let(filter::addTo)?.build()
         if (url == null) {
             onResult(Result.failure(IOException("Bad brain URL")))
             return null
@@ -1209,6 +1215,21 @@ class VelvetBrainClient(
                     },
                 )
             },
+            done = onResult,
+        )
+    }
+
+    /** `LibraryFacetsResponse` for one Library tab, raw for the engine. Never cached: it is this viewer's alone. */
+    fun fetchLibraryFacets(section: String, onResult: (Result<String>) -> Unit): Call? {
+        val url = apiUrl("library", "facets")?.newBuilder()?.addQueryParameter("section", section)?.build()
+        if (url == null) {
+            onResult(Result.failure(IOException("Bad brain URL")))
+            return null
+        }
+        return execute(
+            api,
+            Request.Builder().url(url).header("Cache-Control", "no-store").build(),
+            parse = { it },
             done = onResult,
         )
     }

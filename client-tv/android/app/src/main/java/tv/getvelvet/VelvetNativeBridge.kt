@@ -279,8 +279,11 @@ object VelvetNativeBridge {
 
     external fun nativeSetStreamsJson(json: String)
 
-    /** A `FeedPageResponse`. `append` adds a later page; otherwise the feed rail is replaced. */
-    external fun nativeSetFeedJson(json: String, append: Boolean)
+    /**
+     * A `FeedPageResponse`. `append` adds a later page; otherwise the feed rail is replaced. [gen]
+     * is the one the answered `load_feed` carried: the engine drops the answer once it has moved on.
+     */
+    external fun nativeSetFeedJson(json: String, append: Boolean, gen: Int)
 
     /** A `DiscoveryCatalog`. */
     external fun nativeSetDiscoveryJson(json: String)
@@ -320,6 +323,9 @@ object VelvetNativeBridge {
     /** `GET /api/v1/system/update` body verbatim (`""` clears); see [BrainUpdateCheck]. */
     external fun nativeSetBrainUpdateJson(json: String)
     external fun nativeSetServiceStatusJson(json: String)
+
+    /** `GET /api/v1/library/facets` body verbatim; [EnginePayloads.REQUEST_FAILED] ends the wait for it. */
+    external fun nativeSetLibraryFacetsJson(json: String)
 
     /** Live playback audio & subtitle tracks + OSD pill labels for the Projectionist Rail. */
     external fun nativeSetPlaybackTracksJson(json: String)

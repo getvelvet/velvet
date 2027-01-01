@@ -70,6 +70,7 @@ pub fn main(init: std.process.Init) !void {
     try w.print("    POST_EPISODE: {d},\n", .{fb.OVERLAY_POST_EPISODE});
     try w.print("    HOUSE_LIGHTS: {d},\n", .{fb.OVERLAY_HOUSE_LIGHTS});
     try w.print("    TRANSPARENT: {d},\n", .{fb.OVERLAY_TRANSPARENT});
+    try w.print("    LIBRARY_FILTER: {d},\n", .{fb.OVERLAY_LIBRARY_FILTER});
     try w.writeAll("  }),\n");
 
     try w.writeAll("  LAYOUT: Object.freeze({\n");

@@ -164,7 +164,7 @@ class PerformanceOptimizationTest {
         view.setHomeJson("""{"rails":[]}""")
         assertEquals(2, requests)
 
-        view.setFeedJson("""{"items":[]}""", append = false)
+        view.setFeedJson("""{"items":[]}""", append = false, gen = 1)
         assertEquals(3, requests)
 
         view.setSeriesJson("""{"episodes":[]}""")

@@ -268,6 +268,8 @@
     this._progressRevision = 0;
     this._wsOpenRevision = 0;
     this._pendingProgress = Object.create(null);
+    this._progressWrites = [];
+    this._historyRemovals = Object.create(null);
     this._liveProgress = Object.create(null);
     this._nativeParts = Object.create(null);
     this.ws = null;
@@ -637,6 +639,8 @@
     };
     this._mediaIndex = Object.create(null);
     this._pendingProgress = Object.create(null);
+    this._progressWrites = [];
+    this._historyRemovals = Object.create(null);
     this._liveProgress = Object.create(null);
     this._nativeParts = Object.create(null);
     this._progressRevision = 0;
@@ -949,15 +953,30 @@
     return edits[key];
   };
 
+  // Where the last known report leaves its episode or film, as Library's watch filters see it.
+  // A resume point starts where the Brain's does (`has_resume_point`), not at the first second.
+  // Null is unknown, as after a removal: unlike "", the Brain may have it anywhere.
+  BrainClient.prototype.watchStateOf = function (progress) {
+    if (!progress || !progress.media_id) return null;
+    var receipt = progressReceipt(this._liveProgress[this._progressTitle(progress.media_id)], progress.season, progress.episode);
+    if (!receipt) return null;
+    var row = receipt.row;
+    if (row.watched) return "watched";
+    return row.percent > 1 || (row.duration_secs == null && !row.percent && row.position_secs > 0) ? "started" : "";
+  };
+
+  // Returns whether another screen removed it: this TV's own removals are answered over HTTP.
   BrainClient.prototype.historyRemoved = function (mediaId) {
-    var edit = progressEdit(this._liveProgress[this._progressTitle(mediaId)]);
+    var title = this._progressTitle(mediaId);
+    var edit = progressEdit(this._liveProgress[title]);
     // A removal acknowledged over HTTP can still be queued on the same
     // socket when Undo starts. Its echo is the same edit, exactly once.
     if (edit && edit.echoGeneration === this._wsGen && edit.awaitingProgress) {
       delete edit.echoGeneration;
-      return;
+      return false;
     }
     this.clearProgress(mediaId);
+    return !this._historyRemovals[title];
   };
 
   BrainClient.prototype._indexMediaFromRaw = function (rawJson, read) {
@@ -1358,7 +1377,9 @@
   // Only Brain endpoints that read or mutate a viewer's data (including discovery,
   // whose `library` summary is profile-scoped). Artwork, subtitles, pairing, device
   // registration and external URLs stay untagged.
-  var PERSONAL_API = /^\/api\/v1\/(?:system\/status|home|discovery|anime\/discovery|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
+  var PERSONAL_API = /^\/api\/v1\/(?:system\/status|library\/facets|home|discovery|anime\/discovery|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
+
+  var LIBRARY_FILTERS = ["watch", "genre", "tag", "source"];
 
   // The connection failed, before the reply or part way through its body.
   function networkFailed(err) {
@@ -1431,7 +1452,7 @@
     if (ctrl) fetchOpts.signal = ctrl.signal;
     var savedRevision = this.savedRevision;
     var isPolicyRead = sameOrigin && fetchOpts.method === "GET" &&
-      /^\/api\/v1\/(home|feed|media|search|recall|series|works|connections)(\/|$)/.test(resolved.pathname);
+      /^\/api\/v1\/(home|feed|library|media|search|recall|series|works|connections)(\/|$)/.test(resolved.pathname);
     var pending = fetch(resolved.href, fetchOpts).then(function (r) {
       if (r.status === 401 && sameOrigin && viewer === self.viewer) {
         self.requireAuth = true;
@@ -1561,10 +1582,18 @@
     }));
   };
 
-  BrainClient.prototype.getFeedRaw = function (feedKey, page) {
+  // `filters` narrows a `library:*` feed: any of watch, genre, tag and source, each only when set.
+  BrainClient.prototype.getFeedRaw = function (feedKey, page, filters) {
     var self = this;
     var index = this._progressRead();
     var q = page > 0 ? ("?page=" + encodeURIComponent(String(page))) : "";
+    if (/^library:/.test(feedKey) && filters) {
+      var params = new URLSearchParams(q);
+      LIBRARY_FILTERS.forEach(function (key) {
+        if (typeof filters[key] === "string" && filters[key]) params.set(key, filters[key]);
+      });
+      q = params.toString() && "?" + params.toString();
+    }
     var cacheKey = "feed:" + feedKey + ":" + String(page || 0);
     var cacheable = !/^(?:(?:history|saved|radar|newly_ready)(?:_|$)|library:)/.test(feedKey);
     if (cacheable) {
@@ -1572,7 +1601,7 @@
       if (hit) {
         var revision = this.savedRevision;
         return Promise.resolve(hit).then(this.forViewer(function (txt) {
-          return revision === self.savedRevision ? txt : self.getFeedRaw(feedKey, page);
+          return revision === self.savedRevision ? txt : self.getFeedRaw(feedKey, page, filters);
         }));
       }
     }
@@ -1581,6 +1610,17 @@
       if (cacheable) self._cacheSet(cacheKey, txt);
       return txt;
     }));
+  };
+
+  // What one Library tab can be filtered by. Only for the viewer asking: see PERSONAL_API.
+  BrainClient.prototype.getLibraryFacetsRaw = function (section) {
+    return this.requestRaw("/api/v1/library/facets?section=" + encodeURIComponent(section),
+      { cache: "no-store", timeoutMs: 10000 });
+  };
+
+  // Settles once every progress report this viewer has on its way is answered or has failed.
+  BrainClient.prototype.progressSettled = function () {
+    return Promise.all(this._progressWrites);
   };
 
   BrainClient.prototype.getDiscoveryRaw = function () {
@@ -1813,7 +1853,13 @@
     var self = this;
     var revision = this._progressRevision;
     var generation = this._wsGen;
-    return this.postJson("/api/v1/history/remove", { media_id: mediaId }).then(this.forViewer(function (result) {
+    var removals = this._historyRemovals;
+    var title = this._progressTitle(mediaId);
+    removals[title] = (removals[title] || 0) + 1;
+    var settled = function () { removals[title] -= 1; };
+    var request = this.postJson("/api/v1/history/remove", { media_id: mediaId });
+    request.then(settled, settled);
+    return request.then(this.forViewer(function (result) {
       var edit = progressEdit(self._liveProgress[self._progressTitle(mediaId)]);
       if (!edit || edit.revision <= revision) {
         var cleared = self.clearProgress(mediaId);
@@ -1971,7 +2017,7 @@
     var previous = progressReceipt(self._liveProgress[key], body.season, body.episode);
     var revision = self._progressRevision;
     if (viewer === self.viewer && viewer.id !== "guest") self._pendingProgress[key] = body;
-    return this.requestJson("/api/v1/progress", {
+    var write = this.requestJson("/api/v1/progress", {
       viewer: viewer,
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1994,6 +2040,14 @@
       }
       return ack;
     });
+    // A film the previous viewer left still reports as them. Nobody here waits for that.
+    if (viewer === this.viewer) {
+      var writes = this._progressWrites;
+      var settled = function () { writes.splice(writes.indexOf(write), 1); };
+      writes.push(write);
+      write.then(settled, settled);
+    }
+    return write;
   };
 
   // `playbackId` now plays this unit. What an older play of it has queued, or fails to send from

@@ -115,9 +115,13 @@ interface EngineLink {
 
     fun setStreamsJson(json: String)
 
-    fun setFeedJson(json: String, append: Boolean)
+    /** Answers the `load_feed` that carried [gen]. */
+    fun setFeedJson(json: String, append: Boolean, gen: Int)
 
     fun setDiscoveryJson(json: String)
+
+    /** What the open Library tab can be filtered by. */
+    fun setLibraryFacetsJson(json: String) = Unit
 
     fun setSeriesJson(json: String)
 
@@ -506,8 +510,8 @@ class VelvetEngineView(
     }
 
     /** Queued, not sticky: every page matters and must arrive in order. */
-    override fun setFeedJson(json: String, append: Boolean) {
-        ops.add { VelvetNativeBridge.nativeSetFeedJson(json, append) }
+    override fun setFeedJson(json: String, append: Boolean, gen: Int) {
+        ops.add { VelvetNativeBridge.nativeSetFeedJson(json, append, gen) }
         scheduleRender()
     }
 
@@ -515,6 +519,11 @@ class VelvetEngineView(
     override fun setDiscoveryJson(json: String) {
         discovery = requestedViewer to json
         discoveryDirty = true
+        scheduleRender()
+    }
+
+    override fun setLibraryFacetsJson(json: String) {
+        ops.add { VelvetNativeBridge.nativeSetLibraryFacetsJson(json) }
         scheduleRender()
     }
 

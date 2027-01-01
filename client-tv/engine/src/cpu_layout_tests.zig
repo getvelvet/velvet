@@ -568,7 +568,6 @@ test "PIN keypad lays out 13 keys inside the modal, reports counts, and never la
     try expect(app.household.pin_len == 0 and std.mem.allEqual(u8, &app.household.pin, 0));
 }
 
-
 test "Library drawer entry, tabs, and right-aligned sort pill render unoccluded without overlap" {
     const alloc = std.testing.allocator;
     var app = core.AppState.init(alloc);
@@ -627,4 +626,56 @@ test "Library drawer entry, tabs, and right-aligned sort pill render unoccluded 
     const flipped = try node(cpu, "library.sort");
     try expectEqualStrings("Sort: A–Z", flipped.label);
     try expectEqualStrings("az", flipped.value);
+}
+
+test "Filter pill and menu lay out beside Sort, trap focus, and keep the focused word whole in a long row" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    app.setReducedMotion(true);
+    try app.setDiscoveryJson(
+        \\{"categories":[],"library":{"enabled":true,"library_only":false,"sections":["movies","tv","anime"]}}
+    );
+    app.openDrawer();
+    app.drawer_idx = std.mem.findScalar(core.types.Section, app.drawerSections(), .library).?;
+    app.onDpad(.select);
+
+    var facets: std.Io.Writer.Allocating = .init(alloc);
+    defer facets.deinit();
+    try facets.writer.writeAll("{\"section\":\"all\",\"tags\":[");
+    for (0..300) |i| try facets.writer.print("{s}\"A rather long tag {d}\"", .{ if (i > 0) "," else "", i });
+    try facets.writer.writeAll("]}");
+    try app.setLibraryFacetsJson(facets.written());
+    try settle(cpu);
+    const sort = try node(cpu, "library.sort");
+    const pill = try node(cpu, "library.filter");
+    try expectEqualStrings("Filter", pill.label);
+    try expect(pill.visible and !pill.clipped and pill.bounds.x >= sort.bounds.x + sort.bounds.w + 10);
+    try expect(pill.bounds.x + pill.bounds.w <= 1920 - 80);
+
+    app.focusLibraryFilterPill();
+    app.onDpad(.select);
+    try settle(cpu);
+    try expectModal(cpu, "library.filters", "library.filter", "library.filter.status.0");
+    try expect((try node(cpu, "library.filter.tag.1")).visible);
+    try expect(cpu.driver.find("library.filter.genre.0") == null);
+
+    // Only what fits is laid out, and the last of 256 tags ends up whole on screen.
+    app.onDpad(.down);
+    for (0..400) |_| app.onDpad(.right);
+    try settle(cpu);
+    const last = try node(cpu, "library.filter.tag.256");
+    try expect(last.focused and last.visible and !last.clipped);
+    try expect(cpu.driver.find("library.filter.tag.1") == null);
+
+    app.onDpad(.select);
+    try settle(cpu);
+    try expectEqualStrings("Selected", (try node(cpu, "library.filter.tag.256")).value);
+    try expect((try node(cpu, "library.filter.clear.0")).visible);
+    app.onDpad(.back);
+    try settle(cpu);
+    try expectEqualStrings("library.filter", cpu.driver.semantics().publicFocusId() orelse return error.MissingFocus);
+    try expectEqualStrings("A rather long tag 255", (try node(cpu, "library.filter")).label);
 }

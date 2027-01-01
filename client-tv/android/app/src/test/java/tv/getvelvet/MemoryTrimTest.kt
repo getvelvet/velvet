@@ -79,7 +79,7 @@ class MemoryTrimTest {
         override fun sendDpad(action: DpadAction) = Unit
         override fun setHomeJson(json: String) = Unit
         override fun setStreamsJson(json: String) = Unit
-        override fun setFeedJson(json: String, append: Boolean) = Unit
+        override fun setFeedJson(json: String, append: Boolean, gen: Int) = Unit
         override fun setDiscoveryJson(json: String) = Unit
         override fun setSeriesJson(json: String) = Unit
         override fun setPairingJson(json: String) = Unit

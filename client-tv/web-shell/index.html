@@ -262,6 +262,15 @@
       <footer id="hints-bar" class="hints-bar"></footer>
     </div>
 
+    <!-- Quick Library filters: one line of words per list, filled by renderLibraryFilters. -->
+    <div id="modal-library-filter" class="modal-scrim" role="dialog" aria-modal="true" aria-labelledby="library-filter-title" hidden>
+      <div class="modal-panel filter-panel">
+        <h2 id="library-filter-title" class="modal-title">Filter Library</h2>
+        <div id="library-filter-rows" class="filter-rows"></div>
+        <div class="picker-hints filter-hints"><span>OK Select · Back Close</span><span id="library-filter-count"></span></div>
+      </div>
+    </div>
+
     <!-- Source Picker Modal -->
     <div id="modal-picker" class="modal-scrim" hidden>
       <div class="modal-panel picker-panel">

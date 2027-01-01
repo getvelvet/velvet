@@ -34,6 +34,11 @@ fn feed(core: *abi.WasmCore, kind: abi.FeedKind, bytes: []const u8, arg: u32) !v
     try t.expectEqual(@as(i32, 0), core.feed(kind, bytes.len, arg));
 }
 
+/// What a shell sends back with the page or failure of the newest `load_feed`.
+fn feedArg(core: *const abi.WasmCore, append: bool) u32 {
+    return @as(u32, core.state.feed_gen) << 1 | @intFromBool(append);
+}
+
 fn payload(ptr: [*]const u8) []const u8 {
     const len = std.mem.readInt(u32, ptr[0..4], .little);
     return ptr[4 .. 4 + len];
@@ -99,7 +104,7 @@ fn wallCore(count: usize, has_more: bool) !*abi.WasmCore {
     const key = feedKeyFromCommands(payload(core.drainCommands()), &key_buf) orelse return error.NoFeedRequested;
     const json = try trendingFeed(t.allocator, key, count, has_more, null);
     defer t.allocator.free(json);
-    try feed(core, .feed, json, 0);
+    try feed(core, .feed, json, feedArg(core, false));
     _ = core.tick(0.016);
     core.onDpad(DPAD_DOWN, false);
     _ = core.tick(0.016);
@@ -108,9 +113,9 @@ fn wallCore(count: usize, has_more: bool) !*abi.WasmCore {
     return core;
 }
 
-test "ABI v3 keeps the original regions and appends the household zone" {
-    try t.expectEqual(@as(u32, 3), abi.ABI_VERSION);
-    try t.expectEqual(@as(u32, 3), (fb.FrameBlock{}).abi_version);
+test "ABI v4 keeps the original regions and appends the household zone" {
+    try t.expectEqual(@as(u32, 4), abi.ABI_VERSION);
+    try t.expectEqual(@as(u32, 4), (fb.FrameBlock{}).abi_version);
     try t.expectEqual(@as(u32, 27), @backingInt(types.FocusZone.household));
     try t.expectEqual(@as(usize, 12), fb.REGION_COUNT);
     const names = [_][]const u8{ "chrome", "browse", "detail", "series", "picker", "overlays", "playback", "settings", "search", "wall", "hero", "grid" };
@@ -367,7 +372,7 @@ test "a feed loading flip dirties browse but never rebuilds the grid" {
     _ = revs.dirty(core);
     try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.browse))), "\"loading\":true") != null);
 
-    core.feedFailed(.feed);
+    core.feedFailed(.feed, feedArg(core, true));
     _ = core.tick(0.016);
     const mask = revs.dirty(core);
     try t.expect((mask & bit(.browse)) != 0);
@@ -388,14 +393,14 @@ test "the grid key follows card content, not buffer identity" {
     // Byte-identical page in fresh allocations: nothing for the shell to do.
     const same = try trendingFeed(t.allocator, key, 24, false, null);
     defer t.allocator.free(same);
-    try feed(core, .feed, same, 0);
+    try feed(core, .feed, same, feedArg(core, false));
     _ = core.tick(0.016);
     try t.expectEqual(@as(u32, 0), revs.dirty(core) & bit(.grid));
 
     // One retitled card must reach the shell.
     const edited = try trendingFeed(t.allocator, key, 24, false, 7);
     defer t.allocator.free(edited);
-    try feed(core, .feed, edited, 0);
+    try feed(core, .feed, edited, feedArg(core, false));
     _ = core.tick(0.016);
     try t.expect((revs.dirty(core) & bit(.grid)) != 0);
     try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.grid))), "\"title\":\"Recut 7\"") != null);
