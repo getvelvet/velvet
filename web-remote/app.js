@@ -1217,6 +1217,7 @@
     const headers = includeSetupToken ? setupHeaders(extra) : authHeaders({ Accept: acceptHeader, ...extra });
     const sentToken = headers.Authorization ? authToken : null;
     const sentParentalToken = headers["X-Velvet-Parental-Token"] || null;
+    const sentSetupToken = headers["X-Velvet-Setup-Token"] || null;
     const init = { method, signal: combined, headers };
     if (scoped || managing) init.cache = "no-store";
     if (body !== undefined) init.body = JSON.stringify(body);
@@ -1308,6 +1309,7 @@
       err.hint = typeof data?.hint === "string" && data.hint.trim() ? data.hint.trim() : null;
       err.detail = detail;
       err.body = data;
+      err.beforeSetupToken = Boolean(setupToken) && sentSetupToken !== setupToken;
       err.codedMessage = monthlyLimit ? detail : null;
       err.retryAfter = parseRetryAfterSecs(data, response.headers);
       err.attemptsLeft = Number.isInteger(data?.attempts_left) ? data.attempts_left : null;
@@ -9688,10 +9690,73 @@
     }
   }
 
+  /** Drop cached account identity from Setup, and from any card that shows it. */
+  function redactSetupAccounts() {
+    const shown = (setupStatus?.slots || []).filter((slot) => slot?.account);
+    if (!shown.length) return;
+    setupStatus = {
+      ...setupStatus,
+      slots: setupStatus.slots.map((slot) => (slot?.account ? { ...slot, account: null } : slot)),
+    };
+    for (const { slot } of shown) {
+      const ui = getSlotUi(slot);
+      // A card being edited shows no account. Leave its half-typed key alone.
+      if (ui.editing || ui.oauth) continue;
+      ui.feedback = null;
+      if (slotCardNodes.has(slot)) rerenderSingleSlot(slot);
+    }
+  }
+
+  /** Replies to setup requests already in flight belong to the session that sent them. */
+  function invalidateSetupRequests() {
+    setupStatusReqId += 1;
+    addonsReqId += 1;
+    for (const key of SOURCE_KEYS) sources[key].reqId += 1;
+    diagnosticsReqId += 1;
+    if (diagnosticsProbing) setDiagnosticsProbing(false);
+    $("setup-loading").hidden = true;
+    $("diag-loading").hidden = true;
+  }
+
+  /** Forget everything a setup session loaded. Slot actions still running hold a retired ui state. */
+  function clearSetupSession() {
+    invalidateSetupRequests();
+    cancelAllOAuth();
+    slotUiState.clear();
+    redactSetupAccounts();
+    addonsData = null;
+    addonsLocked = null;
+    addonsError = null;
+    resetAddonForm();
+    for (const key of SOURCE_KEYS) {
+      const src = sources[key];
+      src.data = null;
+      src.locked = null;
+      src.error = null;
+    }
+    resetSourceForms();
+    clearDiagnostics();
+  }
+
+  function reloadSetupSheet() {
+    if (setupSheet?.open) {
+      renderInlineAlert($("setup-error"), null);
+      renderInlineAlert($("diag-error"), null);
+      renderSetupTab();
+    }
+    updateTokenGate();
+    const diagnostics = setupSheet?.open && activeSetupTab === "diagnostics";
+    if (diagnostics) loadDiagnostics({ probe: false });
+    loadSetupStatus({ silent: diagnostics || !setupSheet?.open });
+  }
+
   function handleSetupAuthFailure(err) {
     if (!isSetupTokenError(err)) return false;
+    // Refused without the token this page holds now, so it says nothing about that token.
+    if (err.beforeSetupToken) return true;
     const hadToken = Boolean(setupToken);
     if (setupToken) setSetupToken(null);
+    redactSetupAccounts();
     if (setupStatus) {
       setupStatus.setup_token_required = true;
       setupStatus.setup_unlocked = false;
@@ -9813,6 +9878,11 @@
     }
   }
 
+  /** False once a lock has retired the session this slot action started in. */
+  function slotUiCurrent(slotName, ui) {
+    return slotUiState.get(slotName) === ui;
+  }
+
   function cancelOAuth(slotName, { rerender = true } = {}) {
     const ui = slotUiState.get(slotName);
     if (!ui?.oauth) return;
@@ -9872,7 +9942,7 @@
         body: extraBody,
         timeoutMs: 20000,
       });
-      if (!setupSheet.open) {
+      if (!setupSheet.open || !slotUiCurrent(slot.slot, ui)) {
         ui.busy = null;
         return;
       }
@@ -9989,6 +10059,7 @@
       schedulePoll();
     } catch (err) {
       ui.busy = null;
+      if (!slotUiCurrent(slot.slot, ui)) return;
       if (requestSetupUnlock(err)) {
         ui.feedback = {
           state: "warn",
@@ -10059,6 +10130,10 @@
       inputEl.value = "";
       const liveInput = $(`secret-${slot.slot}`);
       if (liveInput) liveInput.value = "";
+      if (!slotUiCurrent(slot.slot, ui)) {
+        loadSetupStatus({ silent: true });
+        return;
+      }
 
       slot.configured = res?.configured !== false;
       if (slot.slot === "trakt") {
@@ -10086,6 +10161,7 @@
         setBusyLabel(submitBtn, false, "Verifying…", "Save & Verify");
       }
       if (cancelBtn) cancelBtn.disabled = false;
+      if (!slotUiCurrent(slot.slot, ui)) return;
       if (requestSetupUnlock(err)) {
         // Keep the pasted key in the input so the user doesn't have to re-paste after unlocking.
         updateInlineFeedback({
@@ -10118,6 +10194,7 @@
         timeoutMs: 25000,
       });
       ui.busy = null;
+      if (!slotUiCurrent(slot.slot, ui)) return;
       if (res?.valid === true) {
         ui.verified = true;
         if (res.account && typeof res.account === "object") {
@@ -10142,6 +10219,7 @@
       rerenderSingleSlot(slot.slot);
     } catch (err) {
       ui.busy = null;
+      if (!slotUiCurrent(slot.slot, ui)) return;
       if (requestSetupUnlock(err)) {
         ui.feedback = { state: "warn", message: `Unlock Brain settings above to test ${slot.label}.` };
       } else {
@@ -10173,6 +10251,10 @@
         body,
         timeoutMs: 15000,
       });
+      if (!slotUiCurrent(slot.slot, ui)) {
+        loadSetupStatus({ silent: true });
+        return;
+      }
       slot.configured = sessionOnly ? (res?.configured !== false) : false;
       slot.signed_in = false;
       slot.account = null;
@@ -10192,6 +10274,7 @@
       loadSetupStatus({ silent: true });
     } catch (err) {
       ui.busy = null;
+      if (!slotUiCurrent(slot.slot, ui)) return;
       if (requestSetupUnlock(err)) {
         ui.feedback = { state: "warn", message: `Unlock Brain settings above to remove ${slot.label}.` };
       } else {
@@ -16725,6 +16808,13 @@
       setBusyLabel(submitBtn, true, "Unlocking…", "Unlock");
     }
     setSetupToken(val);
+    // A late 401 or PIN_REQUIRED from before this token must not undo it.
+    invalidateSetupRequests();
+    const reloadSections = () => {
+      if (!setupSheet.open || activeSetupTab === "diagnostics") return;
+      loadAddons();
+      loadSourceSections();
+    };
     try {
       const status = await apiJson("/api/v1/setup/status", { timeoutMs: 12000 });
       // Verify the Brain actually accepted the token (new Brain sets setup_unlocked; older Brains probed via /addons).
@@ -16737,6 +16827,8 @@
           if (isSetupTokenError(probeErr)) accepted = false;
         }
       }
+      // Locked, or replaced by another token, while the Brain was checking this one.
+      if (setupToken !== val) return;
       if (!accepted) {
         setSetupToken(null);
         setupStatus = status || setupStatus;
@@ -16746,13 +16838,16 @@
         };
         input.setAttribute("aria-invalid", "true");
         updateTokenGate();
+        reloadSections();
         input.focus();
         return;
       }
+      invalidateSetupRequests();
       setupStatus = status;
       input.value = "";
       input.removeAttribute("aria-invalid");
       setupTokenPromptReason = null;
+      setupParentalLocked = null;
       updateBrainSubtitle(status);
       updateSetupCue();
       updateTokenGate();
@@ -16764,10 +16859,10 @@
         loadDiagnostics({ probe: false });
       } else {
         renderSetupTab();
-        loadAddons();
-        loadSourceSections();
+        reloadSections();
       }
     } catch (err) {
+      if (setupToken !== val) return;
       if (isParentalPinRequiredError(err)) {
         setupParentalLocked = err;
         input.value = "";
@@ -16781,6 +16876,7 @@
       input.setAttribute("aria-invalid", "true");
       errNode.hidden = false;
       setText(errNode, err.detail || "Could not verify setup token with your Velvet Brain.");
+      reloadSections();
       input.focus();
     } finally {
       if (submitBtn) {
@@ -16793,17 +16889,11 @@
   $("setup-token-clear").addEventListener("click", () => {
     haptic(6);
     setSetupToken(null);
+    clearSetupSession();
     if (setupStatus) setupStatus.setup_unlocked = false;
     setupTokenPromptReason = null;
-    setupStatusReqId += 1;
-    addonsReqId += 1;
-    addonsData = null;
-    addonsLocked = null;
-    addonsError = null;
-    resetAddonForm();
-    renderAddonSection();
-    updateTokenGate();
-    renderSetupProgress();
+    setupParentalLocked = null;
+    reloadSetupSheet();
     toast("Brain settings locked");
   });
 
@@ -16822,9 +16912,10 @@
     const btn = $("diag-reload");
     haptic();
     if (btn) btn.disabled = true;
+    const reqId = setupStatusReqId;
     try {
       const status = await apiJson("/api/v1/admin/reload", { method: "POST", body: {}, timeoutMs: 15000 });
-      if (status && typeof status === "object") {
+      if (status && typeof status === "object" && reqId === setupStatusReqId) {
         setupStatus = status;
         updateSetupCue();
       }
@@ -21479,37 +21570,9 @@
       await apiJson("/api/v1/profiles/lock", { method: "POST", body: {}, includeSetupToken: false, timeoutMs: 8000 });
     } catch { /* clear local token even if Brain already expired it */ }
     setParentalToken(null);
-    addonsReqId += 1;
-    addonsData = null;
-    addonsLocked = null;
-    addonsError = null;
-    resetAddonForm();
-    for (const key of SOURCE_KEYS) {
-      const src = sources[key];
-      src.reqId += 1;
-      src.data = null;
-      src.locked = null;
-      src.error = null;
-    }
-    resetSourceForms();
-    setupStatusReqId += 1;
+    clearSetupSession();
     setupStatus = null;
-    clearDiagnostics();
-    if (setupSheet?.open) {
-      renderInlineAlert($("setup-error"), null);
-      renderInlineAlert($("diag-error"), null);
-      renderSetupTab();
-      updateTokenGate();
-      if (activeSetupTab === "diagnostics") {
-        loadDiagnostics({ probe: false });
-        loadSetupStatus({ silent: true });
-      } else {
-        loadSetupStatus({ silent: false });
-      }
-    } else {
-      updateTokenGate();
-      loadSetupStatus({ silent: true });
-    }
+    reloadSetupSheet();
     toast("Parental controls locked");
   }
 

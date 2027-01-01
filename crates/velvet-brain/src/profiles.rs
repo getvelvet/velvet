@@ -1474,6 +1474,9 @@ mod tests {
         let body: Value = reply.json().await.unwrap();
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert_eq!(body["code"], "SETUP_TOKEN_REQUIRED", "{body}");
+        for leak in ["pin_target", "pin_length"] {
+            assert!(body.get(leak).is_none(), "{body}");
+        }
     }
 
     /// GHSA-c28x-h6qg-w9x3 on a default open Brain after setup: plant the
@@ -1532,6 +1535,10 @@ mod tests {
         for proxied in [false, true] {
             for request in protected() {
                 expect_setup_token_required(via(request.header(PARENTAL, grant), proxied)).await;
+            }
+            // Without the grant the answer is the same, so the PIN stays unseen.
+            for request in protected() {
+                expect_setup_token_required(via(request, proxied)).await;
             }
             let status: Value = via(h.get("setup/status").header(PARENTAL, grant), proxied)
                 .send()
@@ -1596,11 +1603,17 @@ mod tests {
         let pin = json!({"profile_id":EVERYONE,"new_pin":"8472"});
 
         // First-run LAN may set it; the same request through a proxy may not.
+        let proxies = [
+            ("x-forwarded-for", "192.168.1.9"),
+            ("x-real-ip", "192.168.1.9"),
+            ("forwarded", "for=192.168.1.9"),
+            ("tailscale-user-login", "alice@example.com"),
+        ];
         let h = Household::first_run(false).await;
-        let proxied = h
-            .post("profiles/pin", pin.clone())
-            .header("x-forwarded-for", "192.168.1.9");
-        expect_setup_token_required(proxied).await;
+        for (name, value) in proxies {
+            let proxied = h.post("profiles/pin", pin.clone()).header(name, value);
+            expect_setup_token_required(proxied).await;
+        }
         h.ok("profiles/pin", pin.clone()).await;
         let status = h.read("setup/status").await;
         assert_eq!(status["setup_unlocked"], false);
@@ -1613,8 +1626,11 @@ mod tests {
         let unlocked = |request: reqwest::RequestBuilder| request.header(PARENTAL, grant);
         let reply = unlocked(h.post("setup/secrets", secret.clone())).send();
         assert_eq!(reply.await.unwrap().status(), 200);
-        let forwarded = unlocked(h.post("setup/secrets", secret));
-        expect_setup_token_required(forwarded.header("x-forwarded-for", "192.168.1.9")).await;
+        for (name, value) in proxies {
+            let proxied = || h.post("setup/secrets", secret.clone()).header(name, value);
+            expect_setup_token_required(unlocked(proxied())).await;
+            expect_setup_token_required(proxied()).await;
+        }
         // First-run access never reached these routes, and the PIN adds nothing.
         expect_setup_token_required(unlocked(h.get("setup/addons"))).await;
 
@@ -1655,8 +1671,22 @@ mod tests {
         let grant = h.state.pin_auth.issue_unlock_token(EVERYONE).unwrap().token;
         let both = addons().header(PARENTAL, &grant).send().await.unwrap();
         assert_eq!(both.status(), 200);
-        // The unlock token without the phone's bearer is still nothing.
+        // The unlock token without the phone's bearer is still nothing, and a
+        // caller with neither isn't told about the PIN.
         expect_setup_token_required(h.get("setup/addons").header(PARENTAL, &grant)).await;
+        expect_setup_token_required(h.get("setup/addons")).await;
+        // Minting admin credentials takes the phone's PIN too, never a setup token.
+        let mint = || h.post("setup/token", json!({}));
+        let setup = h.setup_token();
+        for (request, expected) in [
+            (mint(), 401),
+            (mint().header(PARENTAL, &grant), 401),
+            (mint().header(SETUP, &setup), 401),
+            (mint().bearer_auth(&phone), 403),
+            (mint().bearer_auth(&phone).header(PARENTAL, &grant), 200),
+        ] {
+            assert_eq!(request.send().await.unwrap().status(), expected);
+        }
     }
 
     #[tokio::test]
@@ -1688,8 +1718,6 @@ mod tests {
                 "profiles/delete",
                 json!({"profile_id":kids["id"],"confirm":true}),
             ),
-            ("setup/secrets", json!({})),
-            ("admin/reload", json!({})),
         ] {
             let reply = h.post(path, body).send().await.unwrap();
             assert_eq!(reply.status(), 403, "{path}");
@@ -1698,6 +1726,10 @@ mod tests {
                 json!({"code":"PIN_REQUIRED","error":"Enter PIN to continue.","pin_target":EVERYONE,"pin_length":4}),
                 "{path}"
             );
+        }
+        // Setup asks for a credential first and doesn't mention the PIN.
+        for path in ["setup/secrets", "admin/reload"] {
+            expect_setup_token_required(h.post(path, json!({}))).await;
         }
         let grant = h.ok("profiles/unlock", json!({"pin":"8472"})).await;
         let token = grant["token"].as_str().unwrap();
@@ -1714,7 +1746,7 @@ mod tests {
         let body = adult_switch.json::<Value>().await.unwrap();
         assert_eq!(body["pin_target"], adult["id"]);
         assert_eq!(body["pin_length"], 5);
-        assert_eq!(h.get("setup/addons").send().await.unwrap().status(), 403);
+        expect_setup_token_required(h.get("setup/addons")).await;
         // The unlock token opens the PIN lock but is not a setup credential.
         expect_setup_token_required(h.get("setup/addons").header(parental, token)).await;
         assert_eq!(

@@ -51,7 +51,11 @@ On the phone remote, open **Who’s watching?** and tap **Edit** next to a name.
 - **Guardian PIN.** Edit **Everyone** and set a 4–6 digit **Parental PIN
   (Guardian lock)**. Brain asks for it before switching from a restricted
   profile to **Everyone**, **Guest night**, or another unprotected profile.
-  It also protects profile edits, TV defaults, and Brain setup.
+  It also protects profile edits, TV defaults, and Brain setup. After first-run
+  setup, setting the first Guardian PIN takes a setup token: run
+  `velvet-brain setup-url` on the Brain computer and open the link on your
+  phone. With `require_auth` on, a paired phone can set it without one. The PIN
+  is an extra lock on Brain setup and never replaces the setup token.
 - **Profile PIN.** Save a non-kids profile first, then reopen **Edit** on the
   phone to set its own 4–6 digit PIN. Switching into that profile uses its PIN
   even when leaving a kids profile. Turning on **Kids profile** removes the

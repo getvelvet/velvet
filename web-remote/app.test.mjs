@@ -10469,6 +10469,139 @@ test("GHSA-c28x: the first Guardian PIN asks for a setup token, and the PIN alon
   assert.match(node("toast-text").textContent, /still need a setup token/);
 });
 
+const lockFixtureText = (root) => [root?.textContent || "", ...(root?.children || []).map(lockFixtureText)].join(" ");
+
+test("GHSA-c28x review: an accepted setup token closes the Guardian gate, and late replies from before it change nothing", async () => {
+  const setupToken = "c".repeat(64);
+  const locked = [403, { code: "PIN_REQUIRED", error: "Enter PIN to continue.", pin_target: "household", pin_length: 4 }];
+  const noToken = [401, { code: "SETUP_TOKEN_REQUIRED", error: "an admin, setup, or bearer token is required" }];
+  const late = {};
+  let hold = false;
+  const answer = (name, body) => (_body, _calls, init) => {
+    if (init.headers["X-Velvet-Setup-Token"] === setupToken) return [200, body];
+    if (hold) return new Promise((resolve) => { late[name] = resolve; });
+    return locked;
+  };
+  const { connect, remote, node, roster } = profileFixture({
+    "GET /api/v1/setup/status": (_body, _calls, init) => {
+      const unlocked = init.headers["X-Velvet-Setup-Token"] === setupToken;
+      const reply = [200, { needs_setup: false, setup_token_required: true, setup_unlocked: unlocked, slots: [] }];
+      if (unlocked && hold) return new Promise((resolve) => { late.verify = () => resolve(reply); });
+      return reply;
+    },
+    "GET /api/v1/setup/addons": answer("addons", { addons: [], builtin_scrapers: true }),
+    "GET /api/v1/setup/local-libraries": answer("libraries", { libraries: [] }),
+  });
+  roster.parental_pin_configured = true;
+  roster.parental_pin_length = 4;
+  await connect();
+  const submitToken = () => {
+    node("setup-token-input").value = setupToken;
+    node("setup-token-form").dispatch("submit", { preventDefault() {} });
+  };
+
+  // An earlier 403 PIN_REQUIRED must not keep the gate up beside "unlocked".
+  remote.api.openSetupSheet("setup");
+  await settle();
+  assert.equal(node("setup-parental-gate").hidden, false);
+  submitToken();
+  await settle();
+  assert.equal(node("toast-text").textContent, "Brain settings unlocked");
+  assert.equal(node("setup-parental-gate").hidden, true);
+  assert.equal(node("setup-token-gate").hidden, true);
+
+  // Replies to requests sent before the token arrive while it is checked, and after.
+  node("setup-token-clear").dispatch("click");
+  await settle();
+  hold = true;
+  remote.api.setActiveSetupTab("setup", { load: true });
+  await settle();
+  assert.ok(late.addons && late.libraries, "protected requests are in flight");
+  submitToken();
+  await settle();
+  late.libraries(noToken);
+  await settle();
+  hold = false;
+  late.verify();
+  await settle();
+  late.addons(locked);
+  await settle();
+  assert.equal(remote.api.setupView.unlocked, true, "a late 401 must not discard the new token");
+  assert.equal(node("setup-parental-gate").hidden, true);
+  assert.equal(node("setup-token-gate").hidden, true);
+});
+
+test("GHSA-c28x review: locking Setup removes the Trakt account at once, and no late reply brings it back", async () => {
+  const setupToken = "d".repeat(64);
+  const account = { username: "privateuser", name: "Private User" };
+  const statusTokens = [];
+  const late = {};
+  let hold = false;
+  let expired = false;
+  const held = (name, reply) => (hold ? new Promise((resolve) => { late[name] = () => resolve(reply); }) : reply);
+  const { connect, remote, node } = profileFixture({
+    "GET /api/v1/setup/status": (_body, _calls, init) => {
+      const token = init.headers["X-Velvet-Setup-Token"] || null;
+      statusTokens.push(token);
+      const unlocked = token === setupToken;
+      const reply = [200, {
+        needs_setup: false,
+        setup_token_required: true,
+        setup_unlocked: unlocked,
+        slots: [{
+          slot: "trakt", label: "Trakt", role: "catalog", auth_mode: "oauth_device",
+          configured: true, signed_in: true, account: unlocked ? account : null,
+        }],
+      }];
+      return unlocked ? held("status", reply) : reply;
+    },
+    "POST /api/v1/setup/validate": () => (expired
+      ? [401, { code: "SETUP_TOKEN_REQUIRED", error: "an admin, setup, or bearer token is required" }]
+      : held("validate", [200, { valid: true, account }])),
+  });
+  await connect();
+  remote.api.openSetupSheet("setup");
+  await settle();
+  const unlock = async () => {
+    node("setup-token-input").value = setupToken;
+    node("setup-token-form").dispatch("submit", { preventDefault() {} });
+    await settle();
+  };
+  const shown = () => lockFixtureText(node("setup-groups")) + lockFixtureText(node("toast-text"));
+  const testTrakt = async () => {
+    findAll(node("setup-groups"), (n) => n.textContent === "Test")[0].dispatch("click");
+    await settle();
+  };
+  await unlock();
+  await testTrakt();
+  assert.match(shown(), /Connected to Trakt as @privateuser/);
+
+  // Lock while a status load and a Trakt test are both in flight.
+  hold = true;
+  remote.api.setActiveSetupTab("setup", { load: true });
+  await testTrakt();
+  assert.ok(late.status && late.validate);
+  hold = false;
+  node("setup-token-clear").dispatch("click");
+  assert.doesNotMatch(shown(), /privateuser|Private User/i, "the account goes before any reply arrives");
+  assert.equal(node("setup-token-gate").hidden, false);
+  await settle();
+  assert.equal(statusTokens.at(-1), null, "the redacted status is loaded without the token");
+  late.status();
+  late.validate();
+  await settle();
+  assert.doesNotMatch(shown(), /privateuser|Private User/i);
+  assert.equal(remote.api.setupView.unlocked, false);
+
+  // An expired token locks the page too.
+  await unlock();
+  assert.match(shown(), /privateuser/);
+  expired = true;
+  await testTrakt();
+  assert.doesNotMatch(shown(), /privateuser|Private User/i);
+  assert.equal(node("setup-token-section").hidden, false);
+});
+
 test("Issue #39: same-viewer policy_rev change invalidates phone caches without disrupting unrelated edits or playback prefs", async () => {
   const KID_ID = "profile:maya-rev";
   let kidRev = 1;

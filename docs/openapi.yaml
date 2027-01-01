@@ -1948,8 +1948,10 @@ paths:
       tags: [Profiles and preferences]
       summary: "Set, change or clear a PIN"
       description: >-
-        `profile_id: "household"` is the household PIN that protects settings. Omit `new_pin` to clear. PINs are 4 to
-        6 digits. Body limit 8 KiB.
+        `profile_id: "household"` is the household PIN that protects settings. While none is set, setting it takes an
+        admin or setup token, an enrolled phone on a `require_auth` Brain, or first-run access. Changing or clearing
+        it takes the current PIN, a household unlock token, or an admin or setup token. Omit `new_pin` to clear. PINs
+        are 4 to 6 digits. Body limit 8 KiB.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
@@ -1964,7 +1966,11 @@ paths:
         "400":
           $ref: "#/components/responses/BadRequest"
           description: "Bad PIN format, or a profile that can't have one."
-        "401": {$ref: "#/components/responses/Unauthorized"}
+        "401":
+          $ref: "#/components/responses/Error"
+          description: >-
+            Missing or invalid bearer, or `SETUP_TOKEN_REQUIRED`: no household PIN is set and the caller has no setup
+            credential.
         "403":
           $ref: "#/components/responses/Error"
           description: >-
@@ -2293,7 +2299,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: device_id, in: path, required: true, description: Device ID., schema: {type: string}}
@@ -2321,7 +2326,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: device_id, in: path, required: true, description: Device ID., schema: {type: string}}
@@ -3640,7 +3644,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       responses:
         "200":
@@ -3661,7 +3664,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
@@ -3692,7 +3694,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
@@ -3718,7 +3719,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
@@ -3750,7 +3750,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
@@ -3778,7 +3777,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       responses:
         "200":
@@ -3799,7 +3797,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
@@ -3830,7 +3827,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
@@ -3855,7 +3851,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
@@ -3880,7 +3875,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       responses:
         "200":
@@ -3900,7 +3894,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
@@ -3933,7 +3926,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
@@ -3960,7 +3952,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
@@ -3994,7 +3985,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
@@ -4019,7 +4009,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
@@ -4044,7 +4033,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       parameters:
         - name: file_id
@@ -4079,7 +4067,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       responses:
         "200":
@@ -4103,7 +4090,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       requestBody:
         required: true
@@ -4140,7 +4126,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
@@ -4169,7 +4154,6 @@ paths:
         - {adminToken: []}
         - {setupToken: []}
         - {remoteBearer: []}
-        - {parentalToken: []}
         - {remoteBearer: [], parentalToken: []}
       parameters:
         - {name: plugins, in: query, description: "`1` reloads plugins.", schema: {type: integer}}
@@ -4293,9 +4277,9 @@ components:
       in: header
       name: X-Velvet-Parental-Token
       description: >-
-        Household unlock token from `POST /api/v1/profiles/unlock`. It works only while a household PIN is set: alone
-        on an open Brain, or together with `remoteBearer` when `require_auth = true`. The caller can't be a TV on a
-        restricted profile.
+        Household unlock token from `POST /api/v1/profiles/unlock`. It opens the household PIN lock and is never a
+        credential. Setup routes need it while a household PIN is set, together with `remoteBearer` or first-run
+        access. Listed alone, it stands for first-run access with a PIN set. Admin and setup tokens don't need it.
     watchCapability:
       type: apiKey
       in: query
@@ -4371,7 +4355,9 @@ components:
       description: "`X-Velvet-Device` or `X-Velvet-Profile` is malformed."
       content: {application/json: {schema: {$ref: "#/components/schemas/ApiError"}}}
     SetupForbidden:
-      description: "Untrusted `Host` or `Origin`, or `PIN_REQUIRED` while a household PIN is set."
+      description: >-
+        Untrusted `Host` or `Origin`, or `PIN_REQUIRED`: the caller's access is valid, but a household PIN is set and
+        still locked.
       content: {application/json: {schema: {$ref: "#/components/schemas/ApiError"}}}
     ProfileChanged:
       description: "`error` is `profile_changed`: the viewer differs from `X-Velvet-Profile`. Refresh and try again."
@@ -7066,8 +7052,8 @@ components:
           type: boolean
           default: false
           description: >-
-            False when first-run access is open to this connection. The request's `Origin` can still be refused, so
-            check `setup_unlocked`.
+            False when first-run access is open to this connection, or when the caller's access is valid and only the
+            household PIN is missing. The request's `Origin` can still be refused, so check `setup_unlocked`.
         setup_unlocked: {type: boolean, default: false, description: This caller may use the setup routes.}
         brain_name: {type: string}
         lan_url: {type: string}

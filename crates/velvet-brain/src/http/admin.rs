@@ -414,49 +414,54 @@ pub(super) async fn authorize(
     let mutation = !matches!(*request.method(), Method::GET | Method::HEAD);
     let protected =
         mutation || path.starts_with("/api/v1/setup/") || path.starts_with("/api/v1/admin/");
-    if (protected || headers.contains_key(header::AUTHORIZATION))
-        && let Some(length) = crate::profiles::guardian_length(state).await?
+    let guardian = if protected || headers.contains_key(header::AUTHORIZATION) {
+        crate::profiles::guardian_length(state).await?
+    } else {
+        None
+    };
+    // No credential opens setup for a TV that is on a restricted profile.
+    if let Some(length) = guardian
+        && let Some(EnrolledRole::Tv(id)) = bearer_role(state, headers).await
+        && state.profile_for_device(&id).await.is_restricted()
     {
-        if let Some(EnrolledRole::Tv(id)) = bearer_role(state, headers).await
-            && state.profile_for_device(&id).await.is_restricted()
-        {
-            return Err(crate::profiles::required("household", length));
-        }
-        if protected
-            && !privileged(state, headers)
-            && !crate::profiles::granted(state, headers, "household")
-        {
-            return Err(crate::profiles::required("household", length));
-        }
-        // The Guardian PIN only ever adds a gate. Its grant is not a credential:
-        // every caller must still pass one of the checks below.
+        return Err(crate::profiles::required("household", length));
     }
-    if admin_token_matches(state, headers) {
-        return Ok(());
-    }
-    if !matches!(access, Access::Token) && setup_token_header_matches(state, headers) {
-        return Ok(());
-    }
-    // Only trust enrolled bearer tokens for admin scopes when require_auth is
-    // enabled; on open LAN brains `/api/v1/pairing` exposes the pair code to
-    // every caller.
-    if bearer_token_matches(state, headers).await {
+    if admin_token_matches(state, headers)
+        || !matches!(access, Access::Token) && setup_token_header_matches(state, headers)
+    {
         return Ok(());
     }
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| *addr);
-    if matches!(access, Access::FirstRunLan) && first_run_lan_allowed(state, headers, host, peer) {
-        return Ok(());
+    // Only trust enrolled bearer tokens for admin scopes when require_auth is
+    // enabled; on open LAN brains `/api/v1/pairing` exposes the pair code to
+    // every caller.
+    let authorized = bearer_token_matches(state, headers).await
+        || matches!(access, Access::FirstRunLan)
+            && first_run_lan_allowed(state, headers, host, peer);
+    // Answer 401 before the PIN gate, so that a caller without a credential never
+    // learns whether a Guardian PIN exists. An unlock token isn't a credential.
+    if !authorized {
+        return Err(if matches!(access, Access::Token) {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "an admin token or bearer token is required",
+            )
+        } else {
+            setup_credential_required()
+        });
     }
-    if matches!(access, Access::Token) {
-        return Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "an admin token or bearer token is required",
-        ));
+    // Paired phones and first-run LAN callers also need the Guardian PIN.
+    if let Some(length) = guardian
+        && protected
+        && !privileged(state, headers)
+        && !crate::profiles::granted(state, headers, "household")
+    {
+        return Err(crate::profiles::required("household", length));
     }
-    Err(setup_credential_required())
+    Ok(())
 }
 
 pub(crate) fn setup_credential_required() -> ApiError {
@@ -500,7 +505,7 @@ fn first_run_lan_allowed(
     !state.config.require_auth
         && !state.setup_ever_completed()
         && state.needs_setup()
-        && !forwarded(headers)
+        && !super::forwarded(headers)
         && local_authority(host)
         && peer.is_some_and(|addr| {
             let ip = addr.ip().to_canonical();
