@@ -206,7 +206,7 @@ test("EOF requires a picture before marking watched or keeping the post-episode 
 const splitEpisode = { cmd: "play_media", media_id: "series:77", season: 2, episode: 1 };
 
 // An episode in three files next to a single-file copy, over the real player.
-async function splitShell(globals = {}) {
+async function splitShell(globals = {}, core = null) {
   const s = shell({ setInterval: () => 1, clearInterval() {}, ...globals });
   const { brain, state, Player } = s;
   const listeners = {}, plays = [], reports = [], releases = [], states = [];
@@ -241,8 +241,8 @@ async function splitShell(globals = {}) {
     if (path.endsWith("/progress")) reports.push(JSON.parse(opts.body));
     return { ok: true, applied: true, receipt_at: new Date(1_800_000_000_000 + reports.length * 1000).toISOString() };
   };
-  state.core.setPlaybackMeta = state.core.setPlaybackClock = () => {};
-  state.core.abi = ABI;
+  if (core) state.core = core;
+  else Object.assign(state.core, { abi: ABI, setPlaybackMeta() {}, setPlaybackClock() {}, u32: () => ABI.FocusZone.playback_osd });
   state.player = new Player({ video, brain, core: state.core, onEnded: s.playbackEnded, onStateChange: st => states.push(st) });
   const show = at => {
     Object.assign(video, { videoWidth: 1920, videoHeight: 1080, currentTime: at });
@@ -263,8 +263,8 @@ async function splitShell(globals = {}) {
 }
 
 // Ends part 1 while the Brain keeps the request for part 2 waiting.
-async function betweenParts(globals) {
-  const s = await splitShell(globals);
+async function betweenParts(globals, core) {
+  const s = await splitShell(globals, core);
   s.show(10);
   const late = Promise.withResolvers();
   const playStream = s.brain.playStream;
@@ -408,11 +408,10 @@ test("the next part replaces exactly the finished play, and another screen's pla
 test("a continuation that is no longer wanted never leaves an ended player behind", async () => {
   const gone = s => { s.brain.resolveStreamsRaw = async () => { throw new Error("offline"); }; };
   const interruptions = {
-    sources: s => s.executeCommand({ ...splitEpisode, cmd: "fetch_streams", over_video: true }),
     profiles: s => { s.state.profileBusy = true; s.handleWsEvent({ type: "profiles_changed" }); },
     "failed play": s => { gone(s); s.executeCommand({ ...splitEpisode, episode: 2 }); },
     "nothing to play": s => { s.offer("", []); s.executeCommand({ ...splitEpisode, episode: 2 }); },
-    unwanted: s => { s.state.playGen += 1; },
+    "another viewer": s => { s.brain.setViewer("profile:b"); },
   };
   for (const [name, interrupt] of Object.entries(interruptions)) {
     const s = await betweenParts();
@@ -422,6 +421,48 @@ test("a continuation that is no longer wanted never leaves an ended player behin
     assert.equal(s.state.player.active, false, name);
     assert.equal(s.plays.length, 2, name);
     assert.ok(s.releases.includes("late"), name);
+  }
+});
+
+test("Sources opened between two parts stays open over the next part, with the real core", async () => {
+  const key = (host, name) => { host.dpad(ABI.DpadAction[name], false); host.tick(1 / 60); return host.drainCommands(); };
+  for (const then of ["pick", "back"]) {
+    const host = await loadCore();
+    const s = await betweenParts({}, host);
+    const picker = () => host.readSnapshot(1 << ABI.Region.picker).picker;
+    host.drainCommands();
+    const fetch = key(host, "long_select").find(c => c.cmd === "fetch_streams");
+    assert.ok(fetch, "Hold OK asks for sources");
+    s.executeCommand(fetch);
+    assert.ok(picker(), "loading");
+    if (then === "back") {
+      // Back closes the picker only. The next part is still on its way.
+      assert.equal(host.u32("focus_zone"), ABI.FocusZone.source_picker);
+      s.handleWsEvent({ type: "dpad", action: "back" });
+      host.tick(1 / 60);
+      assert.ok(!host.drainCommands().some(c => c.cmd === "playback_play"));
+      assert.notEqual(host.u32("focus_zone"), ABI.FocusZone.source_picker);
+      assert.equal(s.state.player.betweenParts, true);
+      await s.answer();
+      assert.equal(s.state.player.playbackId, "late");
+      continue;
+    }
+    await flush();
+    assert.equal(picker().candidates.length, 4);
+    await s.answer();
+    assert.deepEqual([s.state.player.playbackId, s.state.player.betweenParts], ["late", false]);
+    assert.equal(picker().candidates.length, 4, "the next part opened under it");
+    assert.equal(host.u32("focus_zone"), ABI.FocusZone.source_picker);
+    assert.ok(s.state.playbackQueueCtx?.suppress_up_next, "the part under it has its own queue");
+
+    key(host, "down");
+    const pick = key(host, "select").find(c => c.cmd === "play_stream");
+    assert.equal(pick?.stream_id, "local:whole");
+    s.executeCommand(pick);
+    await flush();
+    await flush();
+    assert.equal(s.plays.at(-1).stream_id, "local:whole");
+    assert.equal(s.state.player.part, null);
   }
 });
 

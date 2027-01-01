@@ -1903,7 +1903,8 @@
         if (!brain.connected) return;
         (function (c) {
           if (switchPending()) hideToast();
-          stopBetweenParts();
+          // Between two parts the next one still opens, under the picker: stopping there would
+          // close the picker that asked.
           state.playGen += 1;
           var token = beginStreamResolve(state, c);
           var partId = playbackPartId(c);
@@ -2873,8 +2874,10 @@
 
   // Back while a switch is still resolving keeps what plays; back during a revert ends it, and
   // so does back between two parts. The engine must not see that one: it would ask for Play.
+  // With Sources open it only closes those, as over a playing video.
   function cancelSwitchOrRevert() {
     if (state.player && state.player.betweenParts) {
+      if (state.core.u32("focus_zone") === ABI.FocusZone.source_picker) return false;
       executeCommand({ cmd: "stop" });
       return true;
     }
@@ -2946,7 +2949,10 @@
         }
         return gen === state.playGen && viewer === brain.viewer && !(state.player && state.player.yielded);
       }
-      if (opts.continues && session !== playerSession()) return false;
+      // A next part waits for the player rather than playGen, which opening Sources moves on.
+      if (opts.continues) {
+        return session === playerSession() && viewer === brain.viewer && (opts.manualChoice || gen === state.automaticGen);
+      }
       return currentStart(gen, opts.manualChoice) && viewer === brain.viewer &&
         !(opts.isFallback && state.player.yielded);
     }
@@ -3004,7 +3010,7 @@
         var started = startPlayer(opts, req, reply, url, viewer);
         var attached = playerSession();
         return started.then(function () {
-          if (attached !== playerSession() || viewer !== brain.viewer || (!opts.recoveryHold && gen !== state.playGen)) return;
+          if (attached !== playerSession() || viewer !== brain.viewer || (!opts.recoveryHold && !opts.continues && gen !== state.playGen)) return;
           clearRecoveryHold();
           state.automaticGen = null;
           loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, (reply && reply.playback_id) || "", opts.partId, opts.displaySeason);
