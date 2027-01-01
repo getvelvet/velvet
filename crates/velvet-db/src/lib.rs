@@ -3689,8 +3689,8 @@ impl VelvetDb {
         item
     }
 
-    /// The shows this viewer has played: TMDb ids, and the IMDb ids they or
-    /// unmatched shows go by.
+    /// The shows this viewer has played, by every TMDb and IMDb id they are
+    /// known to go by. History can use either one, and so can the files.
     fn played_shows(&self) -> (Vec<u64>, Vec<String>) {
         let keys: HashSet<String> = read(&self.cache.progress)
             .values()
@@ -3704,6 +3704,7 @@ impl VelvetDb {
                 .strip_prefix("show:")
                 .filter(|id| imdb::valid_imdb_id(id))
             {
+                tmdb.extend(self.tmdb_id_for_show(id));
                 imdb.push(id.to_owned());
             } else if let Some(id) = parse_tmdb_media_id(&key) {
                 tmdb.push(id);

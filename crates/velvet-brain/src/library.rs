@@ -492,6 +492,7 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
     // 1. Live online local library files (filtered by library allowlist before dedup).
     if state.has_local_libraries() {
         let rows = state.db.local_browse_rows().await?;
+        let unnumbered = state.db.local_unnumbered_files().await?;
         for row in rows {
             if !crate::parental::local_library_allowed(profile, &row.file.library_id) {
                 continue;
@@ -506,10 +507,13 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
                 None => None,
             };
             let enabled = state.local_config(&row.file.library_id).is_some();
+            let numbered = !unnumbered.contains(&row.file.file_id);
             let Some(mut card) = state.local_file_card(row.file) else {
                 continue;
             };
-            card.owned = Some(enabled);
+            // A show's page can't list a file without an episode number. A
+            // file that is its own card plays from there.
+            card.owned = Some(enabled && (numbered || is_non_canonical_id(&card.id)));
             deduper.insert(BrowseEntry {
                 card,
                 added_epoch,
@@ -523,6 +527,7 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
     if !enabled_adapters.is_empty() {
         let online = state.adapters.available_inventory(&state.db).await?;
         let rows = state.db.adapter_browse_rows(&enabled_adapters).await?;
+        let unnumbered = state.db.adapter_unnumbered_items().await?;
         for (item, indexed_at) in rows {
             if !crate::parental::adapter_library_allowed(
                 profile,
@@ -534,7 +539,10 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
             let added_epoch = adapter_added_epoch(item.date_added.as_deref(), &indexed_at);
             let mut card =
                 crate::adapters::media_item_from_adapter(&item, AdaptivePalette::default());
-            card.owned = Some(online.contains_key(&item.adapter_id));
+            card.owned = Some(
+                online.contains_key(&item.adapter_id)
+                    && (!unnumbered.contains(&item.item_uid) || is_non_canonical_id(&card.id)),
+            );
             deduper.insert(BrowseEntry {
                 card,
                 added_epoch,
@@ -1793,6 +1801,80 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.owned, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Nothing on a show's page can play a file without an episode number.
+    #[tokio::test]
+    async fn library_show_cards_need_a_numbered_episode_to_be_owned() {
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "tv", LocalLibraryKind::Series);
+        let (base, state, dir) = test_server(
+            vec![cfg.clone()],
+            SecretConfig {
+                tmdb_api_key: Some("test-key".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        for id in [91, 92] {
+            seed_series(&state, id, "Ended").await;
+        }
+        let unnumbered = LocalFileUpdate {
+            file: local_file("extra", &cfg.id, "series", "Story", None, Some(91), 1),
+            units: vec![],
+            sidecars: vec![],
+            facts: None,
+        };
+        state
+            .db
+            .apply_local_scan(&[online_lib(&cfg)], &[unnumbered], &[])
+            .await
+            .unwrap();
+        // The server lists an episode, but as number zero.
+        let item = AdapterItem {
+            tmdb_id: Some(92),
+            ..jellyfin_item()
+        };
+        let owned = async || {
+            let page = get_json(&base, "feed/library:tv").await;
+            let mut cards = Vec::new();
+            for card in page["items"].as_array().unwrap() {
+                let id = card["ids"]["tmdb"].as_u64().unwrap();
+                let detail = get_json(&base, &format!("series/{id}")).await;
+                assert_eq!(card["owned"], detail["item"]["owned"], "{id}");
+                cards.push((id, card["owned"].as_bool().unwrap()));
+            }
+            cards.sort_unstable();
+            cards
+        };
+        seed_jellyfin(&state, "ok", vec![(item.clone(), 1, 0, "a.mkv".into())]).await;
+        assert_eq!(owned().await, [(91, false), (92, false)]);
+        seed_jellyfin(&state, "ok", vec![(item, 1, 1, "a.mkv".into())]).await;
+        seed_episodes(&state, &cfg, &[(1, 1)]).await;
+        assert_eq!(owned().await, [(91, true), (92, true)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Without a TMDb key, history stays under the IMDb id while the files
+    /// may only know the TMDb one.
+    #[tokio::test]
+    async fn continue_watching_finds_tmdb_copies_for_imdb_history() {
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "tv", LocalLibraryKind::Series);
+        let (base, state, dir) = test_server(vec![cfg.clone()], SecretConfig::default()).await;
+        seed_series(&state, 91, "Ended").await;
+        seed_episodes(&state, &cfg, &[(1, 2), (1, 4)]).await;
+        record_progress(&state, "series:tt0000091", &[(1, 2, 100., 10)]).await;
+        let home = get_json(&base, "home").await;
+        let next: Vec<_> = home["rails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|rail| rail["items"].as_array().unwrap())
+            .filter_map(|card| card.get("up_next")?["episode"].as_u64())
+            .collect();
+        assert_eq!(next, [4]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

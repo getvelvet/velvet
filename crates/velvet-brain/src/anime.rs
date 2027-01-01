@@ -2178,7 +2178,9 @@ fn merged_unit_states(
             put(
                 unit,
                 UnitState {
-                    watched: r.watched || r.percent >= 88.0,
+                    // The database already applied a film's threshold, except
+                    // where a sleep timer stopped it: that one stays resumable.
+                    watched: r.watched || (film.is_none() && r.percent >= 88.0),
                     position_secs: r.position_secs,
                     percent: r.percent,
                     duration_secs: r.duration_secs,
@@ -3232,6 +3234,22 @@ mod tests {
         // A Retry-After pause stops background work too.
         limiter.pause_for(later, Duration::from_secs(30));
         assert!(!limiter.try_acquire_reserving(later, ANILIST_INTERACTIVE_RESERVE));
+    }
+
+    /// The database reads a receipt that a sleep timer stopped as unwatched,
+    /// however late in the film that was.
+    #[test]
+    fn a_film_stopped_by_the_timer_in_its_credits_stays_resumable() {
+        let film = |watched: bool| -> velvet_proto::WatchReceipt {
+            serde_json::from_value(serde_json::json!({
+                "work_id": 1, "unit_kind": "film", "position_secs": 5400.0, "percent": 90.0,
+                "watched": watched, "last_played": chrono::Utc::now(),
+            }))
+            .unwrap()
+        };
+        let stopped = merged_unit_states(&[film(false)], None)[&1];
+        assert!(!stopped.watched && stopped.in_progress());
+        assert!(merged_unit_states(&[film(true)], None)[&1].watched);
     }
 
     #[test]

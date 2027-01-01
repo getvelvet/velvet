@@ -2077,24 +2077,14 @@ pub(crate) async fn show_detail_scoped(
 ) -> Result<SeriesDetailResponse> {
     let imdb = known_imdb(state, asked, show).await?;
     let detail = show_detail(state, asked, show, inline, scope, imdb.as_deref()).await?;
-    // The first open of a show is what teaches its IMDb id. Files and server
-    // items that carry no other id could not be found before. The second pass
-    // reads what the first one cached.
+    // The first open of a show is what teaches its IMDb id, which can add
+    // copies that carry no other id and rule out ones that name another show.
+    // The second pass reads what the first one cached.
     if imdb.is_none()
         && matches!(show, ShowId::Tmdb(_))
         && let Some(imdb) = known_imdb(state, asked, show).await?
     {
-        let imdb = imdb.as_str();
-        let rows = EpisodeRows::load(state, None, Some(imdb), None, None).await?;
-        if rows.local.iter().any(|(f, _)| f.tmdb_id.is_none())
-            || rows
-                .adapters
-                .iter()
-                .chain(&rows.offline)
-                .any(|(i, _)| i.tmdb_id.is_none())
-        {
-            return show_detail(state, asked, show, inline, scope, Some(imdb)).await;
-        }
+        return show_detail(state, asked, show, inline, scope, Some(&imdb)).await;
     }
     Ok(detail)
 }
@@ -3703,28 +3693,25 @@ impl OwnedEpisodes {
                 continue;
             }
             let key = (copy.season, copy.episode);
-            let mut shows = copy.tmdb_id.into_iter().collect::<Vec<_>>();
-            if let Some(imdb) = copy.imdb_id {
-                if let Some(tmdb) = copy.tmdb_id {
-                    let known = state.db.imdb_ids_for_show(tmdb);
-                    if !known.is_empty() && !known.contains(&imdb) {
-                        continue;
-                    }
-                } else {
-                    let ids = [(velvet_db::imdb::ImdbKind::Show, imdb.as_str())];
-                    shows.extend(
-                        state
-                            .db
-                            .tmdb_ids_for_imdb(&ids)
-                            .await?
-                            .into_iter()
-                            .flatten(),
-                    );
+            // History may use either id, whichever one the copy carries.
+            let tmdb = copy
+                .tmdb_id
+                .or_else(|| state.db.tmdb_id_for_show(copy.imdb_id.as_deref()?));
+            let mut imdb = tmdb.map_or_else(Vec::new, |id| state.db.imdb_ids_for_show(id));
+            if let Some(id) = copy.imdb_id
+                && !imdb.contains(&id)
+            {
+                // It names another show than its TMDb id does.
+                if !imdb.is_empty() {
+                    continue;
                 }
-                owned.imdb.entry(imdb).or_default().insert(key);
+                imdb.push(id);
             }
-            for show in shows {
-                owned.tmdb.entry(show).or_default().insert(key);
+            for id in imdb {
+                owned.imdb.entry(id).or_default().insert(key);
+            }
+            if let Some(id) = tmdb {
+                owned.tmdb.entry(id).or_default().insert(key);
             }
         }
         Ok(Some(owned))

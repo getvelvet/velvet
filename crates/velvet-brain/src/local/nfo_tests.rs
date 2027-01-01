@@ -613,15 +613,25 @@ impl Tmdb {
     }
 }
 
-/// The first open of a show learns its IMDb id, the only one these files have.
+/// The first open of a show learns its IMDb id. That finds files which carry
+/// no other, and rules out ones that name a different show.
 #[tokio::test]
-async fn a_cold_show_finds_files_that_only_carry_its_imdb_id() {
+async fn a_cold_show_counts_files_by_the_imdb_id_it_just_learned() {
+    for (ids, owned) in [
+        ("<imdbid>tt0000091</imdbid>", true),
+        ("<tmdbid>91</tmdbid><imdbid>tt0000092</imdbid>", false),
+    ] {
+        cold_show(ids, owned).await;
+    }
+}
+
+async fn cold_show(ids: &str, owned: bool) {
     use axum::extract::Path;
     use axum::routing::get;
     let lib = Library::new(LocalLibraryKind::Series);
     lib.write(
         "Story/tvshow.nfo",
-        "<tvshow><title>Story</title><imdbid>tt0000091</imdbid></tvshow>",
+        format!("<tvshow><title>Story</title>{ids}</tvshow>"),
     );
     lib.episode(
         "Story/Story S02E03.mp4",
@@ -678,12 +688,15 @@ async fn a_cold_show_finds_files_that_only_carry_its_imdb_id() {
     assert!(brain.set(state.clone()).is_ok());
 
     let detail = Client::new(&state).await.get("series/91").await;
-    assert_eq!(detail["item"]["owned"], true, "{detail}");
-    assert_eq!(detail["active_season"], 2);
-    assert_eq!(detail["seasons"].as_array().unwrap().len(), 1);
-    assert_eq!(detail["episodes"].as_array().unwrap().len(), 1);
-    assert_eq!(detail["episodes"][0]["episode"], 3);
-    assert_eq!(detail["next_up"]["episode"], 3);
+    assert_eq!(detail["item"]["owned"], owned, "{detail}");
+    let count = |key: &str| detail[key].as_array().unwrap().len();
+    assert_eq!(count("seasons"), usize::from(owned));
+    assert_eq!(count("episodes"), usize::from(owned));
+    if owned {
+        assert_eq!(detail["active_season"], 2);
+        assert_eq!(detail["episodes"][0]["episode"], 3);
+        assert_eq!(detail["next_up"]["episode"], 3);
+    }
 }
 
 #[tokio::test]

@@ -285,6 +285,15 @@ impl VelvetDb {
             .collect())
     }
 
+    /// The TMDb id of an IMDb show, from memory. `None` until the index was
+    /// loaded.
+    pub fn tmdb_id_for_show(&self, imdb: &str) -> Option<u64> {
+        read(&self.cache.imdb.known)
+            .tmdb
+            .get(&(ImdbKind::Show, imdb.to_owned()))
+            .copied()
+    }
+
     /// The IMDb ids a TMDb show is known to go by, from memory. Empty until
     /// the index was loaded.
     pub fn imdb_ids_for_show(&self, tmdb: u64) -> Vec<String> {

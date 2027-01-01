@@ -946,6 +946,26 @@ impl VelvetDb {
         Ok(out)
     }
 
+    /// Live items that are neither a film nor a numbered episode. No show can
+    /// list them.
+    pub async fn adapter_unnumbered_items(&self) -> Result<HashSet<String>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT i.item_uid FROM adapter_items i
+                 WHERE i.missing_since IS NULL AND i.media_kind != 'movie' AND NOT EXISTS (
+                     SELECT 1 FROM adapter_item_units u WHERE u.item_uid = i.item_uid
+                       AND u.season BETWEEN 0 AND 65535 AND u.episode BETWEEN 1 AND 65535)",
+                (),
+            )
+            .await?;
+        let mut out = HashSet::new();
+        while let Some(r) = rows.next().await? {
+            out.insert(r.get(0)?);
+        }
+        Ok(out)
+    }
+
     pub async fn adapter_feed(
         &self,
         media_kind: Option<&str>,
