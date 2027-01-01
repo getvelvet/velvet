@@ -3407,6 +3407,13 @@ button {
   color: var(--lamp);
 }
 
+/* Folders and smart playlists under Collections. A playlist can have a long name. */
+.library-shelves .chip {
+  max-inline-size: min(64vw, 320px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Quick Library filters: watch state as quiet chips, then only the lists this library has a use for. */
 .library-filters {
   display: flex;

@@ -556,7 +556,8 @@ means an addon has not answered yet, so its categories may be missing: ask again
   // LibraryDiscoverySummary
   {
     enabled: boolean, library_only?: boolean, sections?: ("movies" | "tv" | "anime")[],
-    custom_tabs?: { id: string, label: string, feed: string }[], has_collections?: boolean
+    custom_tabs?: { id: string, label: string, feed: string }[], has_collections?: boolean,
+    shelves?: { id: string, label: string, feed: string }[]
   }
   ```
 
@@ -568,6 +569,11 @@ means an addon has not answered yet, so its categories may be missing: ask again
   its tab only: never in `library:all`, `library:movies`, `library:tv` or `library:anime`. A film that is also in an
   ordinary library stays in Movies with that copy. `has_collections` is `true` when `library:collections` has something
   for this viewer. Both are absent when there is nothing to show, and so is a tab with nothing this viewer may see.
+
+  `shelves` are the household's [smart playlists](for-users/LOCAL-LIBRARIES.md#smart-playlists), in the order of their
+  file names. `feed` is `library:shelf:<id>`. They are views: their titles stay in every other section. Show them with
+  the collections, not as tabs. A shelf with nothing this viewer may see is left out, and the list is absent when it is
+  empty. Files that come, go or change count on the next request.
 
 - **Errors:**
   - `400` `INVALID_LENS`: unknown or malformed parameter, or a stale cursor.
@@ -634,16 +640,25 @@ empty. While any local library, media server or custom addon is enabled, a catal
 
 **One page of a feed.** `feed` is a category `id` from a discovery catalog, or a live personal/library feed
 (`history_*`, `saved_*`, `radar_*`, or `library:<section>` / `library:<section>:{recent,az}`, where `<section>` is
-`all`, `movies`, `tv`, `anime`, `collections` or `custom:<id>`).
+`all`, `movies`, `tv`, `anime`, `collections`, `custom:<id>` or `shelf:<id>`).
 `device` lets a phone ask for a TV's `print_ready` badges; a TV bearer always means its own TV.
 
 `library:*` feeds list the viewer's own local and media-server titles, most recently added first unless `:az` or
-`sort` says otherwise. They are read live on every request and sent with `Cache-Control: private, no-store`.
+`sort` says otherwise. They are read live on every request and sent with `Cache-Control: private, no-store`. A page has
+30 titles, or `page_size` of them (1 to 100). Other feeds ignore `page_size`.
 
 `library:custom:<id>` is a library with a tab of its own, as `custom_tabs` of `GET /api/v1/discovery` lists them. An
 unknown ID gives an empty page. `library:collections` holds the folders of `videos` libraries and of Jellyfin and Plex
 home video libraries without a tab. A folder of two or more unnumbered files in a `series` or `anime` library is one card
 in `library:tv` or `library:anime` instead. An item that a server has in Movies and in a home video library is in both.
+
+`library:shelf:<id>` is a smart playlist, as `shelves` of `GET /api/v1/discovery` lists them. It picks from every film
+and show in the viewer's libraries, those with a tab of their own included, but never from home videos, folders or
+extras. What the viewer may not see is gone before the playlist's rules and limit apply. Without `:recent`, `:az` or
+`sort` it is in the playlist's own order, and those put the same titles in another one: the limit always cuts the
+playlist's own order. A random order is the same for a viewer until midnight UTC, so its pages fit together.
+`total_results` says how many titles all pages have, after the limit and the filters below; no other feed has it. An
+unknown ID gives an empty page titled `Library`, and so does a shelf with nothing this viewer may see.
 
 A folder is one card with a `collection:…` ID, its name as `title` and its number of videos in `overview`. It is not a
 playable title. Open it with
@@ -681,6 +696,7 @@ knows them, and are `series:tt…` and `movie:tt…` until then.
 - **Auth:** Household.
 - **Query:**
   - `page` (number): 1-based page. Default `1`.
+  - `page_size` (number): titles per page of a `library:*` feed, `1` to `100`. Default `30`.
   - `device` (string): TV to evaluate for.
   - `sort` (string): `recent` or `az`. Overrides the order in a `library:*` feed ID. Other feeds ignore it.
   - `watch` (string): `all`, `unwatched` or `in_progress`. Default `all`. `library:*` feeds only, like the three below.
@@ -701,7 +717,8 @@ may see in the section, read live and sent with `Cache-Control: private, no-stor
 first found. An empty list means that filter has no use: hide it. All are empty for a viewer without a library.
 
 - **Auth:** Household.
-- **Query:** `section` (string): `all`, `movies`, `tv`, `anime`, `collections` or `custom:<id>`. Default `all`.
+- **Query:** `section` (string): `all`, `movies`, `tv`, `anime`, `collections`, `custom:<id>` or `shelf:<id>`. Default
+  `all`.
 - **Returns:** `200` `LibraryFacetsResponse`.
 
   ```ts
@@ -3840,7 +3857,8 @@ type ExternalSubtitle = {
   sync_id?: string
 }
 type FeedPageResponse = {
-  feed: string, title: string, section: string, page: number, has_more: boolean, items: MediaItem[]
+  feed: string, title: string, section: string, page: number, has_more: boolean,
+  total_results?: number, items: MediaItem[]
 }
 type MediaItem = {
   id: string, ids: ExternalIds, kind: "movie" | "series" | "anime", title: string, year: number | null,
