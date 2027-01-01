@@ -2490,10 +2490,10 @@ pub const AppState = struct {
                 d.request_media_id = null;
                 // The detail response may omit Library provenance and the card's ended-run facts.
                 if (self.series.item) |card| {
-                    d.item.owned = d.item.owned or card.owned;
+                    d.item.owned = d.item.owned orelse card.owned;
                     d.item.run = d.item.run orelse card.run;
                     d.item.airing = d.item.airing orelse card.airing;
-                    d.item.ended = d.item.ended or card.ended;
+                    d.item.ended = d.item.ended orelse card.ended;
                 }
                 self.series.clear(self.allocator);
                 self.series.item = d.item;
@@ -5806,12 +5806,12 @@ pub const AppState = struct {
         if (!item.isEpisodic() or self.household.radarFor(target.id) != null) return true;
         if (parseLocalShowId(target.id) != null or std.mem.startsWith(u8, target.id, "local:")) return false;
         // A different cour in the franchise has its own ownership and release status.
-        if (!mediaIdsMatch(target.id, item.id) or !item.owned) return true;
+        if (!mediaIdsMatch(target.id, item.id) or item.owned != true) return true;
         if (item.airing) |info| {
             if (info.next_episode != null or info.next_airing_at != null) return true;
-            if (info.ended) return false;
+            if (info.ended and item.ended == null) return false;
         }
-        return !item.ended and item.run == null;
+        return !(item.ended orelse (item.run != null));
     }
 
     pub fn radarLabel(self: *const AppState, item: *const types.MediaItem) []const u8 {

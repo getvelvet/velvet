@@ -1373,6 +1373,7 @@ class VelvetBrainClient(
         seasonNumber: Int,
         rootMediaId: String,
         partName: String? = null,
+        entityKind: String? = null,
         onResult: (Result<ParsedPayload>) -> Unit,
     ) {
         if (workId <= 0L) return onResult(Result.failure(IOException("Invalid work id")))
@@ -1432,6 +1433,7 @@ class VelvetBrainClient(
                     seasonNumber = seasonNumber,
                     rootMediaId = rootMediaId,
                     name = partName,
+                    entityKind = entityKind,
                 )
                 ParsedPayload(
                     raw = adapted.toString(),

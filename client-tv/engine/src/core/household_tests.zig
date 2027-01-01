@@ -1119,3 +1119,28 @@ test "Radar keeps ongoing, discovery and monitored shows, hides ended Library sh
     );
     try t.expectEqual(.save_title, app.series_ep_focus);
 }
+
+test "Radar reads explicit ownership and completion on cards and series, including false corrections" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(EVERYONE);
+    var page = try @import("json_parse.zig").parseFeedPage(t.allocator,
+        \\{"feed":"search","items":[{"id":"series:4","kind":"series","ended":true,"owned":true}]}
+    );
+    defer page.deinit(t.allocator);
+    app.openSeries(&page.items[0], .browse);
+    try app.setSeriesJson(SHOW);
+    try t.expect(!app.canMonitorSeries());
+    try app.setSeriesJson(
+        \\{"ended":false,"owned":true,"item":{"id":"series:4","kind":"series"},"active_season":2}
+    );
+    try t.expect(app.canMonitorSeries());
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:4","kind":"series","ended":true,"owned":true},"active_season":2}
+    );
+    try t.expect(!app.canMonitorSeries());
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:4","kind":"series"},"owned":false,"ended":true,"active_season":2}
+    );
+    try t.expect(app.canMonitorSeries());
+}

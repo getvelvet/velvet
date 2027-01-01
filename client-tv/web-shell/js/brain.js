@@ -415,15 +415,23 @@
     });
   }
 
-  function mapWorkUnitsToEpisodes(rawEps, defaultSeason, forceSeason) {
+  // Standalone AniList SPECIAL parts have their own season-one history. Only attached
+  // specials use season zero inside a cour.
+  function isAttachedSpecial(unit, entityKind) {
+    return unit.season === 0 || (unit.unit_kind === "special" &&
+      (entityKind !== "special" || unit.display_season != null));
+  }
+
+  function mapWorkUnitsToEpisodes(rawEps, defaultSeason, forceSeason, entityKind) {
     var episodes = [];
     for (var i = 0; i < rawEps.length; i++) {
       var ep = rawEps[i];
       var epNum = ep.unit != null ? ep.unit : (ep.episode != null ? ep.episode : (ep.number != null ? ep.number : (i + 1)));
+      var special = isAttachedSpecial(ep, entityKind);
       episodes.push({
-        season: ep.unit_kind === "special" ? 0 : ((!forceSeason && ep.season != null) ? ep.season : defaultSeason),
+        season: special ? 0 : ((!forceSeason && ep.season != null && ep.unit_kind !== "special") ? ep.season : defaultSeason),
         unit_kind: ep.unit_kind,
-        display_season: ep.display_season != null ? ep.display_season : (ep.unit_kind === "special" ? defaultSeason : undefined),
+        display_season: ep.display_season != null ? ep.display_season : (special ? defaultSeason : undefined),
         episode: epNum,
         title: ep.title || ("Episode " + epNum),
         overview: ep.overview || "",
@@ -431,7 +439,7 @@
         runtime_mins: ep.runtime_mins != null ? ep.runtime_mins : null,
         rating: ep.rating != null ? ep.rating : null,
         still_path: ep.still_path || null,
-        progress: ep.unit_kind === "special" && ep.progress
+        progress: special && ep.progress
           ? Object.assign({}, ep.progress, { season: 0, episode: epNum }) : ep.progress || null
       });
     }
@@ -511,7 +519,7 @@
         season_number: 1,
         work_id: activeWorkId,
         media_id: item.id,
-        entity_kind: item.kind === "movie" ? "movie" : "cour",
+        entity_kind: work.entity_kind || (item.kind === "movie" ? "movie" : "cour"),
         name: item.title || "Season 1",
         overview: "",
         episode_count: work.total_units != null ? work.total_units : fallbackEps,
@@ -525,7 +533,8 @@
       : ((units && Array.isArray(units.episodes)) ? units.episodes
       : ((units && Array.isArray(units.units)) ? units.units
       : (Array.isArray(work.units) ? work.units : (Array.isArray(work.episodes) ? work.episodes : []))));
-    var episodes = mapWorkUnitsToEpisodes(rawEps, activeSeason, false);
+    var activePart = seasons[activeSeason - 1];
+    var episodes = mapWorkUnitsToEpisodes(rawEps, activeSeason, false, activePart && activePart.entity_kind);
 
     var out = {
       item: item,
@@ -540,7 +549,8 @@
       var nuWorkId = nu.work_id != null ? nu.work_id : activeWorkId;
       var nuSeason = seasonIndexByWorkId[String(nuWorkId)] || activeSeason;
       var nuUnit = Math.max(1, nu.unit || 1);
-      var special = nu.unit_kind === "special" || nu.season === 0;
+      var nextPart = seasons[nuSeason - 1];
+      var special = isAttachedSpecial(nu, nextPart && nextPart.entity_kind);
       out.next_up = {
         season: special ? 0 : nuSeason,
         display_season: nu.display_season != null ? nu.display_season : (special ? nuSeason : undefined),
@@ -554,7 +564,7 @@
   }
 
   // Adapt paginated `/api/v1/works/{work_id}/units` rows into the canonical `SeasonEpisodesResponse` shape.
-  function adaptWorkUnitsToSeason(unitsJson, seasonNumber, rootMediaId, partName) {
+  function adaptWorkUnitsToSeason(unitsJson, seasonNumber, rootMediaId, partName, entityKind) {
     var parsed = null;
     try { parsed = typeof unitsJson === "string" ? JSON.parse(unitsJson) : unitsJson; } catch (_) { parsed = null; }
     var rawEps = Array.isArray(parsed) ? parsed
@@ -568,7 +578,7 @@
       season_number: sn,
       name: partName || ("Part " + sn),
       overview: "",
-      episodes: mapWorkUnitsToEpisodes(rawEps, sn, true)
+      episodes: mapWorkUnitsToEpisodes(rawEps, sn, true, entityKind)
     });
   }
 
@@ -658,7 +668,7 @@
     var previous = this._nativeParts[work];
     if (previous && id === work) return;
     var key = previous ? previous.key : (this._liveProgress[work] ? work : id);
-    this._nativeParts[work] = this._nativeParts[id] = { key: key, media_id: id, film: part.entity_kind === "movie" };
+    this._nativeParts[work] = this._nativeParts[id] = { key: key, media_id: id, film: part.entity_kind === "movie", entity_kind: part.entity_kind };
   };
 
   function indexedPosition(live, season, episode) {
@@ -1719,7 +1729,8 @@
     var revision = this.savedRevision;
     return this._fetchAllWorkUnits(wid, 0, this.episodeQuery()).then(this.forViewer(function (allUnits) {
       if (revision !== self.savedRevision) return self.getWorkSeasonRaw(workId, seasonNumber, rootMediaId, partName);
-      var adapted = adaptWorkUnitsToSeason(allUnits, sn, rootMediaId || ("work:" + wid), partName);
+      var part = self._nativeParts["work:" + wid];
+      var adapted = adaptWorkUnitsToSeason(allUnits, sn, rootMediaId || ("work:" + wid), partName, part && part.entity_kind);
       return index(adapted);
     }));
   };

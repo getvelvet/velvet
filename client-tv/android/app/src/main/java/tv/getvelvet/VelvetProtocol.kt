@@ -1315,8 +1315,8 @@ object MediaIds {
      * Spine part (the plan's "season 2" of the work), so the season is a spine index. A part's
      * own wire id always travels with wire season 1, which stays bound by identity.
      */
-    fun namesSpinePart(mediaId: String, season: Int?): Boolean =
-        isNativeWork(mediaId) && season != null && season > 1
+    fun namesSpinePart(mediaId: String, season: Int?, displaySeason: Int? = null): Boolean =
+        isNativeWork(mediaId) && season != null && (season > 1 || (season == 0 && (displaySeason ?: 0) > 0))
 
     /** `tv:<id>` is what the catalog calls `series:<id>`. Anything else is unchanged. */
     fun normalize(mediaId: String): String =
@@ -3266,7 +3266,7 @@ object WorkDetailAdapter {
                     .put("season_number", 1)
                     .put("work_id", activeWorkId)
                     .put("media_id", mediaId)
-                    .put("entity_kind", if (item.str("kind") == "movie") "movie" else "cour")
+                    .put("entity_kind", workDetail.str("entity_kind") ?: if (item.str("kind") == "movie") "movie" else "cour")
                     .put("name", item.str("title") ?: "Season 1")
                     .put("overview", "")
                     .put("episode_count", epCount)
@@ -3276,7 +3276,8 @@ object WorkDetailAdapter {
             )
         }
 
-        val episodesArr = adaptUnits(allUnitsOverride ?: workDetail.optJSONArray("units"), activeSeason)
+        fun partKind(number: Int) = seasonsArr.optJSONObject(number - 1)?.str("entity_kind")
+        val episodesArr = adaptUnits(allUnitsOverride ?: workDetail.optJSONArray("units"), activeSeason, partKind(activeSeason))
         val out = JSONObject()
             .put("item", item)
             .put("seasons", seasonsArr)
@@ -3291,7 +3292,7 @@ object WorkDetailAdapter {
             val nuWorkId = nu.longOrNull("work_id") ?: activeWorkId
             val nuSeason = seasonIndexByWorkId[nuWorkId] ?: activeSeason
             val nuUnit = nu.optInt("unit", 1).coerceAtLeast(1)
-            val special = nu.str("unit_kind") == "special" || nu.intOrNull("season") == 0
+            val special = nu.isAttachedSpecial(partKind(nuSeason))
             out.put(
                 "next_up",
                 JSONObject()
@@ -3312,8 +3313,9 @@ object WorkDetailAdapter {
         rootMediaId: String,
         name: String? = null,
         overview: String = "",
+        entityKind: String? = null,
     ): JSONObject {
-        val episodesArr = adaptUnits(units, seasonNumber)
+        val episodesArr = adaptUnits(units, seasonNumber, entityKind)
         return JSONObject()
             .put("media_id", rootMediaId)
             .put("tmdb_id", 0)
@@ -3332,6 +3334,8 @@ object WorkDetailAdapter {
             rootMediaId = rootMediaId,
             name = rawItem?.str("title") ?: "Part $seasonNumber",
             overview = rawItem?.str("overview").orEmpty(),
+            entityKind = workDetail.optJSONArray("spine")?.optJSONObject(seasonNumber - 1)?.str("entity_kind")
+                ?: workDetail.str("entity_kind"),
         )
     }
 
@@ -3429,11 +3433,17 @@ object WorkDetailAdapter {
         )
     }
 
-    private fun adaptUnits(units: JSONArray?, seasonNumber: Int): JSONArray {
+    // Standalone AniList SPECIAL entries own ordinary season-one units. An attached
+    // special shares a cour with regular episodes and uses canonical season zero.
+    private fun JSONObject.isAttachedSpecial(entityKind: String?): Boolean =
+        intOrNull("season") == 0 || (str("unit_kind") == "special" &&
+            (entityKind != "special" || intOrNull("display_season") != null))
+
+    private fun adaptUnits(units: JSONArray?, seasonNumber: Int, entityKind: String?): JSONArray {
         val out = JSONArray()
         for (u in units?.objects().orEmpty()) {
             val epNum = u.optInt("unit", 1).coerceAtLeast(1)
-            val special = u.str("unit_kind") == "special"
+            val special = u.isAttachedSpecial(entityKind)
             val season = if (special) 0 else seasonNumber
             val aired = u.optBoolean("is_aired", true)
             val airDate: Any = if (!aired) {

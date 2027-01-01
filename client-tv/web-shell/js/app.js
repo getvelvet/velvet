@@ -173,6 +173,8 @@
     toastTimer: 0,
     // TMDb id, or the `tt…` of a show only its IMDb id is known of.
     activeSeriesTmdb: 0,
+    episodeRequest: null,
+    hybridLibrary: false,
     discoveryRetry: 0,
     discoveryGen: 0,
     discoveryWarming: false,
@@ -1275,6 +1277,9 @@
       }
     }
 
+    var host = workSeason != null ? workSeason : mediaSeason;
+    var special = isNativeWork && ev.season === 0;
+    if (special && host == null) return false;
     var targetSeason;
     var scope;
     var targetEpisode = ev.episode;
@@ -1286,13 +1291,14 @@
     } else {
       if (ev.scope === "title" || ev.kind === "movie" || /^movie:/i.test(rawIncoming)) return false;
       if (incomingTitle !== queueTitle && workSeason == null && mediaSeason == null) return false;
-      targetSeason = workSeason != null ? workSeason : (mediaSeason != null ? mediaSeason : ev.season);
+      targetSeason = special || host == null ? ev.season : host;
       scope = ev.scope || (targetEpisode != null ? "episode" : (targetSeason != null ? "season" : null));
       if (scope !== "episode" && scope !== "season") return false;
     }
     var changed = false;
 
-    function matchesUnit(seasonNum, epNum) {
+    function matchesUnit(seasonNum, epNum, bucket) {
+      if (special && host !== bucket) return false;
       if (targetSeason == null || seasonNum !== targetSeason) return false;
       if (scope === "season") return true;
       return targetEpisode != null && epNum === targetEpisode;
@@ -1307,7 +1313,7 @@
         if (q.next_episode && epSeason === q.next_episode.season && ep.episode === q.next_episode.episode) {
           nextEpRow = ep;
         }
-        if (!matchesUnit(epSeason, ep.episode)) continue;
+        if (!matchesUnit(epSeason, ep.episode, q.loaded_season)) continue;
         if (scope === "season" && ev.watched && !isEpisodeAired(ep, todayIso)) continue;
         var wasWatched = !!(ep.progress && (ep.progress.watched || ep.progress.percent >= 98));
         if (ev.watched) {
@@ -1321,7 +1327,7 @@
         }
       }
     }
-    if (q.next_episode && matchesUnit(q.next_episode.season, q.next_episode.episode)) {
+    if (q.next_episode && matchesUnit(q.next_episode.season, q.next_episode.episode, q.next_episode.display_season == null ? q.container_season : q.next_episode.display_season)) {
       var nextAired = scope !== "season" || !ev.watched ||
         (isEpisodeAired(q.next_episode, todayIso) && (!nextEpRow || isEpisodeAired(nextEpRow, todayIso)));
       if (nextAired && !!q.next_episode.watched !== ev.watched) {
@@ -1579,6 +1585,9 @@
     }
     state.seriesGen += 1;
     state.activeSeriesTmdb = state.activeWorkId = 0;
+    state.episodeRequest = null;
+    state.hybridLibrary = false;
+    state.brain.ownedOnly = false;
     state.workSpines = Object.create(null);
     state.lastHomeRaw = "";
     state.radarHomeStale = false;
@@ -1642,6 +1651,7 @@
     if ((cmd.cmd === "play_media" || cmd.cmd === "play_next_episode" || cmd.cmd === "play_stream") &&
         !playbackViewerMatches(cmd, brain.viewer)) return;
 
+    if (/^load_(series|season|work|work_season)$/.test(cmd.cmd)) state.episodeRequest = cmd;
     switch (cmd.cmd) {
       case "select_profile":
         return syncProfiles(cmd);
@@ -2113,7 +2123,7 @@
       blur_unwatched_episodes: cmd.blur_unwatched_episodes === true,
       reduced_motion: !!cmd.reduced_motion
     };
-    state.brain.ownedOnly = patch.owned_only;
+    syncEpisodeFilter(patch.owned_only);
     applyPosterSize(patch.poster_size);
     saveLocalTvPrefs(patch);
     if (state.brain.viewer.id === "guest") return;
@@ -2179,8 +2189,18 @@
     }
   }
 
+  function syncEpisodeFilter(preference) {
+    var effective = !!preference && state.hybridLibrary;
+    if (state.brain.ownedOnly === effective) return;
+    state.brain.ownedOnly = effective;
+    if (state.episodeRequest && state.core.u32("screen_mode") === ABI.ScreenMode.series_detail) {
+      // Reissue the current detail or selected season. Its new generation retires stale replies.
+      executeCommand(state.episodeRequest);
+    }
+  }
+
   function resetAllLocalSettings() {
-    state.brain.ownedOnly = false;
+    syncEpisodeFilter(false);
     resetLocalTvPrefs();
     resetCaptionPreferences();
     if (state.brain.viewer.id === "guest") return;
@@ -6059,7 +6079,10 @@
     return brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (raw) {
       if (gen !== state.discoveryGen) return;
       var catalog = JSON.parse(raw);
-      var shown = JSON.stringify(catalog.categories);
+      var library = catalog.library;
+      state.hybridLibrary = !!library && library.enabled === true && library.library_only !== true;
+      syncEpisodeFilter(loadLocalTvPrefs().owned_only === true);
+      var shown = JSON.stringify([catalog.categories, library]);
       state.discoveryWarming = catalog.addon_catalogs_warming === true;
       // A retry that learned nothing new leaves the screen alone.
       if (!retry || retry.shown !== shown) {
@@ -6480,6 +6503,7 @@
     }
     if (kind === "play_media" && ev.media_id) {
       var play = Object.assign({}, ev, { cmd: "play_media", stream_id: ev.season_pick || ev.stream_id });
+      if (play.season === 0 && play.display_season > 0 && /^(?:al|work):/.test(play.media_id)) play.season_is_spine = true;
       var expected = state.pendingAudience ? state.pendingAudience.id : state.selectingViewer;
       if (brain.viewer.id == null || (expected && expected !== brain.viewer.id)) {
         // Throws can follow device_list immediately. Queue only an explicit
@@ -6642,7 +6666,7 @@
     };
 
     var tvPrefs = loadLocalTvPrefs();
-    brain.ownedOnly = tvPrefs.owned_only === true;
+    brain.ownedOnly = false; // Wait for this Brain’s library capabilities.
     applyPosterSize(tvPrefs.poster_size || "regular");
     var bootFlags = (tvPrefs.reduced_motion ? FLAG_REDUCED_MOTION : 0) | Platform.info.coreFlag;
 

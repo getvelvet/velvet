@@ -25,9 +25,15 @@ import androidx.media3.exoplayer.video.VideoRendererEventListener
 import java.nio.ByteBuffer
 
 // A positive delay presents video earlier relative to audio. Keep the source timestamps,
-// audio master clock (PCM or encoded HDMI), Speech Clock and cadence probe unchanged.
-internal fun videoReleasePositionUs(positionUs: Long, audioDelayMs: Int): Long =
-    positionUs + audioDelay(audioDelayMs) * 1_000L
+// audio master clock (PCM or encoded HDMI) and cadence probe unchanged. The first frame
+// after a stream change must reach the stream start before the player clock can advance.
+internal fun videoReleasePositionUs(positionUs: Long, audioDelayMs: Int, ready: Boolean = true): Long =
+    if (ready) positionUs + audioDelay(audioDelayMs) * 1_000L else positionUs
+
+// A configured lead can make on-time video look up to 500 ms late. Keep normal frame
+// catch-up, but only flush to a keyframe for real lateness beyond that lead.
+internal fun keyframeEarlyUs(earlyUs: Long, audioDelayMs: Int): Long =
+    earlyUs + audioDelay(audioDelayMs).coerceAtLeast(0) * 1_000L
 
 /**
  * Pure Dolby Vision base-layer compatibility rules shared between the MKV extractor seam and
@@ -202,10 +208,13 @@ internal open class VelvetVideoRenderer(
         isLastBuffer: Boolean,
         format: Format,
     ): Boolean = super.processOutputBuffer(
-        videoReleasePositionUs(positionUs, audioDelayMs()), elapsedRealtimeUs, codec, buffer,
+        videoReleasePositionUs(positionUs, audioDelayMs(), isReady), elapsedRealtimeUs, codec, buffer,
         bufferIndex, bufferFlags, sampleCount, bufferPresentationTimeUs, isDecodeOnlyBuffer,
         isLastBuffer, format,
     )
+
+    override fun shouldDropBuffersToKeyframe(earlyUs: Long, elapsedRealtimeUs: Long, isLastBuffer: Boolean): Boolean =
+        super.shouldDropBuffersToKeyframe(keyframeEarlyUs(earlyUs, audioDelayMs()), elapsedRealtimeUs, isLastBuffer)
 
     override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int {
         val allowDv = allowDolbyVision()

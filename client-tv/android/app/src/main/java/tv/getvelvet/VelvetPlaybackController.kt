@@ -1166,19 +1166,26 @@ class VelvetPlaybackController(
         if (mode == Mode.MEDIA && !isHoldingMediaForFallback) notifyDropDiscontinuity()
         if (!isMeantToPlay && switchResume == null) return
         ignoreNoisyUntilMs = SystemClock.elapsedRealtime() + holdMs
-        if (delayMs == 0L) return
+        if (delayMs == 0L) {
+            resumeSwitchPause()
+            return
+        }
         val p = player ?: return
         cancelSwitchResume()
         // Install the timer before pause() so synchronous callbacks know who owns this pause.
-        val resume = Runnable {
-            switchResume = null
-            if (player === p && mode == Mode.MEDIA && !isHoldingMediaForFallback &&
-                !isHoldingForRecovery && p.playbackState != Player.STATE_ENDED && p.playerError == null
-            ) p.play()
-        }
+        val resume = Runnable { if (player === p) resumeSwitchPause() }
         switchResume = resume
         mainHandler.postDelayed(resume, delayMs)
         p.pause()
+    }
+
+    private fun resumeSwitchPause() {
+        if (switchResume == null) return
+        cancelSwitchResume()
+        val p = player ?: return
+        if (mode == Mode.MEDIA && !isHoldingMediaForFallback && !isHoldingForRecovery &&
+            p.playbackState != Player.STATE_ENDED && p.playerError == null
+        ) p.play()
     }
 
     private fun cancelSwitchResume() {
@@ -1218,13 +1225,13 @@ class VelvetPlaybackController(
 
     fun toggle() {
         cancelSwitchResume()
-        ignoreNoisyUntilMs = 0L
         if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         if (isHoldingForRecovery) {
             setRecoveryPlayWhenReady(!recoveryPlayWhenReady())
             return
         }
         val p = player ?: return
+        if (p.playWhenReady) ignoreNoisyUntilMs = 0L
         p.playWhenReady = !p.playWhenReady
     }
 
@@ -1242,6 +1249,7 @@ class VelvetPlaybackController(
         val counters = p.videoDecoderCounters
         session?.dropRate?.onSeek(SystemClock.elapsedRealtime(), snapshotDroppedCount(counters), counters)
         p.seekTo(target)
+        resumeSwitchPause()
         listener.onPlaybackChanged()
     }
 
@@ -2238,7 +2246,7 @@ class VelvetPlaybackController(
             val windows = speechWindows ?: return
             val p = player ?: return
             if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
-            val pos = p.currentPosition.coerceAtLeast(0L)
+            val pos = captionPositionMs(p.currentPosition, audioDelayMs)
             val duration = p.duration
             windows.update(pos, duration)
             val timed = windows.at(pos)
@@ -2408,7 +2416,7 @@ class VelvetPlaybackController(
             player?.currentPosition?.coerceAtLeast(0L) ?: SystemClock.elapsedRealtime()
         }
         // The timed window paints this position, companion included.
-        if (speechWindows?.at(player?.currentPosition?.coerceAtLeast(0L) ?: 0L) != null) {
+        if (speechWindows?.at(captionPositionMs(player?.currentPosition ?: 0L, audioDelayMs)) != null) {
             val extra = if (forcedOverlayEnabled) snapshot.companionCues else emptyList()
             if (speechPainted == null || speechPainted?.second != extra) {
                 rescheduleSpeechTick()
@@ -2855,11 +2863,12 @@ class VelvetPlaybackController(
                 val isFastProgressiveMkv = local != null &&
                     local.mimeType == MimeTypes.VIDEO_MATROSKA &&
                     local.subtitleConfigurations.isEmpty()
-                return if (isFastProgressiveMkv) {
+                val source = if (isFastProgressiveMkv) {
                     progressiveMkvFactory.createMediaSource(mediaItem)
                 } else {
                     defaultMediaSourceFactory.createMediaSource(mediaItem)
                 }
+                return if (audioDelayMs == 0) source else CaptionTimingSource(source, audioDelayMs)
             }
         }
         return ExoPlayer.Builder(context, renderers)

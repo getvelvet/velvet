@@ -302,8 +302,8 @@ pub const MediaItem = struct {
     /// Ended-series run (`velvet_proto::SeriesRun`): the One-Weekend Miniseries lens leads with it.
     run: ?SeriesRun = null,
     /// Provenance follows the card through Detail and Seasons, including after feed eviction.
-    owned: bool = false,
-    ended: bool = false,
+    owned: ?bool = null,
+    ended: ?bool = null,
     /// `print_ready == "4K ready"`: a verified cached 4K print exists for THIS TV.
     print_ready: bool = false,
     /// Whether this title is in the household Saved ("save for later") list.

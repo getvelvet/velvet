@@ -240,9 +240,36 @@ class ProtocolV2Test {
         assertEquals(0 to 1, ProgressReports.wireUnit(queued))
         assertEquals(72L, queued.effectiveWireWorkId)
         assertEquals(2, queued.displaySeason)
+        assertTrue(MediaIds.namesSpinePart("work:71", 0, 2))
+        assertFalse(MediaIds.namesSpinePart("work:71", 0))
+        val first = JSONObject("""{"episodes":[{"season":0,"episode":1}]}""")
+        queue.mergeSeason(1, first)
+        assertTrue(queue.applyWatchedChanged("work:72", "episode", true, 0, 1, 72L))
+        assertTrue(special.getJSONObject("progress").getBoolean("watched"))
+        assertFalse(rows.getJSONObject(0).getJSONObject("progress").optBoolean("watched"))
+        assertFalse(queue.episodesFor(1).single().has("progress"))
+        assertTrue(queue.applyWatchedChanged("work:72", "episode", false, 0, 1, 72L))
         val cache = EpisodeProgress()
-        cache.remember(context, special.getJSONObject("progress"))
+        cache.remember(context, context.item!!.getJSONObject("progress"))
         assertEquals(0.0, cache.apply(context.copy(season = 2, displaySeason = null, item = null)).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun standaloneSpecialUsesTheWorkLocalSeasonForDetailPagesAndNextUp() {
+        val raw = JSONObject("""{"work_id":74,"spine":[{"work_id":74,"entity_kind":"special"}],
+            "units":[{"unit":1,"unit_kind":"special","progress":{"position_secs":110}}],
+            "next_up":{"unit_kind":"special","unit":1}}""")
+        val detail = WorkDetailAdapter.toSeriesDetailJson(raw)
+        val page = WorkDetailAdapter.toSeasonEpisodesJson(raw, 1, "work:74")
+        for (payload in listOf(detail, page)) {
+            val row = payload.getJSONArray("episodes").getJSONObject(0)
+            assertEquals(1, row.getInt("season"))
+            assertEquals(1, row.getJSONObject("progress").getInt("season"))
+        }
+        assertEquals(1, detail.getJSONObject("next_up").getInt("season"))
+        val play = WorkDetailAdapter.bindSpinePart(PlayContext.of("work:74", detail.getJSONObject("item"), 1, 1), detail)
+        assertEquals(1 to 1, ProgressReports.wireUnit(play))
+        assertEquals(110.0, play.resumeSecs(), 0.0)
     }
 
     @Test

@@ -246,6 +246,7 @@ fn withDefault(s: *wire.String, fallback: []const u8) void {
 fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
     out.* = .{ .id = &.{}, .title = &.{}, .overview = &.{} };
     var text = MediaText{};
+    var status_ended: ?bool = null;
     var genres = GenreText{};
     defer genres.overflow.deinit(r.a);
     var obj = Object{};
@@ -267,6 +268,7 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
         backdrop_is_composed,
         run,
         status,
+        ended,
         owned,
         print_ready,
         saved,
@@ -296,8 +298,9 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
         .poster_has_title => out.poster_has_title = (try r.boolean()) orelse true,
         .backdrop_is_composed => out.backdrop_is_composed = (try r.boolean()) orelse false,
         .run => out.run = try seriesRun(r),
-        .status => out.ended = try endedStatus(r),
-        .owned => out.owned = (try r.boolean()) orelse false,
+        .status => status_ended = try endedStatus(r),
+        .ended => out.ended = try r.boolean(),
+        .owned => out.owned = try r.boolean(),
         .print_ready => {
             const s = try r.text();
             var buf: [8]u8 = undefined;
@@ -310,6 +313,7 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
         .genres => try genres.read(r),
         inline else => |k| @field(text, @tagName(k)) = try r.text(),
     };
+    out.ended = out.ended orelse status_ended;
     withDefault(&text.id, "unknown");
     withDefault(&text.title, "Untitled");
     out.wire_text = try packItemText(r.a, out, &text, &genres);
@@ -408,7 +412,7 @@ fn rails(r: *Cursor, home: *types.HomeSnapshot) Error![]types.HomeRail {
         try defaultString(r.a, &rail.title, "Browse");
         // Wait for the complete rail. JSON may put the items before the rail ID.
         if (std.mem.startsWith(u8, rail.id, "library:")) {
-            for (rail.items) |*item| item.owned = true;
+            for (rail.items) |*item| item.owned = item.owned orelse true;
         }
         if (std.mem.startsWith(u8, rail.id, "newly_ready_")) {
             for (rail.items) |*item| {
@@ -457,7 +461,7 @@ pub fn parseFeedPage(a: Allocator, bytes: []const u8) !types.FeedPage {
     try r.finish();
     try defaultString(a, &out.feed, "feed");
     if (std.mem.startsWith(u8, out.feed, "library:")) {
-        for (out.items) |*item| item.owned = true;
+        for (out.items) |*item| item.owned = item.owned orelse true;
     }
     try defaultString(a, &out.section, "movies");
     return out;
@@ -689,15 +693,21 @@ pub fn parseSeriesPayload(a: Allocator, bytes: []const u8) !types.SeriesPayload 
     errdefer season_out.deinit(a);
     var has_item = false;
     var has_episodes = false;
+    var owned: ?bool = null;
+    var ended: ?bool = null;
+    var status_ended: ?bool = null;
     var active_season: ?u16 = null;
     var obj = Object{};
     defer obj.deinit(a);
-    const Key = enum { item, seasons, episodes, next_up, active_season, work_native, request_media_id, media_id, name, tmdb_id, season };
+    const Key = enum { item, owned, ended, status, seasons, episodes, next_up, active_season, work_native, request_media_id, media_id, name, tmdb_id, season };
     while (try r.field(Key, &obj)) |key| switch (key) {
         .item => if (try r.begin('{')) {
             has_item = true;
             try mediaItem(&r, &detail.item);
         },
+        .owned => owned = try r.boolean(),
+        .ended => ended = try r.boolean(),
+        .status => status_ended = try endedStatus(&r),
         .seasons => detail.seasons = try seasons(&r),
         .episodes => {
             has_episodes = true;
@@ -715,6 +725,8 @@ pub fn parseSeriesPayload(a: Allocator, bytes: []const u8) !types.SeriesPayload 
     try r.finish();
     if (has_item) {
         season_out.deinit(a);
+        detail.item.owned = owned orelse detail.item.owned;
+        detail.item.ended = ended orelse detail.item.ended orelse status_ended;
         detail.active_season = active_season orelse if (detail.episodes.len != 0) detail.episodes[0].season else if (detail.seasons.len != 0) detail.seasons[0].season_number else 1;
         return .{ .detail = detail };
     }

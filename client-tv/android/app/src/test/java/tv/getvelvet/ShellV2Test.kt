@@ -246,7 +246,9 @@ class ShellV2Test {
 
     @Test
     fun perTvEpisodeFilterReachesSeriesSeasonAndPagedWork() {
+        discoveryBody = """{"categories":[],"library":{"enabled":true,"library_only":false}}"""
         val controller = boot()
+        await("hybrid discovery") { saw("GET /api/v1/anime/discovery") }
         val activity = controller.get()
         activity.onEngineCommand("""{"cmd":"set_playback_settings","owned_only":true,"audio_delay_ms":-125,"frame_rate_delay_secs":8}""")
         activity.onEngineCommand("""{"cmd":"load_series","tmdb_id":105248,"media_id":"series:105248"}""")
@@ -262,6 +264,31 @@ class ShellV2Test {
                 saw("GET /api/v1/works/42?inline_specials=1&owned_only=1") &&
                 saw("GET /api/v1/works/42/units?inline_specials=1&owned_only=1&from=1&limit=100")
         }
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun ownedOnlyReloadsTheOpenSeriesAndFollowsDiscoveryWithoutForgettingThePreference() {
+        val controller = boot()
+        val activity = controller.get()
+        val engine = Recorder().also { activity.engine = it }
+        val all = "GET /api/v1/series/105248?inline_specials=1"
+        val filtered = "$all&owned_only=1"
+        activity.onEngineCommand("""{"cmd":"set_playback_settings","owned_only":true}""")
+        activity.onEngineCommand("""{"cmd":"load_series","tmdb_id":105248,"media_id":"series:105248"}""")
+        await("no library") { saw(all) && engine.series.isNotEmpty() }
+        fun discovery(only: Boolean) {
+            requests.clear()
+            discoveryBody = """{"categories":[],"library":{"enabled":true,"library_only":$only}}"""
+            activity.onBrainVerified()
+            await("filter refreshed") { saw(if (only) all else filtered) }
+        }
+        discovery(false)
+        discovery(true)
+        discovery(false)
+        requests.clear()
+        activity.onEngineCommand("""{"cmd":"set_playback_settings","owned_only":false}""")
+        await("open series refreshed") { saw(all) }
         controller.pause().stop().destroy()
     }
 
