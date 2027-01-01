@@ -1239,6 +1239,8 @@ pub const HistoryActionKind = enum {
     external_watched,
     /// Something was watched or unwatched, in any scope, and no card needs to be told.
     watch_changed,
+    /// Where another screen is in a folder video or extra. Moves it in the lists that show it, and nothing else.
+    clip_progress,
     profiles,
     radar,
 
@@ -1246,7 +1248,7 @@ pub const HistoryActionKind = enum {
     pub fn changesWatchState(self: HistoryActionKind) bool {
         return switch (self) {
             .remove, .restore, .external_remove, .mark_watched, .external_watched, .watch_changed => true,
-            .set_saved, .external_saved, .profiles, .radar => false,
+            .set_saved, .external_saved, .clip_progress, .profiles, .radar => false,
         };
     }
 
@@ -1259,6 +1261,7 @@ pub const HistoryActionKind = enum {
         if (std.mem.eql(u8, s, "external_saved")) return .external_saved;
         if (std.mem.eql(u8, s, "external_watched")) return .external_watched;
         if (std.mem.eql(u8, s, "watch_changed")) return .watch_changed;
+        if (std.mem.eql(u8, s, "clip_progress")) return .clip_progress;
         if (std.mem.eql(u8, s, "profiles")) return .profiles;
         if (std.mem.eql(u8, s, "radar")) return .radar;
         return null;

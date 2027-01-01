@@ -253,6 +253,8 @@ class MainActivity :
     private var searchEntities: Pair<String, JSONArray>? = null
     private val mediaIndex = HashMap<String, JSONObject>()
     private val remoteWatchStates = RemoteWatchStates()
+    /** Folder videos and extras seen so far. */
+    private val clipIds = HashSet<String>()
 
     /** Titles from feeds and series screens. A home refresh rebuilds the index, not these. */
     private val browsedItems = object : LinkedHashMap<String, JSONObject>(64, 0.75f, true) {
@@ -2103,6 +2105,7 @@ class MainActivity :
         sources = null
         inFlightFeed = null
         remoteWatchStates.clear()
+        clipIds.clear()
         mediaIndex.clear()
         browsedItems.clear()
         recentSelfRemovals.clear()
@@ -2748,7 +2751,7 @@ class MainActivity :
                     .onFailure { contentBlockedNotice(it)?.let(::showNotice) }
                 engine?.setCollectionJson(
                     result.fold({ it.raw }) {
-                        if (brain.isNotFound(it)) EnginePayloads.COLLECTION_MISSING else EnginePayloads.REQUEST_FAILED
+                        if (isRemoved(it)) EnginePayloads.COLLECTION_MISSING else EnginePayloads.REQUEST_FAILED
                     },
                     command.gen,
                 )
@@ -2757,10 +2760,12 @@ class MainActivity :
                 extrasRequest,
                 fetch = { brain.fetchExtras(command, it) },
             ) { result ->
-                // A title without extras looks the same as one whose extras never came.
                 result.onSuccess {
                     indexClips(it.json.optJSONArray("extras"))
                     engine?.setExtrasJson(it.raw, command.gen)
+                }.onFailure {
+                    // Otherwise a title without extras looks the same as one whose extras never came.
+                    if (isRemoved(it)) engine?.setExtrasJson(EnginePayloads.NO_EXTRAS, command.gen)
                 }
             }
             is EngineCommand.LoadSeries -> loadSeries(command)
@@ -3666,11 +3671,15 @@ class MainActivity :
         if (remoteWatchStates.changedBy(mediaId, progress)) {
             engine?.setHistoryActionJson(EnginePayloads.watchChanged(mediaId))
         }
+        val id = MediaIds.normalize(mediaId)
+        // A show or work kept in the cache lists its extras with the place they were left at.
+        val isClip = progress.intOrNull("season") == null && progress.intOrNull("episode") == null &&
+            (id in clipIds || !id.startsWith("movie:"))
+        if (isClip) responses.invalidate(id)
         val snapshot = playback.snapshot()
         val session = snapshot.session.takeIf { snapshot.mode == VelvetPlaybackController.Mode.MEDIA }
         val playing = session?.context
         if (session != null && playing != null) {
-            val id = MediaIds.normalize(mediaId)
             if (id == MediaIds.normalize(playing.mediaId) || id == MediaIds.normalize(playing.effectiveWireMediaId)) {
                 val (season, episode) = ProgressReports.wireUnit(playing)
                 val sameUnit = progress.intOrNull("season") == season && progress.intOrNull("episode") == episode
@@ -3682,6 +3691,11 @@ class MainActivity :
             }
         }
         MediaIds.lookup(mediaIndex, mediaId)?.put("progress", progress)
+        if (isClip) {
+            remoteWatchStates.noteClip(id, progress, responses.revision)
+            // The folder or extras on screen follow every report, whether or not a filter cares.
+            if (id in clipIds) engine?.setHistoryActionJson(EnginePayloads.clipProgress(mediaId, progress))
+        }
     }
 
     /**
@@ -3952,7 +3966,7 @@ class MainActivity :
                 if (key != null) result.onSuccess { payload ->
                     titles(payload)?.let { responses.put(key, payload.raw, it, asked) }
                 }
-                done(result)
+                done(result.map { withClipReports(it, asked) })
             }
         }
         read()
@@ -4077,20 +4091,30 @@ class MainActivity :
         fun isCurrent() = generation == request.generation && owner === brain.viewer && !isDestroyed
         fun read() {
             if (!isCurrent()) return
+            val asked = responses.revision
             val saved = brain.savedRevision
-            request.call = fetch { result ->
+            request.call = fetch { answer ->
                 if (!isCurrent()) return@fetch
                 // Tightened since it was asked: the list may name what this viewer may no longer see.
                 if (saved != brain.savedRevision) {
                     read()
                     return@fetch
                 }
+                val result = answer.map { withClipReports(it, asked) }
                 done(result)
                 result.onSuccess { if (engine != null) artwork.prefetchNext(it.artPlan) }
             }
         }
         progressGate.runAfterAllProgress(::read)
     }
+
+    /** [payload], asked for at cache revision [asked], with what other screens reported on its clips since. */
+    private fun withClipReports(payload: VelvetBrainClient.ParsedPayload, asked: Long): VelvetBrainClient.ParsedPayload =
+        if (remoteWatchStates.freshenClips(payload.json, asked)) payload.copy(raw = payload.json.toString()) else payload
+
+    /** The Brain's word that something is gone or not for this viewer, unlike an answer that never came. */
+    private fun isRemoved(error: Throwable): Boolean =
+        brain.isNotFound(error) || (error as? BrainHttpFailure)?.isContentBlocked == true
 
     /**
      * Each of [clips] (`CollectionEntry` or `ExtraItem`) plays under its own id, as a film. The
@@ -4099,6 +4123,7 @@ class MainActivity :
     private fun indexClips(clips: JSONArray?) {
         for (clip in clips?.objects().orEmpty()) {
             val id = clip.str("media_id") ?: clip.str("id") ?: continue
+            clipIds += MediaIds.normalize(id)
             val item = mediaIndex[id] ?: JSONObject().put("id", id).put("kind", "movie")
                 .putOpt("title", clip.str("title") ?: clip.str("filename"))
                 .putOpt("runtime_mins", clip.intOrNull("duration_secs")?.takeIf { it > 0 }?.let { (it + 59) / 60 })
@@ -4368,7 +4393,7 @@ class MainActivity :
                 focusPrefetchCall = brain.fetchWorkDetail(command.mediaId, null, prefetch = true) { result ->
                     if (generation != focusPrefetchGeneration) return@fetchWorkDetail
                     focusPrefetchCall = null
-                    result.onSuccess { payload ->
+                    result.map { withClipReports(it, asked) }.onSuccess { payload ->
                         workTitles(command.mediaId, payload.json)?.let { responses.put(key, payload.raw, it, asked) }
                         rememberWorkSpine(command.mediaId, payload.json)
                         val nativeId = payload.json.optJSONObject("item")?.str("id")
@@ -4386,7 +4411,7 @@ class MainActivity :
                 focusPrefetchCall = brain.fetchSeries(tmdbId, prefetch = true) { result ->
                     if (generation != focusPrefetchGeneration) return@fetchSeries
                     focusPrefetchCall = null
-                    result.onSuccess { payload ->
+                    result.map { withClipReports(it, asked) }.onSuccess { payload ->
                         showTitles(tmdbId, payload.json)?.let { responses.put(key, payload.raw, it, asked) }
                         indexSeries(tmdbId, command.mediaId, payload.json)
                         if (engine != null) artwork.prefetchNext(payload.artPlan)
@@ -4532,9 +4557,10 @@ class MainActivity :
             season == seasonGeneration && shownSeries?.mediaId == shown.mediaId
         val rootWorkId = workDetailCache[mediaId]?.optJSONObject("item")?.longOrNull("work_id")
             ?: fallbackWorkId
+        val asked = responses.revision
         brain.fetchWorkDetail(mediaId, rootWorkId) { result ->
             if (!isCurrent()) return@fetchWorkDetail
-            val payload = result.getOrNull() ?: return@fetchWorkDetail
+            val payload = withClipReports(result.getOrNull() ?: return@fetchWorkDetail, asked)
             rememberWorkSpine(mediaId, payload.json)
             val onScreen = shownSeries?.season
             if (onScreen == null || onScreen == payload.json.intOrNull("active_season")) {
@@ -4574,9 +4600,10 @@ class MainActivity :
             season == seasonGeneration && shownSeries?.tmdbId == shown.tmdbId
         val tmdbId = shown.tmdbId.takeIf { it > 0L }
 
+        val asked = responses.revision
         brain.fetchSeries(showId) { result ->
             if (!isCurrent()) return@fetchSeries
-            val payload = result.getOrNull() ?: return@fetchSeries
+            val payload = withClipReports(result.getOrNull() ?: return@fetchSeries, asked)
             val detail = payload.json
             if (tmdbId != null) {
                 indexSeries(tmdbId, shown.mediaId, detail)
@@ -6411,9 +6438,10 @@ class MainActivity :
                     }
                 }
                 if (workDetailCache[queue.seriesId] == null) {
+                    val asked = responses.revision
                     brain.fetchWorkDetail(queue.seriesId, queue.workId) { result ->
                         if (gen != playbackQueueGeneration || playbackQueue !== queue) return@fetchWorkDetail
-                        result.onSuccess { payload ->
+                        result.map { withClipReports(it, asked) }.onSuccess { payload ->
                             rememberWorkSpine(queue.seriesId, payload.json)
                             queue.mergeSeries(payload.json)
                             pushPlaybackQueueJson(queue)

@@ -1143,11 +1143,12 @@ pub const VelvetUi = struct {
         const tabs_focused = app.focus_zone == .top_tabs and !app.drawerOpen();
         const control_focused = app.hasLibrarySortControl() and app.libraryControlFocused();
         const active_tab = app.activeTopTabIndex();
-        // Sort and Filter keep their place, however many libraries have a tab.
+        // Sort and Filter keep their place, however many libraries have a tab. The spacer before them
+        // has a gap on both sides.
         var pill_buf: [32]u8 = undefined;
         const sort_lbl = self.fmt("Sort: {s}", .{app.library_sort.label()});
         const filter_lbl = self.fmt("{s}", .{app.library_filter.pillLabel(&pill_buf)});
-        const controls: f32 = if (app.hasLibrarySortControl()) self.libraryPillWidth(sort_lbl) + 14 + self.libraryPillWidth(filter_lbl) + TAB_GAP else 0;
+        const controls: f32 = if (app.hasLibrarySortControl()) self.libraryPillWidth(sort_lbl) + 14 + self.libraryPillWidth(filter_lbl) + TAB_GAP * 2 else 0;
         const shown = self.tabWindow(app, active_tab, CONTENT_W - controls);
         for (shown.first..shown.last) |i| {
             const active = (active_tab == i);

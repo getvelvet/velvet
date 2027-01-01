@@ -183,6 +183,7 @@
     seriesGen: 0,
     feedGen: 0,
     facetsGen: 0,
+    clipGens: { load_collection: 0, load_extras: 0 },
     playGen: 0,
     automaticGen: null,
     resolveSeq: 1,
@@ -243,6 +244,7 @@
     _drawerKey: "",
     _drawerActiveKey: "",
     _browseTabKey: "",
+    _tabsNeedFit: false,
     _browseStripKey: "",
     _hintsKey: "",
     _searchResKey: "",
@@ -1741,24 +1743,29 @@
       case "load_collection":
       case "load_extras":
         if (!brain.connected) return;
-        // What just stopped playing is among these, and its last progress may still be on the way.
-        // The engine checks `gen`, so an answer for a screen that was left changes nothing.
-        brain.progressSettled().then(brain.forViewer(function () {
-          return cmd.cmd === "load_collection" ? brain.getCollectionRaw(cmd.id) : brain.getExtrasRaw(cmd);
-        })).then(brain.forViewer(function (raw) {
-          core.feed(cmd.cmd === "load_collection" ? FK.collection : FK.extras, raw, cmd.gen || 0);
-          requestFrame();
-        })).catch(brain.forViewer(function (err) {
-          // A title without extras looks the same as one whose extras never came.
-          if (cmd.cmd === "load_extras") return;
-          if (err && err.status === 404) {
-            core.feed(FK.collection, '{"missing":true}', cmd.gen || 0);
-          } else {
-            notifyBlocked(err);
-            core.feedFailed(FK.collection, cmd.gen || 0);
-          }
-          requestFrame();
-        }));
+        (function (folder, clipGen) {
+          // The newest request of its kind, from the viewer who is still here. The engine checks
+          // `gen` too, but by then an older answer would have reset the bookmarks playback uses.
+          var ifNewest = function (callback) {
+            return brain.forViewer(function (value) { if (clipGen === state.clipGens[cmd.cmd]) return callback(value); });
+          };
+          // What just stopped playing is among these, and its last progress may still be on the way.
+          brain.progressSettled().then(ifNewest(function () {
+            return folder ? brain.getCollectionRaw(cmd.id, ifNewest) : brain.getExtrasRaw(cmd, ifNewest);
+          })).then(ifNewest(function (raw) {
+            core.feed(folder ? FK.collection : FK.extras, raw, cmd.gen || 0);
+            requestFrame();
+          })).catch(ifNewest(function (err) {
+            // Gone, or no longer for this viewer: nothing of it may stay on screen.
+            var removed = contentBlocked(err) || (!!err && err.status === 404);
+            // Otherwise a title without extras looks the same as one whose extras never came.
+            if (!folder && !removed) return;
+            if (folder) notifyBlocked(err);
+            if (removed) core.feed(folder ? FK.collection : FK.extras, folder ? '{"missing":true}' : '{"extras":[]}', cmd.gen || 0);
+            else core.feedFailed(FK.collection, cmd.gen || 0);
+            requestFrame();
+          }));
+        })(cmd.cmd === "load_collection", ++state.clipGens[cmd.cmd]);
         break;
 
       case "load_discovery":
@@ -3789,8 +3796,11 @@
   }
 
   // Every library can have a tab. When they don't fit, the whole ones around the open tab are
-  // shown, as in tabWindow of ui.zig, and Sort and Filter keep their place.
+  // shown, as in tabWindow of ui.zig, and Sort and Filter keep their place. A bar that is not on
+  // screen has no widths to go by, so applyFrameBlock fits it once it is.
   function fitTabs(bar, count, active) {
+    state._tabsNeedFit = !(bar.clientWidth > 0);
+    if (state._tabsNeedFit) return;
     var kids = bar.children;
     var i;
     for (i = 0; i < count; i++) kids[i].hidden = false;
@@ -5692,6 +5702,9 @@
     var browsing = sm === SM.browse;
     var browseVisible = browsing && sec !== SEC.settings && sec !== SEC.search;
     setHidden("view-browse", !browseVisible);
+    if (browseVisible && state._tabsNeedFit && snaps.browse) {
+      fitTabs($("tab-bar"), (snaps.browse.tabs || []).length, snaps.browse.tab);
+    }
     setHidden("view-detail", sm !== SM.detail);
     setHidden("view-series", sm !== SM.series_detail);
     setHidden("view-wall", sm !== SM.connection_wall);
@@ -7097,6 +7110,10 @@
         } else if (brain.watchStateOf(progress) !== wasAt) {
           // First heard of, started, finished or started over on another screen. Later reports only move the position.
           historyAction({ action: "watch_changed", ok: true, media_id: progress.media_id });
+        }
+        // The folder or extras on screen follow every report, whether or not a filter cares.
+        if (brain.movedClip(progress)) {
+          historyAction({ action: "clip_progress", ok: true, media_id: progress.media_id, latest_progress: progress });
         }
       }
       if (state.brain.connected && !(state.player && state.player.active)) {

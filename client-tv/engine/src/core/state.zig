@@ -2519,8 +2519,9 @@ pub const AppState = struct {
                 self.onLibraryFacetsFailed();
             }
         }
-        // An open folder may hold what this viewer may no longer see, or be gone. So may extras.
-        if (had_discovery and !self.playback.active) self.refreshClips();
+        // An open folder may hold what this viewer may no longer see, or be gone. So may extras. The
+        // first catalog brings the Library, and a title opened from a cached Home asks for its extras now.
+        if (!self.playback.active and (had_discovery or self.screen_mode != .collection)) self.refreshClips();
         if (was_library_enabled != self.library_enabled and self.drawer.open) {
             self.drawer_idx = if (on_profiles) self.drawerSections().len else self.drawerIndexOf(keep_sec);
         }
@@ -3360,6 +3361,7 @@ pub const AppState = struct {
 
         switch (payload.action) {
             .watch_changed => {},
+            .clip_progress => if (payload.latest_progress) |p| self.moveClipProgress(payload.media_id, p),
             .profiles => return self.applyProfiles(&payload.household, payload.ok),
             .radar => return self.applyRadar(&payload.household, payload.ok, payload.media_id, payload.season),
             .remove => {
@@ -7838,6 +7840,7 @@ pub const AppState = struct {
         if (self.detail_return_mode == .series_detail and self.series.item != null) {
             self.screen_mode = .series_detail;
             self.focus_zone = .series_episodes;
+            self.requestExtras(); // one of them may have played on Detail
             self.syncSeriesTargets(false);
             return;
         }
@@ -9303,9 +9306,11 @@ pub const AppState = struct {
         if (self.series_return_mode == .detail and self.detail_item != null) {
             self.screen_mode = .detail;
             self.focus_zone = .detail_actions;
+            self.requestExtras();
             if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, self.trailer_muted, true);
         } else {
             self.screen_mode = .browse;
+            self.extras_gen +%= 1; // nobody waits for the answer any more
             self.acknowledged_arrival = null;
             self.focus_zone = self.series_return_zone;
             self.reloadStaleBrowseFeed();
@@ -9586,13 +9591,20 @@ pub const AppState = struct {
         }
     }
 
-    /// Reads the clips on screen again: playback may have moved their progress, or ended.
+    /// Reads the clips on screen again: playback may have moved their progress, or ended. No extras
+    /// may only mean that the last answer never came, so those are asked for again too.
     fn refreshClips(self: *AppState) void {
         switch (self.screen_mode) {
             .collection => self.requestCollection(),
-            .detail => if (self.detail_extras.len > 0) self.requestExtras(),
-            .series_detail => if (self.series.extras.len > 0) self.requestExtras(),
+            .detail, .series_detail => self.requestExtras(),
             else => {},
+        }
+    }
+
+    /// Another screen plays `media_id`: its new place shows, and resumes, without reading the list again.
+    fn moveClipProgress(self: *AppState, media_id: []const u8, progress: types.WatchProgress) void {
+        for ([_][]clips.Clip{ self.collection.folder.clips, self.detail_extras, self.series.extras }) |list| {
+            if (clips.indexOf(list, media_id)) |i| list[i].progress = progress;
         }
     }
 
@@ -9605,7 +9617,8 @@ pub const AppState = struct {
             .series_detail => self.series.extras,
             else => return,
         };
-        if (clips.indexOf(listed, media_id) != null) self.refreshClips();
+        const unread = listed.len == 0 and self.screen_mode != .collection;
+        if (unread or clips.indexOf(listed, media_id) != null) self.refreshClips();
     }
 
     fn seriesMatches(self: *const AppState, media_id: []const u8, tmdb: u64, imdb: ?[]const u8, request_id: ?[]const u8) bool {

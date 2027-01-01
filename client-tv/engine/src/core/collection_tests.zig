@@ -532,3 +532,123 @@ test "extras of an anime work come with its spine, and are asked for by its work
     try t.expect(pointer.handle(&app, .click, .series_extras, 1));
     try expectSent(&app, "play_media", &.{"\"media_id\":\"local:s2\""});
 }
+
+/// Seasons & Episodes of a show on Library > All, with its extras.
+fn openShow(app: *AppState) !void {
+    try app.setDiscoveryJson(PLAIN);
+    openLibrary(app);
+    try app.setFeedJson("{\"feed\":\"library:all\",\"items\":[{\"id\":\"series:95396\",\"kind\":\"series\",\"title\":\"Severance\",\"ids\":{\"tmdb\":95396}}]}", false);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try app.setSeriesJson(SHOW);
+    drain(app);
+}
+
+test "extras are read again on the way back between Detail and Episodes, and not for a show that was left" {
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try openShow(&app);
+
+    // Episodes, Detail over it, and back.
+    app.onDpad(.trailer);
+    try t.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    app.update(0.016);
+    drain(&app);
+    app.onDpad(.back);
+    try t.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    try expectSent(&app, "load_extras", &.{"\"show_id\":\"95396\""});
+    try app.answerExtras("{\"extras\":[{\"id\":\"local:s1\",\"title\":\"Set Tour\",\"progress\":{\"position_secs\":300,\"percent\":50}}]}", app.extras_gen);
+    try t.expectEqual(@as(usize, 1), app.series.extras.len);
+    try t.expectEqual(@as(f64, 300), app.series.extras[0].progress.?.position_secs);
+
+    // The show is left with an answer on its way.
+    try app.setHistoryActionJson("{\"action\":\"watch_changed\",\"ok\":true,\"media_id\":\"local:s1\"}");
+    const late = app.extras_gen;
+    app.onDpad(.back);
+    try t.expectEqual(types.ScreenMode.browse, app.screen_mode);
+    try app.answerExtras(EXTRAS, late);
+    try t.expectEqual(@as(usize, 0), app.series.extras.len);
+
+    // Detail, Episodes over it, and back: the late answer of Episodes is not for Detail either.
+    try openFilm(&app);
+    try app.answerExtras(EXTRAS, app.extras_gen);
+    const show = types.MediaItem{ .id = @constCast("series:95396"), .title = @constCast("Severance"), .overview = &.{}, .kind = .series };
+    app.openSeries(&show, .detail);
+    try app.setSeriesJson(SHOW);
+    try app.setHistoryActionJson("{\"action\":\"watch_changed\",\"ok\":true,\"media_id\":\"local:s1\"}");
+    const other = app.extras_gen;
+    drain(&app);
+    app.closeSeries();
+    try t.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try expectSent(&app, "load_extras", &.{"\"media_id\":\"movie:1\""});
+    try app.answerExtras("{\"extras\":[{\"id\":\"local:s9\",\"title\":\"Theirs\"}]}", other);
+    try t.expectEqual(@as(usize, 4), app.detail_extras.len);
+    try app.answerExtras("{\"extras\":[{\"id\":\"local:x1\",\"title\":\"Making Of\",\"progress\":{\"percent\":100,\"watched\":true}}]}", app.extras_gen);
+    try t.expect(app.detail_extras[0].isWatched());
+    try t.expectEqual(@as(usize, 0), app.series.extras.len);
+}
+
+test "another screen's place in a clip shows and resumes at once, without a request or a reload of the wall" {
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try openFolder(&app);
+    app.library_filter.watch = .in_progress;
+    try app.setHistoryActionJson("{\"action\":\"clip_progress\",\"ok\":true,\"media_id\":\"local:a\",\"latest_progress\":{\"position_secs\":452,\"duration_secs\":754,\"percent\":60,\"watched\":false}}");
+    try t.expectEqual(@as(usize, 0), app.commands.items.len);
+    try t.expect(!app.browse_feed_stale);
+    app.library_filter.watch = .all;
+    try t.expectEqual(@as(f32, 60), app.collection.folder.clips[0].progress.?.percent);
+    app.onDpad(.select);
+    try t.expect(app.resume_prompt.open);
+    try t.expectEqual(@as(f64, 452), app.resume_prompt.position_secs);
+
+    var film = AppState.init(t.allocator);
+    defer film.deinit();
+    try openFilm(&film);
+    try film.answerExtras(EXTRAS, film.extras_gen);
+    try film.setHistoryActionJson("{\"action\":\"clip_progress\",\"ok\":true,\"media_id\":\"local:x1\",\"latest_progress\":{\"position_secs\":720,\"percent\":60}}");
+    try t.expectEqual(@as(f64, 720), film.detail_extras[0].progress.?.position_secs);
+
+    var show = AppState.init(t.allocator);
+    defer show.deinit();
+    try openShow(&show);
+    try show.setHistoryActionJson("{\"action\":\"clip_progress\",\"ok\":true,\"media_id\":\"local:s2\",\"latest_progress\":{\"position_secs\":40,\"percent\":60}}");
+    try t.expectEqual(@as(f64, 40), show.series.extras[1].progress.?.position_secs);
+}
+
+test "extras that never came are asked for again by the first catalog, a refresh, a watch and the end of playback" {
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    // Opened from a cached Home, before there is a catalog.
+    try app.setHomeJson("{\"rails\":[{\"id\":\"continue\",\"section\":\"movies\",\"title\":\"CW\",\"card_style\":\"landscape\",\"items\":[{\"id\":\"movie:1\",\"kind\":\"movie\",\"title\":\"One\"}]}]}");
+    app.onDpad(.long_select);
+    try t.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    app.update(0.016);
+    try t.expectEqual(@as(?[:0]u8, null), take(&app, "load_extras"));
+    try app.setDiscoveryJson(PLAIN);
+    try expectSent(&app, "load_extras", &.{"\"media_id\":\"movie:1\""});
+
+    try app.setDiscoveryJson(PLAIN);
+    try expectSent(&app, "load_extras", &.{"\"media_id\":\"movie:1\""});
+    try app.setHistoryActionJson("{\"action\":\"watch_changed\",\"ok\":true,\"media_id\":\"local:x1\"}");
+    try expectSent(&app, "load_extras", &.{"\"media_id\":\"movie:1\""});
+    app.setPlaybackState(true, false, 0, 60, "One", "");
+    drain(&app);
+    app.setPlaybackState(false, false, 0, 0, "", "");
+    try expectSent(&app, "load_extras", &.{"\"media_id\":\"movie:1\""});
+    try app.answerExtras(EXTRAS, app.extras_gen);
+    try t.expectEqual(@as(usize, 4), app.detail_extras.len);
+    // Once there are some, only one of them is worth a request.
+    try app.setHistoryActionJson("{\"action\":\"watch_changed\",\"ok\":true,\"media_id\":\"movie:9\"}");
+    try t.expectEqual(@as(?[:0]u8, null), take(&app, "load_extras"));
+
+    // The same for a show.
+    var show = AppState.init(t.allocator);
+    defer show.deinit();
+    try openShow(&show);
+    try show.setHistoryActionJson("{\"action\":\"watch_changed\",\"ok\":true,\"media_id\":\"local:s1\"}");
+    try show.answerExtras("{\"extras\":[]}", show.extras_gen);
+    drain(&show);
+    try show.setDiscoveryJson(PLAIN);
+    try expectSent(&show, "load_extras", &.{"\"show_id\":\"95396\""});
+}

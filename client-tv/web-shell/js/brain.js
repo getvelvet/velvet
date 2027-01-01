@@ -271,6 +271,8 @@
     this._progressWrites = [];
     this._historyRemovals = Object.create(null);
     this._liveProgress = Object.create(null);
+    // Ids of folder videos and extras seen so far.
+    this._clips = Object.create(null);
     this._nativeParts = Object.create(null);
     this.ws = null;
     this._wsGen = 0;
@@ -643,6 +645,7 @@
     this._progressWrites = [];
     this._historyRemovals = Object.create(null);
     this._liveProgress = Object.create(null);
+    this._clips = Object.create(null);
     this._nativeParts = Object.create(null);
     this._progressRevision = 0;
     this._wsOpenRevision = 0;
@@ -854,6 +857,7 @@
   // An extra, or a video of a folder card: it plays and reports under its own id, as a film.
   BrainClient.prototype._indexClip = function (id, clip, read) {
     if (!id) return false;
+    this._clips[id] = true;
     var item = {
       id: id, kind: "movie", title: clip.title || clip.filename,
       runtime_mins: clip.duration_secs > 0 ? Math.ceil(clip.duration_secs / 60) : null,
@@ -864,6 +868,13 @@
     if (item.progress === (clip.progress || null)) return false;
     clip.progress = item.progress;
     return true;
+  };
+
+  // A clip another screen reported on, if that report is now the last one known. Older ones are not.
+  BrainClient.prototype.movedClip = function (progress) {
+    if (!progress || !this._clips[progress.media_id]) return false;
+    var live = this._liveProgress[this._progressTitle(progress.media_id)];
+    return !!live && live.progress === progress;
   };
 
   BrainClient.prototype.getIndexedMedia = function (mediaId) {
@@ -1641,20 +1652,21 @@
   };
 
   // The videos behind a `collection:*` card. Only for the viewer asking: see PERSONAL_API.
-  BrainClient.prototype.getCollectionRaw = function (id) {
+  // `ifNewest` drops the answer to a request that is not the newest: it knows older bookmarks.
+  BrainClient.prototype.getCollectionRaw = function (id, ifNewest) {
     return this.requestRaw("/api/v1/library/collection/" + encodeURIComponent(id), { cache: "no-store", timeoutMs: 10000 })
-      .then(this._progressRead("detail"));
+      .then(ifNewest(this._progressRead("detail")));
   };
 
   // The extras of a title, from whichever detail lists them: a show by its number, a work of
-  // anime by its own id, anything else by its card's.
-  BrainClient.prototype.getExtrasRaw = function (opts) {
+  // anime by its own id, anything else by its card's. `ifNewest` as above.
+  BrainClient.prototype.getExtrasRaw = function (opts, ifNewest) {
     var path = opts.show_id ? "series/" + encodeURIComponent(opts.show_id)
       : opts.work_id ? "works/" + encodeURIComponent(String(opts.work_id))
       : /^(?:al|work):/.test(opts.media_id) ? "works/by-media/" + encodeURIComponent(opts.media_id)
       : "media/" + encodeURIComponent(opts.media_id);
     var index = this._progressRead("detail");
-    return this.requestRaw("/api/v1/" + path, { cache: "no-store" }).then(this.forViewer(function (raw) {
+    return this.requestRaw("/api/v1/" + path, { cache: "no-store", timeoutMs: 10000 }).then(ifNewest(function (raw) {
       return index(JSON.stringify({ extras: JSON.parse(raw).extras || [] }));
     }));
   };
