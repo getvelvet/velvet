@@ -130,7 +130,7 @@ fn not_found() -> Response {
     (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response()
 }
 
-fn gone() -> Response {
+pub(crate) fn gone() -> Response {
     (StatusCode::GONE, Json(json!({"error": "gone"}))).into_response()
 }
 
@@ -728,7 +728,7 @@ async fn remux_stream(
 }
 
 /// The original bytes, ranged (Direct lane, and external players with a ticket).
-async fn original_file(
+pub(crate) async fn original_file(
     State(state): State<Arc<BrainState>>,
     method: Method,
     Path(sid): Path<String>,
@@ -761,6 +761,10 @@ async fn original_file(
         move |n| tracker.touch_media(n),
     )
     .await;
+    // The lease can end while the file is opened.
+    if session.lease_revoked() {
+        return gone();
+    }
     if !head {
         state.watch.maybe_prewarm_auto_embedded_subtitle(&session);
     }
@@ -883,7 +887,8 @@ async fn session_context(
     let id = crate::profiles::viewer_for(&session.meta.audience);
     // An idle session can outlive profile deletion. Never return its
     // manifest, restart a relay or mint a ticket for a retired viewer.
-    // Ending the session and revoking its outstanding tickets still work.
+    // Ending the session and revoking its outstanding tickets still work
+    // (a release then undoes nothing once its local lease is revoked).
     let cleanup = ["/end", "/release", "/handoff/revoke"]
         .into_iter()
         .any(|path| request.uri().path().ends_with(path));

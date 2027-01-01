@@ -779,6 +779,193 @@ exec sleep 30
     stopped.expect("ffmpeg and its output must go");
 }
 
+/// Watch Here of one local file, caught from the TV `tv` while that played `tv-play`.
+fn caught(
+    brain: &BrainState,
+    source: &Arc<stream::LocalSource>,
+    playback_id: &str,
+) -> Arc<crate::watch::Session> {
+    use crate::watch::lanes::{DirectVia, Lane, LanePlan};
+    use crate::watch::{NewSession, SessionMeta, SourceOrigin, SourceRecord};
+
+    let new = NewSession {
+        source: SourceRecord::from_origin(
+            playback_id.into(),
+            SourceOrigin::Local(source.clone()),
+            Some("Dune (2021).mp4".into()),
+            None,
+            None,
+            None,
+            (Some("movie:5".into()), None, None),
+        ),
+        plan: LanePlan {
+            lane: Lane::Direct {
+                via: DirectVia::Brain,
+            },
+            handoff_reason: None,
+            truth: String::new(),
+            print: String::new(),
+            mime: None,
+        },
+        keyframes_ms: None,
+        cue_index: None,
+        start_secs: 0.0,
+        meta: SessionMeta {
+            media_id: "movie:5".into(),
+            from_device: Some("tv".into()),
+            from_playback_id: Some("tv-play".into()),
+            ..Default::default()
+        },
+        owner_principal: "lan:127.0.0.1".into(),
+        playback_id: playback_id.into(),
+        audio_channels: None,
+        debrid_lease: None,
+        addon_hold: None,
+    };
+    brain.watch.create_session(new).unwrap()
+}
+
+/// A file that was being opened when its lease ended is not served.
+#[tokio::test]
+async fn a_file_opened_while_its_lease_ends_is_gone() {
+    use crate::watch::routes::original_file;
+    use axum::extract::{Path, RawQuery, State};
+    use axum::http::{HeaderMap, StatusCode};
+
+    for method in [Method::GET, Method::HEAD] {
+        let lib = Library::new(LocalLibraryKind::Movies);
+        let at = "Dune (2021) {tmdb-5}/Dune (2021).mp4";
+        lib.video(at);
+        let brain = lib.open().await;
+        let id = file_at(&brain, at).await.file_id;
+        let source = brain.local_source(Some(&id), None).await.unwrap().unwrap();
+        let session = caught(&brain, &source, "phone");
+        let held = Arc::strong_count(&source);
+        let mut reply = Box::pin(original_file(
+            State(brain.clone()),
+            method.clone(),
+            Path(session.sid.clone()),
+            RawQuery(Some(format!("c={}", session.capability()))),
+            HeaderMap::new(),
+        ));
+        assert!(futures::poll!(reply.as_mut()).is_pending());
+        // The blocking open lets go of the source once it has the file.
+        let opened = async {
+            while Arc::strong_count(&source) > held {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let opened = tokio::time::timeout(Duration::from_secs(5), opened).await;
+        opened.expect("the file must open");
+        source.lease.revoke();
+        assert_eq!(reply.await.status(), StatusCode::GONE, "{method}");
+    }
+}
+
+/// Nor does a claim that was under way, or an undo, move the playhead or touch the TV.
+#[tokio::test]
+async fn a_revoked_session_neither_claims_nor_undoes() {
+    use crate::playhead::{Principal, claim_for_session};
+    use velvet_proto::{DeviceProfile, NowPlayingState, RemoteEvent};
+
+    let lib = Library::new(LocalLibraryKind::Movies);
+    let at = "Dune (2021) {tmdb-5}/Dune (2021).mp4";
+    lib.video(at);
+    let brain = lib.open().await;
+    let client = Client::new(&brain).await;
+    let id = file_at(&brain, at).await.file_id;
+    let source = brain.local_source(Some(&id), None).await.unwrap().unwrap();
+
+    let (connection, mut tv) = brain.hub.connect().unwrap();
+    let profile = DeviceProfile::fire_tv_aftdct31("tv");
+    assert!(brain.hub.register_device(connection, profile));
+    brain.hub.handle_event(
+        connection,
+        RemoteEvent::DeviceState {
+            device_id: "tv".into(),
+            device_name: "TV".into(),
+            screen: "player".into(),
+            now_playing: Some(NowPlayingState {
+                display_season: None,
+                media_id: "movie:5".into(),
+                title: "Dune".into(),
+                subtitle: None,
+                position_secs: 60.0,
+                duration_secs: 100.0,
+                paused: false,
+                stream_badge: String::new(),
+                playback_id: Some("tv-play".into()),
+                next_episode: None,
+                skip_offer: None,
+                audio_track: None,
+                subtitle_track: None,
+                season: None,
+                episode: None,
+            }),
+            telemetry: None,
+        },
+    );
+    let mut controls = || {
+        let mut actions = vec![];
+        while let Ok(raw) = tv.try_recv() {
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            if event["type"] == "playback_control" {
+                actions.push(event["action"].as_str().unwrap().to_owned());
+            }
+        }
+        actions
+    };
+    let principal = |tv: Option<&str>| Principal {
+        id: "lan:127.0.0.1".into(),
+        tv: tv.map(str::to_owned),
+        peer: None,
+        name: "Screen".into(),
+    };
+    let unit = brain
+        .db
+        .playhead_key(velvet_db::HOUSEHOLD_VIEWER, "movie:5", None, None);
+    let owner = principal(Some("tv")).owner();
+    let acquired = brain
+        .db
+        .acquire_playhead(&unit, &owner, "tv-play", Some(60.0));
+    acquired.await.unwrap();
+    let holder = async || {
+        let playhead = brain.db.playhead(&unit).await.unwrap().unwrap();
+        playhead.playback_id
+    };
+
+    let phone = principal(None);
+    let first = caught(&brain, &source, "first");
+    let claimed = claim_for_session(&brain, &first, &phone, 60.0).await;
+    assert!(claimed.is_ok());
+    assert_eq!(holder().await, "first");
+    assert_eq!(controls(), ["pause"]);
+
+    // Past the route's own check, this one waits at the gate.
+    let late = caught(&brain, &source, "late");
+    let gate = late.claim_gate.lock().await;
+    let mut claim = Box::pin(claim_for_session(&brain, &late, &phone, 60.0));
+    assert!(futures::poll!(claim.as_mut()).is_pending());
+    source.lease.revoke();
+    drop(gate);
+    assert_eq!(claim.await.unwrap_err().status().as_u16(), 410);
+    assert_eq!(holder().await, "first");
+    assert!(controls().is_empty());
+
+    // An undo still ends the session, and that is all it does.
+    for session in [&first, &late] {
+        let url = format!("{}/api/v1/watch/{}/release", client.base, session.sid);
+        let request = client.http.post(url).json(&json!({ "undo": true }));
+        let reply = request.send().await.unwrap();
+        assert_eq!(reply.status().as_u16(), 200);
+        let reply: Value = reply.json().await.unwrap();
+        assert_eq!(reply, json!({ "ok": true, "lease": null }));
+        assert!(brain.watch.session(&session.sid).is_none());
+    }
+    assert_eq!(holder().await, "first");
+    assert!(controls().is_empty());
+}
+
 /// A client that hangs up does not keep what its match unlinked playing.
 #[tokio::test]
 async fn a_match_by_hand_completes_without_its_client() {
