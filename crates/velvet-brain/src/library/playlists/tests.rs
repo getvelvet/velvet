@@ -1116,6 +1116,65 @@ async fn a_title_blocked_as_its_page_is_made_was_never_on_the_shelf() {
     assert_eq!(labels, ["Newest", "Newest"]);
 }
 
+/// What takes the place of a blocked title is asked about too, wherever on the page it
+/// ends up, until nothing on the page is left to find out.
+#[tokio::test]
+async fn what_replaces_a_blocked_title_can_be_blocked_as_well() {
+    // 40 is the newest. That a film is blocked only turns out when it is asked about.
+    let cases: [(usize, &[i64]); 3] = [
+        (1, &[40, 39]),
+        // Further down than one round asks about.
+        (14, &[40, 39, 27, 24]),
+        // And with a round in between that finds nothing.
+        (30, &[40, 39, 10, 9]),
+    ];
+    for (limit, blocked) in cases {
+        // What was learned is kept, so every case has a Brain of its own.
+        let files = (1..=40)
+            .map(|n| {
+                let title = format!("film {n:02}");
+                let file = local_file(&title, "films", "movie", &title, None, Some(n), n);
+                update(file, &[])
+            })
+            .collect();
+        let cinema = Cinema::open(&[("films", LocalLibraryKind::Movies)], files).await;
+        for n in 1..=40 {
+            let item = AdapterItem {
+                title: format!("film {n:02}"),
+                tmdb_id: Some(n),
+                // Those that were asked about still look as if they weren't.
+                poster_path: None,
+                ..jellyfin_item()
+            };
+            let mut card =
+                crate::adapters::media_item_from_adapter(&item, AdaptivePalette::default());
+            let rating = if blocked.contains(&n) { "R" } else { "PG" };
+            card.certification = Some(rating.into());
+            let mut feeds = cinema.state.details_test_feeds.lock().unwrap();
+            feeds.insert(format!("details:movie:{n}"), card);
+        }
+        let order = "<order direction=\"descending\">dateadded</order>";
+        let body = format!("<name>Newest</name><limit>{limit}</limit>{order}");
+        cinema.shelf("newest", "movies", &body);
+        let mut kid = Profile::everyone();
+        kid.id = "profile:kid".into();
+        kid.max_maturity = Some(MaturityCeiling::Pg);
+        kid.unrated_policy = UnratedPolicy::Allow;
+        save_profile(&cinema.state, &kid).await;
+
+        let page = cinema.page(&kid, "library:shelf:newest").await;
+        let want: Vec<String> = ((1..=40).rev())
+            .filter(|n| !blocked.contains(n))
+            .take(limit)
+            .map(|n| format!("film {n:02}"))
+            .collect();
+        let shown: Vec<_> = page.items.iter().map(|item| item.title.clone()).collect();
+        assert_eq!(shown, want, "limit {limit}");
+        assert_eq!(page.total_results, Some(limit as u32));
+        assert_eq!((page.title.as_str(), page.has_more), ("Newest", false));
+    }
+}
+
 /// A limit keeps the best by the score that is on the cards, which for anime is
 /// the one of AniList.
 #[tokio::test]

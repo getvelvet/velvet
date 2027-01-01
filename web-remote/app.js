@@ -8910,6 +8910,24 @@
     browseView: () => ({ section: browse.section, loaded: browse.loaded, sections: [...new Set(browse.categories.map((c) => c.section))], shelves: browse.categories.map((c) => c.id) }),
   };
 
+  /** How often pages that don't fit together are asked for again before only the first is. */
+  const SNAPSHOT_TRIES = 2;
+
+  /**
+   * Whether pages asked for together are of one and the same shelf. One that lost or gained a
+   * title in between counts otherwise, or has a title on two pages and then misses another.
+   */
+  function sameSnapshot(pages) {
+    const seen = new Set();
+    return pages.every((page) => {
+      if (page?.total_results !== pages[0]?.total_results) return false;
+      const ids = (Array.isArray(page?.items) ? page.items : []).map((item) => titleFromItem(item)?.mediaId).filter(Boolean);
+      if (ids.some((id) => seen.has(id))) return false;
+      for (const id of ids) seen.add(id);
+      return true;
+    });
+  }
+
   /** `refresh` asks again for every page that is on screen, so the place in the grid stays. */
   async function loadFeed(feed, { append = false, reconnect = false, refresh = false } = {}) {
     browse.abort?.abort();
@@ -8920,12 +8938,14 @@
     browse.savedRemovals = removed;
     if (!append && !refresh) browse.page = 0;
     const first = append ? browse.page + 1 : 1;
-    const page = refresh ? Math.max(1, browse.page) : first;
+    let page = refresh ? Math.max(1, browse.page) : first;
     browse.feed = feed;
     const grid = $("browse-grid");
     const more = $("browse-more");
+    // A shelf that has nothing keeps saying so, with the way out, until there is an answer.
+    const stillEmpty = refresh && browse.page > 0 && !grid.children.length;
     $("browse-retry").hidden = true;
-    $("browse-unfilter").hidden = true;
+    if (!stillEmpty) $("browse-unfilter").hidden = true;
     more.hidden = true;
     if (!append) {
       $("browse-alt").hidden = true;
@@ -8936,7 +8956,7 @@
       if (grid.children.length) {
         grid.dataset.loading = "true";
         setText($("browse-status"), "");
-      } else {
+      } else if (!stillEmpty) {
         setText($("browse-status"), "Gathering titles…");
       }
       grid.setAttribute("aria-busy", "true");
@@ -8958,10 +8978,16 @@
           if (value && !(key === "watch" && value === "all")) params.set(key, value);
         }
       }
-      const pages = await Promise.all(Array.from({ length: page - first + 1 }, (_, n) => {
+      const ask = () => Promise.all(Array.from({ length: page - first + 1 }, (_, n) => {
         params.set("page", String(first + n));
         return getJson(`/api/v1/feed/${encodeURIComponent(feed)}?${params}`, abort.signal);
       }));
+      let pages = await ask();
+      for (let tries = 1; gen === browse.gen && !sameSnapshot(pages); tries++) {
+        // The first page always fits itself, and the rest can be paged to from there.
+        if (tries > SNAPSHOT_TRIES) page = first;
+        pages = await ask();
+      }
       if (gen !== browse.gen) return;
       const res = pages.at(-1);
       const seen = new Set(append ? [...grid.children].map((li) => li.dataset.id) : []);
@@ -8991,6 +9017,7 @@
       browse.page = page;
       browse.hasMore = res?.has_more === true;
       more.hidden = !browse.hasMore;
+      $("browse-unfilter").hidden = true;
       if (grid.children.length) setText($("browse-status"), "");
       // A tight Ends Before budget (30–55 minutes) can honestly fit nothing: that is the
       // calm Tonight answer, not a shelf still waiting on picks.
@@ -9014,6 +9041,7 @@
         return;
       }
       if (!append) grid.replaceChildren();
+      $("browse-unfilter").hidden = true;
       if (isContentBlockedError(error)) {
         setText($("browse-status"), contentBlockedMessage(error));
         $("browse-retry").hidden = true;

@@ -1993,7 +1993,9 @@ pub(crate) async fn fetch_library_feed_page(
 
     // What a title is rated can first come to light as its page is put together. One
     // that is blocked then must not have counted on a shelf, named it or used up its
-    // limit, so the shelf is made again without it.
+    // limit, so the shelf is made again without it. What takes its place can turn out
+    // the same way, so this goes on until a page holds. Every round either blocks a
+    // title or asks about one for the first time, so it ends.
     let wanted = WantedPage {
         feed,
         section,
@@ -2002,14 +2004,21 @@ pub(crate) async fn fetch_library_feed_page(
         page_size,
         filter,
     };
-    let mut blocked = HashSet::new();
+    let mut learned = Learned::default();
     loop {
-        let (response, newly) = library_feed_page(state, &profile, &wanted, &blocked).await?;
-        if newly.is_empty() {
+        if let Some(response) = library_feed_page(state, &profile, &wanted, &mut learned).await? {
             return Ok(response);
         }
-        blocked.extend(newly);
     }
+}
+
+/// What the rounds of making one page have found out.
+#[derive(Default)]
+struct Learned {
+    /// Media ids of titles that turned out to be blocked, under every id they have.
+    blocked: HashSet<String>,
+    /// Card ids that hydration was tried for.
+    asked: HashSet<String>,
 }
 
 struct WantedPage<'a> {
@@ -2021,14 +2030,14 @@ struct WantedPage<'a> {
     filter: &'a LibraryFilter,
 }
 
-/// A page, with the media ids of the titles that turned out to be blocked on it.
-/// Those are only told for a smart playlist, and the page is of no use then.
+/// A page, or nothing when it has to be made again with what was `learned`. Only a
+/// smart playlist ever has to be.
 async fn library_feed_page(
     state: &Arc<BrainState>,
     profile: &Profile,
     wanted: &WantedPage<'_>,
-    blocked: &HashSet<String>,
-) -> Result<(FeedPageResponse, Vec<String>)> {
+    learned: &mut Learned,
+) -> Result<Option<FeedPageResponse>> {
     let WantedPage {
         feed,
         ref section,
@@ -2042,7 +2051,7 @@ async fn library_feed_page(
         watch: filter.needs_watch_state(),
         paths: false,
     };
-    let (mut all, title) = browse_entries(state, profile, section, needs, blocked).await?;
+    let (mut all, title) = browse_entries(state, profile, section, needs, &learned.blocked).await?;
     all.retain(|entry| section.matches_kind(entry.card.kind));
     if filter.needs_watch_state() && !settled {
         resolve_watch_states(state, &mut all).await?;
@@ -2095,7 +2104,7 @@ async fn library_feed_page(
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
-            if !unposted.contains(&item.id) {
+            if !unposted.contains(&item.id) || learned.asked.contains(&item.id) {
                 return None;
             }
             if velvet_db::is_native_media_id(&item.id) {
@@ -2109,9 +2118,10 @@ async fn library_feed_page(
         .collect();
 
     let mut attempted_hydrate = false;
-    // Once is enough to learn what is blocked. What takes its place has its turn on the
-    // next request.
-    if !unhydrated.is_empty() && blocked.is_empty() {
+    // A page that is made again is only shown once all of it was asked about.
+    let remade = !learned.blocked.is_empty();
+    let mut unasked = false;
+    if !unhydrated.is_empty() {
         attempted_hydrate = true;
         let sync_count = unhydrated.len().min(LIBRARY_SYNC_HYDRATE_LIMIT);
         let remainder: Vec<(String, MediaKind, Option<u64>)> = unhydrated
@@ -2120,6 +2130,8 @@ async fn library_feed_page(
             .map(|(_, id, kind, tmdb)| (id.clone(), *kind, *tmdb))
             .collect();
         let sync_batch: Vec<_> = unhydrated.into_iter().take(sync_count).collect();
+        (learned.asked).extend(sync_batch.iter().map(|(_, id, _, _)| id.clone()));
+        unasked = remade && !remainder.is_empty();
         let hydrated = tokio::time::timeout(
             LIBRARY_SYNC_HYDRATE_BUDGET,
             futures::stream::iter(sync_batch.into_iter().map(|(idx, id, kind, tmdb_id)| {
@@ -2162,6 +2174,7 @@ async fn library_feed_page(
             }
         }
         if !remainder.is_empty()
+            && !unasked
             && let Some(job_guard) = state.try_begin_job("hydrate:library")
         {
             let bg = state.clone();
@@ -2229,8 +2242,7 @@ async fn library_feed_page(
     // 8. Re-check wrestling visibility and parental eligibility whenever inline hydration
     //    was attempted (even if the batch timed out after persisting a single lookup) or
     //    anime enrichment ran, so stricter certifications or hidden wrestling titles never leak.
-    let mut newly_blocked = Vec::new();
-    if attempted_hydrate || enriched_anime || !blocked.is_empty() {
+    if attempted_hydrate || enriched_anime || remade {
         let shown: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
         crate::wrestling::retain_visible_works(state, &mut items).await;
         if profile.is_restricted() {
@@ -2240,13 +2252,17 @@ async fn library_feed_page(
                 .map_err(|_| anyhow::anyhow!("library eligibility unavailable"))?;
         }
         let left: HashSet<&str> = items.iter().map(|item| item.id.as_str()).collect();
-        newly_blocked = (shown.iter().zip(copies))
+        let newly_blocked: Vec<String> = (shown.iter().zip(copies))
             .filter(|(id, _)| !left.contains(id.as_str()))
             .flat_map(|(_, copies)| copies)
             .collect();
+        if unasked || !newly_blocked.is_empty() {
+            learned.blocked.extend(newly_blocked);
+            return Ok(None);
+        }
     }
 
-    let response = FeedPageResponse {
+    Ok(Some(FeedPageResponse {
         feed: feed.into(),
         title,
         section: section.as_str().into(),
@@ -2254,8 +2270,7 @@ async fn library_feed_page(
         has_more,
         total_results,
         items,
-    };
-    Ok((response, newly_blocked))
+    }))
 }
 
 /// What is behind a folder card: the videos this viewer may see, with where they

@@ -12680,7 +12680,7 @@ test("Library-only browse auto-lands on Library, preserves A-Z sort across tabs,
 });
 
 /** A Brain with a library whose sections can be narrowed by `facets[section]`, in Browse → Library. */
-async function openLibrary({ facets, items = () => [{ id: "movie:1", kind: "movie", title: "Dune" }], respond = null }) {
+async function openLibrary({ facets, items = () => [{ id: "movie:1", kind: "movie", title: "Dune" }], page = null, respond = null }) {
   const feeds = [];
   const asked = [];
   const viewers = []; // the headers of each facets request
@@ -12707,7 +12707,7 @@ async function openLibrary({ facets, items = () => [{ id: "movie:1", kind: "movi
         const feed = decodeURIComponent(pathname.slice("/api/v1/feed/".length));
         const query = Object.fromEntries(searchParams);
         feeds.push({ feed, ...query });
-        return jsonReply(200, { page: Number(query.page), has_more: query.page === "1", items: items(query) });
+        return jsonReply(200, page?.(query) || { page: Number(query.page), has_more: query.page === "1", items: items(query) });
       }
       return jsonReply(200, { items: [], categories: [], rails: [], has_more: false });
     },
@@ -14628,6 +14628,122 @@ test("coming back to Browse refreshes the open shelf where it was, and no other 
   down = true;
   await revisit();
   assert.deepEqual(shown(), ["b", "c", "d", "e"], "no answer changes nothing");
+});
+
+test("a narrowed shelf with nothing on it keeps saying so, and the way out, while it is asked for again", async () => {
+  let gate = null;
+  let down = false;
+  let items = [];
+  const { remote, node, feeds, tap } = await shelfLibrary({
+    library: { shelves: SHELVES },
+    items: () => items,
+    respond: async (path) => {
+      if (!path.startsWith("/api/v1/feed/library")) return null;
+      await gate?.promise;
+      if (down) throw new Error("offline");
+      return null;
+    },
+  });
+  await remote.api.connect();
+  await settle(25);
+  await tap("shelf-groups", "Collections");
+  await tap("library-watch", "Unwatched");
+  const saysSo = (when) => {
+    assert.equal(node("browse-status").textContent, "No titles match these filters.", when);
+    assert.equal(node("browse-unfilter").hidden, false, when);
+    assert.equal(node("browse-retry").hidden, true, when);
+  };
+  saysSo("at first");
+
+  gate = Promise.withResolvers();
+  down = true;
+  remote.socket.receive(watchedSomething);
+  await settle(25);
+  saysSo("while asking");
+  gate.resolve();
+  await settle(25);
+  saysSo("without an answer");
+
+  // An answer does change it.
+  gate = null;
+  down = false;
+  items = [{ id: "movie:1", kind: "movie", title: "Dune" }];
+  remote.socket.receive(watchedSomething);
+  await settle(25);
+  assert.equal(node("browse-grid").children.length, 1);
+  assert.equal(node("browse-status").textContent, "");
+  assert.equal(node("browse-unfilter").hidden, true);
+
+  items = [];
+  remote.socket.receive(watchedSomething);
+  await settle(25);
+  saysSo("once it is empty again");
+  node("browse-unfilter").dispatch("click");
+  await settle(25);
+  assert.deepEqual(plain(feeds.at(-1)), { feed: "library:shelf:date-night", page: "1" });
+  assert.equal(node("browse-unfilter").hidden, true);
+});
+
+test("pages of a shelf that changed while they were asked for are never shown together", async () => {
+  const before = ["a", "b", "c", "d", "e"];
+  const after = ["b", "c", "d", "e"];
+  // What each request for a page is answered from, in turn. The last one stays.
+  let shelf = { 1: [before], 2: [before] };
+  let counts = true;
+  let asks = [];
+  const { remote, node, tap } = await shelfLibrary({
+    library: { shelves: SHELVES },
+    page: ({ page }) => {
+      asks.push(page);
+      const versions = shelf[page];
+      const ids = versions.length > 1 ? versions.shift() : versions[0];
+      const at = (Number(page) - 1) * 2;
+      return {
+        page: Number(page),
+        has_more: ids.length > at + 2,
+        ...(counts && { total_results: ids.length }),
+        items: ids.slice(at, at + 2).map((id) => ({ id: `movie:${id}`, kind: "movie", title: id })),
+      };
+    },
+  });
+  await remote.api.connect();
+  await settle(25);
+  const shown = () => plain(node("browse-grid").children.map((li) => li.dataset.id.slice("movie:".length)));
+  const refresh = async (versions) => {
+    shelf = versions;
+    asks = [];
+    remote.socket.receive(watchedSomething);
+    await settle(50);
+  };
+  await tap("shelf-groups", "Collections");
+  node("browse-more").dispatch("click");
+  await settle(25);
+  assert.deepEqual(shown(), ["a", "b", "c", "d"]);
+
+  // `a` went after the first page was made: `c` is on neither.
+  await refresh({ 1: [before, after], 2: [after] });
+  assert.deepEqual(shown(), ["b", "c", "d", "e"]);
+  assert.deepEqual(asks, ["1", "2", "1", "2"]);
+  assert.equal(node("browse-more").hidden, true);
+
+  // `x` came in front after the first page was made: `b` is on both, and nothing counts them.
+  counts = false;
+  const more = ["x", ...before];
+  await refresh({ 1: [before, more], 2: [more] });
+  assert.deepEqual(shown(), ["x", "a", "b", "c"]);
+  assert.deepEqual(asks, ["1", "2", "1", "2"]);
+  counts = true;
+
+  // One that never settles starts over from its first page, and can be paged on from there.
+  await refresh({ 1: [before], 2: [after] });
+  assert.deepEqual(asks, ["1", "2", "1", "2", "1", "2", "1"]);
+  assert.deepEqual(shown(), ["a", "b"]);
+  assert.equal(node("browse-more").hidden, false);
+  shelf = { 2: [before] };
+  node("browse-more").dispatch("click");
+  await settle(25);
+  assert.equal(asks.at(-1), "2");
+  assert.deepEqual(shown(), ["a", "b", "c", "d"]);
 });
 
 test("a shelf that is gone and comes back takes nobody away from the folders", async () => {
