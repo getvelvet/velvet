@@ -269,16 +269,17 @@ pub async fn apply_playback_prefs_patch(
     if changed_language {
         state.prefetch.clear_resolve_cache();
     }
-    state.hub.broadcast_playback_prefs(&next);
-    if changed_language {
-        state.hub.profiles_changed();
-    }
-    // Radar's verdicts and Exact offers were made from these. Rankings don't
+    // Radar's verdicts and Exact offers were made from these. Withdraw them
+    // before telling any screen, which may ask again at once. Rankings don't
     // need clearing for the subtitle mode: the resolve cache keys on it.
     let wants_dialogue = crate::preflight::wants_dialogue_subtitles;
     if changed_language || wants_dialogue(&next) != wants_dialogue(&current) {
         state.seasons.forget_exact(&id);
         state.reassess_radar(Some(&id)).await;
+    }
+    state.hub.broadcast_playback_prefs(&next);
+    if changed_language {
+        state.hub.profiles_changed();
     }
     Ok(Ok(next))
 }

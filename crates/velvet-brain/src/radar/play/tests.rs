@@ -439,6 +439,61 @@ async fn exact_movie_follows_the_default_subtitles_setting() {
 }
 
 #[tokio::test]
+async fn an_untagged_subtitle_only_unsettles_an_exact_movie_that_needs_dialogue() {
+    use crate::season::radar::tests::default_subtitles;
+    let (_dir, state) = brain().await;
+    let mut file = disk(0);
+    file.facts.as_mut().unwrap().sub_tracks_json =
+        r#"[{"track_idx":2,"codec":"srt","lang":"eng"},{"track_idx":3,"codec":"srt"}]"#.into();
+    publish(&state, &[file]).await;
+    let mut req = request(0);
+    req.preferred_subtitle_lang = Some("fr".into());
+    let files = state.local_candidates(&req).await.unwrap();
+    for (mode, plays) in [("on", false), ("forced_only", true), ("off", true)] {
+        default_subtitles(&state, mode).await;
+        let r = resolve(&state, &req, files.clone(), Exact).await;
+        assert_eq!(r.auto_play.is_some(), plays, "{mode}");
+    }
+}
+
+/// A plan is matched against the setting in force when Play is pressed.
+#[tokio::test]
+async fn play_ignores_a_plan_made_under_the_other_subtitle_setting() {
+    let (_dir, state) = brain().await;
+    let req = request(2);
+    let c = source(2, A, "1080p");
+    let exact = Profile {
+        source_matching: Exact,
+        ..Profile::everyone()
+    };
+    let hint = crate::season::radar::test_hint(2, &c);
+    publish_hint(&state, "fire", &exact, &req, hint).await;
+    for (mode, used) in [("on", true), ("off", false), ("on", true)] {
+        // Skip the recheck a real change makes, which would drop the plan.
+        let prefs = velvet_proto::PlaybackPrefs {
+            subtitle_default: mode.into(),
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&prefs).unwrap();
+        let key = crate::household::PLAYBACK_PREFS_KEY;
+        state.db.kv_set(key, &raw).await.unwrap();
+        let (mut r, ctx) = rank(&state, &req, vec![c.clone()]).await;
+        r.auto_play = r.candidates.first().cloned();
+        let hint = apply(
+            &state,
+            Some(&exact),
+            &req,
+            &mut r,
+            ctx.as_deref(),
+            &[],
+            (false, false),
+        )
+        .await;
+        assert_eq!(hint.is_some(), used, "{mode}");
+    }
+}
+
+#[tokio::test]
 async fn an_exact_offer_is_withdrawn_when_full_subtitles_are_turned_on() {
     use crate::season::{Selection, radar::tests::default_subtitles};
     let (_dir, state) = brain().await;
@@ -645,7 +700,7 @@ async fn publish_hint(
     };
     assert!(state.db.monitor_title(&key, &watch).await.unwrap());
     let job = state.db.radar_due(0, 1).await.unwrap().remove(0);
-    let policy = crate::radar::policy(state, profile, room);
+    let policy = crate::radar::policy(state, profile, room, false);
     let ready = Assessment {
         state: State::Ready,
         confidence: Confidence::Confirmed,

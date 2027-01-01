@@ -109,8 +109,8 @@ async fn update(
                 Some(_) => return Err(bad("invalid Radar dismiss milestone")),
             };
             let screen = current_device().unwrap_or_default();
-            let prefs = preferences(&state, &actor).await.map_err(storage)?;
-            let fingerprint = policy(&state, &prefs, &screen);
+            let (prefs, dialogue_optional) = criteria(&state, &actor).await.map_err(storage)?;
+            let fingerprint = policy(&state, &prefs, &screen, dialogue_optional);
             let min_conf = graduation_confidence(prefs.source_matching);
             if !state
                 .db
@@ -251,13 +251,20 @@ async fn update(
 }
 
 pub(super) async fn preferences(state: &BrainState, id: &str) -> anyhow::Result<Profile> {
-    if let Some(stored) = state.db.stored_profile(id).await? {
-        return Ok(stored.profile);
-    }
-    if id == EVERYONE {
-        return Ok(crate::profiles::everyone(state).await?.profile);
-    }
-    anyhow::bail!("viewer is temporary or no longer active")
+    Ok(criteria(state, id).await?.0)
+}
+
+/// The viewer's preferences, and whether `Default subtitles` leaves dialogue
+/// optional. One read supplies both, so a judgement and the policy it is
+/// stored under always describe the same settings.
+async fn criteria(state: &BrainState, id: &str) -> anyhow::Result<(Profile, bool)> {
+    let stored = match state.db.stored_profile(id).await? {
+        Some(stored) => stored,
+        None if id == EVERYONE => crate::profiles::everyone(state).await?,
+        None => anyhow::bail!("viewer is temporary or no longer active"),
+    };
+    let dialogue_optional = !crate::preflight::wants_dialogue_subtitles(&stored.playback);
+    Ok((stored.profile, dialogue_optional))
 }
 
 /// Do not invent language requirements from device defaults. Anime keeps its
@@ -273,7 +280,7 @@ async fn audio_mode(
 
 /// Match a result against the screen's actual capabilities, preferences
 /// and current provider generation. Never reuse another TV's judgement.
-fn policy(state: &BrainState, p: &Profile, device: &str) -> String {
+fn policy(state: &BrainState, p: &Profile, device: &str, dialogue_optional: bool) -> String {
     let caps = state.hub.device(device).and_then(|d| d.profile);
     let mut inputs = serde_json::json!([
         p.source_matching,
@@ -286,6 +293,14 @@ fn policy(state: &BrainState, p: &Profile, device: &str) -> String {
     // Preserve v0.3.0 approvals for viewers with no policy history.
     if p.is_restricted() || p.policy_rev != 0 {
         inputs.as_array_mut().unwrap().push(p.policy_rev.into());
+    }
+    // Likewise only mark the setting that changed what Radar accepts. Text
+    // can't be mistaken for a revision.
+    if dialogue_optional {
+        inputs
+            .as_array_mut()
+            .unwrap()
+            .push("dialogue_optional".into());
     }
     crate::sha256_hex(inputs.to_string().as_bytes())
 }
@@ -309,7 +324,7 @@ async fn already_available_locally(state: &Arc<BrainState>, actor: &str, req: &R
     let Some(screen) = current_device().filter(|s| !s.is_empty()) else {
         return false;
     };
-    let Ok(prefs) = preferences(state, actor).await else {
+    let Ok((prefs, dialogue_optional)) = criteria(state, actor).await else {
         return false;
     };
     let Ok(target) = schedule::cached_target(state, req).await else {
@@ -339,8 +354,14 @@ async fn already_available_locally(state: &Arc<BrainState>, actor: &str, req: &R
     stream.preferred_audio_lang = prefs.audio_language.clone();
     stream.preferred_subtitle_lang = prefs.subtitle_language.clone();
     stream.audio_mode = audio_mode(state, &stream).await;
-    let Ok(eval) =
-        crate::season::radar::evaluate(state, &obs, &stream, prefs.source_matching).await
+    let Ok(eval) = crate::season::radar::evaluate(
+        state,
+        &obs,
+        &stream,
+        prefs.source_matching,
+        dialogue_optional,
+    )
+    .await
     else {
         return false;
     };
@@ -412,11 +433,15 @@ async fn read(state: &BrainState, filter_titles: bool) -> anyhow::Result<(Radar,
         return Ok((Radar::default(), Confidence::Confirmed));
     }
     let screen = current_device().unwrap_or_default();
-    let prefs = preferences(state, &viewer).await?;
+    let (prefs, dialogue_optional) = criteria(state, &viewer).await?;
     let min_conf = graduation_confidence(prefs.source_matching);
     let mut items = state
         .db
-        .radar_entries_with_confidence(&screen, &policy(state, &prefs, &screen), min_conf)
+        .radar_entries_with_confidence(
+            &screen,
+            &policy(state, &prefs, &screen, dialogue_optional),
+            min_conf,
+        )
         .await?;
     if filter_titles && prefs.is_restricted() {
         let ids: Vec<_> = items

@@ -40,7 +40,12 @@ async fn decoder_veto_and_recovery_recheck_only_affected_rooms_and_viewers() -> 
         assert!(state.db.radar_schedule(watch, deadline, 4).await?);
     }
     let movie = async |id: &str, screen: &str| {
-        let fingerprint = policy(&state, &preferences(&state, id).await.unwrap(), screen);
+        let fingerprint = policy(
+            &state,
+            &preferences(&state, id).await.unwrap(),
+            screen,
+            false,
+        );
         let entry = viewer::scope(id.into(), state.db.radar_entries(screen, &fingerprint))
             .await
             .unwrap()
@@ -102,7 +107,7 @@ async fn decoder_veto_and_recovery_recheck_only_affected_rooms_and_viewers() -> 
         assert!(movie(id, "cast").await.0.newly_ready);
     }
     assert!(movie(EVERYONE, "cast").await.1);
-    let fire = policy(&state, &preferences(&state, EVERYONE).await?, "fire");
+    let fire = policy(&state, &preferences(&state, EVERYONE).await?, "fire", false);
     assert!(
         state
             .radar

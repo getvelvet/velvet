@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{policy, preferences, schedule};
+use super::{criteria, policy, preferences, schedule};
 use crate::{
     BrainState,
     season::radar::{self as evidence, Hint},
@@ -738,6 +738,29 @@ impl BrainState {
         }
     }
 
+    /// Run once at startup, before the worker. A new release can judge a
+    /// viewer by rules their stored results predate. Those results are hidden
+    /// by their policy, and a plain miss would stay so until its next check.
+    /// Only optional dialogue has changed a policy since v0.3.0, so results
+    /// for viewers with full subtitles on keep their deadlines.
+    pub async fn recheck_radar_after_restart(&self) -> Result<()> {
+        self.db.recheck_ready_after_restart().await?;
+        let screens = self.hub.list_devices();
+        for viewer in self.db.radar_viewers().await? {
+            let Ok((prefs, true)) = criteria(self, &viewer).await else {
+                continue;
+            };
+            for screen in &screens {
+                let screen = &screen.device_id;
+                let current = policy(self, &prefs, screen, true);
+                self.db
+                    .radar_retire_policies(&viewer, screen, &current)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn spawn_radar(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let signal = self.radar.signal.clone();
@@ -943,7 +966,7 @@ async fn check_group(
     let now = Utc::now().timestamp();
     for job in jobs {
         viewer::scope(job.viewer.clone(), async {
-            let prefs = preferences(state, &job.viewer).await?;
+            let (prefs, dialogue_optional) = criteria(state, &job.viewer).await?;
             if profile.map(|p| p.policy_rev) != prefs.is_restricted().then_some(prefs.policy_rev) {
                 return Ok::<(), anyhow::Error>(());
             }
@@ -964,7 +987,7 @@ async fn check_group(
                 if checked.contains(screen) {
                     continue;
                 }
-                let fingerprint = policy(state, &prefs, screen);
+                let fingerprint = policy(state, &prefs, screen, dialogue_optional);
                 let (mut result, hints, comparison, tags, _guard) =
                     match (&mut stream, &observation) {
                         (Some(stream), Some(observation)) => {
@@ -978,6 +1001,7 @@ async fn check_group(
                                         observation,
                                         stream,
                                         prefs.source_matching,
+                                        dialogue_optional,
                                     )
                                 })
                                 .await?;
@@ -1016,7 +1040,7 @@ async fn check_group(
                 }
                 let current = |cache: &Observations| {
                     state.hub.device(screen).is_some()
-                        && fingerprint == policy(state, &prefs, screen)
+                        && fingerprint == policy(state, &prefs, screen, dialogue_optional)
                         && observation
                             .as_ref()
                             .is_none_or(|obs| !cache.lost(obs.suppliers()))
@@ -1096,7 +1120,8 @@ mod tests {
                 .radar
                 .evaluate_for_publication(|| async {
                     let decision =
-                        evidence::evaluate(&state, &obs, &movie, SourceMatching::Exact).await?;
+                        evidence::evaluate(&state, &obs, &movie, SourceMatching::Exact, false)
+                            .await?;
                     if first.swap(false, Ordering::Relaxed) {
                         assert_eq!(decision.active.state, old);
                         report(result).await;
@@ -1108,6 +1133,22 @@ mod tests {
             assert_eq!(decision.hints.len(), usize::from(current == State::Ready));
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_changed_preference_reaches_screens_only_after_old_results_are_withdrawn() {
+        use crate::season::radar::tests::{brain, default_subtitles};
+        let (_dir, state) = brain().await;
+        let (_id, mut screen) = state.hub.connect().unwrap();
+        while screen.try_recv().is_ok() {}
+        // The withdrawal can't finish while a result is being published.
+        let publication = state.radar.publication.lock().await;
+        let mut change = Box::pin(default_subtitles(&state, "off"));
+        let blocked = timeout(Duration::from_millis(250), &mut change).await;
+        assert!(blocked.is_err() && screen.try_recv().is_err());
+        drop(publication);
+        change.await;
+        assert!(screen.try_recv().unwrap().contains("playback_prefs"));
     }
 
     #[tokio::test]
@@ -1419,7 +1460,7 @@ mod tests {
         let (checked, ()) = tokio::join!(scan, loss);
         checked.unwrap();
         let prefs = preferences(&state, &job.viewer).await.unwrap();
-        let fingerprint = policy(&state, &prefs, screen);
+        let fingerprint = policy(&state, &prefs, screen, false);
         assert!(state.db.radar_entries(screen, &fingerprint).await.unwrap()[0].newly_ready);
         assert!(
             state

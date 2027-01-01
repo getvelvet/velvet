@@ -81,6 +81,8 @@ pub(crate) fn measured_picture(truth: &velvet_ranker::ContainerTruth) -> bool {
 pub(crate) struct TrackFit {
     /// Positive evidence of a match. Unread audio never counts as one.
     pub fits: bool,
+    /// Every track this viewer depends on was read. Needed to confirm a match.
+    pub complete: bool,
     /// Ruled out, however the unread tracks turn out.
     pub conflicts: bool,
     /// What the ranker may assume about this file's missing dialogue.
@@ -104,6 +106,7 @@ impl TrackFit {
         let possible = heard || !tracks.audio_complete;
         Self {
             fits: waived(heard).satisfies(langs, mode, truth, required),
+            complete: tracks.complete_for(dialogue_optional),
             conflicts: waived(possible).conflicts(
                 langs,
                 mode,
@@ -823,6 +826,17 @@ mod tests {
             assert!(state.cached_season_plan(&req).await.is_some());
             state.seasons.forget_exact("profile:other");
             assert_eq!(state.recent_season_plans().await.len(), 1);
+            // Nor does a plan answer under the other subtitle setting.
+            for (mode, reported) in [("off", false), ("on", true)] {
+                let mut stored = velvet_db::profiles::StoredProfile {
+                    profile: profile.clone(),
+                    playback: Default::default(),
+                };
+                stored.playback.subtitle_default = mode.into();
+                state.db.store_profile(&stored).await.unwrap();
+                assert_eq!(state.cached_season_plan(&req).await.is_some(), reported);
+                assert_eq!(state.recent_season_plans().await.is_empty(), !reported);
+            }
             profile.policy_rev += 1;
             state
                 .content_profiles
@@ -942,17 +956,20 @@ mod tests {
             target.aired.insert(2);
             let mapping = Mapping::from_inspect(&target, &inventory);
             let mut previous: Option<Arc<Context>> = None;
-            for (mode, lang, fits) in [
-                ("on", "jpn", false),
-                ("off", "jpn", true),
-                ("on", "jpn", false),
-                ("forced_only", "jpn", true),
-                ("forced_only", "ita", false),
+            let untagged = r#"[{"track_idx":2,"codec":"srt"}]"#;
+            for (mode, lang, subs, fits) in [
+                ("on", "jpn", "[]", false),
+                ("off", "jpn", "[]", true),
+                ("off", "jpn", untagged, true),
+                ("on", "jpn", "[]", false),
+                ("forced_only", "jpn", untagged, true),
+                ("forced_only", "ita", "[]", false),
             ] {
                 let mut facts = disk(2).facts.unwrap();
                 facts.info_hash = hash.into();
                 facts.file_idx = 2;
                 facts.audio_tracks_json = facts.audio_tracks_json.replace("eng", lang);
+                facts.sub_tracks_json = subs.into();
                 state.db.upsert_release_facts(&facts).await.unwrap();
                 default_subtitles(&state, mode).await;
                 let (_, ctx) =
@@ -973,33 +990,6 @@ mod tests {
             }
             default_subtitles(&state, "on").await;
         }
-    }
-
-    #[tokio::test]
-    async fn a_cached_season_plan_is_not_reported_after_the_subtitle_setting_flips() {
-        use radar::tests::{brain, default_subtitles, request, torrent};
-        let (_dir, state) = brain().await;
-        let req = request(2);
-        let (mut response, ctx) = crate::radar::play::tests::rank(
-            &state,
-            &req,
-            vec![torrent(2, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
-        )
-        .await;
-        Decision {
-            query: ResolveKey::from_request(&req, None).season_query(),
-            ctx: ctx.unwrap(),
-            plan: Target::load(&state, &req).await.unwrap().summary(),
-            epoch: ChoiceEpoch::default(),
-            generation: state.plugins.provider_generation(),
-            rows: vec![],
-            sources: vec![],
-        }
-        .publish(&state.seasons, &mut response);
-        assert!(state.cached_season_plan(&req).await.is_some());
-        default_subtitles(&state, "off").await;
-        assert!(state.cached_season_plan(&req).await.is_none());
-        assert!(state.recent_season_plans().await.is_empty());
     }
 
     #[test]

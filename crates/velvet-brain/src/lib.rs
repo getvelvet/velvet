@@ -4842,8 +4842,7 @@ impl BrainState {
                     && let (Some(truth), Some(tracks)) = (&truth, verified_lang)
                     && season::measured_picture(truth)
                     && truth.audio_codec_mask != 0
-                    && tracks.complete
-                    && season::TrackFit::new(
+                    && let suited = season::TrackFit::new(
                         tracks,
                         &langs,
                         room.audio_mode,
@@ -4851,7 +4850,8 @@ impl BrainState {
                         (require_audio, require_subtitles),
                         dialogue_optional,
                     )
-                    .fits
+                    && suited.fits
+                    && suited.complete
                     && radar::play::movie_identity(request, c, anime_titles)
                 {
                     confirmed.insert(c.id.clone());

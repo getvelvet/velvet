@@ -102,6 +102,18 @@ pub(crate) async fn default_subtitles(b: &BrainState, mode: &str) {
         .unwrap();
 }
 
+/// Judge with the viewer's own subtitle setting, as the worker does.
+pub(super) async fn evaluate(
+    b: &BrainState,
+    obs: &Observation,
+    r: &StreamResolveRequest,
+    matching: SourceMatching,
+) -> Result<Evaluation> {
+    let prefs = crate::household::load_playback_prefs(b).await?;
+    let dialogue_optional = !preflight::wants_dialogue_subtitles(&prefs);
+    super::evaluate(b, obs, r, matching, dialogue_optional).await
+}
+
 pub(crate) fn request(unit: u16) -> StreamResolveRequest {
     let series = unit != 0;
     StreamResolveRequest {
@@ -1071,6 +1083,71 @@ async fn missing_dialogue_only_holds_back_a_viewer_with_full_subtitles_on() {
     f.audio_tracks_json = ITALIAN.into();
     b.db.upsert_release_facts(&f).await.unwrap();
     check(&b, &o, &r, Flexible, State::Waiting).await;
+}
+
+#[tokio::test]
+async fn an_untagged_subtitle_only_leaves_a_viewer_who_needs_dialogue_unsure() {
+    let (_dir, b) = brain().await;
+    let mut r = request(0);
+    r.preferred_subtitle_lang = Some("fr".into());
+    let mut o = observe(&b, &r, &[0], Mode::Copy).await.unwrap();
+    add(&b, &mut o, &r, HASH, &inventory(&[0])).await;
+    let mut f = facts(HASH, 0, 0);
+    f.sub_tracks_json =
+        r#"[{"track_idx":2,"codec":"srt","lang":"eng"},{"track_idx":3,"codec":"srt"}]"#.into();
+    b.db.upsert_release_facts(&f).await.unwrap();
+    check(&b, &o, &r, Exact, State::Found).await;
+    for mode in ["forced_only", "off"] {
+        default_subtitles(&b, mode).await;
+        let (a, _) = check(&b, &o, &r, Exact, State::Ready).await;
+        assert_eq!(a.confidence, Confidence::Confirmed, "{mode}");
+    }
+    // The audio still has to be known, and the track list read in full.
+    let untagged_audio = r#"[{"track_idx":1,"codec":"aac","lang":"eng","channels":2},{"track_idx":4,"codec":"aac","channels":2}]"#;
+    for (audio, evidence) in [(untagged_audio, f.evidence), (&f.audio_tracks_json, 0)] {
+        let mut f = f.clone();
+        f.audio_tracks_json = audio.into();
+        f.evidence = evidence;
+        b.db.upsert_release_facts(&f).await.unwrap();
+        check(&b, &o, &r, Exact, State::Found).await;
+    }
+}
+
+#[tokio::test]
+async fn a_sidecar_nobody_needs_does_not_stop_an_episode_vouching_for_its_edition() {
+    let (_dir, b) = brain().await;
+    let mut r = request(1);
+    r.original_language = Some("ja".into());
+    r.preferred_subtitle_lang = Some("en".into());
+    let mut files = [disk(1), disk(2), disk(3)];
+    for f in &mut files[..2] {
+        f.facts.as_mut().unwrap().audio_tracks_json = JAPANESE.into();
+        f.sidecars.push(LocalSidecar {
+            rel_path: f.file.rel_path.replace(".mkv", ".en.srt"),
+            format: "srt".into(),
+            lang: Some("en".into()),
+            forced: false,
+            sdh: false,
+            is_default: false,
+            size_bytes: 99,
+            mtime_ns: 2,
+        });
+    }
+    files[2].facts = None;
+    publish(&b, &files).await;
+    let o = observe(&b, &r, &[1, 2, 3], Mode::Season).await.unwrap();
+    // With dialogue wanted, each match rests on a sidecar E3 may not have.
+    for (mode, expected) in [
+        ("on", State::Found),
+        ("forced_only", State::Ready),
+        ("off", State::Ready),
+    ] {
+        default_subtitles(&b, mode).await;
+        for policy in [Balanced, Flexible] {
+            check(&b, &o, &r, policy, expected).await;
+        }
+        check(&b, &o, &r, Exact, State::Found).await;
+    }
 }
 
 #[tokio::test]

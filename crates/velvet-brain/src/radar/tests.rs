@@ -16,6 +16,21 @@ use velvet_proto::{
 #[tokio::test]
 async fn radar_keeps_legacy_approvals_until_the_policy_changes() {
     let (_dir, state) = brain().await;
+    for (mode, kept) in [("on", true), ("forced_only", false), ("off", false)] {
+        default_subtitles(&state, mode).await;
+        let (p, dialogue_optional) = criteria(&state, EVERYONE).await.unwrap();
+        let legacy = json!([
+            p.source_matching,
+            p.audio_mode,
+            p.audio_language,
+            p.subtitle_language,
+            null,
+            state.plugins.provider_generation()
+        ]);
+        let legacy = crate::sha256_hex(legacy.to_string().as_bytes());
+        let current = policy(&state, &p, "offline", dialogue_optional);
+        assert_eq!(current == legacy, kept, "{mode}");
+    }
     let mut p = Profile::everyone();
     let legacy = crate::sha256_hex(
         json!([
@@ -29,12 +44,12 @@ async fn radar_keeps_legacy_approvals_until_the_policy_changes() {
         .to_string()
         .as_bytes(),
     );
-    assert_eq!(policy(&state, &p, "offline"), legacy);
+    assert_eq!(policy(&state, &p, "offline", false), legacy);
     p.is_kids = true;
-    assert_ne!(policy(&state, &p, "offline"), legacy);
+    assert_ne!(policy(&state, &p, "offline", false), legacy);
     p.is_kids = false;
     p.policy_rev = 2;
-    assert_ne!(policy(&state, &p, "offline"), legacy);
+    assert_ne!(policy(&state, &p, "offline", false), legacy);
 }
 
 async fn follow(state: &BrainState, media_id: &str, saved_work: Option<i64>) -> String {
@@ -108,6 +123,7 @@ async fn inventory_sweeps_rotate_without_moving_deadlines_or_displacing_provider
         &state,
         &preferences(&state, EVERYONE).await.unwrap(),
         "fire",
+        false,
     );
     let checked = |id: &str| {
         let id = id.to_owned();
@@ -175,7 +191,7 @@ async fn registering_and_editing_one_tv_keeps_the_other_approval_hint_and_measur
     let key = follow(&state, "movie:4321", None).await;
     worker::tick(&state).await.unwrap();
     let prefs = preferences(&state, EVERYONE).await.unwrap();
-    let fire = policy(&state, &prefs, "fire");
+    let fire = policy(&state, &prefs, "fire", false);
     let hint = |screen: &str, fingerprint: &str| {
         state
             .radar
@@ -197,7 +213,7 @@ async fn registering_and_editing_one_tv_keeps_the_other_approval_hint_and_measur
     assert!(state.db.radar_entries("fire", &fire).await.unwrap()[0].newly_ready);
     assert_eq!(hint("fire", &fire).as_ref(), Some(&original));
     worker::tick(&state).await.unwrap();
-    let den = policy(&state, &prefs, "den");
+    let den = policy(&state, &prefs, "den", false);
     assert!(hint("den", &den).is_some());
     state
         .update_device_profile(
@@ -215,7 +231,7 @@ async fn registering_and_editing_one_tv_keeps_the_other_approval_hint_and_measur
     assert_eq!(hint("fire", &fire).as_ref(), Some(&original));
     assert!(state.db.radar_entries("fire", &fire).await.unwrap()[0].newly_ready);
     worker::tick(&state).await.unwrap();
-    assert!(hint("den", &policy(&state, &prefs, "den")).is_some());
+    assert!(hint("den", &policy(&state, &prefs, "den", false)).is_some());
     assert_eq!(hint("fire", &fire).as_ref(), Some(&original));
     assert_eq!(
         state.db.radar_samples("fire", &fire).await.unwrap().len(),
@@ -768,14 +784,14 @@ async fn same_observed_file_is_not_a_match_when_this_viewer_requires_another_lan
     );
     let entries = state
         .db
-        .radar_entries("fire", &policy(&state, &Profile::everyone(), "fire"))
+        .radar_entries("fire", &policy(&state, &Profile::everyone(), "fire", false))
         .await
         .unwrap();
     assert!(entries[0].newly_ready, "{entries:?}");
     viewer::scope(p.id.clone(), async {
         let entries = state
             .db
-            .radar_entries("fire", &policy(&state, &p, "fire"))
+            .radar_entries("fire", &policy(&state, &p, "fire", false))
             .await
             .unwrap();
         assert!(!entries[0].newly_ready);
@@ -810,10 +826,10 @@ async fn turning_full_subtitles_on_or_off_rechecks_radar_at_once() {
     .unwrap();
     follow(&state, "movie:4321", None).await;
     let assessed = async || {
-        let prefs = preferences(&state, EVERYONE).await.unwrap();
+        let (prefs, dialogue_optional) = criteria(&state, EVERYONE).await.unwrap();
         let entries = state
             .db
-            .radar_entries("fire", &policy(&state, &prefs, "fire"))
+            .radar_entries("fire", &policy(&state, &prefs, "fire", dialogue_optional))
             .await
             .unwrap();
         (entries[0].assessment.clone(), entries[0].newly_ready)
@@ -842,6 +858,153 @@ async fn turning_full_subtitles_on_or_off_rechecks_radar_at_once() {
     worker::tick(&state).await.unwrap();
     let (after, ready) = assessed().await;
     assert!(after.checked_at > 0 && !ready, "{after:?}");
+}
+
+/// Change the saved setting without the invalidation that goes with it.
+async fn store_default_subtitles(state: &BrainState, mode: &str) {
+    let mut prefs = crate::household::load_playback_prefs(state).await.unwrap();
+    prefs.subtitle_default = mode.into();
+    let raw = serde_json::to_string(&prefs).unwrap();
+    let key = crate::household::PLAYBACK_PREFS_KEY;
+    state.db.kv_set(key, &raw).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_verdict_from_the_other_subtitle_setting_is_unusable_even_before_a_recheck() {
+    for (made, now) in [("on", "off"), ("off", "on"), ("forced_only", "on")] {
+        let (_dir, state) = brain().await;
+        publish(&state, &[disk(0)]).await;
+        assert!(
+            state
+                .hub
+                .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+        );
+        store_default_subtitles(&state, made).await;
+        let key = follow(&state, "movie:4321", None).await;
+        worker::tick(&state).await.unwrap();
+        let usable = async || {
+            let (prefs, dialogue_optional) = criteria(&state, EVERYONE).await.unwrap();
+            let current = policy(&state, &prefs, "fire", dialogue_optional);
+            let entry = state.db.radar_entries("fire", &current).await.unwrap();
+            let samples = state.db.radar_samples("fire", &current).await.unwrap();
+            let hint = state
+                .radar
+                .hint(EVERYONE, &key, "fire", &current, &request(0));
+            [entry[0].newly_ready, !samples.is_empty(), hint.is_some()]
+        };
+        assert_eq!(usable().await, [true; 3], "{made}");
+        store_default_subtitles(&state, now).await;
+        assert_eq!(usable().await, [false; 3], "{made} then {now}");
+        store_default_subtitles(&state, made).await;
+        assert_eq!(usable().await, [true; 3], "nothing was withdrawn");
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_rechecks_a_miss_that_demanded_subtitles_the_viewer_has_off() {
+    let (_dir, state) = brain().await;
+    publish(&state, &[disk(0)]).await;
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    let stored = |id: &str, mode: &str| {
+        let profile = Profile {
+            id: id.into(),
+            name: id.into(),
+            ..Profile::everyone()
+        };
+        let playback = velvet_proto::PlaybackPrefs {
+            audio_lang: "en".into(),
+            subtitle_lang: "fr".into(),
+            subtitle_default: mode.into(),
+            ..Default::default()
+        };
+        velvet_db::profiles::StoredProfile {
+            profile,
+            playback: Default::default(),
+        }
+        .with_playback(playback)
+    };
+    let deadline = Utc::now().timestamp() + 86400;
+    // Older releases never marked a policy. `new` was judged by this one.
+    let viewers = [
+        ("profile:on", "on", false, false),
+        ("profile:forced", "forced_only", false, true),
+        ("profile:off", "off", false, true),
+        ("profile:seen", "off", false, true),
+        ("profile:new", "off", true, false),
+    ];
+    for (id, mode, marked, _) in viewers {
+        let stored = stored(id, mode);
+        state.db.store_profile(&stored).await.unwrap();
+        viewer::scope(id.into(), async {
+            let key = follow(&state, "movie:4321", None).await;
+            let job = state.db.radar_due(0, 1).await.unwrap().remove(0);
+            let fingerprint = policy(&state, &stored.profile, "fire", marked);
+            let mut result = Assessment {
+                checked_at: deadline - 86400,
+                total: 1,
+                ..Default::default()
+            };
+            if id == "profile:seen" {
+                result.state = Readiness::Ready;
+                result.confidence = Confidence::Confirmed;
+                let db = &state.db;
+                assert!(
+                    db.radar_publish(&job, "fire", &fingerprint, &result, None)
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    db.radar_dismiss(id, &key, &job.revision, "fire", &fingerprint)
+                        .await
+                        .unwrap()
+                );
+                result.state = Readiness::Found;
+                result.confidence = Confidence::Unknown;
+            }
+            assert!(
+                state
+                    .db
+                    .radar_publish(&job, "fire", &fingerprint, &result, None)
+                    .await
+                    .unwrap()
+            );
+            assert!(state.db.radar_schedule(&job, deadline, 4).await.unwrap());
+        })
+        .await;
+    }
+    let due = async || {
+        let now = Utc::now().timestamp();
+        let jobs = state.db.radar_due(now, 10).await.unwrap();
+        assert!(jobs.iter().all(|job| job.misses == 4));
+        jobs.into_iter()
+            .map(|job| job.viewer)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert!(due().await.is_empty());
+    state.recheck_radar_after_restart().await.unwrap();
+    let woken = viewers.iter().filter(|v| v.3).map(|v| v.0.to_owned());
+    assert_eq!(due().await, woken.collect());
+
+    worker::tick(&state).await.unwrap();
+    assert!(due().await.is_empty());
+    for (id, _, _, wakes) in viewers {
+        viewer::scope(id.into(), async {
+            let (prefs, dialogue_optional) = criteria(&state, id).await.unwrap();
+            let current = policy(&state, &prefs, "fire", dialogue_optional);
+            let entry = state.db.radar_entries("fire", &current).await.unwrap();
+            let ready = entry[0].assessment.state == Readiness::Ready;
+            assert_eq!(ready, wakes, "{id} {entry:?}");
+            assert_eq!(entry[0].newly_ready, wakes && id != "profile:seen", "{id}");
+            if !wakes {
+                assert_eq!(entry[0].assessment.checked_at, deadline - 86400, "{id}");
+            }
+        })
+        .await;
+    }
 }
 
 #[test]
@@ -1276,6 +1439,7 @@ async fn closed_season_requires_every_file_and_recovers_without_reannouncing_aft
         &state,
         &preferences(&state, EVERYONE).await.unwrap(),
         screen,
+        false,
     );
     let entries = || state.db.radar_entries(screen, &fingerprint);
     publish(&state, &[disk(1), disk(2), disk(3)]).await;
@@ -1458,7 +1622,7 @@ async fn graduation_threshold_respects_source_matching_and_partitions_saved_and_
         stored_balanced.profile.source_matching,
         SourceMatching::Balanced
     );
-    let fp_balanced = policy(&state, &stored_balanced.profile, screen);
+    let fp_balanced = policy(&state, &stored_balanced.profile, screen, false);
     let watch = state
         .db
         .radar_due(Utc::now().timestamp() + 3600, 16)
@@ -1508,7 +1672,7 @@ async fn graduation_threshold_respects_source_matching_and_partitions_saved_and_
     let mut stored_exact = stored_balanced.clone();
     stored_exact.profile.source_matching = SourceMatching::Exact;
     state.db.store_profile(&stored_exact).await?;
-    let fp_exact = policy(&state, &stored_exact.profile, screen);
+    let fp_exact = policy(&state, &stored_exact.profile, screen, false);
     state
         .db
         .radar_publish(&watch, screen, &fp_exact, &likely, None)
@@ -1714,7 +1878,7 @@ async fn source_found_arrival_and_progress_keep_movies_in_saved_without_stalenes
         .find(|m| m.key == pm_key)
         .expect("pm monitor");
     let profile = crate::profiles::everyone(&state).await?.profile;
-    let fp = policy(&state, &profile, screen);
+    let fp = policy(&state, &profile, screen, false);
     let found = Assessment {
         state: Readiness::Found,
         confidence: Confidence::Unknown,
@@ -1778,7 +1942,7 @@ async fn source_found_arrival_and_progress_keep_movies_in_saved_without_stalenes
 
     // Another TV ("cast") whose live verdict is a non-actionable Found (including
     // prefixed partial-season summaries) does NOT inherit fire's durable `arrived_at`.
-    let cast_fp = policy(&state, &profile, "cast");
+    let cast_fp = policy(&state, &profile, "cast", false);
     let non_actionable = Assessment {
         state: Readiness::Found,
         confidence: Confidence::Unknown,

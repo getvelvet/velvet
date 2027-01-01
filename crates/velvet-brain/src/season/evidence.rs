@@ -52,7 +52,7 @@ fn fit(
         signals.lang_unfit = suited.conflicts;
         signals.dialogue_optional = suited.dialogue_optional;
         likely = suited.fits
-            && tracks.complete
+            && suited.complete
             && truth.audio_codec_mask != 0
             && super::measured_picture(&truth);
         if truth.verified_duration_secs != 0 {

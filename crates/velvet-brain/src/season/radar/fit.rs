@@ -93,8 +93,9 @@ pub(super) struct Fit<'a> {
     pub unmeasured_plausible: bool,
     codec: Option<TruthCodec>,
     measured_picture: bool,
-    // Only measured, complete tracks can corroborate other files in the
-    // same edition. A sidecar is local to its own unit.
+    // Only measured, complete tracks that suit the viewer on their own can
+    // corroborate other files in the same edition. A sidecar is local to its
+    // own unit, so it neither makes a witness nor disqualifies one.
     corroborates: bool,
     can_infer: bool,
 }
@@ -265,19 +266,20 @@ fn score<'a>(
     if let Some(row) = fact {
         let (mut truth, mut tracks) =
             preflight::truth_and_language_from_facts(row, &viewer.langs, request.kind, true);
-        let has_sidecar = !tracks.has_target_sub
+        let mut suited = viewer.suits(&truth, tracks);
+        corroborates = suited.fits && suited.complete && truth.audio_codec_mask != 0;
+        if !tracks.has_target_sub
             && file
                 .sidecars
                 .iter()
-                .any(|lang| normalize_lang_code(lang).as_deref() == Some(&viewer.langs.subtitle));
-        if has_sidecar {
+                .any(|lang| normalize_lang_code(lang).as_deref() == Some(&viewer.langs.subtitle))
+        {
             truth.has_target_sub = true;
             tracks.has_target_sub = true;
+            suited = viewer.suits(&truth, tracks);
         }
-        let suited = viewer.suits(&truth, tracks);
         tracks_fit = suited.fits && truth.audio_codec_mask != 0;
-        confirmed_tracks = tracks.complete && tracks_fit;
-        corroborates = confirmed_tracks && !has_sidecar;
+        confirmed_tracks = suited.complete && tracks_fit;
         measured = crate::season::measured_picture(&truth);
         signals.lang_unfit = suited.conflicts;
         signals.dialogue_optional = suited.dialogue_optional;
@@ -499,6 +501,7 @@ pub(super) async fn assess(
     obs: &Observation,
     request: &StreamResolveRequest,
     matching: SourceMatching,
+    dialogue_optional: bool,
 ) -> Result<Evaluation> {
     let device = match request.device_id.as_deref().filter(|s| !s.is_empty()) {
         Some(id) => state.db.get_device(id).await?,
@@ -538,17 +541,15 @@ pub(super) async fn assess(
     {
         langs.audio = Some(langs.subtitle.clone());
     }
-    let dialogue =
-        preflight::wants_dialogue_subtitles(&crate::household::load_playback_prefs(state).await?);
     let viewer = Viewer {
         caps: DeviceCaps::from(&device),
         room,
         langs,
         required: (
             request.preferred_audio_lang.is_some(),
-            dialogue && request.preferred_subtitle_lang.is_some(),
+            !dialogue_optional && request.preferred_subtitle_lang.is_some(),
         ),
-        dialogue_optional: !dialogue,
+        dialogue_optional,
         title_tokens: crate::release_tokens(&request.title).collect(),
         duration_secs: duration.0,
         obs_mode: obs.mode,
