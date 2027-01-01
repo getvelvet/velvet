@@ -12688,7 +12688,7 @@ async function openLibrary({ facets, items = () => [{ id: "movie:1", kind: "movi
     dom: true,
     fetchImpl: async (url, init = {}) => {
       const { pathname, searchParams } = new URL(String(url), "http://brain.test");
-      const own = respond?.(pathname, init);
+      const own = await respond?.(pathname, init);
       if (own) return jsonReply(200, own);
       if (pathname === "/api/v1/discovery") {
         return jsonReply(200, {
@@ -12916,6 +12916,35 @@ test("watching something reloads a Library narrowed by watch state from its firs
   await settle(25);
   assert.equal(feeds.length, before + 1);
   assert.deepEqual(shown(), ["movie:3"]);
+});
+
+test("removing a title from history reloads a watch-filtered Library even after its sheet is closed", async () => {
+  const film = (n) => ({ id: `movie:${n}`, kind: "movie", title: `Film ${n}`, runtime_mins: 100, progress: { position_secs: 1800, duration_secs: 6000 } });
+  let left = [1, 2];
+  let removed = null;
+  const { remote, node, feeds, tap } = await openLibrary({
+    facets: () => null,
+    items: () => left.map(film),
+    respond: (path) => (path === "/api/v1/history/remove"
+      ? new Promise((resolve) => { removed = () => resolve({ removal_id: "r1" }); })
+      : null),
+  });
+  await tap("library-watch", "In Progress");
+  remote.api.openTitle(remote.api.titleFromItem(film(1)));
+  await settle(25);
+  assert.equal(node("title-remove-history").hidden, false);
+  const before = feeds.length;
+  node("title-remove-history").dispatch("click");
+  await settle(25);
+  assert.ok(removed, "the removal is on its way");
+  node("title-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 15)); // the sheet's close event comes from a timer
+  assert.equal(feeds.length, before, "closing the sheet alone reloads nothing");
+  left = [2];
+  removed();
+  await settle(25);
+  assert.deepEqual(plain(feeds.slice(before)), [{ feed: "library:all", page: "1", watch: "in_progress" }]);
+  assert.deepEqual(plain(node("browse-grid").children.map((li) => li.dataset.id)), ["movie:2"]);
 });
 
 /** Watch Here on an event playlist with one subtitle, whose windows and timing a test controls. */

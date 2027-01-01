@@ -4937,12 +4937,13 @@
         timeoutMs: 12000,
       });
       const removalId = cleanString(res?.removal_id);
+      // The Library behind the sheet changed even if the sheet was closed meanwhile.
+      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
       if (gen !== detail.gen) return;
       detail.title = { ...detail.title, watched: false, progressPct: null, progressSecs: null };
       renderTitleHeader(detail.title);
       loadContinue();
       if (browse.feed?.startsWith("history_")) loadFeed(browse.feed);
-      refreshWatchFilteredLibrary();
       toast("Removed from history", removalId ? {
         action: "Undo",
         onAction: async () => {
