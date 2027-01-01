@@ -37,7 +37,7 @@ class ShellV2Test {
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
     @Volatile private var discoveryBody = """{"categories":[]}"""
     @Volatile private var animeBody = "{}"
-    /** Holds back the answer to the next catalog read. */
+    /** Holds back the answer to the next catalog read. Null again once that read has its body. */
     @Volatile private var discoveryHold: CountDownLatch? = null
 
     @Before
@@ -258,7 +258,7 @@ class ShellV2Test {
         discoveryHold = hold
         val before = discoveryReads()
         activity.onBrainVerified()
-        await("the whole catalog is asked for") { discoveryReads() == before + 1 }
+        await("the whole catalog is asked for") { discoveryReads() == before + 1 && discoveryHold == null }
         discoveryBody = body("noir")
         watched()
         watched()
@@ -281,7 +281,7 @@ class ShellV2Test {
         discoveryHold = cut
         val reads = discoveryReads()
         activity.onBrainVerified()
-        await("another whole catalog is asked for") { discoveryReads() == reads + 1 }
+        await("another whole catalog is asked for") { discoveryReads() == reads + 1 && discoveryHold == null }
         MainActivity::class.java.getDeclaredMethod("interruptPendingDiscovery").apply { isAccessible = true }.invoke(activity)
         discoveryBody = body("noir")
         watched()

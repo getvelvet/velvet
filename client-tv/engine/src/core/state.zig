@@ -2520,10 +2520,15 @@ pub const AppState = struct {
             }
             const tab = self.libraryScope();
             const tab_changed = !library_filter.Scope.eql(tab, prev_lib_scope);
-            if (tab_changed) self.focused_item_idx = 0;
+            if (tab_changed) {
+                self.focused_item_idx = 0;
+                self.library_return = null;
+            }
             if (tab != null and (tab_changed or (had_discovery and !same_titles))) {
                 if (self.screen_mode == .browse) {
+                    const returning = self.returningToLibraryPlace();
                     self.requestFeed(1, false);
+                    if (returning) self.followLibraryPlace();
                 } else {
                     self.clearFeed();
                     self.feed_has_more = false;
@@ -5250,12 +5255,24 @@ pub const AppState = struct {
     /// that was just played. Remembers that title, unless the last reload is still looking for it.
     fn keepLibraryPlace(self: *AppState) void {
         const scope = self.libraryScope() orelse return;
-        if (self.library_return) |*kept| {
-            if (library_filter.Scope.eql(kept.scope, scope) and (kept.gen == null or kept.gen == self.feed_gen)) return;
-        }
+        if (self.returningToLibraryPlace()) return;
         const item = self.focusedItem() orelse return;
         self.library_return = .{ .scope = scope, .id = .{}, .idx = self.focused_item_idx };
         self.library_return.?.id.set(item.id);
+    }
+
+    /// Whether the last reload of the open list is still looking for its title, or has yet to start.
+    fn returningToLibraryPlace(self: *const AppState) bool {
+        const kept = if (self.library_return) |*k| k else return false;
+        return library_filter.Scope.eql(kept.scope, self.libraryScope()) and (kept.gen == null or kept.gen == self.feed_gen);
+    }
+
+    /// The list starts over from its first page, and the search for the title with it.
+    fn followLibraryPlace(self: *AppState) void {
+        if (self.library_return) |*kept| {
+            kept.gen = self.feed_gen;
+            kept.last_page = null;
+        }
     }
 
     /// A page of that reload is here: onto the title, or where it was when it is gone. Titles that
@@ -9542,10 +9559,7 @@ pub const AppState = struct {
         if (!self.browse_feed_stale) return;
         self.browse_feed_stale = false;
         if (self.section.isBrowsable()) self.requestFeed(1, false);
-        if (self.library_return) |*kept| {
-            kept.gen = self.feed_gen;
-            kept.last_page = null;
-        }
+        self.followLibraryPlace();
     }
 
     // ---------------------------------------------------------------- Folder cards

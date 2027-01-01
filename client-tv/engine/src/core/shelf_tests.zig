@@ -570,6 +570,45 @@ test "a title pushed onto the next page is found there, and one that is gone cos
     try t.expectEqualStrings("movie:11", app.focusedItem().?.id);
 }
 
+test "a whole catalog that arrives on the way back to a title starts the search over, unless the playlist is gone" {
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try openCollections(&app, discovery(SHELVES));
+    const first = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const second = [_]u8{ 11, 12, 13, 14, 15, 16, 17, 18 };
+    try page(&app, 1, &first, true);
+    try page(&app, 2, &second, true);
+
+    watchAt(&app, 10); // movie:13
+    try page(&app, 1, &first, true);
+    try page(&app, 2, &.{ 9, 10, 19, 20 }, true); // pushed on: page 3 is the last one to look on
+    try t.expectEqual(@as(?u32, 3), app.library_return.?.last_page);
+    drain(&app);
+    try app.setDiscoveryJson(discovery(SHELVES));
+    try expectSent(&app, "load_feed", &.{"\"page\":1,\"append\":false"});
+    try page(&app, 1, &first, true);
+    try expectSent(&app, "load_feed", &.{"\"page\":2,\"append\":true"});
+    try t.expectEqual(@as(?u32, null), app.library_return.?.last_page);
+    try page(&app, 2, &second, true);
+    try t.expectEqualStrings("movie:13", app.focusedItem().?.id);
+    try t.expectEqual(@as(?AppState.LibraryReturn, null), app.library_return);
+
+    // The playlist itself is gone: the next one starts at its first title.
+    watchAt(&app, 10);
+    try t.expect(app.library_return != null);
+    try app.setDiscoveryJson(discovery("\"shelves\":[" ++ NOIR ++ "]"));
+    try t.expectEqual(@as(?AppState.LibraryReturn, null), app.library_return);
+    try t.expectEqual(@as(usize, 0), app.focused_item_idx);
+
+    // Another order gave the search up, and a new catalog does not take it up again.
+    try app.answerFeed(feed("library:shelf:noir"), false, app.feed_gen);
+    watchAt(&app, 1);
+    app.toggleLibrarySort();
+    try app.setDiscoveryJson(discovery("\"shelves\":[" ++ NOIR ++ "]"));
+    try app.answerFeed(feed("library:shelf:noir:recent"), false, app.feed_gen);
+    try t.expectEqual(@as(usize, 0), app.focused_item_idx);
+}
+
 test "the wheel ends the way back to a title, a pointer at rest does not" {
     var app = AppState.init(t.allocator);
     defer app.deinit();
