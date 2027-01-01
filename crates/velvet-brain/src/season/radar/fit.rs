@@ -13,7 +13,10 @@ use velvet_ranker::{
 use super::{
     BrainState, Evaluation, File, Hint, Observation, Origin, inventory, preflight, select,
 };
-use crate::{season::Quality, subtitles::normalize_lang_code};
+use crate::{
+    season::{Quality, TrackFit},
+    subtitles::normalize_lang_code,
+};
 
 const POLICIES: [SourceMatching; 3] = [
     SourceMatching::Exact,
@@ -107,6 +110,7 @@ pub(super) struct Viewer {
     room: RoomPrefs,
     langs: preflight::TrackLanguages,
     required: (bool, bool),
+    dialogue_optional: bool,
     title_tokens: HashSet<String>,
     duration_secs: u32,
     obs_mode: velvet_proto::radar::Mode,
@@ -164,8 +168,15 @@ fn passes_bitrate_floor(kind: MediaKind, bytes: u64, height: u16, duration_secs:
 }
 
 impl Viewer {
-    fn accepts(&self, truth: &ContainerTruth, tracks: preflight::VerifiedLanguage) -> bool {
-        tracks.satisfies(&self.langs, self.room.audio_mode, truth, self.required)
+    fn suits(&self, truth: &ContainerTruth, tracks: preflight::VerifiedLanguage) -> TrackFit {
+        TrackFit::new(
+            tracks,
+            &self.langs,
+            self.room.audio_mode,
+            truth,
+            self.required,
+            self.dialogue_optional,
+        )
     }
 
     pub(super) fn is_foreign_only(
@@ -241,6 +252,7 @@ fn score<'a>(
             Some("alt") => CurationTier::Alt,
             _ => CurationTier::None,
         },
+        dialogue_optional: viewer.dialogue_optional,
         outcome,
         ..Default::default()
     };
@@ -262,17 +274,13 @@ fn score<'a>(
             truth.has_target_sub = true;
             tracks.has_target_sub = true;
         }
-        tracks_fit = viewer.accepts(&truth, tracks) && truth.audio_codec_mask != 0;
+        let suited = viewer.suits(&truth, tracks);
+        tracks_fit = suited.fits && truth.audio_codec_mask != 0;
         confirmed_tracks = tracks.complete && tracks_fit;
         corroborates = confirmed_tracks && !has_sidecar;
         measured = crate::season::measured_picture(&truth);
-        signals.lang_unfit = tracks.conflicts(
-            &viewer.langs,
-            viewer.room.audio_mode,
-            truth.has_target_audio,
-            viewer.required,
-            true,
-        );
+        signals.lang_unfit = suited.conflicts;
+        signals.dialogue_optional = suited.dialogue_optional;
         if truth.verified_duration_secs != 0 {
             truth.verified_size_bytes = file.hint.bytes;
         }
@@ -288,7 +296,7 @@ fn score<'a>(
             })
         {
             tracks.has_target_sub = true;
-            hinted_sub = viewer.accepts(&truth, tracks);
+            hinted_sub = viewer.suits(&truth, tracks).fits;
         }
         can_infer = row.evidence & preflight::EVIDENCE_TRACKS_COMPLETE == 0
             && row.audio_tracks_json == "[]"
@@ -348,7 +356,8 @@ fn score<'a>(
     // Guarded metadata-only `Likely` for single-unit Copy-mode files whose
     // identity is already proven (inspected TorBox/RD-account pack or owned
     // file without facts). Preserves Exact=Confirmed and Season corroboration.
-    let implicit_sub_needed = viewer.room.audio_mode == AudioMode::Original
+    let implicit_sub_needed = !viewer.dialogue_optional
+        && viewer.room.audio_mode == AudioMode::Original
         && viewer
             .langs
             .original
@@ -529,14 +538,17 @@ pub(super) async fn assess(
     {
         langs.audio = Some(langs.subtitle.clone());
     }
+    let dialogue =
+        preflight::wants_dialogue_subtitles(&crate::household::load_playback_prefs(state).await?);
     let viewer = Viewer {
         caps: DeviceCaps::from(&device),
         room,
         langs,
         required: (
             request.preferred_audio_lang.is_some(),
-            request.preferred_subtitle_lang.is_some(),
+            dialogue && request.preferred_subtitle_lang.is_some(),
         ),
+        dialogue_optional: !dialogue,
         title_tokens: crate::release_tokens(&request.title).collect(),
         duration_secs: duration.0,
         obs_mode: obs.mode,

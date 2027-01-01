@@ -9,7 +9,7 @@ use velvet_ranker::{
     CandidateSignals, OutcomeSignal, VETO_NO_TARGET_SUB_OR_AUDIO, VETO_OUTCOME_FAILED, Why,
 };
 
-use super::{Context, Quality, inventory::Pack, mapping::Mapping, scope::Target};
+use super::{Context, Quality, TrackFit, inventory::Pack, mapping::Mapping, scope::Target};
 use crate::{BrainState, preflight};
 
 #[derive(Default, Debug)]
@@ -34,21 +34,24 @@ fn fit(
         // Only measured file bitrate can veto future units. Do not use
         // this episode's runtime as a proxy for another episode's length.
         size_trusted: false,
+        dialogue_optional: ctx.dialogue_optional,
         ..Default::default()
     };
     let mut likely = false;
     if let Some(row) = facts {
         let (mut truth, tracks) =
             preflight::truth_and_language_from_facts(row, &ctx.langs, ctx.kind, true);
-        let suitable = tracks.satisfies(&ctx.langs, ctx.room.audio_mode, &truth, ctx.required);
-        signals.lang_unfit = tracks.conflicts(
+        let suited = TrackFit::new(
+            tracks,
             &ctx.langs,
             ctx.room.audio_mode,
-            truth.has_target_audio,
+            &truth,
             ctx.required,
-            true,
+            ctx.dialogue_optional,
         );
-        likely = suitable
+        signals.lang_unfit = suited.conflicts;
+        signals.dialogue_optional = suited.dialogue_optional;
+        likely = suited.fits
             && tracks.complete
             && truth.audio_codec_mask != 0
             && super::measured_picture(&truth);

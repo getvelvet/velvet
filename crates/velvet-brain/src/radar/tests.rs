@@ -3,7 +3,7 @@ mod outcomes;
 use super::*;
 use crate::season::radar::{
     test_hint,
-    tests::{brain, disk, publish, request, torrent},
+    tests::{brain, default_subtitles, disk, publish, request, torrent},
 };
 use serde_json::{Value, json};
 use velvet_proto::{
@@ -786,6 +786,62 @@ async fn same_observed_file_is_not_a_match_when_this_viewer_requires_another_lan
         assert_eq!(req.preferred_audio_lang.as_deref(), Some("ja"));
     })
     .await
+}
+
+#[tokio::test]
+async fn turning_full_subtitles_on_or_off_rechecks_radar_at_once() {
+    let (_dir, state) = brain().await;
+    publish(&state, &[disk(0)]).await;
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    crate::household::apply_playback_prefs_patch(
+        &state,
+        velvet_proto::PlaybackPrefsPatch {
+            audio_lang: Some("en".into()),
+            subtitle_lang: Some("fr".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    follow(&state, "movie:4321", None).await;
+    let assessed = async || {
+        let prefs = preferences(&state, EVERYONE).await.unwrap();
+        let entries = state
+            .db
+            .radar_entries("fire", &policy(&state, &prefs, "fire"))
+            .await
+            .unwrap();
+        (entries[0].assessment.clone(), entries[0].newly_ready)
+    };
+    let due = async || {
+        let now = Utc::now().timestamp();
+        !state.db.radar_due(now, 1).await.unwrap().is_empty()
+    };
+    worker::tick(&state).await.unwrap();
+    let (before, ready) = assessed().await;
+    assert!(before.checked_at > 0 && !ready, "{before:?}");
+
+    // The old verdict is withdrawn with the change, not at its next check.
+    default_subtitles(&state, "off").await;
+    assert_eq!(assessed().await.0.checked_at, 0);
+    assert!(due().await);
+    worker::tick(&state).await.unwrap();
+    assert!(assessed().await.1);
+
+    // Neither mode asks for dialogue, so nothing needs another look.
+    default_subtitles(&state, "forced_only").await;
+    assert!(assessed().await.1 && !due().await);
+
+    default_subtitles(&state, "on").await;
+    assert_eq!(assessed().await.0.checked_at, 0);
+    worker::tick(&state).await.unwrap();
+    let (after, ready) = assessed().await;
+    assert!(after.checked_at > 0 && !ready, "{after:?}");
 }
 
 #[test]

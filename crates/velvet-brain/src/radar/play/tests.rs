@@ -22,6 +22,11 @@ fn source(unit: u16, hash: &str, resolution: &str) -> StreamCandidate {
     c
 }
 
+async fn dialogue(state: &BrainState) -> bool {
+    let prefs = crate::household::load_playback_prefs(state).await.unwrap();
+    preflight::wants_dialogue_subtitles(&prefs)
+}
+
 pub(crate) async fn rank(
     state: &BrainState,
     req: &StreamResolveRequest,
@@ -35,6 +40,7 @@ pub(crate) async fn rank(
     } else {
         DeviceProfile::fire_tv_aftdct31(req.device_id.as_deref().unwrap_or("unknown"))
     };
+    let dialogue = dialogue(state).await;
     let (r, c, _) = state
         .rank_gathered(
             &GatheredResolve {
@@ -51,8 +57,8 @@ pub(crate) async fn rank(
                 inherited_audio_root: None,
                 anime_titles: Vec::new(),
             },
-            (false, req.preferred_subtitle_lang.is_some()),
-            false,
+            (false, dialogue && req.preferred_subtitle_lang.is_some()),
+            !dialogue,
         )
         .await;
     (r, c)
@@ -76,7 +82,10 @@ async fn resolve(
         &mut r,
         ctx.as_deref(),
         &[],
-        (false, req.preferred_subtitle_lang.is_some()),
+        (
+            false,
+            dialogue(state).await && req.preferred_subtitle_lang.is_some(),
+        ),
     )
     .await;
     r
@@ -401,6 +410,64 @@ async fn exact_movie_uses_the_local_sidecar_the_ranker_verified() {
     req.ids.imdb = request(0).ids.imdb;
     req.preferred_subtitle_lang = Some("de".into());
     assert_manual(&resolve(&state, &req, files, Exact).await);
+}
+
+#[tokio::test]
+async fn exact_movie_follows_the_default_subtitles_setting() {
+    use crate::season::radar::tests::default_subtitles;
+    let (_dir, state) = brain().await;
+    let mut file = disk(0);
+    let row = file.facts.as_mut().unwrap();
+    row.audio_tracks_json = row.audio_tracks_json.replace("eng", "jpn");
+    publish(&state, &[file]).await;
+    let mut req = request(0);
+    req.original_language = Some("ja".into());
+    req.preferred_subtitle_lang = Some("en".into());
+    let files = state.local_candidates(&req).await.unwrap();
+    for (mode, plays) in [("on", false), ("forced_only", true), ("off", true)] {
+        default_subtitles(&state, mode).await;
+        let r = resolve(&state, &req, files.clone(), Exact).await;
+        assert_eq!(r.auto_play.is_some(), plays, "{mode}");
+    }
+
+    // A ranking can't certify an Exact pick after the setting has changed.
+    let (_, ctx) = rank(&state, &req, files).await;
+    let ctx = ctx.unwrap();
+    assert!(ctx.valid_for_exact(&state, &req, (false, false)).await);
+    default_subtitles(&state, "on").await;
+    assert!(!ctx.valid_for_exact(&state, &req, (false, false)).await);
+}
+
+#[tokio::test]
+async fn an_exact_offer_is_withdrawn_when_full_subtitles_are_turned_on() {
+    use crate::season::{Selection, radar::tests::default_subtitles};
+    let (_dir, state) = brain().await;
+    default_subtitles(&state, "off").await;
+    let req = request(0);
+    let c = torrent(0, A);
+    let (mut r, _) = rank(&state, &req, vec![c.clone()]).await;
+    r.auto_play = r.candidates.first().cloned();
+    let generation = state.plugins.provider_generation();
+    let check = state.seasons.begin_exact(&req, &r, generation);
+    let remember = || {
+        state
+            .seasons
+            .remember_exact(&req, &r, &[], None, generation, &check);
+        let selection = Selection {
+            device: req.device_id.as_deref(),
+            media: Some(&req.media_id),
+            candidate: r.auto_play.as_ref(),
+            ..Default::default()
+        };
+        state.seasons.exact_offer(&selection, generation)
+    };
+    let offer = remember().unwrap();
+    default_subtitles(&state, "forced_only").await;
+    assert!(offer.current(&state));
+    default_subtitles(&state, "on").await;
+    assert!(!offer.current(&state));
+    // Nor can a check begun under the old setting issue another.
+    assert!(remember().is_none());
 }
 
 #[tokio::test]

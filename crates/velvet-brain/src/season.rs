@@ -74,6 +74,48 @@ pub(crate) fn measured_picture(truth: &velvet_ranker::ContainerTruth) -> bool {
         && matches!(truth.container, TruthContainer::Mkv | TruthContainer::Mp4)
 }
 
+/// How a file's known tracks suit the viewer, for a season plan, a Radar
+/// check and an Exact movie. With full subtitles off, missing dialogue is
+/// waived only for a soundtrack the viewer would play.
+#[derive(Clone, Copy)]
+pub(crate) struct TrackFit {
+    /// Positive evidence of a match. Unread audio never counts as one.
+    pub fits: bool,
+    /// Ruled out, however the unread tracks turn out.
+    pub conflicts: bool,
+    /// What the ranker may assume about this file's missing dialogue.
+    pub dialogue_optional: bool,
+}
+
+impl TrackFit {
+    pub(crate) fn new(
+        tracks: preflight::VerifiedLanguage,
+        langs: &preflight::TrackLanguages,
+        mode: velvet_ranker::AudioMode,
+        truth: &velvet_ranker::ContainerTruth,
+        required: (bool, bool),
+        dialogue_optional: bool,
+    ) -> Self {
+        let waived = |soundtrack: bool| preflight::VerifiedLanguage {
+            has_target_sub: tracks.has_target_sub || (dialogue_optional && soundtrack),
+            ..tracks
+        };
+        let heard = tracks.has_original_audio || tracks.has_understood_audio;
+        let possible = heard || !tracks.audio_complete;
+        Self {
+            fits: waived(heard).satisfies(langs, mode, truth, required),
+            conflicts: waived(possible).conflicts(
+                langs,
+                mode,
+                truth.has_target_audio,
+                required,
+                true,
+            ),
+            dialogue_optional: dialogue_optional && possible,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Context {
     viewer: String,
@@ -85,6 +127,8 @@ pub(crate) struct Context {
     room: RoomPrefs,
     langs: preflight::TrackLanguages,
     required: (bool, bool),
+    /// The reading of `Default subtitles` this ranking was made from.
+    dialogue_optional: bool,
     scrape_coords: (Option<u16>, Option<u16>),
     title: String,
     alternate_titles: Vec<String>,
@@ -98,6 +142,7 @@ impl Context {
     pub(super) fn for_rank(
         gathered: &GatheredResolve,
         required: (bool, bool),
+        dialogue_optional: bool,
         confirmed_movies: Vec<usize>,
     ) -> Option<Arc<Self>> {
         let req = &gathered.request;
@@ -121,6 +166,7 @@ impl Context {
             room,
             langs,
             required,
+            dialogue_optional,
             scrape_coords: gathered.scrape_coords,
             title: req.title.clone(),
             alternate_titles: gathered.anime_titles.clone(),
@@ -203,6 +249,14 @@ impl Context {
 
     async fn current(&self, state: &BrainState) -> bool {
         if self.viewer != velvet_db::viewer::current() {
+            return false;
+        }
+        // A plan or veto made for full subtitles can't answer for a viewer
+        // who has since turned them off, nor the other way around.
+        if !crate::household::load_playback_prefs(state)
+            .await
+            .is_ok_and(|p| preflight::wants_dialogue_subtitles(&p) != self.dialogue_optional)
+        {
             return false;
         }
         if let Some(id) = &self.device {
@@ -852,6 +906,100 @@ mod tests {
             .unwrap();
         assert_eq!(e.report.row.likely, 2);
         assert!(!e.inspected(&target, &candidate, 0).unwrap().consistent);
+    }
+
+    #[tokio::test]
+    async fn season_evidence_and_its_reuse_follow_the_default_subtitles_setting() {
+        use radar::tests::{brain, default_subtitles, disk, request, torrent};
+        let (_dir, state) = brain().await;
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let pack = Pack {
+            hash: hash.into(),
+            provider: "torbox".into(),
+            generation: state.plugins.provider_generation(),
+        };
+        let candidate = torrent(2, hash);
+        let inventory = velvet_plugins::TorrentInventory {
+            cache: velvet_plugins::CacheAnswer::Ready,
+            complete: true,
+            files: vec![velvet_plugins::InventoryFile {
+                file_idx: candidate.file_idx,
+                file_path: candidate.filename.clone().unwrap(),
+                byte_length: candidate.size_bytes,
+                provider_file_id: None,
+            }],
+        };
+        for kind in [MediaKind::Series, MediaKind::Anime] {
+            let mut req = request(2);
+            req.kind = kind;
+            if kind == MediaKind::Anime {
+                req.media_id = "anime:4321".into();
+                req.audio_mode = Some("sub".into());
+            }
+            req.original_language = Some("ja".into());
+            req.preferred_subtitle_lang = Some("en".into());
+            let mut target = Target::load(&state, &req).await.unwrap();
+            target.aired.insert(2);
+            let mapping = Mapping::from_inspect(&target, &inventory);
+            let mut previous: Option<Arc<Context>> = None;
+            for (mode, lang, fits) in [
+                ("on", "jpn", false),
+                ("off", "jpn", true),
+                ("on", "jpn", false),
+                ("forced_only", "jpn", true),
+                ("forced_only", "ita", false),
+            ] {
+                let mut facts = disk(2).facts.unwrap();
+                facts.info_hash = hash.into();
+                facts.file_idx = 2;
+                facts.audio_tracks_json = facts.audio_tracks_json.replace("eng", lang);
+                state.db.upsert_release_facts(&facts).await.unwrap();
+                default_subtitles(&state, mode).await;
+                let (_, ctx) =
+                    crate::radar::play::tests::rank(&state, &req, vec![candidate.clone()]).await;
+                let ctx = ctx.unwrap();
+                assert!(ctx.current(&state).await);
+                if let Some(old) = &previous {
+                    let same = old.dialogue_optional == ctx.dialogue_optional;
+                    assert_eq!(old.current(&state).await, same, "{kind:?} {mode}");
+                }
+                let report = evidence::assess(&state, &target, &ctx, &pack, &mapping, false)
+                    .await
+                    .unwrap();
+                assert_eq!(report.veto == 0, fits, "{kind:?} {mode} {lang}");
+                assert_eq!(report.row.likely, u16::from(fits));
+                assert_eq!(report.row.missing_tracks.is_empty(), fits);
+                previous = Some(ctx);
+            }
+            default_subtitles(&state, "on").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cached_season_plan_is_not_reported_after_the_subtitle_setting_flips() {
+        use radar::tests::{brain, default_subtitles, request, torrent};
+        let (_dir, state) = brain().await;
+        let req = request(2);
+        let (mut response, ctx) = crate::radar::play::tests::rank(
+            &state,
+            &req,
+            vec![torrent(2, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
+        )
+        .await;
+        Decision {
+            query: ResolveKey::from_request(&req, None).season_query(),
+            ctx: ctx.unwrap(),
+            plan: Target::load(&state, &req).await.unwrap().summary(),
+            epoch: ChoiceEpoch::default(),
+            generation: state.plugins.provider_generation(),
+            rows: vec![],
+            sources: vec![],
+        }
+        .publish(&state.seasons, &mut response);
+        assert!(state.cached_season_plan(&req).await.is_some());
+        default_subtitles(&state, "off").await;
+        assert!(state.cached_season_plan(&req).await.is_none());
+        assert!(state.recent_season_plans().await.is_empty());
     }
 
     #[test]
