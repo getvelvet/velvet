@@ -10602,6 +10602,141 @@ test("GHSA-c28x review: locking Setup removes the Trakt account at once, and no 
   assert.equal(node("setup-token-section").hidden, false);
 });
 
+/** An open Brain after setup, with one of everything Setup protects. `state` steers its replies. */
+function protectedSetupFixture(setupToken, state) {
+  const account = { username: "privateuser", name: "Private User" };
+  const noToken = [401, { code: "SETUP_TOKEN_REQUIRED", error: "an admin, setup, or bearer token is required" }];
+  const late = {};
+  const guard = (name, body) => (_body, _calls, init) => {
+    const ok = init.headers["X-Velvet-Setup-Token"] === setupToken && !state.expired;
+    const reply = ok ? [200, body] : noToken;
+    return state.hold?.includes(name) ? new Promise((resolve) => { late[name] = () => resolve(reply); }) : reply;
+  };
+  const fixture = profileFixture({
+    "GET /api/v1/setup/status": (_body, _calls, init) => {
+      const unlocked = init.headers["X-Velvet-Setup-Token"] === setupToken && !state.expired;
+      const reply = [200, {
+        needs_setup: false,
+        setup_token_required: true,
+        setup_unlocked: unlocked,
+        slots: [
+          { slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: false },
+          {
+            slot: "trakt", label: "Trakt", role: "catalog", auth_mode: "oauth_device",
+            configured: true, signed_in: true, account: unlocked ? account : null,
+          },
+        ],
+      }];
+      return state.hold?.includes("status") ? new Promise((resolve) => { late.status = () => resolve(reply); }) : reply;
+    },
+    "GET /api/v1/setup/addons": guard("addons", {
+      addons: [{ id: "a1", name: "Secret Addon", origin: "https://addon.example.com", enabled: true }],
+      builtin_scrapers: true,
+    }),
+    "GET /api/v1/setup/local-libraries": guard("libraries", {
+      libraries: [{ id: "l1", name: "Secret Library", path: "/media/secret", kind: "movies", enabled: true }],
+    }),
+    "GET /api/v1/setup/adapters": guard("servers", { adapters: [] }),
+    "GET /api/v1/setup/plugins": guard("plugins", { plugins: [] }),
+    "GET /api/v1/diagnostics": guard("diagnostics", { version: "0.8.0", brain_name: "Secret Brain", slots: [], devices: [], plugins: [], addons: [], adapters: [], recent_resolves: [] }),
+    "GET /api/v1/streams/lan/telemetry": guard("telemetry", {}),
+    "POST /api/v1/setup/validate": guard("validate", { valid: true, account }),
+    "POST /api/v1/setup/secrets": guard("secrets", { slot: "tmdb", configured: true, validated: true }),
+  });
+  const { remote, node } = fixture;
+  const button = (text) => findAll(node("setup-groups"), (n) => n.textContent === text)[0];
+  return {
+    ...fixture,
+    late,
+    button,
+    shown: () => ["setup-groups", "diag-content", "toast-text"].map((id) => lockFixtureText(node(id))).join(" "),
+    unlock: async () => {
+      node("setup-token-input").value = setupToken;
+      node("setup-token-form").dispatch("submit", { preventDefault() {} });
+      await settle();
+    },
+    openTab: async (tab) => {
+      remote.api.setActiveSetupTab(tab, { load: true });
+      await settle();
+    },
+  };
+}
+
+test("GHSA-c28x review: an expired setup token clears everything Setup loaded, and late replies stay out", async () => {
+  const SECRETS = /privateuser|Private User|Secret (?:Addon|Library|Brain)/i;
+  const state = { expired: false, hold: null };
+  const fx = protectedSetupFixture("e".repeat(64), state);
+  const { connect, remote, node, late, button, shown, unlock, openTab } = fx;
+  await connect();
+  remote.api.openSetupSheet("setup");
+  await settle();
+
+  const loadEverything = async () => {
+    state.expired = false;
+    await unlock();
+    await openTab("diagnostics");
+    await openTab("setup");
+    for (const secret of [/privateuser/, /Secret Addon/, /Secret Library/, /Secret Brain/]) assert.match(shown(), secret);
+    assert.equal(node("diag-copy").disabled, false);
+  };
+  const assertCleared = (when) => {
+    assert.doesNotMatch(shown(), SECRETS, when);
+    assert.equal(node("diag-copy").disabled, true, when);
+    assert.equal(remote.api.setupView.unlocked, false, when);
+    assert.equal(node("setup-token-section").hidden, false, when);
+  };
+
+  // A 401 on one action ends the session while older, authorized replies are still on their way.
+  await loadEverything();
+  state.hold = ["status", "addons", "libraries"];
+  await openTab("setup");
+  state.hold = ["validate"];
+  button("Test").dispatch("click");
+  await settle();
+  state.hold = null;
+  state.expired = true;
+  // The key being typed survives the 401 so it can be sent again after unlocking.
+  const keyInput = findAll(node("setup-groups"), (n) => n.id === "secret-tmdb")[0];
+  keyInput.value = "half-typed-key";
+  const keyForm = findAll(node("setup-groups"), (n) => n.className === "secret-form")[0];
+  keyForm.dispatch("submit", { preventDefault() {} });
+  await settle();
+  assertCleared("after the 401");
+  assert.equal(findAll(node("setup-groups"), (n) => n.id === "secret-tmdb")[0].value, "half-typed-key");
+  for (const reply of ["status", "addons", "libraries", "validate"]) late[reply]();
+  await settle();
+  assertCleared("after the late replies");
+
+  // The public status can be first to say that the token is gone.
+  await loadEverything();
+  state.expired = true;
+  await remote.api.loadSetupStatus({ silent: true });
+  await settle();
+  assertCleared("after the status reply");
+});
+
+test("GHSA-c28x review: a late 401 from before the unlock leaves the unlocked page alone", async () => {
+  const state = { expired: false, hold: null };
+  const { connect, remote, node, late, button, unlock } = protectedSetupFixture("f".repeat(64), state);
+  await connect();
+  remote.api.openSetupSheet("setup");
+  await settle();
+
+  state.hold = ["validate"];
+  button("Test").dispatch("click");
+  await settle();
+  state.hold = null;
+  await unlock();
+  assert.equal(node("toast-text").textContent, "Brain settings unlocked");
+  late.validate();
+  await settle();
+  assert.equal(node("toast-text").textContent, "Brain settings unlocked");
+  assert.equal(remote.api.setupView.unlocked, true);
+  assert.equal(node("setup-token-gate").hidden, true);
+  assert.doesNotMatch(lockFixtureText(node("setup-groups")), /Unlock Brain settings/);
+  assert.equal(Boolean(button("Test").disabled), false, "Test is ready to use again");
+});
+
 test("Issue #39: same-viewer policy_rev change invalidates phone caches without disrupting unrelated edits or playback prefs", async () => {
   const KID_ID = "profile:maya-rev";
   let kidRev = 1;

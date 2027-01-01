@@ -1309,7 +1309,7 @@
       err.hint = typeof data?.hint === "string" && data.hint.trim() ? data.hint.trim() : null;
       err.detail = detail;
       err.body = data;
-      err.beforeSetupToken = Boolean(setupToken) && sentSetupToken !== setupToken;
+      err.staleSetupToken = isSetupTokenError(err) && sentSetupToken !== setupToken;
       err.codedMessage = monthlyLimit ? detail : null;
       err.retryAfter = parseRetryAfterSecs(data, response.headers);
       err.attemptsLeft = Number.isInteger(data?.attempts_left) ? data.attempts_left : null;
@@ -9439,6 +9439,8 @@
   let setupBannerDismissed = readSession("velvet.setup_banner_dismissed") === "1";
   let setupTokenPromptReason = null;
   let setupStatusReqId = 0;
+  // Counts locks and expired tokens, so a slot action can tell that its session is over.
+  let setupSession = 0;
   let activeSetupTab = "setup";
   let optionalCatalogOpen = false;
 
@@ -9718,24 +9720,34 @@
     $("diag-loading").hidden = true;
   }
 
-  /** Forget everything a setup session loaded. Slot actions still running hold a retired ui state. */
-  function clearSetupSession() {
+  /** End the setup session: hide all it loaded and ignore its late replies. Typed input stays. */
+  function endSetupSession() {
+    setupSession += 1;
     invalidateSetupRequests();
+    const signingIn = [...slotUiState].filter(([, ui]) => ui.oauth).map(([slotName]) => slotName);
     cancelAllOAuth();
-    slotUiState.clear();
     redactSetupAccounts();
+    for (const slotName of signingIn) rerenderSingleSlot(slotName);
     addonsData = null;
     addonsLocked = null;
     addonsError = null;
-    resetAddonForm();
+    populateAddonSection();
     for (const key of SOURCE_KEYS) {
       const src = sources[key];
       src.data = null;
       src.locked = null;
       src.error = null;
+      renderSource(key);
     }
-    resetSourceForms();
     clearDiagnostics();
+  }
+
+  /** A deliberate lock also drops half-typed forms and every card's state. */
+  function clearSetupSession() {
+    endSetupSession();
+    slotUiState.clear();
+    resetAddonForm();
+    resetSourceForms();
   }
 
   function reloadSetupSheet() {
@@ -9752,11 +9764,16 @@
 
   function handleSetupAuthFailure(err) {
     if (!isSetupTokenError(err)) return false;
-    // Refused without the token this page holds now, so it says nothing about that token.
-    if (err.beforeSetupToken) return true;
+    // Sent before the last unlock, lock or expiry, so it says nothing about the session now.
+    if (err.staleSetupToken) return true;
     const hadToken = Boolean(setupToken);
     if (setupToken) setSetupToken(null);
-    redactSetupAccounts();
+    // First-run callers also land here without a token. They have nothing loaded to hide.
+    if (hadToken || addonsData || diagnosticsData || SOURCE_KEYS.some((key) => sources[key].data)) {
+      endSetupSession();
+      // The reply just dropped may have been the first one. Status is public, so ask again.
+      if (!setupStatus) loadSetupStatus({ silent: true });
+    }
     if (setupStatus) {
       setupStatus.setup_token_required = true;
       setupStatus.setup_unlocked = false;
@@ -9878,9 +9895,9 @@
     }
   }
 
-  /** False once a lock has retired the session this slot action started in. */
-  function slotUiCurrent(slotName, ui) {
-    return slotUiState.get(slotName) === ui;
+  /** True when a slot action's reply belongs to a session that was locked, expired or since unlocked. */
+  function lateSlotReply(session, err = null) {
+    return session !== setupSession || Boolean(err?.staleSetupToken);
   }
 
   function cancelOAuth(slotName, { rerender = true } = {}) {
@@ -9930,6 +9947,7 @@
 
   async function startOAuthFlow(slot, extraBody = {}) {
     const ui = getSlotUi(slot.slot);
+    const session = setupSession;
     cancelOAuth(slot.slot, { rerender: false });
     ui.busy = "starting";
     ui.feedback = null;
@@ -9942,8 +9960,9 @@
         body: extraBody,
         timeoutMs: 20000,
       });
-      if (!setupSheet.open || !slotUiCurrent(slot.slot, ui)) {
+      if (!setupSheet.open || lateSlotReply(session)) {
         ui.busy = null;
+        rerenderSingleSlot(slot.slot);
         return;
       }
       const expiresSecs = Math.max(30, Number(payload?.expires_in_secs) || 600);
@@ -10037,6 +10056,11 @@
           schedulePoll();
         } catch (err) {
           if (err?.name === "AbortError" || ui.oauth !== oauth || !setupSheet.open) return;
+          // The next poll carries the new setup token.
+          if (err.staleSetupToken) {
+            schedulePoll();
+            return;
+          }
           if (requestSetupUnlock(err)) {
             clearOAuthTimers(oauth);
             ui.oauth = null;
@@ -10059,7 +10083,10 @@
       schedulePoll();
     } catch (err) {
       ui.busy = null;
-      if (!slotUiCurrent(slot.slot, ui)) return;
+      if (lateSlotReply(session, err)) {
+        rerenderSingleSlot(slot.slot);
+        return;
+      }
       if (requestSetupUnlock(err)) {
         ui.feedback = {
           state: "warn",
@@ -10083,6 +10110,7 @@
 
   async function saveSlotSecret(slot, inputEl) {
     const ui = getSlotUi(slot.slot);
+    const session = setupSession;
     if (ui.busy) return;
     const rawValue = inputEl.value.trim();
     const form = inputEl.closest?.("form");
@@ -10130,7 +10158,8 @@
       inputEl.value = "";
       const liveInput = $(`secret-${slot.slot}`);
       if (liveInput) liveInput.value = "";
-      if (!slotUiCurrent(slot.slot, ui)) {
+      if (lateSlotReply(session)) {
+        ui.busy = null;
         loadSetupStatus({ silent: true });
         return;
       }
@@ -10161,7 +10190,7 @@
         setBusyLabel(submitBtn, false, "Verifying…", "Save & Verify");
       }
       if (cancelBtn) cancelBtn.disabled = false;
-      if (!slotUiCurrent(slot.slot, ui)) return;
+      if (lateSlotReply(session, err)) return;
       if (requestSetupUnlock(err)) {
         // Keep the pasted key in the input so the user doesn't have to re-paste after unlocking.
         updateInlineFeedback({
@@ -10182,6 +10211,7 @@
 
   async function validateSlot(slot) {
     const ui = getSlotUi(slot.slot);
+    const session = setupSession;
     ui.busy = "validating";
     ui.confirmRemove = false;
     ui.feedback = null;
@@ -10194,7 +10224,10 @@
         timeoutMs: 25000,
       });
       ui.busy = null;
-      if (!slotUiCurrent(slot.slot, ui)) return;
+      if (lateSlotReply(session)) {
+        rerenderSingleSlot(slot.slot);
+        return;
+      }
       if (res?.valid === true) {
         ui.verified = true;
         if (res.account && typeof res.account === "object") {
@@ -10219,7 +10252,10 @@
       rerenderSingleSlot(slot.slot);
     } catch (err) {
       ui.busy = null;
-      if (!slotUiCurrent(slot.slot, ui)) return;
+      if (lateSlotReply(session, err)) {
+        rerenderSingleSlot(slot.slot);
+        return;
+      }
       if (requestSetupUnlock(err)) {
         ui.feedback = { state: "warn", message: `Unlock Brain settings above to test ${slot.label}.` };
       } else {
@@ -10236,6 +10272,7 @@
 
   async function clearSlotSecret(slot, { sessionOnly = false } = {}) {
     const ui = getSlotUi(slot.slot);
+    const session = setupSession;
     cancelOAuth(slot.slot, { rerender: false });
     ui.busy = "removing";
     ui.confirmRemove = false;
@@ -10251,7 +10288,8 @@
         body,
         timeoutMs: 15000,
       });
-      if (!slotUiCurrent(slot.slot, ui)) {
+      if (lateSlotReply(session)) {
+        ui.busy = null;
         loadSetupStatus({ silent: true });
         return;
       }
@@ -10274,7 +10312,10 @@
       loadSetupStatus({ silent: true });
     } catch (err) {
       ui.busy = null;
-      if (!slotUiCurrent(slot.slot, ui)) return;
+      if (lateSlotReply(session, err)) {
+        rerenderSingleSlot(slot.slot);
+        return;
+      }
       if (requestSetupUnlock(err)) {
         ui.feedback = { state: "warn", message: `Unlock Brain settings above to remove ${slot.label}.` };
       } else {
@@ -11006,6 +11047,8 @@
       if (reqId !== setupStatusReqId) return;
       setupUnsupported = false;
       setupParentalLocked = null;
+      const tokenDied = Boolean(tokenAtStart) && setupToken === tokenAtStart
+        && data.setup_token_required && data.setup_unlocked === false;
       // Completing first-run setup revokes its links. Refresh the public
       // status before asking for a protected addon list with that token.
       if (setupStatus?.needs_setup === true && data.needs_setup === false
@@ -11016,6 +11059,10 @@
         addonsData = null;
       } else if (afterAddonSave) {
         loadAddons();
+      }
+      if (tokenDied) {
+        setSetupToken(null);
+        endSetupSession();
       }
       setupStatus = data;
       for (const slot of Array.isArray(data?.slots) ? data.slots : []) {
@@ -11272,6 +11319,7 @@
 
   /** Viewer-initiated actions that hit a 401 reveal the token gate, scroll it into view, and focus it. */
   function requestSetupUnlock(err) {
+    if (err?.staleSetupToken) return true;
     if (!handleSetupAuthFailure(err)) return false;
     if (activeSetupTab === "prefs") {
       setActiveSetupTab("setup", { load: false, focus: false });
