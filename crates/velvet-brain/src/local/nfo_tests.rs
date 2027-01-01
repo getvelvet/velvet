@@ -1427,6 +1427,14 @@ async fn work_pages_overlay_local_sessions_and_page_through_canonical_specials()
             &format!("<season>{s}</season><episode>{e}</episode><title>{title}</title>{extra}"),
         );
     }
+    lib.episode(
+        "Bebop/Bebop - 05.mp4",
+        "<title>Five</title><season>1</season><episode>5</episode><lockdata>true</lockdata>",
+    );
+    lib.episode(
+        "Bebop/Bebop - 06.mp4",
+        "<title>Six</title><lockdata>true</lockdata>",
+    );
     let tmdb = Tmdb::start().await;
     let brain = tmdb.open(&lib).await;
     brain.scan_local_libraries().await.unwrap();
@@ -1450,13 +1458,24 @@ async fn work_pages_overlay_local_sessions_and_page_through_canonical_specials()
     let tv = Client::new(&brain).await;
     let path = format!("works/{id}");
     let detail = tv.get(&path).await;
-    assert_eq!(detail["total_units"], 28);
-    assert_eq!(detail["spine"][0]["episode_count"], 28);
+    assert_eq!(detail["total_units"], 26);
+    assert_eq!(detail["spine"][0]["episode_count"], 26);
+    assert_eq!(detail["units"][4]["title"], "Five");
+    assert_eq!(detail["units"][5]["title"], "Six");
     assert_eq!(detail["units"][21]["title"], "Session 22");
     assert_eq!(detail["units"][22]["title"], "Provider Twenty Three");
-    assert_eq!(detail["units"][26]["unit_kind"], "special");
-    assert_eq!(detail["units"][26]["unit"], 1);
-    assert_eq!(detail["units"][27]["title"], "DVD Extra");
+    for query in ["", "&inline_specials=false", "&inline_specials=0"] {
+        let page = tv.get(&format!("{path}/units?limit=100{query}")).await;
+        assert_eq!(page["total"], 26);
+        assert_eq!(page["units"], detail["units"]);
+        assert!(
+            page["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|ep| ep["unit_kind"] == "episode")
+        );
+    }
     let mut preferred = lib.cfg.clone();
     preferred.nfo_precedence = NfoPrecedence::PreferNfo;
     brain
@@ -1464,6 +1483,11 @@ async fn work_pages_overlay_local_sessions_and_page_through_canonical_specials()
         .await
         .unwrap();
     let detail = tv.get(&format!("{path}?inline_specials=1")).await;
+    assert_eq!(detail["total_units"], 28);
+    assert_eq!(detail["spine"][0]["episode_count"], 26);
+    assert_eq!(detail["units"][22]["unit_kind"], "special");
+    assert_eq!(detail["units"][22]["unit"], 1);
+    assert_eq!(detail["units"][27]["title"], "DVD Extra");
     assert_eq!(detail["units"][22]["title"], "The Movie");
     assert_eq!(detail["units"][23]["title"], "Session 23");
     assert_eq!(detail["units"][23]["unit"], 23);
@@ -1496,6 +1520,56 @@ async fn work_pages_overlay_local_sessions_and_page_through_canonical_specials()
 }
 
 #[tokio::test]
+async fn native_special_resolves_and_plays_only_the_canonical_season_zero_file() {
+    use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord, WorkStatus};
+    let lib = Library::new(LocalLibraryKind::Anime);
+    lib.write(
+        "Bebop/tvshow.nfo",
+        "<tvshow><title>Bebop</title><tmdbid>30991</tmdbid></tvshow>",
+    );
+    lib.video("Bebop/Bebop S01E01.mp4");
+    lib.episode(
+        "Bebop/Bebop S00E01.mp4",
+        "<title>Movie</title><season>0</season><episode>1</episode>",
+    );
+    let brain = lib.open().await;
+    let mut record = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Bebop");
+    record.episode_count = Some(1);
+    record.status = Some(WorkStatus::Finished);
+    let work = brain.db.create_work(&record).await.unwrap();
+    let media = format!("work:{work}");
+    let tv = Client::new(&brain).await;
+    let mut request = json!({"media_id":media,"kind":"anime","title":"Bebop","season":0,"episode":1,"unit":1,"ids":{}});
+    assert!(
+        OwnedLookup::for_play(&brain, &media, Some(work), Some(0), Some(1), Some(1))
+            .await
+            .is_err()
+    );
+    brain
+        .db
+        .upsert_alias(&EntityAlias::new("tmdb", "tv", "30991", work))
+        .await
+        .unwrap();
+    let found = tv.post("streams/resolve", request.clone()).await;
+    let queued = &found["auto_play"];
+    assert_eq!(queued["filename"], "Bebop S00E01.mp4", "{found}");
+    request["stream_id"] = queued["id"].clone();
+    request["info_hash"] = queued["info_hash"].clone();
+    request["candidate"] = queued.clone();
+    assert_eq!(
+        tv.call(Method::POST, "streams/play", Some(request.clone()))
+            .await
+            .0,
+        200
+    );
+    request["season"] = json!(1);
+    assert_eq!(
+        tv.call(Method::POST, "streams/play", Some(request)).await.0,
+        409
+    );
+}
+
+#[tokio::test]
 async fn later_cour_uses_mapped_nfo_numbers_and_does_not_repeat_unplaced_extras() {
     let lib = Library::new(LocalLibraryKind::Anime);
     lib.write(
@@ -1518,13 +1592,53 @@ async fn later_cour_uses_mapped_nfo_numbers_and_does_not_repeat_unplaced_extras(
             &format!("<season>{s}</season><episode>{e}</episode><title>{title}</title>{placement}"),
         );
     }
+    lib.episode(
+        "Story/Story - 14.mp4",
+        "<title>Fourteen</title><season>1</season><episode>14</episode><lockdata>true</lockdata>",
+    );
+    lib.episode(
+        "Story/Story - 15.mp4",
+        "<title>Not a TMDb coordinate</title><lockdata>true</lockdata>",
+    );
+    lib.episode("Story/Story S00E03.mp4","<title>Closing</title><season>0</season><episode>3</episode><airsbefore_season>1</airsbefore_season><airsbefore_episode>99</airsbefore_episode>");
+    lib.episode("Story/Story S00E04.mp4","<title>Unhosted</title><season>0</season><episode>4</episode><airsbefore_season>9</airsbefore_season>");
     let brain = lib.open().await;
     let (work, _) = crate::anime_crosswalk::test_cour::setup(&brain).await;
+    let first = brain
+        .db
+        .create_work(&velvet_proto::WorkRecord::new(
+            velvet_proto::EntityKind::Cour,
+            velvet_proto::WorkDomain::Anime,
+            "Opening",
+        ))
+        .await
+        .unwrap();
+    let mut link = velvet_proto::EntityAlias::new("tmdb", "tv", "4321", first);
+    link.span = Some(velvet_proto::AliasSpan {
+        season: Some(1),
+        ep_start: Some(1),
+        ep_end: Some(12),
+        work_ep_start: Some(1),
+    });
+    brain.db.upsert_alias(&link).await.unwrap();
+    let opening = crate::anime::work_units_with_specials(&brain, first, 1, 100, true)
+        .await
+        .unwrap();
+    assert_eq!(opening.total, 14);
+    assert_eq!(opening.units[12].title, "Unplaced");
+    assert_eq!(opening.units[13].title, "Unhosted");
+    let file = file_at(&brain, "Story/Story - 14.mp4").await;
+    let units = brain.db.local_units(&file.file_id).await.unwrap();
+    assert!(units[0].from_nfo);
+    assert_eq!(units[0].abs_episode, None);
     let page = crate::anime::work_units_with_specials(&brain, work, 1, 10, true)
         .await
         .unwrap();
-    assert_eq!(page.total, 4);
+    assert_eq!(page.total, 5);
     assert_eq!(page.units[0].title, "Second cour");
+    assert_eq!(page.units[2].title, "Fourteen");
+    assert_eq!(page.units[3].title, "Episode 3");
+    assert_eq!(page.units[4].title, "Closing");
     assert_eq!(page.units[1].title, "Bridge");
     assert_eq!(page.units[2].unit, 2);
 }

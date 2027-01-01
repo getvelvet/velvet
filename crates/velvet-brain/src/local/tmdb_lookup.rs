@@ -433,48 +433,46 @@ async fn query_tmdb_once(
     raw_title: &str,
     tripped: &AtomicBool,
 ) -> (CacheOutcome, bool) {
-    let text = match fetch_search(state, key.entity, raw_title, key.year).await {
-        Ok(text) => text,
-        Err(err) => return err,
-    };
-
-    let mut result = decode_search_response(key.entity, &key.norm_title, key.year, &text);
-    if tripped.load(Ordering::Acquire)
-        && matches!(
-            result,
-            DecodeSearchResult::CheckTranslation(_) | DecodeSearchResult::NoExactTitleHits
-        )
-    {
-        return (CacheOutcome::Retryable, false);
-    }
-    // Spend at most one follow-up per search, either verifying an alias
-    // or retrying without the server's strict year filter for festival dates.
-    if let DecodeSearchResult::CheckTranslation(id) = result {
-        let path = format!("/{}/{id}", key.entity);
-        let params = [("append_to_response", "alternative_titles,translations")];
-        let detail = match fetch_checked(state, key.entity, &path, &params).await {
+    // At most two searches (filtered, then unfiltered for festival
+    // dates), each with at most one distinct alias verification.
+    let mut year_filter = key.year;
+    let mut rejected_alias = None;
+    loop {
+        let text = match fetch_search(state, key.entity, raw_title, year_filter).await {
             Ok(text) => text,
             Err(err) => return err,
         };
-        result = match translation_matches(&detail, id, &key.norm_title) {
-            Some(true) => DecodeSearchResult::Matched(id),
-            Some(false) => DecodeSearchResult::NoExactTitleHits,
-            None => DecodeSearchResult::Malformed,
-        };
-    } else if key.year.is_some() && matches!(result, DecodeSearchResult::NoExactTitleHits) {
-        let fallback = match fetch_search(state, key.entity, raw_title, None).await {
-            Ok(text) => text,
-            Err(err) => return err,
-        };
-        result = decode_search_response(key.entity, &key.norm_title, key.year, &fallback);
+        match decode_search_response(key.entity, &key.norm_title, key.year, &text) {
+            DecodeSearchResult::Matched(id) => return (CacheOutcome::Found(id), false),
+            DecodeSearchResult::Malformed => return (CacheOutcome::Retryable, false),
+            DecodeSearchResult::AmbiguousOrMiss(candidates) => {
+                return (CacheOutcome::NotFound(candidates), false);
+            }
+            DecodeSearchResult::CheckTranslation(id) if rejected_alias != Some(id) => {
+                if tripped.load(Ordering::Acquire) {
+                    return (CacheOutcome::Retryable, false);
+                }
+                let path = format!("/{}/{id}", key.entity);
+                let params = [("append_to_response", "alternative_titles,translations")];
+                let detail = match fetch_checked(state, key.entity, &path, &params).await {
+                    Ok(text) => text,
+                    Err(err) => return err,
+                };
+                match translation_matches(&detail, id, &key.norm_title) {
+                    Some(true) => return (CacheOutcome::Found(id), false),
+                    Some(false) => rejected_alias = Some(id),
+                    None => return (CacheOutcome::Retryable, false),
+                }
+            }
+            DecodeSearchResult::NoExactTitleHits | DecodeSearchResult::CheckTranslation(_) => {}
+        }
+        if year_filter.take().is_none() {
+            return (CacheOutcome::NotFound(Vec::new()), false);
+        }
+        if tripped.load(Ordering::Acquire) {
+            return (CacheOutcome::Retryable, false);
+        }
     }
-    let outcome = match result {
-        DecodeSearchResult::Matched(id) => CacheOutcome::Found(id),
-        DecodeSearchResult::Malformed => CacheOutcome::Retryable,
-        DecodeSearchResult::AmbiguousOrMiss(candidates) => CacheOutcome::NotFound(candidates),
-        _ => CacheOutcome::NotFound(Vec::new()),
-    };
-    (outcome, false)
 }
 
 /// Resolve unmatched `(entity, title, year)` tuples against TMDb with
@@ -577,6 +575,55 @@ pub(crate) async fn resolve_unmatched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn year_retry_and_translation_checks_can_follow_each_other() {
+        use axum::{Json, Router, extract::Query, routing::get};
+        use serde_json::json;
+        let app = Router::new().route("/search/movie", get(|Query(q): Query<HashMap<String,String>>| async move {
+            let hits = match (q["query"].as_str(), q.contains_key("year")) {
+                ("Festival Example",true) => json!([{"id":1,"title":"Other","release_date":"2024-01-01"}]),
+                ("Festival Example",false) => json!([{"id":2,"title":"Festival Example","release_date":"2023-12-01"}]),
+                ("Seven Sisters",false) => json!([{"id":3,"title":"What Happened to Monday","release_date":"2017-08-18"}]),
+                _ => json!([]),
+            };
+            Json(json!({"results":hits}))
+        })).route("/movie/1",get(|| async { Json(json!({"id":1,"alternative_titles":{"titles":[]}})) }))
+           .route("/movie/3",get(|| async { Json(json!({"id":3,"alternative_titles":{"titles":[{"title":"Seven Sisters"}]}})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let state = BrainState::new(
+            crate::config::BrainConfig {
+                data_dir: root.path().join("data"),
+                plugins_dir: root.path().join("plugins"),
+                tmdb_api_base: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+            velvet_plugins::SecretConfig {
+                tmdb_api_key: Some("fixture".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for (name, year, id) in [("Festival Example", 2024, 2), ("Seven Sisters", 2017, 3)] {
+            let key = TmdbLookupKey::new("movie", name, Some(year)).unwrap();
+            assert_eq!(
+                query_tmdb_once(&state, &key, name, &AtomicBool::new(false)).await,
+                (CacheOutcome::Found(id), false)
+            );
+        }
+        // A concurrent 429 should prevent additional I/O, not invalidate
+        // the complete result of an already in-flight yearless search.
+        let key = TmdbLookupKey::new("movie", "Missing", None).unwrap();
+        assert_eq!(
+            query_tmdb_once(&state, &key, "Missing", &AtomicBool::new(true)).await,
+            (CacheOutcome::NotFound(vec![]), false)
+        );
+        server.abort();
+    }
 
     #[test]
     fn localized_tv_titles_require_one_plausible_hit_and_exact_evidence() {

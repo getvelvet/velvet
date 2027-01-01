@@ -583,12 +583,27 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
         }
     }
 
-    // Work-only matches may not have a TMDb catalog card yet.
-    let work_ids: Vec<_> = all
-        .iter()
-        .filter(|e| e.card.kind == MediaKind::Series)
-        .filter_map(|e| e.card.work_id)
+    // A scan can predate the AniList crosswalk. Use confirmed TV
+    // aliases to classify the show without binding it to a particular cour.
+    let mut work_ids = Vec::new();
+    let mut shows = Vec::new();
+    for entry in all.iter().filter(|e| e.card.kind == MediaKind::Series) {
+        if let Some(work) = entry.card.work_id {
+            work_ids.push(work);
+        } else if let Some(tmdb) = entry.card.ids.tmdb {
+            shows.push(tmdb.to_string());
+        }
+    }
+    let ids: Vec<_> = shows.iter().map(String::as_str).collect();
+    let aliases = state.db.aliases_for_externals("tmdb", "tv", &ids).await?;
+    let confirmed: Vec<_> = aliases
+        .values()
+        .flatten()
+        .filter(|a| a.state == velvet_proto::AliasState::Confirmed)
         .collect();
+    work_ids.extend(confirmed.iter().map(|a| a.work_id));
+    work_ids.sort_unstable();
+    work_ids.dedup();
     if work_ids.is_empty() {
         return Ok(all);
     }
@@ -600,12 +615,21 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
         .filter(|w| w.domain == velvet_proto::WorkDomain::Anime)
         .map(|w| w.work_id)
         .collect();
+    let anime_shows: std::collections::HashSet<u64> = confirmed
+        .into_iter()
+        .filter(|a| anime_works.contains(&a.work_id))
+        .filter_map(|a| a.external_id.parse().ok())
+        .collect();
     for entry in &mut all {
         if entry.card.kind == MediaKind::Series
-            && entry
-                .card
-                .work_id
-                .is_some_and(|id| anime_works.contains(&id))
+            && match entry.card.work_id {
+                Some(id) => anime_works.contains(&id),
+                None => entry
+                    .card
+                    .ids
+                    .tmdb
+                    .is_some_and(|id| anime_shows.contains(&id)),
+            }
         {
             entry.card.kind = MediaKind::Anime;
         }
@@ -1858,6 +1882,74 @@ mod tests {
                     .is_empty()
             );
         }
+        // The scanner knows only the TMDb ID. A later alias should move
+        // the show without another scan or an anime catalog card.
+        let mut late = local_file("late", "shows", "series", "Late", None, Some(4321), 4321);
+        late.art.poster = Some("/api/v1/artwork/poster/late.jpg".into());
+        let mut card = crate::http::local_card(late.clone()).unwrap();
+        card.poster_path = late.art.poster.clone();
+        state.db.upsert_catalog_item(&card).await.unwrap();
+        state
+            .db
+            .apply_local_scan(
+                &[],
+                &[LocalFileUpdate {
+                    file: late,
+                    units: vec![LocalUnit {
+                        season: 1,
+                        episode: 1,
+                        ..Default::default()
+                    }],
+                    sidecars: vec![],
+                    facts: None,
+                }],
+                &[],
+            )
+            .await
+            .unwrap();
+        let work = state
+            .db
+            .create_work(&velvet_proto::WorkRecord::new(
+                velvet_proto::EntityKind::Cour,
+                velvet_proto::WorkDomain::Anime,
+                "Late",
+            ))
+            .await
+            .unwrap();
+        let mut alias = velvet_proto::EntityAlias::new("tmdb", "tv", "4321", work);
+        alias.span = Some(velvet_proto::AliasSpan {
+            season: Some(1),
+            ep_start: Some(1),
+            ep_end: Some(12),
+            work_ep_start: Some(1),
+        });
+        alias.state = velvet_proto::AliasState::Proposed;
+        state.db.upsert_alias(&alias).await.unwrap();
+        assert_eq!(
+            discovery_summary(&state, &profile).await.unwrap().sections,
+            ["tv", "anime"]
+        );
+        alias.state = velvet_proto::AliasState::Confirmed;
+        state.db.upsert_alias(&alias).await.unwrap();
+        assert_eq!(
+            discovery_summary(&state, &profile).await.unwrap().sections,
+            ["anime"]
+        );
+        let page = fetch_library_feed_page(&state, "library:anime", 1, None)
+            .await
+            .unwrap();
+        assert!(
+            page.items
+                .iter()
+                .any(|item| item.ids.tmdb == Some(4321) && item.kind == MediaKind::Anime)
+        );
+        assert!(
+            fetch_library_feed_page(&state, "library:tv", 1, None)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

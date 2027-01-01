@@ -1409,14 +1409,38 @@ fn labeled_tag(tag: &str) -> bool {
             .any(|tail| number(tail).is_some_and(|(n, _)| !(1900..=2099).contains(&n)))
 }
 
-fn episode_stem(raw: &str) -> Option<String> {
+fn episode_stem(raw: &str, indexed: bool) -> Option<String> {
     let mut stem = String::with_capacity(raw.len());
     let mut closers = Vec::new();
     let mut tag_start = 0;
+    let mut plain_start = 0;
+    let mut in_title = false;
+    // Only an unbracketed season label starts an indexed title. Mask
+    // subsequent dash separators in plain text before flattening tags, so
+    // "Day 1 - 12-00 A.M." is a title but "[Part - 03]" remains evidence.
+    let mut push_plain = |stem: &mut String, plain: &str| {
+        let mut rest = plain;
+        if indexed
+            && !in_title
+            && let Some(after) = season_episode_tokens(plain)
+                .filter_map(|(_, tail)| range_with_tail(tail).map(|(_, rest)| rest))
+                .max_by_key(|rest| rest.len())
+        {
+            stem.push_str(&plain[..plain.len() - after.len()]);
+            rest = after;
+            in_title = true;
+        }
+        if in_title {
+            stem.push_str(&rest.replace(" - ", "   "));
+        } else {
+            stem.push_str(rest);
+        }
+    };
     for (i, ch) in raw.char_indices() {
         match ch {
             '[' | '(' => {
                 if closers.is_empty() {
+                    push_plain(&mut stem, &raw[plain_start..i]);
                     stem.push(' ');
                     tag_start = i + 1;
                 }
@@ -1426,16 +1450,22 @@ fn episode_stem(raw: &str) -> Option<String> {
                 if closers.pop() != Some(ch) {
                     return None;
                 }
-                if closers.is_empty() && labeled_tag(&raw[tag_start..i]) {
-                    stem.push_str(&raw[tag_start..i]);
-                    stem.push(' ');
+                if closers.is_empty() {
+                    plain_start = i + 1;
+                    if labeled_tag(&raw[tag_start..i]) {
+                        stem.push_str(&raw[tag_start..i]);
+                        stem.push(' ');
+                    }
                 }
             }
-            ch if closers.is_empty() => stem.push(ch),
             _ => {}
         }
     }
-    closers.is_empty().then_some(stem)
+    if !closers.is_empty() {
+        return None;
+    }
+    push_plain(&mut stem, &raw[plain_start..]);
+    Some(stem)
 }
 
 fn looks_like_numeric_metadata(tail: &str) -> bool {
@@ -1540,7 +1570,7 @@ pub(crate) fn indexed_episode(name: &str) -> IndexedEpisode {
         .rsplit_once('.')
         .map_or(name, |(s, _)| s)
         .to_ascii_lowercase();
-    let stem = episode_stem(&stem).unwrap_or(stem);
+    let stem = episode_stem(&stem, false).unwrap_or(stem);
     if season_episode_tokens(&stem).next().is_some()
         || token_offsets(&stem, 'e').any(|s| s.starts_with(|ch: char| ch.is_ascii_digit()))
         || anchored_tokens(&stem).next().is_some()
@@ -1599,18 +1629,8 @@ fn checked_episode_span(path: &str, indexed: bool) -> Option<(UnitSpan, f64)> {
         .rsplit_once('.')?
         .0
         .to_ascii_lowercase();
-    let stem = episode_stem(&name)?;
+    let stem = episode_stem(&name, indexed)?;
     let range = (span.unit_start, span.unit_end);
-    // In indexed files the field immediately following SxxEyy can be
-    // the title ("401 Unauthorized", even "100"). Only exempt that one
-    // separator. Bracketed labels and independent E-numbers still count,
-    // and automatic pin learning must corroborate every absolute field.
-    let title = indexed
-        .then(|| {
-            season_episode_tokens(&stem)
-                .find_map(|(_, tail)| range_with_tail(tail)?.1.strip_prefix(" - "))
-        })
-        .flatten();
     let disagrees = token_offsets(&stem, 'e')
         .filter(|s| s.starts_with(|ch: char| ch.is_ascii_digit()))
         .any(|s| {
@@ -1625,7 +1645,7 @@ fn checked_episode_span(path: &str, indexed: bool) -> Option<(UnitSpan, f64)> {
             };
             range_with_tail(s).is_none_or(|(other, _)| other != expected)
         })
-        || anchored_tokens(&stem).any(|s| Some(s) != title && anchored_range(s) != Some(range));
+        || anchored_tokens(&stem).any(|s| anchored_range(s) != Some(range));
     if disagrees {
         return None;
     }
@@ -1639,7 +1659,7 @@ fn infer_placement(
 ) -> Option<Placement> {
     let lower = path.to_ascii_lowercase();
     let (dirs, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
-    let stem = episode_stem(file.rsplit_once('.')?.0)?;
+    let stem = episode_stem(file.rsplit_once('.')?.0, false)?;
     let stem = stem.trim();
     let folder = only_one(dirs.split('/').filter_map(|part| {
         let rest = part

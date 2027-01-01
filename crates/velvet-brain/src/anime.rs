@@ -1516,7 +1516,8 @@ impl LocalWorkUnits {
         let Some((tmdb, mut spans)) = tmdb_spans_for_work(state, work.work_id).await else {
             return Ok(local);
         };
-        if spans.iter().any(Option::is_some) {
+        let spanned = spans.iter().any(Option::is_some);
+        if spanned {
             spans.retain(Option::is_some);
         }
         let profile = state
@@ -1532,7 +1533,12 @@ impl LocalWorkUnits {
         .await?;
         let mut extras = Vec::new();
         for (file, unit) in rows {
-            if unit.abs_episode.is_some() {
+            // A bare absolute number names a whole-show unit, but says
+            // nothing about which TMDb season a particular cour spans.
+            if let Some(absolute) = unit.abs_episode {
+                if !spanned && let Ok(number) = u32::try_from(absolute) {
+                    local.copies.entry(number).or_default().push((file, unit));
+                }
                 continue;
             }
             let (Ok(season), Ok(episode)) =
@@ -1541,7 +1547,9 @@ impl LocalWorkUnits {
                 continue;
             };
             if season == 0 {
-                extras.push((file, unit));
+                if inline {
+                    extras.push((file, unit));
+                }
                 continue;
             }
             if let Some(number) = spans
@@ -1571,47 +1579,57 @@ impl LocalWorkUnits {
             |u| u.has_nfo() || u.placement().is_some(),
         );
         let total = regular_unit_count(work, schedule);
-        // A split season's closing special belongs to its final cour only.
+        // The same TMDb season can be split across several cours.
+        // Only its last cour gets a closing or past-the-end placement.
         let links = state
             .db
             .aliases_for_external("tmdb", "tv", &tmdb.to_string())
             .await?;
+        let mut last_start = HashMap::new();
+        for link in links.iter().filter(|a| a.state == AliasState::Confirmed) {
+            if let Some(span) = link.span {
+                let start = last_start.entry(span.season.unwrap_or(1)).or_insert(1);
+                *start = (*start).max(span.ep_start.unwrap_or(1));
+            }
+        }
+        if last_start.is_empty() {
+            last_start.insert(1, 1);
+        }
+        let opening = spans
+            .iter()
+            .any(|span| span_unit(span.as_ref(), 1, 1).is_some());
         for ep in specials {
             let pos = positions.get(&i64::from(ep.episode));
-            // Unplaced DVD extras belong to the opening cour once, never
-            // to every entry in the franchise. Placed ones follow their host.
-            let season = pos.map_or(1, |p| p.season);
-            let before = pos.map_or(Some(1), |p| p.before);
-            let target = match before {
-                Some(n) => spans
-                    .iter()
-                    .find_map(|span| span_unit(span.as_ref(), season, n.max(1))),
-                None => {
-                    let last = links
-                        .iter()
-                        .filter(|a| a.state == AliasState::Confirmed)
-                        .filter_map(|a| a.span)
-                        .filter(|s| s.season.unwrap_or(1) == season)
-                        .map(|s| s.ep_start.unwrap_or(1))
-                        .max()
-                        .unwrap_or(1);
-                    spans.iter().find_map(|span| {
-                        let start = span_unit(span.as_ref(), season, u16::try_from(last).ok()?)?;
-                        let end = span
-                            .and_then(|s| s.ep_end)
-                            .and_then(|n| n.checked_sub(last));
-                        Some(
-                            end.map_or(total, |length| start.saturating_add(length))
-                                .saturating_add(1),
-                        )
-                    })
-                }
-            };
-            let Some(target) = target else { continue };
-            let at = if inline && pos.is_some() {
+            let at = if let Some(pos) = pos
+                && let Some(&last) = last_start.get(&pos.season)
+            {
+                let target = spans.iter().find_map(|span| {
+                    let span = span.as_ref();
+                    if let Some(before) = pos.before
+                        && let Some(n) = span_unit(span, pos.season, before.max(1))
+                    {
+                        return Some(n);
+                    }
+                    // Don't append a special here if its target is in
+                    // another cour, including an earlier one.
+                    if pos.before.is_some_and(|n| u32::from(n) < last) {
+                        return None;
+                    }
+                    let start = span_unit(span, pos.season, u16::try_from(last).ok()?)?;
+                    let end = span
+                        .and_then(|s| s.ep_end)
+                        .and_then(|n| n.checked_sub(last))
+                        .map_or(total, |length| start.saturating_add(length));
+                    Some(end.saturating_add(1))
+                });
+                let Some(target) = target else { continue };
                 target.min(total + 1)
-            } else {
+            } else if opening {
+                // No Specials tab on work pages. Keep unplaced and
+                // unhosted extras visible once on the opening cour.
                 total + 1
+            } else {
+                continue;
             };
             local.specials.push((
                 at,
@@ -2503,11 +2521,6 @@ async fn fetch_work_detail_inner(
     );
     let local = local?;
     let total_units = total_units + local.specials.len() as u32;
-    if !local.specials.is_empty()
-        && let Some(entry) = spine.iter_mut().find(|s| s.work_id == active_work_id)
-    {
-        entry.episode_count = Some(total_units);
-    }
     local.apply(state, &mut units, 1, 100);
 
     let active_pin = state
