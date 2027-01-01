@@ -397,6 +397,7 @@ class MainActivity :
     private var prepareGeneration = 0
     private var preparedPlay: PreparedPlay? = null
     private var prepareInFlightKey: PrepareKey? = null
+    private var prepareInFlightWireMediaId: String? = null
     private var preparePlayCall: Call? = null
     private var pendingPreparedAttach: ((Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit)? = null
     private var retryPreparedResolve: (() -> Unit)? = null
@@ -2593,6 +2594,7 @@ class MainActivity :
         preparePlayCall = null
         preparedPlay = null
         prepareInFlightKey = null
+        prepareInFlightWireMediaId = null
         pendingPreparedAttach = null
         retryPreparedResolve = null
     }
@@ -3651,7 +3653,6 @@ class MainActivity :
      * responses and refresh Home + any open matching series while idle.
      */
     private fun onWatchedChanged(event: RemoteCommand.WatchedChanged) {
-        cancelMatchingPreparedPlay(MediaIds.canonicalTitleKey(event.mediaId))
         val tmdbId = if (MediaIds.isNativeWork(event.mediaId)) null else MediaRef.parse(event.mediaId).tmdbId
         val kind = event.kind ?: if (MediaIds.isNativeWork(event.mediaId)) "anime" else "series"
         responses.invalidate(ResponseCache.titleTag(kind, tmdbId, event.mediaId))
@@ -3666,6 +3667,7 @@ class MainActivity :
                 episodeProgress.forget(tmdbId, event.mediaId)
             }
         }
+        invalidateWatchedPrepare(event.mediaId)
         val snapshot = playback.snapshot()
         if (event.watched != null) {
             playbackQueue?.let { queue ->
@@ -4498,15 +4500,32 @@ class MainActivity :
         return item?.str("title") ?: mediaId
     }
 
+    private fun matchesPreparedPlay(canonicalKey: String): Boolean {
+        fun matches(id: String?) = id != null && MediaIds.canonicalTitleKey(id) == canonicalKey
+        // A franchise detail page and the cour sent to the Brain can name different works.
+        return matches(preparedPlay?.key?.mediaId) || matches(preparedPlay?.context?.effectiveWireMediaId) ||
+            matches(prepareInFlightKey?.mediaId) || matches(prepareInFlightWireMediaId)
+    }
+
     private fun cancelMatchingPreparedPlay(canonicalKey: String) {
-        val preparedMatches = preparedPlay?.key?.let { MediaIds.canonicalTitleKey(it.mediaId) == canonicalKey } == true ||
-            prepareInFlightKey?.let { MediaIds.canonicalTitleKey(it.mediaId) == canonicalKey } == true
-        if (preparedMatches) {
-            if (pendingPreparedAttach != null && playPending) {
-                cancelPendingPlay()
-            }
-            clearPreparedPlay()
+        if (!matchesPreparedPlay(canonicalKey)) return
+        if (pendingPreparedAttach != null && playPending) cancelPendingPlay()
+        clearPreparedPlay()
+    }
+
+    private fun invalidateWatchedPrepare(mediaId: String, wireMediaId: String = mediaId) {
+        if (matchesPreparedPlay(MediaIds.canonicalTitleKey(mediaId)) ||
+            (wireMediaId != mediaId && matchesPreparedPlay(MediaIds.canonicalTitleKey(wireMediaId)))
+        ) {
+            // A watched update can stale resume data even when Play targets another episode.
+            discardPrepareAndRetryPlay()
         }
+    }
+
+    private fun discardPrepareAndRetryPlay() {
+        val retry = retryPreparedResolve
+        clearPreparedPlay()
+        retry?.invoke()
     }
 
     private fun handleExternalHistoryRemoved(mediaId: String) {
@@ -4624,11 +4643,8 @@ class MainActivity :
         brain.postMarkWatched(wireCommand, wireCommand.workId) { result ->
             if (generation != historyGeneration) return@postMarkWatched
             result.onSuccess {
-                cancelMatchingPreparedPlay(MediaIds.canonicalTitleKey(command.mediaId))
-                if (wireCommand.mediaId != command.mediaId) {
-                    cancelMatchingPreparedPlay(MediaIds.canonicalTitleKey(wireCommand.mediaId))
-                }
                 applyLocalMark(command, wireCommand)
+                invalidateWatchedPrepare(command.mediaId, wireCommand.mediaId)
                 engine?.setHistoryActionJson(EnginePayloads.markWatchedResult(command, ok = true))
             }.onFailure { err ->
                 Log.w(TAG, "Mark watched (${command.scope}) failed for ${command.mediaId}: ${err.message}")
@@ -4821,9 +4837,11 @@ class MainActivity :
         displaySeason: Int? = null,
         prefetch: Boolean = false,
         onCall: ((Call?) -> Unit)? = null,
+        onContext: ((PlayContext) -> Unit)? = null,
     ) {
         withMedia(mediaId, isCurrent, prefetch = prefetch, onCall = onCall, onBlocked = failed) { item ->
             val context = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine, displaySeason = displaySeason)
+            onContext?.invoke(context)
             resolveContext(
                 context,
                 requestId,
@@ -4926,6 +4944,7 @@ class MainActivity :
             done = { resolveId, ctx, resolved ->
                 preparePlayCall = null
                 prepareInFlightKey = null
+                prepareInFlightWireMediaId = null
                 val attach = pendingPreparedAttach
                 val retry = retryPreparedResolve
                 pendingPreparedAttach = null
@@ -4942,15 +4961,12 @@ class MainActivity :
                     Unit
                 }
             },
-            failed = {
-                val retry = retryPreparedResolve
-                clearPreparedPlay()
-                retry?.invoke()
-            },
+            failed = { discardPrepareAndRetryPlay() },
             seasonIsSpine = seasonIsSpine,
             displaySeason = displaySeason,
             prefetch = true,
             onCall = { call -> if (gen == prepareGeneration) preparePlayCall = call },
+            onContext = { prepareInFlightWireMediaId = it.effectiveWireMediaId },
         )
     }
 

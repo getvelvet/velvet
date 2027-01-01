@@ -3861,6 +3861,62 @@ class ShellSeamTest {
     }
 
     @Test
+    fun watchedChangedForEpisodeFourRetriesAdoptedEpisodeFive() {
+        assertWatchedRetry("series:1", 3) {
+            remoteWire("""{"type":"watched_changed","media_id":"series:1","kind":"series","scope":"episode","season":3,"episode":4,"watched":true}""")
+        }
+    }
+
+    @Test
+    fun localWatchedAckRetriesAdoptedEpisodeFive() {
+        assertWatchedRetry("series:1", 3) {
+            command("""{"cmd":"mark_watched","media_id":"series:1","kind":"series","scope":"episode","season":3,"episode":4,"watched":true}""")
+        }
+    }
+
+    @Test
+    fun courWireIdInvalidatesCachedAndAdoptedFranchisePrepares() {
+        command("""{"cmd":"load_work","media_id":"work:71","work_id":71}""")
+        await("franchise spine loaded") { engine.series.isNotEmpty() }
+        fun markCour() = remoteWire(
+            """{"type":"watched_changed","media_id":"work:72","kind":"anime","scope":"episode","season":1,"episode":4,"watched":true}""",
+        )
+        resolveReply = ::playableResolve
+        command("""{"cmd":"prepare_play","media_id":"work:71","season":2,"season_is_spine":true,"episode":5}""")
+        await("second cour prepared") { activity.hasPreparedPlay }
+        assertEquals("work:72", resolveBodies().single().getString("media_id"))
+        markCour()
+        assertFalse(activity.hasPreparedPlay)
+
+        assertWatchedRetry("work:71", 2, ::markCour)
+        assertEquals("work:72", playback.session?.context?.effectiveWireMediaId)
+    }
+
+    private fun assertWatchedRetry(mediaId: String, season: Int, update: () -> Unit) {
+        val target = """"media_id":"$mediaId","season":$season,"episode":5,"season_is_spine":true"""
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val before = resolveBodies().size
+        resolveReply = {
+            entered.countDown()
+            release.await(20, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            command("""{"cmd":"prepare_play",$target}""")
+            await("episode 5 prepare in flight") { entered.count == 0L }
+            command("""{"cmd":"play_media",$target,"resume_confirmed":true}""")
+            resolveReply = ::playableResolve
+            update()
+            await("episode 5 starts from fresh resolve") { playback.session?.context?.episode == 5 }
+            assertEquals(before + 2, resolveBodies().size)
+            assertEquals(5, resolveBodies().last().getInt("episode"))
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
     fun markingWatchedThenUnwatchedDiscardsPreparedPartBeforePlay() {
         offerFiles("p1", "p1 p2", "p1 p2", resume =
             ""","resume_part":{"candidate_id":"local:p2","start_secs":7,"bookmark_secs":40}""")
