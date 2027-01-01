@@ -131,11 +131,13 @@ test "each web platform hides the rows its TV handles itself and names its own m
         for ([_]types.SettingsTab{ .audio, .playback }) |tab| {
             core.state.settings_tab = tab;
             for (core.state.settingsRows(&buf)) |row| {
-                try t.expect(row != .volume_leveling and row != .match_frame_rate);
+                try t.expect(row != .volume_leveling and row != .match_frame_rate and row != .frame_rate_delay_secs and row != .audio_delay_ms);
             }
         }
         core.state.section = .settings;
         core.state.settings_tab = .system;
+        core.state.library_enabled = true;
+        core.state.owned_only = true;
         core.state.settings_reset_armed = true;
         for (core.state.settingsRows(&buf), 0..) |row, idx| {
             core.state.settings_idx = idx;
@@ -143,6 +145,8 @@ test "each web platform hides the rows its TV handles itself and names its own m
             _ = core.tick(0.016);
             const snap = payload(core.snapshot(bit(.settings)));
             try t.expect(std.mem.find(u8, snap, platform.never) == null);
+            try t.expect(std.mem.find(u8, snap, "\"id\":\"owned_only\"") != null);
+            if (row == .owned_only) try t.expect(std.mem.find(u8, snap, "In your library") != null);
             if (row == .device_codecs or row == .about_velvet) try t.expect(std.mem.find(u8, snap, platform.says) != null);
         }
     }

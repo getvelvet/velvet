@@ -438,8 +438,8 @@ internal class PcmPreferringAudioSink(
     val isConfiguredOutputStale: Boolean get() = route?.isConfiguredOutputStale == true
 
     /** Rides out a display mode switch that is about to be requested. [playback] is the playback thread. */
-    fun holdRoute(playback: Handler) {
-        route?.hold(playback)
+    fun holdRoute(playback: Handler, durationMs: Long) {
+        route?.hold(playback, durationMs)
     }
 
     override fun play() {

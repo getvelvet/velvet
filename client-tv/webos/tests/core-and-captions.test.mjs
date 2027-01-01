@@ -676,6 +676,8 @@ test("Wasm32 core with webOS platform flag gates Starfish-unsupported settings, 
     seenTabs.push(s.tab);
     const ids = s.rows.map((r) => r.id);
     assert.ok(!ids.includes("volume_leveling"), "webOS must hide volume_leveling");
+    assert.ok(!ids.includes("frame_rate_delay_secs"));
+    assert.ok(!ids.includes("audio_delay_ms"));
     assert.ok(!ids.includes("match_frame_rate"), "webOS must hide match_frame_rate");
     assert.ok(s.inspector && typeof s.inspector.title === "string" && s.inspector.title.length > 0, `tab ${s.tab} must expose inspector`);
     for (const row of s.rows) {

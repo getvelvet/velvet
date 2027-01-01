@@ -662,6 +662,9 @@ pub const SettingsPatch = struct {
     resolved_audio_output: ?types.AudioOutputSetting = null,
     volume_leveling: ?bool = null,
     match_frame_rate: ?bool = null,
+    frame_rate_delay_secs: ?u8 = null,
+    audio_delay_ms: ?i16 = null,
+    owned_only: ?bool = null,
     audio_lang: ?types.AudioLanguagePref = null,
     nav_sound: ?types.NavSound = null,
     seek_step: ?types.SeekStep = null,
@@ -707,6 +710,9 @@ pub fn parseSettingsPatch(a: Allocator, bytes: []const u8) !SettingsPatch {
         resolved_audio_output,
         volume_leveling,
         match_frame_rate,
+        frame_rate_delay_secs,
+        audio_delay_ms,
+        owned_only,
         audio_lang,
         nav_sound,
         seek_step_secs,
@@ -755,6 +761,13 @@ pub fn parseSettingsPatch(a: Allocator, bytes: []const u8) !SettingsPatch {
         },
         .volume_leveling => patch.volume_leveling = try r.boolean(),
         .match_frame_rate => patch.match_frame_rate = try r.boolean(),
+        .owned_only => patch.owned_only = try r.boolean(),
+        .frame_rate_delay_secs => if (try r.uint(u8, 255)) |secs| {
+            patch.frame_rate_delay_secs = if (std.mem.findScalar(u8, &types.frame_rate_delays, secs) != null) secs else 0;
+        },
+        .audio_delay_ms => if (try r.signed(i64)) |ms| {
+            patch.audio_delay_ms = @intCast(@divTrunc(std.math.clamp(ms, -500, 500), 25) * 25);
+        },
         .audio_lang => patch.audio_lang = try optTag(&r, types.AudioLanguagePref, types.AudioLanguagePref.fromWire),
         .nav_sound => patch.nav_sound = try optTag(&r, types.NavSound, types.NavSound.fromWire),
         .seek_step_secs => if (try r.uint(u64, std.math.maxInt(u64))) |n| {

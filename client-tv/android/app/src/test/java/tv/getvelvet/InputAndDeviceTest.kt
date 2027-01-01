@@ -737,7 +737,7 @@ class DeviceProfilesTest {
         for (kind in listOf(AudioSinkKind.HDMI_EARC, AudioSinkKind.OPTICAL_SPDIF)) {
             val panel = listOf(AudioSinkCapabilities(kind, direct), speaker)
             assertEquals(
-                AudioOutput.STEREO_PCM,
+                if (kind == AudioSinkKind.HDMI_EARC) AudioOutput.HDMI_EARC else AudioOutput.STEREO_PCM,
                 DeviceProfiles.detectAutoAudioOutput(
                     AudioRouteCapabilities(connectedSinks = panel, directEncodings = direct),
                 ),

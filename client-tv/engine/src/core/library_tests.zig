@@ -518,3 +518,36 @@ test "Browse OK hint names what OK does: unmatched local and adapter series card
     // Continue Watching always resumes or plays, whatever the card kind.
     try t.expectEqualStrings("Resume", AppState.browseOkLabel(&items[0], true));
 }
+
+test "Owned only is a hybrid Library setting and device timing values hydrate and reset" {
+    const t = std.testing;
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    app.settings_tab = .system;
+    var buf: [state.SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+    for ([_][]const u8{ STREAMING_ONLY_DISCOVERY_JSON, LIBRARY_ONLY_DISCOVERY_JSON }) |json| {
+        try app.setDiscoveryJson(json);
+        try t.expect(std.mem.findScalar(types.SettingsRowId, app.settingsRows(&buf), .owned_only) == null);
+    }
+    try app.setDiscoveryJson(HYBRID_DISCOVERY_JSON);
+    const rows = app.settingsRows(&buf);
+    const idx = std.mem.findScalar(types.SettingsRowId, rows, .hide_watched).?;
+    try t.expectEqual(.owned_only, rows[idx + 1]);
+    try t.expect(!app.owned_only);
+    app.activateSettingsRow(.owned_only, true);
+    try t.expect(app.owned_only);
+    try app.setSettingsJson(
+        \\{"owned_only":false,"audio_delay_ms":-1000,"frame_rate_delay_secs":8}
+    );
+    try t.expect(!app.owned_only);
+    try t.expectEqual(-500, app.audio_delay_ms);
+    try t.expectEqual(8, app.frame_rate_delay_secs);
+    try app.setSettingsJson(
+        \\{"owned_only":true,"audio_delay_ms":999,"frame_rate_delay_secs":7}
+    );
+    try t.expectEqual(500, app.audio_delay_ms);
+    try t.expectEqual(0, app.frame_rate_delay_secs);
+    app.resetAllSettings();
+    try t.expect(!app.owned_only);
+    try t.expectEqual(0, app.audio_delay_ms);
+}

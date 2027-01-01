@@ -84,6 +84,55 @@ class DisplayModeSwitchTest {
         server.shutdown()
     }
 
+    @Test
+    fun displayPauseIgnoresHdmiNoiseAndResumesAtTheConfiguredDeadline() {
+        controller.onDisplayModeSwitchRequested(8)
+        assertTrue(controller.snapshot().paused)
+        val main = shadowOf(Looper.getMainLooper())
+        main.idleFor(Duration.ofMillis(7_999))
+        noisy()
+        assertTrue(controller.snapshot().paused)
+        main.idleFor(Duration.ofMillis(1))
+        assertFalse(controller.snapshot().paused)
+    }
+
+    @Test
+    fun switchPauseNeverOverridesTheViewerOrCrossesItems() {
+        val main = shadowOf(Looper.getMainLooper())
+        controller.pause()
+        controller.onDisplayModeSwitchRequested(2)
+        main.idleFor(Duration.ofSeconds(3))
+        assertTrue(controller.snapshot().paused)
+        controller.play()
+        controller.onDisplayModeSwitchRequested(5)
+        controller.play()
+        assertFalse(controller.snapshot().paused)
+        controller.pause()
+        main.idleFor(Duration.ofSeconds(6))
+        assertTrue(controller.snapshot().paused)
+        controller.play()
+        controller.onDisplayModeSwitchRequested(5)
+        controller.pause()
+        main.idleFor(Duration.ofSeconds(6))
+        assertTrue(controller.snapshot().paused)
+        controller.play()
+        controller.onDisplayModeSwitchRequested(5)
+        controller.stop()
+        openFeature()
+        controller.pause()
+        main.idleFor(Duration.ofSeconds(6))
+        assertTrue(controller.snapshot().paused)
+    }
+
+    @Test
+    fun videoReleaseClockShiftsAgainstUnmodifiedAudio() {
+        assertEquals(2_000_000L, videoReleasePositionUs(2_000_000L, 0))
+        assertEquals(2_125_000L, videoReleasePositionUs(2_000_000L, 125))
+        assertEquals(1_925_000L, videoReleasePositionUs(2_000_000L, -75))
+        assertEquals(2_500_000L, videoReleasePositionUs(2_000_000L, Int.MAX_VALUE))
+        assertEquals(1_500_000L, videoReleasePositionUs(2_000_000L, Int.MIN_VALUE))
+    }
+
     private fun noisy() {
         context.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
         shadowOf(Looper.getMainLooper()).idle()

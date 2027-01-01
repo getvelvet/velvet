@@ -1279,6 +1279,9 @@ pub const AppState = struct {
     audio_output: types.AudioOutputSetting = .auto,
     volume_leveling_enabled: bool = false,
     match_frame_rate: bool = false,
+    frame_rate_delay_secs: u8 = 0,
+    audio_delay_ms: i16 = 0,
+    owned_only: bool = false,
     audio_lang: types.AudioLanguagePref = .original,
     seek_step: types.SeekStep = .s15,
     instant_trailer_enabled: bool = false,
@@ -1427,6 +1430,9 @@ pub const AppState = struct {
         if (patch.resolved_audio_output) |v| self.runtime.resolved_audio_output = v;
         if (patch.volume_leveling) |v| self.volume_leveling_enabled = v;
         if (patch.match_frame_rate) |v| self.match_frame_rate = v;
+        if (patch.frame_rate_delay_secs) |v| self.frame_rate_delay_secs = v;
+        if (patch.audio_delay_ms) |v| self.audio_delay_ms = v;
+        if (patch.owned_only) |v| self.owned_only = v;
         if (patch.audio_lang) |v| self.audio_lang = v;
         if (patch.nav_sound) |v| self.nav_sound = v;
         if (patch.seek_step) |v| self.seek_step = v;
@@ -1507,7 +1513,7 @@ pub const AppState = struct {
         var buf: [640]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"trailer_sound\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"chapters_enabled\":{s},\"default_felt\":\"{s}\",\"adaptive_color\":{s},\"poster_size\":\"{s}\",\"hide_watched\":{s},\"blur_unwatched_episodes\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"trailer_sound\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"frame_rate_delay_secs\":{d},\"audio_delay_ms\":{d},\"owned_only\":{s},\"chapters_enabled\":{s},\"default_felt\":\"{s}\",\"adaptive_color\":{s},\"poster_size\":\"{s}\",\"hide_watched\":{s},\"blur_unwatched_episodes\":{s}}}",
             .{
                 self.audio_output.wire(),
                 if (self.volume_leveling_enabled) "true" else "false",
@@ -1519,6 +1525,9 @@ pub const AppState = struct {
                 self.skip_segments_mode.wire(),
                 if (self.reduced_motion) "true" else "false",
                 if (self.match_frame_rate) "true" else "false",
+                self.frame_rate_delay_secs,
+                self.audio_delay_ms,
+                if (self.owned_only) "true" else "false",
                 if (self.chapters_enabled) "true" else "false",
                 self.default_felt_dye.name(),
                 if (self.adaptive_color) "true" else "false",
@@ -2479,6 +2488,13 @@ pub const AppState = struct {
                 const tmdb: u64 = if (is_native_work) 0 else (d.item.ids.tmdb orelse if (fallback_tmdb != 0) fallback_tmdb else self.series.tmdb_id);
                 if (d.request_media_id) |r| self.allocator.free(r);
                 d.request_media_id = null;
+                // The detail response may omit Library provenance and the card's ended-run facts.
+                if (self.series.item) |card| {
+                    d.item.owned = d.item.owned or card.owned;
+                    d.item.run = d.item.run orelse card.run;
+                    d.item.airing = d.item.airing orelse card.airing;
+                    d.item.ended = d.item.ended or card.ended;
+                }
                 self.series.clear(self.allocator);
                 self.series.item = d.item;
                 self.series.seasons = d.seasons;
@@ -3182,6 +3198,11 @@ pub const AppState = struct {
             if (mutation and (data.mode == .copy or data.mode == .season)) self.applyLocalSavedChange(id, true);
             self.syncSavedArrivalFlags();
             if (h.menu == .radar) h.syncModes();
+            if (self.series_ep_focus == .radar and !self.canMonitorSeries()) self.series_ep_focus = .save_title;
+            if (self.screen_mode == .detail) {
+                var actions: types.DetailActions = undefined;
+                self.detail_action_idx = @min(self.detail_action_idx, self.detailActions(&actions).len -| 1);
+            }
         }
         if (reply) {
             if (ok) {
@@ -5378,7 +5399,7 @@ pub const AppState = struct {
             out[n] = .toggle_saved;
             n += 1;
         }
-        if (self.household.canMonitor()) {
+        if (self.showRadar(item)) {
             out[n] = .radar;
             n += 1;
         }
@@ -5776,7 +5797,21 @@ pub const AppState = struct {
 
     pub fn canMonitorSeries(self: *const AppState) bool {
         const item = if (self.series.item) |*it| it else return false;
-        return self.household.canMonitor() and self.radarTarget(item) != null;
+        return self.showRadar(item);
+    }
+
+    fn showRadar(self: *const AppState, item: *const types.MediaItem) bool {
+        if (!self.household.canMonitor()) return false;
+        const target = self.radarTarget(item) orelse return false;
+        if (!item.isEpisodic() or self.household.radarFor(target.id) != null) return true;
+        if (parseLocalShowId(target.id) != null or std.mem.startsWith(u8, target.id, "local:")) return false;
+        // A different cour in the franchise has its own ownership and release status.
+        if (!mediaIdsMatch(target.id, item.id) or !item.owned) return true;
+        if (item.airing) |info| {
+            if (info.next_episode != null or info.next_airing_at != null) return true;
+            if (info.ended) return false;
+        }
+        return !item.ended and item.run == null;
     }
 
     pub fn radarLabel(self: *const AppState, item: *const types.MediaItem) []const u8 {
@@ -6389,6 +6424,11 @@ pub const AppState = struct {
                 }
                 buf[n] = .audio_lang;
                 n += 1;
+                // HTML video and AVPlay do not expose independent audio/video release clocks.
+                if (self.web_platform == .none) {
+                    buf[n] = .audio_delay_ms;
+                    n += 1;
+                }
                 buf[n] = .nav_sound;
                 n += 1;
             },
@@ -6403,6 +6443,8 @@ pub const AppState = struct {
                 n += 1;
                 if (self.web_platform == .none) {
                     buf[n] = .match_frame_rate;
+                    n += 1;
+                    buf[n] = .frame_rate_delay_secs;
                     n += 1;
                 }
                 buf[n] = .instant_trailer;
@@ -6463,6 +6505,10 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .hide_watched;
                 n += 1;
+                if (self.library_enabled and !self.library_only) {
+                    buf[n] = .owned_only;
+                    n += 1;
+                }
                 buf[n] = .blur_unwatched;
                 n += 1;
                 buf[n] = .wrestling_section;
@@ -6509,6 +6555,8 @@ pub const AppState = struct {
             .nav_sound => self.nav_sound.ladderIndex(),
             .default_felt => @backingInt(self.default_felt_dye),
             .poster_size => self.poster_size.index(),
+            .frame_rate_delay_secs => std.mem.findScalar(u8, &types.frame_rate_delays, self.frame_rate_delay_secs) orelse 0,
+            .audio_delay_ms => @intCast(@divTrunc(self.audio_delay_ms + 500, 25)),
             .seek_step => switch (self.seek_step) {
                 .s10 => 0,
                 .s15 => 1,
@@ -6604,6 +6652,18 @@ pub const AppState = struct {
                 const next = types.PosterSize.fromIndex(idx);
                 if (next == self.poster_size) return;
                 self.setPosterSize(next);
+                self.emitPlaybackSettings();
+            },
+            .frame_rate_delay_secs => {
+                const next = types.frame_rate_delays[@min(idx, types.frame_rate_delays.len - 1)];
+                if (next == self.frame_rate_delay_secs) return;
+                self.frame_rate_delay_secs = next;
+                self.emitPlaybackSettings();
+            },
+            .audio_delay_ms => {
+                const next = types.audioDelayAt(idx);
+                if (next == self.audio_delay_ms) return;
+                self.audio_delay_ms = next;
                 self.emitPlaybackSettings();
             },
             .seek_step => {
@@ -6822,6 +6882,11 @@ pub const AppState = struct {
                 self.volume_leveling_enabled = !self.volume_leveling_enabled;
                 self.emitPlaybackSettings();
             },
+            .frame_rate_delay_secs, .audio_delay_ms => self.selectSettingsOption(row, (self.settingsActiveOptionIndex(row) + 1) % row.optionCount()),
+            .owned_only => {
+                self.owned_only = !self.owned_only;
+                self.emitPlaybackSettings();
+            },
             .match_frame_rate => {
                 self.match_frame_rate = !self.match_frame_rate;
                 self.emitPlaybackSettings();
@@ -6953,6 +7018,9 @@ pub const AppState = struct {
         self.audio_output = .auto;
         self.volume_leveling_enabled = false;
         self.match_frame_rate = false;
+        self.frame_rate_delay_secs = 0;
+        self.audio_delay_ms = 0;
+        self.owned_only = false;
         self.audio_lang = .original;
         self.nav_sound = .velvet_felt;
         self.seek_step = .s15;
@@ -8249,6 +8317,9 @@ pub const AppState = struct {
         if (episode) |e| w.print(",\"episode\":{d}", .{e}) catch return;
         if (work_id) |wid| {
             if (wid > 0) w.print(",\"work_id\":{d}", .{wid}) catch return;
+        }
+        if (scope == .episode and season == 0 and self.series.work_native) {
+            w.print(",\"display_season\":{d}", .{self.series.active_season}) catch return;
         }
         w.writeAll("}") catch return;
         self.pushCommand(fbs.buffered());

@@ -344,6 +344,7 @@ const CARD_VARYINGS =
     \\flat VARYING highp vec4 vDecor;
     \\flat VARYING mediump int vTexture;
     \\flat VARYING mediump float vWatched;
+    \\flat VARYING highp float vArtWidth;
     \\
 ;
 
@@ -353,7 +354,7 @@ pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#defin
     \\layout(location=2) in vec4 aLight;    // luminance, halo, breathing enabled, scrim
     \\layout(location=3) in vec3 aAccent;
     \\layout(location=4) in vec4 aDecor;    // progress, hairline, inset, alpha
-    \\layout(location=5) in vec2 aTexture;  // texture slot, watched badge
+    \\layout(location=5) in vec3 aTexture;  // texture slot, watched badge, artwork width
     \\uniform vec2 uVirtualRes;
     \\uniform float uHaloBreath;
     \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
@@ -367,6 +368,7 @@ pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#defin
     \\    vDecor = aDecor;
     \\    vTexture = int(aTexture.x);
     \\    vWatched = aTexture.y;
+    \\    vArtWidth = aTexture.z;
     \\}
 ;
 
@@ -451,12 +453,14 @@ fn mediaCardFragSrc(comptime spoiler_blur: bool) []const u8 {
         \\
         \\    highp vec2 local = vLocalPx - vec2(uGlowMargin);
         \\    highp vec2 cardUv = clamp(local / max(uBoxSize, vec2(1.0)), 0.0, 1.0);
+        \\    cardUv.x = clamp(p.x / max(vArtWidth, 1.0) + 0.5, 0.0, 1.0);
         \\    // Derivatives must be taken before branching on coverage. Scale them to retain the -0.5 mip bias.
         \\    highp vec2 dx = dFdx(cardUv) * 0.70710678;
         \\    highp vec2 dy = dFdy(cardUv) * 0.70710678;
         \\    vec3 rgb = vec3(0.0);
-        ++ sample_block ++ "\n" ++
+    ++ sample_block ++ "\n" ++
         \\
+        \\    if (abs(p.x) > vArtWidth * 0.5) rgb = CANVAS;
         \\    if (uBottomScrim > 0.001) {
         \\        float s = smoothstep(0.34, 1.0, cardUv.y);
         \\        s = pow(s, 1.35);

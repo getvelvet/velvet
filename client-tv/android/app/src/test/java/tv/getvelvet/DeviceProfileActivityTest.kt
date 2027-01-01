@@ -76,6 +76,23 @@ class DeviceProfileActivityTest {
         override fun uploadTexture(key: String, art: DecodedArt, priority: Boolean): List<String> = emptyList()
     }
 
+    @Test
+    @Config(sdk = [30])
+    fun passiveSpeakerAndOpticalOnEarcTvStillRequireDirectLosslessSupport() {
+        val tv = AudioRouteCapabilities(
+            connectedSinks = listOf(
+                AudioSinkCapabilities(AudioSinkKind.HDMI_EARC),
+                AudioSinkCapabilities(AudioSinkKind.BUILTIN_SPEAKER),
+                AudioSinkCapabilities(AudioSinkKind.OPTICAL_SPDIF, setOf(AudioPassthroughEncoding.AC3)),
+            ),
+            directEncodings = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD),
+        )
+        assertEquals(AudioOutput.HDMI_EARC, DeviceProfiles.detectAutoAudioOutput(tv))
+        val lossy = tv.copy(directEncodings = setOf(AudioPassthroughEncoding.AC3))
+        assertEquals(AudioOutput.STEREO_PCM, DeviceProfiles.detectAutoAudioOutput(lossy))
+        assertEquals(AudioOutput.STEREO_PCM, DeviceProfiles.detectAutoAudioOutput(tv.copy(routedSinks = tv.connectedSinks)))
+    }
+
     private fun earcTrueHdCapabilities() = AudioRouteCapabilities(
         routedSinks = listOf(
             AudioSinkCapabilities(AudioSinkKind.HDMI_EARC, setOf(AudioPassthroughEncoding.DOLBY_TRUEHD)),

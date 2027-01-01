@@ -1247,6 +1247,7 @@ fn settingsRowToggleState(s: *const AppState, row: types.SettingsRowId) ?bool {
         .sub_speaker_sfx => s.speaker_sfx_styling,
         .adaptive_color => s.adaptive_color,
         .hide_watched => s.hide_watched,
+        .owned_only => s.owned_only,
         .blur_unwatched => s.blur_unwatched_episodes,
         .wrestling_section => s.wrestling_enabled,
         else => null,
@@ -1353,6 +1354,11 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             title = "Chapters";
             desc = "Shows chapter ticks on the scrub bar, Chapter Snap magnetization, and the Chapters list in the playback bar.";
             footer = "Skip intros and Up Next still work when Chapters is off.";
+        },
+        .audio_delay_ms, .frame_rate_delay_secs => {
+            eyebrow = "PLAYBACK";
+            title = settingsRowLabel(row);
+            desc = "Adjust timing on this TV.";
         },
         .match_frame_rate => {
             eyebrow = "DISPLAY REFRESH";
@@ -1490,6 +1496,12 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             title = "Poster Size";
             desc = "Adjust how many posters fit across browse and connection walls. Smaller sizes show more titles at once.";
             footer = "Applies to browse walls and connection walls on this TV.";
+        },
+        .owned_only => {
+            eyebrow = "LIBRARY";
+            title = "Owned Only";
+            desc = "Show only episodes in your library when browsing seasons and episodes.";
+            footer = "Applies to shows and anime on this TV.";
         },
         .hide_watched => {
             eyebrow = "LIBRARY";
@@ -1752,6 +1764,7 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             try writeSettingSpec(w, &spec_first, "Resting chrome", s.default_felt_dye.label(), false);
             try writeSettingSpec(w, &spec_first, "Title accents", if (s.adaptive_color) "Follows artwork" else "Locked to default felt", s.adaptive_color);
         },
+        .owned_only => try writeSettingSpec(w, &spec_first, "Episodes", if (s.owned_only) "In your library" else "All episodes", s.owned_only),
         .hide_watched => {
             try writeSettingSpec(w, &spec_first, "Browse walls", if (s.hide_watched) "Unwatched only" else "Everything", s.hide_watched);
             try writeSettingSpec(w, &spec_first, "Watched titles", "Marked with a check", false);
@@ -1881,6 +1894,9 @@ fn settingsRowLabel(row: types.SettingsRowId) []const u8 {
         .skip_segments => "Skip intros & recaps",
         .chapters => "Chapters",
         .match_frame_rate => "Match frame rate",
+        .audio_delay_ms => "Audio delay",
+        .frame_rate_delay_secs => "Pause after switch",
+        .owned_only => "Owned only",
         .instant_trailer => "Instant trailer previews",
         .trailer_sound => "Trailer sound",
         .reduced_motion => "Reduced motion",
@@ -1926,6 +1942,9 @@ fn settingsRowValue(s: *const AppState, row: types.SettingsRowId, buf: *[48]u8) 
         .auto_play_next => if (s.auto_play_next_enabled) "On" else "Off",
         .skip_segments => s.skip_segments_mode.label(),
         .chapters => if (s.chapters_enabled) "On" else "Off",
+        .owned_only => if (s.owned_only) "On" else "Off",
+        .audio_delay_ms => std.fmt.bufPrint(buf, "{d} ms", .{s.audio_delay_ms}) catch "",
+        .frame_rate_delay_secs => if (s.frame_rate_delay_secs == 0) "Off" else std.fmt.bufPrint(buf, "{d} s", .{s.frame_rate_delay_secs}) catch "",
         .match_frame_rate => if (s.match_frame_rate) "On" else "Off",
         .instant_trailer => if (s.instant_trailer_enabled) "On" else "Off",
         .trailer_sound => if (s.trailer_sound_enabled) "On" else "Off",

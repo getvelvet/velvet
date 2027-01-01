@@ -497,7 +497,7 @@
   function playbackPartId(cmd) {
     if (!cmd.season_is_spine && cmd.cmd !== "play_next_episode") return null;
     var spine = state.workSpines[cmd.media_id];
-    var part = spine && spine[cmd.season];
+    var part = spine && spine[cmd.season === 0 ? cmd.display_season : cmd.season];
     return part ? (part.media_id || "work:" + part.work_id) : null;
   }
 
@@ -505,14 +505,14 @@
     var spine = partId && state.workSpines[mediaId];
     var part = spine && spine[season];
     var film = part && part.entity_kind === "movie";
-    return { media_id: partId || mediaId, season: film ? undefined : (partId ? 1 : season),
+    return { media_id: partId || mediaId, season: film ? undefined : (partId && season !== 0 ? 1 : season),
       episode: film ? undefined : episode };
   }
 
   function watchedUnit(cmd) {
     if (cmd.scope === "title" || !/^(?:al|work):/.test(cmd.media_id)) return cmd;
     var spine = state.workSpines[cmd.media_id];
-    var part = spine && spine[cmd.season];
+    var part = spine && spine[cmd.season === 0 ? cmd.display_season : cmd.season];
     if (!part) return cmd;
     var unit = wireUnit(cmd.media_id, cmd.season, cmd.episode, part.media_id || "work:" + part.work_id);
     var film = part.entity_kind === "movie";
@@ -1140,7 +1140,7 @@
         }
       }
       containerSeason = season;
-      if (!nativeWork && season === 0) {
+      if (season === 0) {
         if (displaySeason != null && displaySeason >= 0) containerSeason = displaySeason;
         else if (displaySeason == null && ser.active_season > 0 && Array.isArray(ser.episodes) &&
           ser.episodes.some(function (ep) { return ep.season === 0 && ep.episode === episode; })) {
@@ -2109,9 +2109,11 @@
       adaptive_color_v2: true,
       poster_size: cmd.poster_size || "regular",
       hide_watched: cmd.hide_watched === true,
+      owned_only: cmd.owned_only === true,
       blur_unwatched_episodes: cmd.blur_unwatched_episodes === true,
       reduced_motion: !!cmd.reduced_motion
     };
+    state.brain.ownedOnly = patch.owned_only;
     applyPosterSize(patch.poster_size);
     saveLocalTvPrefs(patch);
     if (state.brain.viewer.id === "guest") return;
@@ -2178,6 +2180,7 @@
   }
 
   function resetAllLocalSettings() {
+    state.brain.ownedOnly = false;
     resetLocalTvPrefs();
     resetCaptionPreferences();
     if (state.brain.viewer.id === "guest") return;
@@ -3693,10 +3696,11 @@
     clearEl(card);
 
     var artPath = landscape ? (it.landscape || it.backdrop || it.poster) : (it.poster || it.backdrop);
-    var artUrl = state.brain.resolveArtUrl(artPath, landscape ? "backdrop" : "poster");
+    var portrait = landscape && !it.landscape && !it.backdrop && !!it.poster;
+    var artUrl = state.brain.resolveArtUrl(artPath, landscape && !portrait ? "backdrop" : "poster");
     var rec = { url: artUrl, img: null, state: 0 };
     if (artUrl) {
-      var img = makeEl("img", "card-img");
+      var img = makeEl("img", portrait ? "card-img card-portrait" : "card-img");
       img.alt = "";
       try { img.decoding = "async"; } catch (_) {}
       card.appendChild(img);
@@ -6638,6 +6642,7 @@
     };
 
     var tvPrefs = loadLocalTvPrefs();
+    brain.ownedOnly = tvPrefs.owned_only === true;
     applyPosterSize(tvPrefs.poster_size || "regular");
     var bootFlags = (tvPrefs.reduced_motion ? FLAG_REDUCED_MOTION : 0) | Platform.info.coreFlag;
 

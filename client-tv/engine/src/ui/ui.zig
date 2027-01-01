@@ -1300,6 +1300,7 @@ pub const VelvetUi = struct {
             .fallback_title_size = fallback_px,
             .seed = core.state.hashSeed(item.id),
             .is_landscape = landscape,
+            .portrait_matte = landscape and item.landscape_path == null and item.backdrop_path == null and item.poster_path != null,
             .scale = anim.scale.value,
             .luminance = anim.luminance.value,
             .halo = anim.halo.value,
@@ -1945,6 +1946,9 @@ pub const VelvetUi = struct {
             .skip_segments => "Skip intros & recaps",
             .chapters => "Chapters",
             .match_frame_rate => "Match frame rate",
+            .frame_rate_delay_secs => "Pause after switch",
+            .audio_delay_ms => "Audio delay",
+            .owned_only => "Owned only",
             .reduced_motion => "Reduced motion",
             .lights_out => "Lights out",
             .sub_default => "Default subtitles",
@@ -1987,6 +1991,7 @@ pub const VelvetUi = struct {
             .sub_speaker_sfx => app.speaker_sfx_styling,
             .adaptive_color => app.adaptive_color,
             .hide_watched => app.hide_watched,
+            .owned_only => app.owned_only,
             .blur_unwatched => app.blur_unwatched_episodes,
             .wrestling_section => app.wrestling_enabled,
             else => null,
@@ -2004,6 +2009,8 @@ pub const VelvetUi = struct {
             .default_felt => app.default_felt_dye.label(),
             .poster_size => app.poster_size.label(),
             .seek_step => app.seek_step.label(),
+            .frame_rate_delay_secs => self.frameDelayLabel(app.frame_rate_delay_secs),
+            .audio_delay_ms => self.audioDelayLabel(app.audio_delay_ms),
             .lights_out => blk: {
                 var vbuf: [24]u8 = undefined;
                 break :blk self.dupeStr(app.lights_out.formatValue(&vbuf));
@@ -2028,7 +2035,7 @@ pub const VelvetUi = struct {
             .device_codecs => app.runtime.deviceModel(),
             .service_status => app.service_status.summary,
             .about_velvet => if (app.brain_update.notice() != null) "Update available" else self.fmt("v{s}", .{app.runtime.appVersion()}),
-            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .blur_unwatched, .wrestling_section => "",
+            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .hide_watched, .owned_only, .blur_unwatched, .wrestling_section => "",
         };
     }
 
@@ -2566,7 +2573,7 @@ pub const VelvetUi = struct {
     }
 
     /// Rows the Lights Out ladder shows at once (a window centered on focus).
-    const LIGHTS_OUT_WINDOW: usize = 9;
+    const LADDER_WINDOW: usize = 9;
     const LIGHTS_OUT_ROW_H: f32 = 54.0;
 
     /// Lights Out ladder: Off + 7:00 PM .. 2:00 AM every 15 minutes, shown as a 9-row window
@@ -2578,7 +2585,7 @@ pub const VelvetUi = struct {
         const n = L.ladder(&rungs);
         const active = app.lights_out.index();
         const center = if (opts_focused) @min(app.settings_option_idx, n - 1) else active;
-        const win = lightsOutWindow(center, n);
+        const win = ladderWindow(center, n);
         for (win.first..win.last) |i| {
             const rung = L{ .mins = rungs[i] };
             var vbuf: [24]u8 = undefined;
@@ -2594,12 +2601,12 @@ pub const VelvetUi = struct {
 
     pub const LadderWindow = struct { first: usize, last: usize };
 
-    /// The `LIGHTS_OUT_WINDOW` rows around `center`, clamped to `[0, n)`.
-    pub fn lightsOutWindow(center: usize, n: usize) LadderWindow {
-        if (n <= LIGHTS_OUT_WINDOW) return .{ .first = 0, .last = n };
-        const half = LIGHTS_OUT_WINDOW / 2;
-        const first = @min(center -| half, n - LIGHTS_OUT_WINDOW);
-        return .{ .first = first, .last = first + LIGHTS_OUT_WINDOW };
+    /// The `LADDER_WINDOW` rows around `center`, clamped to `[0, n)`.
+    pub fn ladderWindow(center: usize, n: usize) LadderWindow {
+        if (n <= LADDER_WINDOW) return .{ .first = 0, .last = n };
+        const half = LADDER_WINDOW / 2;
+        const first = @min(center -| half, n - LADDER_WINDOW);
+        return .{ .first = first, .last = first + LADDER_WINDOW };
     }
 
     fn lightsOutLadderRow(self: *VelvetUi, idx: usize, label: []const u8, lens: []const u8, whole: bool, active: bool, focused: bool, k: f32) void {
@@ -2743,6 +2750,14 @@ pub const VelvetUi = struct {
         return theme.rgba(@floatFromInt(c[0]), @floatFromInt(c[1]), @floatFromInt(c[2]), 255);
     }
 
+    fn audioDelayLabel(self: *VelvetUi, ms: i16) []const u8 {
+        return self.fmt("{s}{d} ms", .{ if (ms > 0) "+" else if (ms < 0) "-" else "", @abs(ms) });
+    }
+
+    fn frameDelayLabel(self: *VelvetUi, secs: u8) []const u8 {
+        return if (secs == 0) "Off" else self.fmt("{d} s", .{secs});
+    }
+
     fn buildAudioInspector(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, opts_focused: bool) void {
         settingsInspectorOpen();
         switch (focused_row) {
@@ -2796,6 +2811,16 @@ pub const VelvetUi = struct {
                     if (oi + 1 < opts.len) space(1, 2);
                 }
                 settingsInspectorFooter("Language outranks codec during playback so a dub never replaces your preferred language.");
+            },
+            .audio_delay_ms => {
+                self.settingsInspectorHeader("SOUND", "Audio Delay", "If you hear speech before lips move, choose a positive delay. If you hear it late, choose a negative delay.", false);
+                const active = app.settingsActiveOptionIndex(focused_row);
+                const win = ladderWindow(if (opts_focused) app.settings_option_idx else active, focused_row.optionCount());
+                for (win.first..win.last) |i| {
+                    const ms = core.types.audioDelayAt(i);
+                    self.settingsOptionItem(focused_row, i, self.audioDelayLabel(ms), if (ms == 0) "No adjustment" else "", active == i, opts_focused and app.settings_option_idx == i, null, 48);
+                }
+                settingsInspectorFooter("Press Right, then Up or Down to adjust by 25 ms on this TV.");
             },
             else => {
                 self.settingsInspectorHeader("LIVE AUDITION", "Navigation Sound", app.nav_sound.description(), false);
@@ -2920,6 +2945,13 @@ pub const VelvetUi = struct {
                     else
                         "Turn on to start Detail trailers with sound on automatically.",
                 );
+            },
+            .frame_rate_delay_secs => {
+                self.settingsInspectorHeader("DISPLAY REFRESH", "Pause After Switch", "Give your TV or projector time to show the picture when Match frame rate changes the refresh rate.", false);
+                for (core.types.frame_rate_delays, 0..) |secs, i| {
+                    self.settingsOptionItem(focused_row, i, self.frameDelayLabel(secs), "", app.frame_rate_delay_secs == secs, opts_focused and app.settings_option_idx == i, null, 48);
+                }
+                settingsInspectorFooter("Press Play to resume early.");
             },
             .match_frame_rate => {
                 self.settingsInspectorHeader(
@@ -3437,6 +3469,13 @@ pub const VelvetUi = struct {
                 if (oi + 1 < core.types.PosterSize.ALL.len) space(1, 6);
             }
             settingsInspectorFooter("Applies to browse walls and connection walls on this TV.");
+            close();
+            return;
+        }
+        if (focused_row == .owned_only) {
+            self.settingsInspectorHeader("LIBRARY", "Owned Only", "Show only episodes in your library when browsing seasons and episodes.", false);
+            self.settingsSpecRow("Episodes", if (app.owned_only) "In your library" else "All episodes", app.owned_only, null);
+            settingsInspectorFooter("Applies to shows and anime on this TV.");
             close();
             return;
         }
@@ -7999,6 +8038,42 @@ test "post-episode slate blurs unwatched next-episode preview still and uses sho
     try std.testing.expect(app.focus_zone != .playback_tray_episodes);
 }
 
+test "a poster-only Continue Watching card fits 2:3 art within the wide frame" {
+    const alloc = std.testing.allocator;
+    const atlas = try @import("../render/text.zig").initAtlas(alloc, false, true);
+    defer atlas.deinit();
+    const ui = try VelvetUi.init(alloc, atlas);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(
+        \\{"rails":[{"id":"continue_movies","section":"movies","title":"Continue Watching","card_style":"landscape","items":[
+        \\{"id":"movie:1","kind":"movie","title":"Portrait","poster_path":"portrait"},
+        \\{"id":"movie:2","kind":"movie","title":"Wide","poster_path":"poster","backdrop_path":"wide"}]}]}
+    );
+    const cmds = ui.layout(&app);
+    var count: usize = 0;
+    for (0..@intCast(cmds.length)) |i| {
+        const cmd = cmds.internalArray[i];
+        if (cmd.commandType != clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) continue;
+        const ptr = cmd.renderData.custom.customData orelse continue;
+        const elem: *const custom.CustomElement = @ptrCast(@alignCast(ptr));
+        if (elem.kind != .media_card) continue;
+        const card = elem.payload.media_card;
+        const box = cmd.boundingBox;
+        try std.testing.expect(box.width > box.height);
+        const width = card.artWidth(box.width, box.height);
+        if (std.mem.eql(u8, card.art_key, "portrait")) {
+            try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 3.0), width / box.height, 0.0001);
+        } else {
+            try std.testing.expectEqualStrings("wide", card.art_key);
+            try std.testing.expectEqual(box.width, width);
+        }
+        count += 1;
+    }
+    try std.testing.expectEqual(2, count);
+}
+
 test "sharp card shader stays single-tap while blur shader stays isolated" {
     const shaders = @import("../render/shaders.zig");
     const render_mod = @import("../render/render.zig");
@@ -8017,7 +8092,7 @@ test "sharp card shader stays single-tap while blur shader stays isolated" {
 
     // Dedicated spoiler blur shader contains the 13-tap Gaussian veil.
     try std.testing.expect(std.mem.indexOf(u8, shaders.MEDIA_CARD_BLUR_FRAG_SRC, "13-tap") != null);
-    try std.testing.expectEqual([2]f32, @FieldType(render_mod.CardInstance, "texture"));
+    try std.testing.expectEqual([3]f32, @FieldType(render_mod.CardInstance, "texture"));
 }
 
 test "native settings peekFade hides at max scroll so Reset Settings stays unobstructed" {

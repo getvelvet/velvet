@@ -157,12 +157,24 @@ fn seriesRun(r: *Cursor) Error!?types.SeriesRun {
     return if (out.episodes != 0) out else null;
 }
 
+fn endedStatus(r: *Cursor) Error!bool {
+    const value = try r.text();
+    var buf: [16]u8 = undefined;
+    if (value.len > buf.len) return false;
+    const status = try value.view(&buf);
+    for ([_][]const u8{ "ended", "canceled", "cancelled", "finished", "completed" }) |s| {
+        if (std.ascii.eqlIgnoreCase(status, s)) return true;
+    }
+    return false;
+}
+
 fn airing(r: *Cursor) Error!?types.AnimeAiringInfo {
     if (!try r.begin('{')) return null;
     var obj = Object{};
     defer obj.deinit(r.a);
     var out = types.AnimeAiringInfo{};
-    while (try r.field(enum { next_episode, next_airing_at, episode_count }, &obj)) |key| switch (key) {
+    while (try r.field(enum { next_episode, next_airing_at, episode_count, status }, &obj)) |key| switch (key) {
+        .status => out.ended = try endedStatus(r),
         .next_episode => out.next_episode = try r.uint(u32, std.math.maxInt(u32)),
         .next_airing_at => out.next_airing_at = try r.signed(i64),
         .episode_count => out.episode_count = try r.uint(u32, std.math.maxInt(u32)),
@@ -254,6 +266,8 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
         poster_has_title,
         backdrop_is_composed,
         run,
+        status,
+        owned,
         print_ready,
         saved,
         watched,
@@ -282,6 +296,8 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
         .poster_has_title => out.poster_has_title = (try r.boolean()) orelse true,
         .backdrop_is_composed => out.backdrop_is_composed = (try r.boolean()) orelse false,
         .run => out.run = try seriesRun(r),
+        .status => out.ended = try endedStatus(r),
+        .owned => out.owned = (try r.boolean()) orelse false,
         .print_ready => {
             const s = try r.text();
             var buf: [8]u8 = undefined;
@@ -391,6 +407,9 @@ fn rails(r: *Cursor, home: *types.HomeSnapshot) Error![]types.HomeRail {
         try defaultString(r.a, &rail.section, "movies");
         try defaultString(r.a, &rail.title, "Browse");
         // Wait for the complete rail. JSON may put the items before the rail ID.
+        if (std.mem.startsWith(u8, rail.id, "library:")) {
+            for (rail.items) |*item| item.owned = true;
+        }
         if (std.mem.startsWith(u8, rail.id, "newly_ready_")) {
             for (rail.items) |*item| {
                 if (!item.isEpisodic() or item.up_next == null) continue;
@@ -437,6 +456,9 @@ pub fn parseFeedPage(a: Allocator, bytes: []const u8) !types.FeedPage {
     };
     try r.finish();
     try defaultString(a, &out.feed, "feed");
+    if (std.mem.startsWith(u8, out.feed, "library:")) {
+        for (out.items) |*item| item.owned = true;
+    }
     try defaultString(a, &out.section, "movies");
     return out;
 }

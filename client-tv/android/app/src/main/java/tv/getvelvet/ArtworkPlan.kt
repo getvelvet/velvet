@@ -53,7 +53,13 @@ object ArtworkPlan {
         val plan = Plan()
 
         fun card(item: JSONObject, landscape: Boolean) {
-            plan.add(item, if (landscape) ArtVariant.LANDSCAPE else ArtVariant.POSTER)
+            val variant = when {
+                !landscape -> ArtVariant.POSTER
+                item.str("landscape_path") != null -> ArtVariant.LANDSCAPE
+                item.str("backdrop_path") != null -> ArtVariant.BACKDROP
+                else -> ArtVariant.POSTER
+            }
+            plan.add(item, variant)
             if (landscape) plan.add(item, ArtVariant.CLEARLOGO)
         }
 

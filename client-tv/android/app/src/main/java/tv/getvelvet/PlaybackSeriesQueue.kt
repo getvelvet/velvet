@@ -64,9 +64,9 @@ class PlaybackSeriesQueue(
             null
         }
     private var needsInitialSpineAnchor: Boolean =
-        isNativeWorkSeries && initialContext.wireWorkId == null && initialContext.wireMediaId == null
+        isNativeWorkSeries && initialContext.season != 0 && initialContext.wireWorkId == null && initialContext.wireMediaId == null
     val workId: Long?
-        get() = if (isNativeWorkSeries) (workIdForSeason(currentSeason) ?: initialWorkId) else null
+        get() = if (isNativeWorkSeries) (workIdForSeason(containerSeason) ?: initialWorkId) else null
     var showTitle: String = initialContext.item?.str("title")?.takeIf { it.isNotEmpty() } ?: initialContext.title
         private set
     var isAnime: Boolean = initialContext.kind == "anime" ||
@@ -165,7 +165,7 @@ class PlaybackSeriesQueue(
      * [streamUrl] matches the prefetched URL) and then cleared.
      */
     fun advanceTo(context: PlayContext, streamUrl: String? = null): PlaybackSeriesQueue {
-        if (isNativeWorkSeries && context.wireWorkId == null && context.wireMediaId == null) {
+        if (isNativeWorkSeries && context.season != 0 && context.wireWorkId == null && context.wireMediaId == null) {
             val anchored = anchorSeasonForNative()
             currentSeason = anchored ?: (context.season ?: currentSeason)
             needsInitialSpineAnchor = anchored == null
@@ -673,9 +673,10 @@ class PlaybackSeriesQueue(
     fun buildContextFor(season: Int, episode: Int, displaySeason: Int? = null): PlayContext {
         val base = PlayContext.of(seriesId, seriesItem, season, episode).withOriginalLanguage(originalLanguage)
         if (!isNativeWorkSeries) return base.copy(displaySeason = displaySeason)
-        val seasonObj = seasons.firstOrNull { it.optInt("season_number", -1) == season }
+        val part = if (season == 0) displaySeason ?: containerSeason else season
+        val seasonObj = seasons.firstOrNull { it.optInt("season_number", -1) == part }
         return WorkDetailAdapter.bindSpinePart(
-            base,
+            base.copy(displaySeason = displaySeason),
             adaptedDetail = null,
             seasonObjOverride = seasonObj,
             seasonIsSpineIndex = true,

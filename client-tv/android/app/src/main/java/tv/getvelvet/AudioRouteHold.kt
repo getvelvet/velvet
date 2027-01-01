@@ -74,10 +74,10 @@ internal class RouteHoldingOutputProvider(
         private set
 
     /** Called just before a display mode switch, from any thread. Replaces a hold still in place. */
-    fun hold(playback: Handler) {
-        val until = SystemClock.elapsedRealtime() + HOLD_MS
+    fun hold(playback: Handler, durationMs: Long = HOLD_MS) {
+        val until = SystemClock.elapsedRealtime() + durationMs
         heldUntilMs.set(until)
-        playback.postDelayed({ endHold(playback, until) }, HOLD_MS)
+        playback.postDelayed({ endHold(playback, until) }, durationMs)
     }
 
     private fun endHold(playback: Handler, until: Long) {
@@ -216,7 +216,7 @@ internal class RouteHoldingOutputProvider(
     }
 
     companion object {
-        /** Longest HDMI renegotiation to ride out, the same as for the becoming-noisy broadcast. */
+        /** Minimum HDMI grace period. A longer display pause extends both the route and noisy holds. */
         const val HOLD_MS = 5_000L
         const val RECHECK_MS = 2_000L
 

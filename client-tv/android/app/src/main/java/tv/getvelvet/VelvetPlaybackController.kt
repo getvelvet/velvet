@@ -256,6 +256,10 @@ class VelvetPlaybackController(
     private var player: ExoPlayer? = null
     private var noisyManager: AudioBecomingNoisyManager? = null
     private var ignoreNoisyUntilMs = 0L
+    private var switchResume: Runnable? = null
+
+    @Volatile
+    var audioDelayMs = 0
     private var frameRateProbe: VideoFrameMetadataListener? = null
     private var trailerTitle = ""
     private var fallbackTitle = ""
@@ -476,7 +480,8 @@ class VelvetPlaybackController(
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-            if (!playWhenReady) ignoreNoisyUntilMs = 0L
+            if (playWhenReady) cancelSwitchResume()
+            if (!playWhenReady && switchResume == null) ignoreNoisyUntilMs = 0L
             if (mode == Mode.MEDIA) {
                 val posSec = ((player?.currentPosition ?: 0L) / 1000L).coerceAtLeast(0L)
                 Log.i(TAG, "Media playWhenReady=$playWhenReady reason=$reason ready=$mediaReady at ${posSec}s")
@@ -842,7 +847,8 @@ class VelvetPlaybackController(
         val existing = connectionHold
         val posMs = existing?.positionMs ?: (p?.currentPosition ?: 0L).coerceAtLeast(0L)
         val durMs = existing?.durationMs ?: p?.duration?.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-        val wantPlay = existing?.playWhenReady ?: (p?.playWhenReady ?: true)
+        val wantPlay = existing?.playWhenReady ?: (switchResume != null || p?.playWhenReady != false)
+        cancelSwitchResume()
         connectionHold = ConnectionHold(posMs, durMs, wantPlay)
         if (speechWindows != null) rescheduleSpeechTick()
         session?.watch?.interrupt()
@@ -1152,11 +1158,32 @@ class VelvetPlaybackController(
     }
 
     /** Called just before an actual window mode change, including restoring the UI mode. */
-    fun onDisplayModeSwitchRequested() {
+    fun onDisplayModeSwitchRequested(delaySecs: Int = 0) {
+        val delayMs = frameRateDelay(delaySecs) * 1_000L
+        val holdMs = maxOf(delayMs, RouteHoldingOutputProvider.HOLD_MS)
         // Playing or not: the next item may select its tracks while HDMI is still coming back.
-        player?.let { audioSinkWrapper?.holdRoute(Handler(it.playbackLooper)) }
-        if (isMeantToPlay) ignoreNoisyUntilMs = SystemClock.elapsedRealtime() + RouteHoldingOutputProvider.HOLD_MS
+        player?.let { audioSinkWrapper?.holdRoute(Handler(it.playbackLooper), holdMs) }
         if (mode == Mode.MEDIA && !isHoldingMediaForFallback) notifyDropDiscontinuity()
+        if (!isMeantToPlay && switchResume == null) return
+        ignoreNoisyUntilMs = SystemClock.elapsedRealtime() + holdMs
+        if (delayMs == 0L) return
+        val p = player ?: return
+        cancelSwitchResume()
+        // Install the timer before pause() so synchronous callbacks know who owns this pause.
+        val resume = Runnable {
+            switchResume = null
+            if (player === p && mode == Mode.MEDIA && !isHoldingMediaForFallback &&
+                !isHoldingForRecovery && p.playbackState != Player.STATE_ENDED && p.playerError == null
+            ) p.play()
+        }
+        switchResume = resume
+        mainHandler.postDelayed(resume, delayMs)
+        p.pause()
+    }
+
+    private fun cancelSwitchResume() {
+        switchResume?.let { mainHandler.removeCallbacks(it) }
+        switchResume = null
     }
 
     private fun onAudioBecomingNoisy() {
@@ -1169,6 +1196,7 @@ class VelvetPlaybackController(
     }
 
     fun play() {
+        cancelSwitchResume()
         if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         if (isHoldingForRecovery) {
             setRecoveryPlayWhenReady(true)
@@ -1178,6 +1206,7 @@ class VelvetPlaybackController(
     }
 
     fun pause() {
+        cancelSwitchResume()
         ignoreNoisyUntilMs = 0L
         if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         if (isHoldingForRecovery) {
@@ -1188,6 +1217,7 @@ class VelvetPlaybackController(
     }
 
     fun toggle() {
+        cancelSwitchResume()
         ignoreNoisyUntilMs = 0L
         if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
         if (isHoldingForRecovery) {
@@ -1743,6 +1773,7 @@ class VelvetPlaybackController(
     }
 
     private fun resetCadence() {
+        cancelSwitchResume()
         ignoreNoisyUntilMs = 0L
         stopFrameRateProbe()
         mediaFrameRate = 0f
@@ -2698,6 +2729,7 @@ class VelvetPlaybackController(
                         eventHandler = eventHandler,
                         eventListener = eventListener,
                         allowDolbyVision = { itemPreparedAllowDolbyVision },
+                        audioDelayMs = { audioDelayMs },
                     ),
                 )
             }

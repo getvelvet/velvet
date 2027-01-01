@@ -161,6 +161,13 @@ enum class LibrarySort(val wire: String) {
     }
 }
 
+internal fun frameRateDelay(seconds: Int): Int = when (seconds) {
+    2, 4, 5, 6, 8, 10 -> seconds
+    else -> 0
+}
+
+internal fun audioDelay(ms: Int): Int = ms.coerceIn(-500, 500) / 25 * 25
+
 data class PlaybackSettings(
     val audioOutput: AudioOutputSetting = AudioOutputSetting.AUTO,
     val volumeLeveling: Boolean = false,
@@ -173,6 +180,9 @@ data class PlaybackSettings(
     val reducedMotion: Boolean = false,
     val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
     val matchFrameRate: Boolean = false,
+    val frameRateDelaySecs: Int = 0,
+    val audioDelayMs: Int = 0,
+    val ownedOnly: Boolean = false,
     /** Settings › Playback › Chapters: chapter markers, snapping and the Chapters list (default Off). */
     val chaptersEnabled: Boolean = false,
     /** Settings › System › Default felt: resting Swatch Book dye (default Velvet Oxblood). */

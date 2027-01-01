@@ -1483,12 +1483,23 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(app.volume_leveling_enabled);
     try expectCmd(&app, "\"volume_leveling\":true");
 
-    // Row 2: Preferred audio (default original -> device_default); Row 3: Navigation sound.
+    // Row 2: Preferred audio (default original -> device_default); Row 3: Audio delay.
     app.onDpad(.down);
     try std.testing.expectEqual(types.AudioLanguagePref.original, app.audio_lang);
     app.onDpad(.select);
     try std.testing.expectEqual(types.AudioLanguagePref.device_default, app.audio_lang);
     try expectCmd(&app, "\"audio_lang\":\"device_default\"");
+
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.audio_delay_ms, app.focusedSettingsRow());
+    app.onDpad(.right);
+    app.onDpad(.up);
+    try expectCmd(&app, "\"audio_delay_ms\":-25");
+    app.onDpad(.down);
+    try expectCmd(&app, "\"audio_delay_ms\":0");
+    app.onDpad(.down);
+    try expectCmd(&app, "\"audio_delay_ms\":25");
+    app.onDpad(.back);
 
     // Step left to Category Rail -> Playback category (index 1)
     app.onDpad(.left);
@@ -1534,6 +1545,13 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(app.match_frame_rate);
     try expectCmd(&app, "\"match_frame_rate\":true");
 
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.frame_rate_delay_secs, app.focusedSettingsRow());
+    for ([_]u8{ 2, 4, 5, 6, 8, 10, 0 }) |secs| {
+        app.onDpad(.select);
+        try std.testing.expectEqual(secs, app.frame_rate_delay_secs);
+        try expectCmd(&app, "\"frame_rate_delay_secs\":");
+    }
     app.onDpad(.down); // instant_trailer
     try std.testing.expectEqual(types.SettingsRowId.instant_trailer, app.focusedSettingsRow());
     app.onDpad(.select);
@@ -1694,6 +1712,7 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(!app.settings_reset_armed);
     try std.testing.expect(!app.volume_leveling_enabled);
     try std.testing.expect(!app.match_frame_rate);
+    try std.testing.expectEqual(0, app.audio_delay_ms);
     try std.testing.expect(!app.reduced_motion);
     try std.testing.expectEqual(dye.DyeId.oxblood, app.default_felt_dye);
     try std.testing.expect(!app.adaptive_color);
@@ -1965,8 +1984,8 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
     drainCmds(&app);
 
-    for (0..3) |_| app.onDpad(.down);
-    try std.testing.expectEqual(@as(usize, 3), app.settings_idx);
+    for (0..4) |_| app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 4), app.settings_idx);
     try std.testing.expectEqual(types.SettingsRowId.nav_sound, app.focusedSettingsRow());
     try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
 
@@ -2011,7 +2030,7 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     // Setting Off keeps directional navigation completely silent.
     app.setNavSound("off");
     app.onDpad(.up);
-    try std.testing.expectEqual(@as(usize, 2), app.settings_idx);
+    try std.testing.expectEqual(types.SettingsRowId.audio_delay_ms, app.focusedSettingsRow());
     try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
 
     // Active movie playback suppresses navigation ticks even when a sound is enabled.
@@ -5641,6 +5660,25 @@ test "native al: and work: anime cards emit load_work / load_work_season instead
     drainCmds(&app);
     app.onDpad(.select);
     try expectCmd(&app, "\"season_is_spine\":true");
+}
+
+test "inline native work special plays season zero on its display cour" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    app.openSeries(&.{ .id = @constCast("work:42"), .kind = .anime, .title = @constCast("Show"), .work_id = 42, .overview = @constCast("") }, .browse);
+    try app.setSeriesJson(
+        \\{"item":{"id":"work:42","kind":"anime","title":"Show","work_id":42},"work_native":true,
+        \\ "active_season":1,"seasons":[{"season_number":1,"name":"Cour 1","episode_count":1}],
+        \\ "episodes":[{"season":1,"episode":1,"title":"Episode"},
+        \\ {"season":0,"episode":1,"display_season":1,"unit_kind":"special","title":"Extra"}]}
+    );
+    drainCmds(&app);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"season\":0,\"episode\":1,\"display_season\":1,\"season_is_spine\":true");
+    app.series_ep_focus = .mark_episode;
+    app.onDpad(.select);
+    try expectCmd(&app, "\"season\":0,\"episode\":1,\"work_id\":42,\"display_season\":1");
 }
 
 test "playback overlay wire emits distinct credits and preview skip_undo_kind values" {
