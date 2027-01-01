@@ -7,13 +7,14 @@ use crate::{
 };
 use axum::{
     Extension, Json, Router,
-    extract::{Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{ConnectInfo, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use velvet_db::{EnrolledRole, profiles::StoredProfile, viewer};
@@ -208,7 +209,7 @@ async fn run_scoped(state: &BrainState, req: Request, next: Next) -> Result<Resp
     }
     let client = req
         .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .get::<ConnectInfo<SocketAddr>>()
         .map(|peer| peer.0.ip().to_string())
         .unwrap_or_default();
     let mut response = PIN_CLIENT
@@ -766,6 +767,8 @@ struct Unlock {
 async fn set_pin(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    uri: Uri,
     headers: HeaderMap,
     Json(change): Json<PinChange>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -816,6 +819,20 @@ async fn set_pin(
             // Guardian overrides use the explicit household grant above.
             check(&state, scope, pin).await?;
         }
+    }
+    // Nobody can prove a Guardian PIN that does not exist yet, so the first one
+    // takes a setup credential. Otherwise any LAN or proxied caller could plant it.
+    if id == EVERYONE
+        && guardian.is_none()
+        && !crate::http::admin::setup_authorized(
+            &state,
+            &headers,
+            &uri,
+            connect.map(|Extension(ConnectInfo(addr))| addr),
+        )
+        .await
+    {
+        return Err(crate::http::admin::setup_credential_required());
     }
     if let Some(pin) = change.new_pin {
         if !crate::pin_auth::validate_pin_format(&pin) {
@@ -1318,6 +1335,9 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    const SETUP: &str = "x-velvet-setup-token";
+    const PARENTAL: &str = "x-velvet-parental-token";
+
     struct Household {
         _temp: tempfile::TempDir,
         state: Arc<BrainState>,
@@ -1333,7 +1353,26 @@ mod tests {
     }
     impl Household {
         async fn new() -> Self {
-            let (_temp, state) = crate::season::radar::tests::brain().await;
+            let (temp, state) = crate::season::radar::tests::brain().await;
+            Self::serve(temp, state).await
+        }
+        /// No library, credential or adapter: setup has never completed.
+        async fn first_run(require_auth: bool) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let cfg = crate::BrainConfig {
+                data_dir: temp.path().join("data"),
+                plugins_dir: temp.path().join("plugins"),
+                secrets_path: temp.path().join("secrets.toml"),
+                require_auth,
+                enable_mdns: Some(false),
+                prewarm_artwork: false,
+                update_check: false,
+                ..Default::default()
+            };
+            let state = BrainState::new(cfg, Default::default()).await.unwrap();
+            Self::serve(temp, Arc::new(state)).await
+        }
+        async fn serve(_temp: tempfile::TempDir, state: Arc<BrainState>) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
             let server = tokio::spawn(crate::http::serve(listener, state.clone()));
@@ -1373,6 +1412,19 @@ mod tests {
                 .json()
                 .await
                 .unwrap()
+        }
+        fn setup_token(&self) -> String {
+            self.state.mint_setup_token().unwrap().token
+        }
+        /// The first Guardian PIN takes a setup credential.
+        async fn set_guardian(&self, pin: &str) {
+            self.post("profiles/pin", json!({"profile_id":EVERYONE,"new_pin":pin}))
+                .header(SETUP, self.setup_token())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
         }
         async fn select_kids(&self, library_only: bool) -> String {
             let profile = self.ok("profiles",json!({
@@ -1416,17 +1468,204 @@ mod tests {
         );
     }
 
+    async fn expect_setup_token_required(request: reqwest::RequestBuilder) {
+        let reply = request.send().await.unwrap();
+        let status = reply.status();
+        let body: Value = reply.json().await.unwrap();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], "SETUP_TOKEN_REQUIRED", "{body}");
+    }
+
+    /// GHSA-c28x-h6qg-w9x3 on a default open Brain after setup: plant the
+    /// Guardian PIN, trade it for an unlock token, then use that as an admin
+    /// credential.
+    #[tokio::test]
+    async fn guardian_pin_never_becomes_a_setup_credential() {
+        let h = Household::new().await;
+        assert!(!h.state.config.require_auth && !h.state.needs_setup());
+        let via = |request: reqwest::RequestBuilder, proxied: bool| {
+            if proxied {
+                request.header("x-forwarded-for", "203.0.113.9")
+            } else {
+                request
+            }
+        };
+        let plant = json!({"profile_id":EVERYONE,"new_pin":"1234"});
+        let protected = || {
+            [
+                h.get("setup/addons"),
+                h.get("setup/local-libraries"),
+                h.get("setup/plugins"),
+                h.get("setup/adapters"),
+                h.post("setup/addons", json!({})),
+                h.post("setup/plugins/install", json!({})),
+                h.post("setup/secrets", json!({"slot":"tmdb","clear":true})),
+                h.post("setup/validate", json!({"slot":"tmdb"})),
+                h.post("admin/reload", json!({})),
+                h.post("devices/fire/profile", json!({"name":"Hijacked"})),
+                h.client.delete(format!("{}/devices/cast", h.base)),
+            ]
+        };
+
+        for proxied in [false, true] {
+            // 1. No credential: the first PIN cannot be planted or cleared.
+            expect_setup_token_required(via(h.post("profiles/pin", plant.clone()), proxied)).await;
+            expect_setup_token_required(via(
+                h.post("profiles/pin", json!({"profile_id":EVERYONE})),
+                proxied,
+            ))
+            .await;
+            assert!(h.state.db.profile_pin(EVERYONE).await.unwrap().is_none());
+            // 2. So there is nothing to trade for an unlock token.
+            let unlock = via(h.post("profiles/unlock", json!({"pin":"1234"})), proxied);
+            assert_eq!(unlock.send().await.unwrap().status(), 400);
+            // 3. And setup stays closed.
+            for request in protected() {
+                expect_setup_token_required(via(request, proxied)).await;
+            }
+        }
+
+        // Even the household's real PIN is not a setup credential.
+        h.set_guardian("8472").await;
+        let grant = h.ok("profiles/unlock", json!({"pin":"8472"})).await;
+        let grant = grant["token"].as_str().unwrap();
+        for proxied in [false, true] {
+            for request in protected() {
+                expect_setup_token_required(via(request.header(PARENTAL, grant), proxied)).await;
+            }
+            let status: Value = via(h.get("setup/status").header(PARENTAL, grant), proxied)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(status["setup_unlocked"], false);
+            assert_eq!(status["setup_token_required"], true);
+        }
+        assert!(h.state.hub.device("fire").is_some());
+
+        // A real credential works with the unlock token, and on its own.
+        let admin = std::fs::read_to_string(h.state.config.data_dir.join("admin.token")).unwrap();
+        let setup = h.setup_token();
+        for (name, value) in [
+            (SETUP, setup.as_str()),
+            ("x-velvet-admin-token", admin.trim()),
+        ] {
+            for unlock in [Some(grant), None] {
+                let credentialed = |request: reqwest::RequestBuilder| {
+                    let request = request.header(name, value);
+                    match unlock {
+                        Some(token) => request.header(PARENTAL, token),
+                        None => request,
+                    }
+                };
+                for request in [h.get("setup/addons"), h.post("admin/reload", json!({}))] {
+                    let reply = credentialed(request).send().await.unwrap();
+                    assert_eq!(reply.status(), 200, "{name} {unlock:?}");
+                }
+                let status: Value = credentialed(h.get("setup/status"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(status["setup_unlocked"], true, "{name} {unlock:?}");
+            }
+        }
+
+        // A Guardian still changes and removes the PIN by proving it.
+        h.ok(
+            "profiles/pin",
+            json!({"profile_id":EVERYONE,"current_pin":"8472","new_pin":"5511"}),
+        )
+        .await;
+        h.ok(
+            "profiles/pin",
+            json!({"profile_id":EVERYONE,"current_pin":"5511","new_pin":null}),
+        )
+        .await;
+        assert!(h.state.db.profile_pin(EVERYONE).await.unwrap().is_none());
+        // Once it is gone, a stale unlock token cannot plant a new one.
+        expect_setup_token_required(h.post("profiles/pin", plant).header(PARENTAL, grant)).await;
+    }
+
+    #[tokio::test]
+    async fn first_guardian_pin_accepts_first_run_lan_and_paired_phones() {
+        let pin = json!({"profile_id":EVERYONE,"new_pin":"8472"});
+
+        // First-run LAN may set it; the same request through a proxy may not.
+        let h = Household::first_run(false).await;
+        let proxied = h
+            .post("profiles/pin", pin.clone())
+            .header("x-forwarded-for", "192.168.1.9");
+        expect_setup_token_required(proxied).await;
+        h.ok("profiles/pin", pin.clone()).await;
+        let status = h.read("setup/status").await;
+        assert_eq!(status["setup_unlocked"], false);
+        assert_eq!(status["setup_token_required"], false, "only the PIN");
+        let secret = json!({"slot":"tmdb","clear":true});
+        let locked = h.post("setup/secrets", secret.clone()).send().await;
+        assert_eq!(locked.unwrap().status(), 403);
+        let grant = h.ok("profiles/unlock", json!({"pin":"8472"})).await;
+        let grant = grant["token"].as_str().unwrap();
+        let unlocked = |request: reqwest::RequestBuilder| request.header(PARENTAL, grant);
+        let reply = unlocked(h.post("setup/secrets", secret.clone())).send();
+        assert_eq!(reply.await.unwrap().status(), 200);
+        let forwarded = unlocked(h.post("setup/secrets", secret));
+        expect_setup_token_required(forwarded.header("x-forwarded-for", "192.168.1.9")).await;
+        // First-run access never reached these routes, and the PIN adds nothing.
+        expect_setup_token_required(unlocked(h.get("setup/addons"))).await;
+
+        // With require_auth, a paired phone may set it and a TV may not.
+        let h = Household::first_run(true).await;
+        let (phone, tv) = ("paired-phone".repeat(4), "paired-tv".repeat(5));
+        for (token, device, role) in [
+            (&phone, "phone", EnrolledRole::Remote),
+            (&tv, "fire", EnrolledRole::Tv("fire".into())),
+        ] {
+            let hash = BrainState::token_hash(token).unwrap();
+            h.state
+                .db
+                .enroll_device(&hash, device, &role, "000000")
+                .await
+                .unwrap();
+        }
+        let anonymous = h.post("profiles/pin", pin.clone()).send().await.unwrap();
+        assert_eq!(anonymous.status(), 401);
+        expect_setup_token_required(h.post("profiles/pin", pin.clone()).bearer_auth(&tv)).await;
+        let set = h.post("profiles/pin", pin).bearer_auth(&phone).send().await;
+        assert_eq!(set.unwrap().status(), 200);
+
+        // The PIN locks the phone out of setup until it is entered.
+        let addons = || h.get("setup/addons").bearer_auth(&phone);
+        assert_eq!(addons().send().await.unwrap().status(), 403);
+        let status: Value = h
+            .get("setup/status")
+            .bearer_auth(&phone)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["setup_unlocked"], false);
+        assert_eq!(status["setup_token_required"], false, "only the PIN");
+        let grant = h.state.pin_auth.issue_unlock_token(EVERYONE).unwrap().token;
+        let both = addons().header(PARENTAL, &grant).send().await.unwrap();
+        assert_eq!(both.status(), 200);
+        // The unlock token without the phone's bearer is still nothing.
+        expect_setup_token_required(h.get("setup/addons").header(PARENTAL, &grant)).await;
+    }
+
     #[tokio::test]
     async fn parental_guardian_and_profile_grants_have_distinct_scopes() {
         let h = Household::new().await;
         let kids = h.kids().await;
         let adult = h.ok("profiles", json!({"name":"Parent"})).await;
         let select = |id: &Value| json!({"device_id":"fire","profile_id":id});
-        h.ok(
-            "profiles/pin",
-            json!({"profile_id":EVERYONE,"new_pin":"8472"}),
-        )
-        .await;
+        h.set_guardian("8472").await;
         h.ok(
             "profiles/pin",
             json!({"profile_id":adult["id"],"current_pin":"8472","new_pin":"01234"}),
@@ -1464,7 +1703,7 @@ mod tests {
         let token = grant["token"].as_str().unwrap();
         assert_eq!(grant["scope_profile_id"], EVERYONE);
         assert_eq!(grant["expires_in_secs"], crate::pin_auth::UNLOCK_TTL_SECS);
-        let parental = "x-velvet-parental-token";
+        let parental = PARENTAL;
         let adult_switch = h
             .post("profiles/select", select(&adult["id"]))
             .header(parental, token)
@@ -1476,9 +1715,12 @@ mod tests {
         assert_eq!(body["pin_target"], adult["id"]);
         assert_eq!(body["pin_length"], 5);
         assert_eq!(h.get("setup/addons").send().await.unwrap().status(), 403);
+        // The unlock token opens the PIN lock but is not a setup credential.
+        expect_setup_token_required(h.get("setup/addons").header(parental, token)).await;
         assert_eq!(
             h.get("setup/addons")
                 .header(parental, token)
+                .header(SETUP, h.setup_token())
                 .send()
                 .await
                 .unwrap()
@@ -1601,11 +1843,7 @@ mod tests {
         let id = &adult["id"];
         h.ok("profiles/pin", json!({"profile_id":id,"new_pin":"12345"}))
             .await;
-        h.ok(
-            "profiles/pin",
-            json!({"profile_id":EVERYONE,"new_pin":"84721"}),
-        )
-        .await;
+        h.set_guardian("84721").await;
         for attempt in 1..=5 {
             let reply = h
                 .post(
@@ -1629,11 +1867,7 @@ mod tests {
     async fn parental_pin_lockout_is_shared_by_legacy_select_and_unlock() {
         let h = Household::new().await;
         let kids = h.kids().await;
-        h.ok(
-            "profiles/pin",
-            json!({"profile_id":EVERYONE,"new_pin":"8472"}),
-        )
-        .await;
+        h.set_guardian("8472").await;
         h.ok(
             "profiles/select",
             json!({"device_id":"fire","profile_id":kids["id"]}),
@@ -3089,6 +3323,8 @@ mod tests {
         let _ = set_pin(
             State(state.clone()),
             None,
+            None,
+            Uri::from_static("/api/v1/profiles/pin"),
             headers.clone(),
             Json(PinChange {
                 profile_id: alice_id.clone(),

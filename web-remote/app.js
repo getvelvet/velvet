@@ -9505,6 +9505,8 @@
   }
 
   function setupNeedsParentalPin() {
+    // A setup token the Brain accepted also opens the Guardian lock.
+    if (setupToken && setupStatus?.setup_unlocked === true && !setupParentalLocked) return false;
     return !parentalToken && Boolean(setupParentalLocked || profiles.list?.parental_pin_configured);
   }
 
@@ -9723,7 +9725,9 @@
       if (unlocked) {
         setupParentalLocked = null;
         updateTokenGate();
-        toast("Brain settings unlocked");
+        // The PIN is an extra lock. It never stands in for a setup token.
+        const needsToken = !$("setup-token-section")?.hidden;
+        toast(needsToken ? "Guardian PIN accepted. Brain settings still need a setup token." : "Brain settings unlocked");
         if (activeSetupTab === "diagnostics") {
           loadDiagnostics({ probe: false });
           loadSetupStatus({ silent: true });
@@ -22042,6 +22046,8 @@
         showErr(`Too many tries. Try again in ${formatPinCountdown(err.retryAfter ?? 60)}`);
       } else if (err?.code === "PIN_INVALID") {
         showErr(formatPinInvalidMessage(err.attemptsLeft));
+      } else if (handleSetupAuthFailure(err)) {
+        showErr("Setting the first Guardian PIN needs a setup token. Unlock Settings → Setup, then try again.");
       } else {
         showErr(cleanString(err?.detail) || "Couldn’t update the PIN. Try again.");
       }

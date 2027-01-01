@@ -10390,6 +10390,85 @@ test("Issue #39 Review 3 (HIGH #6, MEDIUM #7, MEDIUM #8, LOW #13, LOW #14): PIN 
   node("pin-sheet").close();
 });
 
+test("GHSA-c28x: the first Guardian PIN asks for a setup token, and the PIN alone never claims to unlock Setup", async () => {
+  const setupToken = "b".repeat(64);
+  const unlockToken = "ptok_not_a_credential";
+  const pinHeaders = [];
+  const { connect, remote, node, roster } = profileFixture({
+    // An open Brain after setup: only a setup token unlocks settings.
+    "GET /api/v1/setup/status": (_body, _calls, init) => [200, {
+      needs_setup: false,
+      require_auth: false,
+      setup_token_required: true,
+      setup_unlocked: init.headers["X-Velvet-Setup-Token"] === setupToken,
+      slots: [],
+    }],
+    "POST /api/v1/profiles/pin": (body, _calls, init) => {
+      pinHeaders.push(init.headers["X-Velvet-Setup-Token"] || null);
+      if (init.headers["X-Velvet-Setup-Token"] !== setupToken) {
+        return [401, { code: "SETUP_TOKEN_REQUIRED", error: "an admin, setup, or bearer token is required" }];
+      }
+      roster.parental_pin_configured = true;
+      roster.parental_pin_length = body.new_pin.length;
+      return [200, { ok: true }];
+    },
+    "POST /api/v1/profiles/unlock": () => [200, { token: unlockToken, expires_in_secs: 900, scope_profile_id: "household" }],
+  });
+  await connect();
+
+  const savePin = async () => {
+    node("profile-pin-toggle").dispatch("click");
+    node("profile-pin-new").value = "5511";
+    node("profile-pin-confirm").value = "5511";
+    node("profile-pin-save").dispatch("click");
+    await settle();
+  };
+  const submitToken = async () => {
+    node("setup-token-input").value = setupToken;
+    node("setup-token-form").dispatch("submit", { preventDefault() {} });
+    await settle();
+  };
+  node("room-bar").dispatch("click");
+  await settle();
+  node("audience-list").children[0].children[1].dispatch("click");
+  await settle();
+
+  await savePin();
+  assert.deepEqual(pinHeaders, [null]);
+  assert.match(node("profile-pin-error").textContent, /needs a setup token/);
+  assert.equal(node("pin-sheet").open, false, "there is no Guardian PIN to ask for yet");
+
+  // Unlocking Setup with a token lets the same save through.
+  remote.api.openSetupSheet("setup");
+  await settle();
+  assert.equal(node("setup-token-section").hidden, false);
+  await submitToken();
+  assert.equal(node("setup-token-gate").hidden, true);
+  await savePin();
+  assert.deepEqual(pinHeaders, [null, setupToken]);
+  assert.equal(node("profile-pin-error").hidden, true);
+
+  // The accepted setup token also opens the Guardian lock it just created.
+  remote.api.setActiveSetupTab("setup", { load: true });
+  await settle();
+  assert.equal(node("setup-token-gate").hidden, true);
+
+  // Without it, the PIN opens only its own gate and the token is still required.
+  node("setup-token-clear").dispatch("click");
+  await settle();
+  assert.equal(node("setup-parental-gate").hidden, false);
+  assert.equal(node("setup-token-section").hidden, false);
+  node("setup-parental-unlock").dispatch("click");
+  await settle();
+  node("pin-input").value = "5511";
+  node("pin-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(remote.api.parentalToken, unlockToken);
+  assert.equal(node("setup-parental-gate").hidden, true);
+  assert.equal(node("setup-token-section").hidden, false);
+  assert.match(node("toast-text").textContent, /still need a setup token/);
+});
+
 test("Issue #39: same-viewer policy_rev change invalidates phone caches without disrupting unrelated edits or playback prefs", async () => {
   const KID_ID = "profile:maya-rev";
   let kidRev = 1;
