@@ -901,6 +901,7 @@ field means unknown. An explicit `false` replaces any previous value on the card
 The filtered list opens on the most recently played owned season, otherwise the first regular season,
 or Specials if that's all the viewer owns. Counts, resume points and `next_up` follow the filtered list.
 Episode numbers stay the same, so the first two entries can be Season 3 episodes 2 and 4.
+When filtering is automatic, the next episode of a series in Continue Watching comes from the same list.
 
 Add `?inline_specials=1` or `?inline_specials=true` to include local specials in viewing order. Omit the option
 or set it to `0` or `false` to list only each season’s own episodes. The same option applies to the season endpoint.
@@ -3713,7 +3714,7 @@ type MediaItem = {
   original_language?: string, palette: AdaptivePalette, progress: WatchProgress | null, up_next?: UpNextRef,
   work_id?: number, airing?: AnimeAiringInfo, poster_has_title?: boolean, backdrop_is_composed?: boolean,
   connections?: WorkConnection[], run?: SeriesRun, print_ready?: string, saved?: boolean, watched?: boolean,
-  // A permitted copy exists for this viewer. Library cards set this to true.
+  // A copy is available to this viewer. `false` on a Library card means its server can't be reached.
   owned?: boolean,
   // The series or anime franchise has finished or been cancelled.
   ended?: boolean

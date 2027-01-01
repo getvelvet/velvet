@@ -803,11 +803,17 @@ pub(super) async fn sync_locked(
             && let Some(obs) = raw.watch
         {
             let media_id = canonical_media_id(&db_item);
-            let (season, episode) = raw
+            // Finishing a file finishes every episode in it. A position only
+            // says where the file was left, so the first one keeps it.
+            let mut coordinates: Vec<_> = raw
                 .units
-                .first()
+                .iter()
+                .take(if obs.watched { usize::MAX } else { 1 })
                 .map(|u| (u16::try_from(u.season).ok(), u16::try_from(u.episode).ok()))
-                .unwrap_or((None, None));
+                .collect();
+            if coordinates.is_empty() {
+                coordinates.push((None, None));
+            }
             let percent = if obs.watched {
                 100.0
             } else if let Some(dur) = obs.duration_secs.filter(|&d| d > 0.0) {
@@ -816,21 +822,24 @@ pub(super) async fn sync_locked(
                 0.0
             };
             let dated = obs.updated_at.is_some();
-            watch_imports.push((
-                WatchProgress {
-                    media_id,
-                    kind: raw.media_kind,
-                    title: db_item.title.clone(),
-                    season,
-                    episode,
-                    position_secs: obs.position_secs,
-                    duration_secs: obs.duration_secs,
-                    percent,
-                    watched: obs.watched,
-                    last_played: obs.updated_at.unwrap_or_else(Utc::now),
-                },
-                dated,
-            ));
+            let last_played = obs.updated_at.unwrap_or_else(Utc::now);
+            for (season, episode) in coordinates {
+                watch_imports.push((
+                    WatchProgress {
+                        media_id: media_id.clone(),
+                        kind: raw.media_kind,
+                        title: db_item.title.clone(),
+                        season,
+                        episode,
+                        position_secs: obs.position_secs,
+                        duration_secs: obs.duration_secs,
+                        percent,
+                        watched: obs.watched,
+                        last_played,
+                    },
+                    dated,
+                ));
+            }
         }
 
         seen_items.insert(item_uid);

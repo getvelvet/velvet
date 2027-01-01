@@ -2715,9 +2715,12 @@ impl BrainState {
 
     /// Returns whether this snapshot was computed without provider lookups.
     async fn build_home_snapshot(&self, today: NaiveDate) -> Result<(HomeSnapshot, bool)> {
+        let owned = series::OwnedEpisodes::for_viewer(self).await?;
         let mut snapshot = self
             .db
-            .build_home_snapshot_with(&self.config.name, |s| self.resolve_up_next(s, today))
+            .build_home_snapshot_with(&self.config.name, |s| {
+                self.resolve_up_next(s, today, owned.as_ref())
+            })
             .await?;
         partition_wrestling_rails(&mut snapshot.rails, self.wrestling_enabled());
         for rail in &mut snapshot.rails {
@@ -2786,12 +2789,14 @@ impl BrainState {
         Ok((snapshot, cacheable))
     }
 
-    pub fn resolve_up_next(
+    /// `owned` limits the pick to those episodes.
+    pub(crate) fn resolve_up_next(
         &self,
         state: &ShowWatchState<'_>,
         today: NaiveDate,
+        owned: Option<&series::OwnedEpisodes>,
     ) -> Option<UpNextPick> {
-        series::continuation(self, state.show, state.rows, today).next
+        series::continuation(self, state.show, state.rows, today, owned).next
     }
 
     pub(crate) fn air_ledger_covers(&self, tmdb_id: u64, season: u16) -> bool {
@@ -2890,9 +2895,12 @@ impl BrainState {
 
     pub async fn hydrate_continue_watching_metadata(&self) {
         let today = Utc::now().date_naive();
+        let Ok(owned) = series::OwnedEpisodes::for_viewer(self).await else {
+            return;
+        };
         let Ok(continue_items) = self
             .db
-            .continue_watching_items_with(|s| self.resolve_up_next(s, today))
+            .continue_watching_items_with(|s| self.resolve_up_next(s, today, owned.as_ref()))
             .await
         else {
             return;

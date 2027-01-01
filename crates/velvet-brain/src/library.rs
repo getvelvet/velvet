@@ -296,6 +296,8 @@ fn merge_into(existing: &mut BrowseEntry, incoming: BrowseEntry) {
         incoming.card.certification.clone(),
     );
     let anime = existing.card.kind == MediaKind::Anime || incoming.card.kind == MediaKind::Anime;
+    // One copy that can play is enough, whichever card is kept.
+    let owned = existing.card.owned.max(incoming.card.owned);
     let incoming_richer = card_richness(&incoming.card) > card_richness(&existing.card);
     if incoming_richer {
         let mut next = incoming.card;
@@ -328,6 +330,7 @@ fn merge_into(existing: &mut BrowseEntry, incoming: BrowseEntry) {
         }
         existing.card.certification = cert;
     }
+    existing.card.owned = owned;
     if anime {
         existing.card.kind = MediaKind::Anime;
     }
@@ -502,9 +505,11 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
                 None if row.file.match_state == 0 => row.file.nfo.sort_title.clone(),
                 None => None,
             };
-            let Some(card) = state.local_file_card(row.file) else {
+            let enabled = state.local_config(&row.file.library_id).is_some();
+            let Some(mut card) = state.local_file_card(row.file) else {
                 continue;
             };
+            card.owned = Some(enabled);
             deduper.insert(BrowseEntry {
                 card,
                 added_epoch,
@@ -516,6 +521,7 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
     // 2. Live enabled media-server adapter items (filtered by adapter library allowlist before dedup).
     let enabled_adapters = state.adapters.enabled_adapter_ids();
     if !enabled_adapters.is_empty() {
+        let online = state.adapters.available_inventory(&state.db).await?;
         let rows = state.db.adapter_browse_rows(&enabled_adapters).await?;
         for (item, indexed_at) in rows {
             if !crate::parental::adapter_library_allowed(
@@ -526,7 +532,9 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
                 continue;
             }
             let added_epoch = adapter_added_epoch(item.date_added.as_deref(), &indexed_at);
-            let card = crate::adapters::media_item_from_adapter(&item, AdaptivePalette::default());
+            let mut card =
+                crate::adapters::media_item_from_adapter(&item, AdaptivePalette::default());
+            card.owned = Some(online.contains_key(&item.adapter_id));
             deduper.insert(BrowseEntry {
                 card,
                 added_epoch,
@@ -606,15 +614,11 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
                     if merged.overview.trim().is_empty() && !entry.card.overview.trim().is_empty() {
                         merged.overview = entry.card.overview.clone();
                     }
+                    merged.owned = entry.card.owned;
                     entry.card = merged;
                 }
             }
         }
-    }
-
-    // Stamp after replacing cards from the shared catalog.
-    for entry in &mut all {
-        entry.card.owned = Some(true);
     }
 
     // A scan can predate the AniList crosswalk. Use confirmed TV
@@ -841,8 +845,13 @@ pub(crate) async fn fetch_library_feed_page(
     }
 
     // 7. Attach per-viewer progress, saved state, watched badges, and anime unification.
+    // Attaching drops everything about a viewer a card may carry already.
+    let owned: Vec<_> = items.iter().map(|item| item.owned).collect();
     if let Err(err) = state.db.attach_latest_progress(&mut items).await {
         tracing::debug!(feed, error = %err, "batched library progress failed");
+    }
+    for (item, owned) in items.iter_mut().zip(owned) {
+        item.owned = owned;
     }
     state.db.stamp_saved_items(&mut items);
     crate::series::stamp_title_watched(state, &mut items);
@@ -1424,6 +1433,451 @@ mod tests {
             .json()
             .await
             .unwrap()
+    }
+
+    /// As whoever is watching on the TV called `den`.
+    async fn get_in_room(base: &str, route: &str) -> (u16, serde_json::Value) {
+        let response = reqwest::Client::new()
+            .get(format!("{base}/api/v1/{route}"))
+            .header("X-Velvet-Device", "den")
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or_default())
+    }
+
+    async fn record_progress(state: &BrainState, media: &str, rows: &[(u16, u16, f32, i64)]) {
+        let now = chrono::Utc::now();
+        for &(season, episode, percent, minutes_ago) in rows {
+            state
+                .db
+                .upsert_watch_progress(&velvet_proto::WatchProgress {
+                    media_id: media.into(),
+                    kind: MediaKind::Series,
+                    title: "Story".into(),
+                    season: Some(season),
+                    episode: Some(episode),
+                    watched: percent == 100.,
+                    percent,
+                    position_secs: f64::from(percent) * 10.,
+                    duration_secs: Some(1000.),
+                    last_played: now - chrono::Duration::minutes(minutes_ago),
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A sequel over the viewer's ceiling neither makes the franchise owned
+    /// nor replaces the part they asked for.
+    #[tokio::test]
+    async fn a_blocked_sequel_never_restricts_or_replaces_a_permitted_work() {
+        use velvet_proto::profiles::{MaturityCeiling, UnratedPolicy};
+        use velvet_proto::{EdgeKind, EntityEdge, EntityKind, WorkDomain, WorkRecord};
+        for hybrid in [false, true] {
+            let root = library_scratch();
+            let cfg = make_local_cfg(root.path(), "anime", LocalLibraryKind::Anime);
+            let (base, state, dir) = test_server(
+                vec![cfg.clone()],
+                SecretConfig {
+                    realdebrid_api_key: hybrid.then(|| "fixture".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut ids = Vec::new();
+            for (title, rating) in [("Story", "TV-G"), ("Story Season 2", "TV-MA")] {
+                let mut work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, title);
+                work.episode_count = Some(3);
+                work.status = Some(velvet_proto::WorkStatus::Finished);
+                let id = state.db.create_work(&work).await.unwrap();
+                state
+                    .db
+                    .set_work_certification(id, Some(rating))
+                    .await
+                    .unwrap();
+                ids.push(id);
+            }
+            let (first, second) = (ids[0], ids[1]);
+            state
+                .db
+                .upsert_edge(&EntityEdge::between_works(
+                    second,
+                    EdgeKind::SequelTo,
+                    first,
+                ))
+                .await
+                .unwrap();
+            let mut file = local_file("sequel", &cfg.id, "anime", "Story", None, None, 1);
+            file.work_id = Some(second);
+            file.match_state = 1;
+            let update = LocalFileUpdate {
+                file,
+                units: vec![LocalUnit {
+                    season: 1,
+                    episode: 2,
+                    ..Default::default()
+                }],
+                sidecars: vec![],
+                facts: None,
+            };
+            state
+                .db
+                .apply_local_scan(&[online_lib(&cfg)], &[update], &[])
+                .await
+                .unwrap();
+            let mut profile = Profile::everyone();
+            profile.id = "profile:kid".into();
+            profile.name = "Kid".into();
+            profile.max_maturity = Some(MaturityCeiling::Pg);
+            profile.unrated_policy = UnratedPolicy::Block;
+            let (conn, _events) = state.hub.connect().unwrap();
+            let tv = velvet_proto::DeviceProfile::fire_tv_aftdct31("den");
+            assert!(state.hub.register_device(conn, tv));
+            assert!(state.hub.set_audience("den", profile.audience()));
+            state
+                .db
+                .store_profile(&StoredProfile {
+                    profile,
+                    playback: Default::default(),
+                })
+                .await
+                .unwrap();
+            let total = if hybrid { 3 } else { 0 };
+            for query in ["", "?owned_only=1"] {
+                let route = format!("works/{first}{query}");
+                let (status, kid) = get_in_room(&base, &route).await;
+                assert_eq!(status, 200, "{route}: {kid}");
+                assert_eq!(kid["active_work_id"], first);
+                assert_eq!(kid["item"]["owned"], false);
+                assert_eq!(kid["total_units"], total, "{route}");
+                let route = format!("works/{first}/units{query}");
+                let (status, units) = get_in_room(&base, &route).await;
+                assert_eq!(status, 200);
+                assert_eq!(units["total"], total, "{route}");
+            }
+            // The full franchise finished: the next part is the blocked one.
+            for unit in 1..=3 {
+                let receipt = serde_json::from_value(serde_json::json!({
+                    "viewer_id":"profile:kid","work_id":first,"unit_kind":"episode","unit_start":unit,
+                    "unit_end":unit,"position_secs":1000.0,"percent":100.0,"watched":true,
+                    "last_played":chrono::Utc::now(),
+                }))
+                .unwrap();
+                state.db.upsert_watch_receipt(&receipt).await.unwrap();
+            }
+            let (status, done) = get_in_room(&base, &format!("works/{first}")).await;
+            assert_eq!(status, 200, "{done}");
+            assert_eq!(done["active_work_id"], first);
+            assert!(done["next_up"].is_null());
+            // Somebody allowed to see it does open the owned sequel.
+            let all = get_json(&base, &format!("works/{first}?owned_only=1")).await;
+            assert_eq!(all["active_work_id"], second);
+            assert_eq!(all["item"]["owned"], true);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A film's receipts carry no unit number.
+    #[tokio::test]
+    async fn owned_only_film_keeps_its_place_and_lets_the_story_go_on() {
+        use velvet_proto::{EdgeKind, EntityEdge, EntityKind, WorkDomain, WorkRecord};
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "mixed", LocalLibraryKind::Mixed);
+        let (base, state, dir) = test_server(vec![cfg.clone()], SecretConfig::default()).await;
+        let film = WorkRecord::new(EntityKind::Movie, WorkDomain::Anime, "Story: The Film");
+        let film = state.db.create_work(&film).await.unwrap();
+        let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+        cour.episode_count = Some(3);
+        let cour = state.db.create_work(&cour).await.unwrap();
+        state
+            .db
+            .upsert_edge(&EntityEdge::between_works(cour, EdgeKind::SequelTo, film))
+            .await
+            .unwrap();
+        let updates: Vec<_> = [(film, "movie"), (cour, "anime")]
+            .into_iter()
+            .map(|(work, kind)| {
+                let mut file = local_file(kind, &cfg.id, kind, "Story", None, None, 1);
+                file.work_id = Some(work);
+                file.match_state = 1;
+                LocalFileUpdate {
+                    file,
+                    units: (kind == "anime")
+                        .then(|| LocalUnit {
+                            season: 1,
+                            episode: 1,
+                            ..Default::default()
+                        })
+                        .into_iter()
+                        .collect(),
+                    sidecars: vec![],
+                    facts: None,
+                }
+            })
+            .collect();
+        state
+            .db
+            .apply_local_scan(&[online_lib(&cfg)], &updates, &[])
+            .await
+            .unwrap();
+        let play = async |percent: f64| {
+            let receipt = serde_json::from_value(serde_json::json!({
+                "work_id":film,"unit_kind":"film","position_secs":percent * 60.0,"percent":percent,
+                "watched":percent == 100.0,"last_played":chrono::Utc::now(),
+            }))
+            .unwrap();
+            state.db.upsert_watch_receipt(&receipt).await.unwrap();
+            get_json(&base, &format!("works/{film}")).await
+        };
+        let paused = play(40.).await;
+        assert_eq!(paused["spine"][0]["in_progress_unit"], 1, "{paused}");
+        assert_eq!(paused["next_up"]["work_id"], film);
+        assert_eq!(paused["next_up"]["unit_kind"], "film");
+        assert_eq!(paused["next_up"]["is_resume"], true);
+        assert_eq!(paused["next_up"]["resume_secs"], 2400.);
+        let watched = play(100.).await;
+        assert_eq!(watched["spine"][0]["watched_count"], 1, "{watched}");
+        assert!(watched["spine"][0]["in_progress_unit"].is_null());
+        assert_eq!(watched["next_up"]["work_id"], cour);
+        assert_eq!(watched["next_up"]["is_resume"], false);
+        assert_eq!(watched["active_work_id"], cour);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The newest paused entry is offered, whatever its place in the list.
+    #[tokio::test]
+    async fn owned_only_work_resumes_the_newest_paused_episode_or_special() {
+        use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "anime", LocalLibraryKind::Anime);
+        let (base, state, dir) = test_server(vec![cfg.clone()], SecretConfig::default()).await;
+        let mut work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+        work.episode_count = Some(8);
+        let id = state.db.create_work(&work).await.unwrap();
+        state
+            .db
+            .upsert_alias(&EntityAlias::new("tmdb", "tv", "91", id))
+            .await
+            .unwrap();
+        // Two specials between the first and the second episode.
+        seed_episodes(&state, &cfg, &[(1, 1), (1, 2), (1, 3)]).await;
+        let specials = LocalFileUpdate {
+            file: local_file("specials", &cfg.id, "anime", "Story", None, Some(91), 1),
+            units: (1..=2)
+                .map(|episode| LocalUnit {
+                    season: 0,
+                    episode,
+                    airs_before_season: Some(1),
+                    airs_before_episode: Some(2),
+                    ..Default::default()
+                })
+                .collect(),
+            sidecars: vec![],
+            facts: None,
+        };
+        state
+            .db
+            .apply_local_scan(&[], &[specials], &[])
+            .await
+            .unwrap();
+        let media = format!("work:{id}");
+        let next = async || {
+            let detail = get_json(&base, &format!("works/{id}?inline_specials=1")).await;
+            let next = &detail["next_up"];
+            (
+                next["unit_kind"].as_str().unwrap().to_owned(),
+                next["unit"].as_u64().unwrap(),
+                next["resume_secs"].as_f64().unwrap(),
+            )
+        };
+        let special = |n, at| ("special".to_owned(), n, at);
+        let episode = |n, at| ("episode".to_owned(), n, at);
+        // Display order would offer the second special.
+        record_progress(&state, &media, &[(0, 1, 30., 50), (0, 2, 20., 60)]).await;
+        assert_eq!(next().await, special(1, 300.));
+        // A paused episode is newer than both, then a special is again.
+        record_progress(&state, &media, &[(1, 3, 40., 40)]).await;
+        assert_eq!(next().await, episode(3, 400.));
+        record_progress(&state, &media, &[(0, 2, 25., 30)]).await;
+        assert_eq!(next().await, special(2, 250.));
+        // After something was finished the list goes on from there, and the
+        // paused episode it reaches keeps its position.
+        record_progress(&state, &media, &[(1, 2, 100., 20)]).await;
+        assert_eq!(next().await, episode(3, 400.));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn owned_only_ignores_copies_that_name_another_imdb_show() {
+        let (base, state, dir) = test_server(
+            vec![],
+            SecretConfig {
+                tmdb_api_key: Some("test-key".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        seed_series(&state, 91, "Ended").await;
+        let copy = |imdb: Option<&str>| AdapterItem {
+            tmdb_id: Some(91),
+            imdb_id: imdb.map(str::to_owned),
+            ..jellyfin_item()
+        };
+        seed_jellyfin(
+            &state,
+            "ok",
+            vec![
+                (copy(Some("tt0000091")), 1, 1, "One.mkv".into()),
+                (copy(Some("tt0000092")), 1, 2, "Two.mkv".into()),
+                (copy(None), 1, 3, "Three.mkv".into()),
+            ],
+        )
+        .await;
+        let detail = get_json(&base, "series/91").await;
+        assert_eq!(numbers(&detail, "episodes", "episode"), [1, 3]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A card is owned when any of its copies can play, whichever one the
+    /// card was made from.
+    #[tokio::test]
+    async fn library_cards_of_an_unreachable_server_are_not_owned() {
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "tv", LocalLibraryKind::Series);
+        let (base, state, dir) = test_server(
+            vec![cfg.clone()],
+            SecretConfig {
+                tmdb_api_key: Some("test-key".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        for id in [91, 92] {
+            seed_series(&state, id, "Ended").await;
+        }
+        seed_episodes(&state, &cfg, &[(1, 1)]).await;
+        let copy = |tmdb| AdapterItem {
+            tmdb_id: Some(tmdb),
+            ..jellyfin_item()
+        };
+        for status in ["unreachable", "ok"] {
+            let files = [91, 92].map(|id| (copy(id), 1, 2, format!("{id}.mkv")));
+            seed_jellyfin(&state, status, files.into()).await;
+            let page = get_json(&base, "feed/library:tv").await;
+            let cards = page["items"].as_array().unwrap();
+            assert_eq!(cards.len(), 2, "{page}");
+            for card in cards {
+                let id = card["ids"]["tmdb"].as_u64().unwrap();
+                let want = id == 91 || status == "ok";
+                assert_eq!(card["owned"], want, "{id} {status}");
+                let detail = get_json(&base, &format!("series/{id}")).await;
+                assert_eq!(detail["item"]["owned"], want, "{id} {status}");
+            }
+        }
+        // Who owns what never reaches the shared catalog.
+        let mut card = state
+            .db
+            .get_catalog_item("series:91")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.owned, None);
+        card.owned = Some(true);
+        state.db.upsert_catalog_item(&card).await.unwrap();
+        let stored = state
+            .db
+            .get_catalog_item("series:91")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.owned, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Finishing E02 streamed elsewhere must not put E03 on Home when only
+    /// E04 is there to play, from a disk or a server.
+    #[tokio::test]
+    async fn owned_only_progress_and_continue_watching_skip_unowned_episodes() {
+        for hybrid in [false, true] {
+            let root = library_scratch();
+            let cfg = make_local_cfg(root.path(), "tv", LocalLibraryKind::Series);
+            let (base, state, dir) = test_server(
+                vec![cfg.clone()],
+                SecretConfig {
+                    tmdb_api_key: Some("test-key".into()),
+                    realdebrid_api_key: hybrid.then(|| "fixture".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            for id in [91, 92, 93] {
+                seed_series(&state, id, "Ended").await;
+            }
+            seed_episodes(&state, &cfg, &[(1, 2), (1, 4)]).await;
+            // One server copy is known by IMDb alone, as its show page allows.
+            let by_tmdb = AdapterItem {
+                tmdb_id: Some(92),
+                ..jellyfin_item()
+            };
+            let by_imdb = AdapterItem {
+                tmdb_id: None,
+                imdb_id: Some("tt0000092".into()),
+                ..jellyfin_item()
+            };
+            seed_jellyfin(
+                &state,
+                "ok",
+                vec![
+                    (by_tmdb, 1, 2, "a.mkv".into()),
+                    (by_imdb, 2, 1, "b.mkv".into()),
+                ],
+            )
+            .await;
+            for id in [91, 92, 93] {
+                let media = format!("series:{id}");
+                record_progress(&state, &media, &[(1, 2, 100., 10)]).await;
+                // Loads the air dates Up Next reads.
+                let _ = crate::series::fetch_series_detail(&state, id)
+                    .await
+                    .unwrap();
+            }
+            let home = get_json(&base, "home").await;
+            let mut next: Vec<_> = home["rails"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|rail| rail["items"].as_array().unwrap())
+                .filter_map(|card| {
+                    let up = card.get("up_next")?;
+                    Some((
+                        card["ids"]["tmdb"].as_u64()?,
+                        up["season"].as_u64()?,
+                        up["episode"].as_u64()?,
+                    ))
+                })
+                .collect();
+            next.sort_unstable();
+            next.dedup();
+            if hybrid {
+                assert_eq!(next, [(91, 1, 3), (92, 1, 3), (93, 1, 3)]);
+            } else {
+                assert_eq!(next, [(91, 1, 4), (92, 2, 1)]);
+            }
+            // The card's own progress follows the same list.
+            record_progress(&state, "series:91", &[(1, 1, 30., 5)]).await;
+            let detail = get_json(&base, "series/91?owned_only=1").await;
+            assert_eq!(detail["item"]["progress"]["episode"], 2, "{detail}");
+            let full = crate::series::fetch_series_detail(&state, 91)
+                .await
+                .unwrap();
+            assert_eq!(full.item.progress.unwrap().episode, Some(1));
+            record_progress(&state, "series:93", &[(1, 1, 30., 5)]).await;
+            let none = get_json(&base, "series/93?owned_only=1").await;
+            assert_eq!(none["item"]["progress"].is_null(), !hybrid);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     async fn seed_series(state: &BrainState, id: u64, status: &str) {

@@ -118,6 +118,9 @@ impl ItemsResponse {
     }
 }
 
+/// The most episodes one file is believed to hold.
+const MAX_FILE_EPISODES: i64 = 20;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct JfItem {
@@ -148,6 +151,9 @@ struct JfItem {
     parent_index_number: Option<i64>,
     #[serde(default)]
     index_number: Option<i64>,
+    /// The last episode of a file that holds several.
+    #[serde(default)]
+    index_number_end: Option<i64>,
     #[serde(default)]
     provider_ids: HashMap<String, Option<String>>,
     #[serde(default)]
@@ -1138,11 +1144,21 @@ fn convert_item(
 
     let units = if is_episode {
         match (item.parent_index_number, item.index_number) {
-            (Some(s), Some(e)) if s >= 0 && e > 0 => vec![velvet_db::adapters::AdapterUnit {
-                season: s,
-                episode: e,
-                abs_episode: None,
-            }],
+            (Some(season), Some(first)) if season >= 0 && first > 0 => {
+                // A longer or backwards range is bad metadata. Its first
+                // number still is what the server calls the file.
+                let last = item
+                    .index_number_end
+                    .filter(|last| (first..first.saturating_add(MAX_FILE_EPISODES)).contains(last))
+                    .unwrap_or(first);
+                (first..=last)
+                    .map(|episode| velvet_db::adapters::AdapterUnit {
+                        season,
+                        episode,
+                        abs_episode: None,
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         }
     } else {

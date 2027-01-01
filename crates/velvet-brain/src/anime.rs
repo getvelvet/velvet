@@ -2164,7 +2164,11 @@ fn merged_unit_states(
         }
     };
     for r in receipts.iter().filter(|r| r.unit_kind != UnitKind::Recap) {
-        let Some(start) = r.unit_start else { continue };
+        // A film is a single unit, and its receipts don't number it.
+        let film = (r.unit_kind == UnitKind::Film).then_some(1);
+        let Some(start) = r.unit_start.or(film) else {
+            continue;
+        };
         let end = r
             .unit_end
             .unwrap_or(start)
@@ -2296,6 +2300,26 @@ fn legacy_frontier(
         e.work.entity_kind != EntityKind::Franchise && !optional_ids.contains(&e.work.work_id)
     })?;
     Some(next_unit(&next.work, 1, false))
+}
+
+/// The works of a franchise this viewer may know about. One they may not see
+/// must not count as owned, nor be opened in place of one they asked for.
+async fn permitted_works(state: &BrainState, works: &[&WorkRecord]) -> Result<HashSet<i64>> {
+    let profile = state
+        .content_profile()
+        .await
+        .map_err(|_| anyhow!("content profile unavailable"))?;
+    let ids: Vec<_> = works
+        .iter()
+        .map(|w| (format!("work:{}", w.work_id), w.work_id))
+        .collect();
+    let refs: Vec<_> = ids.iter().map(|(id, w)| (id.as_str(), Some(*w))).collect();
+    let mask = state.title_mask(&profile, &refs).await?;
+    Ok(ids
+        .iter()
+        .zip(mask)
+        .filter_map(|((_, id), allowed)| allowed.then_some(*id))
+        .collect())
 }
 
 /// A finished opening cour cannot close a franchise with a releasing or
@@ -2435,7 +2459,9 @@ async fn fetch_work_detail_inner(
         .find(|a| a.namespace == "imdb" && a.state == AliasState::Confirmed && a.span.is_none())
         .map(|a| a.external_id.clone());
 
-    let spine_raw = state.db.franchise_spine(work_id).await?;
+    let mut spine_raw = state.db.franchise_spine(work_id).await?;
+    // The whole franchise decides these two, including what is hidden below.
+    let ended = franchise_ended(&work, &spine_raw);
     let root_id = spine_raw
         .entries
         .first()
@@ -2443,6 +2469,12 @@ async fn fetch_work_detail_inner(
         .unwrap_or(work_id);
     let audio_mode = get_work_audio_mode(state, root_id).await;
     let viewer_id = viewer::current();
+    let works: Vec<_> = spine_raw.entries.iter().map(|e| &e.work).collect();
+    let permitted = permitted_works(state, &works).await?;
+    // The caller has already checked the work it asked for.
+    spine_raw
+        .entries
+        .retain(|e| e.work.work_id == work_id || permitted.contains(&e.work.work_id));
 
     // Identify optional/recap works via incoming/outgoing relation edges.
     let mut optional_ids: HashSet<i64> = HashSet::new();
@@ -2605,7 +2637,11 @@ async fn fetch_work_detail_inner(
     //    when nothing was finished after it: stopping mid Cour 2 E2 resumes there.
     // 2. Else the newest finished activity's frontier: legacy when the legacy
     //    row is newest, native receipts otherwise.
-    let resume_next = newest_partial(&spine_raw.entries, &states_by_work, &optional_ids);
+    let resume_next = if restrict {
+        None
+    } else {
+        newest_partial(&spine_raw.entries, &states_by_work, &optional_ids)
+    };
     let legacy_next = if restrict || resume_next.is_some() {
         None
     } else {
@@ -2637,6 +2673,7 @@ async fn fetch_work_detail_inner(
                 &legacy_watched,
             )
             .await?
+            .filter(|nu| kind_by_work.contains_key(&nu.work.work_id))
     };
     let next_up = match resume_next.or(legacy_next).or(native_next) {
         Some(nu) => {
@@ -2644,7 +2681,7 @@ async fn fetch_work_detail_inner(
             let unit_num = nu.unit.unwrap_or(1);
             let is_aired =
                 velvet_db::unit_has_aired(&nu.work, sched.and_then(|s| s.next_episode), unit_num);
-            if (restrict || is_aired) && !optional_ids.contains(&nu.work.work_id) {
+            if is_aired && !optional_ids.contains(&nu.work.work_id) {
                 let target_title = title_by_work
                     .get(&nu.work.work_id)
                     .cloned()
@@ -2679,26 +2716,33 @@ async fn fetch_work_detail_inner(
         if !restrict {
             return None;
         }
-        // Advance over the actual display order, including placed specials.
+        // The same two rules over the owned list, in display order and with
+        // placed specials: the newest paused entry, unless another was
+        // finished after it, else the first one past the last finished.
         // A special and a regular episode can have the same canonical number.
         let mut next = None;
+        let mut paused: Option<(chrono::DateTime<Utc>, WorkNextUp)> = None;
+        let mut finished = None;
         for entry in spine.iter().filter(|e| !e.is_optional) {
             let local = &inventory[&entry.work_id];
             let states = &states_by_work[&entry.work_id];
             let mut regular = local.owned.iter();
             let mut specials = local.specials.iter().peekable();
             for offset in 1..=local.owned.len() + local.specials.len() {
-                let (unit, kind, season, title, watched, resume) = if let Some((_, special)) =
+                // `(played, finished, resume position)`
+                let (unit, kind, season, title, played) = if let Some((_, special)) =
                     specials.next_if(|(at, _)| *at as usize == offset)
                 {
-                    let progress = special.progress.as_ref();
+                    let played = special.progress.as_ref().map(|p| {
+                        let resume = velvet_db::has_resume_point(p).then_some(p.position_secs);
+                        (p.last_played, p.watched, resume)
+                    });
                     (
                         special.unit,
                         UnitKind::Special,
                         Some(0),
                         Some(&special.title),
-                        progress.is_some_and(|p| p.watched),
-                        progress.filter(|p| velvet_db::has_resume_point(p)),
+                        played,
                     )
                 } else {
                     let &n = regular.next()?;
@@ -2707,33 +2751,41 @@ async fn fetch_work_detail_inner(
                         EntityKind::Special => (UnitKind::Special, None),
                         _ => (UnitKind::Episode, None),
                     };
-                    (
-                        n,
-                        kind,
-                        None,
-                        title,
-                        states.get(&n).is_some_and(|u| u.watched),
-                        None,
-                    )
-                };
-                if watched {
-                    next = None;
-                } else if next.is_none() || resume.is_some() {
-                    next = Some(WorkNextUp {
-                        work_id: entry.work_id,
-                        unit,
-                        unit_kind: kind,
-                        season,
-                        title: title.cloned().unwrap_or_else(|| format!("Episode {unit}")),
-                        work_title: entry.title.clone(),
-                        resume_secs: resume.map_or(0., |p| p.position_secs),
-                        is_resume: resume.is_some(),
-                        crosses_format: entry.entity_kind != work.entity_kind,
+                    let played = states.get(&n).map(|u| {
+                        let resume = u.in_progress().then_some(u.position_secs);
+                        (u.last_played, u.watched, resume)
                     });
+                    (n, kind, None, title, played)
+                };
+                if let Some((at, true, _)) = played {
+                    finished = finished.max(Some(at));
+                    next = None;
+                    continue;
                 }
+                let resume = played.and_then(|(at, _, resume)| Some((at, resume?)));
+                let up = WorkNextUp {
+                    work_id: entry.work_id,
+                    unit,
+                    unit_kind: kind,
+                    season,
+                    title: title.cloned().unwrap_or_else(|| format!("Episode {unit}")),
+                    work_title: entry.title.clone(),
+                    resume_secs: resume.map_or(0., |(_, secs)| secs),
+                    is_resume: resume.is_some(),
+                    crosses_format: entry.entity_kind != work.entity_kind,
+                };
+                if let Some((at, _)) = resume
+                    && paused.as_ref().is_none_or(|(newest, _)| at >= *newest)
+                {
+                    paused = Some((at, up.clone()));
+                }
+                next.get_or_insert(up);
             }
         }
-        next
+        paused
+            .filter(|(at, _)| finished.is_none_or(|f| f <= *at))
+            .map(|(_, up)| up)
+            .or(next)
     });
     let active_work_id = next_up
         .as_ref()
@@ -2896,13 +2948,13 @@ async fn fetch_work_detail_inner(
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("failed to materialize work item"))?;
-    item.owned = Some(owned);
-    item.ended = franchise_ended(&work, &spine_raw);
     state.db.stamp_saved_item(&mut item);
     state
         .db
         .attach_latest_progress(std::slice::from_mut(&mut item))
         .await?;
+    item.owned = Some(owned);
+    item.ended = ended;
     crate::series::stamp_title_watched(state, std::slice::from_mut(&mut item));
 
     Ok(WorkDetailResponse {
@@ -2979,8 +3031,12 @@ pub(crate) async fn work_units_scoped(
     let mut local = LocalWorkUnits::load(state, &work, sched.as_ref(), &receipts).await?;
     let mut restrict = scope.restrict(local.has_owned());
     if scope == EpisodeScope::PreferOwned && !restrict {
-        for entry in state.db.franchise_spine(work_id).await?.entries {
+        let spine = state.db.franchise_spine(work_id).await?;
+        let works: Vec<_> = spine.entries.iter().map(|e| &e.work).collect();
+        let permitted = permitted_works(state, &works).await?;
+        for entry in spine.entries {
             if entry.work.work_id != work_id
+                && permitted.contains(&entry.work.work_id)
                 && entry.work.entity_kind != EntityKind::Franchise
                 && LocalWorkUnits::load(state, &entry.work, None, &[])
                     .await?

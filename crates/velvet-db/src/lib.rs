@@ -51,6 +51,19 @@ pub use works::{
 
 const CONTINUE_RAIL_LIMIT: usize = 24;
 
+/// One indexed episode of a show, on a local disk or a media server.
+#[derive(Clone, Debug)]
+pub struct ShowCopy {
+    pub local: bool,
+    /// The local library or the media server.
+    pub source: String,
+    pub library_keys: Vec<String>,
+    pub tmdb_id: Option<u64>,
+    pub imdb_id: Option<String>,
+    pub season: u16,
+    pub episode: u16,
+}
+
 /// A show whose next episode is wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShowRef<'a> {
@@ -3676,6 +3689,88 @@ impl VelvetDb {
         item
     }
 
+    /// The shows this viewer has played: TMDb ids, and the IMDb ids they or
+    /// unmatched shows go by.
+    fn played_shows(&self) -> (Vec<u64>, Vec<String>) {
+        let keys: HashSet<String> = read(&self.cache.progress)
+            .values()
+            .flatten()
+            .filter(|row| row.kind != MediaKind::Movie)
+            .map(|row| self.cache.title_key(&row.media_id))
+            .collect();
+        let (mut tmdb, mut imdb) = (Vec::new(), Vec::new());
+        for key in keys {
+            if let Some(id) = key
+                .strip_prefix("show:")
+                .filter(|id| imdb::valid_imdb_id(id))
+            {
+                imdb.push(id.to_owned());
+            } else if let Some(id) = parse_tmdb_media_id(&key) {
+                tmdb.push(id);
+                imdb.extend(self.imdb_ids_for_show(id));
+            }
+        }
+        (tmdb, imdb)
+    }
+
+    /// Every live indexed episode copy of the shows this viewer has played.
+    /// One light query per inventory, since Home needs them all at once.
+    pub async fn played_show_copies(&self) -> Result<Vec<ShowCopy>> {
+        self.load_imdb_index().await?;
+        let (tmdb, imdb) = self.played_shows();
+        if tmdb.is_empty() && imdb.is_empty() {
+            return Ok(Vec::new());
+        }
+        let params = [serde_json::to_string(&tmdb)?, serde_json::to_string(&imdb)?];
+        let conn = self.lock_conn().await?;
+        let mut out = Vec::new();
+        for (local, sql) in [
+            (
+                true,
+                "SELECT DISTINCT f.library_id, '[]', f.tmdb_id, f.imdb_id, u.season, u.episode
+                 FROM local_files f
+                 JOIN local_libraries l USING(library_id)
+                 JOIN local_file_units u ON u.file_id = f.file_id
+                 WHERE l.status = 'online' AND f.missing_since IS NULL AND f.media_kind != 'movie'
+                   AND (f.tmdb_id IN (SELECT value FROM json_each(?1))
+                        OR f.imdb_id IN (SELECT value FROM json_each(?2)))",
+            ),
+            (
+                false,
+                "SELECT DISTINCT i.adapter_id, i.library_keys_json, i.tmdb_id, i.imdb_id, u.season, u.episode
+                 FROM adapter_items i
+                 JOIN adapter_item_units u ON u.item_uid = i.item_uid
+                 WHERE i.missing_since IS NULL AND i.media_kind != 'movie'
+                   AND (i.tmdb_id IN (SELECT value FROM json_each(?1))
+                        OR i.imdb_id IN (SELECT value FROM json_each(?2)))",
+            ),
+        ] {
+            let mut rows = conn
+                .query(sql, (params[0].as_str(), params[1].as_str()))
+                .await?;
+            while let Some(r) = rows.next().await? {
+                let (Ok(season), Ok(episode @ 1..)) = (
+                    u16::try_from(r.get::<i64>(4)?),
+                    u16::try_from(r.get::<i64>(5)?),
+                ) else {
+                    continue;
+                };
+                out.push(ShowCopy {
+                    local,
+                    source: r.get(0)?,
+                    library_keys: serde_json::from_str(&r.get::<String>(1)?)?,
+                    tmdb_id: r
+                        .get::<Option<i64>>(2)?
+                        .and_then(|id| u64::try_from(id).ok()),
+                    imdb_id: r.get(3)?,
+                    season,
+                    episode,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     fn raw_continue_groups(&self) -> Vec<RawContinueGroup> {
         let groups = {
             let map = read(&self.cache.progress);
@@ -5524,6 +5619,7 @@ async fn commit_or_rollback(conn: &Connection, context: &'static str) -> Result<
 // Only the history projection can supply these fields, including after undo.
 fn clear_catalog_progress(item: &mut MediaItem) {
     item.saved = false;
+    item.owned = None;
     item.print_ready = None;
     item.progress = None;
     item.watched = false;

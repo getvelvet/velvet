@@ -58,9 +58,10 @@ struct TmdbShowSummary {
 
 impl TmdbShowSummary {
     fn ended(&self) -> Option<bool> {
-        self.status.as_deref().map(|s| {
+        let status = self.status.as_deref()?.trim();
+        (!status.is_empty()).then(|| {
             matches!(
-                s.trim().to_ascii_lowercase().as_str(),
+                status.to_ascii_lowercase().as_str(),
                 "ended" | "canceled" | "cancelled" | "finished" | "completed"
             )
         })
@@ -1539,8 +1540,9 @@ impl EpisodeRows {
             .await
             .map_err(|_| anyhow!("content profile unavailable"))?;
         let tmdb = tmdb.map(i64::try_from).transpose()?;
-        let agrees = |row_tmdb: Option<i64>, row_work: Option<i64>| {
+        let agrees = |row_tmdb: Option<i64>, row_imdb: Option<&str>, row_work: Option<i64>| {
             (tmdb.is_none() || row_tmdb.is_none() || row_tmdb == tmdb)
+                && (imdb.is_none() || row_imdb.is_none() || row_imdb == imdb)
                 && (work.is_none() || row_work.is_none() || row_work == work)
         };
         let mut result = Self::default();
@@ -1554,7 +1556,7 @@ impl EpisodeRows {
         .flatten()
         {
             for (file, unit) in permitted_local_units(state, &profile, key, season).await? {
-                if agrees(file.tmdb_id, file.work_id)
+                if agrees(file.tmdb_id, file.imdb_id.as_deref(), file.work_id)
                     && seen.insert((file.file_id.clone(), unit.season, unit.episode))
                 {
                     result.local.push((file, unit));
@@ -1577,7 +1579,7 @@ impl EpisodeRows {
         {
             for (item, unit) in state.db.adapter_series_units(key, &enabled, season).await? {
                 if item.media_kind == "movie"
-                    || !agrees(item.tmdb_id, item.work_id)
+                    || !agrees(item.tmdb_id, item.imdb_id.as_deref(), item.work_id)
                     || !crate::parental::adapter_library_allowed(
                         &profile,
                         &item.adapter_id,
@@ -1604,29 +1606,10 @@ impl EpisodeRows {
         self
     }
 
-    async fn for_show(state: &BrainState, asked: &ShowId, show: &ShowId) -> Result<Self> {
-        let imdb = match asked {
-            ShowId::Imdb(id) => Some(id.clone()),
-            _ => None,
-        };
+    /// `imdb` is what [`known_imdb`] found for a TMDb show.
+    async fn for_show(state: &BrainState, show: &ShowId, imdb: Option<&str>) -> Result<Self> {
         match show {
-            ShowId::Tmdb(id) => {
-                let mut imdb = imdb;
-                if imdb.is_none()
-                    && (state.has_local_libraries() || state.adapters.has_enabled_adapters())
-                {
-                    for prefix in ["series", "anime"] {
-                        if let Some(card) =
-                            state.db.get_catalog_item(&format!("{prefix}:{id}")).await?
-                            && card.ids.imdb.is_some()
-                        {
-                            imdb = card.ids.imdb;
-                            break;
-                        }
-                    }
-                }
-                Self::load(state, Some(*id), imdb.as_deref(), None, None).await
-            }
+            ShowId::Tmdb(id) => Self::load(state, Some(*id), imdb, None, None).await,
             ShowId::Imdb(id) => {
                 let tmdb = state
                     .db
@@ -1708,6 +1691,29 @@ impl EpisodeRows {
             |unit| u16::try_from(unit.episode).is_ok_and(|n| numbers.contains(&n)),
         );
     }
+}
+
+/// The IMDb id of a TMDb show, without asking TMDb.
+async fn known_imdb(state: &BrainState, asked: &ShowId, show: &ShowId) -> Result<Option<String>> {
+    if let ShowId::Imdb(id) = asked {
+        return Ok(Some(id.clone()));
+    }
+    if let ShowId::Tmdb(id) = show
+        && has_inventory(state)
+    {
+        for prefix in ["series", "anime"] {
+            if let Some(card) = state.db.get_catalog_item(&format!("{prefix}:{id}")).await?
+                && card.ids.imdb.is_some()
+            {
+                return Ok(card.ids.imdb);
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn has_inventory(state: &BrainState) -> bool {
+    state.has_local_libraries() || state.adapters.has_enabled_adapters()
 }
 
 pub(crate) fn adapter_episode(
@@ -1868,18 +1874,31 @@ fn local_seasons(rows: &[(LocalFile, LocalUnit)]) -> BTreeSet<u16> {
         .collect()
 }
 
+fn newest_progress<'a>(rows: impl Iterator<Item = &'a WatchProgress>) -> Option<WatchProgress> {
+    rows.max_by_key(|p| (p.last_played, p.season, p.episode))
+        .cloned()
+}
+
 /// The detail of a show whose episodes come from a complete list, not from
 /// TMDb season by season.
 async fn listed_series_detail(
     state: &Arc<BrainState>,
     series: AdapterSeries,
     specials: &Specials,
+    restrict: bool,
 ) -> Result<SeriesDetailResponse> {
     let AdapterSeries {
         mut item,
         seasons: mut available,
         progress,
     } = series;
+    let latest_owned = restrict.then(|| {
+        newest_progress(progress.iter().filter(|p| {
+            p.season
+                .and_then(|s| available.get(&s))
+                .is_some_and(|eps| eps.iter().any(|ep| Some(ep.episode) == p.episode))
+        }))
+    });
     let mut seasons = Vec::with_capacity(available.len());
     for (&season, episodes) in &available {
         let (watched_count, in_progress_episode) =
@@ -1930,6 +1949,9 @@ async fn listed_series_detail(
         .db
         .attach_latest_progress(std::slice::from_mut(&mut item))
         .await?;
+    if let Some(latest) = latest_owned {
+        item.progress = latest;
+    }
     stamp_title_watched(state, std::slice::from_mut(&mut item));
     Ok(SeriesDetailResponse {
         item,
@@ -2053,7 +2075,39 @@ pub(crate) async fn show_detail_scoped(
     inline: bool,
     scope: EpisodeScope,
 ) -> Result<SeriesDetailResponse> {
-    let mut rows = EpisodeRows::for_show(state, asked, show).await?;
+    let imdb = known_imdb(state, asked, show).await?;
+    let detail = show_detail(state, asked, show, inline, scope, imdb.as_deref()).await?;
+    // The first open of a show is what teaches its IMDb id. Files and server
+    // items that carry no other id could not be found before. The second pass
+    // reads what the first one cached.
+    if imdb.is_none()
+        && matches!(show, ShowId::Tmdb(_))
+        && let Some(imdb) = known_imdb(state, asked, show).await?
+    {
+        let imdb = imdb.as_str();
+        let rows = EpisodeRows::load(state, None, Some(imdb), None, None).await?;
+        if rows.local.iter().any(|(f, _)| f.tmdb_id.is_none())
+            || rows
+                .adapters
+                .iter()
+                .chain(&rows.offline)
+                .any(|(i, _)| i.tmdb_id.is_none())
+        {
+            return show_detail(state, asked, show, inline, scope, Some(imdb)).await;
+        }
+    }
+    Ok(detail)
+}
+
+async fn show_detail(
+    state: &Arc<BrainState>,
+    asked: &ShowId,
+    show: &ShowId,
+    inline: bool,
+    scope: EpisodeScope,
+    imdb: Option<&str>,
+) -> Result<SeriesDetailResponse> {
+    let mut rows = EpisodeRows::for_show(state, show, imdb).await?;
     let owned = !rows.coordinates().is_empty();
     let restrict = scope.restrict(owned);
     if !restrict {
@@ -2066,7 +2120,7 @@ pub(crate) async fn show_detail_scoped(
                 Ok(detail) => detail,
                 Err(err) => {
                     let series = indexed_series(state, show, &rows).await?.ok_or(err)?;
-                    listed_series_detail(state, series, specials).await?
+                    listed_series_detail(state, series, specials, restrict).await?
                 }
             }
         }
@@ -2108,13 +2162,13 @@ pub(crate) async fn show_detail_scoped(
             } else {
                 indexed.ok_or(NoEpisodeList)?
             };
-            listed_series_detail(state, series, specials).await?
+            listed_series_detail(state, series, specials, restrict).await?
         }
         _ => {
             let series = indexed_series(state, show, &rows)
                 .await?
                 .ok_or(NoEpisodeList)?;
-            listed_series_detail(state, series, specials).await?
+            listed_series_detail(state, series, specials, restrict).await?
         }
     };
     // Stamp after all catalog writes so one viewer never seeds another's card.
@@ -2162,7 +2216,17 @@ pub(crate) async fn show_season_scoped(
     {
         return fetch_season_episodes(state, *id, season).await;
     }
-    let rows = EpisodeRows::for_show(state, asked, show).await?;
+    let mut imdb = known_imdb(state, asked, show).await?;
+    if imdb.is_none()
+        && scope != EpisodeScope::Catalog
+        && has_inventory(state)
+        && state.has_secret("tmdb")
+        && let ShowId::Tmdb(id) = show
+        && load_or_fetch_show_item(state, *id).await.is_ok()
+    {
+        imdb = known_imdb(state, asked, show).await?;
+    }
+    let rows = EpisodeRows::for_show(state, show, imdb.as_deref()).await?;
     let specials = Specials::from_rows(state, show, inline, &rows.local);
     let coords = rows.coordinates();
     let mut response = if matches!(show, ShowId::Local(_)) {
@@ -2174,7 +2238,11 @@ pub(crate) async fn show_season_scoped(
             tmdb_id: 0,
             season,
             name: season_name(season),
-            episodes: series.seasons.remove(&season).ok_or(NoEpisodeList)?,
+            episodes: match series.seasons.remove(&season) {
+                Some(episodes) => episodes,
+                None if scope.restrict(!coords.is_empty()) => Vec::new(),
+                None => return Err(NoEpisodeList.into()),
+            },
         }
     } else if scope.restrict(!coords.is_empty()) {
         let mut response = SeasonEpisodesResponse {
@@ -2659,6 +2727,10 @@ async fn tmdb_series_detail(
         .db
         .attach_latest_progress(std::slice::from_mut(&mut item))
         .await?;
+    if restrict {
+        // `all_progress` holds owned episodes only.
+        item.progress = newest_progress(all_progress.iter());
+    }
     stamp_title_watched(state, std::slice::from_mut(&mut item));
     Ok(SeriesDetailResponse {
         item,
@@ -3591,12 +3663,91 @@ pub(crate) struct Continuation {
     caught_up: bool,
 }
 
+/// The episodes a library-only viewer can play, of every show they have
+/// played. Identities follow [`EpisodeRows::for_show`].
+#[derive(Default)]
+pub(crate) struct OwnedEpisodes {
+    tmdb: HashMap<u64, BTreeSet<(u16, u16)>>,
+    imdb: HashMap<String, BTreeSet<(u16, u16)>>,
+}
+
+impl OwnedEpisodes {
+    /// `None` for a viewer who sees the full catalog.
+    pub(crate) async fn for_viewer(state: &BrainState) -> Result<Option<Self>> {
+        // Nothing to limit, whoever is watching.
+        if !has_inventory(state) {
+            return Ok(None);
+        }
+        let profile = state
+            .content_profile()
+            .await
+            .map_err(|_| anyhow!("content profile unavailable"))?;
+        if EpisodeScope::for_viewer(state, &profile, false) != EpisodeScope::Owned {
+            return Ok(None);
+        }
+        let online = state.adapters.available_inventory(&state.db).await?;
+        let mut owned = Self::default();
+        for copy in state.db.played_show_copies().await? {
+            let permitted = if copy.local {
+                state.local_config(&copy.source).is_some()
+                    && crate::parental::local_library_allowed(&profile, &copy.source)
+            } else {
+                online.contains_key(&copy.source)
+                    && crate::parental::adapter_library_allowed(
+                        &profile,
+                        &copy.source,
+                        &copy.library_keys,
+                    )
+            };
+            if !permitted {
+                continue;
+            }
+            let key = (copy.season, copy.episode);
+            let mut shows = copy.tmdb_id.into_iter().collect::<Vec<_>>();
+            if let Some(imdb) = copy.imdb_id {
+                if let Some(tmdb) = copy.tmdb_id {
+                    let known = state.db.imdb_ids_for_show(tmdb);
+                    if !known.is_empty() && !known.contains(&imdb) {
+                        continue;
+                    }
+                } else {
+                    let ids = [(velvet_db::imdb::ImdbKind::Show, imdb.as_str())];
+                    shows.extend(
+                        state
+                            .db
+                            .tmdb_ids_for_imdb(&ids)
+                            .await?
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
+                owned.imdb.entry(imdb).or_default().insert(key);
+            }
+            for show in shows {
+                owned.tmdb.entry(show).or_default().insert(key);
+            }
+        }
+        Ok(Some(owned))
+    }
+
+    /// A local-only show has no other episodes than its files'.
+    fn of(&self, show: velvet_db::ShowRef<'_>) -> Option<BTreeSet<(u16, u16)>> {
+        match show {
+            velvet_db::ShowRef::Tmdb(id) => Some(self.tmdb.get(&id).cloned().unwrap_or_default()),
+            velvet_db::ShowRef::Imdb(id) => Some(self.imdb.get(id).cloned().unwrap_or_default()),
+            velvet_db::ShowRef::Local(_) => None,
+        }
+    }
+}
+
 pub(crate) fn continuation(
     state: &BrainState,
     show: velvet_db::ShowRef<'_>,
     rows: &[WatchProgress],
     today: NaiveDate,
+    owned: Option<&OwnedEpisodes>,
 ) -> Continuation {
+    let owned = owned.and_then(|owned| owned.of(show));
     let mut positions = BTreeMap::new();
     let mut files = BTreeMap::new();
     let mut add = |ep: &velvet_db::local::LocalShowEpisode| {
@@ -3650,6 +3801,9 @@ pub(crate) fn continuation(
     if let Some(ledger) = &ledger {
         seasons.extend(&ledger.seasons);
     }
+    if let Some(owned) = &owned {
+        seasons.extend(owned.iter().map(|&(s, _)| s).filter(|&s| s > 0));
+    }
     positions.retain(|_, pos| seasons.contains(&pos.season));
     let order = |(s, e)| velvet_db::local::display_order(s, e, &positions);
     let watched: HashSet<_> = rows
@@ -3668,6 +3822,41 @@ pub(crate) fn continuation(
     let Some(mut anchor) = newest(false) else {
         return Continuation::default();
     };
+    if let Some(owned) = owned {
+        // The list is complete, so it needs no season window. A copy in hand
+        // can be played whatever its air date says, as on the show's page.
+        let next = owned
+            .into_iter()
+            .filter(|key| !watched.contains(key) && order(*key) > order(anchor))
+            .min_by_key(|key| order(*key))
+            .map(|(season, episode)| {
+                let provider = ledger
+                    .iter()
+                    .flat_map(|l| &l.loaded)
+                    .filter(|(s, _)| *s == season)
+                    .flat_map(|(_, list)| list)
+                    .find(|(n, _)| *n == episode)
+                    .and_then(|(_, raw)| parse_air_date(raw.as_deref()));
+                let date = provider.or_else(|| {
+                    let (raw, _) = files.get(&(season, episode))?;
+                    parse_air_date(raw.as_deref())
+                });
+                UpNextPick {
+                    season,
+                    episode,
+                    display_season: (season == 0).then(|| positions[&episode].season),
+                    air_date: date.map(|d| d.to_string()),
+                    air_timestamp: provider
+                        .filter(|d| *d <= today)
+                        .and_then(|d| d.and_hms_opt(0, 0, 0))
+                        .map(|d| d.and_utc()),
+                }
+            });
+        return Continuation {
+            next,
+            caught_up: false,
+        };
+    }
     loop {
         let host = order(anchor).0;
         let mut episodes = BTreeMap::new();
@@ -3821,7 +4010,7 @@ fn title_watched(state: &BrainState, item: &MediaItem, today: NaiveDate) -> bool
         state.db.normalize_watched(row, None);
         state.db.normalize_watched(row, Some(item.kind));
     }
-    continuation(state, show, &rows, today).caught_up
+    continuation(state, show, &rows, today, None).caught_up
 }
 
 pub(crate) fn ledger_covers(ledger: &AirLedger, anchor_season: u16) -> bool {
@@ -4157,7 +4346,9 @@ mod tests {
             assert_eq!(ended(Some(status)), Some(true));
         }
         assert_eq!(ended(Some("Returning Series")), Some(false));
-        assert_eq!(ended(None), None);
+        for status in [None, Some(""), Some("  ")] {
+            assert_eq!(ended(status), None);
+        }
     }
 
     #[test]
@@ -4370,7 +4561,7 @@ mod tests {
             let cards = viewer::scope(
                 id.into(),
                 state.db.continue_watching_items_with(|show| {
-                    state.resolve_up_next(show, Utc::now().date_naive())
+                    state.resolve_up_next(show, Utc::now().date_naive(), None)
                 }),
             )
             .await

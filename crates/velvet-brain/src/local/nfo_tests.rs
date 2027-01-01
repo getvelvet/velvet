@@ -312,10 +312,8 @@ async fn an_archive_without_provider_ids_is_one_show_on_every_surface() {
     let season = tv.get(&format!("series/{id}/season/1932")).await;
     assert_eq!(season["episodes"][1]["title"], "Bosko at the Beach");
     assert_eq!(season["media_id"], media);
-    let (status, _) = tv
-        .call(Method::GET, &format!("series/{id}/season/7"), None)
-        .await;
-    assert_eq!(status, 404);
+    let unowned = tv.get(&format!("series/{id}/season/7")).await;
+    assert_eq!(unowned["episodes"], json!([]));
     let special = file_at(&brain, "Looney Tunes/Specials/Making Of.mp4").await;
     let unit = &brain.db.local_units(&special.file_id).await.unwrap()[0];
     assert_eq!(
@@ -365,7 +363,7 @@ async fn an_archive_without_provider_ids_is_one_show_on_every_surface() {
         let today = chrono::Utc::now().date_naive();
         brain
             .db
-            .continue_watching_items_with(|show| brain.resolve_up_next(show, today))
+            .continue_watching_items_with(|show| brain.resolve_up_next(show, today, None))
             .await
             .unwrap()
     };
@@ -613,6 +611,91 @@ impl Tmdb {
             .unwrap();
         brain
     }
+}
+
+/// The first open of a show learns its IMDb id, the only one these files have.
+#[tokio::test]
+async fn a_cold_show_finds_files_that_only_carry_its_imdb_id() {
+    use axum::extract::Path;
+    use axum::routing::get;
+    let lib = Library::new(LocalLibraryKind::Series);
+    lib.write(
+        "Story/tvshow.nfo",
+        "<tvshow><title>Story</title><imdbid>tt0000091</imdbid></tvshow>",
+    );
+    lib.episode(
+        "Story/Story S02E03.mp4",
+        "<season>2</season><episode>3</episode>",
+    );
+    drop(lib.open().await);
+
+    let card = |imdb: Value| -> MediaItem {
+        let mut card = provider_card("series:91", "Story");
+        card.ids =
+            serde_json::from_value(json!({"tmdb": 91, "imdb": imdb, "trakt": null})).unwrap();
+        card
+    };
+    let brain = Arc::new(std::sync::OnceLock::<Arc<BrainState>>::new());
+    let hydrated = brain.clone();
+    let learned = card(json!("tt0000091"));
+    let app = axum::Router::new()
+        .route(
+            "/tv/91",
+            get(move || {
+                let (brain, card) = (hydrated.get().unwrap().clone(), learned.clone());
+                async move {
+                    // Hydration stores the id while the page is being built.
+                    brain.db.upsert_catalog_item(&card).await.unwrap();
+                    axum::Json(json!({"id": 91, "status": "Ended", "seasons": [
+                        {"season_number": 1, "episode_count": 3}, {"season_number": 2, "episode_count": 3}
+                    ]}))
+                }
+            }),
+        )
+        .route(
+            "/tv/91/season/{season}",
+            get(|Path(season): Path<u16>| async move {
+                let episodes: Vec<_> = (1..=3)
+                    .map(|e| json!({"season_number": season, "episode_number": e, "name": "Part"}))
+                    .collect();
+                axum::Json(json!({ "episodes": episodes }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let state = lib.restart(vec![lib.cfg.clone()], Some(&base)).await;
+    state
+        .update_secret_slot("tmdb", Some("test-tmdb-v3-key".into()), false)
+        .unwrap();
+    state
+        .db
+        .upsert_catalog_item(&card(Value::Null))
+        .await
+        .unwrap();
+    assert!(brain.set(state.clone()).is_ok());
+
+    let detail = Client::new(&state).await.get("series/91").await;
+    assert_eq!(detail["item"]["owned"], true, "{detail}");
+    assert_eq!(detail["active_season"], 2);
+    assert_eq!(detail["seasons"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["episodes"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["episodes"][0]["episode"], 3);
+    assert_eq!(detail["next_up"]["episode"], 3);
+}
+
+#[tokio::test]
+async fn a_local_only_show_answers_an_unowned_season_with_an_empty_list() {
+    let lib = looney_tunes();
+    let brain = lib.open().await;
+    let tv = Client::new(&brain).await;
+    let path = format!("series/{}/season/1931", show_id(&brain).await);
+    assert_eq!(tv.get(&path).await["episodes"], json!([]));
+    // The full catalog has no such season either, and says so.
+    Library::stream(&brain);
+    assert_eq!(tv.call(Method::GET, &path, None).await.0, 404);
 }
 
 #[tokio::test]
@@ -1307,7 +1390,9 @@ async fn inline_specials_bridge_tmdb_seasons_with_and_without_a_provider() {
     let shelf = async || {
         brain
             .db
-            .continue_watching_items_with(|show| brain.resolve_up_next(show, now.date_naive()))
+            .continue_watching_items_with(|show| {
+                brain.resolve_up_next(show, now.date_naive(), None)
+            })
             .await
             .unwrap()
             .remove(0)
@@ -2638,7 +2723,9 @@ async fn inline_specials_merge_local_seasons_and_resume_past_an_early_special() 
     let next = async || {
         brain
             .db
-            .continue_watching_items_with(|show| brain.resolve_up_next(show, now.date_naive()))
+            .continue_watching_items_with(|show| {
+                brain.resolve_up_next(show, now.date_naive(), None)
+            })
             .await
             .unwrap()
             .into_iter()
@@ -2704,10 +2791,15 @@ async fn inline_specials_merge_local_seasons_and_resume_past_an_early_special() 
     assert!(ensure_air_ledger_from_cache(&brain, 9, 2).await);
     assert_eq!(next().await, Some((3, 1, None)));
     let rows = [progress(2, 1, 30)];
-    let pick =
-        crate::series::continuation(&brain, velvet_db::ShowRef::Tmdb(9), &rows, now.date_naive())
-            .next
-            .unwrap();
+    let pick = crate::series::continuation(
+        &brain,
+        velvet_db::ShowRef::Tmdb(9),
+        &rows,
+        now.date_naive(),
+        None,
+    )
+    .next
+    .unwrap();
     assert_eq!(
         pick.air_timestamp.unwrap().to_rfc3339(),
         "2000-01-01T00:00:00+00:00"
@@ -2757,7 +2849,7 @@ async fn inline_specials_imdb_inventory_supports_canonical_edits_and_continuatio
         let shelf = brain
             .db
             .continue_watching_items_with(|show| {
-                brain.resolve_up_next(show, chrono::Utc::now().date_naive())
+                brain.resolve_up_next(show, chrono::Utc::now().date_naive(), None)
             })
             .await
             .unwrap();
@@ -2849,6 +2941,7 @@ async fn inline_specials_undated_provider_episode_uses_future_local_air_date() {
             velvet_db::ShowRef::Tmdb(9),
             &rows,
             day.parse().unwrap(),
+            None,
         )
         .next
     };

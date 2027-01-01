@@ -266,7 +266,7 @@ impl VelvetDb {
         Ok(())
     }
 
-    async fn load_imdb_index(&self) -> Result<()> {
+    pub(crate) async fn load_imdb_index(&self) -> Result<()> {
         self.cache
             .imdb
             .scanned
@@ -283,6 +283,16 @@ impl VelvetDb {
             .iter()
             .map(|(kind, imdb)| known.tmdb.get(&(*kind, (*imdb).to_owned())).copied())
             .collect())
+    }
+
+    /// The IMDb ids a TMDb show is known to go by, from memory. Empty until
+    /// the index was loaded.
+    pub fn imdb_ids_for_show(&self, tmdb: u64) -> Vec<String> {
+        read(&self.cache.imdb.known)
+            .imdb
+            .get(&(ImdbKind::Show, tmdb))
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Store what a TMDb lookup of `imdb` found.
