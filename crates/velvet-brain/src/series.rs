@@ -2058,16 +2058,6 @@ async fn imdb_seasons(
     Ok((!seasons.is_empty()).then_some((seasons, progress)))
 }
 
-#[cfg(test)]
-pub(crate) async fn fetch_show_detail(
-    state: &Arc<BrainState>,
-    asked: &ShowId,
-    show: &ShowId,
-    inline: bool,
-) -> Result<SeriesDetailResponse> {
-    show_detail_scoped(state, asked, show, inline, EpisodeScope::Catalog).await
-}
-
 pub(crate) async fn show_detail_scoped(
     state: &Arc<BrainState>,
     asked: &ShowId,

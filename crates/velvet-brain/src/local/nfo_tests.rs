@@ -1359,7 +1359,8 @@ async fn tmdb_wins_unless_the_nfo_is_locked_or_preferred() {
 
 #[tokio::test]
 async fn inline_specials_bridge_tmdb_seasons_with_and_without_a_provider() {
-    use crate::series::{ShowId, fetch_show_detail, fetch_show_season};
+    use crate::library::EpisodeScope;
+    use crate::series::{ShowId, fetch_show_season, show_detail_scoped};
     let lib = Library::new(LocalLibraryKind::Series);
     lib.write(
         "Bridge/tvshow.nfo",
@@ -1414,7 +1415,9 @@ async fn inline_specials_bridge_tmdb_seasons_with_and_without_a_provider() {
     };
     record(1, 13, true, 30).await;
     let check_bridge = async || {
-        let detail = fetch_show_detail(&brain, &id, &id, true).await.unwrap();
+        let detail = show_detail_scoped(&brain, &id, &id, true, EpisodeScope::Catalog)
+            .await
+            .unwrap();
         let next = detail.next_up.unwrap();
         assert_eq!(
             (next.season, next.episode, next.display_season),
@@ -1471,7 +1474,9 @@ async fn inline_specials_bridge_tmdb_seasons_with_and_without_a_provider() {
     check_bridge().await;
     assert!(brain.air_ledger_covers(9, 1));
     record(0, 1, false, 20).await;
-    let detail = fetch_show_detail(&brain, &id, &id, true).await.unwrap();
+    let detail = show_detail_scoped(&brain, &id, &id, true, EpisodeScope::Catalog)
+        .await
+        .unwrap();
     assert_eq!(detail.active_season, 2);
     let next = detail.next_up.unwrap();
     assert!(next.is_resume);
@@ -1481,7 +1486,9 @@ async fn inline_specials_bridge_tmdb_seasons_with_and_without_a_provider() {
     );
     record(0, 1, true, 10).await;
     assert_eq!(brain.db.air_ledger_anchors().await.unwrap(), [(9, 2)]);
-    let detail = fetch_show_detail(&brain, &id, &id, true).await.unwrap();
+    let detail = show_detail_scoped(&brain, &id, &id, true, EpisodeScope::Catalog)
+        .await
+        .unwrap();
     assert_eq!(detail.active_season, 2);
     assert!(!detail.item.watched);
     let next = detail.next_up.unwrap();
