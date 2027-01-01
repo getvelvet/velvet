@@ -3406,6 +3406,41 @@ button {
   color: var(--lamp);
 }
 
+/* Quick Library filters: watch state as quiet chips, then only the lists this library has a use for. */
+.library-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.library-watch { display: flex; gap: 6px; }
+/* One row of its own on a phone, beside the chips where there is room. */
+.library-picks { display: flex; flex: 1 1 330px; gap: 8px; min-width: 0; }
+.library-select {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 220px;
+  min-height: 44px;
+  padding: 0 26px 0 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background-color: var(--surface);
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: right 15px center, right 10px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  color: var(--muted);
+  /* iOS zooms the page into a smaller one. */
+  font: 500 16px/1.3 var(--font-body);
+  text-overflow: ellipsis;
+  appearance: none;
+  -webkit-appearance: none;
+}
+.library-select[data-active="true"] { border-color: var(--lamp-rim); background-color: var(--control); color: var(--lamp); }
+.library-select:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+/* Its own padding would push it under the chips on a narrow phone. */
+.library-clear { min-height: 44px; margin: -5px 0; padding-inline: 8px; }
+
 /* ---------- Search rows & The Throw ---------- */
 .result-open {
   flex: 1;

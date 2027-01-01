@@ -5,20 +5,26 @@
 //! - `library:{all,movies,tv,anime}:recent`
 //! - `library:{all,movies,tv,anime}:az`
 //!
+//! [`LibraryFilter`] narrows any of them, and [`facets`] says what a section can be
+//! narrowed by.
+//!
 //! Also computes `LibraryDiscoverySummary` for `GET /api/v1/discovery` so TVs and
 //! Phone Remotes show the conditional `Library` section (and land there automatically
 //! on library-only Brains with no external streaming sources).
 
-use std::collections::HashMap;
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use chrono::DateTime;
 use futures::StreamExt;
+use velvet_db::local::{push_label, same_label};
 use velvet_proto::profiles::Profile;
 use velvet_proto::{
-    AdaptivePalette, DiscoveryCategory, FeedPageResponse, LibraryDiscoverySummary, MediaItem,
-    MediaKind,
+    AdaptivePalette, AliasState, DiscoveryCategory, FeedPageResponse, LibraryDiscoverySummary,
+    LibraryFacetsResponse, LibrarySourceFacet, LibraryWatchFilter, MediaItem, MediaKind, UnitKind,
+    WatchProgress, WatchReceipt,
 };
 
 use crate::BrainState;
@@ -42,6 +48,24 @@ impl LibrarySection {
             Self::Movies => "movies",
             Self::Tv => "tv",
             Self::Anime => "anime",
+        }
+    }
+
+    /// The `section` of a facets request, as in `library:{all,movies,tv,anime}`.
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "all" => Some(Self::All),
+            "movies" => Some(Self::Movies),
+            "tv" => Some(Self::Tv),
+            "anime" => Some(Self::Anime),
+            _ => None,
+        }
+    }
+
+    fn scope(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            _ => self.as_str(),
         }
     }
 
@@ -95,13 +119,7 @@ pub(crate) fn parse_library_feed(
     if parts.next().is_some() {
         return None;
     }
-    let section = match scope {
-        "all" => LibrarySection::All,
-        "movies" => LibrarySection::Movies,
-        "tv" => LibrarySection::Tv,
-        "anime" => LibrarySection::Anime,
-        _ => return None,
-    };
+    let section = LibrarySection::parse(scope)?;
     let base_sort = match suffix {
         None => LibrarySort::Recent,
         Some("recent") => LibrarySort::Recent,
@@ -154,15 +172,19 @@ fn is_non_canonical_id(id: &str) -> bool {
     id.starts_with("local:") || id.starts_with("adapter:")
 }
 
-/// All compatible identity aliases for a browse card. Unmatched `local:<file_id>`
-/// and `adapter:<uid>` episodic files without a TMDb or work ID keep their own ID
-/// so individual episodes remain directly playable until a series identity exists.
-fn identity_aliases(card: &MediaItem) -> Vec<String> {
-    let episodic_direct_file = matches!(card.kind, MediaKind::Series | MediaKind::Anime)
+/// An unmatched `local:<file_id>` or `adapter:<uid>` episodic file: without a TMDb
+/// or work ID no series identity exists, so its card is the file itself.
+fn is_episodic_direct_file(card: &MediaItem) -> bool {
+    matches!(card.kind, MediaKind::Series | MediaKind::Anime)
         && is_non_canonical_id(&card.id)
         && card.ids.tmdb.is_none()
-        && card.work_id.is_none_or(|w| w <= 0);
-    if episodic_direct_file {
+        && card.work_id.is_none_or(|w| w <= 0)
+}
+
+/// All compatible identity aliases for a browse card. Episodic direct files keep
+/// their own ID, so each stays playable until a series identity exists.
+fn identity_aliases(card: &MediaItem) -> Vec<String> {
+    if is_episodic_direct_file(card) {
         return vec![card.id.clone()];
     }
     let domain = dedup_domain(card.kind);
@@ -222,20 +244,382 @@ fn card_richness(card: &MediaItem) -> u8 {
     score
 }
 
+/// How far the viewer is through a title, counted in units: a film is one, a
+/// show has one per episode in the library (specials included). What was
+/// watched elsewhere of a show doesn't count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WatchState {
+    units: usize,
+    watched: usize,
+    /// A unit has a resume point.
+    paused: bool,
+}
+
+impl WatchState {
+    fn completed(self) -> bool {
+        self.units > 0 && self.watched >= self.units
+    }
+
+    /// Something is left to watch. A paused film still counts.
+    fn unwatched(self) -> bool {
+        !self.completed()
+    }
+
+    /// Started and not finished, so always [`Self::unwatched`] too.
+    fn in_progress(self) -> bool {
+        !self.completed() && (self.paused || self.watched > 0)
+    }
+}
+
+/// One title of the viewer's library, with everything a filter can ask about.
+/// Copies of the same title are merged, so each list speaks for all of them.
 struct BrowseEntry {
     card: MediaItem,
     added_epoch: i64,
     /// `<sorttitle>` of a title nothing but its own files describes.
     sort_title: Option<String>,
+    /// `<tag>`s of its `.nfo` files. Only the user writes these.
+    tags: Vec<String>,
+    /// What the catalog, its server and its `.nfo` files call it together, or
+    /// the `.nfo` files alone where they have precedence.
+    genres: Vec<String>,
+    /// Genres of `.nfo` files that have precedence over the catalog.
+    nfo_genres: Vec<String>,
+    sources: Vec<Arc<LibrarySourceFacet>>,
+    /// Every media id a copy had before it was merged, with the `(season, episode)`
+    /// of that copy's files. Progress can be saved under any of these ids. The
+    /// episodes are only read for [`resolve_watch_states`].
+    copies: BTreeMap<String, BTreeSet<(u16, u16)>>,
+    /// Set by [`resolve_watch_states`].
+    watch: WatchState,
+}
+
+impl Borrow<MediaItem> for BrowseEntry {
+    fn borrow(&self) -> &MediaItem {
+        &self.card
+    }
 }
 
 impl BrowseEntry {
+    fn new(card: MediaItem, added_epoch: i64, source: Arc<LibrarySourceFacet>) -> Self {
+        let copies = BTreeMap::from([(card.id.clone(), BTreeSet::new())]);
+        Self {
+            card,
+            added_epoch,
+            sort_title: None,
+            tags: Vec::new(),
+            genres: Vec::new(),
+            nfo_genres: Vec::new(),
+            sources: vec![source],
+            copies,
+            watch: WatchState::default(),
+        }
+    }
+
+    /// What the one file it was made from holds.
+    fn with_episodes(mut self, episodes: Vec<(u16, u16)>) -> Self {
+        self.copies
+            .values_mut()
+            .for_each(|own| own.extend(&episodes));
+        self
+    }
+
+    /// `(season, episode)` of all its files, each once.
+    fn episodes(&self) -> BTreeSet<(u16, u16)> {
+        self.copies.values().flatten().copied().collect()
+    }
+
+    fn has_genre(&self, genre: &str) -> bool {
+        self.genres.iter().any(|g| same_label(g, genre))
+    }
+
+    fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| same_label(t, tag))
+    }
+
+    fn has_source(&self, id: &str) -> bool {
+        self.sources.iter().any(|s| s.id == id)
+    }
+
+    /// Settle the genres once the card is the catalog's own.
+    fn settle_genres(&mut self) {
+        if self.nfo_genres.is_empty() {
+            let own = std::mem::take(&mut self.genres);
+            push_labels(&mut self.genres, &self.card.genres);
+            push_labels(&mut self.genres, &own);
+        } else {
+            self.genres = std::mem::take(&mut self.nfo_genres);
+        }
+    }
+
     fn alphabetical(&self) -> String {
         self.sort_title
             .as_deref()
             .unwrap_or(&self.card.title)
             .to_lowercase()
     }
+}
+
+fn push_labels(into: &mut Vec<String>, labels: &[String]) {
+    // Every episode of a show brings the same list.
+    if into == labels {
+        return;
+    }
+    for label in labels {
+        push_label(into, label.trim());
+    }
+}
+
+/// What a Library view is narrowed to. Every part has to match. The Quick
+/// Filters of `library:*` feeds fill this in from a request. Smart Playlists
+/// (#181) are meant to combine the same [`BrowseEntry`] predicates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LibraryFilter {
+    pub watch: LibraryWatchFilter,
+    pub genre: Option<String>,
+    pub tag: Option<String>,
+    /// `local:<library id>` or `adapter:<adapter id>`.
+    pub source: Option<String>,
+}
+
+impl LibraryFilter {
+    /// Blank values ask for nothing. `None` for a watch state there is none of.
+    pub(crate) fn parse(
+        watch: Option<&str>,
+        genre: Option<&str>,
+        tag: Option<&str>,
+        source: Option<&str>,
+    ) -> Option<Self> {
+        fn given(raw: Option<&str>) -> Option<&str> {
+            raw.map(str::trim).filter(|raw| !raw.is_empty())
+        }
+        Some(Self {
+            watch: match given(watch) {
+                Some(raw) => LibraryWatchFilter::parse(raw)?,
+                None => LibraryWatchFilter::All,
+            },
+            genre: given(genre).map(str::to_owned),
+            tag: given(tag).map(str::to_owned),
+            source: given(source).map(str::to_owned),
+        })
+    }
+
+    /// Whether entries need [`resolve_watch_states`] before [`Self::matches`].
+    fn needs_watch_state(&self) -> bool {
+        self.watch != LibraryWatchFilter::All
+    }
+
+    fn matches(&self, entry: &BrowseEntry) -> bool {
+        (match self.watch {
+            LibraryWatchFilter::All => true,
+            LibraryWatchFilter::Unwatched => entry.watch.unwatched(),
+            LibraryWatchFilter::InProgress => entry.watch.in_progress(),
+        }) && self.genre.as_deref().is_none_or(|g| entry.has_genre(g))
+            && self.tag.as_deref().is_none_or(|t| entry.has_tag(t))
+            && self.source.as_deref().is_none_or(|s| entry.has_source(s))
+    }
+}
+
+/// The newest play of one unit.
+#[derive(Clone, Copy)]
+struct Play {
+    at: DateTime<chrono::Utc>,
+    watched: bool,
+    paused: bool,
+}
+
+impl Play {
+    fn of(row: &WatchProgress) -> Self {
+        Self {
+            at: row.last_played,
+            watched: row.watched,
+            // The bookmarks Continue Watching offers.
+            paused: velvet_db::has_resume_point(row),
+        }
+    }
+
+    fn of_receipt(receipt: &WatchReceipt) -> Self {
+        Self::of(&WatchProgress {
+            media_id: String::new(),
+            kind: MediaKind::Series,
+            title: String::new(),
+            season: None,
+            episode: None,
+            position_secs: receipt.position_secs,
+            duration_secs: receipt.duration_secs,
+            percent: receipt.percent,
+            watched: receipt.watched,
+            last_played: receipt.last_played,
+        })
+    }
+
+    /// One play can be stored twice, as progress and as the receipt projected
+    /// from it. Only the progress row knows the title is anime, which is watched
+    /// sooner, so of two at the same time the watched one is right.
+    fn newest(plays: impl Iterator<Item = Self>) -> Option<Self> {
+        plays.max_by_key(|play| (play.at, play.watched))
+    }
+}
+
+/// Whether a card is one thing to play: a film, or a file that stands for itself.
+/// A show is never one, not even when none of its episodes are indexed.
+fn is_single_unit(entry: &BrowseEntry, episodes: &BTreeSet<(u16, u16)>) -> bool {
+    entry.card.kind == MediaKind::Movie
+        || is_episodic_direct_file(&entry.card)
+        || (is_non_canonical_id(&entry.card.id) && episodes.is_empty())
+}
+
+/// Fill in [`BrowseEntry::watch`] for the current viewer, in a fixed number of
+/// queries however many entries there are. Progress may have been saved under any
+/// id of a title, or against the anime work a season of it is, in that work's
+/// own numbering. The newest play of a unit decides, as it does on detail pages.
+///
+/// Guest has no saved progress: nothing is watched, and nothing in progress.
+async fn resolve_watch_states(state: &BrainState, entries: &mut [BrowseEntry]) -> Result<()> {
+    let titles: Vec<_> = entries
+        .iter()
+        .flat_map(|entry| entry.copies.keys().map(|id| (id.as_str(), entry.card.kind)))
+        .collect();
+    // One list per copy, in the order of `titles`.
+    let mut progress = state
+        .db
+        .watch_progress_for_titles(&titles)
+        .await?
+        .into_iter();
+
+    let external = |movies: bool| -> Vec<String> {
+        entries
+            .iter()
+            .filter(|entry| (entry.card.kind == MediaKind::Movie) == movies)
+            .filter_map(|entry| Some(entry.card.ids.tmdb?.to_string()))
+            .collect()
+    };
+    let mut aliases = Vec::with_capacity(2);
+    for (entity, ids) in [("tv", external(false)), ("movie", external(true))] {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut found = state.db.aliases_for_externals("tmdb", entity, &ids).await?;
+        for list in found.values_mut() {
+            list.retain(|alias| alias.state == AliasState::Confirmed);
+        }
+        aliases.push(found);
+    }
+    // The works each entry is, with the span of the show a work covers.
+    let works: Vec<Vec<(i64, Option<&velvet_proto::AliasSpan>)>> = entries
+        .iter()
+        .map(|entry| {
+            let by_kind = &aliases[usize::from(entry.card.kind == MediaKind::Movie)];
+            let mut works: Vec<_> = entry
+                .card
+                .ids
+                .tmdb
+                .and_then(|id| by_kind.get(&id.to_string()))
+                .into_iter()
+                .flatten()
+                .map(|alias| (alias.work_id, alias.span.as_ref()))
+                .collect();
+            if let Some(id) = entry.card.work_id.filter(|&id| id > 0)
+                && !works.iter().any(|(work, _)| *work == id)
+            {
+                works.push((id, None));
+            }
+            works
+        })
+        .collect();
+    let mut work_ids: Vec<i64> = works.iter().flatten().map(|(id, _)| *id).collect();
+    work_ids.sort_unstable();
+    work_ids.dedup();
+    let receipts = state
+        .db
+        .watch_receipts_for_works(&velvet_db::viewer::current(), &work_ids)
+        .await?;
+
+    let states: Vec<WatchState> = entries
+        .iter()
+        .zip(&works)
+        .map(|(entry, works)| {
+            let rows: Vec<_> = progress.by_ref().take(entry.copies.len()).collect();
+            let played: Vec<_> = works
+                .iter()
+                .filter_map(|(id, span)| Some((*span, receipts.get(id)?)))
+                .collect();
+            watch_state(entry, &rows, &played)
+        })
+        .collect();
+    for (entry, watch) in entries.iter_mut().zip(states) {
+        entry.watch = watch;
+    }
+    Ok(())
+}
+
+/// `progress` has the rows of each of the entry's copies, in order.
+fn watch_state(
+    entry: &BrowseEntry,
+    progress: &[Vec<WatchProgress>],
+    works: &[(Option<&velvet_proto::AliasSpan>, &Vec<WatchReceipt>)],
+) -> WatchState {
+    let episodes = entry.episodes();
+    if is_single_unit(entry, &episodes) {
+        let film = entry.card.kind == MediaKind::Movie;
+        let receipts = works
+            .iter()
+            .flat_map(|(_, receipts)| receipts.iter())
+            .filter(|r| film && r.unit_kind == UnitKind::Film);
+        let play = Play::newest(
+            progress
+                .iter()
+                .flatten()
+                .filter(|row| !film || row.episode.is_none())
+                .map(Play::of)
+                .chain(receipts.map(Play::of_receipt)),
+        );
+        return WatchState {
+            units: 1,
+            watched: usize::from(play.is_some_and(|play| play.watched)),
+            paused: play.is_some_and(|play| play.paused),
+        };
+    }
+    let mut by_episode: HashMap<(u16, u16), Vec<Play>> = HashMap::new();
+    for ((id, own), rows) in entry.copies.iter().zip(progress) {
+        for row in rows {
+            let play = Play::of(row);
+            if let Some(key) = row.season.zip(row.episode) {
+                by_episode.entry(key).or_default().push(play);
+            } else if row.episode.is_none() && is_non_canonical_id(id) {
+                // A file played directly is saved without numbers of its own.
+                for key in own {
+                    by_episode.entry(*key).or_default().push(play);
+                }
+            }
+        }
+    }
+    let mut state = WatchState {
+        units: episodes.len(),
+        ..WatchState::default()
+    };
+    for (season, episode) in episodes {
+        let native = works.iter().flat_map(|(span, receipts)| {
+            let unit = velvet_db::crosswalk_span_unit(*span, season, episode);
+            receipts
+                .iter()
+                .filter(move |r| match r.unit_kind {
+                    UnitKind::Episode => {
+                        unit.is_some_and(|unit| r.covers(Some(1), unit) || r.covers(None, unit))
+                    }
+                    // A special keeps the number the show gives it. One without a
+                    // season is the work's own, and none of the show's.
+                    UnitKind::Special => season == 0 && r.covers(Some(0), u32::from(episode)),
+                    _ => false,
+                })
+                .map(Play::of_receipt)
+        });
+        let own = by_episode.get(&(season, episode)).into_iter().flatten();
+        let play = Play::newest(own.copied().chain(native));
+        if let Some(play) = play {
+            state.watched += usize::from(play.watched);
+            state.paused |= play.paused;
+        }
+    }
+    state
 }
 
 #[derive(Default)]
@@ -291,6 +675,17 @@ impl EntryDeduper {
 
 fn merge_into(existing: &mut BrowseEntry, incoming: BrowseEntry) {
     existing.added_epoch = existing.added_epoch.max(incoming.added_epoch);
+    push_labels(&mut existing.tags, &incoming.tags);
+    push_labels(&mut existing.genres, &incoming.genres);
+    push_labels(&mut existing.nfo_genres, &incoming.nfo_genres);
+    for source in incoming.sources {
+        if !existing.has_source(&source.id) {
+            existing.sources.push(source);
+        }
+    }
+    for (id, episodes) in incoming.copies {
+        existing.copies.entry(id).or_default().extend(episodes);
+    }
     let cert = stricter_certification(
         existing.card.certification.clone(),
         incoming.card.certification.clone(),
@@ -404,21 +799,19 @@ pub(crate) async fn discovery_summary(
         return None;
     }
 
-    let mut cards: Vec<_> = browse_entries(state, profile)
-        .await
-        .ok()?
-        .into_iter()
-        .map(|entry| entry.card)
-        .collect();
-    crate::wrestling::retain_visible_works(state, &mut cards).await;
-    state.filter_cards(profile, vec![&mut cards]).await.ok()?;
+    let mut entries = browse_entries(state, profile, false).await.ok()?;
+    retain_permitted(state, profile, &mut entries).await.ok()?;
     let sections = [
         LibrarySection::Movies,
         LibrarySection::Tv,
         LibrarySection::Anime,
     ]
     .into_iter()
-    .filter(|section| cards.iter().any(|card| section.matches_kind(card.kind)))
+    .filter(|section| {
+        entries
+            .iter()
+            .any(|entry| section.matches_kind(entry.card.kind))
+    })
     .map(|section| section.as_str().to_owned())
     .collect();
 
@@ -484,16 +877,104 @@ pub(crate) fn legacy_list_categories(
         .collect()
 }
 
+/// Drop what household wrestling visibility and the profile's parental limits hide.
+/// Discovery, feeds and facets all go through here, so none of them counts or
+/// names a title another one leaves out.
+async fn retain_permitted(
+    state: &BrainState,
+    profile: &Profile,
+    entries: &mut Vec<BrowseEntry>,
+) -> Result<()> {
+    crate::wrestling::retain_visible_works(state, entries).await;
+    if !profile.is_restricted() {
+        return Ok(());
+    }
+    // An anime's work can have a rating of its own, and it can be the one that
+    // blocks it. A feed page links its cards too, but only once it is sliced.
+    let unlinked: Vec<&str> = entries
+        .iter()
+        .filter(|entry| entry.card.kind == MediaKind::Anime && entry.card.work_id.is_none())
+        .map(|entry| entry.card.id.as_str())
+        .collect();
+    let linked = state.db.native_work_ids_for_cards(&unlinked).await?;
+    for entry in entries.iter_mut() {
+        if entry.card.work_id.is_none() {
+            entry.card.work_id = linked.get(&entry.card.id).copied();
+        }
+    }
+    state
+        .filter_cards(profile, vec![entries])
+        .await
+        .map_err(|_| anyhow::anyhow!("library eligibility unavailable"))
+}
+
+/// What one Library section can be narrowed by, from the titles this viewer may
+/// see in it right now. Never cached: a blocked title must not show through as a
+/// genre, tag or source of its own.
+pub(crate) async fn facets(
+    state: &BrainState,
+    profile: &Profile,
+    section: LibrarySection,
+) -> Result<LibraryFacetsResponse> {
+    let mut entries = browse_entries(state, profile, false).await?;
+    entries.retain(|entry| section.matches_kind(entry.card.kind));
+    retain_permitted(state, profile, &mut entries).await?;
+    fn distinct<'a>(labels: impl Iterator<Item = &'a String>) -> Vec<String> {
+        let mut found: HashMap<String, &String> = HashMap::new();
+        for label in labels {
+            found.entry(label.to_lowercase()).or_insert(label);
+        }
+        let mut found: Vec<_> = found.into_iter().collect();
+        found.sort_unstable();
+        found.into_iter().map(|(_, label)| label.clone()).collect()
+    }
+    let mut sources: Vec<LibrarySourceFacet> = Vec::new();
+    for source in entries.iter().flat_map(|entry| &entry.sources) {
+        if !sources.iter().any(|have| have.id == source.id) {
+            sources.push(LibrarySourceFacet::clone(source));
+        }
+    }
+    sources.sort_by_cached_key(|source| (source.label.to_lowercase(), source.id.clone()));
+    Ok(LibraryFacetsResponse {
+        section: section.scope().into(),
+        genres: distinct(entries.iter().flat_map(|entry| &entry.genres)),
+        tags: distinct(entries.iter().flat_map(|entry| &entry.tags)),
+        sources,
+    })
+}
+
 /// Discovery and feeds must classify the same permitted, deduplicated titles
 /// before filtering by section or slicing a page. Never hydrate over the network here.
-async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<BrowseEntry>> {
+/// `with_episodes` also reads which episodes each show has, for
+/// [`resolve_watch_states`].
+async fn browse_entries(
+    state: &BrainState,
+    profile: &Profile,
+    with_episodes: bool,
+) -> Result<Vec<BrowseEntry>> {
     let mut deduper = EntryDeduper::default();
 
     // 1. Live online local library files (filtered by library allowlist before dedup).
     if state.has_local_libraries() {
         let rows = state.db.local_browse_rows().await?;
         let unnumbered = state.db.local_unnumbered_files().await?;
-        for row in rows {
+        let mut episodes = if with_episodes {
+            state.db.local_episode_numbers().await?
+        } else {
+            HashMap::new()
+        };
+        let sources: HashMap<String, Arc<LibrarySourceFacet>> = state
+            .local_configs()
+            .into_iter()
+            .map(|cfg| {
+                let source = LibrarySourceFacet {
+                    id: format!("local:{}", cfg.id),
+                    label: cfg.name,
+                };
+                (cfg.id, Arc::new(source))
+            })
+            .collect();
+        for mut row in rows {
             if !crate::parental::local_library_allowed(profile, &row.file.library_id) {
                 continue;
             }
@@ -508,17 +989,35 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
             };
             let enabled = state.local_config(&row.file.library_id).is_some();
             let numbered = !unnumbered.contains(&row.file.file_id);
+            let source = sources
+                .get(&row.file.library_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    Arc::new(LibrarySourceFacet {
+                        id: format!("local:{}", row.file.library_id),
+                        label: row.file.library_id.clone(),
+                    })
+                });
+            let nfo = &mut row.file.nfo;
+            let tags = std::mem::take(&mut nfo.tags);
+            let genres = std::mem::take(&mut nfo.genres);
+            let nfo_wins = state.nfo_wins(&row.file.library_id, row.file.nfo.locked);
+            let episodes = episodes.remove(&row.file.file_id).unwrap_or_default();
             let Some(mut card) = state.local_file_card(row.file) else {
                 continue;
             };
             // A show's page can't list a file without an episode number. A
             // file that is its own card plays from there.
             card.owned = Some(enabled && (numbered || is_non_canonical_id(&card.id)));
-            deduper.insert(BrowseEntry {
-                card,
-                added_epoch,
-                sort_title,
-            });
+            let mut entry = BrowseEntry::new(card, added_epoch, source).with_episodes(episodes);
+            entry.sort_title = sort_title;
+            entry.tags = tags;
+            if nfo_wins {
+                entry.nfo_genres = genres;
+            } else {
+                entry.genres = genres;
+            }
+            deduper.insert(entry);
         }
     }
 
@@ -528,6 +1027,25 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
         let online = state.adapters.available_inventory(&state.db).await?;
         let rows = state.db.adapter_browse_rows(&enabled_adapters).await?;
         let unnumbered = state.db.adapter_unnumbered_items().await?;
+        let mut episodes = if with_episodes {
+            state.db.adapter_episode_numbers().await?
+        } else {
+            HashMap::new()
+        };
+        let sources: HashMap<&str, Arc<LibrarySourceFacet>> = state
+            .adapters
+            .source_names(&state.db, &enabled_adapters)
+            .await?
+            .into_iter()
+            .zip(&enabled_adapters)
+            .map(|(label, id)| {
+                let source = LibrarySourceFacet {
+                    id: format!("adapter:{id}"),
+                    label,
+                };
+                (id.as_str(), Arc::new(source))
+            })
+            .collect();
         for (item, indexed_at) in rows {
             if !crate::parental::adapter_library_allowed(
                 profile,
@@ -536,6 +1054,9 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
             ) {
                 continue;
             }
+            let Some(source) = sources.get(item.adapter_id.as_str()).cloned() else {
+                continue;
+            };
             let added_epoch = adapter_added_epoch(item.date_added.as_deref(), &indexed_at);
             let mut card =
                 crate::adapters::media_item_from_adapter(&item, AdaptivePalette::default());
@@ -543,11 +1064,10 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
                 online.contains_key(&item.adapter_id)
                     && (!unnumbered.contains(&item.item_uid) || is_non_canonical_id(&card.id)),
             );
-            deduper.insert(BrowseEntry {
-                card,
-                added_epoch,
-                sort_title: None,
-            });
+            let episodes = episodes.remove(&item.item_uid).unwrap_or_default();
+            let mut entry = BrowseEntry::new(card, added_epoch, source).with_episodes(episodes);
+            entry.genres = item.genres;
+            deduper.insert(entry);
         }
     }
 
@@ -629,6 +1149,8 @@ async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<Bro
         }
     }
 
+    all.iter_mut().for_each(BrowseEntry::settle_genres);
+
     // A scan can predate the AniList crosswalk. Use confirmed TV
     // aliases to classify the show without binding it to a particular cour.
     let mut work_ids = Vec::new();
@@ -690,6 +1212,7 @@ pub(crate) async fn fetch_library_feed_page(
     feed: &str,
     page: u32,
     sort_override: Option<&str>,
+    filter: &LibraryFilter,
 ) -> Result<FeedPageResponse> {
     let Some((section, sort)) = parse_library_feed(feed, sort_override) else {
         bail!("unknown library feed");
@@ -700,8 +1223,13 @@ pub(crate) async fn fetch_library_feed_page(
         .await
         .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
 
-    let mut all = browse_entries(state, &profile).await?;
+    let mut all = browse_entries(state, &profile, filter.needs_watch_state()).await?;
     all.retain(|entry| section.matches_kind(entry.card.kind));
+    if filter.needs_watch_state() {
+        resolve_watch_states(state, &mut all).await?;
+    }
+    // Before anything is counted: pages hold only what matches.
+    all.retain(|entry| filter.matches(entry));
 
     // A local poster must not hide that TMDb was never asked for its own.
     let unposted: std::collections::HashSet<String> = all
@@ -738,22 +1266,15 @@ pub(crate) async fn fetch_library_feed_page(
         }
     }
 
-    let mut cards: Vec<MediaItem> = all.into_iter().map(|e| e.card).collect();
-
     // 5. Apply household wrestling visibility & profile parental filtering BEFORE slicing
     //    so restricted/non-wrestling views never see short pages while `has_more` is true.
-    crate::wrestling::retain_visible_works(state, &mut cards).await;
-    if profile.is_restricted() {
-        state
-            .filter_cards(&profile, vec![&mut cards])
-            .await
-            .map_err(|_| anyhow::anyhow!("library eligibility unavailable"))?;
-    }
+    retain_permitted(state, &profile, &mut all).await?;
 
     let start = (page as usize - 1).saturating_mul(LIBRARY_PAGE_SIZE);
-    let has_more = cards.len() > start.saturating_add(LIBRARY_PAGE_SIZE);
-    let mut items: Vec<MediaItem> = cards
+    let has_more = all.len() > start.saturating_add(LIBRARY_PAGE_SIZE);
+    let mut items: Vec<MediaItem> = all
         .into_iter()
+        .map(|entry| entry.card)
         .skip(start)
         .take(LIBRARY_PAGE_SIZE)
         .collect();
@@ -2070,9 +2591,10 @@ mod tests {
             let default = get_json(&base, "series/91").await;
             assert_eq!(default["item"]["owned"], true);
             assert_eq!(default["item"]["ended"], true);
-            let page = fetch_library_feed_page(&state, "library:tv", 1, None)
-                .await
-                .unwrap();
+            let page =
+                fetch_library_feed_page(&state, "library:tv", 1, None, &LibraryFilter::default())
+                    .await
+                    .unwrap();
             assert_eq!(page.items[0].owned, Some(true));
             assert_eq!(
                 numbers(&default, "seasons", "season_number"),
@@ -2667,6 +3189,10 @@ mod tests {
         // 3. `series:42` + `anime:42` -> 1 card via shared `tv` dedup domain.
         // 4. Two unmatched local episodes -> stay 2 distinct `local:` cards.
         let mut deduper = EntryDeduper::default();
+        let source = Arc::new(LibrarySourceFacet {
+            id: "local:nas-movies".into(),
+            label: "NAS".into(),
+        });
         let bare = crate::http::local_card(with_cert(
             local_file(
                 "f-dune",
@@ -2700,21 +3226,9 @@ mod tests {
         .unwrap();
         imdb_only.ids.imdb = Some("tt1160419".into());
 
-        deduper.insert(BrowseEntry {
-            card: bare,
-            added_epoch: 100,
-            sort_title: None,
-        });
-        deduper.insert(BrowseEntry {
-            card: imdb_only,
-            added_epoch: 300,
-            sort_title: None,
-        });
-        deduper.insert(BrowseEntry {
-            card: rich,
-            added_epoch: 200,
-            sort_title: None,
-        });
+        deduper.insert(BrowseEntry::new(bare, 100, source.clone()));
+        deduper.insert(BrowseEntry::new(imdb_only, 300, source.clone()));
+        deduper.insert(BrowseEntry::new(rich, 200, source.clone()));
 
         let tv_show = crate::http::local_card(local_file(
             "f-tv42",
@@ -2736,16 +3250,8 @@ mod tests {
             1_700_000_250,
         ))
         .unwrap();
-        deduper.insert(BrowseEntry {
-            card: tv_show,
-            added_epoch: 100,
-            sort_title: None,
-        });
-        deduper.insert(BrowseEntry {
-            card: anime_show,
-            added_epoch: 250,
-            sort_title: None,
-        });
+        deduper.insert(BrowseEntry::new(tv_show, 100, source.clone()));
+        deduper.insert(BrowseEntry::new(anime_show, 250, source.clone()));
 
         let unmatched_e1 = crate::http::local_card(local_file(
             "f-u1",
@@ -2808,36 +3314,12 @@ mod tests {
         rich_adapter.ids.tmdb = None;
         rich_adapter.poster_path = Some("/api/v1/artwork/poster/wd-88888.jpg".into());
 
-        deduper.insert(BrowseEntry {
-            card: unmatched_e1,
-            added_epoch: 10,
-            sort_title: None,
-        });
-        deduper.insert(BrowseEntry {
-            card: unmatched_e2,
-            added_epoch: 20,
-            sort_title: None,
-        });
-        deduper.insert(BrowseEntry {
-            card: imdb_ep1,
-            added_epoch: 30,
-            sort_title: None,
-        });
-        deduper.insert(BrowseEntry {
-            card: imdb_ep2,
-            added_epoch: 40,
-            sort_title: None,
-        });
-        deduper.insert(BrowseEntry {
-            card: rich_adapter,
-            added_epoch: 50,
-            sort_title: None,
-        });
-        deduper.insert(BrowseEntry {
-            card: canonical_movie,
-            added_epoch: 60,
-            sort_title: None,
-        });
+        deduper.insert(BrowseEntry::new(unmatched_e1, 10, source.clone()));
+        deduper.insert(BrowseEntry::new(unmatched_e2, 20, source.clone()));
+        deduper.insert(BrowseEntry::new(imdb_ep1, 30, source.clone()));
+        deduper.insert(BrowseEntry::new(imdb_ep2, 40, source.clone()));
+        deduper.insert(BrowseEntry::new(rich_adapter, 50, source.clone()));
+        deduper.insert(BrowseEntry::new(canonical_movie, 60, source.clone()));
 
         let deduped = deduper.into_vec();
         assert_eq!(
@@ -2926,9 +3408,10 @@ mod tests {
             discovery_summary(&state, &profile).await.unwrap().sections,
             ["movies", "anime"]
         );
-        let page = fetch_library_feed_page(&state, "library:anime", 1, None)
-            .await
-            .unwrap();
+        let page =
+            fetch_library_feed_page(&state, "library:anime", 1, None, &LibraryFilter::default())
+                .await
+                .unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].ids.tmdb, Some(42));
         profile.source_policy.allowed_adapter_libraries = Some(vec![]);
@@ -3096,12 +3579,14 @@ mod tests {
             .await
             .unwrap();
         let page1 = velvet_db::viewer::scope("kids".into(), async {
-            fetch_library_feed_page(&state, "library:movies", 1, None).await
+            fetch_library_feed_page(&state, "library:movies", 1, None, &LibraryFilter::default())
+                .await
         })
         .await
         .unwrap();
         let page2 = velvet_db::viewer::scope("kids".into(), async {
-            fetch_library_feed_page(&state, "library:movies", 2, None).await
+            fetch_library_feed_page(&state, "library:movies", 2, None, &LibraryFilter::default())
+                .await
         })
         .await
         .unwrap();
@@ -3172,14 +3657,15 @@ mod tests {
             discovery_summary(&state, &profile).await.unwrap().sections,
             ["anime"]
         );
-        let anime = fetch_library_feed_page(&state, "library:anime", 1, None)
-            .await
-            .unwrap();
+        let anime =
+            fetch_library_feed_page(&state, "library:anime", 1, None, &LibraryFilter::default())
+                .await
+                .unwrap();
         assert_eq!(anime.items.len(), 2);
         assert!(anime.items.iter().all(|card| card.kind == MediaKind::Anime));
         for feed in ["library:tv", "library:movies"] {
             assert!(
-                fetch_library_feed_page(&state, feed, 1, None)
+                fetch_library_feed_page(&state, feed, 1, None, &LibraryFilter::default())
                     .await
                     .unwrap()
                     .items
@@ -3239,16 +3725,17 @@ mod tests {
             discovery_summary(&state, &profile).await.unwrap().sections,
             ["anime"]
         );
-        let page = fetch_library_feed_page(&state, "library:anime", 1, None)
-            .await
-            .unwrap();
+        let page =
+            fetch_library_feed_page(&state, "library:anime", 1, None, &LibraryFilter::default())
+                .await
+                .unwrap();
         assert!(
             page.items
                 .iter()
                 .any(|item| item.ids.tmdb == Some(4321) && item.kind == MediaKind::Anime)
         );
         assert!(
-            fetch_library_feed_page(&state, "library:tv", 1, None)
+            fetch_library_feed_page(&state, "library:tv", 1, None, &LibraryFilter::default())
                 .await
                 .unwrap()
                 .items
@@ -3392,7 +3879,8 @@ mod tests {
             .unwrap();
 
         let page = velvet_db::viewer::scope("pg-allow".into(), async {
-            fetch_library_feed_page(&state, "library:anime", 1, None).await
+            fetch_library_feed_page(&state, "library:anime", 1, None, &LibraryFilter::default())
+                .await
         })
         .await
         .unwrap();
@@ -3413,5 +3901,585 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn update(file: LocalFile, episodes: &[(i64, i64)]) -> LocalFileUpdate {
+        LocalFileUpdate {
+            file,
+            units: episodes
+                .iter()
+                .map(|&(season, episode)| LocalUnit {
+                    season,
+                    episode,
+                    ..Default::default()
+                })
+                .collect(),
+            sidecars: vec![],
+            facts: None,
+        }
+    }
+
+    fn labelled(mut file: LocalFile, tags: &[&str], genres: &[&str]) -> LocalFile {
+        file.nfo.tags = tags.iter().map(|&t| t.into()).collect();
+        file.nfo.genres = genres.iter().map(|&g| g.into()).collect();
+        file
+    }
+
+    async fn titles(base: &str, query: &str) -> Vec<String> {
+        let page = get_json(base, &format!("feed/library:{query}")).await;
+        page["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{query}: {page}"))
+            .iter()
+            .map(|item| item["title"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn play(media: &str, at: Option<(u16, u16)>, percent: f32) -> WatchProgress {
+        WatchProgress {
+            media_id: media.into(),
+            kind: if at.is_none() {
+                MediaKind::Movie
+            } else {
+                MediaKind::Series
+            },
+            title: media.into(),
+            season: at.map(|(season, _)| season),
+            episode: at.map(|(_, episode)| episode),
+            position_secs: f64::from(percent) * 60.,
+            duration_secs: Some(6000.),
+            percent,
+            watched: percent >= 100.,
+            last_played: chrono::Utc::now(),
+        }
+    }
+
+    async fn save_profile(state: &BrainState, profile: &Profile) {
+        state
+            .db
+            .store_profile(&StoredProfile {
+                profile: profile.clone(),
+                playback: Default::default(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A film is one unit and a show one per episode in the library. Each title
+    /// is named after the state it is in.
+    #[tokio::test]
+    async fn watch_filters_follow_owned_units_of_films_and_shows() {
+        use velvet_proto::{AliasSpan, EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "mixed", LocalLibraryKind::Mixed);
+        let (base, state, dir) = test_server(vec![cfg.clone()], SecretConfig::default()).await;
+        let film = |n: i64, title: &str| {
+            let id = format!("m{n}");
+            let file = local_file(&id, "mixed", "movie", title, None, Some(n), 900 - n);
+            update(file, &[])
+        };
+        let show = |n: i64, title: &str, season: i64, last: i64| {
+            (1..=last)
+                .map(|e| {
+                    let id = format!("s{n}-{season}-{e}");
+                    let file = local_file(&id, "mixed", "series", title, None, Some(n), 800 - n);
+                    update(file, &[(season, e)])
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut updates = vec![
+            film(1, "Film new"),
+            film(2, "Film opened"),
+            film(3, "Film paused"),
+            film(4, "Film done"),
+            // A stray file nothing matched plays as itself.
+            update(
+                local_file("stray", "mixed", "movie", "Stray done", None, None, 50),
+                &[],
+            ),
+            // One file with both episodes.
+            update(
+                local_file("s19", "mixed", "series", "Show double", None, Some(19), 70),
+                &[(1, 1), (1, 2)],
+            ),
+        ];
+        updates.extend(show(11, "Show new", 1, 3));
+        updates.extend(show(12, "Show two of three", 1, 3));
+        updates.extend(show(13, "Show paused", 1, 3));
+        updates.extend(show(14, "Show done", 1, 2));
+        updates.extend(show(15, "Show seen elsewhere", 2, 2));
+        updates.extend(show(16, "Show special left", 1, 1));
+        updates.extend(show(16, "Show special left", 0, 1));
+        updates.extend(show(17, "Anime done", 2, 2));
+        updates.extend(show(18, "Anime started", 1, 2));
+        state
+            .db
+            .apply_local_scan(&[online_lib(&cfg)], &updates, &[])
+            .await
+            .unwrap();
+
+        let rows = [
+            play("movie:2", None, 0.5),
+            play("movie:3", None, 40.),
+            play("movie:4", None, 95.),
+            play("local:stray", None, 100.),
+            play("series:12", Some((1, 1)), 100.),
+            // An older spelling of the same show.
+            play("tv:12", Some((1, 2)), 100.),
+            play("series:13", Some((1, 2)), 30.),
+            play("series:14", Some((1, 1)), 100.),
+            play("series:14", Some((1, 2)), 92.),
+            // Seasons that aren't in the library say nothing about the one that is.
+            play("series:14", Some((2, 1)), 10.),
+            play("series:15", Some((1, 1)), 100.),
+            play("series:16", Some((1, 1)), 100.),
+            play("series:19", Some((1, 1)), 100.),
+        ];
+        state.db.upsert_watch_progress_batch(&rows).await.unwrap();
+        // Two shows are anime works, watched in the numbering of the work: the
+        // second season of 17 is a work of its own, units 1 and 2.
+        for (tmdb, season, seen) in [("17", 2, 2), ("18", 1, 1)] {
+            let work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, tmdb);
+            let id = state.db.create_work(&work).await.unwrap();
+            let mut alias = EntityAlias::new("tmdb", "tv", tmdb, id);
+            alias.span = Some(AliasSpan {
+                season: Some(season),
+                ep_start: Some(1),
+                ep_end: None,
+                work_ep_start: None,
+            });
+            state.db.upsert_alias(&alias).await.unwrap();
+            let receipt = serde_json::from_value(serde_json::json!({
+                "work_id": id, "unit_kind": "episode", "unit_start": 1, "unit_end": seen,
+                "position_secs": 1000.0, "percent": 100.0, "watched": true,
+                "last_played": chrono::Utc::now(),
+            }))
+            .unwrap();
+            state.db.upsert_watch_receipt(&receipt).await.unwrap();
+        }
+
+        let sorted = async |query: &str| {
+            let mut found = titles(&base, query).await;
+            found.sort();
+            found
+        };
+        let in_progress = [
+            "Anime started",
+            "Film paused",
+            "Show double",
+            "Show paused",
+            "Show special left",
+            "Show two of three",
+        ];
+        let mut unwatched = vec!["Film new", "Film opened", "Show new", "Show seen elsewhere"];
+        unwatched.extend(in_progress);
+        unwatched.sort_unstable();
+        assert_eq!(sorted("all?watch=in_progress").await, in_progress);
+        assert_eq!(sorted("all?watch=unwatched").await, unwatched);
+        assert_eq!(sorted("all?watch=all").await.len(), 14);
+        assert_eq!(
+            sorted("all?watch=&genre=&tag=&source=").await,
+            sorted("all").await
+        );
+        assert_eq!(
+            titles(&base, "movies:az?watch=unwatched").await,
+            ["Film new", "Film opened", "Film paused"]
+        );
+        assert_eq!(
+            titles(&base, "anime?watch=in_progress").await,
+            ["Anime started"]
+        );
+
+        // Watching the rest of a show takes it off both lists.
+        let rest = play("series:12", Some((1, 3)), 100.);
+        state.db.upsert_watch_progress(&rest).await.unwrap();
+        for query in ["all?watch=unwatched", "all?watch=in_progress"] {
+            let left = sorted(query).await;
+            assert!(!left.contains(&"Show two of three".into()), "{query}");
+        }
+
+        // Progress belongs to one viewer. Guest has none.
+        let mut other = Profile::everyone();
+        other.id = "profile:other".into();
+        save_profile(&state, &other).await;
+        for viewer in [velvet_db::viewer::GUEST, "profile:other"] {
+            for (watch, want) in [("in_progress", 0), ("unwatched", 14)] {
+                let filter = LibraryFilter::parse(Some(watch), None, None, None).unwrap();
+                let feed = fetch_library_feed_page(&state, "library:all", 1, None, &filter);
+                let page = velvet_db::viewer::scope(viewer.into(), feed).await.unwrap();
+                assert_eq!(page.items.len(), want, "{viewer} {watch}");
+            }
+        }
+
+        for (query, status) in [
+            ("feed/library:all?watch=watched", 400),
+            ("feed/library:all?watch=In_Progress", 400),
+            ("library/facets?section=library", 400),
+            ("library/facets?section=", 400),
+            ("library/facets?section=tv", 200),
+        ] {
+            let response = reqwest::get(format!("{base}/api/v1/{query}"))
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status, "{query}");
+            // What a viewer may see is private even where the request was wrong.
+            if query.starts_with("library/") {
+                let headers = response.headers();
+                assert_eq!(headers["cache-control"], "private, no-store", "{query}");
+                assert_eq!(headers["referrer-policy"], "no-referrer", "{query}");
+                assert_eq!(headers["x-content-type-options"], "nosniff", "{query}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Progress is where playing left it: under the id of a copy that has since
+    /// been merged, or as a receipt that means a different unit than its number.
+    #[tokio::test]
+    async fn watch_filters_match_progress_to_the_unit_it_belongs_to() {
+        use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "mixed", LocalLibraryKind::Mixed);
+        let (base, state, dir) = test_server(vec![cfg.clone()], SecretConfig::default()).await;
+        let work = async |title: &str, tmdb: Option<&str>| {
+            let work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, title);
+            let id = state.db.create_work(&work).await.unwrap();
+            if let Some(tmdb) = tmdb {
+                let alias = EntityAlias::new("tmdb", "tv", tmdb, id);
+                state.db.upsert_alias(&alias).await.unwrap();
+            }
+            id
+        };
+        let receipt = async |work: i64, unit: &str, season: Option<u16>, number: u32| {
+            let receipt = serde_json::from_value(serde_json::json!({
+                "work_id": work, "unit_kind": unit, "season": season,
+                "unit_start": number, "unit_end": number,
+                "position_secs": 1000.0, "percent": 100.0, "watched": true,
+                "last_played": chrono::Utc::now(),
+            }))
+            .unwrap();
+            state.db.upsert_watch_receipt(&receipt).await.unwrap();
+        };
+        let extra = work("Work special", Some("21")).await;
+        let special = work("Show special", Some("22")).await;
+        let unmatched = work("Work only", None).await;
+
+        let file = |id: &str, kind: &str, title: &str, tmdb: Option<i64>| {
+            local_file(id, "mixed", kind, title, None, tmdb, 100)
+        };
+        let with_imdb = |mut file: LocalFile| {
+            file.imdb_id = Some("tt0000025".into());
+            file
+        };
+        let of_work = |mut file: LocalFile| {
+            file.work_id = Some(unmatched);
+            file
+        };
+        let mut updates = vec![
+            update(file("a1", "anime", "Work special", Some(21)), &[(1, 1)]),
+            update(file("b0", "anime", "Show special", Some(22)), &[(0, 2)]),
+            update(file("b1", "anime", "Show special", Some(22)), &[(1, 1)]),
+            update(file("c1", "anime", "Credits skipped", Some(23)), &[(1, 1)]),
+            update(with_imdb(file("d", "movie", "Two copies", None)), &[]),
+            update(of_work(file("e1", "anime", "Work only", None)), &[(1, 1)]),
+            update(of_work(file("e2", "anime", "Work only", None)), &[(1, 2)]),
+            update(of_work(file("e3", "anime", "Work only", None)), &[(1, 3)]),
+            // Nothing says which episode of the show this is.
+            update(file("f", "series", "No numbers", Some(26)), &[]),
+        ];
+        let scan = async |updates: &[LocalFileUpdate]| {
+            let library = [online_lib(&cfg)];
+            state
+                .db
+                .apply_local_scan(&library, updates, &[])
+                .await
+                .unwrap();
+        };
+        scan(&updates).await;
+        let lists = async || {
+            let mut lists = Vec::new();
+            for watch in ["unwatched", "in_progress"] {
+                let mut found = titles(&base, &format!("all?watch={watch}")).await;
+                found.sort();
+                lists.push(found.join(", "));
+            }
+            lists
+        };
+        let everything =
+            "Credits skipped, No numbers, Show special, Two copies, Work only, Work special";
+        assert_eq!(lists().await, [everything, ""]);
+
+        // A work's own special 1 isn't episode 1, and a show's special 2 is
+        // special 2, not episode 2.
+        receipt(extra, "special", None, 1).await;
+        receipt(special, "special", Some(0), 2).await;
+        let rows = [
+            // Enough for an anime, not for the TV work its receipt is kept under.
+            play("series:23", Some((1, 1)), 88.5),
+            // Watched before a matched copy of the same film turned up.
+            play("local:d", None, 100.),
+            // An episode the library can't say it has.
+            play("series:26", Some((1, 1)), 100.),
+            // The file itself was played, without a number.
+            play("local:e1", None, 100.),
+        ];
+        state.db.upsert_watch_progress_batch(&rows).await.unwrap();
+        let copy = with_imdb(file("d2", "movie", "Two copies", Some(25)));
+        updates.push(update(copy, &[]));
+        scan(&updates).await;
+        assert_eq!(
+            lists().await,
+            [
+                "No numbers, Show special, Work only, Work special",
+                "Show special, Work only"
+            ]
+        );
+
+        // The rest of both shows, in the numbers of their works.
+        receipt(special, "episode", None, 1).await;
+        receipt(unmatched, "episode", None, 2).await;
+        assert_eq!(
+            lists().await,
+            ["No numbers, Work only, Work special", "Work only"]
+        );
+        receipt(unmatched, "episode", None, 3).await;
+        assert_eq!(lists().await, ["No numbers, Work special", ""]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn of_two_plays_at_the_same_time_the_watched_one_counts() {
+        let at = chrono::Utc::now();
+        let play = |secs: i64, watched: bool| Play {
+            at: at + chrono::Duration::seconds(secs),
+            watched,
+            paused: !watched,
+        };
+        let newest = |plays: [Play; 2]| Play::newest(plays.into_iter()).unwrap().watched;
+        assert!(newest([play(0, true), play(0, false)]));
+        assert!(newest([play(0, false), play(0, true)]));
+        // Starting over later still does.
+        assert!(!newest([play(0, true), play(1, false)]));
+    }
+
+    #[tokio::test]
+    async fn filters_combine_across_copies_and_page_over_matches_only() {
+        let root = library_scratch();
+        let mut nas = make_local_cfg(root.path(), "nas", LocalLibraryKind::Movies);
+        nas.name = "Living Room NAS".into();
+        let usb = make_local_cfg(root.path(), "usb", LocalLibraryKind::Movies);
+        let (base, state, dir) =
+            test_server(vec![nas.clone(), usb.clone()], SecretConfig::default()).await;
+        assert_eq!(
+            get_json(&base, "library/facets?section=movies").await,
+            serde_json::json!({"section": "movies", "genres": [], "tags": [], "sources": []})
+        );
+        let mut updates: Vec<_> = (1..=70)
+            .map(|n| {
+                let title = format!("Film {n:02}");
+                let file = local_file(&title, "nas", "movie", &title, None, Some(n), n);
+                let tags: &[&str] = if n % 2 == 0 { &["Even"] } else { &[] };
+                update(labelled(file, tags, &["Drama"]), &[])
+            })
+            .collect();
+        // A second copy brings its own labels to the same title.
+        let copy = local_file("copy", "usb", "movie", "Film 02", None, Some(2), 2);
+        updates.push(update(labelled(copy, &["EVEN", "Keep"], &["Noir"]), &[]));
+        state
+            .db
+            .apply_local_scan(&[online_lib(&nas), online_lib(&usb)], &updates, &[])
+            .await
+            .unwrap();
+        let mut on_server = jellyfin_item();
+        on_server.title = "Server Show".into();
+        on_server.tmdb_id = Some(500);
+        seed_jellyfin(&state, "ok", vec![(on_server, 1, 1, "a.mkv".into())]).await;
+
+        let first = get_json(&base, "feed/library:movies:az?tag=even").await;
+        let second = get_json(&base, "feed/library:movies:az?tag=even&page=2").await;
+        assert_eq!(first["items"].as_array().unwrap().len(), 30);
+        assert_eq!(first["has_more"], true);
+        assert_eq!(second["items"].as_array().unwrap().len(), 5);
+        assert_eq!(second["has_more"], false);
+        assert_eq!(second["items"][4]["title"], "Film 70");
+
+        for (query, want) in [
+            ("all?tag=keep&genre=drama", &["Film 02"][..]),
+            ("all?genre=NOIR&source=local:nas", &["Film 02"]),
+            ("all?source=local:usb", &["Film 02"]),
+            ("all?source=adapter:jf-home", &["Server Show"]),
+            ("all?genre=sci-fi", &["Server Show"]),
+            ("tv?tag=Even", &[]),
+            ("all?tag=Eve", &[]),
+            ("all?source=usb", &[]),
+            ("all?source=local:USB", &[]),
+            ("all?source=local:usb&watch=in_progress", &[]),
+        ] {
+            assert_eq!(titles(&base, query).await, want, "{query}");
+        }
+        let all = get_json(&base, "library/facets").await;
+        assert_eq!(all["section"], "all");
+        assert_eq!(
+            all["genres"],
+            serde_json::json!(["Drama", "Noir", "Sci-Fi"])
+        );
+        assert_eq!(all["tags"], serde_json::json!(["Even", "Keep"]));
+        assert_eq!(
+            all["sources"],
+            serde_json::json!([
+                {"id": "adapter:jf-home", "label": "Home JF"},
+                {"id": "local:nas", "label": "Living Room NAS"},
+                {"id": "local:usb", "label": "usb"},
+            ])
+        );
+        let tv = get_json(&base, "library/facets?section=tv").await;
+        assert_eq!(tv["tags"], serde_json::json!([]));
+        assert_eq!(tv["sources"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Nothing about a title a restricted viewer can't open shows in a facet, and
+    /// asking for it by name finds nothing either.
+    #[tokio::test]
+    async fn facets_and_filters_never_name_blocked_titles() {
+        use velvet_proto::{AliasSpan, EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let root = library_scratch();
+        let kids = make_local_cfg(root.path(), "kids", LocalLibraryKind::Mixed);
+        let adults = make_local_cfg(root.path(), "adults", LocalLibraryKind::Movies);
+        let (_base, state, dir) =
+            test_server(vec![kids.clone(), adults.clone()], SecretConfig::default()).await;
+        let film = |id: &str, library: &str, tmdb: i64, cert: Option<&str>, label: &str| {
+            let mut file = local_file(id, library, "movie", id, None, Some(tmdb), tmdb);
+            file.certification = cert.map(Into::into);
+            update(labelled(file, &[label], &[label]), &[])
+        };
+        let mut anime = film("anime", "kids", 6, Some("TV-G"), "Dark");
+        anime.file.media_kind = "anime".into();
+        let updates = [
+            film("ok", "kids", 1, Some("G"), "Cartoon"),
+            film("gory", "kids", 2, Some("R"), "Gore"),
+            film("unrated", "kids", 3, None, "Mystery"),
+            // Two copies of one film. Only the one in `kids` may speak for it.
+            film("shared", "kids", 4, Some("PG"), "Family"),
+            film("shared-adults", "adults", 4, Some("PG"), "Secret"),
+            film("elsewhere", "adults", 5, Some("G"), "Hidden"),
+            anime,
+        ];
+        state
+            .db
+            .apply_local_scan(&[online_lib(&kids), online_lib(&adults)], &updates, &[])
+            .await
+            .unwrap();
+        // Only the work the anime is linked to knows how mature it is.
+        let work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Anime");
+        let work = state.db.create_work(&work).await.unwrap();
+        for (namespace, entity, id) in [("tmdb", "tv", "6"), ("anilist", "anime", "60")] {
+            let mut alias = EntityAlias::new(namespace, entity, id, work);
+            alias.provenance = crate::anime_crosswalk::CROSSWALK_PROVENANCE.into();
+            // One cour of the show. Only linking finds a work by a span.
+            alias.span = (namespace == "tmdb").then_some(AliasSpan {
+                season: Some(1),
+                ep_start: Some(1),
+                ep_end: None,
+                work_ep_start: None,
+            });
+            state.db.upsert_alias(&alias).await.unwrap();
+        }
+        state
+            .db
+            .set_work_certification(work, Some("TV-MA"))
+            .await
+            .unwrap();
+        let mut profile = Profile::everyone();
+        profile.id = "profile:kids".into();
+        profile.is_kids = true;
+        profile.max_maturity = Some(MaturityCeiling::Pg);
+        profile.unrated_policy = UnratedPolicy::Block;
+        profile.source_policy.allowed_local_libraries = Some(vec!["kids".into()]);
+        save_profile(&state, &profile).await;
+        velvet_db::viewer::scope(profile.id.clone(), async {
+            let found = facets(&state, &profile, LibrarySection::All).await.unwrap();
+            let summary = discovery_summary(&state, &profile).await.unwrap();
+            assert_eq!(summary.sections, ["movies"], "the one anime is blocked");
+            assert_eq!(found.genres, ["Cartoon", "Family"]);
+            assert_eq!(found.tags, ["Cartoon", "Family"]);
+            assert_eq!(found.sources.len(), 1);
+            assert_eq!(found.sources[0].id, "local:kids");
+            for (tag, want) in [
+                ("Cartoon", 1),
+                ("Family", 1),
+                ("Gore", 0),
+                ("Mystery", 0),
+                ("Secret", 0),
+                ("Hidden", 0),
+                ("Dark", 0),
+            ] {
+                let filter = LibraryFilter::parse(Some("unwatched"), None, Some(tag), None);
+                let filter = filter.unwrap();
+                let page = fetch_library_feed_page(&state, "library:all", 1, None, &filter);
+                assert_eq!(page.await.unwrap().items.len(), want, "{tag}");
+            }
+            let filter = LibraryFilter::parse(None, None, None, Some("local:adults")).unwrap();
+            let page = fetch_library_feed_page(&state, "library:all", 1, None, &filter);
+            assert!(page.await.unwrap().items.is_empty());
+        })
+        .await;
+        let found = facets(&state, &Profile::everyone(), LibrarySection::Movies).await;
+        assert_eq!(found.unwrap().tags.len(), 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An anime blocked by the rating of its work is gone before pages are cut,
+    /// so it neither shortens one nor promises another.
+    #[tokio::test]
+    async fn anime_blocked_by_its_work_takes_no_place_on_a_page() {
+        use velvet_proto::{AliasSpan, EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let root = library_scratch();
+        let cfg = make_local_cfg(root.path(), "anime", LocalLibraryKind::Anime);
+        let (_base, state, dir) = test_server(vec![cfg.clone()], SecretConfig::default()).await;
+        // The newest one, so it would be on the first page.
+        let updates: Vec<_> = (1..=31)
+            .map(|n| {
+                let id = format!("a{n:02}");
+                let file = local_file(&id, "anime", "anime", &id, None, Some(n), n);
+                update(with_cert(file, "G"), &[(1, 1)])
+            })
+            .collect();
+        state
+            .db
+            .apply_local_scan(&[online_lib(&cfg)], &updates, &[])
+            .await
+            .unwrap();
+        let work = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "a31");
+        let work = state.db.create_work(&work).await.unwrap();
+        for (namespace, entity, id) in [("tmdb", "tv", "31"), ("anilist", "anime", "310")] {
+            let mut alias = EntityAlias::new(namespace, entity, id, work);
+            alias.provenance = crate::anime_crosswalk::CROSSWALK_PROVENANCE.into();
+            // One cour of the show. Only linking finds a work by a span.
+            alias.span = (namespace == "tmdb").then_some(AliasSpan {
+                season: Some(1),
+                ep_start: Some(1),
+                ep_end: None,
+                work_ep_start: None,
+            });
+            state.db.upsert_alias(&alias).await.unwrap();
+        }
+        state
+            .db
+            .set_work_certification(work, Some("TV-MA"))
+            .await
+            .unwrap();
+        let mut kids = Profile::everyone();
+        kids.id = "profile:kids".into();
+        kids.max_maturity = Some(MaturityCeiling::Pg);
+        save_profile(&state, &kids).await;
+        for (viewer, more) in [("profile:kids", false), ("household", true)] {
+            let filter = LibraryFilter::default();
+            let feed = fetch_library_feed_page(&state, "library:anime", 1, None, &filter);
+            let page = velvet_db::viewer::scope(viewer.into(), feed).await.unwrap();
+            assert_eq!((page.items.len(), page.has_more), (30, more), "{viewer}");
+            assert_eq!(page.items.iter().any(|item| item.id == "anime:31"), more);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

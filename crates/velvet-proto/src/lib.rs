@@ -416,6 +416,58 @@ pub struct FeedPageResponse {
     pub items: Vec<MediaItem>,
 }
 
+/// Watch state a `library:*` feed can be narrowed to (`watch=` on
+/// `GET /api/v1/feed/{feed}`), for the viewer who asks.
+///
+/// A film is one unit, a show one unit per episode in the library:
+/// - `Unwatched`: at least one unit is not watched, paused ones included.
+/// - `InProgress`: started (a unit is watched or has a resume point), but not
+///   every unit is watched. Every title in progress is also unwatched.
+///
+/// A fully watched title is neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryWatchFilter {
+    #[default]
+    All,
+    Unwatched,
+    InProgress,
+}
+
+impl LibraryWatchFilter {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "all" => Some(Self::All),
+            "unwatched" => Some(Self::Unwatched),
+            "in_progress" => Some(Self::InProgress),
+            _ => None,
+        }
+    }
+}
+
+/// A local library or media server that holds titles of a Library section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrarySourceFacet {
+    /// `local:<library id>` or `adapter:<adapter id>`, as `source=` takes it.
+    pub id: String,
+    pub label: String,
+}
+
+/// `GET /api/v1/library/facets`: the values the titles of one Library section
+/// can be filtered by. Only what the viewer may see counts, and a list with
+/// nothing in it means the filter has no use there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryFacetsResponse {
+    /// `all`, `movies`, `tv` or `anime`.
+    pub section: String,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub sources: Vec<LibrarySourceFacet>,
+}
+
 /// A genre or curated list entry advertised by `/api/v1/discovery`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryCategory {
@@ -2243,6 +2295,44 @@ mod tests {
         assert_round_trip::<SkipOffer>(
             "default skip offer",
             r#"{"playback_id":"p-1","offer_id":"o-1","kind":"intro","label":"Skip intro"}"#,
+        );
+    }
+
+    #[test]
+    fn library_filter_types_keep_their_wire_shape() {
+        for (value, raw) in [
+            (LibraryWatchFilter::All, "all"),
+            (LibraryWatchFilter::Unwatched, "unwatched"),
+            (LibraryWatchFilter::InProgress, "in_progress"),
+        ] {
+            assert_eq!(LibraryWatchFilter::parse(raw), Some(value));
+            assert_eq!(serde_json::to_value(value).unwrap(), raw);
+        }
+        for raw in ["", "All", "watched", "in-progress"] {
+            assert_eq!(LibraryWatchFilter::parse(raw), None, "{raw}");
+        }
+        let facets = LibraryFacetsResponse {
+            section: "all".into(),
+            genres: vec!["Drama".into()],
+            tags: vec![],
+            sources: vec![LibrarySourceFacet {
+                id: "local:nas".into(),
+                label: "NAS".into(),
+            }],
+        };
+        let wire = serde_json::json!({
+            "section": "all", "genres": ["Drama"], "tags": [],
+            "sources": [{"id": "local:nas", "label": "NAS"}],
+        });
+        assert_eq!(serde_json::to_value(&facets).unwrap(), wire);
+        // A later Brain may say more, an earlier one less.
+        let sparse = serde_json::from_str(r#"{"section":"tv","studios":["A24"]}"#);
+        assert_eq!(
+            sparse.ok(),
+            Some(LibraryFacetsResponse {
+                section: "tv".into(),
+                ..Default::default()
+            })
         );
     }
 

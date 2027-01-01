@@ -133,6 +133,11 @@ async fn index() -> Json<serde_json::Value> {
             "Set per-work playback preferences (audio_mode)",
         ),
         ("GET", "/api/v1/feed/{feed}", "Paginated feed"),
+        (
+            "GET",
+            "/api/v1/library/facets",
+            "Genres, tags and sources a Library section can be filtered by",
+        ),
         ("GET", "/api/v1/search", "Search the catalog"),
         ("GET", "/api/v1/media/{id}", "Media detail"),
         ("GET", "/api/v1/series/{tmdb_id}", "Series detail"),

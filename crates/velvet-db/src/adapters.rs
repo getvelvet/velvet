@@ -966,6 +966,20 @@ impl VelvetDb {
         Ok(out)
     }
 
+    /// The `(season, episode)` numbers of every live item, by item uid.
+    pub async fn adapter_episode_numbers(&self) -> Result<HashMap<String, Vec<(u16, u16)>>> {
+        let conn = self.lock_conn().await?;
+        let rows = conn
+            .query(
+                "SELECT u.item_uid, u.season, u.episode FROM adapter_item_units u
+                 JOIN adapter_items i ON i.item_uid = u.item_uid
+                 WHERE i.missing_since IS NULL",
+                (),
+            )
+            .await?;
+        crate::local::episode_numbers(rows).await
+    }
+
     pub async fn adapter_feed(
         &self,
         media_kind: Option<&str>,

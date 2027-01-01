@@ -2968,3 +2968,77 @@ async fn inline_specials_undated_provider_episode_uses_future_local_air_date() {
     assert!(pick("2030-01-31").is_none());
     assert_eq!(pick("2030-02-01").unwrap().episode, 2);
 }
+
+/// `<tag>`s are the user's alone. Genres give way to the catalog's only where
+/// its library says so, and then they join them.
+#[tokio::test]
+async fn nfo_labels_survive_the_catalog_and_follow_the_file() {
+    let lib = Library::new(LocalLibraryKind::Mixed);
+    lib.video("Film (2001)/Film (2001).mp4");
+    let film = |extra: &str| {
+        format!(
+            "<movie><title>Film</title><tmdbid>5</tmdbid><lockdata>false</lockdata>\
+             <genre>Cozy</genre><country>France</country>{extra}</movie>"
+        )
+    };
+    lib.write("Film (2001)/movie.nfo", film("<tag>Date Night</tag>"));
+    // No title: nothing but its labels to say, and no row of its own.
+    lib.video("Show/Season 1/Show S01E01.mp4");
+    lib.write(
+        "Show/tvshow.nfo",
+        "<tvshow><tmdbid>9</tmdbid><lockdata>true</lockdata>\
+         <tag>Background</tag><genre>Slapstick</genre></tvshow>",
+    );
+    let brain = lib.open().await;
+    for (id, kind, tmdb) in [("movie:5", "movie", 5), ("series:9", "series", 9)] {
+        let card: MediaItem = serde_json::from_value(json!({
+            "id": id, "kind": kind, "title": "From TMDb", "ids": {"tmdb": tmdb},
+            "overview": "Provider.", "genres": ["Drama"],
+            "palette": velvet_proto::AdaptivePalette::default(),
+            "poster_path": format!("/api/v1/artwork/poster/{}.webp", "a".repeat(64)),
+        }))
+        .unwrap();
+        brain.db.upsert_catalog_item(&card).await.unwrap();
+    }
+    let tv = Client::new(&brain).await;
+    let found = async |query: &str| -> Vec<String> {
+        let mut found: Vec<_> = tv
+            .cards(&format!("feed/library:all?{query}"))
+            .await
+            .into_iter()
+            .map(|card| card.id)
+            .collect();
+        found.sort();
+        found
+    };
+    for round in 0..2 {
+        assert_eq!(found("tag=date%20night").await, ["movie:5"], "{round}");
+        assert_eq!(found("tag=Background").await, ["series:9"]);
+        assert_eq!(found("genre=cozy").await, ["movie:5"]);
+        // The locked show is Slapstick, whatever TMDb calls it.
+        assert_eq!(found("genre=Slapstick").await, ["series:9"]);
+        assert_eq!(found("genre=Drama").await, ["movie:5"]);
+        let facets = tv.get("library/facets").await;
+        assert_eq!(facets["tags"], json!(["Background", "Date Night"]));
+        assert_eq!(facets["genres"], json!(["Cozy", "Drama", "Slapstick"]));
+        // The card itself stays the catalog's.
+        let cards = tv.cards("feed/library:movies").await;
+        assert_eq!(cards[0].genres, ["Drama"]);
+        // An unchanged scan keeps everything as it was.
+        brain.scan_local_libraries().await.unwrap();
+    }
+    let file = file_at(&brain, "Film (2001)/Film (2001).mp4").await;
+    assert_eq!(file.nfo.countries, ["France"]);
+
+    // Editing a label touches nothing else about the match.
+    lib.write("Film (2001)/movie.nfo", film("<tag>Rainy Day</tag>"));
+    brain.scan_local_libraries().await.unwrap();
+    let edited = file_at(&brain, "Film (2001)/Film (2001).mp4").await;
+    assert_eq!(edited.nfo.tags, ["Rainy Day"]);
+    assert_eq!((edited.uid, edited.tmdb_id), (file.uid, file.tmdb_id));
+    assert!(found("tag=Date%20Night").await.is_empty());
+    fs::remove_file(lib.cfg.path.join("Show/tvshow.nfo")).unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    let facets = tv.get("library/facets?section=all").await;
+    assert_eq!(facets["tags"], json!(["Rainy Day"]));
+}

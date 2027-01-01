@@ -14,6 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::Deserialize;
+use std::borrow::Borrow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -419,17 +420,19 @@ impl BrainState {
             .collect())
     }
 
-    pub(crate) async fn filter_cards(
+    /// Drop what this viewer may not see: cards, or anything that stands for one.
+    pub(crate) async fn filter_cards<T: Borrow<MediaItem>>(
         &self,
         p: &Profile,
-        mut rows: Vec<&mut Vec<MediaItem>>,
+        mut rows: Vec<&mut Vec<T>>,
     ) -> Result<(), ApiError> {
         if !p.is_restricted() {
             return Ok(());
         }
         let ids: Vec<_> = rows
             .iter()
-            .flat_map(|r| r.iter().map(|c| (c.id.as_str(), c.work_id)))
+            .flat_map(|r| r.iter().map(Borrow::borrow))
+            .map(|c| (c.id.as_str(), c.work_id))
             .collect();
         let batch = self
             .db
@@ -439,6 +442,7 @@ impl BrainState {
         let mut evidence = batch.iter();
         for row in &mut rows {
             row.retain(|card| {
+                let card = card.borrow();
                 let mut e =
                     TitleEvidence::from(evidence.next().expect("one evidence row per card"));
                 e.certification = strictest(card.certification.as_deref(), e.certification);

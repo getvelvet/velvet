@@ -433,7 +433,8 @@ paths:
         `library:{all,movies,tv,anime}`, or `library:{all,movies,tv,anime}:{recent,az}`). `device` lets a phone ask for
         a TV's `print_ready` badges; a TV bearer always means its own TV. `library:*` feeds list the viewer's own local
         and media-server titles, most recently added first unless `:az` or `sort` says otherwise. They are read live on
-        every request and sent with `Cache-Control: private, no-store`. `addoncat:<addon_id>:<type>:<catalog>` feeds are
+        every request and sent with `Cache-Control: private, no-store`. `watch`, `genre`, `tag` and `source` narrow
+        them: a title has to match all that are given, and a blank value is no filter. `addoncat:<addon_id>:<type>:<catalog>` feeds are
         catalogs of custom Stremio addons. Treat the ID as opaque: it is at most 96 bytes, and `<catalog>` is a digest
         when the addon's own catalog ID would not fit. They are `private, no-store` too. While an addon or its
         manifest is unreachable, its last good page is served, or an empty one if there is none. Artwork is always a
@@ -449,13 +450,34 @@ paths:
           in: query
           description: "Overrides the order in a `library:*` feed ID. Other feeds ignore it."
           schema: {type: string, enum: [recent, az]}
+        - name: watch
+          in: query
+          description: >-
+            Narrows a `library:*` feed by the viewer's own progress. A film is one unit and a show has one per episode in
+            the library. `unwatched`: at least one unit isn't watched, paused ones included. `in_progress`: a unit is
+            watched or has a resume point, but not all are watched. Other feeds ignore it.
+          schema: {$ref: "#/components/schemas/LibraryWatchFilter"}
+        - name: genre
+          in: query
+          description: "Narrows a `library:*` feed to one genre, in any case. Other feeds ignore it."
+          schema: {type: string}
+        - name: tag
+          in: query
+          description: "Narrows a `library:*` feed to one `<tag>` of `.nfo` files, in any case. Other feeds ignore it."
+          schema: {type: string}
+        - name: source
+          in: query
+          description: >-
+            Narrows a `library:*` feed to one source, `local:<library_id>` or `adapter:<adapter_id>`. Other feeds ignore
+            it.
+          schema: {type: string}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
       responses:
         "200":
           description: Feed page.
           content: {application/json: {schema: {$ref: "#/components/schemas/FeedPageResponse"}}}
-        "400": {$ref: "#/components/responses/BadRequest", description: "Unknown studio or network shelf, an unknown `library:*` feed or `sort`, or an `addoncat:*` feed that names no enabled catalog of a configured addon."}
+        "400": {$ref: "#/components/responses/BadRequest", description: "Unknown studio or network shelf, an unknown `library:*` feed, `sort` or `watch`, or an `addoncat:*` feed that names no enabled catalog of a configured addon."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404":
@@ -463,6 +485,32 @@ paths:
           description: "Unknown wrestling feed, or the wrestling section is off."
         "409": {$ref: "#/components/responses/ProfileChanged"}
         "502": {$ref: "#/components/responses/Error", description: "`UPSTREAM_ERROR`: the catalog provider failed."}
+
+  /api/v1/library/facets:
+    get:
+      operationId: getLibraryFacets
+      tags: [Browse and discovery]
+      summary: What a Library section can be filtered by
+      description: >-
+        The distinct genres, `.nfo` tags and sources of the titles this viewer may see in the section, for the `genre`,
+        `tag` and `source` parameters of `library:*` feeds. Read live and sent with `Cache-Control: private, no-store`.
+      x-velvet-auth: household
+      security: [{}, {enrolledBearer: []}]
+      parameters:
+        - name: section
+          in: query
+          description: "Default `all`."
+          schema: {type: string, enum: [all, movies, tv, anime]}
+        - {$ref: "#/components/parameters/Device"}
+        - {$ref: "#/components/parameters/Profile"}
+      responses:
+        "200":
+          description: Values in use.
+          content: {application/json: {schema: {$ref: "#/components/schemas/LibraryFacetsResponse"}}}
+        "400": {$ref: "#/components/responses/BadRequest", description: "Unknown `section`."}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {$ref: "#/components/responses/ProfileChanged"}
 
   /api/v1/wrestling/settings:
     get:
@@ -4956,6 +5004,22 @@ components:
           type: array
           description: Kinds the library holds now. Absent while it is empty.
           items: {type: string, enum: [movies, tv, anime]}
+    LibraryWatchFilter: {type: string, enum: [all, unwatched, in_progress]}
+    LibrarySourceFacet:
+      type: object
+      required: [id, label]
+      properties:
+        id: {type: string, description: "`local:<library_id>` or `adapter:<adapter_id>`."}
+        label: {type: string}
+    LibraryFacetsResponse:
+      type: object
+      description: An empty list means the section has no use for that filter.
+      required: [section, genres, tags, sources]
+      properties:
+        section: {type: string, enum: [all, movies, tv, anime]}
+        genres: {type: array, items: {type: string}}
+        tags: {type: array, items: {type: string}}
+        sources: {type: array, items: {$ref: "#/components/schemas/LibrarySourceFacet"}}
     DiscoveryCategory:
       type: object
       required: [id, label, group, section]

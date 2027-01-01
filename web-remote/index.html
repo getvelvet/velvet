@@ -493,9 +493,19 @@
         <span class="tuning-needle" aria-hidden="true"></span>
         <div class="chips shelf-chips" id="shelf-chips" role="radiogroup" aria-label="Shelf picks" hidden></div>
       </div>
+      <div class="library-filters" id="library-filters" role="group" aria-label="Library filters" hidden>
+        <div class="library-watch" id="library-watch" role="radiogroup" aria-label="Watch state"></div>
+        <button type="button" class="text-button library-clear" id="library-clear" hidden>Clear filters</button>
+        <div class="library-picks" id="library-picks" hidden>
+          <select class="library-select" id="library-genre" aria-label="Genre" hidden></select>
+          <select class="library-select" id="library-tag" aria-label="Tag" hidden></select>
+          <select class="library-select" id="library-source" aria-label="Source" hidden></select>
+        </div>
+      </div>
       <p class="search-status browse-status" id="browse-status" role="status"></p>
       <button type="button" class="text-button" id="browse-retry" hidden>Try again</button>
       <button type="button" class="text-button" id="browse-alt" hidden>Show Under 95 Minutes</button>
+      <button type="button" class="text-button" id="browse-unfilter" hidden>Show every title</button>
       <ul class="poster-grid" id="browse-grid" aria-label="Titles"></ul>
       <button type="button" class="btn-secondary browse-more" id="browse-more" hidden>More titles</button>
     </section>

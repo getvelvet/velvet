@@ -73,7 +73,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             nfo_locked INTEGER NOT NULL DEFAULT 0, nfo_title TEXT, nfo_sort_title TEXT,
             nfo_overview TEXT, nfo_aired TEXT, nfo_runtime_mins INTEGER, nfo_set_name TEXT,
             nfo_year INTEGER, poster_path TEXT, backdrop_path TEXT, still_path TEXT, clearlogo_path TEXT,
-            head_hash TEXT,
+            head_hash TEXT, nfo_tags_json TEXT, nfo_genres_json TEXT, nfo_countries_json TEXT,
             UNIQUE(library_id, rel_path)
         );
         CREATE TABLE IF NOT EXISTS local_shows (
@@ -82,6 +82,7 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             overview TEXT, premiered TEXT, certification TEXT, tmdb_id INTEGER, imdb_id TEXT,
             nfo_locked INTEGER NOT NULL DEFAULT 0, poster_path TEXT, backdrop_path TEXT,
             clearlogo_path TEXT, palette_json TEXT, nfo_fp INTEGER NOT NULL,
+            nfo_tags_json TEXT, nfo_genres_json TEXT, nfo_countries_json TEXT,
             UNIQUE(library_id, rel_dir)
         );
         CREATE INDEX IF NOT EXISTS local_shows_tmdb ON local_shows(tmdb_id);
@@ -126,6 +127,12 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         ("local_files", "backdrop_path", "TEXT"),
         ("local_files", "still_path", "TEXT"),
         ("local_files", "clearlogo_path", "TEXT"),
+        ("local_files", "nfo_tags_json", "TEXT"),
+        ("local_files", "nfo_genres_json", "TEXT"),
+        ("local_files", "nfo_countries_json", "TEXT"),
+        ("local_shows", "nfo_tags_json", "TEXT"),
+        ("local_shows", "nfo_genres_json", "TEXT"),
+        ("local_shows", "nfo_countries_json", "TEXT"),
         ("local_file_units", "airs_before_season", "INTEGER"),
         ("local_file_units", "airs_before_episode", "INTEGER"),
         ("local_file_units", "airs_after_season", "INTEGER"),
@@ -158,6 +165,34 @@ pub fn valid_local_show_id(raw: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+
+/// Add `label` unless the list holds it already, in any case. The spelling that
+/// came first stays. Every list of labels (tags, genres, countries) goes
+/// through here, so they compare the same way everywhere.
+pub fn push_label(labels: &mut Vec<String>, label: &str) {
+    if !label.is_empty() && !labels.iter().any(|have| same_label(have, label)) {
+        labels.push(label.to_owned());
+    }
+}
+
+/// Whether two labels differ at most in case.
+pub fn same_label(a: &str, b: &str) -> bool {
+    a == b
+        || a.eq_ignore_ascii_case(b)
+        || (!(a.is_ascii() && b.is_ascii()) && a.to_lowercase() == b.to_lowercase())
+}
+
+/// `NULL` for none: most files have no labels.
+fn labels_json(labels: &[String]) -> Option<String> {
+    (!labels.is_empty()).then(|| serde_json::to_string(labels).expect("strings serialize"))
+}
+
+/// A damaged list counts as none. The next scan writes it again.
+fn labels_at(r: &Row, at: usize) -> Result<Vec<String>> {
+    Ok(r.get::<Option<String>>(at)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default())
 }
 
 /// The show id of a `series:lshow_…` media id (any show spelling).
@@ -225,6 +260,8 @@ pub struct FileRevision {
 /// wins over a provider is decided when a title is read.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LocalNfo {
+    /// The lock of a film, or of the show folder an episode sits in (that is
+    /// what the labels below come from). Episodes carry theirs on the unit.
     pub locked: bool,
     pub title: Option<String>,
     pub sort_title: Option<String>,
@@ -234,6 +271,11 @@ pub struct LocalNfo {
     pub set_name: Option<String>,
     /// A film's own `<year>`, apart from the one in its filename.
     pub year: Option<i64>,
+    /// `<tag>`, `<genre>` and `<country>` of the film, or of the show folder an
+    /// episode sits in. Tags are the user's own: no provider may replace them.
+    pub tags: Vec<String>,
+    pub genres: Vec<String>,
+    pub countries: Vec<String>,
 }
 
 /// Brain artwork paths of images found next to a file.
@@ -294,6 +336,11 @@ pub struct LocalShow {
     pub clearlogo_path: Option<String>,
     pub palette_json: Option<String>,
     pub nfo_fp: i64,
+    /// As in [`LocalNfo`]. Kept off [`Self::media_item`]: a card's genres also
+    /// say what it is (`Anime`, `Wrestling`), which is not a label's to decide.
+    pub tags: Vec<String>,
+    pub genres: Vec<String>,
+    pub countries: Vec<String>,
 }
 
 impl LocalShow {
@@ -514,15 +561,19 @@ const COLS: &str = "f.file_id, f.uid, f.library_id, f.rel_path, f.dev, f.ino, f.
     f.mtime_ns, f.os_hash, f.probed_fp, f.media_kind, f.title, f.year, f.tmdb_id, f.imdb_id,
     f.work_id, f.match_state, f.missing_since, f.certification, f.local_show_id, f.nfo_locked,
     f.nfo_title, f.nfo_sort_title, f.nfo_overview, f.nfo_aired, f.nfo_runtime_mins, f.nfo_set_name,
-    f.poster_path, f.backdrop_path, f.still_path, f.clearlogo_path, f.nfo_year, f.head_hash";
+    f.poster_path, f.backdrop_path, f.still_path, f.clearlogo_path, f.nfo_year, f.head_hash,
+    f.nfo_tags_json, f.nfo_genres_json, f.nfo_countries_json";
 /// Number of columns in [`COLS`]: where a joined query's own columns start.
-const COL_COUNT: usize = 33;
+const COL_COUNT: usize = 36;
 const UNIT_COLS: &str = "u.season, u.episode, u.abs_episode, u.airs_before_season,
     u.airs_before_episode, u.airs_after_season, u.unit_title, u.unit_overview, u.unit_aired,
     u.from_nfo, u.unit_locked, u.unit_runtime_mins";
 const SHOW_COLS: &str = "s.show_id, s.library_id, s.rel_dir, s.media_kind, s.title, s.sort_title,
     s.year, s.overview, s.premiered, s.certification, s.tmdb_id, s.imdb_id, s.nfo_locked,
-    s.poster_path, s.backdrop_path, s.clearlogo_path, s.palette_json, s.nfo_fp";
+    s.poster_path, s.backdrop_path, s.clearlogo_path, s.palette_json, s.nfo_fp,
+    s.nfo_tags_json, s.nfo_genres_json, s.nfo_countries_json";
+/// Number of columns in [`SHOW_COLS`].
+const SHOW_COL_COUNT: usize = 21;
 const LIVE: &str = "FROM local_files f JOIN local_libraries l USING(library_id)
     WHERE l.status = 'online' AND f.missing_since IS NULL";
 
@@ -560,6 +611,9 @@ fn file_row(r: &Row) -> Result<LocalFile> {
             runtime_mins: r.get(25)?,
             set_name: r.get(26)?,
             year: r.get(31)?,
+            tags: labels_at(r, 33)?,
+            genres: labels_at(r, 34)?,
+            countries: labels_at(r, 35)?,
         },
         art: LocalArt {
             poster: r.get(27)?,
@@ -608,6 +662,9 @@ fn show_row(r: &Row) -> Result<LocalShow> {
         clearlogo_path: r.get(15)?,
         palette_json: r.get(16)?,
         nfo_fp: r.get(17)?,
+        tags: labels_at(r, 18)?,
+        genres: labels_at(r, 19)?,
+        countries: labels_at(r, 20)?,
     })
 }
 
@@ -636,8 +693,8 @@ pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews>
     let mut views: HashMap<String, LocalShowView> = HashMap::new();
     while let Some(r) = rows.next().await? {
         let (Ok(season), Ok(episode)) = (
-            u16::try_from(r.get::<i64>(18)?),
-            u16::try_from(r.get::<i64>(19)?),
+            u16::try_from(r.get::<i64>(SHOW_COL_COUNT)?),
+            u16::try_from(r.get::<i64>(SHOW_COL_COUNT + 1)?),
         ) else {
             continue;
         };
@@ -656,9 +713,13 @@ pub(crate) async fn load_show_views(conn: &Connection) -> Result<LocalShowViews>
             view.episodes.push(LocalShowEpisode {
                 season,
                 episode,
-                aired: r.get(20)?,
-                has_nfo: r.get::<i64>(24)? != 0,
-                placement: SpecialPlacement::new(r.get(21)?, r.get(22)?, r.get(23)?),
+                aired: r.get(SHOW_COL_COUNT + 2)?,
+                has_nfo: r.get::<i64>(SHOW_COL_COUNT + 6)? != 0,
+                placement: SpecialPlacement::new(
+                    r.get(SHOW_COL_COUNT + 3)?,
+                    r.get(SHOW_COL_COUNT + 4)?,
+                    r.get(SHOW_COL_COUNT + 5)?,
+                ),
             });
         }
     }
@@ -784,8 +845,9 @@ async fn write_shows(conn: &Connection, changes: &LocalShowChanges, now: &str) -
         conn.prepare_cached(
             "INSERT INTO local_shows (show_id, library_id, rel_dir, media_kind, title, sort_title,
                  year, overview, premiered, certification, tmdb_id, imdb_id, nfo_locked, poster_path,
-                 backdrop_path, clearlogo_path, palette_json, nfo_fp)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+                 backdrop_path, clearlogo_path, palette_json, nfo_fp,
+                 nfo_tags_json, nfo_genres_json, nfo_countries_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
              ON CONFLICT(show_id) DO UPDATE SET library_id=excluded.library_id,
                  rel_dir=excluded.rel_dir, media_kind=excluded.media_kind, title=excluded.title,
                  sort_title=excluded.sort_title, year=excluded.year, overview=excluded.overview,
@@ -793,7 +855,9 @@ async fn write_shows(conn: &Connection, changes: &LocalShowChanges, now: &str) -
                  tmdb_id=excluded.tmdb_id, imdb_id=excluded.imdb_id,
                  nfo_locked=excluded.nfo_locked, poster_path=excluded.poster_path,
                  backdrop_path=excluded.backdrop_path, clearlogo_path=excluded.clearlogo_path,
-                 palette_json=excluded.palette_json, nfo_fp=excluded.nfo_fp",
+                 palette_json=excluded.palette_json, nfo_fp=excluded.nfo_fp,
+                 nfo_tags_json=excluded.nfo_tags_json, nfo_genres_json=excluded.nfo_genres_json,
+                 nfo_countries_json=excluded.nfo_countries_json",
         )
         .await?
         .execute(params![
@@ -814,7 +878,10 @@ async fn write_shows(conn: &Connection, changes: &LocalShowChanges, now: &str) -
             s.backdrop_path.as_deref(),
             s.clearlogo_path.as_deref(),
             s.palette_json.as_deref(),
-            s.nfo_fp
+            s.nfo_fp,
+            labels_json(&s.tags),
+            labels_json(&s.genres),
+            labels_json(&s.countries)
         ])
         .await?;
         write_show_card(conn, s, now).await?;
@@ -898,6 +965,21 @@ impl VelvetDb {
             out.insert(r.get(0)?);
         }
         Ok(out)
+    }
+
+    /// The `(season, episode)` numbers of every live file, by file id.
+    pub async fn local_episode_numbers(&self) -> Result<HashMap<String, Vec<(u16, u16)>>> {
+        let conn = self.lock_conn().await?;
+        let rows = conn
+            .query(
+                "SELECT u.file_id, u.season, u.episode FROM local_file_units u
+                 JOIN local_files f ON f.file_id = u.file_id
+                 JOIN local_libraries l USING(library_id)
+                 WHERE l.status = 'online' AND f.missing_since IS NULL",
+                (),
+            )
+            .await?;
+        episode_numbers(rows).await
     }
 
     /// Live indexed episode units of one show across online local libraries.
@@ -1838,6 +1920,22 @@ fn placeholders(n: usize) -> String {
     list.join(",")
 }
 
+/// `(source id, season, episode)` rows, without numbers no episode can have.
+pub(crate) async fn episode_numbers(
+    mut rows: crate::sqlite::Rows,
+) -> Result<HashMap<String, Vec<(u16, u16)>>> {
+    let mut out: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
+    while let Some(r) = rows.next().await? {
+        if let (Ok(season), Ok(episode @ 1..)) = (
+            u16::try_from(r.get::<i64>(1)?),
+            u16::try_from(r.get::<i64>(2)?),
+        ) {
+            out.entry(r.get(0)?).or_default().push((season, episode));
+        }
+    }
+    Ok(out)
+}
+
 fn overlay_keys(
     tmdb_ids: &[i64],
     imdb_ids: &[&str],
@@ -1884,9 +1982,10 @@ const UPSERT_FILE: &str = "INSERT INTO local_files
     (file_id, uid, library_id, rel_path, dev, ino, size_bytes, mtime_ns, os_hash, probed_fp,
     media_kind, title, year, tmdb_id, imdb_id, work_id, match_state, missing_since, indexed_at, certification,
     local_show_id, nfo_locked, nfo_title, nfo_sort_title, nfo_overview, nfo_aired, nfo_runtime_mins,
-    nfo_set_name, poster_path, backdrop_path, still_path, clearlogo_path, nfo_year, head_hash)
+    nfo_set_name, poster_path, backdrop_path, still_path, clearlogo_path, nfo_year, head_hash,
+    nfo_tags_json, nfo_genres_json, nfo_countries_json)
     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?19,
-        ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)
+        ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36)
      ON CONFLICT(file_id) DO UPDATE SET library_id=excluded.library_id, rel_path=excluded.rel_path,
      dev=excluded.dev, ino=excluded.ino, size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns,
      head_hash=excluded.head_hash,
@@ -1904,6 +2003,8 @@ const UPSERT_FILE: &str = "INSERT INTO local_files
      nfo_overview=excluded.nfo_overview, nfo_aired=excluded.nfo_aired, nfo_runtime_mins=excluded.nfo_runtime_mins,
      nfo_set_name=excluded.nfo_set_name, poster_path=excluded.poster_path, backdrop_path=excluded.backdrop_path,
      still_path=excluded.still_path, clearlogo_path=excluded.clearlogo_path, nfo_year=excluded.nfo_year,
+     nfo_tags_json=excluded.nfo_tags_json, nfo_genres_json=excluded.nfo_genres_json,
+     nfo_countries_json=excluded.nfo_countries_json,
      missing_since=NULL, indexed_at=excluded.indexed_at";
 const DELETE_FILE_UNITS: &str = "DELETE FROM local_file_units WHERE file_id=?1";
 const INSERT_FILE_UNIT: &str = "INSERT INTO local_file_units
@@ -2014,7 +2115,10 @@ async fn write_scan(
                 f.art.still.as_deref(),
                 f.art.clearlogo.as_deref(),
                 f.nfo.year,
-                f.head_hash.as_deref()
+                f.head_hash.as_deref(),
+                labels_json(&f.nfo.tags),
+                labels_json(&f.nfo.genres),
+                labels_json(&f.nfo.countries)
             ])
             .await?;
         delete_file_units.execute((f.file_id.as_str(),)).await?;
@@ -2293,6 +2397,9 @@ mod tests {
             clearlogo_path: None,
             palette_json: None,
             nfo_fp: 1,
+            tags: vec![],
+            genres: vec![],
+            countries: vec![],
         }
     }
 
@@ -2507,6 +2614,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stamp >> 16, crate::SCHEMA_EPOCH);
+    }
+
+    #[tokio::test]
+    async fn the_previous_schema_gains_labels_that_the_next_scan_fills_in() {
+        let (db, dir) = test_db("local-labels-upgrade").await;
+        let path = dir.0.join("velvet.db");
+        let mut old = episode(1, SHOW);
+        old.file.nfo.title = Some("Pilot".into());
+        old.file.certification = Some("TV-PG".into());
+        scan(&db, std::slice::from_ref(&old), vec![show(SHOW, "Show")]).await;
+        {
+            // The local tables as schema 0x560F had them.
+            let conn = db.lock_write_conn().await.unwrap();
+            for table in ["local_files", "local_shows"] {
+                for column in ["nfo_tags_json", "nfo_genres_json", "nfo_countries_json"] {
+                    conn.execute(format!("ALTER TABLE {table} DROP COLUMN {column}"), ())
+                        .await
+                        .unwrap();
+                }
+            }
+            let cookie = crate::read_integer_pragma(&conn, "PRAGMA schema_version")
+                .await
+                .unwrap();
+            let stamp = (0x560F_i64 << 16) | (cookie & 0xFFFF);
+            conn.execute(format!("PRAGMA user_version = {stamp}"), ())
+                .await
+                .unwrap();
+        }
+        drop(db);
+
+        let db = VelvetDb::open(&path).await.unwrap();
+        assert!(dir.0.join("velvet.db.pre-560f").exists());
+        {
+            let conn = db.lock_conn().await.unwrap();
+            let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version")
+                .await
+                .unwrap();
+            assert_eq!(stamp >> 16, 0x5610);
+        }
+        let migrated = db.local_file("f001").await.unwrap().unwrap();
+        assert_eq!(migrated.nfo, old.file.nfo);
+        assert_eq!(migrated.certification, old.file.certification);
+        assert_eq!(db.local_shows().await.unwrap(), [show(SHOW, "Show")]);
+
+        let words = |list: &[&str]| list.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        old.file.nfo.tags = words(&["Movie Night", "\"4K\""]);
+        old.file.nfo.genres = words(&["Comédie"]);
+        old.file.nfo.countries = words(&["France"]);
+        let mut labelled = show(SHOW, "Show");
+        labelled.tags.clone_from(&old.file.nfo.tags);
+        labelled.genres.clone_from(&old.file.nfo.genres);
+        labelled.countries.clone_from(&old.file.nfo.countries);
+        scan(&db, std::slice::from_ref(&old), vec![labelled.clone()]).await;
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        let rows = db.local_browse_rows().await.unwrap();
+        assert_eq!(rows[0].file.nfo, old.file.nfo);
+        assert_eq!(db.local_shows().await.unwrap(), [labelled.clone()]);
+        // The episodes a show is joined with still sit behind its own columns.
+        let view = db.local_show_view(SHOW).unwrap();
+        assert_eq!(view.show, labelled);
+        assert_eq!((view.episodes[0].season, view.episodes[0].episode), (1, 1));
+        assert!(view.show.media_item().genres.is_empty());
+
+        // Taking the labels out of the file takes them off the row.
+        scan(&db, &[episode(1, SHOW)], vec![show(SHOW, "Show")]).await;
+        let file = db.local_file("f001").await.unwrap().unwrap();
+        assert_eq!(file.nfo, LocalNfo::default());
+        assert_eq!(db.local_shows().await.unwrap(), [show(SHOW, "Show")]);
+    }
+
+    #[test]
+    fn labels_differ_by_more_than_case() {
+        let mut labels = Vec::new();
+        for label in ["Été", "été", "", "ÉTÉ", "ete", "Ete"] {
+            push_label(&mut labels, label);
+        }
+        assert_eq!(labels, ["Été", "ete"]);
     }
 
     #[tokio::test]

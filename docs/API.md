@@ -129,8 +129,8 @@ to say.
 ### Caching
 
 - Replies about a selected viewer, and every reply from `/api/v1/profiles` and `/api/v1/radar`, are
-  `Cache-Control: private, no-store`. So are `library:*` and `addoncat:*` feeds and any discovery catalog that
-  reflects a library or an addon.
+  `Cache-Control: private, no-store`. So are `library:*` and `addoncat:*` feeds, library facets, and any
+  discovery catalog that reflects a library or an addon.
 - Plans, Watch Here, household and playback preferences, Saved, wrestling, and local, media-server and addon
   routes also add `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`. This covers their
   errors too, because even a refusal says something about the household.
@@ -630,6 +630,26 @@ empty. While any local library, media server or custom addon is enabled, a catal
 `library:*` feeds list the viewer's own local and media-server titles, most recently added first unless `:az` or
 `sort` says otherwise. They are read live on every request and sent with `Cache-Control: private, no-store`.
 
+`watch`, `genre`, `tag` and `source` narrow a `library:*` feed. A title has to match all that are given, and pages
+count only titles that do. A blank value is no filter. `genre` and `tag` match a whole value in any case, `source` an
+exact ID; [`GET /api/v1/library/facets`](#get-apiv1libraryfacets) lists the values in use. A value nothing has gives an
+empty page, and a title the viewer may not see is never in one.
+
+`watch` goes by the viewer's own progress, in units: a film is one, and a show has one for each episode in the library,
+specials included. Episodes watched elsewhere that the library lacks don't count.
+
+| `watch` | Films | Shows |
+| --- | --- | --- |
+| `unwatched` | Not finished. A paused film is still unwatched. | At least one episode in the library isn't watched. |
+| `in_progress` | Has a resume point, as in Continue Watching. | An episode is watched or has a resume point, but not all are watched. |
+
+So every title in progress is also unwatched, and one watched to the end is neither. For Guest everything is unwatched
+and nothing is in progress.
+
+A title's `genre` values come from the catalog, its media server and its `.nfo` files together. Where the `.nfo` has
+precedence (`prefer_nfo`, or `<lockdata>true</lockdata>`) and names any genre, only its own count. `tag` values are the
+`<tag>`s of its `.nfo` files. They never come from a catalog, and no catalog refresh changes them.
+
 `addoncat:<addon_id>:<type>:<catalog>` feeds are catalogs of custom Stremio addons. Treat the ID as opaque: it is at
 most 96 bytes, and `<catalog>` is a digest when the addon's own catalog ID would not fit. They are `private, no-store`
 too. While an addon or its manifest is unreachable, its last good page is served, or an empty one if there is none; a
@@ -643,12 +663,37 @@ knows them, and are `series:tt…` and `movie:tt…` until then.
   - `page` (number): 1-based page. Default `1`.
   - `device` (string): TV to evaluate for.
   - `sort` (string): `recent` or `az`. Overrides the order in a `library:*` feed ID. Other feeds ignore it.
+  - `watch` (string): `all`, `unwatched` or `in_progress`. Default `all`. `library:*` feeds only, like the three below.
+  - `genre` (string): a genre.
+  - `tag` (string): an `.nfo` tag.
+  - `source` (string): `local:<library_id>` or `adapter:<adapter_id>`.
 - **Returns:** `200` `FeedPageResponse`.
 - **Errors:**
-  - `400` Unknown studio or network shelf, an unknown `library:*` feed or `sort`, or an `addoncat:*` feed whose addon
-    is not configured, no longer lists that catalog, or has it switched off.
+  - `400` Unknown studio or network shelf, an unknown `library:*` feed, `sort` or `watch`, or an `addoncat:*` feed whose
+    addon is not configured, no longer lists that catalog, or has it switched off.
   - `404` Unknown wrestling feed, or the wrestling section is off.
   - `502` `UPSTREAM_ERROR`: the catalog provider failed.
+
+### `GET /api/v1/library/facets`
+
+**What a Library section can be filtered by.** The distinct genres, `.nfo` tags and sources of the titles this viewer
+may see in the section, read live and sent with `Cache-Control: private, no-store`. Values are sorted, and spelled as
+first found. An empty list means that filter has no use: hide it. All are empty for a viewer without a library.
+
+- **Auth:** Household.
+- **Query:** `section` (string): `all`, `movies`, `tv` or `anime`. Default `all`.
+- **Returns:** `200` `LibraryFacetsResponse`.
+
+  ```ts
+  {
+    section: "all" | "movies" | "tv" | "anime",
+    genres: string[],
+    tags: string[],
+    sources: { id: string, label: string }[] // id as `source` takes it
+  }
+  ```
+
+- **Errors:** `400` Unknown `section`.
 
 ### `GET /api/v1/wrestling/settings`
 

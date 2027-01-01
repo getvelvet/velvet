@@ -1199,7 +1199,7 @@
 
   // Only attach a viewer to personal Brain routes. Setup, artwork, provider URLs
   // and an already-issued Watch Here lease must never inherit a new room.
-  const PERSONAL_PATH = /^\/api\/v1\/(?:system\/status|diagnostics|home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
+  const PERSONAL_PATH = /^\/api\/v1\/(?:system\/status|diagnostics|home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|library\/facets|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
   const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|diagnostics|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/(?:audience|profile))?(?:\?|$)/;
   const SETUP_PIN_RETRY_PATH = /^\/api\/v1\/(?:setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/profile)?(?:\?|$)/;
 
@@ -4937,6 +4937,8 @@
         timeoutMs: 12000,
       });
       const removalId = cleanString(res?.removal_id);
+      // The Library behind the sheet changed even if the sheet was closed meanwhile.
+      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
       if (gen !== detail.gen) return;
       detail.title = { ...detail.title, watched: false, progressPct: null, progressSecs: null };
       renderTitleHeader(detail.title);
@@ -4955,6 +4957,7 @@
             });
             loadContinue();
             if (browse.feed?.startsWith("history_")) loadFeed(browse.feed);
+            refreshWatchFilteredLibrary();
             toast("Restored to history");
           } catch {
             if (epoch === profiles.epoch) toast("Couldn’t restore history");
@@ -6152,6 +6155,7 @@
       });
       toast(watched ? "Marked as watched" : "Marked unwatched");
       loadContinue();
+      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
     } catch {
       // Only put it back if this film is still the one on screen and nobody changed it since.
       if (detail.title === title && title.watched === watched) {
@@ -6735,6 +6739,7 @@
     const watched = !ep.watched;
     const before = snapshotWatch(ep);
     const gen = detail.gen;
+    const epoch = profiles.epoch;
     haptic();
     setWatchedState(ep, watched);
     const check = refreshEpisodeRow(ep);
@@ -6744,6 +6749,7 @@
       await postWatched(episodeWatchedBody(ep, watched));
       toast(watched ? "Marked as watched" : "Marked unwatched");
       loadContinue();
+      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
       refreshDetailNextUp(gen);
     } catch {
       if (gen === detail.gen && ep.watched === watched) {
@@ -6777,6 +6783,7 @@
     const before = aired.map((ep) => [ep, snapshotWatch(ep)]);
     const gen = detail.gen;
     const seasonGen = detail.seasonGen;
+    const epoch = profiles.epoch;
     haptic();
     // Only rows that actually flip to watched can draw; drawVisibleChecks keeps it to a few on screen.
     const rows = episodeRowIndex();
@@ -6793,6 +6800,7 @@
       await postWatched(body);
       toast(watched ? `${season.label} marked as watched` : `${season.label} marked unwatched`);
       loadContinue();
+      if (epoch === profiles.epoch) refreshWatchFilteredLibrary();
       refreshDetailNextUp(gen);
     } catch {
       if (gen === detail.gen && seasonGen === detail.seasonGen) {
@@ -6836,6 +6844,7 @@
    */
   function applyWatchedChanged(event) {
     loadContinue();
+    refreshWatchFilteredLibrary();
     if (!titleSheet.open || !detail.title) return;
     const mediaId = cleanString(event.media_id);
     const workId = positiveInt(event.work_id);
@@ -7703,12 +7712,25 @@
     return groups;
   }
 
+  const LIBRARY_WATCH = [["all", "All"], ["unwatched", "Unwatched"], ["in_progress", "In Progress"]];
+  function anyTitle() {
+    return { watch: "all", genre: "", tag: "", source: "" };
+  }
+  function noFacets(scope = "") {
+    return { scope, genre: [], tag: [], source: [] };
+  }
+
   const browse = {
     loaded: false,
     section: "movies",
     userPickedSection: false,
     library: { enabled: false, libraryOnly: false, sections: [] },
     librarySort: "recent",
+    filters: anyTitle(), // what the Library shelf is narrowed to
+    facets: noFacets(), // what it can be narrowed by
+    facetsGen: 0,
+    facetsAbort: null,
+    facetsLoad: null, // settles once the newest facets request has
     groupKey: null,
     chipId: null,
     categories: [],
@@ -8088,6 +8110,7 @@
     if (user) browse.userPickedSection = true;
     if (!force && section === browse.section && browse.groupKey) return;
     browse.section = section;
+    if (section !== "library") resetLibraryFilters();
     syncBrowseSectionRadios(section);
     syncBrowseSectionThumb({ scroll: true });
     const groups = shelfGroupsFor(section, browse.categories, { lightsOut: savedLightsOut(), includeHistory: true, library: browse.library });
@@ -8130,6 +8153,7 @@
     const sameGroup = browse.groupKey === group.key;
     const shown = browse.selection.get(browse.section)?.chipId;
     browse.groupKey = group.key;
+    renderLibraryFilters();
     for (const chip of $("shelf-groups").children) {
       const checked = chip.dataset.key === group.key;
       chip.setAttribute("aria-checked", String(checked));
@@ -8212,6 +8236,7 @@
     } else centerChip(row, [...row.children].find((chip) => chip.dataset.id === active));
     browse.chipsPlace = place;
     browse.selection.set(browse.section, { groupKey: group.key, chipId: active });
+    if (browse.section === "library") browse.facetsLoad = loadLibraryFacets(group.key);
     // Same shelf as before the chips were rebuilt: its titles and scroll position still stand.
     if (keepFeed && sameGroup && shown === active) return;
     const feed = group.feed || active;
@@ -8221,6 +8246,150 @@
       setText($("browse-status"), "Nothing on this shelf yet.");
     }
   }
+
+  /* ---------- Quick Library filters ---------- */
+
+  const LIBRARY_PICKS = ["genre", "tag", "source"];
+
+  function libraryPicked() {
+    return LIBRARY_PICKS.some((key) => browse.filters[key]);
+  }
+
+  function libraryFiltered() {
+    return browse.filters.watch !== "all" || libraryPicked();
+  }
+
+  /**
+   * What was picked on one Library shelf may not exist on the next. Wait until that shelf's
+   * lists have dropped it, so the first page asked for is the one that will be shown.
+   */
+  async function libraryPicksSettled(gen) {
+    let load = null;
+    while (gen === browse.gen && libraryPicked() && browse.facets.scope !== browse.groupKey && load !== browse.facetsLoad) {
+      load = browse.facetsLoad;
+      await load;
+    }
+  }
+
+  /** Watching something moves titles between watch states, and with them every page of the shelf. */
+  function refreshWatchFilteredLibrary() {
+    if (browse.filters.watch !== "all" && browse.feed?.startsWith("library:")) loadFeed(browse.feed);
+  }
+
+  /** Forget the filters and what they were picked from: another viewer may not see either. */
+  function resetLibraryFilters() {
+    browse.facetsAbort?.abort();
+    browse.facetsGen++;
+    browse.filters = anyTitle();
+    browse.facets = noFacets();
+  }
+
+  function facetsFrom(scope, raw) {
+    const words = (list) => (Array.isArray(list) ? list : []).map(cleanString).filter(Boolean)
+      .map((value) => ({ value, label: value }));
+    return {
+      scope,
+      genre: words(raw?.genres),
+      tag: words(raw?.tags),
+      source: (Array.isArray(raw?.sources) ? raw.sources : [])
+        .filter((s) => cleanString(s?.id))
+        .map((s) => ({ value: s.id, label: cleanString(s.label) || s.id })),
+    };
+  }
+
+  /** A list only earns its place with something to choose: one source is the whole library. */
+  function libraryOptions(key) {
+    const options = browse.facets[key];
+    return options.length > (key === "source" ? 1 : 0) ? options : [];
+  }
+
+  function renderLibraryFilters() {
+    $("library-filters").hidden = browse.section !== "library" || !browse.groupKey;
+    for (const pill of $("library-watch").children) {
+      const checked = pill.dataset.watch === browse.filters.watch;
+      pill.setAttribute("aria-checked", String(checked));
+      pill.tabIndex = checked ? 0 : -1;
+    }
+    for (const [key, any] of [["genre", "Genre"], ["tag", "Tag"], ["source", "Source"]]) {
+      const select = $(`library-${key}`);
+      const options = libraryOptions(key);
+      select.hidden = options.length === 0;
+      // Rebuilding the same list would close it under the viewer's finger.
+      const shown = JSON.stringify(options);
+      if (select.dataset.options !== shown) {
+        select.dataset.options = shown;
+        select.replaceChildren(...[{ value: "", label: any }, ...options].map(({ value, label }) => {
+          const option = element("option", "", label);
+          option.value = value;
+          return option;
+        }));
+      }
+      select.value = browse.filters[key];
+      select.dataset.active = String(Boolean(browse.filters[key]));
+    }
+    $("library-picks").hidden = LIBRARY_PICKS.every((key) => libraryOptions(key).length === 0);
+    $("library-clear").hidden = !libraryFiltered();
+  }
+
+  async function loadLibraryFacets(scope) {
+    browse.facetsAbort?.abort();
+    const abort = new AbortController();
+    browse.facetsAbort = abort;
+    const gen = ++browse.facetsGen;
+    const res = await getJson(`/api/v1/library/facets?section=${encodeURIComponent(scope)}`, abort.signal).catch(() => null);
+    if (gen !== browse.facetsGen) return;
+    // No answer says nothing new about the same shelf.
+    const sameShelf = browse.facets.scope === scope;
+    if (!res && sameShelf) return;
+    browse.facets = facetsFrom(scope, res);
+    // What this shelf has none of can't stay picked, least of all in a list that is now hidden.
+    let dropped = false;
+    for (const key of LIBRARY_PICKS) {
+      const picked = browse.filters[key];
+      if (!picked) continue;
+      // Genres and tags may be spelled in another case here. A source is an exact id.
+      const same = key === "source"
+        ? (value) => value === picked
+        : (value) => value.toLowerCase() === picked.toLowerCase();
+      browse.filters[key] = libraryOptions(key).find(({ value }) => same(value))?.value || "";
+      dropped ||= !browse.filters[key];
+    }
+    renderLibraryFilters();
+    // The first page of a new shelf is still waiting for this (libraryPicksSettled).
+    if (dropped && sameShelf && browse.feed?.startsWith("library:")) loadFeed(browse.feed);
+  }
+
+  function filterLibrary(change) {
+    Object.assign(browse.filters, change);
+    renderLibraryFilters();
+    if (browse.feed?.startsWith("library:")) loadFeed(browse.feed);
+  }
+
+  function clearLibraryFilters() {
+    haptic();
+    filterLibrary(anyTitle());
+    // The button that was pressed is gone now.
+    [...$("library-watch").children][0]?.focus?.();
+  }
+
+  $("library-watch").replaceChildren(...LIBRARY_WATCH.map(([watch, label]) => {
+    const pill = element("button", "chip quiet", label);
+    pill.type = "button";
+    pill.dataset.watch = watch;
+    pill.setAttribute("role", "radio");
+    pill.addEventListener("click", () => {
+      hapticDetent();
+      if (watch !== browse.filters.watch) filterLibrary({ watch });
+    });
+    return pill;
+  }));
+  for (const key of LIBRARY_PICKS) {
+    const select = $(`library-${key}`);
+    select.addEventListener("change", () => filterLibrary({ [key]: select.value }));
+  }
+  $("library-clear").addEventListener("click", clearLibraryFilters);
+  $("browse-unfilter").addEventListener("click", clearLibraryFilters);
+  renderLibraryFilters();
 
   /** A `lights:` chip id as minutes (null for Off), or undefined when it isn't a time. */
   function lightsOutFromChip(id) {
@@ -8238,6 +8407,7 @@
    */
   function openShelf(id) {
     $("browse-alt").hidden = true;
+    $("browse-unfilter").hidden = true;
     const mins = lightsOutFromChip(id);
     if (mins === undefined) {
       loadFeed(id);
@@ -8413,6 +8583,7 @@
     const grid = $("browse-grid");
     const more = $("browse-more");
     $("browse-retry").hidden = true;
+    $("browse-unfilter").hidden = true;
     more.hidden = true;
     if (!append) {
       $("browse-alt").hidden = true;
@@ -8433,7 +8604,18 @@
     const params = new URLSearchParams({ page: String(page) });
     // "4K ready" and similar per-TV facts on Tonight shelves are for the TV you're browsing for.
     if (feed.startsWith("tonight:") && activeDevice()?.id) params.set("device", activeDevice().id);
+    let filtered = false;
     try {
+      if (feed.startsWith("library:")) {
+        await libraryPicksSettled(gen);
+        if (gen !== browse.gen) return;
+        filtered = libraryFiltered();
+      }
+      if (filtered) {
+        for (const [key, value] of Object.entries(browse.filters)) {
+          if (value && !(key === "watch" && value === "all")) params.set(key, value);
+        }
+      }
       const res = await getJson(`/api/v1/feed/${encodeURIComponent(feed)}?${params}`, abort.signal);
       if (gen !== browse.gen) return;
       const seen = new Set(append ? [...grid.children].map((li) => li.dataset.id) : []);
@@ -8471,6 +8653,10 @@
       else if (feed.startsWith("history_")) setText($("browse-status"), "Nothing watched here yet.");
       else if (feed.startsWith("radar_")) setText($("browse-status"), "Nothing waiting on Release Radar yet. Tap Release Radar on any title to watch for it.");
       else if (feed.startsWith("saved_")) setText($("browse-status"), "Nothing saved here yet. Tap Save on any title to keep it here.");
+      else if (filtered) {
+        setText($("browse-status"), "No titles match these filters.");
+        $("browse-unfilter").hidden = false;
+      }
       else if (feed.startsWith("library:")) setText($("browse-status"), "Your library is empty. Scan a local folder or sync a media server from Velvet setup to see titles here.");
       else setText($("browse-status"), "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
     } catch (error) {
@@ -8543,6 +8729,7 @@
   radioKeys($("browse-sections"));
   radioKeys($("shelf-groups"));
   radioKeys($("shelf-chips"));
+  radioKeys($("library-watch"));
 
   /* ---------- Opt-in Wrestling ---------- */
 
@@ -21419,6 +21606,7 @@
     browse.gen++;
     browse.savedRemovals = null;
     browse.loaded = false;
+    resetLibraryFilters();
     browse.categories = [];
     browse.anime = [];
     browse.feed = null;
@@ -21429,6 +21617,8 @@
     $("browse-more").hidden = true;
     $("browse-retry").hidden = true;
     $("browse-alt").hidden = true;
+    $("browse-unfilter").hidden = true;
+    renderLibraryFilters();
     setText($("browse-status"), "");
     seasonData = null;
   }

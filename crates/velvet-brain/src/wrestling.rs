@@ -29,6 +29,7 @@
 //! neutral titles and no overviews or stills, and Up Next never slides over
 //! a finish.
 
+use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -387,9 +388,9 @@ pub fn work_visible(work: &WorkRecord, enabled: bool) -> bool {
 }
 
 /// Drop wrestling cards when the section is off.
-pub fn retain_visible(items: &mut Vec<MediaItem>, enabled: bool) {
+pub fn retain_visible<T: Borrow<MediaItem>>(items: &mut Vec<T>, enabled: bool) {
     if !enabled {
-        items.retain(|item| !is_wrestling_item(item));
+        items.retain(|item| !is_wrestling_item(item.borrow()));
     }
 }
 
@@ -407,13 +408,16 @@ fn card_work_id(item: &MediaItem) -> Option<i64> {
 /// [`retain_visible`] that also asks the works graph: a card whose work is
 /// in the wrestling domain is dropped while the section is off, even when
 /// the card itself (a cached `work:<id>` copy) carries no other marker.
-pub async fn retain_visible_works(state: &BrainState, items: &mut Vec<MediaItem>) {
+pub async fn retain_visible_works<T: Borrow<MediaItem>>(state: &BrainState, items: &mut Vec<T>) {
     let enabled = state.wrestling_enabled();
     retain_visible(items, enabled);
     if enabled {
         return;
     }
-    let mut ids: Vec<i64> = items.iter().filter_map(card_work_id).collect();
+    let mut ids: Vec<i64> = items
+        .iter()
+        .filter_map(|item| card_work_id(item.borrow()))
+        .collect();
     if ids.is_empty() {
         return;
     }
@@ -431,7 +435,7 @@ pub async fn retain_visible_works(state: &BrainState, items: &mut Vec<MediaItem>
         }
     };
     if !hidden.is_empty() {
-        items.retain(|item| card_work_id(item).is_none_or(|id| !hidden.contains(&id)));
+        items.retain(|item| card_work_id(item.borrow()).is_none_or(|id| !hidden.contains(&id)));
     }
 }
 
