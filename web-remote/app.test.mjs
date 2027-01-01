@@ -10640,6 +10640,7 @@ function protectedSetupFixture(setupToken, state) {
     "GET /api/v1/setup/plugins": guard("plugins", { plugins: [] }),
     "GET /api/v1/diagnostics": guard("diagnostics", { version: "0.8.0", brain_name: "Secret Brain", slots: [], devices: [], plugins: [], addons: [], adapters: [], recent_resolves: [] }),
     "GET /api/v1/streams/lan/telemetry": guard("telemetry", {}),
+    "POST /api/v1/setup/addons/validate": guard("verify", { valid: true, status: "ok" }),
     "POST /api/v1/setup/validate": guard("validate", { valid: true, account }),
     "POST /api/v1/setup/secrets": guard("secrets", { slot: "tmdb", configured: true, validated: true }),
   });
@@ -10690,8 +10691,9 @@ test("GHSA-c28x review: an expired setup token clears everything Setup loaded, a
   await loadEverything();
   state.hold = ["status", "addons", "libraries"];
   await openTab("setup");
-  state.hold = ["validate"];
+  state.hold = ["validate", "verify"];
   button("Test").dispatch("click");
+  findAll(node("setup-groups"), (n) => n.type === "button" && lockFixtureText(n).trim() === "Verify")[0].dispatch("click");
   await settle();
   state.hold = null;
   state.expired = true;
@@ -10703,7 +10705,7 @@ test("GHSA-c28x review: an expired setup token clears everything Setup loaded, a
   await settle();
   assertCleared("after the 401");
   assert.equal(findAll(node("setup-groups"), (n) => n.id === "secret-tmdb")[0].value, "half-typed-key");
-  for (const reply of ["status", "addons", "libraries", "validate"]) late[reply]();
+  for (const reply of ["status", "addons", "libraries", "validate", "verify"]) late[reply]();
   await settle();
   assertCleared("after the late replies");
 
@@ -10735,6 +10737,37 @@ test("GHSA-c28x review: a late 401 from before the unlock leaves the unlocked pa
   assert.equal(node("setup-token-gate").hidden, true);
   assert.doesNotMatch(lockFixtureText(node("setup-groups")), /Unlock Brain settings/);
   assert.equal(Boolean(button("Test").disabled), false, "Test is ready to use again");
+});
+
+test("GHSA-c28x review: a late 401 frees the Save & Verify button that an unlock rebuilt", async () => {
+  const state = { expired: false, hold: null };
+  const { connect, remote, node, late, unlock } = protectedSetupFixture("a1".repeat(32), state);
+  await connect();
+  remote.api.openSetupSheet("setup");
+  await settle();
+  const find = (pred) => findAll(node("setup-groups"), pred)[0];
+  const keyForm = () => find((n) => n.className === "secret-form");
+  const saveButton = () => findAll(keyForm(), (n) => n.type === "submit")[0];
+
+  state.hold = ["secrets"];
+  const before = saveButton();
+  find((n) => n.id === "secret-tmdb").value = "old-key";
+  keyForm().dispatch("submit", { preventDefault() {} });
+  await settle();
+  state.hold = null;
+  await unlock();
+  assert.notEqual(saveButton(), before, "the unlock rebuilt the card");
+  assert.equal(saveButton().disabled, true);
+
+  const input = find((n) => n.id === "secret-tmdb");
+  input.value = "typed-after-unlock";
+  late.secrets();
+  await settle();
+  assert.equal(saveButton().disabled, false);
+  assert.match(lockFixtureText(saveButton()), /Save & Verify/);
+  assert.equal(saveButton().getAttribute("aria-busy"), null);
+  assert.equal(find((n) => n.id === "secret-tmdb").value, "typed-after-unlock");
+  assert.equal(node("toast-text").textContent, "Brain settings unlocked");
 });
 
 test("Issue #39: same-viewer policy_rev change invalidates phone caches without disrupting unrelated edits or playback prefs", async () => {

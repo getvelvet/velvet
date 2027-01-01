@@ -10190,6 +10190,12 @@
         setBusyLabel(submitBtn, false, "Verifying…", "Save & Verify");
       }
       if (cancelBtn) cancelBtn.disabled = false;
+      // An unlock may have rebuilt the card meanwhile. Free the form on screen, and keep what it holds.
+      if (ui.saveForm && ui.saveForm.submit !== submitBtn) {
+        ui.saveForm.submit.disabled = false;
+        setBusyLabel(ui.saveForm.submit, false, "Verifying…", "Save & Verify");
+        if (ui.saveForm.cancel) ui.saveForm.cancel.disabled = false;
+      }
       if (lateSlotReply(session, err)) return;
       if (requestSetupUnlock(err)) {
         // Keep the pasted key in the input so the user doesn't have to re-paste after unlocking.
@@ -10374,9 +10380,11 @@
       submit.textContent = "Save & Verify";
     }
     actions.append(submit);
+    ui.saveForm = { submit, cancel: null };
 
     if (canCancel) {
       const cancel = element("button", "btn-ghost", "Cancel");
+      ui.saveForm.cancel = cancel;
       cancel.type = "button";
       cancel.disabled = Boolean(ui.busy);
       cancel.addEventListener("click", () => {
@@ -11443,6 +11451,7 @@
 
   async function verifyAddon(addon) {
     const ui = getAddonUi(addon.id);
+    const session = setupSession;
     const revision = addonsRevision;
     const savingAtStart = Boolean(ui.catalogSave);
     ui.busy = "verifying";
@@ -11457,6 +11466,11 @@
         timeoutMs: 25000,
       });
       ui.busy = null;
+      // Setup was locked or its token expired while the Brain was checking.
+      if (session !== setupSession) {
+        rerenderAddonCard(addon.id);
+        return;
+      }
       const valid = res?.valid === true;
       const status = (cleanText(res?.status) || (valid ? "ok" : "invalid")).toLowerCase();
       const problem = cleanText(res?.problem);
