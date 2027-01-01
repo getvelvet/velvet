@@ -17,7 +17,9 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::BrainState;
-use crate::local::overlay::{EpisodeIdentity, days_apart, real_title, same_title, titles_conflict};
+use crate::local::overlay::{
+    EpisodeIdentity, days_apart, real_title, same_title, similar_titles, titles_conflict,
+};
 use crate::segments::TmdbEpisode;
 
 const CINEMETA_BASE_URL: &str = "https://v3-cinemeta.strem.io";
@@ -540,6 +542,22 @@ fn identified_episode(
 ) -> Option<MappedEpisode> {
     let mut context = context.unwrap_or_default();
     let title = real_title(identity.title.as_deref());
+    let aired = identity.aired.as_deref();
+    let released = |ep: &CinemetaEpisode| {
+        days_apart(aired, ep.released.as_deref()).is_some_and(|days| days <= AIR_DATE_MATCH_DAYS)
+    };
+    let aired_date = parse_date(aired);
+    let other_day = aired_date
+        .zip(context.air_date)
+        .is_some_and(|(a, b)| (a - b).num_days().abs() > AIR_DATE_MATCH_DAYS);
+    // Whether TMDb has another episode under this number. Then the number says
+    // nothing about which one the file is.
+    let tmdb_conflict = other_day || titles_conflict(title, context.name.as_deref());
+    if other_day {
+        // TMDb's name belongs to the other episode.
+        context.name = None;
+    }
+    let mut repeated = false;
     if let Some(title) = title {
         let mut named: BTreeMap<(u16, u16), &CinemetaEpisode> = BTreeMap::new();
         for ep in cinemeta.iter().filter(|ep| ep.season > 0 && ep.episode > 0) {
@@ -547,25 +565,16 @@ fn identified_episode(
                 named.entry((ep.season, ep.episode)).or_insert(ep);
             }
         }
-        let aired = identity.aired.as_deref();
-        let found = match named.len() {
-            0 => None,
-            1 => named.keys().next(),
-            // A title used twice: the same number, or else the same day.
-            _ => named
-                .keys()
-                .find(|at| **at == (season, episode))
-                .or_else(|| {
-                    named
-                        .iter()
-                        .find(|(_, ep)| {
-                            days_apart(aired, ep.released.as_deref())
-                                .is_some_and(|days| days <= AIR_DATE_MATCH_DAYS)
-                        })
-                        .map(|(at, _)| at)
-                }),
-        };
-        if let Some(&(s, e)) = found {
+        repeated = named.len() > 1;
+        if repeated {
+            // A title used twice: the same number if the day is right, or else
+            // the only one of that day.
+            let same = named.get(&(season, episode)).is_some_and(|ep| released(ep));
+            named.retain(|at, ep| released(ep) && (!same || *at == (season, episode)));
+        }
+        if named.len() == 1
+            && let Some((&(s, e), _)) = named.first_key_value()
+        {
             return Some(MappedEpisode {
                 season: s,
                 episode: e,
@@ -579,17 +588,24 @@ fn identified_episode(
         }
         context.name = Some(title.to_owned());
     }
-    if let Some(aired) = parse_date(identity.aired.as_deref()) {
-        context.air_date = Some(aired);
+    if aired_date.is_some() {
+        context.air_date = aired_date;
     }
     let mapped = corroborated_episode(season, episode, Some(&context), cinemeta)?;
     let found = cinemeta
         .iter()
         .find(|ep| (ep.season, ep.episode) == (mapped.season, mapped.episode))?;
-    // A title found nowhere can be a translation, if the day is right.
-    let same_day = days_apart(identity.aired.as_deref(), found.released.as_deref())
-        .is_some_and(|days| days <= AIR_DATE_MATCH_DAYS);
-    (same_day || !titles_conflict(title, found.name.as_deref())).then_some(mapped)
+    if released(found) {
+        // A title found nowhere can be a translation, if the day is right.
+        return Some(mapped);
+    }
+    let name = real_title(found.name.as_deref());
+    let agrees = if tmdb_conflict {
+        !repeated && title.zip(name).is_some_and(|(a, b)| similar_titles(a, b))
+    } else {
+        !titles_conflict(title, name)
+    };
+    agrees.then_some(mapped)
 }
 
 fn corroborated_episode(
@@ -916,5 +932,88 @@ mod tests {
 
         drop(brain);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What `identified_episode` makes of a file numbered `S01E02`, which TMDb
+    /// calls `tmdb`.
+    fn skip(
+        tmdb: (Option<&str>, Option<&str>),
+        nfo: (Option<&str>, Option<&str>),
+        cinemeta: &[CinemetaEpisode],
+    ) -> Option<(u16, u16)> {
+        let context = TmdbEpisodeContext {
+            name: tmdb.0.map(str::to_owned),
+            air_date: parse_date(tmdb.1),
+            absolute_episode: Some(2),
+        };
+        let identity = EpisodeIdentity {
+            title: nfo.0.map(str::to_owned),
+            aired: nfo.1.map(str::to_owned),
+        };
+        identified_episode(1, 2, Some(context), &identity, cinemeta).map(|m| (m.season, m.episode))
+    }
+
+    #[test]
+    fn skip_intro_needs_more_than_a_number_once_the_nfo_disagrees() {
+        let weekly = [
+            cm(1, 1, Some("2020-01-01"), Some("One")),
+            cm(1, 2, Some("2020-01-08"), Some("Two")),
+            cm(1, 3, Some("2020-01-15"), Some("Three")),
+        ];
+        let two = (Some("Two"), Some("2020-01-08"));
+        // Only a date, a week off. Neither S01E02 nor its name are this file's.
+        let found = skip(two, (None, Some("2020-01-15")), &weekly);
+        assert_ne!(found, Some((1, 2)));
+        // A title nobody lists, and no date.
+        assert_eq!(skip(two, (Some("Elsewhere"), None), &weekly), None);
+        // IMDb has no names to check it against.
+        let unnamed = [
+            cm(1, 1, Some("2020-01-01"), None),
+            cm(1, 2, Some("2020-01-08"), None),
+        ];
+        assert_eq!(skip(two, (Some("Elsewhere"), None), &unnamed), None);
+        // Nothing disagrees, or the day is right.
+        assert_eq!(skip(two, (Some("Two"), None), &unnamed), Some((1, 2)));
+        let day = Some("2020-01-09");
+        assert_eq!(skip(two, (Some("Zwei"), day), &weekly), Some((1, 2)));
+        assert_eq!(skip(two, (Some("Three"), None), &weekly), Some((1, 3)));
+    }
+
+    #[test]
+    fn a_repeated_title_needs_its_air_date() {
+        let listed = [
+            cm(1, 1, Some("2020-01-01"), Some("Start")),
+            cm(1, 2, Some("2020-01-08"), Some("Recap")),
+            cm(1, 3, Some("2020-01-15"), Some("Recap")),
+            cm(1, 4, Some("2020-03-01"), Some("Recap")),
+        ];
+        let other = (Some("Something"), Some("2020-02-01"));
+        let recap = |aired| (Some("Recap"), aired);
+        assert_eq!(skip(other, recap(None), &listed), None);
+        assert_eq!(
+            skip(other, recap(Some("2020-03-02")), &listed),
+            Some((1, 4))
+        );
+        assert_eq!(
+            skip(other, recap(Some("2020-01-08")), &listed),
+            Some((1, 2))
+        );
+        assert_eq!(skip(other, recap(Some("2020-06-01")), &listed), None);
+        // Two that aired together: the number decides.
+        let mut double = listed.clone();
+        double[2].released = Some("2020-01-09".into());
+        let identity = EpisodeIdentity {
+            title: Some("Recap".into()),
+            aired: Some("2020-01-08".into()),
+        };
+        for ep in &mut double {
+            ep.season = 2;
+        }
+        let found = identified_episode(2, 2, None, &identity, &double).unwrap();
+        assert_eq!((found.season, found.episode), (2, 2));
+        // And neither has this number.
+        let mut twins = listed;
+        twins[3].released = Some("2020-01-15".into());
+        assert_eq!(skip(other, recap(Some("2020-01-15")), &twins), None);
     }
 }

@@ -1522,6 +1522,24 @@ pub(crate) async fn permitted_local_units(
     Ok(rows)
 }
 
+/// What a show is known by. Anything missing is no restriction.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShowIds<'a> {
+    pub tmdb: Option<i64>,
+    pub imdb: Option<&'a str>,
+    pub work: Option<i64>,
+}
+
+impl ShowIds<'_> {
+    /// A copy found by one of these that also names a different show or cour
+    /// is not this one, as in `OwnedLookup::accepts`.
+    pub(crate) fn agree(&self, tmdb: Option<i64>, imdb: Option<&str>, work: Option<i64>) -> bool {
+        (self.tmdb.is_none() || tmdb.is_none() || tmdb == self.tmdb)
+            && (self.imdb.is_none() || imdb.is_none() || imdb == self.imdb)
+            && (self.work.is_none() || work.is_none() || work == self.work)
+    }
+}
+
 /// Each indexed unit is a coordinate, including every episode of a combined file.
 /// Permissions apply to copies before coordinates are deduplicated.
 #[derive(Default)]
@@ -1533,8 +1551,8 @@ pub(crate) struct EpisodeRows {
 }
 
 impl EpisodeRows {
-    /// Every copy indexed under any of these identities. A copy that also names
-    /// a different show or cour is not this one, as in `OwnedLookup::accepts`.
+    /// Every copy indexed under any of these identities, unless [`ShowIds`]
+    /// disagree.
     pub(crate) async fn load(
         state: &BrainState,
         tmdb: Option<u64>,
@@ -1547,11 +1565,7 @@ impl EpisodeRows {
             .await
             .map_err(|_| anyhow!("content profile unavailable"))?;
         let tmdb = tmdb.map(i64::try_from).transpose()?;
-        let agrees = |row_tmdb: Option<i64>, row_imdb: Option<&str>, row_work: Option<i64>| {
-            (tmdb.is_none() || row_tmdb.is_none() || row_tmdb == tmdb)
-                && (imdb.is_none() || row_imdb.is_none() || row_imdb == imdb)
-                && (work.is_none() || row_work.is_none() || row_work == work)
-        };
+        let ids = ShowIds { tmdb, imdb, work };
         let mut result = Self::default();
         let mut seen = HashSet::new();
         for key in [
@@ -1563,7 +1577,7 @@ impl EpisodeRows {
         .flatten()
         {
             for (file, unit) in permitted_local_units(state, &profile, key, season).await? {
-                if agrees(file.tmdb_id, file.imdb_id.as_deref(), file.work_id)
+                if ids.agree(file.tmdb_id, file.imdb_id.as_deref(), file.work_id)
                     && seen.insert((file.file_id.clone(), unit.season, unit.episode))
                 {
                     result.local.push((file, unit));
@@ -1586,7 +1600,7 @@ impl EpisodeRows {
         {
             for (item, unit) in state.db.adapter_series_units(key, &enabled, season).await? {
                 if item.media_kind == "movie"
-                    || !agrees(item.tmdb_id, item.imdb_id.as_deref(), item.work_id)
+                    || !ids.agree(item.tmdb_id, item.imdb_id.as_deref(), item.work_id)
                     || !crate::parental::adapter_library_allowed(
                         &profile,
                         &item.adapter_id,

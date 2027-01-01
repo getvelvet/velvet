@@ -663,9 +663,11 @@ async fn anilist_discovered_works_link_to_tmdb_and_partial_cour_resume_wins() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+type Part = (u64, &'static str, u32, u16, &'static str);
+
 /// Hajime no Ippo as AniList has it: the TV seasons are joined by a special and
 /// an OVA. `(id, format, episodes, year, title)`, each the sequel of the last.
-const IPPO: [(u64, &str, u32, u16, &str); 5] = [
+const IPPO: [Part; 5] = [
     (263, "TV", 75, 2000, "Hajime no Ippo: The Fighting!"),
     (264, "SPECIAL", 1, 2003, "Hajime no Ippo: Champion Road"),
     (265, "OVA", 1, 2003, "Hajime no Ippo: Mashiba vs Kimura"),
@@ -675,29 +677,29 @@ const IPPO: [(u64, &str, u32, u16, &str); 5] = [
 
 /// Answers like AniList: two hops of relations and no more, and HTTP 400 for a
 /// sort value its schema doesn't have.
-struct MockIppo {
+struct MockChain {
+    parts: Vec<Part>,
     asked: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-fn ippo_relations(at: usize, hops: u32) -> Value {
+fn chain_relations(parts: &[Part], at: usize, hops: u32) -> Value {
     let edge = |kind: &str, to: usize| {
-        let (id, format, _, _, title) = IPPO[to];
+        let (id, format, _, _, title) = parts[to];
         json!({ "relationType": kind, "node": { "id": id, "idMal": id, "type": "ANIME", "format": format,
             "title": { "english": title, "romaji": title },
-            "relations": { "edges": if hops > 1 { ippo_relations(to, hops - 1) } else { json!([]) } } } })
+            "relations": { "edges": if hops > 1 { chain_relations(parts, to, hops - 1) } else { json!([]) } } } })
     };
     let mut edges = Vec::new();
     if at > 0 {
         edges.push(edge("PREQUEL", at - 1));
     }
-    if at + 1 < IPPO.len() {
+    if at + 1 < parts.len() {
         edges.push(edge("SEQUEL", at + 1));
     }
     json!(edges)
 }
 
-fn ippo_media(at: usize) -> Value {
-    let (id, format, episodes, year, title) = IPPO[at];
+fn chain_media((id, format, episodes, year, title): Part) -> Value {
     json!({ "id": id, "idMal": id, "format": format, "status": "FINISHED", "episodes": episodes,
         "title": { "english": title, "romaji": title, "native": null }, "synonyms": [],
         "startDate": { "year": year }, "season": "FALL", "seasonYear": year, "duration": 24,
@@ -705,7 +707,7 @@ fn ippo_media(at: usize) -> Value {
         "coverImage": { "extraLarge": null }, "bannerImage": null, "trailer": null })
 }
 
-impl HttpTransport for MockIppo {
+impl HttpTransport for MockChain {
     fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
         let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
         let query = body["query"].as_str().unwrap_or_default().to_owned();
@@ -717,7 +719,11 @@ impl HttpTransport for MockIppo {
                 body: serde_json::to_vec(&body).unwrap(),
             })
         };
-        let at = |id: &Value| IPPO.iter().position(|part| Some(part.0) == id.as_u64());
+        let at = |id: &Value| {
+            self.parts
+                .iter()
+                .position(|part| Some(part.0) == id.as_u64())
+        };
         let found = at(&body["variables"]["id"]);
         let answer = if query.contains("IS_MAIN") {
             respond(
@@ -730,17 +736,17 @@ impl HttpTransport for MockIppo {
                 .unwrap()
                 .iter()
                 .filter_map(at)
-                .map(ippo_media)
+                .map(|at| chain_media(self.parts[at]))
                 .collect();
             respond(
                 200,
                 json!({ "data": { "Page": { "pageInfo": { "hasNextPage": false }, "media": media } } }),
             )
         } else if let Some(at) = found {
-            let (id, format, ..) = IPPO[at];
+            let (id, format, ..) = self.parts[at];
             let media = if query.contains("relations{") {
                 json!({ "id": id, "idMal": id, "format": format,
-                    "relations": { "edges": ippo_relations(at, 2) } })
+                    "relations": { "edges": chain_relations(&self.parts, at, 2) } })
             } else if query.contains("staff(") {
                 json!({ "id": id, "idMal": id, "format": format,
                     "studios": { "edges": [
@@ -750,7 +756,7 @@ impl HttpTransport for MockIppo {
             } else if query.contains("streamingEpisodes") {
                 json!({ "id": id, "streamingEpisodes": [] })
             } else {
-                ippo_media(at)
+                chain_media(self.parts[at])
             };
             respond(200, json!({ "data": { "Media": media } }))
         } else {
@@ -823,7 +829,8 @@ async fn seasons_behind_a_special_and_an_ova_join_the_franchise_in_one_open() {
         tmdb_api_key: Some("0123456789abcdef0123456789abcdef".into()),
         ..Default::default()
     };
-    let transport = Arc::new(MockIppo {
+    let transport = Arc::new(MockChain {
+        parts: IPPO.to_vec(),
         asked: asked.clone(),
     });
     let state = Arc::new(
@@ -897,6 +904,50 @@ async fn seasons_behind_a_special_and_an_ova_join_the_franchise_in_one_open() {
         .unwrap();
     open().await;
     assert_eq!(spans().await, all);
+}
+
+/// One call follows so much of a chain. What it couldn't ask about has to stay
+/// due, not be taken for the end of the franchise.
+#[tokio::test]
+async fn a_chain_longer_than_one_call_follows_is_not_remembered_as_complete() {
+    // The first page and six more list the relations of two parts each.
+    for (length, complete) in [(14, true), (16, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        if !copy_component(&plugins_dir, "dist", "anilist") {
+            return;
+        }
+        let config = BrainConfig {
+            data_dir: dir.path().join("data"),
+            plugins_dir,
+            secrets_path: dir.path().join("secrets.toml"),
+            enable_mdns: Some(false),
+            require_auth: false,
+            ..Default::default()
+        };
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = Arc::new(MockChain {
+            parts: (1..=length)
+                .map(|n| (n, "TV", 12, 2000 + n as u16, "Long Story"))
+                .collect(),
+            asked: asked.clone(),
+        });
+        let state =
+            BrainState::new_with_plugin_transport(config, SecretConfig::default(), transport)
+                .await
+                .unwrap();
+        state.initialize().await.unwrap();
+        let work = velvet_brain::anime::hydrate_anilist_work(&state, 1).await;
+        assert!(work.is_some());
+        let pages = {
+            let asked = asked.lock().unwrap();
+            asked.iter().filter(|q| q.contains("relations{")).count()
+        };
+        assert_eq!(pages, 7);
+        let stamp = state.db.kv_get("anime:work_hydrated:1").await.unwrap();
+        assert_eq!(stamp.is_some(), complete, "{length}");
+    }
 }
 
 const HASH_PACK: &str = "cccccccccccccccccccccccccccccccccccccccc";

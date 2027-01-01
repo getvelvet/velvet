@@ -68,6 +68,8 @@ const MIN_MATCH_SCORE: i32 = 50;
 const MAX_LINKED_COURS: usize = 24;
 /// How long a single-flight follower waits for the leader's result.
 const FOLLOWER_WAIT: Duration = Duration::from_secs(8);
+/// A page or a play waits this long for a show's seasons when none are known.
+const SEASONS_WAIT: Duration = Duration::from_secs(3);
 /// Background forward links (shelf score hydration) started per response.
 pub(crate) const FORWARD_WARM_PER_CALL: usize = 2;
 /// A show whose background forward link ended retryable (rate limited,
@@ -1932,18 +1934,25 @@ pub(crate) fn unit_in_links(links: &[ShowLink], unit: u32) -> Option<(u64, u16, 
     })
 }
 
-/// TMDb's regular seasons as last cached, without asking TMDb: playback has to
-/// number files exactly as the page that offered them did.
-pub(crate) async fn cached_regular_seasons(state: &BrainState, tmdb_id: u64) -> Vec<(u16, u32)> {
-    state
-        .db
-        .kv_get(&format!("tmdb:tv:{tmdb_id}"))
-        .await
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<TmdbShowLite>(&raw).ok())
-        .map(|show| show.regular_seasons())
-        .unwrap_or_default()
+/// TMDb's regular seasons, empty when they are unknown. What is cached is used
+/// at any age: playback has to number files exactly as the page that offered
+/// them did, and can't wait for TMDb. Pages keep it fresh.
+pub(crate) async fn regular_seasons(state: &BrainState, tmdb_id: u64) -> Vec<(u16, u32)> {
+    let seasons = |raw: String| {
+        serde_json::from_str::<TmdbShowLite>(&raw)
+            .map(|show| show.regular_seasons())
+            .unwrap_or_default()
+    };
+    let cached = state.db.kv_get(&format!("tmdb:tv:{tmdb_id}")).await;
+    let cached = cached.ok().flatten().map(seasons).unwrap_or_default();
+    if !cached.is_empty() || !state.has_secret("tmdb") {
+        return cached;
+    }
+    let fetch = crate::series::tmdb_show_raw(state, tmdb_id);
+    match tokio::time::timeout(SEASONS_WAIT, fetch).await {
+        Ok(Ok(raw)) => seasons(raw),
+        _ => Vec::new(),
+    }
 }
 
 /// Legacy TMDb progress mapped onto spine units: `work_id → unit → newest row`

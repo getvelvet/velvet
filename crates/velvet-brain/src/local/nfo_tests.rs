@@ -103,7 +103,7 @@ impl Library {
 
     /// A Brain on the same database, configured with these libraries. It has
     /// not scanned anything yet.
-    async fn restart(
+    pub(super) async fn restart(
         &self,
         libraries: Vec<LocalLibraryConfig>,
         tmdb: Option<&str>,

@@ -1,6 +1,9 @@
 //! Index coordinates shared by local disk and media servers. These are
 //! independent of which scrapers ran (or whether any were configured).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use anyhow::{Context, Result, ensure};
 use velvet_db::{
     Resolution,
@@ -28,6 +31,9 @@ pub(crate) struct OwnedLookup {
     /// A native unit can be numbered differently by every source, and be in
     /// several TMDb shows. Empty for everything else.
     asks: Vec<Ask>,
+    /// The copies that are this unit, and whether each has a bare number. Two
+    /// files can share a season and episode without being the same one.
+    listed: Option<Arc<HashMap<String, bool>>>,
 }
 
 fn agrees<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
@@ -186,22 +192,25 @@ impl OwnedLookup {
         }
         let past_the_end = work.status == Some(WorkStatus::Finished)
             && work.episode_count.is_some_and(|n| unit > n);
-        let numbering = if special {
-            None
+        let numbering = WorkNumbering::load(state, work).await?;
+        let extra = if special {
+            Vec::new()
         } else {
-            Some(WorkNumbering::load(state, work).await?)
+            numbering.extra_asks(unit)
         };
-        if let Some(asks) = numbering.as_ref().map(|n| n.extra_asks(unit))
-            && !asks.is_empty()
-        {
+        if !extra.is_empty() {
             // The file's own number, not one of the work's. No catalog ID can
             // find it anywhere else.
             self.tmdb_id = None;
-            self.imdb_id = crate::anime::work_imdb_id(state, id)
-                .await
-                .filter(|_| asks.iter().any(|ask| ask.tmdb.is_none()));
+            self.imdb_id = if numbering.links().count() < 2 {
+                crate::anime::work_imdb_id(state, id).await
+            } else {
+                // Each show has an IMDb id of its own.
+                None
+            };
             self.native_unit = Some(unit);
-            self.asks = asks;
+            self.asks = extra;
+            self.listed = Some(Arc::new(numbering.listed(unit)));
             return Ok(true);
         }
         if !special && past_the_end {
@@ -232,9 +241,8 @@ impl OwnedLookup {
             }
             self.imdb_id = Some(alias.external_id.clone());
         }
-        let shows: Vec<i64> = anime_crosswalk::tmdb_links_for_work(state, id)
-            .await
-            .iter()
+        let shows: Vec<i64> = numbering
+            .links()
             .filter_map(|link| i64::try_from(link.tmdb).ok())
             .collect();
         if self.tmdb_id.is_some_and(|tmdb| !shows.contains(&tmdb)) {
@@ -245,15 +253,19 @@ impl OwnedLookup {
             self.imdb_id = None;
         }
         self.native_unit = Some(unit);
-        self.asks = match &numbering {
+        if special {
             // S00 is already in the show's canonical coordinates. Regular
-            // cour spans and absolute episode numbers cannot identify it.
-            None => shows.iter().map(|&tmdb| Ask::special(tmdb, unit)).collect(),
+            // cour spans and absolute episode numbers cannot identify it. Only
+            // the part that lists it can play it.
+            self.asks = numbering.special_ask(unit).into_iter().collect();
+            self.listed = Some(Arc::new(numbering.listed_special(unit)));
+        } else {
             // As in Radar, explicit spans take precedence over a whole-show
             // link. A hole or two ranges claiming this unit cannot fall back
             // to the cour's literal number.
-            Some(numbering) => numbering.asks(unit),
-        };
+            self.asks = numbering.asks(unit);
+            self.listed = Some(Arc::new(numbering.listed(unit)));
+        }
         let Some(first) = self.asks.first() else {
             return Ok(false);
         };
@@ -276,14 +288,26 @@ impl OwnedLookup {
             work_id: work,
             native_unit: Some(unit),
             asks,
+            listed: Some(Arc::new(numbering.listed(unit))),
             ..Self::default()
         })
+    }
+
+    /// Whether a copy is this unit, and has a bare number.
+    fn listed(&self, id: &str) -> Option<bool> {
+        self.listed.as_ref()?.get(id).copied()
     }
 
     /// The same lookup at one of its asks.
     fn at(&self, ask: &Ask) -> Self {
         Self {
             tmdb_id: ask.tmdb,
+            // A file's own number names its show. The work's id can only help
+            // to find files that don't say which one they are of.
+            imdb_id: self
+                .imdb_id
+                .clone()
+                .filter(|_| ask.tmdb.is_none() || !ask.extra),
             season: Some(i64::from(ask.season)),
             episode: Some(i64::from(ask.episode)),
             abs_episode: ask.absolute.map(i64::from),
@@ -343,9 +367,10 @@ impl OwnedLookup {
                 return false;
             }
             if ask.is_some_and(|ask| {
-                let absolute = units.iter().any(|unit| unit.abs_episode.is_some());
-                !ask.from
-                    .admits(&Source::Library(f.library_id.clone()), absolute)
+                self.listed(&f.file_id).is_none_or(|absolute| {
+                    let source = Source::Library(f.library_id.clone());
+                    !ask.from.admits(&source, absolute)
+                })
             }) {
                 return false;
             }
@@ -374,7 +399,9 @@ impl OwnedLookup {
         for ask in &self.asks {
             for row in self.at(ask).adapter_rows_at(state, kind).await? {
                 let source = Source::Server(row.item.adapter_id.clone());
-                if ask.from.admits(&source, false)
+                if self
+                    .listed(&row.item.item_uid)
+                    .is_some_and(|absolute| ask.from.admits(&source, absolute))
                     && !rows
                         .iter()
                         .any(|r| r.variant.variant_uid == row.variant.variant_uid)

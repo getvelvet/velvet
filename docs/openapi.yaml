@@ -7979,8 +7979,10 @@ components:
           format: uint32
           minimum: 0
           description: >-
-            The work's own number. An owned file that can't be matched to one comes after the last episode as season times
-            1000 plus episode, and its title starts with the file's number (`S02E05`).
+            The work's own number. An owned file that can't be matched to one comes after the last episode, and its title
+            starts with the file's number (`S02E05`). Its `unit` is season times 1000 plus episode, or from 60000 up when
+            that could be another episode's. Specials have their Season 0 number, plus 10000 for the work's second TMDb
+            show, 20000 for the third, and so on.
         title: {type: string}
         overview: {type: string}
         air_date: {type: string}

@@ -159,7 +159,7 @@ pub(crate) fn same_title(a: &str, b: &str) -> bool {
 }
 
 /// The same title, give or take a subtitle. `Part 1` and `Part 12` differ.
-fn similar_titles(a: &str, b: &str) -> bool {
+pub(crate) fn similar_titles(a: &str, b: &str) -> bool {
     let (a, b) = (
         crate::anime_crosswalk::fold_title(a),
         crate::anime_crosswalk::fold_title(b),
@@ -189,10 +189,6 @@ pub(crate) fn days_apart(a: Option<&str>, b: Option<&str>) -> Option<i64> {
     Some((day(a)? - day(b)?).num_days().abs())
 }
 
-fn only(mut found: impl Iterator<Item = usize>) -> Option<usize> {
-    found.next().filter(|_| found.next().is_none())
-}
-
 impl EpisodeIdentity {
     /// From the copies of one episode, in the order they are overlaid.
     pub(crate) fn of<'a>(
@@ -217,48 +213,51 @@ impl EpisodeIdentity {
     /// Which episode of a season this is, when it should be `number`. A title
     /// found elsewhere in the season decides, even over an air date that was
     /// filled in by number. A title found nowhere may be a translation, so
-    /// then the date does.
+    /// then the date does. The number alone is only trusted when neither
+    /// points to another episode.
     pub(crate) fn find(&self, number: u32, season: &[ProviderEpisode<'_>]) -> ProviderMatch {
-        let Some(own) = season.iter().find(|ep| ep.number == number) else {
+        let own = season.iter().find(|ep| ep.number == number);
+        let title = real_title(self.title.as_deref());
+        let own_title = own.and_then(|ep| real_title(ep.title));
+        if title
+            .zip(own_title)
+            .is_some_and(|(a, b)| similar_titles(a, b))
+        {
             return ProviderMatch::Same;
-        };
-        let others = || {
-            season
+        }
+        let other = |wanted: &dyn Fn(&ProviderEpisode<'_>) -> bool| {
+            let mut others = season
                 .iter()
                 .enumerate()
-                .filter(|(_, ep)| ep.number != number)
+                .filter(|(_, ep)| ep.number != number);
+            let (at, _) = others.find(|(_, ep)| wanted(ep))?;
+            others.all(|(_, ep)| !wanted(ep)).then_some(at)
         };
-        let conflict = titles_conflict(self.title.as_deref(), own.title);
-        if conflict
-            && let Some(title) = real_title(self.title.as_deref())
-            && let Some(at) = only(
-                others()
-                    .filter(|(_, ep)| real_title(ep.title).is_some_and(|t| same_title(t, title)))
-                    .map(|(at, _)| at),
-            )
+        if let Some(title) = title
+            && let Some(at) =
+                other(&|ep| real_title(ep.title).is_some_and(|t| same_title(t, title)))
         {
             return ProviderMatch::Other(at);
         }
         let aired = self.aired.as_deref();
-        let own_days = days_apart(aired, own.aired);
-        let confirmed = !conflict
-            && real_title(self.title.as_deref()).is_some()
-            && real_title(own.title).is_some();
-        if confirmed || own_days.is_some_and(|days| days <= SAME_BROADCAST_DAYS) {
+        let own_days = days_apart(aired, own.and_then(|ep| ep.aired));
+        if own_days.is_some_and(|days| days <= SAME_BROADCAST_DAYS) {
             return ProviderMatch::Same;
         }
-        if (conflict || own_days.is_some())
-            && let Some(at) = only(
-                others()
-                    .filter(|(_, ep)| {
-                        days_apart(aired, ep.aired).is_some_and(|days| days <= SAME_BROADCAST_DAYS)
-                    })
-                    .map(|(at, _)| at),
-            )
-        {
+        let same_day = |ep: &ProviderEpisode<'_>| {
+            days_apart(aired, ep.aired).is_some_and(|days| days <= SAME_BROADCAST_DAYS)
+                // Without a date for this number, another episode of that day
+                // may just have aired together with it.
+                && (own_days.is_some() || !titles_conflict(title, ep.title))
+        };
+        if let Some(at) = other(&same_day) {
             return ProviderMatch::Other(at);
         }
-        if conflict || own_days.is_some_and(|days| days > OTHER_BROADCAST_DAYS) {
+        // A title in another script is a translation for all we know.
+        let translated = title.is_some() && own_title.is_some();
+        if titles_conflict(title, own_title)
+            || (!translated && own_days.is_some_and(|days| days > OTHER_BROADCAST_DAYS))
+        {
             ProviderMatch::Unknown
         } else {
             ProviderMatch::Same
@@ -305,6 +304,9 @@ fn realign_episodes(
                 ep.still_path.clone_from(&right.still_path);
             }
             ProviderMatch::Unknown => {
+                ep.title = format!("Episode {}", ep.episode);
+                ep.air_date = None;
+                ep.runtime_mins = None;
                 ep.overview.clear();
                 ep.rating = None;
                 ep.still_path = None;
@@ -504,5 +506,59 @@ impl BrainState {
     pub(crate) fn local_show(&self, media_id: &str) -> Option<std::sync::Arc<LocalShowView>> {
         let view = self.db.local_show_view(parse_local_show_id(media_id)?)?;
         self.local_config(&view.show.library_id).map(|_| view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find(
+        nfo: (Option<&str>, Option<&str>),
+        number: u32,
+        season: &[(u32, &str, &str)],
+    ) -> ProviderMatch {
+        let listed: Vec<_> = season
+            .iter()
+            .map(|&(number, title, aired)| ProviderEpisode {
+                number,
+                title: (!title.is_empty()).then_some(title),
+                aired: (!aired.is_empty()).then_some(aired),
+            })
+            .collect();
+        EpisodeIdentity {
+            title: nfo.0.map(str::to_owned),
+            aired: nfo.1.map(str::to_owned),
+        }
+        .find(number, &listed)
+    }
+
+    #[test]
+    fn a_positive_match_beats_a_number_nothing_confirms() {
+        use ProviderMatch::{Other, Same, Unknown};
+        let season = [
+            (1, "Episode 1", ""),
+            (2, "Blues", "2020-01-08"),
+            (3, "", "2020-01-15"),
+            (4, "夜明け", "2020-01-22"),
+        ];
+        // The provider has no name or date for the number.
+        assert_eq!(find((Some("Blues"), None), 1, &season), Other(1));
+        assert_eq!(find((None, Some("2020-01-15")), 1, &season), Other(2));
+        // Nor the number at all.
+        assert_eq!(find((Some("Blues"), None), 9, &season), Other(1));
+        assert_eq!(find((Some("New"), None), 9, &season), Same);
+        // A name in another script confirms nothing.
+        assert_eq!(find((Some("Blues"), None), 4, &season), Other(1));
+        assert_eq!(find((Some("Dawn"), None), 4, &season), Same);
+        // Aired together, and called something else.
+        assert_eq!(find((Some("Red"), Some("2020-01-08")), 1, &season), Same);
+        // Nothing positive.
+        assert_eq!(find((Some("Red"), None), 1, &season), Same);
+        assert_eq!(find((Some("Red"), None), 2, &season), Unknown);
+        assert_eq!(find((None, Some("2021-01-01")), 3, &season), Unknown);
+        // Two of that name.
+        let twice = [(1, "", ""), (2, "Recap", ""), (3, "Recap", "")];
+        assert_eq!(find((Some("Recap"), None), 1, &twice), Same);
     }
 }

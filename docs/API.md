@@ -1175,6 +1175,10 @@ Their `unit_kind` is `special` and their `unit` is the original special number. 
 the Brain shows them even when the option is off. The full catalog adds only extras that an
 `.nfo` file describes or places.
 
+A work can be linked to several TMDb shows, each with its own `S00E01`. The first show's specials keep their
+numbers. Those of the second count from 10001 and those of the third from 20001, so show `unit % 10000` and send
+`unit` as it is. A special is listed by one part of the franchise, and only that work resolves and plays it.
+
 Clients with a place of their own for specials add `split_specials=1` (or `true`). `units` and `total_units`
 then hold the regular episodes and, with `inline_specials=1`, only the specials an `.nfo` file places between
 them, as on series detail. `specials_count` is the number of owned Season 0 episodes in the whole franchise,
@@ -1185,8 +1189,15 @@ stays in the one list.
 Every owned episode is listed. When a library or media server divides a show into other seasons than TMDb
 (Sonarr and most servers follow TVDB), its files are matched by their place in the whole run, but only if both
 numberings are known to line up. A file that can't be matched comes after the last episode of the show's first
-part. Its `unit` is its season times 1000 plus its episode, and its `title` starts with its own number, such as
-`S02E05`. It resolves and plays like any other unit.
+part, and resolves and plays like any other unit. Its `title` starts with its own number, such as `S02E05`. Its
+`unit` is never one of the work's own episodes, or another file's:
+
+- Season times 1000 plus episode, so `S02E05` is 2005, as long as nothing else can have that number.
+- Otherwise a number from 60000 to 65535. That happens from episode 1000 and season 60 on, for files of the work's
+  second TMDb show, for seasons whose thousand the work's own episodes reach (`S01E01` of a work with 1100
+  episodes), and when a file named `S01E15` and another named just `15` are both unmatched.
+
+Don't compute a file's season or episode from `unit`.
 
 - **Auth:** Household.
 - **Returns:** `200` `WorkDetailResponse`. Work detail; `204` speculative request declined

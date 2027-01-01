@@ -14,19 +14,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use velvet_db::adapters::{AdapterItem, AdapterShowKey, AdapterUnit};
-use velvet_db::local::{LocalFile, LocalShowKey, LocalUnit};
+use velvet_db::local::{LocalFile, LocalShowKey, LocalUnit, SpecialPlacement};
 use velvet_proto::{AliasSpan, AliasState, EntityAlias, WorkRecord, WorkStatus};
 
 use crate::BrainState;
 use crate::anime_crosswalk::{
-    self, ShowLink, cached_regular_seasons, link_order, span_unit, tmdb_links_for_work,
+    self, ShowLink, link_order, regular_seasons, span_unit, tmdb_links_for_work,
 };
+use crate::series::ShowIds;
 
 /// `(season number, episode count)`, regular seasons only, ascending.
 type Seasons = Vec<(u16, u32)>;
 type Coordinate = (u16, u16);
-/// A work on a show, and the spans it has there.
-type Part = (i64, Vec<Option<AliasSpan>>);
 
 /// Where a file comes from. Each numbers its episodes in one way.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -68,6 +67,12 @@ fn offsets(lengths: impl Iterator<Item = u32>) -> Vec<u32> {
         .collect()
 }
 
+fn lists(seasons: &[(u16, u32)], (season, episode): Coordinate) -> bool {
+    seasons
+        .iter()
+        .any(|&(s, n)| s == season && u32::from(episode) <= n)
+}
+
 impl Layout {
     /// `parts` are the positions in the whole run where an AniList part ends,
     /// `listing` another index of the same show with seasons of its own.
@@ -77,43 +82,74 @@ impl Layout {
         parts: &BTreeSet<u32>,
         listing: &[(u16, u32)],
     ) -> Self {
-        let Some(&(newest, _)) = tmdb.last() else {
-            return Self::Tmdb;
-        };
-        let lists = |seasons: &[(u16, u32)], (season, episode): Coordinate| {
-            seasons
-                .iter()
-                .any(|&(s, n)| s == season && u32::from(episode) <= n)
-        };
-        // The newest season can be ahead of a cached listing.
-        let outside = owned
-            .iter()
-            .filter(|&&at| at.0 != newest && !lists(tmdb, at))
-            .count();
-        if outside == 0 {
-            return Self::Tmdb;
-        }
         let own = lengths(owned);
-        let contiguous = own.keys().copied().eq(1..=own.len() as u16);
-        let starts = offsets(own.values().copied());
-        let most = outside * 2 >= owned.len();
-        if contiguous {
-            let same_total = own.values().sum::<u32>() == total(tmdb);
-            // Every season but the last ends where an AniList part does.
-            let on_parts = own.len() > 1 && starts[1..].iter().all(|n| parts.contains(n));
-            // Plain running numbers under "Season 1".
-            let running = own.len() == 1 && most;
-            if same_total || on_parts || running {
-                return Self::Renumbered(starts);
-            }
+        let Some(&(newest, _)) = tmdb.iter().rev().find(|(_, n)| *n > 0) else {
+            // Nothing to compare with. Every numbering starts with the same
+            // season, and the next ones can begin anywhere.
+            return if own.keys().any(|&season| season != 1) {
+                Self::Unaligned
+            } else {
+                Self::Tmdb
+            };
+        };
+        let length = |season| tmdb.iter().find(|(s, _)| *s == season).map(|(_, n)| *n);
+        let short = |season: u16| {
+            let has = own.get(&season);
+            has.is_some_and(|&has| length(season).is_some_and(|n| has < n))
+        };
+        // The newest season can be ahead of what TMDb lists. When an earlier
+        // one ends too soon, its episodes moved there instead.
+        let ahead = !own.range(..newest).any(|(&season, _)| short(season));
+        let mut outside = owned
+            .iter()
+            .copied()
+            .filter(|at| !lists(tmdb, *at))
+            .peekable();
+        if outside.peek().is_none() {
+            return Self::Tmdb;
         }
+        let conflicts: Vec<Coordinate> = outside
+            .filter(|at| !(ahead && at.0 >= newest && length(at.0).is_some()))
+            .collect();
         if total(listing) == total(tmdb)
             && listing.iter().map(|(s, _)| *s).eq(1..=listing.len() as u16)
             && owned.iter().all(|&at| lists(listing, at))
         {
             return Self::Renumbered(offsets(listing.iter().map(|(_, n)| *n)));
         }
-        if most { Self::Unaligned } else { Self::Tmdb }
+        if conflicts.is_empty() {
+            return Self::Tmdb;
+        }
+        if own.keys().copied().eq(1..=own.len() as u16) {
+            let starts = offsets(own.values().copied());
+            // The whole run is there. Seasons that only trade one episode can
+            // as well be an unowned one, and one that just aired.
+            let same_total = owned.len() as u32 == total(tmdb)
+                && own.values().sum::<u32>() == total(tmdb)
+                && (own.len() != tmdb.len() || conflicts.len() > 1);
+            // Every season but the last ends where an AniList part does.
+            let on_parts = own.len() > 1 && starts[1..].iter().all(|n| parts.contains(n));
+            // Plain running numbers under "Season 1".
+            let running = own.len() == 1 && conflicts.len() * 2 >= owned.len();
+            if same_total || on_parts || running {
+                return Self::Renumbered(starts);
+            }
+        }
+        // One stray file says nothing about the others. One that continues its
+        // season does, while another season ends too soon.
+        let [(season, episode)] = conflicts[..] else {
+            return Self::Unaligned;
+        };
+        let end = match length(season) {
+            None if season == newest + 1 => Some(0),
+            end => end,
+        };
+        let continues = end.is_some_and(|end| u32::from(episode) == end + 1);
+        if continues && listing != tmdb && own.keys().any(|&s| s != season && short(s)) {
+            Self::Unaligned
+        } else {
+            Self::Tmdb
+        }
     }
 
     /// TMDb's number for a file's.
@@ -128,6 +164,7 @@ impl Layout {
                 }
                 position
             }
+            Self::Unaligned if season == 1 && total(tmdb) == 0 => return Some((season, episode)),
             Self::Unaligned if season == 1 => u32::from(episode),
             Self::Unaligned => return None,
         };
@@ -146,6 +183,9 @@ impl Layout {
         let starts = match self {
             Self::Tmdb => return Some((season, episode)),
             Self::Renumbered(starts) => starts.as_slice(),
+            Self::Unaligned if total(tmdb) == 0 => {
+                return (season == 1).then_some((season, episode));
+            }
             Self::Unaligned => &[0],
         };
         let mut before = 0;
@@ -219,10 +259,12 @@ impl Show {
     }
 }
 
-/// An indexed regular episode.
+/// An indexed episode.
 #[derive(Clone, Debug)]
 pub(crate) struct Indexed {
     pub source: Source,
+    /// The file, or the server's item.
+    pub id: String,
     pub tmdb: Option<i64>,
     pub work: Option<i64>,
     pub at: (i64, i64),
@@ -234,6 +276,7 @@ impl Indexed {
     pub(crate) fn local(file: &LocalFile, unit: &LocalUnit) -> Self {
         Self {
             source: Source::Library(file.library_id.clone()),
+            id: file.file_id.clone(),
             tmdb: file.tmdb_id,
             work: file.work_id,
             at: (unit.season, unit.episode),
@@ -244,6 +287,7 @@ impl Indexed {
     pub(crate) fn server(item: &AdapterItem, unit: &AdapterUnit) -> Self {
         Self {
             source: Source::Server(item.adapter_id.clone()),
+            id: item.item_uid.clone(),
             tmdb: item.tmdb_id,
             work: item.work_id,
             at: (unit.season, unit.episode),
@@ -266,10 +310,51 @@ impl Indexed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
     Unit(u32),
-    /// No unit is known to be this file. Listed here under this number, which
-    /// keeps the file's own season and episode.
+    /// No unit is known to be this file. Listed here under a number that no
+    /// unit has.
     Extra(u32),
     Elsewhere,
+}
+
+/// A file no unit is known to be, by its own number. A bare `15` and `S01E15`
+/// can be different episodes, and so can those of two shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Unmatched {
+    show: usize,
+    /// Bare numbers sort first, and keep the plain number.
+    qualified: bool,
+    season: u32,
+    episode: u32,
+}
+
+enum Found {
+    Unit(u32),
+    Unmatched(Unmatched),
+    Elsewhere,
+}
+
+/// Extras are numbered in blocks of a thousand, one per season. What doesn't
+/// fit there is numbered from `OVERFLOW` up.
+const BLOCK: u32 = 1000;
+const OVERFLOW: u32 = 60_000;
+
+/// Specials of a work's second show start here, those of the third at twice
+/// this. The first show's keep their Season 0 numbers.
+const SPECIALS: u32 = 10_000;
+
+/// Whether a number can be a unit of a work this long, and not an extra's.
+const fn is_regular(unit: u32, regular: u32) -> bool {
+    unit / BLOCK <= regular / BLOCK
+}
+
+/// A Season 0 episode as its host lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Special {
+    pub unit: u32,
+    /// The regular unit it comes before. Past the last one, it closes the list.
+    pub before: u32,
+    /// An `.nfo` puts it there. Everything else is at the end.
+    pub placed: bool,
 }
 
 /// Index coordinates to look one unit up by.
@@ -282,17 +367,20 @@ pub(crate) struct Ask {
     /// What a file name without a season has to say.
     pub label: u32,
     pub from: Sources,
+    /// By a file's own number, which no unit is known to have.
+    pub extra: bool,
 }
 
 impl Ask {
-    pub(crate) fn special(tmdb: i64, episode: u32) -> Self {
+    fn special(tmdb: i64, episode: u16) -> Self {
         Self {
             tmdb: Some(tmdb),
             season: 0,
-            episode: u16::try_from(episode).unwrap_or(0),
+            episode,
             absolute: None,
-            label: episode,
+            label: u32::from(episode),
             from: Sources::AllBut(Vec::new()),
+            extra: false,
         }
     }
 }
@@ -315,14 +403,27 @@ impl Sources {
 
 pub(crate) struct WorkNumbering {
     work: i64,
-    /// Regular units, for telling extras from them.
+    /// Regular units by the schedule.
+    scheduled: u32,
+    /// The same, counting those only owned yet, for telling extras from them.
     regular: u32,
     /// A finished work has no unit past this one.
     last: Option<u32>,
     shows: Vec<Show>,
-    /// Indexed regular episodes, whoever may see them: how a source is numbered
-    /// doesn't depend on who asks.
+    /// Indexed episodes of this work's shows, whoever may see them: how a
+    /// source is numbered doesn't depend on who asks.
     copies: Vec<Indexed>,
+    extras: HashMap<Unmatched, u32>,
+    /// Where an `.nfo` puts a show's specials.
+    placements: HashMap<(usize, i64), SpecialPlacement>,
+}
+
+/// What the index has on the shows, including other works' parts of them.
+#[derive(Default)]
+struct Inventory {
+    rows: Vec<Indexed>,
+    /// Those that can be this work's, as in `EpisodeRows::load`.
+    ours: Vec<Indexed>,
 }
 
 impl WorkNumbering {
@@ -337,74 +438,128 @@ impl WorkNumbering {
             (Vec::new(), None)
         };
         let schedule = state.db.work_schedule(id).await.ok().flatten();
+        let scheduled = crate::anime::regular_unit_count(work, schedule.as_ref());
         let mut numbering = Self {
             work: id,
-            regular: crate::anime::regular_unit_count(work, schedule.as_ref()),
+            scheduled,
+            regular: scheduled,
             last: work
                 .episode_count
                 .filter(|_| work.status == Some(WorkStatus::Finished)),
             shows: Vec::with_capacity(links.len()),
             copies: Vec::new(),
+            extras: HashMap::new(),
+            placements: HashMap::new(),
         };
         let servers = state.adapters.enabled_adapter_ids();
-        let inventory = state.has_local_libraries() || !servers.is_empty();
-        let mut keys: Vec<_> = links
-            .iter()
-            .filter_map(|link| i64::try_from(link.tmdb).ok())
-            .map(|tmdb| (LocalShowKey::Tmdb(tmdb), AdapterShowKey::Tmdb(tmdb)))
-            .collect();
-        if let Some(imdb) = imdb.as_deref() {
-            keys.push((LocalShowKey::Imdb(imdb), AdapterShowKey::Imdb(imdb)));
-        }
-        keys.push((LocalShowKey::Work(id), AdapterShowKey::Work(id)));
-        let mut seen = HashSet::new();
-        for (local, server) in keys.into_iter().filter(|_| inventory) {
-            for (file, unit) in state.db.local_series_units(local, None).await? {
-                if unit.season > 0 && seen.insert((file.file_id.clone(), unit.season, unit.episode))
-                {
-                    numbering.copies.push(Indexed::local(&file, &unit));
-                }
-            }
-            for (item, unit) in state
-                .db
-                .adapter_series_units(server, &servers, None)
-                .await?
-            {
-                if unit.season > 0
-                    && seen.insert((item.item_uid.clone(), unit.season, unit.episode))
-                {
-                    numbering.copies.push(Indexed::server(&item, &unit));
-                }
+        let mut found = Inventory::default();
+        if state.has_local_libraries() || !servers.is_empty() {
+            // Each show has an IMDb id of its own. A work's can only rule out
+            // copies of another show when there is just one.
+            let imdb = imdb.as_deref().filter(|_| links.len() < 2);
+            for index in 0..links.len().max(1) {
+                let ids = ShowIds {
+                    tmdb: links.get(index).and_then(|l| i64::try_from(l.tmdb).ok()),
+                    imdb,
+                    work: Some(id),
+                };
+                numbering
+                    .index(state, &servers, index, ids, &mut found)
+                    .await?;
             }
         }
+        numbering.copies = found.ours;
         for link in links {
-            let show = numbering.show(state, link).await?;
+            let show = numbering.show(state, link, &found.rows).await?;
             numbering.shows.push(show);
         }
         // An airing run can be longer than its schedule says.
         let furthest = numbering
             .copies
             .iter()
-            .filter_map(|copy| match numbering.place(copy) {
-                Place::Unit(unit) => Some(unit),
+            .filter_map(|copy| match numbering.find(copy) {
+                Found::Unit(unit) => Some(unit),
                 _ => None,
             })
             .max();
         numbering.regular = numbering.regular.max(furthest.unwrap_or(0));
+        numbering.number_extras();
         Ok(numbering)
     }
 
-    async fn show(&self, state: &BrainState, link: ShowLink) -> Result<Show> {
+    /// Every copy of one show. A copy without a show of its own counts once.
+    async fn index(
+        &mut self,
+        state: &BrainState,
+        servers: &[String],
+        index: usize,
+        ids: ShowIds<'_>,
+        found: &mut Inventory,
+    ) -> Result<()> {
+        let show = ShowIds { work: None, ..ids };
+        let mut seen: HashSet<_> = found
+            .rows
+            .iter()
+            .map(|copy| (copy.id.clone(), copy.at))
+            .collect();
+        let mut add = |copy: Indexed, imdb: Option<&str>| {
+            if (index > 0 && copy.tmdb.is_none())
+                || !show.agree(copy.tmdb, imdb, copy.work)
+                || !seen.insert((copy.id.clone(), copy.at))
+            {
+                return false;
+            }
+            if ids.agree(copy.tmdb, imdb, copy.work) {
+                found.ours.push(copy.clone());
+            }
+            found.rows.push(copy);
+            true
+        };
+        let keys = [
+            ids.tmdb.map(LocalShowKey::Tmdb),
+            ids.imdb.map(LocalShowKey::Imdb),
+            ids.work.map(LocalShowKey::Work),
+        ];
+        for key in keys.into_iter().flatten() {
+            for (file, unit) in state.db.local_series_units(key, None).await? {
+                if state.local_config(&file.library_id).is_some()
+                    && add(Indexed::local(&file, &unit), file.imdb_id.as_deref())
+                    && let Some(position) = unit.placement()
+                {
+                    self.placements
+                        .entry((index, unit.episode))
+                        .or_insert(position);
+                }
+            }
+        }
+        let keys = [
+            ids.tmdb.map(AdapterShowKey::Tmdb),
+            ids.imdb.map(AdapterShowKey::Imdb),
+            ids.work.map(AdapterShowKey::Work),
+        ];
+        for key in keys.into_iter().flatten() {
+            for (item, unit) in state.db.adapter_series_units(key, servers, None).await? {
+                if item.media_kind != "movie" {
+                    add(Indexed::server(&item, &unit), item.imdb_id.as_deref());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn show(&self, state: &BrainState, link: ShowLink, rows: &[Indexed]) -> Result<Show> {
+        let tmdb = i64::try_from(link.tmdb).ok();
+        let first = self.shows.is_empty();
         let mut owners = state
             .db
             .aliases_for_external("tmdb", "tv", &link.tmdb.to_string())
             .await?;
         owners.retain(|a| a.state == AliasState::Confirmed);
         let mut by_source: HashMap<&Source, BTreeSet<Coordinate>> = HashMap::new();
-        for copy in &self.copies {
-            if copy.tmdb == i64::try_from(link.tmdb).ok()
+        for copy in rows {
+            if (copy.tmdb == tmdb || (first && copy.tmdb.is_none()))
                 && !copy.absolute
-                && let (Ok(season), Ok(episode @ 1..)) =
+                && let (Ok(season @ 1..), Ok(episode @ 1..)) =
                     (u16::try_from(copy.at.0), u16::try_from(copy.at.1))
             {
                 by_source
@@ -416,19 +571,18 @@ impl WorkNumbering {
         let seasons = if by_source.is_empty() {
             Vec::new()
         } else {
-            cached_regular_seasons(state, link.tmdb).await
+            regular_seasons(state, link.tmdb).await
         };
         let parts = part_ends(&seasons, &owners);
         let mut layouts = HashMap::new();
-        let mut listing = None;
+        let conflict = |owned: &BTreeSet<_>| owned.iter().any(|at| !lists(&seasons, *at));
+        let listing = if by_source.values().any(conflict) {
+            cached_listing(state, link.tmdb).await
+        } else {
+            Vec::new()
+        };
         for (source, owned) in by_source {
-            let mut layout = Layout::of(&seasons, &owned, &parts, &[]);
-            if layout == Layout::Unaligned {
-                if listing.is_none() {
-                    listing = Some(cached_listing(state, link.tmdb).await);
-                }
-                layout = Layout::of(&seasons, &owned, &parts, listing.as_deref().unwrap_or(&[]));
-            }
+            let layout = Layout::of(&seasons, &owned, &parts, &listing);
             if layout != Layout::Tmdb {
                 layouts.insert(source.clone(), layout);
             }
@@ -458,17 +612,102 @@ impl WorkNumbering {
         self.shows.iter().map(|show| &show.link)
     }
 
-    /// Every part of a linked show with its spans, and whether this work opens
-    /// the show.
-    pub(crate) fn parts(&self, tmdb: u64) -> (Vec<Part>, bool) {
-        let Some(show) = self.shows.iter().find(|s| s.link.tmdb == tmdb) else {
-            return (Vec::new(), false);
-        };
-        let mut parts: BTreeMap<i64, Vec<Option<AliasSpan>>> = BTreeMap::new();
-        for alias in &show.owners {
-            parts.entry(alias.work_id).or_default().push(alias.span);
+    /// How many regular units the schedule has. More can be owned.
+    pub(crate) const fn scheduled(&self) -> u32 {
+        self.scheduled
+    }
+
+    pub(crate) const fn last(&self) -> Option<u32> {
+        self.last
+    }
+
+    /// A show's Season 0 episode, if this work is the part that lists it. An
+    /// `.nfo` can place it in one part. The opening part has all others.
+    pub(crate) fn special(&self, tmdb: u64, number: u16) -> Option<Special> {
+        let index = self.shows.iter().position(|s| s.link.tmdb == tmdb)?;
+        let show = &self.shows[index];
+        let unit = u32::try_from(index)
+            .ok()?
+            .checked_mul(SPECIALS)?
+            .checked_add(u32::from(number))
+            .filter(|&n| n <= u32::from(u16::MAX))?;
+        if self.special_of(unit) != Some((index, number)) {
+            return None;
         }
-        (parts.into_iter().collect(), show.opening)
+        let closing = self.regular + 1;
+        let target = |spans: &[Option<AliasSpan>]| {
+            let position = self.placements.get(&(index, i64::from(number)))?;
+            // The same TMDb season can be split across several parts. Only its
+            // last one gets a closing or past-the-end placement.
+            let last = show
+                .owners
+                .iter()
+                .filter_map(|a| a.span)
+                .filter(|s| s.season.unwrap_or(1) == position.season)
+                .map(|s| s.ep_start.unwrap_or(1))
+                .max();
+            let whole = show.owners.iter().all(|a| a.span.is_none()) && position.season == 1;
+            special_target(position, spans, last.or(whole.then_some(1))?, self.regular)
+        };
+        let here = target(&show.link.spans);
+        let elsewhere = || {
+            show.owners
+                .iter()
+                .any(|a| a.work_id != self.work && target(&[a.span]).is_some())
+        };
+        if here.is_none() && (!show.opening || elsewhere()) {
+            return None;
+        }
+        Some(Special {
+            unit,
+            // What nothing places is listed once, closing the opening part.
+            before: here.unwrap_or(closing).min(closing),
+            placed: here.is_some(),
+        })
+    }
+
+    /// The show and Season 0 number a special is listed for.
+    fn special_of(&self, unit: u32) -> Option<(usize, u16)> {
+        let index = (unit / SPECIALS) as usize;
+        let (index, number) = if index > 0 && index < self.shows.len() {
+            (index, unit % SPECIALS)
+        } else {
+            (0, unit)
+        };
+        Some((index, u16::try_from(number).ok().filter(|&n| n > 0)?))
+    }
+
+    /// How to look a special up. `None` when another part lists it.
+    pub(crate) fn special_ask(&self, unit: u32) -> Option<Ask> {
+        let (index, number) = self.special_of(unit)?;
+        let tmdb = self.shows.get(index)?.link.tmdb;
+        self.special(tmdb, number)?;
+        Some(Ask::special(i64::try_from(tmdb).ok()?, number))
+    }
+
+    /// The copies listed under a number, and whether each is a bare one. An
+    /// index lookup by season and episode finds more than these.
+    pub(crate) fn listed(&self, unit: u32) -> HashMap<String, bool> {
+        self.copies
+            .iter()
+            .filter(|copy| {
+                copy.at.0 > 0
+                    && matches!(self.place(copy), Place::Unit(n) | Place::Extra(n) if n == unit)
+            })
+            .map(|copy| (copy.id.clone(), copy.absolute))
+            .collect()
+    }
+
+    /// [`Self::listed`] for a special.
+    pub(crate) fn listed_special(&self, unit: u32) -> HashMap<String, bool> {
+        let Some((index, number)) = self.special_of(unit) else {
+            return HashMap::new();
+        };
+        self.copies
+            .iter()
+            .filter(|copy| copy.at == (0, i64::from(number)) && self.show_of(copy) == index)
+            .map(|copy| (copy.id.clone(), copy.absolute))
+            .collect()
     }
 
     /// Whether any source needs more than TMDb's own numbers of one show.
@@ -476,25 +715,61 @@ impl WorkNumbering {
         self.shows.len() < 2 && self.shows.iter().all(|show| show.layouts.is_empty())
     }
 
-    /// The number an unplaced file is listed under: `S02E05` is 2005. It stays
+    /// Number the files no unit is known to be: `S02E05` is 2005. That stays
     /// the same when files come and go, and never is a regular unit's.
-    fn extra(&self, (season, episode): (i64, i64)) -> Option<u32> {
-        let (season, episode) = (u32::try_from(season).ok()?, u32::try_from(episode).ok()?);
-        if season == 0 || !(1..1000).contains(&episode) {
-            return None;
+    fn number_extras(&mut self) {
+        let unmatched: BTreeSet<Unmatched> = self
+            .copies
+            .iter()
+            .filter_map(|copy| match self.find(copy) {
+                Found::Unmatched(own) => Some(own),
+                _ => None,
+            })
+            .collect();
+        let mut taken = HashSet::new();
+        for own in unmatched {
+            let plain = u64::from(own.season) * u64::from(BLOCK) + u64::from(own.episode);
+            let fits = own.show == 0
+                && own.episode < BLOCK
+                && plain < u64::from(OVERFLOW)
+                // A block the regular units haven't reached.
+                && own.season > self.regular / BLOCK;
+            let size = u32::from(u16::MAX) - OVERFLOW + 1;
+            let first = (plain % u64::from(size)) as u32;
+            let number = fits
+                .then_some(plain as u32)
+                .into_iter()
+                .chain((0..size).map(|n| OVERFLOW + (first + n) % size))
+                .find(|n| !is_regular(*n, self.regular) && !taken.contains(n));
+            if let Some(number) = number {
+                taken.insert(number);
+                self.extras.insert(own, number);
+            }
         }
-        let number = season.checked_mul(1000)?.checked_add(episode)?;
-        [number, number.checked_add(30_000)?]
-            .into_iter()
-            .find(|&n| n > self.regular && n <= u32::from(u16::MAX))
+    }
+
+    /// The show a copy is of. Without one of its own, it is the first's.
+    fn show_of(&self, copy: &Indexed) -> usize {
+        self.shows
+            .iter()
+            .position(|s| copy.tmdb.is_some() && copy.tmdb == i64::try_from(s.link.tmdb).ok())
+            .unwrap_or(0)
     }
 
     pub(crate) fn place(&self, copy: &Indexed) -> Place {
-        let show = self
-            .shows
-            .iter()
-            .find(|s| copy.tmdb.is_some() && copy.tmdb == i64::try_from(s.link.tmdb).ok())
-            .or_else(|| self.shows.first());
+        match self.find(copy) {
+            Found::Unit(unit) => Place::Unit(unit),
+            Found::Unmatched(own) => self
+                .extras
+                .get(&own)
+                .map_or(Place::Elsewhere, |&n| Place::Extra(n)),
+            Found::Elsewhere => Place::Elsewhere,
+        }
+    }
+
+    fn find(&self, copy: &Indexed) -> Found {
+        let index = self.show_of(copy);
+        let show = self.shows.get(index);
         let at = match (u16::try_from(copy.at.0), u16::try_from(copy.at.1)) {
             (Ok(season @ 1..), Ok(episode @ 1..)) => Some((season, episode)),
             _ => None,
@@ -525,12 +800,20 @@ impl WorkNumbering {
             _ => (None, false),
         };
         if let Some(unit) = unit.filter(|&n| self.last.is_none_or(|last| n <= last)) {
-            return Place::Unit(unit);
+            return Found::Unit(unit);
         }
         if elsewhere && !mine {
-            return Place::Elsewhere;
+            return Found::Elsewhere;
         }
-        self.extra(copy.at).map_or(Place::Elsewhere, Place::Extra)
+        match (u32::try_from(copy.at.0), u32::try_from(copy.at.1)) {
+            (Ok(season @ 1..), Ok(episode @ 1..)) => Found::Unmatched(Unmatched {
+                show: index,
+                qualified: !copy.absolute,
+                season,
+                episode,
+            }),
+            _ => Found::Elsewhere,
+        }
     }
 
     /// How to look the files listed under an extra number up. Empty for a
@@ -552,6 +835,7 @@ impl WorkNumbering {
                 absolute: None,
                 label: u32::from(episode),
                 from: Sources::Only(copy.source.clone()),
+                extra: true,
             };
             if !asks.contains(&ask) {
                 asks.push(ask);
@@ -571,6 +855,7 @@ impl WorkNumbering {
                     absolute: Some(unit),
                     label: unit,
                     from: Sources::AllBut(Vec::new()),
+                    extra: false,
                 })
                 .into_iter()
                 .collect();
@@ -589,6 +874,7 @@ impl WorkNumbering {
                 absolute: (!spanned).then_some(unit),
                 label: unit,
                 from: Sources::AllBut(show.layouts.keys().cloned().collect()),
+                extra: false,
             });
             for (source, layout) in &show.layouts {
                 if *layout == Layout::Unaligned && !show.opening {
@@ -602,12 +888,42 @@ impl WorkNumbering {
                         absolute: None,
                         label: u32::from(episode),
                         from: Sources::Only(source.clone()),
+                        extra: false,
                     });
                 }
             }
         }
         asks
     }
+}
+
+/// Where in a part with these spans an `.nfo` puts a special. `last` is where
+/// the season's last part starts: only that one closes the season.
+fn special_target(
+    pos: &SpecialPlacement,
+    spans: &[Option<AliasSpan>],
+    last: u32,
+    total: u32,
+) -> Option<u32> {
+    spans.iter().find_map(|span| {
+        let span = span.as_ref();
+        if let Some(before) = pos.before
+            && let Some(n) = span_unit(span, pos.season, before.max(1))
+        {
+            return Some(n);
+        }
+        // Don't append a special here if its target is in
+        // another cour, including an earlier one.
+        if pos.before.is_some_and(|n| u32::from(n) < last) {
+            return None;
+        }
+        let start = span_unit(span, pos.season, u16::try_from(last).ok()?)?;
+        let end = span
+            .and_then(|s| s.ep_end)
+            .and_then(|n| n.checked_sub(last))
+            .map_or(total, |length| start.saturating_add(length));
+        Some(end.saturating_add(1))
+    })
 }
 
 /// Where each part of the show ends, counting through all of its seasons.
@@ -697,8 +1013,8 @@ mod tests {
         let found = layout(&[(1, 47)], &files, &[23, 47]);
         assert_eq!(found, Layout::Renumbered(vec![0, 23]));
         round_trip(&found, &[(1, 47)], &files);
-        // The same files when no part ends there.
-        assert_eq!(layout(&[(1, 47)], &files, &[47]), Layout::Tmdb);
+        // The same files when no part ends there. Season 2 can start anywhere.
+        assert_eq!(layout(&[(1, 47)], &files, &[47]), Layout::Unaligned);
     }
 
     #[test]
@@ -734,8 +1050,187 @@ mod tests {
         files.remove(&(2, 13));
         files.insert((1, 40));
         assert_eq!(layout(&tmdb, &files, &[12, 24]), Layout::Tmdb);
-        // Nothing to compare with.
-        assert_eq!(layout(&[], &files, &[]), Layout::Tmdb);
+        // So does an extra episode, when the next season is as long as TMDb's.
+        let files = owned(&[(1, 13), (2, 12)]);
+        assert_eq!(layout(&tmdb, &files, &[12, 24]), Layout::Tmdb);
+    }
+
+    #[test]
+    fn without_tmdb_s_seasons_only_the_first_one_is_known() {
+        let first = owned(&[(1, 12)]);
+        assert_eq!(layout(&[], &first, &[]), Layout::Tmdb);
+        let both = owned(&[(1, 12), (2, 12)]);
+        for tmdb in [&[][..], &[(1, 0)]] {
+            let found = layout(tmdb, &both, &[]);
+            assert_eq!(found, Layout::Unaligned);
+            assert_eq!(found.to_tmdb(tmdb, (1, 12)), Some((1, 12)));
+            assert_eq!(found.to_file(tmdb, (1, 12)), Some((1, 12)));
+            assert_eq!(found.to_tmdb(tmdb, (2, 1)), None);
+            assert_eq!(found.to_file(tmdb, (2, 1)), None);
+        }
+    }
+
+    #[test]
+    fn a_longer_last_season_after_a_short_one_is_another_cut() {
+        // TVDB has two episodes and four, TMDb three and three.
+        let tmdb = [(1, 3), (2, 3)];
+        let files = owned(&[(1, 2), (2, 4)]);
+        assert_eq!(layout(&tmdb, &files, &[6]), Layout::Unaligned);
+        let of = |parts: &[u32], listing: &[(u16, u32)]| {
+            Layout::of(&tmdb, &files, &parts.iter().copied().collect(), listing)
+        };
+        assert_eq!(of(&[2, 6], &[]), Layout::Renumbered(vec![0, 2]));
+        let found = of(&[6], &[(1, 2), (2, 4)]);
+        assert_eq!(found, Layout::Renumbered(vec![0, 2]));
+        assert_eq!(found.to_tmdb(&tmdb, (2, 1)), Some((1, 3)));
+        round_trip(&found, &tmdb, &files);
+        // The finale of Season 1 is missing and Season 2 has a new episode.
+        // The total is the same by chance.
+        let files = owned(&[(1, 11), (2, 13)]);
+        let found = layout(&[(1, 12), (2, 12)], &files, &[24]);
+        assert_eq!(found, Layout::Unaligned);
+    }
+
+    #[test]
+    fn a_partial_library_of_another_cut_is_lined_up_or_left_alone() {
+        let tmdb = [(1, 3), (2, 3)];
+        let files = owned(&[(1, 4), (2, 1)]);
+        // TMDb's S02E01 is the file S01E04.
+        assert_eq!(layout(&tmdb, &files, &[6]), Layout::Unaligned);
+        let found = Layout::of(&tmdb, &files, &BTreeSet::from([6]), &[(1, 4), (2, 2)]);
+        assert_eq!(found, Layout::Renumbered(vec![0, 4]));
+        assert_eq!(found.to_tmdb(&tmdb, (2, 1)), Some((2, 2)));
+        // The other index agrees with TMDb: the file is a stray after all.
+        let found = Layout::of(&tmdb, &files, &BTreeSet::from([6]), &tmdb);
+        assert_eq!(found, Layout::Tmdb);
+    }
+
+    #[test]
+    fn more_than_one_stray_leaves_later_seasons_unmatched() {
+        let tmdb = [(1, 12), (2, 12)];
+        let mut files = owned(&[(1, 14), (2, 12)]);
+        assert_eq!(layout(&tmdb, &files, &[]), Layout::Unaligned);
+        files = owned(&[(1, 12), (2, 12)]);
+        files.extend([(1, 40), (1, 41)]);
+        assert_eq!(layout(&tmdb, &files, &[]), Layout::Unaligned);
+    }
+
+    fn library(
+        regular: u32,
+        last: Option<u32>,
+        shows: &[u64],
+        copies: &[Indexed],
+    ) -> WorkNumbering {
+        let show = |(at, &tmdb): (usize, &u64)| Show {
+            link: ShowLink {
+                tmdb,
+                // Nothing of Season 1 is this work's.
+                spans: vec![Some(AliasSpan {
+                    season: Some(90 + at as u16),
+                    ep_start: Some(1),
+                    ep_end: Some(1),
+                    work_ep_start: Some(1),
+                })],
+            },
+            owners: Vec::new(),
+            seasons: Vec::new(),
+            layouts: HashMap::new(),
+            opening: true,
+            absolute: false,
+        };
+        let mut numbering = WorkNumbering {
+            work: 1,
+            scheduled: regular,
+            regular,
+            last,
+            shows: shows.iter().enumerate().map(show).collect(),
+            copies: copies.to_vec(),
+            extras: HashMap::new(),
+            placements: HashMap::new(),
+        };
+        numbering.number_extras();
+        numbering
+    }
+
+    fn file(tmdb: i64, season: i64, episode: i64) -> Indexed {
+        Indexed {
+            source: Source::Library("lib".into()),
+            id: format!("{tmdb}:{season}:{episode}"),
+            tmdb: Some(tmdb),
+            work: None,
+            at: (season, episode),
+            absolute: false,
+        }
+    }
+
+    #[test]
+    fn extras_never_share_a_number_or_disappear() {
+        let numbers = |numbering: &WorkNumbering| -> Vec<u32> {
+            let number = |copy| match numbering.place(copy) {
+                Place::Extra(n) => n,
+                place => panic!("{copy:?} is {place:?}"),
+            };
+            numbering.copies.iter().map(number).collect()
+        };
+        let files = [
+            file(5, 1, 1),
+            file(5, 31, 1),
+            file(5, 1, 1015),
+            file(5, 2, 15),
+            file(5, 2024, 7),
+            file(6, 2, 15),
+            Indexed {
+                id: "bare".into(),
+                absolute: true,
+                ..file(5, 2, 15)
+            },
+        ];
+        for regular in [12, 999, 1000, 1100, 5000] {
+            let numbering = library(regular, None, &[5, 6], &files);
+            let found = numbers(&numbering);
+            let unique: BTreeSet<_> = found.iter().copied().collect();
+            assert_eq!(unique.len(), files.len(), "{regular}: {found:?}");
+            assert!(found.iter().all(|&n| n > regular && n <= 65_535));
+            // Each number finds the file it was given to, and no other.
+            for (copy, number) in files.iter().zip(&found) {
+                let listed = numbering.listed(*number);
+                assert_eq!(listed, HashMap::from([(copy.id.clone(), copy.absolute)]));
+                assert_eq!(numbering.extra_asks(*number).len(), 1);
+            }
+        }
+        // The plain number, wherever it can't be mistaken.
+        let plain = library(12, None, &[5], &[file(5, 1, 7), file(5, 31, 1)]);
+        assert_eq!(numbers(&plain), [1007, 31_001]);
+        // It doesn't change when other files come.
+        let more = library(
+            12,
+            None,
+            &[5],
+            &[file(5, 1, 7), file(5, 31, 1), file(5, 1, 8)],
+        );
+        assert_eq!(numbers(&more)[..2], [1007, 31_001]);
+    }
+
+    #[test]
+    fn each_show_numbers_its_own_specials() {
+        let files = [file(5, 0, 1), file(6, 0, 1)];
+        let numbering = library(12, None, &[5, 6], &files);
+        for (tmdb, unit) in [(5, 1), (6, 10_001)] {
+            let at = numbering.special(tmdb, 1).unwrap();
+            assert_eq!((at.unit, at.before, at.placed), (unit, 13, false));
+            let ask = numbering.special_ask(unit).unwrap();
+            assert_eq!(
+                (ask.tmdb, ask.season, ask.episode),
+                (Some(tmdb as i64), 0, 1)
+            );
+            let listed = numbering.listed_special(unit);
+            assert_eq!(listed.keys().collect::<Vec<_>>(), [&format!("{tmdb}:0:1")]);
+        }
+        assert!(
+            numbering
+                .special_ask(20_001)
+                .is_none_or(|ask| ask.tmdb == Some(5))
+        );
     }
 
     #[test]
