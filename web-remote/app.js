@@ -18009,11 +18009,13 @@
       const t = cursor();
       const r = ranges();
       const gap = pendingSeek() === null ? 0.3 : 2;
+      const sought = pendingSeek() !== null || video.seeking;
       let behind = null;
       for (let i = 0; i < r.length; i++) {
         if (r.start(i) < t + gap && r.end(i) > t) return r.end(i);
-        // A playhead that ran dry rests at, or a hair past, the end of its range.
-        if (r.end(i) <= t && t - r.end(i) < 1) behind = r.end(i);
+        // A playhead that ran dry rests at, or a hair past, the end of its range. A seek still
+        // waiting for its media did not play up to there, so that range says nothing about it.
+        if (!sought && r.end(i) <= t && t - r.end(i) < 1) behind = r.end(i);
       }
       return behind;
     }
@@ -18192,7 +18194,7 @@
       const nearEndMargin = Math.min(Math.max(30, titleSecs * 0.05), titleSecs * 0.25);
       /** Until playback needs more media than the buffer holds, and may fetch it. */
       const untilNeeded = async (enough) => {
-        while (current() && readyFired && (!wantsPlay() || !streamingAllowed || bufferedAhead() >= enough)) {
+        while (current() && (!wantsPlay() || !streamingAllowed || (readyFired && bufferedAhead() >= enough))) {
           await waitWake();
         }
       };

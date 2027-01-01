@@ -13582,13 +13582,13 @@ async function feedStream(t, serve, { at = 0, eventDuration = 600, offsetSecs = 
       return new Promise(() => {});
     },
   });
-  const state = { wantsPlay: true };
+  const state = { wantsPlay: true, pendingSeek: null };
   const feeder = api.createStreamFeeder(video, {
     streamUrl: "http://127.0.0.1:7420/api/v1/watch/s1/stream.mp4?c=cap",
     src: "http://127.0.0.1:7420/api/v1/watch/s1/index.m3u8?c=cap",
     mime: "video/mp4", vod, startAt: at, offsetSecs, eventDuration,
     wantsPlay: () => state.wantsPlay,
-    pendingSeek: () => null,
+    pendingSeek: () => state.pendingSeek,
     onReady: () => { seen.ready += 1; },
     onFatal: (err) => { seen.fatal.push(err.message); },
     onOutside: (...args) => { seen.outside.push(args); },
@@ -13959,4 +13959,69 @@ test("pausing while a reconnect backs off fetches nothing until Play", async (t)
   feeder.poke();
   await settle();
   assert.deepEqual(connections.map((c) => c.from), [0, 39, 39]);
+});
+
+test("a seek still waiting for its media never ends the title at the buffer behind it", async (t) => {
+  // 30 s claimed, 28.5 s buffered, then a seek to 29 s that gets nothing.
+  const serve = (_, n) => n === 0 ? { to: 28.5, stop: "open" } : { stop: "eof" };
+  for (const waiting of ["pendingSeek", "seeking"]) {
+    const { connections, clock, feeder, video, seen, sources, state, ends } = await feedStream(t, serve, { eventDuration: 30 });
+    video.currentTime = 29;
+    if (waiting === "pendingSeek") state.pendingSeek = 29;
+    else video.seeking = true;
+    feeder.seeking(29);
+    for (let i = 0; i < 20; i++) {
+      await clock.advance(1000);
+      await settle();
+    }
+    assert.equal(ends(), 0, waiting);
+    assert.equal(sources[0].duration, 30);
+    assert.deepEqual(connections.map((c) => c.from), [0, 29, 29, 29, 29, 29], "every retry asks for the seek target");
+    assert.equal(seen.fatal.length, 1, "the failure is reported");
+  }
+
+  const player = await catchStream(t, serve, { duration: 30 });
+  await player.seekTo(29);
+  assert.equal(player.connections[1].from, 29);
+  assert.equal(player.ends(), 0);
+  assert.equal(player.sources[0].duration, 30);
+  assert.equal(player.remote.api.watchState.pendingSeek, 29);
+
+  // A playhead that played up to there and ran dry still ends the title.
+  const dry = await feedStream(t, serve, { eventDuration: 30 });
+  await dry.playTo(28.6);
+  dry.connections[0].stop("eof");
+  await settle();
+  assert.equal(dry.ends(), 1);
+});
+
+test("pausing before the first frame holds startup retries and the HLS fallback until Play", async (t) => {
+  const wait = async ({ clock }) => {
+    for (let i = 0; i < 20; i++) {
+      await clock.advance(1000);
+      await settle();
+    }
+  };
+  const pausedInBackoff = async (again) => {
+    const rig = await feedStream(t, (_, n) => n < 2 ? { stop: "eof" } : again);
+    assert.equal(rig.connections.length, 2, "startup retries at once, then backs off");
+    rig.state.wantsPlay = false;
+    await wait(rig);
+    assert.equal(rig.connections.length, 2, "nothing is fetched while paused");
+    assert.equal(rig.seen.hls, 0, "and HLS does not take over");
+    rig.state.wantsPlay = true;
+    rig.feeder.poke();
+    await settle();
+    assert.equal(rig.connections.length, 3, "Play goes on");
+    return rig;
+  };
+  const started = await pausedInBackoff({ to: 600, stop: "open" });
+  assert.equal(started.seen.ready, 1);
+  assert.equal(started.seen.hls, 0);
+
+  const broken = await pausedInBackoff({ stop: "eof" });
+  await wait(broken);
+  assert.equal(broken.connections.length, 5);
+  assert.equal(broken.seen.hls, 1, "HLS takes over once the retries run out");
+  assert.deepEqual(broken.seen.fatal, []);
 });
