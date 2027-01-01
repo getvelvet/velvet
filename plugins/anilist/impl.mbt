@@ -1080,9 +1080,8 @@ pub fn relations(
     Some(v) if v > 0UL => v
     _ => return Err(NotFound)
   }
-  let q = "query($id:Int){Media(id:$id,type:ANIME){id idMal format relations{edges{relationType node{id idMal type format title{english romaji}}}}}}"
   let vars = "{\"id\":" + id.to_string() + "}"
-  let data = match gql_post(q, vars, RELATIONS) {
+  let data = match gql_post(relations_query(), vars, RELATIONS) {
     Ok(d) => d
     Err(e) => return Err(e)
   }
@@ -1090,26 +1089,62 @@ pub fn relations(
     Some(m) => m
     None => return Err(NotFound)
   }
+  let out : Array[Evidence] = []
+  push_relations(out, media, id, true)
+  Ok({
+    items: out,
+    has_more: false,
+    next_cursor: None,
+    etag: None,
+    not_modified: false,
+  })
+}
+
+///|
+/// Later seasons often hang off a special or an OVA (Hajime no Ippo: TV, TV
+/// special, OVA, TV), so one query reads two hops. AniList leaves anything
+/// nested deeper empty.
+fn relations_query() -> String {
+  let hop = " relations{edges{relationType node{id idMal type format title{english romaji}"
+  let hops = 2
+  "query($id:Int){Media(id:$id,type:ANIME){id idMal format" +
+  hop.repeat(hops) +
+  "}}}".repeat(hops) +
+  "}}"
+}
+
+///|
+/// `media`'s relations, then those of its prequels and sequels. Beyond the
+/// title asked for, only the prequel/sequel chain matters.
+fn push_relations(
+  out : Array[Evidence],
+  media : Json,
+  id : UInt64,
+  all_kinds : Bool,
+) -> Unit {
+  let edges = match @common.path(media, ["relations", "edges"]) {
+    Some(v) => @common.as_arr(v)
+    None => return
+  }
   let subj = work_ref(
     id,
     @common.get_u64(media, "idMal").filter(fn(v) { v > 0UL }),
     @common.get_str(media, "format"),
   )
-  let edges = match @common.path(media, ["relations", "edges"]) {
-    Some(v) => @common.as_arr(v)
-    None => []
-  }
-  let out : Array[Evidence] = []
   for edge in edges {
     let rel_kind = match map_relation_kind(@common.get_str(edge, "relationType")) {
       Some(k) => k
       None => continue
     }
+    let chain = match rel_kind {
+      SEQUEL | PREQUEL => true
+      _ => false
+    }
     let node = match @common.get(edge, "node") {
       Some(n) => n
       None => continue
     }
-    if @common.get_str(node, "type") != Some("ANIME") {
+    if @common.get_str(node, "type") != Some("ANIME") || !(chain || all_kinds) {
       continue
     }
     let tid = match @common.get_u64(node, "id") {
@@ -1127,14 +1162,10 @@ pub fn relations(
       @common.get_str(node, "format"),
     )
     out.push(Relation({ subject: subj, kind: rel_kind, target, target_title }))
+    if chain {
+      push_relations(out, node, tid, false)
+    }
   }
-  Ok({
-    items: out,
-    has_more: false,
-    next_cursor: None,
-    etag: None,
-    not_modified: false,
-  })
 }
 
 ///|
@@ -1152,6 +1183,24 @@ fn map_staff_role(raw : String) -> CreditRole? {
 }
 
 ///|
+/// `StudioSort` has no `IS_MAIN`: AniList answers the whole query with HTTP
+/// 400. Main studios are put first by [studios_main_first] instead.
+const CREDITS_QUERY = "query($id:Int){Media(id:$id,type:ANIME){id idMal format studios(sort:[FAVOURITES_DESC]){edges{isMain node{id name isAnimationStudio}}} staff(page:1,perPage:16,sort:[RELEVANCE]){edges{role node{id name{full}}}}}}"
+
+///|
+/// Studio edges with the main ones first, otherwise in AniList's order.
+fn studios_main_first(media : Json) -> Array[Json] {
+  let edges = match @common.path(media, ["studios", "edges"]) {
+    Some(v) => @common.as_arr(v)
+    None => []
+  }
+  let main = fn(edge) { @common.get_bool(edge, "isMain") == Some(true) }
+  let out = edges.filter(main)
+  out.append(edges.filter(fn(edge) { !main(edge) }))
+  out
+}
+
+///|
 pub fn credits(
   ids : @types.ExternalIds,
   kind : @types.MediaKind?,
@@ -1163,9 +1212,8 @@ pub fn credits(
     Some(v) if v > 0UL => v
     _ => return Err(NotFound)
   }
-  let q = "query($id:Int){Media(id:$id,type:ANIME){id idMal format studios(sort:[IS_MAIN,FAVOURITES_DESC]){edges{isMain node{id name isAnimationStudio}}} staff(page:1,perPage:16,sort:[RELEVANCE]){edges{role node{id name{full}}}}}}"
   let vars = "{\"id\":" + id.to_string() + "}"
-  let data = match gql_post(q, vars, CREDITS) {
+  let data = match gql_post(CREDITS_QUERY, vars, CREDITS) {
     Ok(d) => d
     Err(e) => return Err(e)
   }
@@ -1179,12 +1227,8 @@ pub fn credits(
     @common.get_str(media, "format"),
   )
   let out : Array[Evidence] = []
-  let studio_edges = match @common.path(media, ["studios", "edges"]) {
-    Some(v) => @common.as_arr(v)
-    None => []
-  }
   let mut studio_ord = 1U
-  for edge in studio_edges {
+  for edge in studios_main_first(media) {
     let node = match @common.get(edge, "node") {
       Some(n) => n
       None => continue
@@ -1327,4 +1371,42 @@ test "recommendations keep rated anime in order and drop adult, manga and the or
   }
   assert_eq(ids, [20UL, 25UL])
   assert_eq(page.has_more, false)
+}
+
+///|
+test "credits never sort studios by a value AniList does not have" {
+  assert_eq(CREDITS_QUERY.contains("IS_MAIN"), false)
+  assert_eq(CREDITS_QUERY.contains("studios(sort:[FAVOURITES_DESC])"), true)
+  let media = @common.parse_json(
+    "{\"studios\":{\"edges\":[{\"isMain\":false,\"node\":{\"id\":1}},{\"isMain\":true,\"node\":{\"id\":2}},{\"node\":{\"id\":3}}]}}",
+  ).unwrap()
+  let ids = studios_main_first(media).map(fn(edge) {
+    @common.get_u64(@common.get(edge, "node").unwrap(), "id").unwrap()
+  })
+  assert_eq(ids, [2UL, 1UL, 3UL])
+}
+
+///|
+test "relations follow prequels and sequels through specials, and only those" {
+  let node = fn(id, format, rels) {
+    "{\"id\":\{id},\"type\":\"ANIME\",\"format\":\"\{format}\",\"relations\":{\"edges\":[\{rels}]}}"
+  }
+  let edge = fn(kind, node) { "{\"relationType\":\"\{kind}\",\"node\":\{node}}" }
+  let side = edge("SIDE_STORY", node(9, "OVA", edge("SEQUEL", node(10, "OVA", ""))))
+  let special = node(264, "SPECIAL", edge("SEQUEL", node(265, "OVA", "")) + "," + side)
+  let media = @common.parse_json(
+    node(263, "TV", edge("SEQUEL", special) + "," + side),
+  ).unwrap()
+  let query = relations_query()
+  assert_eq(query.split("{").count(), query.split("}").count())
+  let out : Array[Evidence] = []
+  push_relations(out, media, 263UL, true)
+  let pairs : Array[String] = []
+  for e in out {
+    match e {
+      Relation(r) => pairs.push(r.subject.primary.id + ">" + r.target.primary.id)
+      _ => ()
+    }
+  }
+  assert_eq(pairs, ["263>264", "264>265", "263>9"])
 }

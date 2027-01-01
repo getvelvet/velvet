@@ -5,6 +5,7 @@ mod addon_source;
 pub mod anime;
 mod anime_crosswalk;
 mod anime_enrich;
+mod anime_numbering;
 pub mod cli;
 pub mod config;
 pub mod connections;
@@ -5332,8 +5333,8 @@ impl BrainState {
         unit: Option<u16>,
     ) -> Option<CrosswalkCoords> {
         let unit = u32::from(unit.filter(|&u| u > 0)?);
-        let (tmdb_id, spans) = anime_crosswalk::tmdb_spans_for_work(self, work_id?).await?;
-        let (season, episode) = anime_crosswalk::unit_tmdb_coords_any(&spans, unit)?;
+        let links = anime_crosswalk::tmdb_links_for_work(self, work_id?).await;
+        let (tmdb_id, season, episode) = anime_crosswalk::unit_in_links(&links, unit)?;
         let episode = u16::try_from(episode).ok()?;
         // The TMDb show's own catalog row (`anime:<tmdb>`), never the native one.
         let show_id = format!("anime:{tmdb_id}");

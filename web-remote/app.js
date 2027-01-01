@@ -4536,15 +4536,17 @@
     return [...seasons.filter((s) => s.season > 0), ...seasons.filter((s) => s.season === 0)];
   }
 
-  /** Velvet's unified AniList franchise seasons (the spine) as pills. */
+  /** Velvet's unified AniList franchise seasons (the spine) as pills, specials last. */
   function seasonPillsFromWork(res) {
-    return (Array.isArray(res?.spine) ? res.spine : [])
+    const parts = (Array.isArray(res?.spine) ? res.spine : [])
       .filter((entry) => positiveInt(entry?.work_id))
       .map((entry, index) => ({
         key: `w${entry.work_id}`,
         workId: entry.work_id,
         mediaId: cleanString(entry.media_id) || `work:${entry.work_id}`,
         kind: entry.entity_kind === "movie" ? "movie" : "anime",
+        // An AniList special is a part of its own, not a show's Season 0.
+        standalone: entry.entity_kind === "special",
         label: cleanString(entry.label) || cleanString(entry.title) || `Part ${index + 1}`,
         // A spine film is its own title: prints must never borrow the parent's.
         title: cleanString(entry.title) || cleanString(entry.label) || null,
@@ -4552,6 +4554,10 @@
         units: Number.isInteger(entry.episode_count) ? entry.episode_count : null,
         optional: entry.is_optional === true,
       }));
+    const root = positiveInt(res?.work_id);
+    return root && positiveInt(res?.specials_count)
+      ? [...parts, { key: "specials", specials: true, season: 0, label: "Specials", kind: "anime", listedBy: root }]
+      : parts;
   }
 
   function episodeFromSeries(ep, mediaId) {
@@ -4582,13 +4588,23 @@
       : { mediaId: part.mediaId, season: 1, episode: unit, kind: "anime", workId: part.workId, unit };
   }
 
+  /** A Season 0 episode belongs to the part its `work_id` names, whichever list it is in. */
+  function specialTarget(unit, part) {
+    const workId = positiveInt(unit.work_id) || part.workId;
+    const host = detail.seasons.find((s) => s.workId === workId);
+    return { mediaId: host?.mediaId || `work:${workId}`, season: 0, episode: unit.unit, kind: "anime", workId, unit: unit.unit };
+  }
+
   function episodeFromUnit(unit, part) {
     if (!positiveInt(unit?.unit)) return null;
     const movie = part.kind === "movie";
+    const special = !movie && (part.specials || (unit.unit_kind === "special" && !part.standalone));
+    const target = special ? specialTarget(unit, part) : workTarget(part, unit.unit);
+    const number = `${special ? "SP" : "E"}${String(unit.unit).padStart(2, "0")}`;
     return {
-      key: `w${part.workId}u${unit.unit}`,
-      tag: movie ? "Film" : `E${String(unit.unit).padStart(2, "0")}`,
-      label: movie ? part.label : `${part.label} · E${String(unit.unit).padStart(2, "0")}`,
+      key: `w${target.workId}${special ? "s" : "u"}${unit.unit}`,
+      tag: movie ? "Film" : number,
+      label: movie ? part.label : `${part.label} · ${number}`,
       title: cleanString(unit.title) || (movie ? part.label : `Episode ${unit.unit}`),
       overview: cleanString(unit.overview) || "",
       still: cleanString(unit.still_path),
@@ -4598,7 +4614,7 @@
       rating: episodeRating(unit.rating),
       hasProgress: Boolean(unit.progress && typeof unit.progress === "object"),
       ...progressFrom(unit.progress, unit.runtime_mins),
-      target: workTarget(part, unit.unit),
+      target,
     };
   }
 
@@ -5558,11 +5574,15 @@
     return chip;
   }
 
+  /** Specials an `.nfo` places stay between the episodes. All of them have a pill of their own. */
+  const WORK_SPECIALS = "inline_specials=1&split_specials=1";
+
   function workDetailPath() {
     // A shared alias can resolve to the last cour watched. A Radar arrival
     // already names the work whose heading, Saved state and Up Next we need.
-    return detail.hint.workId ? `/api/v1/works/${detail.hint.workId}`
+    const path = detail.hint.workId ? `/api/v1/works/${detail.hint.workId}`
       : `/api/v1/works/by-media/${encodeURIComponent(detail.title.mediaId)}`;
+    return `${path}?${WORK_SPECIALS}`;
   }
 
   async function loadTitleDetail(gen, signal) {
@@ -5706,6 +5726,13 @@
     const unit = episode || (samePart && positiveInt(next.unit)) || (pinned ? 1 : null);
     if (!unit) return;
     const bookmark = samePart && next.unit === unit ? next : null;
+    if (bookmark?.season === 0) {
+      setPlayCta(
+        { ...specialTarget(bookmark, part), progress: nextUpProgress(bookmark) },
+        { prefix: bookmark.is_resume ? "Resume" : "Play", suffix: ` · SP${String(unit).padStart(2, "0")}` },
+      );
+      return;
+    }
     setPlayCta(
       { ...workTarget(part, unit), progress: nextUpProgress(bookmark) },
       { prefix: bookmark?.is_resume ? "Resume" : "Play", suffix: part.kind === "movie" ? "" : ` · ${partEpisodeTag(part, unit)}` },
@@ -5843,11 +5870,13 @@
   const UNITS_PAGE = 50;
 
   async function loadUnits(part, from, preloaded, stillCurrent, signal) {
-    const res = preloaded || await getJson(`/api/v1/works/${part.workId}/units?from=${from}&limit=${UNITS_PAGE}`, signal);
+    const list = part.specials ? `${part.listedBy}/units?scope=specials` : `${part.workId}/units?${WORK_SPECIALS}`;
+    const res = preloaded || await getJson(`/api/v1/works/${list}&from=${from}&limit=${UNITS_PAGE}`, signal);
     if (!stillCurrent()) return;
     const units = Array.isArray(res?.units) ? res.units : [];
     appendEpisodes(units.map((unit) => episodeFromUnit(unit, part)).filter(Boolean));
-    const last = units.reduce((max, unit) => Math.max(max, positiveInt(unit?.unit) || 0), from - 1);
+    // Positions, not unit numbers: an owned list has gaps, and specials in between.
+    const last = from - 1 + units.length;
     const total = Number.isInteger(res?.total) ? res.total : null;
     detail.unitsNext = total !== null && last < total && units.length > 0 ? last + 1 : null;
     const more = $("episodes-more");
@@ -6884,14 +6913,15 @@
   function markableSeason() {
     if (detail.mode === "movie") return null;
     const season = detail.seasons.find((s) => s.key === detail.seasonKey);
-    if (!season || season.kind === "movie") return null;
+    // Specials of a franchise can belong to several parts, so they are marked one by one.
+    if (!season || season.kind === "movie" || season.specials) return null;
     return season;
   }
 
   const airedEpisodes = () => {
     const season = markableSeason();
     return detail.episodes.filter((ep) => ep.aired && Number.isInteger(ep.target?.episode)
-      && (detail.mode !== "series" || ep.target.season === season?.season));
+      && ep.target.season === (detail.mode === "series" ? season?.season : 1));
   };
 
   function markSeasonPillWatched(pill, season) {
@@ -7236,7 +7266,7 @@
       kind,
       title: nativeFilm ? cleanString(target.title) || title.title : title.title,
       year: nativeFilm ? positiveInt(target.year) : title.year,
-      season: native ? (kind === "movie" ? null : 1) : fields.season,
+      season: native ? (kind === "movie" ? null : target.season === 0 ? 0 : 1) : fields.season,
       episode: native ? (kind === "movie" ? null : positiveInt(target.unit)) : fields.episode,
       device_id: deviceId || null,
       ...(native ? { work_id: target.workId } : {}),

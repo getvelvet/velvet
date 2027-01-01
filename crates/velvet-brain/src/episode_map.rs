@@ -17,6 +17,8 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::BrainState;
+use crate::local::overlay::{EpisodeIdentity, days_apart, real_title, same_title, titles_conflict};
+use crate::segments::TmdbEpisode;
 
 const CINEMETA_BASE_URL: &str = "https://v3-cinemeta.strem.io";
 const CINEMETA_TTL_SECS: u64 = 12 * 3600;
@@ -390,6 +392,21 @@ pub(crate) async fn cinemeta_episodes(
     fetch_cinemeta_from(state, CINEMETA_BASE_URL, imdb_id).await
 }
 
+/// What [`cinemeta_episodes`] last stored, however old. Never asks Cinemeta.
+pub(crate) async fn cached_cinemeta_episodes(
+    state: &BrainState,
+    imdb_id: &str,
+) -> Vec<CinemetaEpisode> {
+    state
+        .db
+        .kv_get(&format!("cinemeta:series:{imdb_id}"))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
 pub(crate) async fn fetch_cinemeta_from(
     state: &Arc<BrainState>,
     base_url: &str,
@@ -497,15 +514,82 @@ pub async fn resolve_episode(
 pub(crate) async fn resolve_episode_for_segments(
     state: &Arc<BrainState>,
     imdb: &str,
-    tmdb_id: u64,
-    season: u16,
-    episode: u16,
+    target: &TmdbEpisode,
 ) -> Option<MappedEpisode> {
+    let (season, episode) = (target.season, target.episode);
     let (context, cinemeta) = tokio::join!(
-        load_tmdb_context(state, Some(tmdb_id), season, episode, true),
+        load_tmdb_context(state, Some(target.tmdb_id), season, episode, true),
         fetch_cinemeta_from(state, CINEMETA_BASE_URL, imdb),
     );
-    corroborated_episode(season, episode, context.as_ref(), &cinemeta?)
+    let cinemeta = cinemeta?;
+    match &target.identity {
+        Some(identity) => identified_episode(season, episode, context, identity, &cinemeta),
+        None => corroborated_episode(season, episode, context.as_ref(), &cinemeta),
+    }
+}
+
+/// [`corroborated_episode`] for a file whose `.nfo` says what it is. That
+/// replaces what TMDb lists under its number, and the answer has to agree with
+/// it: another episode's timestamps would cut into the story.
+fn identified_episode(
+    season: u16,
+    episode: u16,
+    context: Option<TmdbEpisodeContext>,
+    identity: &EpisodeIdentity,
+    cinemeta: &[CinemetaEpisode],
+) -> Option<MappedEpisode> {
+    let mut context = context.unwrap_or_default();
+    let title = real_title(identity.title.as_deref());
+    if let Some(title) = title {
+        let mut named: BTreeMap<(u16, u16), &CinemetaEpisode> = BTreeMap::new();
+        for ep in cinemeta.iter().filter(|ep| ep.season > 0 && ep.episode > 0) {
+            if real_title(ep.name.as_deref()).is_some_and(|name| same_title(name, title)) {
+                named.entry((ep.season, ep.episode)).or_insert(ep);
+            }
+        }
+        let aired = identity.aired.as_deref();
+        let found = match named.len() {
+            0 => None,
+            1 => named.keys().next(),
+            // A title used twice: the same number, or else the same day.
+            _ => named
+                .keys()
+                .find(|at| **at == (season, episode))
+                .or_else(|| {
+                    named
+                        .iter()
+                        .find(|(_, ep)| {
+                            days_apart(aired, ep.released.as_deref())
+                                .is_some_and(|days| days <= AIR_DATE_MATCH_DAYS)
+                        })
+                        .map(|(at, _)| at)
+                }),
+        };
+        if let Some(&(s, e)) = found {
+            return Some(MappedEpisode {
+                season: s,
+                episode: e,
+                absolute: context.absolute_episode,
+                remapped: (s, e) != (season, episode),
+            });
+        }
+        if titles_conflict(Some(title), context.name.as_deref()) {
+            // TMDb's date belongs to the other episode.
+            context.air_date = None;
+        }
+        context.name = Some(title.to_owned());
+    }
+    if let Some(aired) = parse_date(identity.aired.as_deref()) {
+        context.air_date = Some(aired);
+    }
+    let mapped = corroborated_episode(season, episode, Some(&context), cinemeta)?;
+    let found = cinemeta
+        .iter()
+        .find(|ep| (ep.season, ep.episode) == (mapped.season, mapped.episode))?;
+    // A title found nowhere can be a translation, if the day is right.
+    let same_day = days_apart(identity.aired.as_deref(), found.released.as_deref())
+        .is_some_and(|days| days <= AIR_DATE_MATCH_DAYS);
+    (same_day || !titles_conflict(title, found.name.as_deref())).then_some(mapped)
 }
 
 fn corroborated_episode(

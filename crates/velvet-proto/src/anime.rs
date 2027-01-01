@@ -139,6 +139,10 @@ pub struct WorkDetailResponse {
     pub active_work_id: i64,
     pub units: Vec<WorkUnitItem>,
     pub total_units: u32,
+    /// Owned Season 0 episodes of the whole franchise, placed among the
+    /// episodes or not: the `total` of `/units?scope=specials`.
+    #[serde(default)]
+    pub specials_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_up: Option<WorkNextUp>,
     /// Bonus videos next to the work's files, for this viewer.

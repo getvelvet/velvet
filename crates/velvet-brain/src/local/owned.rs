@@ -11,9 +11,10 @@ use velvet_proto::{
     AliasState, EntityKind, MediaKind, StreamResolveRequest, WorkDomain, WorkStatus,
 };
 
+use crate::anime_numbering::{Ask, Source, WorkNumbering};
 use crate::{BrainState, anime_crosswalk, pins};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OwnedLookup {
     pub work_id: Option<i64>,
     pub tmdb_id: Option<i64>,
@@ -24,6 +25,9 @@ pub(crate) struct OwnedLookup {
     pub abs_episode: Option<i64>,
     native_unit: Option<u32>,
     work_only_hints: Option<(Option<i64>, Option<String>)>,
+    /// A native unit can be numbered differently by every source, and be in
+    /// several TMDb shows. Empty for everything else.
+    asks: Vec<Ask>,
 }
 
 fn agrees<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
@@ -177,10 +181,30 @@ impl OwnedLookup {
             || self.episode.is_some_and(|e| e != i64::from(unit))
             || self.season.is_some_and(|s| !matches!(s, 0 | 1))
             || (special && !anime_crosswalk::is_episodic(work.entity_kind))
-            || (!special
-                && work.status == Some(WorkStatus::Finished)
-                && work.episode_count.is_some_and(|n| unit > n))
         {
+            return Ok(false);
+        }
+        let past_the_end = work.status == Some(WorkStatus::Finished)
+            && work.episode_count.is_some_and(|n| unit > n);
+        let numbering = if special {
+            None
+        } else {
+            Some(WorkNumbering::load(state, work).await?)
+        };
+        if let Some(asks) = numbering.as_ref().map(|n| n.extra_asks(unit))
+            && !asks.is_empty()
+        {
+            // The file's own number, not one of the work's. No catalog ID can
+            // find it anywhere else.
+            self.tmdb_id = None;
+            self.imdb_id = crate::anime::work_imdb_id(state, id)
+                .await
+                .filter(|_| asks.iter().any(|ask| ask.tmdb.is_none()));
+            self.native_unit = Some(unit);
+            self.asks = asks;
+            return Ok(true);
+        }
+        if !special && past_the_end {
             return Ok(false);
         }
         if matches!(work.entity_kind, EntityKind::Ova | EntityKind::Special) {
@@ -200,89 +224,73 @@ impl OwnedLookup {
         let Some(aliases) = state.db.scrape_aliases_for_work(id).await? else {
             return Ok(false);
         };
-        let mut show = None;
-        let mut mapped = None;
-        let mut has_spans = false;
-        for alias in aliases
+        for alias in aliases.iter().filter(|a| {
+            a.state == AliasState::Confirmed && a.entity_kind == "tv" && a.namespace == "imdb"
+        }) {
+            if !agrees(self.imdb_id.as_deref(), Some(alias.external_id.as_str())) {
+                return Ok(false);
+            }
+            self.imdb_id = Some(alias.external_id.clone());
+        }
+        let shows: Vec<i64> = anime_crosswalk::tmdb_links_for_work(state, id)
+            .await
             .iter()
-            .filter(|a| a.state == AliasState::Confirmed && a.entity_kind == "tv")
-        {
-            if alias.namespace == "imdb" {
-                if !agrees(self.imdb_id.as_deref(), Some(alias.external_id.as_str())) {
-                    return Ok(false);
-                }
-                self.imdb_id = Some(alias.external_id.clone());
-            }
-            if alias.namespace != "tmdb" {
-                continue;
-            }
-            let Ok(tmdb) = alias.external_id.parse::<i64>() else {
-                return Ok(false);
-            };
-            if tmdb <= 0 || !agrees(show, Some(tmdb)) {
-                return Ok(false);
-            }
-            show = Some(tmdb);
+            .filter_map(|link| i64::try_from(link.tmdb).ok())
+            .collect();
+        if self.tmdb_id.is_some_and(|tmdb| !shows.contains(&tmdb)) {
+            return Ok(false);
+        }
+        if shows.len() > 1 {
+            // Each show has an IMDb id of its own.
+            self.imdb_id = None;
+        }
+        self.native_unit = Some(unit);
+        self.asks = match &numbering {
+            // S00 is already in the show's canonical coordinates. Regular
+            // cour spans and absolute episode numbers cannot identify it.
+            None => shows.iter().map(|&tmdb| Ask::special(tmdb, unit)).collect(),
             // As in Radar, explicit spans take precedence over a whole-show
             // link. A hole or two ranges claiming this unit cannot fall back
             // to the cour's literal number.
-            if !special && let Some(span) = alias.span.as_ref() {
-                has_spans = true;
-                if let Some(coords) = anime_crosswalk::unit_tmdb_coords(Some(span), unit)
-                    && mapped.replace(coords).is_some()
-                {
-                    return Ok(false);
-                }
-            }
-        }
-        if self.tmdb_id.is_some() && self.tmdb_id != show {
-            return Ok(false);
-        }
-        if special {
-            // S00 is already in the show's canonical coordinates. Regular
-            // cour spans and absolute episode numbers cannot identify it.
-            let Some(tmdb) = show else { return Ok(false) };
-            self.tmdb_id = Some(tmdb);
-            self.episode = Some(i64::from(unit));
-            self.native_unit = Some(unit);
-            return Ok(true);
-        }
-        let (season, episode) = if has_spans {
-            let Some(coords) = mapped else {
-                return Ok(false);
-            };
-            coords
-        } else {
-            self.abs_episode = Some(i64::from(unit));
-            (1, unit)
+            Some(numbering) => numbering.asks(unit),
         };
-        if season == 0 || episode == 0 || episode > u32::from(u16::MAX) {
+        let Some(first) = self.asks.first() else {
             return Ok(false);
-        }
-        if let Some(tmdb) = show {
-            let Some(links) = state
-                .db
-                .scrape_aliases_for_external("tmdb", "tv", &tmdb.to_string())
-                .await?
-            else {
-                return Ok(false);
-            };
-            let mut owners = links.iter().filter(|a| {
-                a.state == AliasState::Confirmed
-                    && (!has_spans
-                        || a.span.is_some_and(|s| {
-                            s.season.unwrap_or(1) == season && s.covers(Some(season), Some(episode))
-                        }))
-            });
-            if owners.next().is_none_or(|a| a.work_id != id) || owners.next().is_some() {
-                return Ok(false);
-            }
-        }
-        self.tmdb_id = show;
-        self.season = Some(i64::from(season));
-        self.episode = Some(i64::from(episode));
-        self.native_unit = Some(unit);
+        };
+        self.tmdb_id = first.tmdb;
+        self.season = Some(i64::from(first.season));
+        self.episode = Some(i64::from(first.episode));
+        self.abs_episode = first.absolute.map(i64::from);
         Ok(true)
+    }
+
+    /// One unit of a work whose numbering is already known. `None` when its
+    /// show is ambiguous.
+    pub(crate) fn for_unit(
+        work: Option<i64>,
+        numbering: &WorkNumbering,
+        unit: u32,
+    ) -> Option<Self> {
+        let asks = numbering.asks(unit);
+        (!asks.is_empty()).then(|| Self {
+            work_id: work,
+            native_unit: Some(unit),
+            asks,
+            ..Self::default()
+        })
+    }
+
+    /// The same lookup at one of its asks.
+    fn at(&self, ask: &Ask) -> Self {
+        Self {
+            tmdb_id: ask.tmdb,
+            season: Some(i64::from(ask.season)),
+            episode: Some(i64::from(ask.episode)),
+            abs_episode: ask.absolute.map(i64::from),
+            native_unit: Some(ask.label),
+            asks: Vec::new(),
+            ..self.clone()
+        }
     }
 
     // Keep admission on the very same indexed rows as gathering, before
@@ -291,6 +299,26 @@ impl OwnedLookup {
         &self,
         state: &BrainState,
         kind: MediaKind,
+    ) -> Result<Vec<LocalFile>> {
+        if self.asks.is_empty() {
+            return self.local_files_at(state, kind, None).await;
+        }
+        let mut files: Vec<LocalFile> = Vec::new();
+        for ask in &self.asks {
+            for file in self.at(ask).local_files_at(state, kind, Some(ask)).await? {
+                if !files.iter().any(|f| f.file_id == file.file_id) {
+                    files.push(file);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    async fn local_files_at(
+        &self,
+        state: &BrainState,
+        kind: MediaKind,
+        ask: Option<&Ask>,
     ) -> Result<Vec<LocalFile>> {
         let mut files = state
             .db
@@ -314,6 +342,13 @@ impl OwnedLookup {
             if self.native_episode() && units.len() != 1 {
                 return false;
             }
+            if ask.is_some_and(|ask| {
+                let absolute = units.iter().any(|unit| unit.abs_episode.is_some());
+                !ask.from
+                    .admits(&Source::Library(f.library_id.clone()), absolute)
+            }) {
+                return false;
+            }
             state.local_config(&f.library_id).is_some()
                 && self.local_show_id == f.local_show_id
                 && self.accepts_unit(
@@ -328,6 +363,30 @@ impl OwnedLookup {
     }
 
     pub(crate) async fn adapter_rows(
+        &self,
+        state: &BrainState,
+        kind: MediaKind,
+    ) -> Result<Vec<AdapterCandidateRow>> {
+        if self.asks.is_empty() {
+            return self.adapter_rows_at(state, kind).await;
+        }
+        let mut rows: Vec<AdapterCandidateRow> = Vec::new();
+        for ask in &self.asks {
+            for row in self.at(ask).adapter_rows_at(state, kind).await? {
+                let source = Source::Server(row.item.adapter_id.clone());
+                if ask.from.admits(&source, false)
+                    && !rows
+                        .iter()
+                        .any(|r| r.variant.variant_uid == row.variant.variant_uid)
+                {
+                    rows.push(row);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn adapter_rows_at(
         &self,
         state: &BrainState,
         kind: MediaKind,

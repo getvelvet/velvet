@@ -17,7 +17,9 @@ use velvet_proto::{
 
 use crate::BrainState;
 use crate::library::EpisodeScope;
-use crate::local::overlay::merge_episodes;
+use crate::local::overlay::{
+    EpisodeIdentity, days_apart, merge_episodes, merge_episodes_of, same_title,
+};
 use velvet_db::adapters::{AdapterItem, AdapterShowKey, AdapterUnit};
 
 pub(crate) const TMDB_IMG: &str = "https://image.tmdb.org/t/p";
@@ -1654,6 +1656,33 @@ impl EpisodeRows {
         out
     }
 
+    /// The provider's episodes an owned season is described by: those with the
+    /// same numbers, and those a winning `.nfo` names under another one.
+    /// [`Self::owned_season`] drops the latter again.
+    fn keep_described(
+        &self,
+        state: &BrainState,
+        season: u16,
+        numbers: &BTreeSet<u16>,
+        episodes: &mut Vec<TmdbEpisodeEntry>,
+    ) {
+        let named: Vec<_> = self
+            .local
+            .iter()
+            .filter(|(_, unit)| unit.season == i64::from(season))
+            .filter_map(|(file, unit)| EpisodeIdentity::of(state, [(file, unit)]))
+            .collect();
+        episodes.retain(|ep| {
+            numbers.contains(&ep.episode_number)
+                || named.iter().any(|own| {
+                    let title = own.title.as_deref().zip(ep.name.as_deref());
+                    title.is_some_and(|(a, b)| same_title(a, b))
+                        || days_apart(own.aired.as_deref(), ep.air_date.as_deref())
+                            .is_some_and(|days| days <= 2)
+                })
+        });
+    }
+
     /// Metadata can be incomplete. Keep provider fields when available and
     /// supply missing owned episodes from the index, including sparse seasons.
     fn owned_season(
@@ -1668,6 +1697,7 @@ impl EpisodeRows {
             episodes.clear();
             return;
         };
+        let provider = episodes.clone();
         let mut seen = HashSet::new();
         episodes.retain(|ep| {
             ep.season == season && numbers.contains(&ep.episode) && seen.insert(ep.episode)
@@ -1687,8 +1717,9 @@ impl EpisodeRows {
                 ));
             }
         }
-        merge_episodes(
+        merge_episodes_of(
             state,
+            &provider,
             episodes,
             &self.local,
             season,
@@ -2085,6 +2116,29 @@ pub(crate) async fn show_detail_scoped(
     Ok(detail)
 }
 
+/// `owned` and `ended` of a show, decided as on its page.
+pub(crate) async fn show_ownership(
+    state: &BrainState,
+    asked: &ShowId,
+    show: &ShowId,
+) -> Result<(bool, Option<bool>)> {
+    let imdb = known_imdb(state, asked, show).await?;
+    let owned = has_inventory(state)
+        && !EpisodeRows::for_show(state, show, imdb.as_deref())
+            .await?
+            .coordinates()
+            .is_empty();
+    let ended = match show {
+        ShowId::Tmdb(id) if state.has_secret("tmdb") => tmdb_show_raw(state, *id)
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_str::<TmdbShowSummary>(&raw).ok())
+            .and_then(|summary| summary.ended()),
+        _ => None,
+    };
+    Ok((owned, ended))
+}
+
 async fn show_detail(
     state: &Arc<BrainState>,
     asked: &ShowId,
@@ -2252,9 +2306,7 @@ pub(crate) async fn show_season_scoped(
                 && state.has_secret("tmdb")
                 && let Ok(mut detail) = load_season_detail(state, *id, season).await
             {
-                detail
-                    .episodes
-                    .retain(|ep| numbers.contains(&ep.episode_number));
+                rows.keep_described(state, season, numbers, &mut detail.episodes);
                 response =
                     season_episodes_with_progress(state, *id, season, &progress, detail).await;
             }
@@ -2551,9 +2603,12 @@ async fn tmdb_series_detail(
             Err(err) => return Err(err),
         };
         if restrict {
-            detail
-                .episodes
-                .retain(|ep| coords[&active_season].contains(&ep.episode_number));
+            rows.keep_described(
+                state,
+                active_season,
+                &coords[&active_season],
+                &mut detail.episodes,
+            );
         }
         Ok::<_, anyhow::Error>(
             season_episodes_with_progress(state, tmdb_id, active_season, &all_progress, detail)

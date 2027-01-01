@@ -48,6 +48,7 @@ const XWALK_TMDB_PREFIX: &str = "anime:xwalk:tmdb:";
 const XWALK_TMDB_MOVIE_PREFIX: &str = "anime:xwalk:tmdb-movie:";
 const XWALK_AL_PREFIX: &str = "anime:xwalk:al:";
 const XWALK_SPANS_PREFIX: &str = "anime:xwalk:spans:";
+const XWALK_COURS_PREFIX: &str = "anime:xwalk:cours:";
 const XWALK_NONE: &str = "none";
 const XWALK_NEGATIVE_TTL_SECS: u64 = 24 * 3600;
 const XWALK_POSITIVE_TTL_SECS: u64 = 30 * 24 * 3600;
@@ -676,6 +677,16 @@ fn spans_key(tmdb_id: u64) -> String {
     format!("{XWALK_SPANS_PREFIX}{tmdb_id}")
 }
 
+/// What the spans of a show were last laid over. AniList can add a part, or
+/// Velvet can learn of one, long before the spans stamp expires.
+fn cours_signature(cours: &[CourShape]) -> String {
+    let part = |c: &CourShape| {
+        let episodes = c.episodes.unwrap_or(0);
+        format!("{}:{episodes}:{}", c.work_id, u8::from(c.releasing))
+    };
+    cours.iter().map(part).collect::<Vec<_>>().join(",")
+}
+
 /// The spine root a linked TMDb show starts on, from its spans stamp.
 async fn linked_root(state: &BrainState, tmdb_id: u64) -> Option<i64> {
     let (value, _) = state
@@ -814,13 +825,21 @@ pub(crate) async fn reconcile_links(
         root_work.to_string()
     };
     let _ = state.db.kv_set(&spans_key(tmdb_id), &stamp).await;
+    let _ = state
+        .db
+        .kv_set(
+            &format!("{XWALK_COURS_PREFIX}{tmdb_id}"),
+            &cours_signature(&cours),
+        )
+        .await;
 }
 
 /// Re-reconcile a linked show when its spans are stale (the AniList side may
 /// have learned new sequels, TMDb may have added seasons), when only a
 /// whole-show fallback exists, or — with `missing_span` — when the cour being
-/// opened has no span yet. The last two retry on the short throttle. Never
-/// blocks behind another refresh of the same show.
+/// opened has no span yet. The last two retry on the short throttle. A
+/// franchise that gained or lost a part is refreshed at once. Never blocks
+/// behind another refresh of the same show.
 async fn refresh_links_if_stale(
     state: &BrainState,
     tmdb_id: u64,
@@ -836,7 +855,16 @@ async fn refresh_links_if_stale(
             XWALK_SPANS_TTL_SECS
         };
         if velvet_db::is_fresh(updated_at, Utc::now(), ttl) {
-            return;
+            let laid = state
+                .db
+                .kv_get(&format!("{XWALK_COURS_PREFIX}{tmdb_id}"))
+                .await
+                .ok()
+                .flatten();
+            let cours = main_cours_from(state, root_work).await;
+            if laid.as_deref() == Some(cours_signature(&cours).as_str()) {
+                return;
+            }
         }
     }
     let SingleFlight::Leader(_guard) = crate::anime::enter_single_flight(state, &key) else {
@@ -1409,6 +1437,69 @@ pub(crate) async fn finish_reverse_link(
     prepared: Option<PreparedReverseSearch>,
     detail_candidate: Option<tokio::sync::oneshot::Sender<u64>>,
 ) -> Option<u64> {
+    let found = link_through_franchise(state, work_id, prepared, detail_candidate).await;
+    if let Some((tmdb, _)) = tmdb_link_for_work(state, work_id).await {
+        return Some(tmdb);
+    }
+    link_by_own_title(state, work_id).await.or(found)
+}
+
+/// One franchise can be several TMDb shows (*Dragon Ball*, *Kai*, *Super*).
+/// A cour no season of the franchise's show covers is looked up by its own
+/// title. Only a TMDb show nothing is linked to yet can start there.
+async fn link_by_own_title(state: &BrainState, work_id: i64) -> Option<u64> {
+    if !state.has_secret("tmdb")
+        || !work_is_episodic(state, work_id).await
+        || franchise_root_cour(state, work_id).await? == work_id
+    {
+        return None;
+    }
+    let anilist = anilist_id_of(state, work_id).await?;
+    let key = anilist_key(anilist);
+    let SingleFlight::Leader(_guard) = crate::anime::enter_single_flight(state, &key) else {
+        return None;
+    };
+    let outcome = match cached_decision(state, &key).await {
+        Some(None) => return None,
+        Some(Some(tmdb)) => XwalkSearch::Found(tmdb),
+        None => {
+            ReverseQuery::load(state, work_id)
+                .await?
+                .search(state)
+                .await
+        }
+    };
+    let XwalkSearch::Found(tmdb) = outcome else {
+        if outcome == XwalkSearch::NotFound {
+            let _ = state.db.kv_set(&key, XWALK_NONE).await;
+        }
+        return None;
+    };
+    let show = tmdb_show_lite(state, tmdb).await;
+    let _write = state.crosswalk_write.lock().await;
+    let taken = state
+        .db
+        .aliases_for_external("tmdb", "tv", &tmdb.to_string())
+        .await
+        .ok()?
+        .iter()
+        .any(|a| a.state == AliasState::Confirmed);
+    if taken {
+        let _ = state.db.kv_set(&key, XWALK_NONE).await;
+        return None;
+    }
+    let _ = state.db.kv_set(&key, &tmdb.to_string()).await;
+    let _ = state.db.kv_set(&tmdb_key(tmdb), &anilist.to_string()).await;
+    reconcile_links(state, tmdb, show.as_ref(), work_id).await;
+    Some(tmdb)
+}
+
+async fn link_through_franchise(
+    state: &BrainState,
+    work_id: i64,
+    prepared: Option<PreparedReverseSearch>,
+    detail_candidate: Option<tokio::sync::oneshot::Sender<u64>>,
+) -> Option<u64> {
     let root = match reverse_target(state, work_id).await? {
         ReverseTarget::Linked(tmdb, span) => {
             drop(prepared);
@@ -1756,6 +1847,15 @@ pub(crate) fn unit_tmdb_coords_any(spans: &[Option<AliasSpan>], unit: u32) -> Op
         .find_map(|s| unit_tmdb_coords(s.as_ref(), unit))
 }
 
+pub(crate) fn link_order(a: &EntityAlias) -> (bool, Option<u16>, Option<u32>, i64) {
+    (
+        a.span.is_none(),
+        a.span.and_then(|s| s.season),
+        a.span.and_then(|s| s.ep_start),
+        a.alias_id,
+    )
+}
+
 /// The confirmed TMDb TV link of one work, preferring an explicit span.
 pub(crate) async fn tmdb_link_for_work(
     state: &BrainState,
@@ -1770,14 +1870,7 @@ pub(crate) async fn tmdb_link_for_work(
         .filter(|a| {
             a.namespace == "tmdb" && a.entity_kind == "tv" && a.state == AliasState::Confirmed
         })
-        .min_by_key(|a| {
-            (
-                a.span.is_none(),
-                a.span.and_then(|s| s.season),
-                a.span.and_then(|s| s.ep_start),
-                a.alias_id,
-            )
-        })
+        .min_by_key(link_order)
         .and_then(|a| {
             Some((
                 a.external_id.parse::<u64>().ok().filter(|&n| n > 0)?,
@@ -1786,28 +1879,71 @@ pub(crate) async fn tmdb_link_for_work(
         })
 }
 
-/// Every confirmed span of a work's TMDb TV link (one per TMDb season for
-/// long-running entries), for unit → TMDb episode mapping.
-pub(crate) async fn tmdb_spans_for_work(
-    state: &BrainState,
-    work_id: i64,
-) -> Option<(u64, Vec<Option<AliasSpan>>)> {
-    let (tmdb, _) = tmdb_link_for_work(state, work_id).await?;
-    let spans = state
+/// One TMDb show a work is linked to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShowLink {
+    pub tmdb: u64,
+    /// One per TMDb season for long-running entries. `[None]` is the whole
+    /// show: explicit spans always take precedence over it.
+    pub spans: Vec<Option<AliasSpan>>,
+}
+
+/// Every TMDb show a work is linked to, the one [`tmdb_link_for_work`] names
+/// first. A later season can be both a season of the main show and a show of
+/// its own (Hajime no Ippo: Rising).
+pub(crate) async fn tmdb_links_for_work(state: &BrainState, work_id: i64) -> Vec<ShowLink> {
+    let mut aliases: Vec<_> = state
         .db
         .get_aliases_for_work(work_id)
         .await
-        .ok()?
+        .unwrap_or_default()
         .into_iter()
         .filter(|a| {
-            a.namespace == "tmdb"
-                && a.entity_kind == "tv"
-                && a.state == AliasState::Confirmed
-                && a.external_id == tmdb.to_string()
+            a.namespace == "tmdb" && a.entity_kind == "tv" && a.state == AliasState::Confirmed
         })
-        .map(|a| a.span)
         .collect();
-    Some((tmdb, spans))
+    aliases.sort_by_key(link_order);
+    let mut links: Vec<ShowLink> = Vec::new();
+    for alias in aliases {
+        let Some(tmdb) = alias.external_id.parse().ok().filter(|&n: &u64| n > 0) else {
+            continue;
+        };
+        match links.iter_mut().find(|l| l.tmdb == tmdb) {
+            Some(link) => link.spans.push(alias.span),
+            None => links.push(ShowLink {
+                tmdb,
+                spans: vec![alias.span],
+            }),
+        }
+    }
+    for link in &mut links {
+        if link.spans.iter().any(Option::is_some) {
+            link.spans.retain(Option::is_some);
+        }
+    }
+    links
+}
+
+/// The show and TMDb `(season, episode)` of a work's unit.
+pub(crate) fn unit_in_links(links: &[ShowLink], unit: u32) -> Option<(u64, u16, u32)> {
+    links.iter().find_map(|link| {
+        let (season, episode) = unit_tmdb_coords_any(&link.spans, unit)?;
+        Some((link.tmdb, season, episode))
+    })
+}
+
+/// TMDb's regular seasons as last cached, without asking TMDb: playback has to
+/// number files exactly as the page that offered them did.
+pub(crate) async fn cached_regular_seasons(state: &BrainState, tmdb_id: u64) -> Vec<(u16, u32)> {
+    state
+        .db
+        .kv_get(&format!("tmdb:tv:{tmdb_id}"))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<TmdbShowLite>(&raw).ok())
+        .map(|show| show.regular_seasons())
+        .unwrap_or_default()
 }
 
 /// Legacy TMDb progress mapped onto spine units: `work_id → unit → newest row`
@@ -1868,6 +2004,110 @@ mod tests {
     use super::*;
     use velvet_proto::WorkDomain;
     use velvet_proto::lenses::{EvidenceIds, EvidenceTitle};
+
+    /// *Dragon Ball Super* follows *Kai* in one franchise, and is a TMDb show of
+    /// its own that none of *Kai*'s seasons cover.
+    #[tokio::test]
+    async fn a_later_part_with_a_show_of_its_own_links_by_its_own_title() {
+        let origin = axum::Router::new()
+            .route(
+                "/search/tv",
+                axum::routing::get(|uri: axum::http::Uri| async move {
+                    let query = uri.query().unwrap_or_default().to_owned();
+                    let results = if query.contains("Super") {
+                        serde_json::json!([{"id": 62715, "name": "Super", "original_name": "x",
+                            "first_air_date": "2015-07-05", "original_language": "ja",
+                            "origin_country": ["JP"], "genre_ids": [16]}])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    axum::Json(serde_json::json!({ "results": results }))
+                }),
+            )
+            .route(
+                "/tv/62715",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"id": 62715, "name": "Super",
+                        "first_air_date": "2015-07-05",
+                        "seasons": [{"season_number": 1, "episode_count": 131}]}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
+        for taken in [false, true] {
+            let (mut state, _root) = warm_state(Some("fixture-tmdb")).await;
+            std::sync::Arc::get_mut(&mut state)
+                .unwrap()
+                .config
+                .tmdb_api_base = Some(format!("http://{address}"));
+            let mut ids = Vec::new();
+            for (title, year, episodes, anilist) in
+                [("Kai", 2009, 97, 6033), ("Super", 2015, 131, 21175)]
+            {
+                let mut work = velvet_proto::WorkRecord::new(
+                    EntityKind::Cour,
+                    velvet_proto::WorkDomain::Anime,
+                    title,
+                );
+                work.year = Some(year);
+                work.episode_count = Some(episodes);
+                let id = state.db.create_work(&work).await.unwrap();
+                let anilist = EntityAlias::new("anilist", "anime", anilist.to_string(), id);
+                state.db.upsert_alias(&anilist).await.unwrap();
+                state
+                    .db
+                    .upsert_work_titles(
+                        id,
+                        &[velvet_proto::works::WorkTitle {
+                            work_id: id,
+                            title_kind: TitleKind::En,
+                            lang: None,
+                            title: title.into(),
+                            norm_title: String::new(),
+                        }],
+                    )
+                    .await
+                    .unwrap();
+                ids.push(id);
+            }
+            let edge = velvet_proto::EntityEdge::between_works(
+                ids[1],
+                velvet_proto::EdgeKind::SequelTo,
+                ids[0],
+            );
+            state.db.upsert_edge(&edge).await.unwrap();
+            let whole = |work| crosswalk_alias(61709, work, Some(span(1, 1, 97)));
+            state
+                .db
+                .reconcile_anime_crosswalk(61709, &[whole(ids[0])])
+                .await
+                .unwrap();
+            if taken {
+                let other = velvet_proto::WorkRecord::new(
+                    EntityKind::Cour,
+                    velvet_proto::WorkDomain::Anime,
+                    "Another",
+                );
+                let other = state.db.create_work(&other).await.unwrap();
+                state
+                    .db
+                    .upsert_alias(&crosswalk_alias(62715, other, None))
+                    .await
+                    .unwrap();
+            }
+            let _ = link_anilist_work_to_tmdb(&state, ids[1]).await;
+            let links = tmdb_links_for_work(&state, ids[1]).await;
+            if taken {
+                assert!(links.is_empty(), "a linked show is never re-pointed");
+            } else {
+                assert_eq!(links.len(), 1);
+                assert_eq!(links[0].tmdb, 62715);
+                assert_eq!(unit_in_links(&links, 131), Some((62715, 1, 131)));
+            }
+            assert_eq!(tmdb_links_for_work(&state, ids[0]).await[0].tmdb, 61709);
+        }
+    }
 
     #[tokio::test]
     async fn movie_flight_and_durable_miss_both_precede_tmdb_details() {

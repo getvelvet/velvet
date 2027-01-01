@@ -31,6 +31,9 @@ use velvet_proto::{MediaItem, MediaKind};
 
 use crate::BrainState;
 use crate::anime::is_latin_atlas_safe;
+use crate::local::overlay::{
+    EpisodeIdentity, ProviderEpisode, ProviderMatch, real_title, same_title, titles_conflict,
+};
 
 const EPISODES_KEY_PREFIX: &str = "anime:episodes:";
 const EPISODES_TTL_SECS: u64 = 12 * 3600;
@@ -292,8 +295,9 @@ pub(crate) async fn enrich_units(
     state: &Arc<BrainState>,
     work: &WorkRecord,
     units: &mut [WorkUnitItem],
+    identities: &HashMap<u32, EpisodeIdentity>,
 ) {
-    enrich_units_with_first_season(state, work, units, std::future::ready(None)).await;
+    enrich_units_with_first_season(state, work, units, identities, std::future::ready(None)).await;
 }
 
 pub(crate) type PrefetchedSeason = (u64, anyhow::Result<crate::series::TmdbSeasonDetail>);
@@ -302,6 +306,7 @@ pub(crate) async fn enrich_units_with_first_season(
     state: &Arc<BrainState>,
     work: &WorkRecord,
     units: &mut [WorkUnitItem],
+    identities: &HashMap<u32, EpisodeIdentity>,
     first_season: impl Future<Output = Option<PrefetchedSeason>>,
 ) {
     if units.is_empty() {
@@ -310,17 +315,26 @@ pub(crate) async fn enrich_units_with_first_season(
     let mut prewarm: Vec<String> = Vec::new();
     let mut deferred_sources = Vec::new();
 
-    // 1. TMDb episodes via the crosswalk.
-    if state.has_secret("tmdb")
-        && let Some((tmdb_id, spans)) =
-            crate::anime_crosswalk::tmdb_spans_for_work(state, work.work_id).await
-    {
-        let coords: Vec<Option<(u16, u32)>> = units
+    // 1. TMDb episodes via the crosswalk. A part can be in several shows.
+    let links = if state.has_secret("tmdb") {
+        crate::anime_crosswalk::tmdb_links_for_work(state, work.work_id).await
+    } else {
+        Vec::new()
+    };
+    let mut first_season = Some(first_season);
+    for link in &links {
+        let tmdb_id = link.tmdb;
+        let mut coords: Vec<Option<(u16, u32)>> = units
             .iter()
-            .map(|u| crate::anime_crosswalk::unit_tmdb_coords_any(&spans, u.unit))
+            .map(|u| {
+                let first = crate::anime_crosswalk::unit_in_links(&links, u.unit)?;
+                (first.0 == tmdb_id).then_some((first.1, first.2))
+            })
             .collect();
         let seasons: BTreeSet<u16> = coords.iter().flatten().map(|(s, _)| *s).collect();
-        let mut first_season = Some(first_season);
+        if seasons.is_empty() {
+            continue;
+        }
         let details = futures::stream::iter(seasons.into_iter().map(|season| {
             let prefetched = if season == 1 {
                 first_season.take()
@@ -342,7 +356,7 @@ pub(crate) async fn enrich_units_with_first_season(
         }))
         .buffered(8);
         futures::pin_mut!(details);
-        let mut episodes: HashMap<(u16, u32), crate::series::TmdbEpisodeEntry> = HashMap::new();
+        let mut episodes: BTreeMap<(u16, u32), crate::series::TmdbEpisodeEntry> = BTreeMap::new();
         while let Some((season, detail)) = details.next().await {
             match detail {
                 Ok(detail) => {
@@ -356,7 +370,28 @@ pub(crate) async fn enrich_units_with_first_season(
                 }
             }
         }
-        for (unit, coord) in units.iter_mut().zip(coords.iter().copied()) {
+        for (unit, coord) in units.iter_mut().zip(&mut coords) {
+            // An `.nfo` can put another episode of the season under this number.
+            if let Some(identity) = identities.get(&unit.unit)
+                && let Some((season, number)) = *coord
+            {
+                let (numbers, listed): (Vec<_>, Vec<_>) = episodes
+                    .range((season, 0)..=(season, u32::MAX))
+                    .map(|(at, ep)| {
+                        let listed = ProviderEpisode {
+                            number: at.1,
+                            title: ep.name.as_deref(),
+                            aired: ep.air_date.as_deref(),
+                        };
+                        (at.1, listed)
+                    })
+                    .unzip();
+                match identity.find(number, &listed) {
+                    ProviderMatch::Same => {}
+                    ProviderMatch::Other(at) => *coord = Some((season, numbers[at])),
+                    ProviderMatch::Unknown => *coord = None,
+                }
+            }
             let Some(ep) = coord.and_then(|c| episodes.get(&c)) else {
                 continue;
             };
@@ -397,7 +432,16 @@ pub(crate) async fn enrich_units_with_first_season(
             .map(|e| (e.number, e))
             .collect();
         for unit in units.iter_mut() {
-            let Some(ep) = streaming.get(&unit.unit) else {
+            let named = identities
+                .get(&unit.unit)
+                .and_then(|identity| real_title(identity.title.as_deref()));
+            let at_number = streaming
+                .get(&unit.unit)
+                .filter(|ep| !titles_conflict(named, Some(&ep.title)));
+            let Some(ep) = at_number.or_else(|| {
+                let title = named?;
+                streaming.values().find(|ep| same_title(&ep.title, title))
+            }) else {
                 continue;
             };
             if is_generic_episode_title(&unit.title, unit.unit)

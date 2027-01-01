@@ -63,6 +63,14 @@ impl HttpTransport for MockAnimeTransport {
                     let body: Value =
                         serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
                     let q = body["query"].as_str().unwrap_or("");
+                    if q.contains("IS_MAIN") {
+                        // AniList refuses the whole query over an unknown enum value.
+                        return Ok(OutboundResponse {
+                            status: 400,
+                            headers: vec![],
+                            body: b"{}".to_vec(),
+                        });
+                    }
                     let frieren = json!({
                         "id": 154587,
                         "idMal": 52991,
@@ -328,6 +336,15 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
     );
     assert_eq!(detail.spine[0].anilist_id, Some(154587));
     assert_eq!(detail.spine[1].anilist_id, Some(182255));
+    assert!(
+        state
+            .db
+            .kv_get("anime:work_hydrated:154587")
+            .await
+            .unwrap()
+            .is_some(),
+        "a clean hydration is remembered"
+    );
     // Unaired clamping: next_airing_episode is 12 -> units 1..=11 are aired, 12.. are unaired.
     assert!(detail.units.iter().find(|u| u.unit == 11).unwrap().is_aired);
     assert!(!detail.units.iter().find(|u| u.unit == 12).unwrap().is_aired);
