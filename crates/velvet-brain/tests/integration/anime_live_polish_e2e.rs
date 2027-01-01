@@ -663,6 +663,293 @@ async fn anilist_discovered_works_link_to_tmdb_and_partial_cour_resume_wins() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+type Part = (u64, &'static str, u32, u16, &'static str);
+
+/// Hajime no Ippo as AniList has it: the TV seasons are joined by a special and
+/// an OVA. `(id, format, episodes, year, title)`, each the sequel of the last.
+const IPPO: [Part; 5] = [
+    (263, "TV", 75, 2000, "Hajime no Ippo: The Fighting!"),
+    (264, "SPECIAL", 1, 2003, "Hajime no Ippo: Champion Road"),
+    (265, "OVA", 1, 2003, "Hajime no Ippo: Mashiba vs Kimura"),
+    (5258, "TV", 26, 2009, "Hajime no Ippo: New Challenger"),
+    (19647, "TV", 25, 2013, "Hajime no Ippo: Rising"),
+];
+
+/// Answers like AniList: two hops of relations and no more, and HTTP 400 for a
+/// sort value its schema doesn't have.
+struct MockChain {
+    parts: Vec<Part>,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn chain_relations(parts: &[Part], at: usize, hops: u32) -> Value {
+    let edge = |kind: &str, to: usize| {
+        let (id, format, _, _, title) = parts[to];
+        json!({ "relationType": kind, "node": { "id": id, "idMal": id, "type": "ANIME", "format": format,
+            "title": { "english": title, "romaji": title },
+            "relations": { "edges": if hops > 1 { chain_relations(parts, to, hops - 1) } else { json!([]) } } } })
+    };
+    let mut edges = Vec::new();
+    if at > 0 {
+        edges.push(edge("PREQUEL", at - 1));
+    }
+    if at + 1 < parts.len() {
+        edges.push(edge("SEQUEL", at + 1));
+    }
+    json!(edges)
+}
+
+fn chain_media((id, format, episodes, year, title): Part) -> Value {
+    json!({ "id": id, "idMal": id, "format": format, "status": "FINISHED", "episodes": episodes,
+        "title": { "english": title, "romaji": title, "native": null }, "synonyms": [],
+        "startDate": { "year": year }, "season": "FALL", "seasonYear": year, "duration": 24,
+        "genres": ["Sports"], "tags": [], "averageScore": 88, "popularity": 9000,
+        "coverImage": { "extraLarge": null }, "bannerImage": null, "trailer": null })
+}
+
+impl HttpTransport for MockChain {
+    fn send(&self, req: OutboundRequest) -> BoxFuture<'static, Result<OutboundResponse, String>> {
+        let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+        let query = body["query"].as_str().unwrap_or_default().to_owned();
+        self.asked.lock().unwrap().push(query.clone());
+        let respond = |status: u16, body: Value| {
+            Ok(OutboundResponse {
+                status,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        };
+        let at = |id: &Value| {
+            self.parts
+                .iter()
+                .position(|part| Some(part.0) == id.as_u64())
+        };
+        let found = at(&body["variables"]["id"]);
+        let answer = if query.contains("IS_MAIN") {
+            respond(
+                400,
+                json!({ "errors": [{ "message": "Value \"IS_MAIN\" does not exist in \"StudioSort\" enum." }], "data": null }),
+            )
+        } else if query.contains("id_in:$ids") {
+            let media: Vec<_> = body["variables"]["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(at)
+                .map(|at| chain_media(self.parts[at]))
+                .collect();
+            respond(
+                200,
+                json!({ "data": { "Page": { "pageInfo": { "hasNextPage": false }, "media": media } } }),
+            )
+        } else if let Some(at) = found {
+            let (id, format, ..) = self.parts[at];
+            let media = if query.contains("relations{") {
+                json!({ "id": id, "idMal": id, "format": format,
+                    "relations": { "edges": chain_relations(&self.parts, at, 2) } })
+            } else if query.contains("staff(") {
+                json!({ "id": id, "idMal": id, "format": format,
+                    "studios": { "edges": [
+                        { "isMain": false, "node": { "id": 102, "name": "VAP", "isAnimationStudio": true } },
+                        { "isMain": true, "node": { "id": 11, "name": "Madhouse", "isAnimationStudio": true } }] },
+                    "staff": { "edges": [] } })
+            } else if query.contains("streamingEpisodes") {
+                json!({ "id": id, "streamingEpisodes": [] })
+            } else {
+                chain_media(self.parts[at])
+            };
+            respond(200, json!({ "data": { "Media": media } }))
+        } else {
+            respond(
+                200,
+                json!({ "data": { "Page": { "pageInfo": { "hasNextPage": false }, "media": [] } } }),
+            )
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+/// Opening the first season has to find the other two, once, and remember it.
+#[tokio::test]
+async fn seasons_behind_a_special_and_an_ova_join_the_franchise_in_one_open() {
+    use axum::extract::Path as AxPath;
+    use axum::routing::get;
+    let dir = tempfile::tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    if !copy_component(&plugins_dir, "dist", "anilist") {
+        return;
+    }
+    let tmdb = axum::Router::new()
+        .route(
+            "/search/tv",
+            get(|| async {
+                axum::Json(
+                    json!({ "results": [{ "id": 42705, "name": "Hajime no Ippo: The Fighting!",
+                    "original_name": "x", "first_air_date": "2000-10-04", "original_language": "ja",
+                    "origin_country": ["JP"], "genre_ids": [16] }] }),
+                )
+            }),
+        )
+        .route(
+            "/tv/{id}",
+            get(|AxPath(id): AxPath<u64>| async move {
+                axum::Json(json!({ "id": id, "name": "Hajime no Ippo: The Fighting!",
+                    "first_air_date": "2000-10-04", "status": "Ended", "in_production": false,
+                    "seasons": [{ "season_number": 1, "episode_count": 75 },
+                        { "season_number": 2, "episode_count": 26 },
+                        { "season_number": 3, "episode_count": 25 }] }))
+            }),
+        )
+        .route(
+            "/tv/{id}/season/{season}",
+            get(|AxPath((_, season)): AxPath<(u64, u16)>| async move {
+                axum::Json(
+                    json!({ "episodes": [{ "season_number": season, "episode_number": 1,
+                    "name": format!("Season {season} opener"), "air_date": "2000-10-04" }] }),
+                )
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tmdb_base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, tmdb).await.unwrap() });
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let config = BrainConfig {
+        data_dir: dir.path().join("data"),
+        plugins_dir,
+        secrets_path: dir.path().join("secrets.toml"),
+        enable_mdns: Some(false),
+        require_auth: false,
+        segments_online: false,
+        prewarm_artwork: false,
+        tmdb_api_base: Some(tmdb_base),
+        ..Default::default()
+    };
+    let secrets = SecretConfig {
+        tmdb_api_key: Some("0123456789abcdef0123456789abcdef".into()),
+        ..Default::default()
+    };
+    let transport = Arc::new(MockChain {
+        parts: IPPO.to_vec(),
+        asked: asked.clone(),
+    });
+    let state = Arc::new(
+        BrainState::new_with_plugin_transport(config, secrets, transport)
+            .await
+            .unwrap(),
+    );
+    state.initialize().await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = state.clone();
+    tokio::spawn(async move {
+        let _ = velvet_brain::http::serve(listener, served).await;
+    });
+    let client = reqwest::Client::new();
+    let open =
+        || get_json::<WorkDetailResponse>(&client, format!("{base}/api/v1/works/by-media/al:263"));
+    let detail = open().await;
+    let ids: Vec<_> = detail.spine.iter().filter_map(|e| e.anilist_id).collect();
+    assert_eq!(ids, [263, 264, 265, 5258, 19647]);
+    let hydrated = state.db.kv_get("anime:work_hydrated:263").await.unwrap();
+    assert!(hydrated.is_some(), "every stage of the hydration worked");
+    let count = |part: &str| {
+        let asked = asked.lock().unwrap();
+        asked.iter().filter(|q| q.contains(part)).count()
+    };
+    // 263 shows 264 and 265, 265 shows 5258 and 19647, 19647 has no more.
+    assert_eq!(count("relations{"), 3);
+    let spans = async || {
+        let mut spans: Vec<_> = state
+            .db
+            .aliases_for_external("tmdb", "tv", "42705")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|a| Some((a.span?.season?, a.span?.ep_end?, a.work_id)))
+            .collect();
+        spans.sort_unstable();
+        spans
+    };
+    let work = |at: usize| detail.spine[at].work_id;
+    let all = vec![(1, 75, work(0)), (2, 26, work(3)), (3, 25, work(4))];
+    assert_eq!(spans().await, all);
+    let rising: WorkUnitsResponse =
+        get_json(&client, format!("{base}/api/v1/works/{}/units", work(4))).await;
+    assert_eq!(rising.units[0].title, "Season 3 opener");
+
+    // The next open asks AniList for none of it again.
+    let before = count("relations{") + count("staff(") + count("id_in:$ids");
+    open().await;
+    assert_eq!(
+        count("relations{") + count("staff(") + count("id_in:$ids"),
+        before
+    );
+
+    // Links laid before a season was known don't wait for their stamp to age.
+    for alias in state
+        .db
+        .aliases_for_external("tmdb", "tv", "42705")
+        .await
+        .unwrap()
+    {
+        if alias.work_id != work(0) {
+            state.db.delete_alias(alias.alias_id).await.unwrap();
+        }
+    }
+    state
+        .db
+        .kv_set("anime:xwalk:cours:42705", &format!("{}:75:0", work(0)))
+        .await
+        .unwrap();
+    open().await;
+    assert_eq!(spans().await, all);
+}
+
+/// One call follows so much of a chain. What it couldn't ask about has to stay
+/// due, not be taken for the end of the franchise.
+#[tokio::test]
+async fn a_chain_longer_than_one_call_follows_is_not_remembered_as_complete() {
+    // The first page and six more list the relations of two parts each.
+    for (length, complete) in [(14, true), (16, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        if !copy_component(&plugins_dir, "dist", "anilist") {
+            return;
+        }
+        let config = BrainConfig {
+            data_dir: dir.path().join("data"),
+            plugins_dir,
+            secrets_path: dir.path().join("secrets.toml"),
+            enable_mdns: Some(false),
+            require_auth: false,
+            ..Default::default()
+        };
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = Arc::new(MockChain {
+            parts: (1..=length)
+                .map(|n| (n, "TV", 12, 2000 + n as u16, "Long Story"))
+                .collect(),
+            asked: asked.clone(),
+        });
+        let state =
+            BrainState::new_with_plugin_transport(config, SecretConfig::default(), transport)
+                .await
+                .unwrap();
+        state.initialize().await.unwrap();
+        let work = velvet_brain::anime::hydrate_anilist_work(&state, 1).await;
+        assert!(work.is_some());
+        let pages = {
+            let asked = asked.lock().unwrap();
+            asked.iter().filter(|q| q.contains("relations{")).count()
+        };
+        assert_eq!(pages, 7);
+        let stamp = state.db.kv_get("anime:work_hydrated:1").await.unwrap();
+        assert_eq!(stamp.is_some(), complete, "{length}");
+    }
+}
+
 const HASH_PACK: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
 /// Torrentio finds one 38-episode pack for `tt22248376:1:30`; Premiumize

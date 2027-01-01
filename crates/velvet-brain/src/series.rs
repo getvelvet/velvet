@@ -17,7 +17,9 @@ use velvet_proto::{
 
 use crate::BrainState;
 use crate::library::EpisodeScope;
-use crate::local::overlay::merge_episodes;
+use crate::local::overlay::{
+    EpisodeIdentity, days_apart, merge_episodes, merge_episodes_of, same_title,
+};
 use velvet_db::adapters::{AdapterItem, AdapterShowKey, AdapterUnit};
 
 pub(crate) const TMDB_IMG: &str = "https://image.tmdb.org/t/p";
@@ -1520,6 +1522,24 @@ pub(crate) async fn permitted_local_units(
     Ok(rows)
 }
 
+/// What a show is known by. Anything missing is no restriction.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShowIds<'a> {
+    pub tmdb: Option<i64>,
+    pub imdb: Option<&'a str>,
+    pub work: Option<i64>,
+}
+
+impl ShowIds<'_> {
+    /// A copy found by one of these that also names a different show or cour
+    /// is not this one, as in `OwnedLookup::accepts`.
+    pub(crate) fn agree(&self, tmdb: Option<i64>, imdb: Option<&str>, work: Option<i64>) -> bool {
+        (self.tmdb.is_none() || tmdb.is_none() || tmdb == self.tmdb)
+            && (self.imdb.is_none() || imdb.is_none() || imdb == self.imdb)
+            && (self.work.is_none() || work.is_none() || work == self.work)
+    }
+}
+
 /// Each indexed unit is a coordinate, including every episode of a combined file.
 /// Permissions apply to copies before coordinates are deduplicated.
 #[derive(Default)]
@@ -1531,8 +1551,8 @@ pub(crate) struct EpisodeRows {
 }
 
 impl EpisodeRows {
-    /// Every copy indexed under any of these identities. A copy that also names
-    /// a different show or cour is not this one, as in `OwnedLookup::accepts`.
+    /// Every copy indexed under any of these identities, unless [`ShowIds`]
+    /// disagree.
     pub(crate) async fn load(
         state: &BrainState,
         tmdb: Option<u64>,
@@ -1545,11 +1565,7 @@ impl EpisodeRows {
             .await
             .map_err(|_| anyhow!("content profile unavailable"))?;
         let tmdb = tmdb.map(i64::try_from).transpose()?;
-        let agrees = |row_tmdb: Option<i64>, row_imdb: Option<&str>, row_work: Option<i64>| {
-            (tmdb.is_none() || row_tmdb.is_none() || row_tmdb == tmdb)
-                && (imdb.is_none() || row_imdb.is_none() || row_imdb == imdb)
-                && (work.is_none() || row_work.is_none() || row_work == work)
-        };
+        let ids = ShowIds { tmdb, imdb, work };
         let mut result = Self::default();
         let mut seen = HashSet::new();
         for key in [
@@ -1561,7 +1577,7 @@ impl EpisodeRows {
         .flatten()
         {
             for (file, unit) in permitted_local_units(state, &profile, key, season).await? {
-                if agrees(file.tmdb_id, file.imdb_id.as_deref(), file.work_id)
+                if ids.agree(file.tmdb_id, file.imdb_id.as_deref(), file.work_id)
                     && seen.insert((file.file_id.clone(), unit.season, unit.episode))
                 {
                     result.local.push((file, unit));
@@ -1584,7 +1600,7 @@ impl EpisodeRows {
         {
             for (item, unit) in state.db.adapter_series_units(key, &enabled, season).await? {
                 if item.media_kind == "movie"
-                    || !agrees(item.tmdb_id, item.imdb_id.as_deref(), item.work_id)
+                    || !ids.agree(item.tmdb_id, item.imdb_id.as_deref(), item.work_id)
                     || !crate::parental::adapter_library_allowed(
                         &profile,
                         &item.adapter_id,
@@ -1654,6 +1670,33 @@ impl EpisodeRows {
         out
     }
 
+    /// The provider's episodes an owned season is described by: those with the
+    /// same numbers, and those a winning `.nfo` names under another one.
+    /// [`Self::owned_season`] drops the latter again.
+    fn keep_described(
+        &self,
+        state: &BrainState,
+        season: u16,
+        numbers: &BTreeSet<u16>,
+        episodes: &mut Vec<TmdbEpisodeEntry>,
+    ) {
+        let named: Vec<_> = self
+            .local
+            .iter()
+            .filter(|(_, unit)| unit.season == i64::from(season))
+            .filter_map(|(file, unit)| EpisodeIdentity::of(state, [(file, unit)]))
+            .collect();
+        episodes.retain(|ep| {
+            numbers.contains(&ep.episode_number)
+                || named.iter().any(|own| {
+                    let title = own.title.as_deref().zip(ep.name.as_deref());
+                    title.is_some_and(|(a, b)| same_title(a, b))
+                        || days_apart(own.aired.as_deref(), ep.air_date.as_deref())
+                            .is_some_and(|days| days <= 2)
+                })
+        });
+    }
+
     /// Metadata can be incomplete. Keep provider fields when available and
     /// supply missing owned episodes from the index, including sparse seasons.
     fn owned_season(
@@ -1668,6 +1711,7 @@ impl EpisodeRows {
             episodes.clear();
             return;
         };
+        let provider = episodes.clone();
         let mut seen = HashSet::new();
         episodes.retain(|ep| {
             ep.season == season && numbers.contains(&ep.episode) && seen.insert(ep.episode)
@@ -1687,8 +1731,9 @@ impl EpisodeRows {
                 ));
             }
         }
-        merge_episodes(
+        merge_episodes_of(
             state,
+            &provider,
             episodes,
             &self.local,
             season,
@@ -2085,6 +2130,29 @@ pub(crate) async fn show_detail_scoped(
     Ok(detail)
 }
 
+/// `owned` and `ended` of a show, decided as on its page.
+pub(crate) async fn show_ownership(
+    state: &BrainState,
+    asked: &ShowId,
+    show: &ShowId,
+) -> Result<(bool, Option<bool>)> {
+    let imdb = known_imdb(state, asked, show).await?;
+    let owned = has_inventory(state)
+        && !EpisodeRows::for_show(state, show, imdb.as_deref())
+            .await?
+            .coordinates()
+            .is_empty();
+    let ended = match show {
+        ShowId::Tmdb(id) if state.has_secret("tmdb") => tmdb_show_raw(state, *id)
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_str::<TmdbShowSummary>(&raw).ok())
+            .and_then(|summary| summary.ended()),
+        _ => None,
+    };
+    Ok((owned, ended))
+}
+
 async fn show_detail(
     state: &Arc<BrainState>,
     asked: &ShowId,
@@ -2252,9 +2320,7 @@ pub(crate) async fn show_season_scoped(
                 && state.has_secret("tmdb")
                 && let Ok(mut detail) = load_season_detail(state, *id, season).await
             {
-                detail
-                    .episodes
-                    .retain(|ep| numbers.contains(&ep.episode_number));
+                rows.keep_described(state, season, numbers, &mut detail.episodes);
                 response =
                     season_episodes_with_progress(state, *id, season, &progress, detail).await;
             }
@@ -2551,9 +2617,12 @@ async fn tmdb_series_detail(
             Err(err) => return Err(err),
         };
         if restrict {
-            detail
-                .episodes
-                .retain(|ep| coords[&active_season].contains(&ep.episode_number));
+            rows.keep_described(
+                state,
+                active_season,
+                &coords[&active_season],
+                &mut detail.episodes,
+            );
         }
         Ok::<_, anyhow::Error>(
             season_episodes_with_progress(state, tmdb_id, active_season, &all_progress, detail)

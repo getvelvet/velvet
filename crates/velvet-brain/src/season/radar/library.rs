@@ -7,6 +7,10 @@ use anyhow::Result;
 use regex::Regex;
 use velvet_db::{adapters::AdapterLookup, local::LocalLookup, pins::MAX_FILE_BYTES};
 
+use velvet_proto::MediaKind;
+
+use crate::anime_numbering::WorkNumbering;
+
 use super::{BrainState, Edition, File, Hint, Observation, Origin, Target, adapters, local, pins};
 
 const PER_ORIGIN: usize = 4;
@@ -97,6 +101,17 @@ pub(super) async fn gather(
     let local_show = velvet_db::local::parse_local_show_id(&r.media);
     let direct_local = local::file_id(&r.media);
     let direct_adapter = adapters::parse_adapter_media_id(&r.media);
+    // Files that don't use TMDb's numbers are found as playback finds them.
+    let native = match target
+        .and_then(|t| t.work)
+        .filter(|_| r.kind != MediaKind::Movie)
+    {
+        Some(work) => match state.db.get_work(work).await? {
+            Some(work) => Some(WorkNumbering::load(state, &work).await?).filter(|n| !n.is_plain()),
+            None => None,
+        },
+        None => None,
+    };
     let mut owned = Vec::new();
     for &unit in &obs.units {
         let coords = target.and_then(|t| super::coordinates(t, unit));
@@ -109,9 +124,21 @@ pub(super) async fn gather(
         let abs_episode = target
             .filter(|t| t.season.is_none() && t.spans.is_empty())
             .map(|_| i64::from(unit));
+        let lookup = match &native {
+            Some(numbering) if unit != 0 => {
+                let Some(found) = local::OwnedLookup::for_unit(obs.work, numbering, unit.into())
+                else {
+                    continue;
+                };
+                Some(found)
+            }
+            _ => None,
+        };
         if !local_roots.is_empty() && direct_adapter.is_none() {
             let mut files = if let Some(id) = direct_local {
                 state.db.local_file(id).await?.into_iter().collect()
+            } else if let Some(lookup) = &lookup {
+                lookup.local_files(state, r.kind).await?
             } else {
                 state
                     .db
@@ -135,19 +162,20 @@ pub(super) async fn gather(
             let ids: Vec<_> = files.iter().map(|f| f.file_id.as_str()).collect();
             let units = state.db.local_units_for_files(&ids).await?;
             for f in files.iter().take(PER_ORIGIN) {
-                let numbered = units
-                    .get(&f.file_id)
-                    // An exact offer is one episode, never a file with several.
-                    .is_some_and(|rows| {
-                        rows.len() == 1 && local::nfo_numbered(rows, season, episode)
-                    });
+                let numbered = lookup.is_some()
+                    || units
+                        .get(&f.file_id)
+                        // An exact offer is one episode, never a file with several.
+                        .is_some_and(|rows| {
+                            rows.len() == 1 && local::nfo_numbered(rows, season, episode)
+                        });
                 let name = local::filename(f);
                 let bytes = u64::try_from(f.revision.size_bytes).unwrap_or_default();
                 if !local::valid_id(&f.file_id)
                     || local::local_uid(&f.uid).is_none()
                     || ((unit == 0) != (f.media_kind == "movie"))
                     || !agrees(obs.work, f.work_id)
-                    || !agrees(tmdb, f.tmdb_id)
+                    || (lookup.is_none() && !agrees(tmdb, f.tmdb_id))
                     || !agrees(imdb, f.imdb_id.as_deref())
                     || !eligible(name, bytes, coords, unit, numbered)
                 {
@@ -193,6 +221,8 @@ pub(super) async fn gather(
         if !active.is_empty() && direct_local.is_none() {
             let mut rows = if let Some(id) = direct_adapter {
                 state.db.adapter_candidates_for_item(id).await?
+            } else if let Some(lookup) = &lookup {
+                lookup.adapter_rows(state, r.kind).await?
             } else {
                 state
                     .db
@@ -229,9 +259,9 @@ pub(super) async fn gather(
                     || adapters::variant_facts_hash(&v.variant_uid, &v.revision) != v.facts_hash
                     || ((unit == 0) != (item.media_kind == "movie"))
                     || !agrees(obs.work, item.work_id)
-                    || !agrees(tmdb, item.tmdb_id)
+                    || (lookup.is_none() && !agrees(tmdb, item.tmdb_id))
                     || !agrees(imdb, item.imdb_id.as_deref())
-                    || !eligible(name, bytes, coords, unit, false)
+                    || !eligible(name, bytes, coords, unit, lookup.is_some())
                 {
                     continue;
                 }

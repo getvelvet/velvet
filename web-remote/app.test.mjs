@@ -5683,7 +5683,7 @@ test("Mark watched on an anime part posts the part's media id and work id, by ep
     units: [{ unit: 1, title: "The Journey's End", runtime_mins: 24 }, { unit: 2, title: "It Didn't Have to Be Magic", runtime_mins: 24 }],
     total_units: 2,
   };
-  const { remote, posts } = await watchedRemote({ "/api/v1/works/by-media/al%3A154587": work });
+  const { remote, posts } = await watchedRemote({ "/api/v1/works/by-media/al%3A154587?inline_specials=1&split_specials=1": work });
   const { api } = remote;
   api.openTitle(api.titleFromItem(FRIEREN));
   await w3aSettle(30);
@@ -5701,6 +5701,160 @@ test("Mark watched on an anime part posts the part's media id and work id, by ep
     work_id: 7,
   });
   assert.equal(remote.elementById("season-watched").textContent, "Mark season unwatched");
+});
+
+test("Anime specials have a pill of their own, and play as the part that hosts them", async () => {
+  const BEBOP = { id: "al:1", kind: "anime", title: "Cowboy Bebop" };
+  const flags = "inline_specials=1&split_specials=1";
+  const movie = { work_id: 7, unit: 1, unit_kind: "special", title: "The Movie", runtime_mins: 115 };
+  // Owned episodes have gaps, so a page can't be counted by its last number.
+  const units = [{ work_id: 7, unit: 1, title: "Asteroid Blues" }, movie, { work_id: 7, unit: 60, title: "Late" }];
+  const work = {
+    item: BEBOP, work_id: 7, active_work_id: 7,
+    spine: [
+      { work_id: 7, media_id: "al:1", label: "Season 1", title: "Cowboy Bebop", entity_kind: "cour", episode_count: 3 },
+      { work_id: 8, media_id: "al:5", label: "Champion Road", title: "Champion Road", entity_kind: "special", episode_count: 1 },
+    ],
+    units, total_units: 4, specials_count: 2,
+    next_up: { work_id: 7, unit_kind: "special", unit: 1, season: 0, title: "The Movie", is_resume: true, resume_secs: 900 },
+  };
+  const { remote, posts } = await watchedRemote({
+    [`/api/v1/works/by-media/al%3A1?${flags}`]: work,
+    [`/api/v1/works/7/units?${flags}&from=4&limit=50`]: { units: [{ work_id: 7, unit: 61, title: "Last" }], total: 4 },
+    [`/api/v1/works/8/units?${flags}&from=1&limit=50`]: { units: [{ work_id: 8, unit: 1, unit_kind: "special", title: "Champion Road" }], total: 1 },
+    "/api/v1/works/7/units?scope=specials&from=1&limit=50": { units: [movie, { work_id: 9, unit: 2, unit_kind: "special", title: "Trailer" }], total: 2 },
+  });
+  const { api } = remote;
+  const list = remote.elementById("episode-list");
+  const pills = () => remote.elementById("season-pills").children;
+  const mark = async (row) => {
+    list.children[row].children[2].dispatch("click");
+    await w3aSettle(10);
+    const { media_id, work_id, season, episode } = posts.at(-1);
+    return [media_id, work_id, season, episode];
+  };
+  api.openTitle(api.titleFromItem(BEBOP));
+  await w3aSettle(30);
+  assert.deepEqual(pills().map((p) => p.textContent), ["Season 1", "Champion Road", "Specials"]);
+  assert.match(remote.elementById("title-play-label").textContent, /^Resume.* · SP01$/);
+  assert.equal(list.children.length, 3);
+  assert.deepEqual(await mark(1), ["al:1", 7, 0, 1]);
+  // The season leaves the special between its episodes alone.
+  remote.elementById("season-watched").dispatch("click");
+  await w3aSettle(10);
+  assert.deepEqual(posts.at(-1).season, 1);
+  const more = remote.elementById("episodes-more");
+  assert.equal(more.hidden, false);
+  more.onclick();
+  await w3aSettle(10);
+  assert.equal(list.children.length, 4);
+  assert.equal(more.hidden, true);
+
+  pills()[1].dispatch("click");
+  await w3aSettle(10);
+  assert.deepEqual(await mark(0), ["al:5", 8, 1, 1]);
+
+  pills()[2].dispatch("click");
+  await w3aSettle(10);
+  assert.equal(list.children.length, 2);
+  assert.equal(remote.elementById("season-watched").hidden, true);
+  assert.deepEqual(await mark(0), ["al:1", 7, 0, 1]);
+  assert.deepEqual(await mark(1), ["work:9", 9, 0, 2]);
+});
+
+const SPECIALS_FLAGS = "inline_specials=1&split_specials=1";
+/** Part 7 has S01E01 to S01E02 and a placed S00E02. S00E01 is in the Specials list only. */
+function specialsWork(extra = {}) {
+  const units = [
+    { work_id: 7, unit: 1, unit_kind: "episode", title: "Asteroid Blues" },
+    { work_id: 7, unit: 2, unit_kind: "special", title: "The Movie" },
+    { work_id: 7, unit: 2, unit_kind: "episode", title: "Stray Dog Strut" },
+  ];
+  return {
+    item: { id: "al:1", kind: "anime", title: "Cowboy Bebop" }, work_id: 7, active_work_id: 7,
+    spine: [{ work_id: 7, media_id: "al:1", label: "Season 1", title: "Cowboy Bebop", entity_kind: "cour", episode_count: 2 }],
+    units, total_units: 3, specials_count: 3, ...extra,
+  };
+}
+async function specialsRemote(work) {
+  const requests = [];
+  const specials = [
+    { work_id: 7, unit: 1, unit_kind: "special", title: "Trailer" },
+    { work_id: 7, unit: 2, unit_kind: "special", title: "The Movie" },
+    { work_id: 7, unit: 10001, unit_kind: "special", title: "Other show" },
+  ];
+  const { remote } = await watchedRemote({
+    [`/api/v1/works/by-media/al%3A1?${SPECIALS_FLAGS}`]: work,
+    [`/api/v1/works/7?${SPECIALS_FLAGS}`]: work,
+    get "/api/v1/works/7/units?scope=specials&from=1&limit=50"() {
+      requests.push("specials");
+      return { units: specials, total: 3 };
+    },
+  });
+  const view = () => remote.api.detailView();
+  return {
+    remote, requests,
+    label: () => remote.elementById("title-play-label").textContent,
+    tags: () => remote.elementById("episode-list").children
+      .map((row) => row.children[1].getAttribute("aria-label").replace("Choose source for ", "")),
+    selected: () => view().selectedKey,
+    pill: () => remote.elementById("season-pills").children.find((p) => p.getAttribute("aria-checked") === "true")?.textContent,
+    open: async (hint) => {
+      remote.api.openTitle(remote.api.titleFromItem(work.item), hint);
+      await w3aSettle(30);
+    },
+  };
+}
+
+test("An anime with specials and nothing up next still lists its episodes", async () => {
+  // Everything is watched, so the brain sends no next_up.
+  const page = await specialsRemote(specialsWork());
+  await page.open();
+  assert.equal(page.pill(), "Season 1");
+  assert.deepEqual([...page.tags()], ["E01", "SP02", "E02"]);
+  assert.equal(page.remote.elementById("episodes-status").textContent, "");
+});
+
+test("A link to S00E01 opens the special and a link to S01E01 the episode", async () => {
+  const nextUp = { work_id: 7, unit_kind: "episode", unit: 1, title: "Episode 1", is_resume: true, resume_secs: 600 };
+  for (const next_up of [nextUp, { ...nextUp, unit_kind: "special", season: 0 }, undefined]) {
+    const page = await specialsRemote(specialsWork({ next_up }));
+    for (const ids of [{ media_id: "al:1" }, { work_id: 7 }]) {
+      const hinted = `${JSON.stringify(ids)} ${next_up?.season}`;
+      // Nothing places it between the episodes.
+      await page.open({ ...ids, season: 0, episode: 1 });
+      assert.equal(page.pill(), "Specials", hinted);
+      assert.equal(page.selected(), "w7s1", hinted);
+      assert.match(page.label(), next_up?.season === 0 ? /^Resume.* · SP01$/ : /^Play.* · SP01$/, hinted);
+
+      // This one is in the season's own list.
+      await page.open({ ...ids, season: 0, episode: 2 });
+      assert.equal(page.pill(), "Season 1", hinted);
+      assert.equal(page.selected(), "w7s2", hinted);
+      assert.match(page.label(), /^Play.* · SP02$/, hinted);
+
+      await page.open({ ...ids, season: 1, episode: 1 });
+      assert.equal(page.pill(), "Season 1", hinted);
+      assert.equal(page.selected(), "w7u1", hinted);
+      assert.match(page.label(), next_up && next_up.season !== 0 ? /^Resume.* · E01$/ : /^Play.* · E01$/, hinted);
+    }
+  }
+});
+
+test("A watched season leaves the open Specials list alone, and a special of another show reads SP01", async () => {
+  const page = await specialsRemote(specialsWork());
+  await page.open({ media_id: "al:1", season: 0, episode: 1 });
+  assert.deepEqual([...page.tags()], ["SP01", "SP02", "SP01"]);
+  const loads = page.requests.length;
+  const event = { type: "watched_changed", media_id: "al:1", work_id: 7, scope: "season", watched: true };
+  for (const season of [1, undefined]) {
+    page.remote.socket.receive({ ...event, season });
+    await w3aSettle(20);
+    assert.equal(page.requests.length, loads, `season ${season}`);
+  }
+  page.remote.socket.receive({ ...event, season: 0 });
+  await w3aSettle(20);
+  assert.equal(page.requests.length, loads + 1);
 });
 
 test("Issue #76: Direct Play Here works with zero TVs online, switches Choose Source target, and reveals Send to TV when a TV wakes", async () => {
@@ -12095,7 +12249,7 @@ test("IMDb-only titles from an addon open, list their episodes and go on under t
 
   // An anime card without a franchise spine lists the show's seasons.
   await open("anime:tt0944947", "anime", "Thrones");
-  assert.ok(calls.includes("/api/v1/works/by-media/anime%3Att0944947"));
+  assert.ok(calls.includes("/api/v1/works/by-media/anime%3Att0944947?inline_specials=1&split_specials=1"));
   assert.match(listed(), /Winter/);
 
   // Nothing lists this one: say what would help, and offer to try again.

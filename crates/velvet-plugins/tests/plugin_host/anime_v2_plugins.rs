@@ -141,6 +141,15 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
         }
         let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
         let query = body["query"].as_str().unwrap_or("");
+        assert!(
+            !query.contains("IS_MAIN"),
+            "AniList's StudioSort has no such value and refuses the whole query"
+        );
+        assert_eq!(
+            query.matches('{').count(),
+            query.matches('}').count(),
+            "{query}"
+        );
         if query.contains("relations{") {
             json_resp(json!({
                 "data": {
@@ -157,7 +166,14 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
                                         "idMal": 59978,
                                         "type": "ANIME",
                                         "format": "TV",
-                                        "title": { "english": "Frieren Season 2", "romaji": "Sousou no Frieren 2nd Season" }
+                                        "title": { "english": "Frieren Season 2", "romaji": "Sousou no Frieren 2nd Season" },
+                                        // The next hop: only the chain goes on.
+                                        "relations": { "edges": [
+                                            { "relationType": "SEQUEL", "node": { "id": 300001, "type": "ANIME", "format": "TV",
+                                                "title": { "english": "Frieren Season 3" } } },
+                                            { "relationType": "SIDE_STORY", "node": { "id": 300002, "type": "ANIME", "format": "OVA",
+                                                "title": { "english": "Mini" } } }
+                                        ] }
                                     }
                                 },
                                 {
@@ -193,6 +209,7 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
                         "format": "TV",
                         "studios": {
                             "edges": [
+                                { "isMain": false, "node": { "id": 12, "name": "Helper", "isAnimationStudio": true } },
                                 { "isMain": true, "node": { "id": 11, "name": "Madhouse", "isAnimationStudio": true } }
                             ]
                         },
@@ -359,9 +376,11 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
         )
         .await;
     let rels = rels.unwrap();
-    assert_eq!(rels.relations.len(), 1);
+    assert_eq!(rels.relations.len(), 2);
     assert_eq!(rels.relations[0].kind, RelationKind::Sequel);
     assert_eq!(rels.relations[0].target.primary.id, "182255");
+    assert_eq!(rels.relations[1].subject.primary.id, "182255");
+    assert_eq!(rels.relations[1].target.primary.id, "300001");
 
     // 4. Credits (studio + director + composer)
     let (creds, _) = host
@@ -378,7 +397,9 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
         )
         .await;
     let creds = creds.unwrap();
-    assert_eq!(creds.credits.len(), 3);
+    assert_eq!(creds.credits.len(), 4);
+    assert_eq!(creds.credits[0].name, "Madhouse", "the main studio leads");
+    assert_eq!(creds.credits[0].ordinal, Some(0));
     assert!(
         creds
             .credits

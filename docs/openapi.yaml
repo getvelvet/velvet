@@ -1046,6 +1046,12 @@ paths:
           in: query
           description: Include permitted local specials in display order while preserving their Season 0 coordinates.
           schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
+        - name: split_specials
+          in: query
+          description: >-
+            Specials are listed on their own, with `scope=specials`. With `inline_specials`, only those an `.nfo` places
+            stay between the episodes.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
         - name: owned_only
           in: query
           description: >-
@@ -1084,6 +1090,12 @@ paths:
         - name: inline_specials
           in: query
           description: Include permitted local specials in display order while preserving their Season 0 coordinates.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
+        - name: split_specials
+          in: query
+          description: >-
+            Specials are listed on their own, with `scope=specials`. With `inline_specials`, only those an `.nfo` places
+            stay between the episodes.
           schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
         - name: owned_only
           in: query
@@ -1125,9 +1137,25 @@ paths:
           description: "One-based position after filtering and placing specials. Default `1`."
           schema: {type: integer}
         - {name: limit, in: query, description: "1 to 100. Default `24`.", schema: {type: integer}}
+        - name: scope
+          in: query
+          description: >-
+            `specials` lists every owned Season 0 episode of the franchise instead, the same from any of its works. The
+            other filters don't apply. Each unit's `work_id` is the work to play it and save it under, with season `0`.
+          schema: {type: string, enum: [specials]}
+        - name: season
+          in: query
+          description: "`0` is the same as `scope=specials`."
+          schema: {type: integer, enum: [0]}
         - name: inline_specials
           in: query
           description: Include permitted local specials in display order while preserving their Season 0 coordinates.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
+        - name: split_specials
+          in: query
+          description: >-
+            Specials are listed on their own, with `scope=specials`. With `inline_specials`, only those an `.nfo` places
+            stay between the episodes.
           schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
         - name: owned_only
           in: query
@@ -1141,7 +1169,7 @@ paths:
         "200":
           description: Units.
           content: {application/json: {schema: {$ref: "#/components/schemas/WorkUnitsResponse"}}}
-        "400": {$ref: "#/components/responses/BadRequest", description: "`work_id` is not positive."}
+        "400": {$ref: "#/components/responses/BadRequest", description: "`work_id` is not positive, or `scope` or `season` has another value."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403":
           $ref: "#/components/responses/Error"
@@ -7909,6 +7937,11 @@ components:
         active_work_id: {type: integer, format: int64}
         units: {type: array, items: {$ref: "#/components/schemas/WorkUnitItem"}}
         total_units: {type: integer, format: uint32, minimum: 0}
+        specials_count:
+          type: integer
+          format: uint32
+          minimum: 0
+          description: "Owned Season 0 episodes of the franchise: the `total` of `/units?scope=specials`."
         next_up: {$ref: "#/components/schemas/WorkNextUp"}
         extras: {type: array, items: {$ref: "#/components/schemas/ExtraItem"}}
     WorkDomain: {type: string, enum: [movie, tv, anime, wrestling]}
@@ -7941,7 +7974,16 @@ components:
       properties:
         work_id: {type: integer, format: int64}
         unit_kind: {$ref: "#/components/schemas/UnitKind"}
-        unit: {type: integer, format: uint32, minimum: 0}
+        unit:
+          type: integer
+          format: uint32
+          minimum: 0
+          description: >-
+            The work's own number. An owned file that can't be matched to one comes after the last episode, and its title
+            starts with the file's number (`S02E05`). Its `unit` is season times 1000 plus episode, 60000 plus the number
+            for a file named just `15`, or from 62000 up when that could be another episode's. Specials have their Season
+            0 number, plus 10000 for the work's second TMDb show, 20000 for the third, and so on, in the order the shows
+            were first linked. No other unit of such a work is from 10000 to 59999.
         title: {type: string}
         overview: {type: string}
         air_date: {type: string}

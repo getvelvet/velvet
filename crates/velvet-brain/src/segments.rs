@@ -21,6 +21,7 @@ use velvet_proto::{
     AliasSpan, AliasState, EpisodeSegmentsResponse, SegmentKind, SegmentSource, SkipSegment,
 };
 
+use crate::local::overlay::EpisodeIdentity;
 use crate::{BrainState, episode_map};
 
 const INTRODB_DATA_ORIGIN: &str = "https://data.introdb.app";
@@ -66,7 +67,7 @@ pub(crate) struct SegmentService {
     aniskip_client: reqwest::Client,
     aniskip_origin: String,
     aniskip: Mutex<AniSkipState>,
-    episode_in_flight: Mutex<HashMap<(u64, u16, u16), SegmentsFlightRx>>,
+    episode_in_flight: Mutex<HashMap<TmdbEpisode, SegmentsFlightRx>>,
     introdb: Arc<IntroDbStore>,
 }
 
@@ -376,7 +377,7 @@ impl SegmentService {
 
     fn begin_episode(
         &self,
-        key: (u64, u16, u16),
+        key: TmdbEpisode,
         start: impl FnOnce(watch::Sender<Option<EpisodeSegmentsResponse>>),
     ) -> watch::Receiver<Option<EpisodeSegmentsResponse>> {
         let mut in_flight = self
@@ -392,12 +393,12 @@ impl SegmentService {
         receiver
     }
 
-    fn finish_episode(&self, key: (u64, u16, u16)) {
+    fn finish_episode(&self, key: &TmdbEpisode) {
         let mut in_flight = self
             .episode_in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        in_flight.remove(&key);
+        in_flight.remove(key);
     }
 }
 
@@ -1319,38 +1320,61 @@ impl From<FetchError> for SyncError {
     }
 }
 
-async fn intro_segments(
-    state: &Arc<BrainState>,
+/// An episode by TMDb's numbers, and what the viewer's own `.nfo` says it is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TmdbEpisode {
+    pub tmdb_id: u64,
+    pub season: u16,
+    pub episode: u16,
+    pub identity: Option<EpisodeIdentity>,
+}
+
+/// What the viewer's locked or preferred `.nfo` files say an episode is.
+pub(crate) async fn local_identity(
+    state: &BrainState,
     tmdb_id: u64,
     season: u16,
     episode: u16,
-) -> EpisodeSegmentsResponse {
+) -> Option<EpisodeIdentity> {
+    let profile = state.content_profile().await.ok()?;
+    let show = velvet_db::local::LocalShowKey::Tmdb(i64::try_from(tmdb_id).ok()?);
+    let rows = crate::series::permitted_local_units(state, &profile, show, Some(season))
+        .await
+        .ok()?;
+    let copies = rows
+        .iter()
+        .filter(|(_, unit)| unit.episode == i64::from(episode))
+        .map(|(file, unit)| (file, unit));
+    EpisodeIdentity::of(state, copies)
+}
+
+async fn intro_segments(state: &Arc<BrainState>, target: TmdbEpisode) -> EpisodeSegmentsResponse {
     if !state.config.segments_online {
         return EpisodeSegmentsResponse::default();
     }
     let deadline = Instant::now() + LOOKUP_TIMEOUT;
-    let ep_key = (tmdb_id, season, episode);
     let worker = state.clone();
-    // Coalesce concurrent cold lookups by (tmdb_id, season, episode) before
-    // TMDb external_ids and Cinemeta episode mapping run.
-    let mut rx = state.segments.begin_episode(ep_key, |sender| {
+    // Coalesce concurrent cold lookups of one episode before TMDb
+    // external_ids and Cinemeta episode mapping run. Viewers whose files
+    // disagree about what the episode is never share an answer.
+    let mut rx = state.segments.begin_episode(target.clone(), |sender| {
         tokio::spawn(async move {
             struct EpisodeFlightGuard {
                 state: Arc<BrainState>,
-                key: (u64, u16, u16),
+                key: TmdbEpisode,
             }
             impl Drop for EpisodeFlightGuard {
                 fn drop(&mut self) {
-                    self.state.segments.finish_episode(self.key);
+                    self.state.segments.finish_episode(&self.key);
                 }
             }
             let _guard = EpisodeFlightGuard {
                 state: worker.clone(),
-                key: ep_key,
+                key: target.clone(),
             };
             let result = async {
                 let (imdb_id, snapshot) = tokio::join!(
-                    timeout_at(deadline, series_imdb_id(&worker, tmdb_id)),
+                    timeout_at(deadline, series_imdb_id(&worker, target.tmdb_id)),
                     worker.segments.introdb.snapshot_for_lookup(deadline),
                 );
                 let Ok(Some(imdb_id)) = imdb_id else {
@@ -1366,9 +1390,7 @@ async fn intro_segments(
                 }
                 let Ok(Some(mapped)) = timeout_at(
                     deadline,
-                    episode_map::resolve_episode_for_segments(
-                        &worker, &imdb_id, tmdb_id, season, episode,
-                    ),
+                    episode_map::resolve_episode_for_segments(&worker, &imdb_id, &target),
                 )
                 .await
                 else {
@@ -1721,7 +1743,13 @@ pub(crate) async fn episode_timeline(
     }
     let deadline = Instant::now() + LOOKUP_TIMEOUT;
     let (intro, ani) = if state.config.segments_online {
-        tokio::join!(intro_segments(state, tmdb_id, season, episode), async {
+        let target = TmdbEpisode {
+            tmdb_id,
+            season,
+            episode,
+            identity: local_identity(state, tmdb_id, season, episode).await,
+        };
+        tokio::join!(intro_segments(state, target), async {
             let Some(duration) = query.actual_duration_ms else {
                 return EpisodeSegmentsResponse::default();
             };
@@ -1753,7 +1781,7 @@ pub(crate) async fn episode_timeline(
 pub(crate) async fn work_timeline(
     state: &Arc<BrainState>,
     mal_coords: Option<(u64, u32)>,
-    tmdb_fallback: Option<(u64, u16, u16)>,
+    tmdb_fallback: Option<TmdbEpisode>,
     query: TimelineQuery,
     input: TimelineInput,
 ) -> EpisodeSegmentsResponse {
@@ -1762,8 +1790,8 @@ pub(crate) async fn work_timeline(
         tokio::join!(
             async {
                 match tmdb_fallback {
-                    Some((tmdb_id, s, e)) if tmdb_id > 0 && s > 0 && e > 0 => {
-                        intro_segments(state, tmdb_id, s, e).await
+                    Some(at) if at.tmdb_id > 0 && at.season > 0 && at.episode > 0 => {
+                        intro_segments(state, at).await
                     }
                     _ => EpisodeSegmentsResponse::default(),
                 }
@@ -2144,6 +2172,15 @@ mod tests {
         "tt0020821,t,0,0,outro,4341718,4348576,1.000,1,2026-09-24T12:12:20Z\n",
         "tt0020821,t,0,0,post-credits,4350000,4380000,1.000,1,2026-09-24T12:12:20Z\n",
     );
+
+    fn show_42(season: u16, episode: u16) -> TmdbEpisode {
+        TmdbEpisode {
+            tmdb_id: 42,
+            season,
+            episode,
+            identity: None,
+        }
+    }
 
     fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -2527,9 +2564,9 @@ mod tests {
         let state = test_brain(dir.path(), &origin).await;
 
         let (a, b, c) = tokio::join!(
-            intro_segments(&state, 42, 1, 1),
-            intro_segments(&state, 42, 1, 1),
-            intro_segments(&state, 42, 1, 2),
+            intro_segments(&state, show_42(1, 1)),
+            intro_segments(&state, show_42(1, 1)),
+            intro_segments(&state, show_42(1, 2)),
         );
         assert_eq!(a.segments.len(), 2);
         assert_eq!(a, b);
@@ -2537,7 +2574,7 @@ mod tests {
         assert_eq!(a.timeline[1].interval.kind, SegmentKind::PostCredits);
         assert_eq!(c.outro_start_ms, Some(540_000));
         assert_eq!(
-            intro_segments(&state, 42, 2, 1).await,
+            intro_segments(&state, show_42(2, 1)).await,
             EpisodeSegmentsResponse::default()
         );
         assert_eq!(manifest_hits.load(Ordering::Relaxed), 1);
@@ -2557,7 +2594,7 @@ mod tests {
         drop(state);
         server.abort();
         let restarted = test_brain(dir.path(), &origin).await;
-        let offline = intro_segments(&restarted, 42, 1, 1).await;
+        let offline = intro_segments(&restarted, show_42(1, 1)).await;
         assert_eq!(offline, a);
         assert_eq!(manifest_hits.load(Ordering::Relaxed), 2);
         assert_eq!(snapshot_hits.load(Ordering::Relaxed), 1);
@@ -2646,7 +2683,7 @@ mod tests {
             Err(SyncError::Transient)
         );
         assert_eq!(manifest_hits.load(Ordering::Relaxed), 1);
-        let ep1 = intro_segments(&state, 42, 1, 1).await;
+        let ep1 = intro_segments(&state, show_42(1, 1)).await;
         assert_eq!(ep1.segments.len(), 2);
         assert_eq!(ep1.segments[1].end_ms, 58_000);
         // Backoff prevents hammering manifest on immediate lookup.
@@ -2659,7 +2696,7 @@ mod tests {
             Err(SyncError::InvalidData)
         );
         assert_eq!(
-            intro_segments(&state, 42, 1, 1).await.segments[1].end_ms,
+            intro_segments(&state, show_42(1, 1)).await.segments[1].end_ms,
             58_000
         );
 
@@ -2670,7 +2707,7 @@ mod tests {
             Err(SyncError::InvalidData)
         );
         assert_eq!(
-            intro_segments(&state, 42, 1, 1).await.segments[1].end_ms,
+            intro_segments(&state, show_42(1, 1)).await.segments[1].end_ms,
             58_000
         );
 
@@ -2685,7 +2722,7 @@ mod tests {
             assert!(sync.next_retry_at.unwrap() > Instant::now() + Duration::from_secs(90));
         }
         assert_eq!(
-            intro_segments(&state, 42, 1, 1).await.segments[1].end_ms,
+            intro_segments(&state, show_42(1, 1)).await.segments[1].end_ms,
             58_000
         );
 
@@ -2717,7 +2754,7 @@ mod tests {
             state.segments.introdb.sync_now(true).await,
             Ok(SyncOutcome::Updated)
         );
-        let updated = intro_segments(&state, 42, 1, 1).await;
+        let updated = intro_segments(&state, show_42(1, 1)).await;
         assert_eq!(updated.segments.len(), 1);
         assert_eq!(updated.segments[0].start_ms, 1_000);
         assert_eq!(updated.segments[0].end_ms, 9_000);
@@ -2838,7 +2875,7 @@ mod tests {
         .await;
         assert!(state.spawn_introdb_sync().is_none());
         assert_eq!(
-            intro_segments(&state, 42, 1, 1).await,
+            intro_segments(&state, show_42(1, 1)).await,
             EpisodeSegmentsResponse::default()
         );
         let merged = episode_timeline(
@@ -3429,7 +3466,7 @@ mod tests {
             let sync = state.segments.introdb.sync.lock().unwrap();
             assert!(sync.next_retry_at.is_none());
         }
-        let result = intro_segments(&state, 42, 1, 1).await;
+        let result = intro_segments(&state, show_42(1, 1)).await;
         assert_eq!(result.segments.len(), 2);
         server.abort();
     }

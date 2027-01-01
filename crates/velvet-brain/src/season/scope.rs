@@ -82,22 +82,19 @@ impl Target {
                 return None;
             }
             target.work = Some(work_id);
-            let aliases = state.db.scrape_aliases_for_work(work_id).await.ok()??;
-            let mut tmdb = None;
-            for alias in aliases.iter().filter(|a| {
-                a.namespace == "tmdb" && a.entity_kind == "tv" && a.state == AliasState::Confirmed
-            }) {
-                let show = alias.external_id.parse::<u64>().ok()?;
-                if show == 0 || tmdb.replace(show).is_some_and(|other| other != show) {
-                    return None;
-                }
-                if let Some(span) = alias.span {
-                    target.spans.push(span);
-                }
-            }
-            if request.ids.tmdb.is_some() && request.ids.tmdb != tmdb {
-                return None;
-            }
+            // Fails closed on a work with too many aliases to read.
+            state.db.scrape_aliases_for_work(work_id).await.ok()??;
+            // A part can be in several shows. Plan with the one playback
+            // scrapes, or the one the request names.
+            let links = crate::anime_crosswalk::tmdb_links_for_work(state, work_id).await;
+            let link = match request.ids.tmdb {
+                Some(asked) => Some(links.into_iter().find(|link| link.tmdb == asked)?),
+                None => links.into_iter().next(),
+            };
+            let tmdb = link.as_ref().map(|link| link.tmdb);
+            target
+                .spans
+                .extend(link.into_iter().flat_map(|link| link.spans).flatten());
             target.show = tmdb;
             if let Some(show) = tmdb {
                 let links = state

@@ -555,6 +555,55 @@ async fn a_finished_split_cour_uses_the_index_even_when_show_numbers_overlap_its
     }
 }
 
+/// TMDb has two seasons of three, the files one of five and one of one. TMDb's
+/// S02E01 is the file S01E04, never the file S02E01.
+#[tokio::test]
+async fn renumbered_files_are_planned_as_the_episodes_they_are() {
+    let (_dir, b) = brain().await;
+    b.plugins.set_builtin_scrapers(false);
+    let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+    cour.episode_count = Some(6);
+    cour.status = Some(WorkStatus::Finished);
+    let work = b.db.create_work(&cour).await.unwrap();
+    for (season, unit) in [(1, 1), (2, 4)] {
+        let mut link = EntityAlias::new("tmdb", "tv", "4321", work);
+        link.span = Some(AliasSpan {
+            season: Some(season),
+            ep_start: Some(1),
+            ep_end: Some(3),
+            work_ep_start: Some(unit),
+        });
+        b.db.upsert_alias(&link).await.unwrap();
+    }
+    b.db.kv_set(
+        "tmdb:tv:4321",
+        r#"{"seasons":[{"season_number":1,"episode_count":3},{"season_number":2,"episode_count":3}]}"#,
+    )
+    .await
+    .unwrap();
+    let mut files: Vec<_> = (1..=6).map(disk).collect();
+    files[5].file.rel_path = "Private/Story.S02E01.mkv".into();
+    (files[5].units[0].season, files[5].units[0].episode) = (2, 1);
+    publish(&b, &files).await;
+    let mut req = request(1);
+    req.media_id = format!("work:{work}");
+    req.kind = MediaKind::Anime;
+    for unit in 1..=6u16 {
+        req.episode = Some(unit);
+        req.unit = Some(unit.into());
+        let obs = observe_local(&b, &req, &[unit], Mode::Copy).await.unwrap();
+        assert_eq!(obs.file_count(), 1, "{unit}");
+        let file = &files[usize::from(unit) - 1].file;
+        assert_eq!(obs.files[0].hint.hash, file.uid, "{unit}");
+        let playback = b.local_candidates(&req).await.unwrap();
+        assert_eq!(playback.len(), 1, "{unit}");
+        assert_eq!(
+            playback[0].filename.as_deref(),
+            Some(crate::local::filename(file))
+        );
+    }
+}
+
 #[tokio::test]
 async fn incomplete_and_contradictory_indexes_do_not_skip_the_requested_episode() {
     let (_dir, b) = brain().await;

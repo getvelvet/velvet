@@ -5,6 +5,7 @@ mod addon_source;
 pub mod anime;
 mod anime_crosswalk;
 mod anime_enrich;
+mod anime_numbering;
 pub mod cli;
 pub mod config;
 pub mod connections;
@@ -4202,17 +4203,17 @@ impl BrainState {
         let native_unit = if is_native_work { scrape_episode } else { None };
         let mut crosswalked = false;
         if native_special && scrape_enabled {
-            // S00 is already show-relative. A cour's AniList unit, IMDb id
-            // or crosswalk span would query the main run instead.
+            // S00 is show-relative. A cour's AniList unit, IMDb id or crosswalk
+            // span would query the main run instead. The unit says which show,
+            // and only the part that lists a special has it, as with files.
             scrape_ids = Default::default();
             if let Some(wid) = anime.work_id
-                && let Some((tmdb, _)) = anime_crosswalk::tmdb_link_for_work(self, wid).await
+                && let Some(unit) = scrape_episode
+                && let Some((tmdb, number)) = self.native_special(wid, unit).await
             {
                 scrape_ids.tmdb = Some(tmdb);
-                scrape_ids.imdb = self
-                    .imdb_and_tmdb_for_media(&format!("anime:{tmdb}"))
-                    .await
-                    .0;
+                scrape_ids.imdb = self.show_imdb_id(tmdb).await;
+                scrape_episode = Some(number);
             }
             anime = Default::default();
         } else if is_native_work
@@ -5332,19 +5333,10 @@ impl BrainState {
         unit: Option<u16>,
     ) -> Option<CrosswalkCoords> {
         let unit = u32::from(unit.filter(|&u| u > 0)?);
-        let (tmdb_id, spans) = anime_crosswalk::tmdb_spans_for_work(self, work_id?).await?;
-        let (season, episode) = anime_crosswalk::unit_tmdb_coords_any(&spans, unit)?;
+        let links = anime_crosswalk::tmdb_links_for_work(self, work_id?).await;
+        let (tmdb_id, season, episode) = anime_crosswalk::unit_in_links(&links, unit)?;
         let episode = u16::try_from(episode).ok()?;
-        // The TMDb show's own catalog row (`anime:<tmdb>`), never the native one.
-        let show_id = format!("anime:{tmdb_id}");
-        let mut imdb_id = self.imdb_and_tmdb_for_media(&show_id).await.0;
-        if imdb_id.is_none() && self.has_secret("tmdb") {
-            imdb_id = self
-                .hydrate_media_item_ids_first(&show_id, MediaKind::Anime, Some(tmdb_id))
-                .await
-                .and_then(|item| item.ids.imdb)
-                .filter(|i| !i.trim().is_empty());
-        }
+        let imdb_id = self.show_imdb_id(tmdb_id).await;
         let mapped =
             episode_map::resolve_episode(self, imdb_id.as_deref(), Some(tmdb_id), season, episode)
                 .await;
@@ -5355,6 +5347,40 @@ impl BrainState {
             episode: mapped.episode,
             remapped_from: mapped.remapped.then_some((season, episode)),
         })
+    }
+
+    /// The IMDb id of a TMDb show's own catalog row (`anime:<tmdb>`), never the
+    /// native one.
+    async fn show_imdb_id(self: &Arc<Self>, tmdb: u64) -> Option<String> {
+        let show = format!("anime:{tmdb}");
+        let known = self.imdb_and_tmdb_for_media(&show).await.0;
+        if known.is_some() || !self.has_secret("tmdb") {
+            return known;
+        }
+        self.hydrate_media_item_ids_first(&show, MediaKind::Anime, Some(tmdb))
+            .await
+            .and_then(|item| item.ids.imdb)
+            .filter(|i| !i.trim().is_empty())
+    }
+
+    /// The TMDb show and its Season 0 number of a special this work lists.
+    async fn native_special(&self, work_id: i64, unit: u16) -> Option<(u64, u16)> {
+        let work = self.db.get_work(work_id).await.ok()??;
+        let ask = anime_numbering::WorkNumbering::load(self, &work)
+            .await
+            .ok()?
+            .special_ask(u32::from(unit))?;
+        Some((u64::try_from(ask.tmdb?).ok()?, ask.episode))
+    }
+
+    /// The `SxxEyy` a torrent has a native special under.
+    pub(crate) async fn native_special_coords(
+        &self,
+        media_id: &str,
+        unit: u16,
+    ) -> Option<(u16, u16)> {
+        let work = self.resolve_native_work_id(media_id).await?;
+        Some((0, self.native_special(work, unit).await?.1))
     }
 
     /// The linked show's `(primary, tmdb_span_fallback)` coordinates for a
@@ -6488,7 +6514,10 @@ fn is_native_special(request: &StreamResolveRequest) -> bool {
 fn wanted_episodes(request: &StreamResolveRequest, scraped: Option<(u16, u16)>) -> Vec<(u16, u16)> {
     let requested = request.season.zip(request.episode);
     if is_native_special(request) {
-        return requested.into_iter().collect();
+        // The unit can count the specials of several shows. What was scraped
+        // is the show's own number.
+        let special = scraped.filter(|&(season, _)| season == 0);
+        return special.or(requested).into_iter().collect();
     }
     requested.into_iter().chain(scraped).collect()
 }
@@ -8641,7 +8670,7 @@ mod tests {
 
     #[test]
     fn native_special_wanted_episodes_exclude_regular_cour_coordinates() {
-        let request = serde_json::from_value(serde_json::json!({
+        let request: StreamResolveRequest = serde_json::from_value(serde_json::json!({
             "media_id":"work:42","kind":"anime","title":"Bebop","ids":{},
             "season":0,"episode":1,"unit":1
         }))
@@ -8649,6 +8678,13 @@ mod tests {
         for coords in [(0, 1), (1, 1), (1, 13)] {
             assert_eq!(wanted_episodes(&request, Some(coords)), [(0, 1)]);
         }
+        // The first special of a work's second show.
+        let request = StreamResolveRequest {
+            episode: Some(10_001),
+            unit: Some(10_001),
+            ..request
+        };
+        assert_eq!(wanted_episodes(&request, Some((0, 1))), [(0, 1)]);
     }
 
     #[test]

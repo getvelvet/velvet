@@ -94,7 +94,7 @@ impl Library {
 
     /// Add a streaming source. With only a library, episodes nobody owns are
     /// left out of every list.
-    fn stream(brain: &BrainState) {
+    pub(super) fn stream(brain: &BrainState) {
         brain
             .update_secret_slot("realdebrid", Some("fixture".into()), false)
             .unwrap();
@@ -103,7 +103,7 @@ impl Library {
 
     /// A Brain on the same database, configured with these libraries. It has
     /// not scanned anything yet.
-    async fn restart(
+    pub(super) async fn restart(
         &self,
         libraries: Vec<LocalLibraryConfig>,
         tmdb: Option<&str>,
@@ -1818,9 +1818,12 @@ async fn later_cour_uses_mapped_nfo_numbers_and_does_not_repeat_unplaced_extras(
     let opening = crate::anime::work_units_with_specials(&brain, first, 1, 100, true)
         .await
         .unwrap();
-    assert_eq!(opening.total, 14);
+    assert_eq!(opening.total, 15);
     assert_eq!(opening.units[12].title, "Unplaced");
     assert_eq!(opening.units[13].title, "Unhosted");
+    // A bare number can't be placed in a show with several parts. It is listed
+    // once, as what it is.
+    assert_eq!(opening.units[14].title, "E15 \u{b7} Not a TMDb coordinate");
     let file = file_at(&brain, "Story/Story - 14.mp4").await;
     let units = brain.db.local_units(&file.file_id).await.unwrap();
     assert!(units[0].from_nfo);

@@ -913,6 +913,9 @@ never cards of their own, and not in Continue Watching or history. An extra has 
 when this viewer may not use its library. One whose title is gone or can't be told is not listed and can't be played.
 The field is absent when there are none. Extras of a Jellyfin or Plex title are not listed.
 
+Shows and anime works carry `owned` and `ended`, decided as on series and work detail. `owned` counts only
+libraries this viewer may use. `ended` is absent when nothing says so.
+
 - **Auth:** Household.
 - **Returns:** `200` `MediaDetailResponse`: the `MediaItem` itself with `extras` added. Title; `204` speculative request declined (`X-Velvet-Prefetch: 1` only).
 
@@ -1138,7 +1141,7 @@ this reply only. Body limit 256 KiB.
 ### `GET /api/v1/works/by-media/{media_id}`
 
 **Work detail and franchise order by media ID.** Accepts [speculative requests](#speculative-requests).
-Supports the same `owned_only` and `inline_specials` options as work detail by work ID.
+Supports the same `owned_only`, `inline_specials` and `split_specials` options as work detail by work ID.
 
 - **Auth:** Household.
 - **Returns:** `200` `WorkDetailResponse`. Work detail; `204` speculative request declined
@@ -1148,7 +1151,8 @@ Supports the same `owned_only` and `inline_specials` options as work detail by w
   {
     work_id: number, item: MediaItem, anilist_id?: number, mal_id?: number, audio_mode: string,
     pinned_group?: string, pinned_hash?: string, spine: FranchiseSpineEntry[], active_work_id: number,
-    units: WorkUnitItem[], total_units: number, next_up?: WorkNextUp, extras?: ExtraItem[]
+    units: WorkUnitItem[], total_units: number, specials_count: number, next_up?: WorkNextUp,
+    extras?: ExtraItem[]
   }
   ```
 
@@ -1171,6 +1175,36 @@ Their `unit_kind` is `special` and their `unit` is the original special number. 
 the Brain shows them even when the option is off. The full catalog adds only extras that an
 `.nfo` file describes or places.
 
+A work can be linked to several TMDb shows, each with its own `S00E01`. The first show's specials keep their
+numbers. Those of the second count from 10001 and those of the third from 20001, up to the sixth, so show
+`unit % 10000` and send `unit` as it is. Shows count in the order they were first linked, and keep their place when
+another link comes or goes: a work whose first show is no longer linked can have specials from 10001 only. A special
+is listed by one part of the franchise, and only that work resolves and plays it. Streams are looked up under the
+show's own ids and number (`S00E01` for 10001).
+
+Clients with a place of their own for specials add `split_specials=1` (or `true`). `units` and `total_units`
+then hold the regular episodes and, with `inline_specials=1`, only the specials an `.nfo` file places between
+them, as on series detail. `specials_count` is the number of owned Season 0 episodes in the whole franchise,
+placed ones included, whatever the options. List them with
+`GET /api/v1/works/{work_id}/units?scope=specials`. Without `split_specials` nothing changes: every special
+stays in the one list.
+
+Every owned episode is listed. When a library or media server divides a show into other seasons than TMDb
+(Sonarr and most servers follow TVDB), its files are matched by their place in the whole run, but only if both
+numberings are known to line up. A file that can't be matched comes after the last episode of the show's first
+part, and resolves and plays like any other unit. Its `title` starts with its own number, such as `S02E05`. Its
+`unit` is never one of the work's own episodes, or another file's:
+
+- Season times 1000 plus episode, so `S02E05` is 2005, as long as nothing else can have that number.
+- 60000 plus the number, up to 61999, for a file named just `15`. An `S01E15` next to it is still 1015.
+- Otherwise a number from 62000 to 65535. That happens from episode 1000 and season 60 on, for files of the work's
+  second TMDb show, and for seasons whose thousand the work's own episodes reach (`S01E01` of a work with 1100
+  episodes). In a work with more than one TMDb show it happens from season 10 on: 10000 to 59999 are only ever
+  specials there.
+
+Don't compute a file's season or episode from `unit`. What was watched under such a number never counts toward
+`watched_count` or `in_progress_unit` of the full catalog, not even once the file or its library is gone.
+
 - **Auth:** Household.
 - **Returns:** `200` `WorkDetailResponse`. Work detail; `204` speculative request declined
   (`X-Velvet-Prefetch: 1` only).
@@ -1179,7 +1213,8 @@ the Brain shows them even when the option is off. The full catalog adds only ext
   {
     work_id: number, item: MediaItem, anilist_id?: number, mal_id?: number, audio_mode: string,
     pinned_group?: string, pinned_hash?: string, spine: FranchiseSpineEntry[], active_work_id: number,
-    units: WorkUnitItem[], total_units: number, next_up?: WorkNextUp, extras?: ExtraItem[]
+    units: WorkUnitItem[], total_units: number, specials_count: number, next_up?: WorkNextUp,
+    extras?: ExtraItem[]
   }
   ```
 
@@ -1196,8 +1231,12 @@ the Brain shows them even when the option is off. The full catalog adds only ext
 - **Query:**
   - `owned_only=1` or `owned_only=true` applies the franchise ownership rule above.
   - `inline_specials=1` or `inline_specials=true` includes specials as on work detail.
+  - `split_specials=1` or `split_specials=true` leaves only placed specials in, as on work detail.
+  - `scope=specials`, or `season=0`, lists every owned Season 0 episode of the franchise instead. The list is the
+    same from any of its works, and the options above don't apply. Play a special, and save its progress, as
+    season `0` of the work its own `work_id` names.
   - `from` is the one-based position after filtering and inserting specials. Default `1`.
-    Keep both options unchanged across pages. `total` counts entries in that order.
+    Keep the options unchanged across pages. `total` counts entries in that order.
   - `limit` (number): 1 to 100. Default `24`.
 - **Returns:** `200` `WorkUnitsResponse`.
 
@@ -1206,7 +1245,7 @@ the Brain shows them even when the option is off. The full catalog adds only ext
   ```
 
 - **Errors:**
-  - `400` `work_id` is not positive.
+  - `400` `work_id` is not positive, or `scope` or `season` has another value.
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title.
   - `404` Unknown work.
 

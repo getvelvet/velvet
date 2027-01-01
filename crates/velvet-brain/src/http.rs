@@ -1675,7 +1675,7 @@ async fn checked_work_detail(
     match Box::pin(crate::anime::work_detail_scoped(
         state,
         work_id,
-        query.inline(),
+        query.specials(),
         query.scope(state).await?,
     ))
     .await
@@ -1724,6 +1724,10 @@ struct WorkUnitsQuery {
     series: SeriesQuery,
     from: Option<u32>,
     limit: Option<u32>,
+    /// `specials`, or `season=0` as on series pages: only the Season 0 episodes.
+    #[serde(rename = "scope")]
+    part: Option<String>,
+    season: Option<String>,
 }
 
 async fn work_units(
@@ -1735,17 +1739,26 @@ async fn work_units(
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
     }
     state.check_media(&format!("work:{work_id}")).await?;
-    crate::anime::work_units_scoped(
-        &state,
-        work_id,
-        q.from.unwrap_or(1),
-        q.limit.unwrap_or(24),
-        q.series.inline(),
-        q.series.scope(&state).await?,
-    )
-    .await
-    .map(Json)
-    .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
+    let page = (q.from.unwrap_or(1), q.limit.unwrap_or(24));
+    let only_specials = match (q.part.as_deref(), q.season.as_deref()) {
+        (Some("specials"), None | Some("0")) | (None, Some("0")) => true,
+        (None, None) => false,
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "units are listed whole, or with scope=specials",
+            ));
+        }
+    };
+    let units = if only_specials {
+        crate::anime::work_specials(&state, work_id, page).await
+    } else {
+        let scope = q.series.scope(&state).await?;
+        crate::anime::work_units_scoped(&state, work_id, page, q.series.specials(), scope).await
+    };
+    units
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
 }
 
 async fn work_unit_timeline_get(
@@ -1902,7 +1915,13 @@ fn series_error(show: &crate::series::ShowId, err: anyhow::Error) -> ApiError {
 #[derive(Default, serde::Deserialize)]
 struct SeriesQuery {
     inline_specials: Option<String>,
+    /// Works only. Series have a season for specials already.
+    split_specials: Option<String>,
     owned_only: Option<String>,
+}
+
+fn is_on(flag: Option<&str>) -> bool {
+    matches!(flag, Some("1" | "true"))
 }
 
 impl SeriesQuery {
@@ -1911,12 +1930,19 @@ impl SeriesQuery {
         Ok(crate::library::EpisodeScope::for_viewer(
             state,
             &profile,
-            matches!(self.owned_only.as_deref(), Some("1" | "true")),
+            is_on(self.owned_only.as_deref()),
         ))
     }
 
     fn inline(&self) -> bool {
-        matches!(self.inline_specials.as_deref(), Some("1" | "true"))
+        is_on(self.inline_specials.as_deref())
+    }
+
+    fn specials(&self) -> crate::anime::SpecialsView {
+        crate::anime::SpecialsView {
+            inline: self.inline(),
+            split: is_on(self.split_specials.as_deref()),
+        }
     }
 }
 
@@ -2426,9 +2452,41 @@ async fn media_detail(
         .overlay_local_nfo_for_viewer(std::slice::from_mut(&mut item))
         .await;
     state.db.stamp_saved_item(&mut item);
+    stamp_ownership(&state, &mut item).await;
     crate::connections::attach_known_connections(&state, &mut item).await;
     let extras = crate::library::title_extras(&state, &item, None).await;
     Ok(Json(velvet_proto::MediaDetailResponse { item, extras }).into_response())
+}
+
+/// `owned` and `ended` for a show, as `/series/{id}` and `/works/{id}` have
+/// them. Clients hide Release Radar on a finished show the viewer owns.
+async fn stamp_ownership(state: &Arc<BrainState>, item: &mut MediaItem) {
+    let native = match crate::parse_anilist_id(&item.id) {
+        Some(anilist) => state
+            .db
+            .resolve_work_id("anilist", "anime", &anilist.to_string(), None)
+            .await
+            .ok()
+            .flatten(),
+        None => crate::parse_work_id(&item.id),
+    };
+    let found = if let Some(work) = native {
+        crate::anime::work_ownership(state, work).await
+    } else if let Some(("series" | "anime" | "tv", raw)) = item.id.split_once(':')
+        && let Some(asked) = crate::series::ShowId::parse(raw)
+    {
+        let show = asked.resolved(state).await;
+        crate::series::show_ownership(state, &asked, &show).await
+    } else {
+        return;
+    };
+    match found {
+        Ok((owned, ended)) => {
+            item.owned = Some(owned);
+            item.ended = ended;
+        }
+        Err(error) => tracing::debug!(id = %item.id, %error, "ownership unavailable"),
+    }
 }
 
 fn check_episode_unit(episode: Option<u16>, unit: Option<u32>) -> Result<(), ApiError> {
@@ -4409,10 +4467,14 @@ async fn resolve_heuristic(
     // cour 2 E2 = S01E30 in a S01E01..S01E38 pack) or the cour's own (a SeaDex
     // or Nyaa find). The resolve recorded which; try that first, then the other.
     let native_plan: Vec<FileCoords> = match (request.media, req_episode) {
-        // A special already uses the show's coordinates. Neither a recorded
+        // A special is numbered as its own show does. Neither a recorded
         // regular unit nor the cour-local S01 fallback can identify it.
-        (Some(_), Some(unit)) if is_native_media && request.season == Some(0) => {
-            vec![(Some(0), Some(unit))]
+        (Some(media_id), Some(unit)) if is_native_media && request.season == Some(0) => {
+            let (season, number) = state
+                .native_special_coords(media_id, unit)
+                .await
+                .unwrap_or((0, unit));
+            vec![(Some(season), Some(number))]
         }
         (Some(media_id), Some(unit)) if is_native_media => {
             let local = (Some(1u16), Some(unit));

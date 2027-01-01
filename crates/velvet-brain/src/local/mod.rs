@@ -1706,6 +1706,8 @@ fn scope_covered_by(wanted: &ScanScope, existing: &ScanScope) -> bool {
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod anime_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod nfo_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;

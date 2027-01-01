@@ -4536,15 +4536,17 @@
     return [...seasons.filter((s) => s.season > 0), ...seasons.filter((s) => s.season === 0)];
   }
 
-  /** Velvet's unified AniList franchise seasons (the spine) as pills. */
+  /** Velvet's unified AniList franchise seasons (the spine) as pills, specials last. */
   function seasonPillsFromWork(res) {
-    return (Array.isArray(res?.spine) ? res.spine : [])
+    const parts = (Array.isArray(res?.spine) ? res.spine : [])
       .filter((entry) => positiveInt(entry?.work_id))
       .map((entry, index) => ({
         key: `w${entry.work_id}`,
         workId: entry.work_id,
         mediaId: cleanString(entry.media_id) || `work:${entry.work_id}`,
         kind: entry.entity_kind === "movie" ? "movie" : "anime",
+        // An AniList special is a part of its own, not a show's Season 0.
+        standalone: entry.entity_kind === "special",
         label: cleanString(entry.label) || cleanString(entry.title) || `Part ${index + 1}`,
         // A spine film is its own title: prints must never borrow the parent's.
         title: cleanString(entry.title) || cleanString(entry.label) || null,
@@ -4552,6 +4554,10 @@
         units: Number.isInteger(entry.episode_count) ? entry.episode_count : null,
         optional: entry.is_optional === true,
       }));
+    const root = positiveInt(res?.work_id);
+    return root && positiveInt(res?.specials_count)
+      ? [...parts, { key: "specials", specials: true, season: 0, label: "Specials", kind: "anime", listedBy: root }]
+      : parts;
   }
 
   function episodeFromSeries(ep, mediaId) {
@@ -4582,13 +4588,26 @@
       : { mediaId: part.mediaId, season: 1, episode: unit, kind: "anime", workId: part.workId, unit };
   }
 
+  /** `SP01`. A part's second show numbers its specials from 10001, its third from 20001. */
+  const specialTag = (unit) => `SP${String(unit % 10000).padStart(2, "0")}`;
+
+  /** A Season 0 episode belongs to the part its `work_id` names, whichever list it is in. */
+  function specialTarget(unit, part) {
+    const workId = positiveInt(unit.work_id) || part.workId;
+    const host = detail.seasons.find((s) => s.workId === workId);
+    return { mediaId: host?.mediaId || `work:${workId}`, season: 0, episode: unit.unit, kind: "anime", workId, unit: unit.unit };
+  }
+
   function episodeFromUnit(unit, part) {
     if (!positiveInt(unit?.unit)) return null;
     const movie = part.kind === "movie";
+    const special = !movie && (part.specials || (unit.unit_kind === "special" && !part.standalone));
+    const target = special ? specialTarget(unit, part) : workTarget(part, unit.unit);
+    const number = special ? specialTag(unit.unit) : `E${String(unit.unit).padStart(2, "0")}`;
     return {
-      key: `w${part.workId}u${unit.unit}`,
-      tag: movie ? "Film" : `E${String(unit.unit).padStart(2, "0")}`,
-      label: movie ? part.label : `${part.label} · E${String(unit.unit).padStart(2, "0")}`,
+      key: `w${target.workId}${special ? "s" : "u"}${unit.unit}`,
+      tag: movie ? "Film" : number,
+      label: movie ? part.label : `${part.label} · ${number}`,
       title: cleanString(unit.title) || (movie ? part.label : `Episode ${unit.unit}`),
       overview: cleanString(unit.overview) || "",
       still: cleanString(unit.still_path),
@@ -4598,7 +4617,7 @@
       rating: episodeRating(unit.rating),
       hasProgress: Boolean(unit.progress && typeof unit.progress === "object"),
       ...progressFrom(unit.progress, unit.runtime_mins),
-      target: workTarget(part, unit.unit),
+      target,
     };
   }
 
@@ -5558,11 +5577,15 @@
     return chip;
   }
 
+  /** Specials an `.nfo` places stay between the episodes. All of them have a pill of their own. */
+  const WORK_SPECIALS = "inline_specials=1&split_specials=1";
+
   function workDetailPath() {
     // A shared alias can resolve to the last cour watched. A Radar arrival
     // already names the work whose heading, Saved state and Up Next we need.
-    return detail.hint.workId ? `/api/v1/works/${detail.hint.workId}`
+    const path = detail.hint.workId ? `/api/v1/works/${detail.hint.workId}`
       : `/api/v1/works/by-media/${encodeURIComponent(detail.title.mediaId)}`;
+    return `${path}?${WORK_SPECIALS}`;
   }
 
   async function loadTitleDetail(gen, signal) {
@@ -5693,19 +5716,31 @@
     selectSeason(active.key, { preloaded });
   }
 
+  /** A part, or an episode's target, of the work a link names. The Specials pill is no part. */
   function matchesHintedWork(part) {
+    if (!part.workId) return false;
     return detail.hint.workId ? part.workId === detail.hint.workId : part.mediaId === detail.hint.mediaId;
   }
 
   function showWorkNextUp(next) {
-    const { workId, mediaId, episode } = detail.hint;
+    const { workId, mediaId, season, episode } = detail.hint;
     const pinned = workId || mediaId;
-    const part = pinned ? detail.seasons.find(matchesHintedWork) : detail.seasons.find((s) => s.workId === next?.work_id);
+    if (!pinned && !positiveInt(next?.work_id)) return;
+    const part = detail.seasons.find((s) => (pinned ? matchesHintedWork(s) : s.workId === next.work_id));
     if (!part) return;
-    const samePart = part.workId === next?.work_id;
-    const unit = episode || (samePart && positiveInt(next.unit)) || (pinned ? 1 : null);
+    const upNext = part.workId === next?.work_id ? next : null;
+    const unit = episode || positiveInt(upNext?.unit) || (pinned ? 1 : null);
     if (!unit) return;
-    const bookmark = samePart && next.unit === unit ? next : null;
+    // S00E01 and S01E01 are two episodes of one part with the same number.
+    const special = !part.standalone && (episode ? season : upNext?.season) === 0;
+    const bookmark = upNext?.unit === unit && (upNext.season === 0) === special ? upNext : null;
+    if (special) {
+      setPlayCta(
+        { ...specialTarget({ unit }, part), progress: nextUpProgress(bookmark) },
+        { prefix: bookmark?.is_resume ? "Resume" : "Play", suffix: ` · ${specialTag(unit)}` },
+      );
+      return;
+    }
     setPlayCta(
       { ...workTarget(part, unit), progress: nextUpProgress(bookmark) },
       { prefix: bookmark?.is_resume ? "Resume" : "Play", suffix: part.kind === "movie" ? "" : ` · ${partEpisodeTag(part, unit)}` },
@@ -5720,9 +5755,15 @@
     detail.title.workId ||= positiveInt(work?.work_id);
     renderTitleHeader(detail.title);
     detail.seasons = seasonPillsFromWork(work);
-    const active = detail.hint.workId || detail.hint.mediaId
+    const { season, episode } = detail.hint;
+    const part = detail.hint.workId || detail.hint.mediaId
       ? detail.seasons.find(matchesHintedWork)
       : detail.seasons.find((s) => s.workId === work?.active_work_id) || detail.seasons[0];
+    // A special no `.nfo` places between the episodes is in the Specials list only.
+    const specials = season === 0 && episode && !part?.standalone && detail.seasons.find((s) => s.specials);
+    const placed = part?.workId === work?.active_work_id && Array.isArray(work?.units)
+      && work.units.some((unit) => unit?.unit_kind === "special" && unit.unit === episode);
+    const active = specials && !placed ? specials : part;
     showWorkNextUp(work?.next_up);
     renderSeasonPills();
     const workId = detail.hint.workId || work?.work_id;
@@ -5731,7 +5772,7 @@
       setText($("episodes-status"), "No episodes yet.");
       return;
     }
-    const preloaded = active.workId === work?.active_work_id && Array.isArray(work?.units)
+    const preloaded = active.workId && active.workId === work?.active_work_id && Array.isArray(work?.units)
       ? { units: work.units, total: Number.isInteger(work.total_units) ? work.total_units : work.units.length }
       : null;
     selectSeason(active.key, { preloadedUnits: preloaded });
@@ -5843,11 +5884,13 @@
   const UNITS_PAGE = 50;
 
   async function loadUnits(part, from, preloaded, stillCurrent, signal) {
-    const res = preloaded || await getJson(`/api/v1/works/${part.workId}/units?from=${from}&limit=${UNITS_PAGE}`, signal);
+    const list = part.specials ? `${part.listedBy}/units?scope=specials` : `${part.workId}/units?${WORK_SPECIALS}`;
+    const res = preloaded || await getJson(`/api/v1/works/${list}&from=${from}&limit=${UNITS_PAGE}`, signal);
     if (!stillCurrent()) return;
     const units = Array.isArray(res?.units) ? res.units : [];
     appendEpisodes(units.map((unit) => episodeFromUnit(unit, part)).filter(Boolean));
-    const last = units.reduce((max, unit) => Math.max(max, positiveInt(unit?.unit) || 0), from - 1);
+    // Positions, not unit numbers: an owned list has gaps, and specials in between.
+    const last = from - 1 + units.length;
     const total = Number.isInteger(res?.total) ? res.total : null;
     detail.unitsNext = total !== null && last < total && units.length > 0 ? last + 1 : null;
     const more = $("episodes-more");
@@ -5880,7 +5923,8 @@
     const hinted = detail.hint.episode !== null && detail.episodes.find((ep) =>
       ep.target.episode === detail.hint.episode && (detail.mode === "series"
         ? ep.target.season === detail.hint.season
-        : !(detail.hint.workId || detail.hint.mediaId) || matchesHintedWork(ep.target)));
+        : (ep.target.season === 0) === (detail.hint.season === 0)
+          && (!(detail.hint.workId || detail.hint.mediaId) || matchesHintedWork(ep.target))));
     if (hinted && !detail.selectedKey) {
       selectEpisode(hinted);
       const row = [...list.children].find((node) => node.dataset.key === hinted.key);
@@ -6884,14 +6928,15 @@
   function markableSeason() {
     if (detail.mode === "movie") return null;
     const season = detail.seasons.find((s) => s.key === detail.seasonKey);
-    if (!season || season.kind === "movie") return null;
+    // Specials of a franchise can belong to several parts, so they are marked one by one.
+    if (!season || season.kind === "movie" || season.specials) return null;
     return season;
   }
 
   const airedEpisodes = () => {
     const season = markableSeason();
     return detail.episodes.filter((ep) => ep.aired && Number.isInteger(ep.target?.episode)
-      && (detail.mode !== "series" || ep.target.season === season?.season));
+      && ep.target.season === (detail.mode === "series" ? season?.season : 1));
   };
 
   function markSeasonPillWatched(pill, season) {
@@ -7085,6 +7130,8 @@
    * cascade in flight. Anything the rows disagree with reloads from the brain, as before.
    */
   function seasonEventDiverges(event, season) {
+    // The Specials list has no regular episodes.
+    if (detail.mode === "work" && detail.seasonKey === "specials" && event.season !== 0) return false;
     if (!season) return true;
     const workId = positiveInt(event.work_id);
     if (detail.mode === "work" && workId && season.workId && workId !== season.workId) return false;
@@ -7236,7 +7283,7 @@
       kind,
       title: nativeFilm ? cleanString(target.title) || title.title : title.title,
       year: nativeFilm ? positiveInt(target.year) : title.year,
-      season: native ? (kind === "movie" ? null : 1) : fields.season,
+      season: native ? (kind === "movie" ? null : target.season === 0 ? 0 : 1) : fields.season,
       episode: native ? (kind === "movie" ? null : positiveInt(target.unit)) : fields.episode,
       device_id: deviceId || null,
       ...(native ? { work_id: target.workId } : {}),
