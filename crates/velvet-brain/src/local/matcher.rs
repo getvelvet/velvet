@@ -564,6 +564,12 @@ pub(crate) fn apply_metadata(
         let Some(block) = block else {
             continue;
         };
+        // An explicit sidecar coordinate confirms even an absolute
+        // filename's inferred S01 number. A title alone cannot do that.
+        if block.coordinates() == Some((unit.season, unit.episode)) {
+            unit.abs_episode = None;
+            unit.from_nfo = true;
+        }
         unit.title.clone_from(&block.title);
         unit.overview.clone_from(&block.overview);
         unit.aired.clone_from(&block.aired);

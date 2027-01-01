@@ -9,6 +9,7 @@
 //!   series issue one query per show, not one per file.
 //! - High-precision uniqueness rule: requires an exact normalized title match
 //!   against `title`/`original_title` (movie) or `name`/`original_name` (tv).
+//!   A lone candidate can also be confirmed by an exact alternative title or translation.
 //!   Ambiguous results (2+ distinct TMDb IDs matching) stay unmatched.
 //! - Bounded concurrency (`LOOKUP_CONCURRENCY`), per-scan cap
 //!   (`MAX_LOOKUPS_PER_SCAN`), immediate circuit-breaker on HTTP 429/401/403,
@@ -53,14 +54,20 @@ impl TmdbLookupKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct Suggestion {
+    tmdb_id: i64,
+    title: String,
+    year: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CacheOutcome {
     Found(i64),
-    NotFound,
+    NotFound(Vec<Suggestion>),
     Retryable,
 }
 
-#[derive(Debug, Clone, Copy)]
 struct CacheEntry {
     outcome: CacheOutcome,
     expires_at: Instant,
@@ -80,7 +87,7 @@ impl TmdbLookupCache {
         now: Instant,
         retry_transient: bool,
     ) -> Option<CacheOutcome> {
-        let entry = *self.entries.get(key)?;
+        let entry = self.entries.get(key)?;
         if entry.expires_at <= now {
             self.entries.remove(key);
             return None;
@@ -89,7 +96,7 @@ impl TmdbLookupCache {
             self.entries.remove(key);
             return None;
         }
-        Some(entry.outcome)
+        Some(entry.outcome.clone())
     }
 
     fn insert(&mut self, key: TmdbLookupKey, outcome: CacheOutcome, now: Instant) {
@@ -101,7 +108,7 @@ impl TmdbLookupCache {
         }
         let ttl = match outcome {
             CacheOutcome::Found(_) => HIT_TTL,
-            CacheOutcome::NotFound => MISS_TTL,
+            CacheOutcome::NotFound(_) => MISS_TTL,
             CacheOutcome::Retryable => RETRY_TTL,
         };
         self.entries.insert(
@@ -120,42 +127,58 @@ impl TmdbLookupCache {
     }
 }
 
+/// Read the scanner's negative cache only. Opening the unmatched list never
+/// starts a search or extends a miss's lifetime.
+pub(super) fn unmatched_guidance(
+    state: &BrainState,
+    file: &velvet_db::local::LocalFile,
+) -> (&'static str, Vec<Suggestion>) {
+    let entity = if file.media_kind == "movie" {
+        "movie"
+    } else {
+        "tv"
+    };
+    let candidates = TmdbLookupKey::new(entity, &file.title, file.year)
+        .and_then(|key| {
+            state
+                .local
+                .tmdb_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key, Instant::now(), false)
+        })
+        .and_then(|outcome| match outcome {
+            CacheOutcome::NotFound(candidates) => Some(candidates),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let hint = if file.year.is_none() && candidates.len() > 1 {
+        "Multiple TMDb matches. Add the release year to the folder name or pick a match."
+    } else if file.year.is_none() {
+        "Add the release year to the folder name or pick a match."
+    } else {
+        "Check the title and release year or pick a match."
+    };
+    (hint, candidates)
+}
+
 #[derive(Deserialize)]
-struct TmdbMovieSearch {
+struct SearchResponse {
     #[serde(default)]
-    results: Vec<TmdbMovieHit>,
+    results: Vec<SearchHit>,
     #[serde(default)]
     total_pages: u32,
 }
 
 #[derive(Deserialize)]
-struct TmdbMovieHit {
+struct SearchHit {
     id: i64,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    original_title: Option<String>,
-    #[serde(default)]
-    release_date: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct TmdbTvSearch {
-    #[serde(default)]
-    results: Vec<TmdbTvHit>,
-    #[serde(default)]
-    total_pages: u32,
-}
-
-#[derive(Deserialize)]
-struct TmdbTvHit {
-    id: i64,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    title: Option<String>,
     original_name: Option<String>,
-    #[serde(default)]
+    original_title: Option<String>,
     first_air_date: Option<String>,
+    release_date: Option<String>,
 }
 
 struct SearchCandidate<'a> {
@@ -236,8 +259,9 @@ fn select_unique_hit<'a>(
 
 enum DecodeSearchResult {
     Matched(i64),
+    CheckTranslation(i64),
     NoExactTitleHits,
-    AmbiguousOrMiss,
+    AmbiguousOrMiss(Vec<Suggestion>),
     Malformed,
 }
 
@@ -247,71 +271,89 @@ fn decode_search_response(
     wanted_year: Option<i64>,
     text: &str,
 ) -> DecodeSearchResult {
-    match entity {
-        "movie" => match serde_json::from_str::<TmdbMovieSearch>(text) {
-            Ok(parsed) => {
-                let any_exact_title = parsed.results.iter().any(|h| {
-                    h.id > 0
-                        && title_matches(
-                            norm_title,
-                            h.title.as_deref(),
-                            h.original_title.as_deref(),
-                        )
-                });
-                if !any_exact_title {
-                    return DecodeSearchResult::NoExactTitleHits;
-                }
-                match select_unique_hit(
-                    norm_title,
-                    wanted_year,
-                    parsed.total_pages,
-                    parsed.results.iter().map(|h| SearchCandidate {
-                        id: h.id,
-                        primary: h.title.as_deref(),
-                        original: h.original_title.as_deref(),
-                        date: h.release_date.as_deref(),
-                    }),
-                ) {
-                    Some(id) => DecodeSearchResult::Matched(id),
-                    None => DecodeSearchResult::AmbiguousOrMiss,
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "failed to decode TMDb movie search response");
-                DecodeSearchResult::Malformed
-            }
-        },
-        "tv" => match serde_json::from_str::<TmdbTvSearch>(text) {
-            Ok(parsed) => {
-                let any_exact_title = parsed.results.iter().any(|h| {
-                    h.id > 0
-                        && title_matches(norm_title, h.name.as_deref(), h.original_name.as_deref())
-                });
-                if !any_exact_title {
-                    return DecodeSearchResult::NoExactTitleHits;
-                }
-                match select_unique_hit(
-                    norm_title,
-                    wanted_year,
-                    parsed.total_pages,
-                    parsed.results.iter().map(|h| SearchCandidate {
-                        id: h.id,
-                        primary: h.name.as_deref(),
-                        original: h.original_name.as_deref(),
-                        date: h.first_air_date.as_deref(),
-                    }),
-                ) {
-                    Some(id) => DecodeSearchResult::Matched(id),
-                    None => DecodeSearchResult::AmbiguousOrMiss,
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "failed to decode TMDb tv search response");
-                DecodeSearchResult::Malformed
-            }
-        },
-        _ => DecodeSearchResult::AmbiguousOrMiss,
+    let Ok(parsed) = serde_json::from_str::<SearchResponse>(text) else {
+        return DecodeSearchResult::Malformed;
+    };
+    let movie = entity == "movie";
+    let hits = parsed
+        .results
+        .iter()
+        .filter(|h| h.id > 0)
+        .map(|h| SearchCandidate {
+            id: h.id,
+            primary: if movie {
+                h.title.as_deref()
+            } else {
+                h.name.as_deref()
+            },
+            original: if movie {
+                h.original_title.as_deref()
+            } else {
+                h.original_name.as_deref()
+            },
+            date: if movie {
+                h.release_date.as_deref()
+            } else {
+                h.first_air_date.as_deref()
+            },
+        });
+    if let Some(id) = select_unique_hit(norm_title, wanted_year, parsed.total_pages, hits.clone()) {
+        return DecodeSearchResult::Matched(id);
     }
+    let mut seen = HashSet::new();
+    let suggestions: Vec<_> = hits
+        .clone()
+        .filter(|h| title_matches(norm_title, h.primary, h.original) && seen.insert(h.id))
+        .take(3)
+        .map(|h| Suggestion {
+            tmdb_id: h.id,
+            title: h
+                .primary
+                .or(h.original)
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect(),
+            year: parse_year(h.date),
+        })
+        .collect();
+    if !suggestions.is_empty() {
+        return DecodeSearchResult::AmbiguousOrMiss(suggestions);
+    }
+    // A fuzzy result alone is never evidence. Verify only one distinct
+    // candidate on a complete page, requiring the requested year exactly.
+    let mut eligible = hits.filter(|h| wanted_year.is_none() || parse_year(h.date) == wanted_year);
+    if parsed.total_pages <= 1
+        && let Some(first) = eligible.next()
+        && eligible.all(|h| h.id == first.id)
+    {
+        return DecodeSearchResult::CheckTranslation(first.id);
+    }
+    DecodeSearchResult::NoExactTitleHits
+}
+
+fn translation_matches(text: &str, id: i64, query: &str) -> Option<bool> {
+    let detail: serde_json::Value = serde_json::from_str(text).ok()?;
+    if detail["id"].as_i64()? != id {
+        return None;
+    }
+    let alt = &detail["alternative_titles"];
+    let titles = [&alt["titles"], &alt["results"]]
+        .into_iter()
+        .filter_map(|v| v.as_array())
+        .flatten()
+        .map(|v| &v["title"]);
+    let translations = detail["translations"]["translations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|v| [&v["data"]["title"], &v["data"]["name"]]);
+    Some(
+        titles
+            .chain(translations)
+            .filter_map(|v| v.as_str())
+            .any(|title| normalize_title(title) == query),
+    )
 }
 
 async fn fetch_search(
@@ -344,11 +386,20 @@ async fn fetch_search(
             }
             ("/search/tv", p)
         }
-        _ => return Err((CacheOutcome::NotFound, false)),
+        _ => return Err((CacheOutcome::NotFound(Vec::new()), false)),
     };
 
+    fetch_checked(state, entity, path, &params).await
+}
+
+async fn fetch_checked(
+    state: &BrainState,
+    entity: &str,
+    path: &str,
+    params: &[(&str, &str)],
+) -> std::result::Result<String, (CacheOutcome, bool)> {
     state
-        .tmdb_get_text_checked(path, &params)
+        .tmdb_get_text_checked(path, params)
         .await
         .map_err(|err| match err {
             TmdbFetchError::RateLimited(_) => {
@@ -380,37 +431,46 @@ async fn query_tmdb_once(
     state: &BrainState,
     key: &TmdbLookupKey,
     raw_title: &str,
+    tripped: &AtomicBool,
 ) -> (CacheOutcome, bool) {
-    let text = match fetch_search(state, key.entity, raw_title, key.year).await {
-        Ok(text) => text,
-        Err(err) => return err,
-    };
-
-    match decode_search_response(key.entity, &key.norm_title, key.year, &text) {
-        DecodeSearchResult::Matched(id) => (CacheOutcome::Found(id), false),
-        DecodeSearchResult::Malformed => (CacheOutcome::Retryable, false),
-        DecodeSearchResult::AmbiguousOrMiss => (CacheOutcome::NotFound, false),
-        DecodeSearchResult::NoExactTitleHits => {
-            // If a year-filtered query found zero exact-title hits (e.g. festival
-            // vs theatrical year off by 1, or TV first_air_date_year strict filter),
-            // retry once without the server-side year filter so `select_unique_hit`'s
-            // ±1 year fallback can resolve it cleanly.
-            if key.year.is_some() {
-                let fallback_text = match fetch_search(state, key.entity, raw_title, None).await {
+    // At most two searches (filtered, then unfiltered for festival
+    // dates), each with at most one distinct alias verification.
+    let mut year_filter = key.year;
+    let mut rejected_alias = None;
+    loop {
+        let text = match fetch_search(state, key.entity, raw_title, year_filter).await {
+            Ok(text) => text,
+            Err(err) => return err,
+        };
+        match decode_search_response(key.entity, &key.norm_title, key.year, &text) {
+            DecodeSearchResult::Matched(id) => return (CacheOutcome::Found(id), false),
+            DecodeSearchResult::Malformed => return (CacheOutcome::Retryable, false),
+            DecodeSearchResult::AmbiguousOrMiss(candidates) => {
+                return (CacheOutcome::NotFound(candidates), false);
+            }
+            DecodeSearchResult::CheckTranslation(id) if rejected_alias != Some(id) => {
+                if tripped.load(Ordering::Acquire) {
+                    return (CacheOutcome::Retryable, false);
+                }
+                let path = format!("/{}/{id}", key.entity);
+                let params = [("append_to_response", "alternative_titles,translations")];
+                let detail = match fetch_checked(state, key.entity, &path, &params).await {
                     Ok(text) => text,
                     Err(err) => return err,
                 };
-                match decode_search_response(key.entity, &key.norm_title, key.year, &fallback_text)
-                {
-                    DecodeSearchResult::Matched(id) => (CacheOutcome::Found(id), false),
-                    DecodeSearchResult::Malformed => (CacheOutcome::Retryable, false),
-                    DecodeSearchResult::NoExactTitleHits | DecodeSearchResult::AmbiguousOrMiss => {
-                        (CacheOutcome::NotFound, false)
-                    }
+                match translation_matches(&detail, id, &key.norm_title) {
+                    Some(true) => return (CacheOutcome::Found(id), false),
+                    Some(false) => rejected_alias = Some(id),
+                    None => return (CacheOutcome::Retryable, false),
                 }
-            } else {
-                (CacheOutcome::NotFound, false)
             }
+            DecodeSearchResult::NoExactTitleHits | DecodeSearchResult::CheckTranslation(_) => {}
+        }
+        if year_filter.take().is_none() {
+            return (CacheOutcome::NotFound(Vec::new()), false);
+        }
+        if tripped.load(Ordering::Acquire) {
+            return (CacheOutcome::Retryable, false);
         }
     }
 }
@@ -452,7 +512,7 @@ pub(crate) async fn resolve_unmatched(
                 Some(CacheOutcome::Found(id)) => {
                     resolved.insert(key.clone(), id);
                 }
-                Some(CacheOutcome::NotFound | CacheOutcome::Retryable) => {}
+                Some(CacheOutcome::NotFound(_) | CacheOutcome::Retryable) => {}
                 None => {
                     if !circuit_open && pending.len() < MAX_LOOKUPS_PER_SCAN {
                         pending.push((key.clone(), raw_title.clone()));
@@ -474,7 +534,8 @@ pub(crate) async fn resolve_unmatched(
                 if tripped.load(Ordering::Acquire) {
                     return (key, None);
                 }
-                let (outcome, should_trip) = query_tmdb_once(state, &key, &raw_title).await;
+                let (outcome, should_trip) =
+                    query_tmdb_once(state, &key, &raw_title, tripped).await;
                 if should_trip {
                     tripped.store(true, Ordering::Release);
                 }
@@ -502,10 +563,10 @@ pub(crate) async fn resolve_unmatched(
         let Some(outcome) = outcome else {
             continue;
         };
-        cache.insert(key.clone(), outcome, finished_at);
         if let CacheOutcome::Found(id) = outcome {
-            resolved.insert(key, id);
+            resolved.insert(key.clone(), id);
         }
+        cache.insert(key, outcome, finished_at);
     }
 
     resolved
@@ -514,6 +575,90 @@ pub(crate) async fn resolve_unmatched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn year_retry_and_translation_checks_can_follow_each_other() {
+        use axum::{Json, Router, extract::Query, routing::get};
+        use serde_json::json;
+        let app = Router::new().route("/search/movie", get(|Query(q): Query<HashMap<String,String>>| async move {
+            let hits = match (q["query"].as_str(), q.contains_key("year")) {
+                ("Festival Example",true) => json!([{"id":1,"title":"Other","release_date":"2024-01-01"}]),
+                ("Festival Example",false) => json!([{"id":2,"title":"Festival Example","release_date":"2023-12-01"}]),
+                ("Seven Sisters",false) => json!([{"id":3,"title":"What Happened to Monday","release_date":"2017-08-18"}]),
+                _ => json!([]),
+            };
+            Json(json!({"results":hits}))
+        })).route("/movie/1",get(|| async { Json(json!({"id":1,"alternative_titles":{"titles":[]}})) }))
+           .route("/movie/3",get(|| async { Json(json!({"id":3,"alternative_titles":{"titles":[{"title":"Seven Sisters"}]}})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let state = BrainState::new(
+            crate::config::BrainConfig {
+                data_dir: root.path().join("data"),
+                plugins_dir: root.path().join("plugins"),
+                tmdb_api_base: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+            velvet_plugins::SecretConfig {
+                tmdb_api_key: Some("fixture".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for (name, year, id) in [("Festival Example", 2024, 2), ("Seven Sisters", 2017, 3)] {
+            let key = TmdbLookupKey::new("movie", name, Some(year)).unwrap();
+            assert_eq!(
+                query_tmdb_once(&state, &key, name, &AtomicBool::new(false)).await,
+                (CacheOutcome::Found(id), false)
+            );
+        }
+        // A concurrent 429 should prevent additional I/O, not invalidate
+        // the complete result of an already in-flight yearless search.
+        let key = TmdbLookupKey::new("movie", "Missing", None).unwrap();
+        assert_eq!(
+            query_tmdb_once(&state, &key, "Missing", &AtomicBool::new(true)).await,
+            (CacheOutcome::NotFound(vec![]), false)
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn localized_tv_titles_require_one_plausible_hit_and_exact_evidence() {
+        let candidate =
+            serde_json::json!({"id":12,"name":"The Returned","first_air_date":"2012-10-01"});
+        for (pages, hits, year, eligible) in [
+            (1, vec![candidate.clone()], None, true),
+            (1, vec![candidate.clone()], Some(2012), true),
+            (2, vec![candidate.clone()], None, false),
+            (1, vec![candidate.clone()], Some(2013), false),
+            (
+                1,
+                vec![candidate, serde_json::json!({"id":13,"name":"Another"})],
+                None,
+                false,
+            ),
+        ] {
+            let body = serde_json::json!({"results":hits,"total_pages":pages}).to_string();
+            assert_eq!(
+                matches!(
+                    decode_search_response("tv", "les revenants", year, &body),
+                    DecodeSearchResult::CheckTranslation(12)
+                ),
+                eligible
+            );
+        }
+        let details =
+            r#"{"id":12,"translations":{"translations":[{"data":{"name":"Les Revenants"}}]}}"#;
+        assert_eq!(
+            translation_matches(details, 12, "les revenants"),
+            Some(true)
+        );
+        assert_eq!(translation_matches(details, 12, "revenants"), Some(false));
+        assert_eq!(translation_matches(details, 13, "les revenants"), None);
+    }
 
     #[test]
     fn movie_and_tv_year_fallback_requires_one_dated_hit() {
@@ -543,7 +688,7 @@ mod tests {
                 let body = serde_json::json!({"results":results}).to_string();
                 let actual = match decode_search_response(entity, "example", Some(2024), &body) {
                     DecodeSearchResult::Matched(id) => Some(id),
-                    DecodeSearchResult::AmbiguousOrMiss => None,
+                    DecodeSearchResult::AmbiguousOrMiss(_) => None,
                     _ => panic!("unexpected response for {body}"),
                 };
                 assert_eq!(actual, expected, "{entity} {years:?}");

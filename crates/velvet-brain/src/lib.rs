@@ -4039,6 +4039,7 @@ impl BrainState {
             (None, None) => DeviceProfile::generic("unknown"),
         };
         let is_native_work = native_work_id.is_some() || native_anilist_id.is_some();
+        let native_special = is_native_special(&request);
         let (mut scrape_season, mut scrape_episode, mut remapped_from) = if is_native_work {
             if request.kind == MediaKind::Movie {
                 (None, None, None)
@@ -4049,7 +4050,7 @@ impl BrainState {
                         .filter(|&u| u > 0)
                         .and_then(|u| u16::try_from(u).ok())
                 });
-                (ep.map(|_| 1), ep, None)
+                (ep.map(|_| if native_special { 0 } else { 1 }), ep, None)
             }
         } else {
             match (request.season, request.episode) {
@@ -4180,7 +4181,21 @@ impl BrainState {
         // the cour-local `(anilist id, unit)` coordinates in `anime`.
         let native_unit = if is_native_work { scrape_episode } else { None };
         let mut crosswalked = false;
-        if is_native_work
+        if native_special && scrape_enabled {
+            // S00 is already show-relative. A cour's AniList unit, IMDb id
+            // or crosswalk span would query the main run instead.
+            scrape_ids = Default::default();
+            if let Some(wid) = anime.work_id
+                && let Some((tmdb, _)) = anime_crosswalk::tmdb_link_for_work(self, wid).await
+            {
+                scrape_ids.tmdb = Some(tmdb);
+                scrape_ids.imdb = self
+                    .imdb_and_tmdb_for_media(&format!("anime:{tmdb}"))
+                    .await
+                    .0;
+            }
+            anime = Default::default();
+        } else if is_native_work
             && request.kind != MediaKind::Movie
             && scrape_enabled
             && let Some(xw) = self
@@ -4200,20 +4215,32 @@ impl BrainState {
         // and the retry (TMDb numbering) carries no IMDb id.
         let (primary, retry) = scrape_target::play_targets(
             &scrape_ids,
-            request.kind,
+            if native_special {
+                MediaKind::Series
+            } else {
+                request.kind
+            },
             &request.title,
             request.year,
             (scrape_season, scrape_episode),
             remapped_from,
             &anime,
         );
-        let scraped = if scrape_enabled {
+        let scraped = if scrape_enabled && (!native_special || scrape_ids.tmdb.is_some()) {
             self.plugins.scrape_all_target_numbered(&primary).await
         } else {
             Default::default()
         };
         let mut scraper_incomplete = scraped.incomplete;
         let mut candidates = scraped.candidates;
+        if native_special && let Some(ep) = scrape_episode {
+            // Anime ranking normally tolerates differing episode labels.
+            // A provider returning a regular episode for S00 is a mismatch.
+            candidates.retain(|c| {
+                let markers = episode_markers(c.filename.as_deref().unwrap_or(&c.raw_title));
+                markers.is_empty() || markers.contains(&(0, ep))
+            });
+        }
         let mut scrape_hints = scraped.hints;
         // Torrents only TMDb-numbered routes found (a `tmdb:` addon pair at
         // TMDb's coordinates) are played at TMDb's numbering.
@@ -4737,16 +4764,7 @@ impl BrainState {
         }
 
         let title_tokens: HashSet<String> = release_tokens(&request.title).collect();
-        let wanted_episodes: Vec<(u16, u16)> = [
-            (request.season, request.episode),
-            (scrape_season, scrape_episode),
-        ]
-        .into_iter()
-        .filter_map(|pair| match pair {
-            (Some(s), Some(e)) => Some((s, e)),
-            _ => None,
-        })
-        .collect();
+        let wanted_episodes = wanted_episodes(request, scrape_season.zip(scrape_episode));
         let mut confirmed = HashSet::new();
         let signals: Vec<CandidateSignals> = candidates
             .iter()
@@ -6439,6 +6457,21 @@ fn partition_wrestling_rails(rails: &mut Vec<HomeRail>, enabled: bool) {
             items: continuing,
         },
     );
+}
+
+fn is_native_special(request: &StreamResolveRequest) -> bool {
+    request.kind != MediaKind::Movie
+        && request.season == Some(0)
+        && (parse_work_id(&request.media_id).is_some()
+            || parse_anilist_id(&request.media_id).is_some())
+}
+
+fn wanted_episodes(request: &StreamResolveRequest, scraped: Option<(u16, u16)>) -> Vec<(u16, u16)> {
+    let requested = request.season.zip(request.episode);
+    if is_native_special(request) {
+        return requested.into_iter().collect();
+    }
+    requested.into_iter().chain(scraped).collect()
 }
 
 /// Episode identity from an explicit `SxxEyy` marker in the filename (or the
@@ -8461,6 +8494,18 @@ mod tests {
         // Tiny 20-second clip: 50% = 10s.
         assert!(!http::is_sustained_ok_play(Some(5.0), Some(20.0)));
         assert!(http::is_sustained_ok_play(Some(10.0), Some(20.0)));
+    }
+
+    #[test]
+    fn native_special_wanted_episodes_exclude_regular_cour_coordinates() {
+        let request = serde_json::from_value(serde_json::json!({
+            "media_id":"work:42","kind":"anime","title":"Bebop","ids":{},
+            "season":0,"episode":1,"unit":1
+        }))
+        .unwrap();
+        for coords in [(0, 1), (1, 1), (1, 13)] {
+            assert_eq!(wanted_episodes(&request, Some(coords)), [(0, 1)]);
+        }
     }
 
     #[test]

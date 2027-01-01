@@ -171,11 +171,14 @@ impl OwnedLookup {
             return Ok(false);
         };
         let id = work.work_id;
+        let special = self.season == Some(0);
         if unit == 0
             || unit > u32::from(u16::MAX)
             || self.episode.is_some_and(|e| e != i64::from(unit))
-            || self.season.is_some_and(|s| s != 1)
-            || (work.status == Some(WorkStatus::Finished)
+            || self.season.is_some_and(|s| !matches!(s, 0 | 1))
+            || (special && !anime_crosswalk::is_episodic(work.entity_kind))
+            || (!special
+                && work.status == Some(WorkStatus::Finished)
                 && work.episode_count.is_some_and(|n| unit > n))
         {
             return Ok(false);
@@ -223,7 +226,7 @@ impl OwnedLookup {
             // As in Radar, explicit spans take precedence over a whole-show
             // link. A hole or two ranges claiming this unit cannot fall back
             // to the cour's literal number.
-            if let Some(span) = alias.span.as_ref() {
+            if !special && let Some(span) = alias.span.as_ref() {
                 has_spans = true;
                 if let Some(coords) = anime_crosswalk::unit_tmdb_coords(Some(span), unit)
                     && mapped.replace(coords).is_some()
@@ -234,6 +237,15 @@ impl OwnedLookup {
         }
         if self.tmdb_id.is_some() && self.tmdb_id != show {
             return Ok(false);
+        }
+        if special {
+            // S00 is already in the show's canonical coordinates. Regular
+            // cour spans and absolute episode numbers cannot identify it.
+            let Some(tmdb) = show else { return Ok(false) };
+            self.tmdb_id = Some(tmdb);
+            self.episode = Some(i64::from(unit));
+            self.native_unit = Some(unit);
+            return Ok(true);
         }
         let (season, episode) = if has_spans {
             let Some(coords) = mapped else {
@@ -411,6 +423,60 @@ impl OwnedLookup {
                 (exact_unit.is_none() || span.unit_start == span.unit_end)
                     && (i64::from(span.unit_start)..=i64::from(span.unit_end)).contains(&wanted)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_titles_can_start_with_numbers_without_weakening_pin_learning() {
+        for (name, season, start, end) in [
+            ("The Pitt - S01E01 - 7-00 A.M.mkv", 1, 1, 1),
+            ("Mr. Robot - S04E01 - 401 Unauthorized.mkv", 4, 1, 1),
+            ("Halt and Catch Fire - S01E10 - 1984.mkv", 1, 10, 10),
+            ("30 Rock - S05E20-21 - 100.mkv", 5, 20, 21),
+            ("24 - S01E01 - Day 1 - 12-00 A.M. - 1-00 A.M.mkv", 1, 1, 1),
+            ("Show - S01E02 - Part One - 1984.mkv", 1, 2, 2),
+            ("The Pitt - S01E01 [WEBDL-1080p] - 7-00 A.M.mkv", 1, 1, 1),
+        ] {
+            for episode in start..=end {
+                assert!(
+                    OwnedLookup::matches_episode(name, Some(season), episode, None),
+                    "{name}"
+                );
+            }
+            assert!(!OwnedLookup::matches_episode(
+                name,
+                Some(season),
+                end + 1,
+                None
+            ));
+            assert!(!OwnedLookup::matches_episode(
+                name,
+                Some(season + 1),
+                start,
+                None
+            ));
+            assert!(pins::episode_span(name).is_none(), "{name}");
+        }
+        for name in [
+            "Story.S01E02 [Part - 03].mkv",
+            "Show.S01E02.E04.mkv",
+            "Story - S01E02 - 100 [Part - 03].mkv",
+            "Story - S01E02 - 401 Unauthorized [E03].mkv",
+            "Story - 03 - S01E02 - 100.mkv",
+            "Story [S01E02 - 03].mkv",
+            "Story [S01E02] - 03.mkv",
+            "Story - S01E02 - 100 (Part - 03).mkv",
+        ] {
+            assert!(
+                matches!(pins::indexed_episode(name), pins::IndexedEpisode::Invalid),
+                "{name}"
+            );
+            assert!(!OwnedLookup::matches_episode(name, Some(1), 2, None));
         }
     }
 }

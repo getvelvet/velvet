@@ -2089,12 +2089,24 @@ async fn issue_27_repro_nfo_and_tmdb_matching_on_fresh_empty_db() {
                                 { "id": 90000999, "title": "Plain Example: Making Of", "release_date": "2026-06-02" }
                             ]
                         }))
+                    } else if q.eq_ignore_ascii_case("Seven Sisters") {
+                        axum::Json(json!({"results": [{"id":321612, "title":"What Happened to Monday", "release_date":"2017-08-18"}]}))
                     } else {
                         axum::Json(json!({ "results": [] }))
                     }
                 }
             },
         ),
+    );
+    let alias_hits = hits.clone();
+    let tmdb_app = tmdb_app.route(
+        "/movie/321612",
+        axum::routing::get(move || async move {
+            alias_hits.fetch_add(1, Ordering::SeqCst);
+            axum::Json(
+                json!({"id":321612, "alternative_titles": {"titles":[{"title":"Seven Sisters"}]}}),
+            )
+        }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tmdb_addr = listener.local_addr().unwrap();
@@ -2204,6 +2216,26 @@ async fn issue_27_repro_nfo_and_tmdb_matching_on_fresh_empty_db() {
     // Second scan is completely idempotent: zero new TMDb calls!
     brain.scan_local_libraries().await.unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    fs::write(
+        cfg.path.join("Seven Sisters (2017).mp4"),
+        mp4::local_fixture(),
+    )
+    .unwrap();
+    brain.scan_local_libraries().await.unwrap();
+    let inv = brain.db.local_inventory().await.unwrap();
+    assert_eq!(
+        inv.iter()
+            .find(|f| f.rel_path.starts_with("Seven Sisters"))
+            .unwrap()
+            .tmdb_id,
+        Some(321612)
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        3,
+        "one search and one alias check"
+    );
 
     server.abort();
     tmdb_srv.abort();
@@ -2514,6 +2546,30 @@ async fn tmdb_lookup_negative_cache_ambiguity_and_rate_limit_circuit_breaker() {
         "negative cache must suppress repeat TMDb calls on rescan"
     );
 
+    let (base, server) = serve(brain.clone()).await;
+    let list: Value = reqwest::get(format!("{base}/api/v1/local/unmatched"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dune = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["title"] == "Dune")
+        .unwrap();
+    assert!(
+        dune["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Multiple TMDb matches")
+    );
+    assert!(dune["hint"].as_str().unwrap().contains("release year"));
+    assert_eq!(dune["candidates"][0]["tmdb_id"], 841);
+    assert_eq!(dune["candidates"][1]["year"], 2021);
+    assert_eq!(calls.load(Ordering::SeqCst), after_recovery);
+    server.abort();
     tmdb_srv.abort();
 }
 

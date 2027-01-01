@@ -1485,7 +1485,7 @@ fn season_after(active: u16, seasons: &[SeasonSummary]) -> Option<u16> {
 }
 
 /// Live local copies of a show's episodes this viewer may use.
-async fn permitted_local_units(
+pub(crate) async fn permitted_local_units(
     state: &BrainState,
     profile: &velvet_proto::profiles::Profile,
     show: LocalShowKey<'_>,
@@ -2119,7 +2119,7 @@ async fn tmdb_series_detail(
         .collect();
     // An absolute number (`Show - 1071`) says nothing about TMDb's seasons.
     let adds_season = |unit: &LocalUnit| unit.abs_episode.is_none();
-    let adds_episode = |unit: &LocalUnit| adds_season(unit) && unit.has_nfo();
+    let adds_episode = |unit: &LocalUnit| adds_to_season(unit, false);
     let profile = state
         .content_profile()
         .await
@@ -2266,11 +2266,54 @@ async fn tmdb_series_detail(
     };
     merge_local(active_season, &mut season_resp.episodes);
 
+    let mut additions: HashMap<u16, HashSet<u16>> = HashMap::new();
+    if wrestling_show.is_none() {
+        for (_, unit) in &local_rows {
+            if adds_episode(unit)
+                && let (Ok(season), Ok(ep)) =
+                    (u16::try_from(unit.season), u16::try_from(unit.episode))
+                && season != active_season
+                && !local_only.contains(&season)
+            {
+                additions.entry(season).or_default().insert(ep);
+            }
+        }
+    }
     let mut seasons = Vec::with_capacity(raw_seasons.len());
     for (s, poster_path) in raw_seasons.into_iter().zip(season_posters) {
         let snum = s.season_number as u16;
         let (watched_count, in_progress_episode) =
             season_activity(all_progress.iter().filter(|p| p.season == Some(snum)));
+        let count = s.episode_count.unwrap_or(0);
+        let episode_count = if snum == active_season {
+            count.max(u16::try_from(season_resp.episodes.len()).unwrap_or(u16::MAX))
+        } else if let Some(local) = additions.get(&snum) {
+            // Don't fetch every season to populate the rail. A complete cached
+            // page knows about gaps. Until then assume TMDb numbered 1..=count.
+            let cached = fresh_season_detail(state, tmdb_id, snum, Utc::now())
+                .await
+                .map(|page| {
+                    page.episodes
+                        .into_iter()
+                        .filter(|ep| {
+                            ep.season_number.unwrap_or(snum) == snum && ep.episode_number > 0
+                        })
+                        .map(|ep| ep.episode_number)
+                        .collect::<HashSet<_>>()
+                })
+                .filter(|numbers| numbers.len() == usize::from(count));
+            let extra = local
+                .iter()
+                .filter(|n| {
+                    cached
+                        .as_ref()
+                        .map_or(**n > count, |numbers| !numbers.contains(n))
+                })
+                .count();
+            count.saturating_add(u16::try_from(extra).unwrap_or(u16::MAX))
+        } else {
+            count
+        };
         seasons.push(SeasonSummary {
             season_number: snum,
             name: s
@@ -2284,11 +2327,7 @@ async fn tmdb_series_detail(
                 s.overview.unwrap_or_default()
             },
             air_date: s.air_date.filter(|d| !d.trim().is_empty()),
-            episode_count: s.episode_count.unwrap_or(0).max(if snum == active_season {
-                u16::try_from(season_resp.episodes.len()).unwrap_or(u16::MAX)
-            } else {
-                0
-            }),
+            episode_count,
             poster_path,
             watched_count,
             in_progress_episode,
@@ -2609,7 +2648,9 @@ async fn season_episodes_with_progress(
     }
 }
 
-fn build_progress_map(all_progress: &[WatchProgress]) -> HashMap<(u16, u16), WatchProgress> {
+pub(crate) fn build_progress_map(
+    all_progress: &[WatchProgress],
+) -> HashMap<(u16, u16), WatchProgress> {
     let mut map: HashMap<(u16, u16), WatchProgress> = HashMap::new();
     for p in all_progress {
         if let (Some(s), Some(e)) = (p.season, p.episode) {
@@ -2825,7 +2866,7 @@ async fn show_kind_hint(state: &Arc<BrainState>, tmdb_id: u64) -> Option<MediaKi
     None
 }
 
-async fn series_progress(
+pub(crate) async fn series_progress(
     state: &Arc<BrainState>,
     tmdb_id: u64,
     kind_hint: Option<MediaKind>,
@@ -2947,6 +2988,23 @@ fn season_cache_key(tmdb_id: u64, season: u16) -> String {
     format!("tmdb:tv:{tmdb_id}:s:{season}")
 }
 
+async fn fresh_season_detail(
+    state: &BrainState,
+    tmdb_id: u64,
+    season: u16,
+    now: DateTime<Utc>,
+) -> Option<TmdbSeasonDetail> {
+    let (page, updated) = state
+        .db
+        .kv_get_with_updated_at(&season_cache_key(tmdb_id, season))
+        .await
+        .ok()??;
+    if !velvet_db::is_fresh(updated, now, season_ttl_secs(&page)) {
+        return None;
+    }
+    serde_json::from_str(&page).ok()
+}
+
 /// Use only the existing detail cache. A planned count cannot tell us which
 /// episodes have aired, and a partial season page cannot supply its own total.
 pub(crate) async fn cached_season_dates(
@@ -2963,15 +3021,7 @@ pub(crate) async fn cached_season_dates(
         .filter(|(show, updated)| velvet_db::is_fresh(*updated, now, show_ttl_secs(show)))
         .and_then(|(show, _)| serde_json::from_str::<TmdbShowSummary>(&show).ok())
         .map_or(0, |show| show.episode_count(season));
-    let (page, updated) = state
-        .db
-        .kv_get_with_updated_at(&season_cache_key(tmdb_id, season))
-        .await
-        .ok()??;
-    if !velvet_db::is_fresh(updated, now, season_ttl_secs(&page)) {
-        return None;
-    }
-    let page = serde_json::from_str::<TmdbSeasonDetail>(&page).ok()?;
+    let page = fresh_season_detail(state, tmdb_id, season, now).await?;
     let dates = page
         .episodes
         .into_iter()
