@@ -303,6 +303,20 @@ class MainActivity :
     /** Providers that already spent their one extra try in the current automatic play. */
     private val autoPlayRetriedProviders = HashSet<String>()
     private var autoPlayContext: PlayContext? = null
+
+    /** The split copies among the automatic play's sources. */
+    private var autoPlayParts: List<EpisodeParts> = emptyList()
+
+    /**
+     * Where a saved position inside a split episode really is. The Brain keeps one position per
+     * episode, not which file it belongs to. Used only while the saved position is still [bookmarkSecs].
+     */
+    private class PartBookmark(val bookmarkSecs: Double, val candidateId: String, val startSecs: Double)
+    private val partBookmarks = HashMap<String, PartBookmark>()
+
+    /** The part that just played out, while the next one is opening and the player has no session. */
+    private class FinishedPart(val session: VelvetPlaybackController.Session, val durationSecs: Double)
+    private var finishedPart: FinishedPart? = null
     private val autoFallbackPosition = AutoFallbackPosition()
     private var autoFallbackSession: VelvetPlaybackController.Session? = null
     private var matchFrameRate = false
@@ -2606,6 +2620,7 @@ class MainActivity :
         autoPlayFallbacks.clear()
         autoPlayRetriedProviders.clear()
         autoPlayContext = null
+        autoPlayParts = emptyList()
         autoFallbackSession = null
         autoFallbackPosition.reset()
         autoPlayProtectedBookmarkSecs = 0.0
@@ -2623,6 +2638,7 @@ class MainActivity :
 
     private fun finishPendingPlay() {
         pendingPlay = null
+        finishedPart = null
         episodeAdvanceTarget = null
         replacingEpisodePlayback = false
         forcedWatchedSession = null
@@ -3549,6 +3565,20 @@ class MainActivity :
             }
             return
         }
+        val finished = finishedPart
+        if (finished != null && snapshot.session == null) {
+            // Likewise between two parts, whose lease the next play may already have replaced.
+            val context = finished.session.context ?: return
+            val (season, episode) = ProgressReports.wireUnit(context)
+            val ids = listOf(context.mediaId, context.effectiveWireMediaId)
+            if (Playheads.shouldYield(moved, profile.deviceId, ids, season, episode, null)) {
+                yieldPlayback(finished.session, context, moved.positionSecs, moved.ownerName, finished.durationSecs)
+                cancelPendingPlay()
+                showNotice("Playing on ${moved.ownerName} now")
+                syncPlayback()
+            }
+            return
+        }
         val session = snapshot.session ?: return
         val context = session.context ?: return
         // The lease came back to this very playback (Undo): it is ours again under the same
@@ -3589,7 +3619,8 @@ class MainActivity :
         val (season, episode) = ProgressReports.wireUnit(context)
         yielded.yieldTo(key, listOf(context.mediaId, context.effectiveWireMediaId), season, episode, positionSecs, ownerName)
         if (positionSecs != null) {
-            ProgressReports.build(context, positionSecs, durationSecs)?.let { echoProgressLocally(context, it) }
+            ProgressReports.build(context, positionSecs, durationSecs, morePartsFollow = session.parts?.next != null)
+                ?.let { echoProgressLocally(context, it) }
         }
     }
 
@@ -5089,27 +5120,39 @@ class MainActivity :
         val response = resolved.json
         val engineJson = ServiceNotices.pickerJson(resolved.engineJson, streamId)
         val protectedBookmarkSecs = if (startFromBeginning) context.resumeSecs() else 0.0
-        val startSecs = initialStart ?: context.resumeSecs()
+        val primary = if (streamId == null) {
+            response.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)
+        } else null
+        val copies = EpisodeParts.all(response)
+        fun partOf(candidate: JSONObject?) = copies.firstNotNullOfOrNull { it.at(candidate?.str("id")) }
+        // The saved position can be in another file than the one automatic playback starts at: a
+        // later part, or one of another copy. No backup can stand in for that one.
+        val resumedFile = if (primary != null && initialStart == null) {
+            partBookmark(context)?.candidateId?.takeIf { it != primary.str("id") }
+                ?.let { id -> copies.firstNotNullOfOrNull { it.at(id) } }
+                ?.candidate?.takeIf(StreamPayloads::isAutoPlayEligible)
+        } else null
+        val chosen = if (streamId != null) StreamPayloads.findCandidate(response, null, streamId) else resumedFile ?: primary
+        val chosenPart = partOf(chosen)
+        val startSecs = initialStart ?: savedStart(context, chosenPart)
         autoPlayFallbacks.clear()
         autoPlayRetriedProviders.clear()
         autoPlayContext = null
+        autoPlayParts = emptyList()
         autoFallbackSession = null
         autoFallbackPosition.reset(startSecs)
         autoPlayProtectedBookmarkSecs = 0.0
         autoPlayProtectedSkipOffsetSecs = 0.0
         autoPlayFallbackGen = -1
-        val chosen = if (streamId != null) {
-            StreamPayloads.findCandidate(response, null, streamId)
-        } else {
-            val primary = response.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)
+        if (streamId == null && resumedFile == null) {
             for (cand in StreamPayloads.selectAutoPlayFallbacks(primary, response, MAX_AUTO_FALLBACKS)) {
                 autoPlayFallbacks.addLast(cand)
             }
             autoPlayContext = context
+            autoPlayParts = copies
             autoPlayProtectedBookmarkSecs = protectedBookmarkSecs
             autoPlayProtectedSkipOffsetSecs = 0.0
             autoPlayFallbackGen = generation
-            primary
         }
         // Only a picker awaiting the initial choice owns the requested start.
         sources = ResolvedSourceSet(resolveId, context, response, if (chosen == null) initialStart else null)
@@ -5123,6 +5166,7 @@ class MainActivity :
                 pickerJson = engineJson,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 suppressAutoSkip = startSecs > 0.0,
+                parts = chosenPart,
             )
         } else {
             finishPendingPlay()
@@ -5324,12 +5368,16 @@ class MainActivity :
         val current = activeSession?.context
         val switching = initialStart == null && context != null && current != null && sameUnit(current, context)
         val startFresh = command.startFromBeginning || initialStart == 0.0
+        val parts = EpisodeParts.of(resolved?.response, candidate)
+        // A place in one part of a split episode means nothing in another.
+        fun samePart(from: VelvetPlaybackController.Session?) = (from?.parts?.number ?: 1) == (parts?.number ?: 1)
         val startAt = when {
             startFresh -> 0.0
             initialStart != null -> initialStart
-            switching -> playback.snapshot().positionSecs
-            interrupted != null -> interrupted.startSecs
-            else -> context?.resumeSecs() ?: 0.0
+            switching -> if (samePart(activeSession)) playback.snapshot().positionSecs else 0.0
+            interrupted != null -> if (samePart(interrupted.session)) interrupted.startSecs else 0.0
+            context != null -> savedStart(context, parts)
+            else -> 0.0
         }
         val replaced = if (switching) activeSession else interrupted?.session
         val protectedBookmarkSecs =
@@ -5350,6 +5398,7 @@ class MainActivity :
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 protectedSkipOffsetSecs = protectedSkipOffsetSecs,
                 switchFrom = playingUnit(context),
+                parts = parts,
             )
         } else if (BrainUrls.isHttp(command.url)) {
             val session = VelvetPlaybackController.Session(
@@ -5366,6 +5415,26 @@ class MainActivity :
         }
     }
 
+    private fun partBookmarkKey(context: PlayContext): String =
+        "${brain.viewer?.profileId}|${MediaIds.normalize(context.mediaId)}|${context.season}|${context.episode}"
+
+    /** The part [context]'s saved position is in, when this TV saved it and nothing moved it since. */
+    private fun partBookmark(context: PlayContext): PartBookmark? =
+        partBookmarks[partBookmarkKey(context)]?.takeIf { abs(it.bookmarkSecs - context.bookmarkSecs()) < 1.0 }
+
+    /**
+     * Where a source ([parts] when it is one part of a split copy) starts without an explicit
+     * time. A place in one part means nothing in another part or copy.
+     */
+    private fun savedStart(context: PlayContext, parts: EpisodeParts?): Double {
+        val saved = partBookmark(context)
+        return when {
+            saved != null -> if (saved.candidateId == parts?.candidateId) saved.startSecs else 0.0
+            parts != null && parts.number > 1 -> 0.0
+            else -> context.resumeSecs()
+        }
+    }
+
     private fun sameUnit(a: PlayContext, b: PlayContext): Boolean =
         MediaIds.normalize(a.mediaId) == MediaIds.normalize(b.mediaId) && a.season == b.season && a.episode == b.episode
 
@@ -5375,8 +5444,9 @@ class MainActivity :
     }
 
     /**
-     * [switchFrom]: the play of this same unit that a source picked on the TV is to replace. The
-     * Brain swaps their leases only while that play still holds the unit.
+     * [switchFrom]: the play of this same unit that a source picked on the TV, or the next part
+     * of a split episode, is to replace. The Brain swaps their leases only while that play still
+     * holds the unit.
      */
     private fun playCandidate(
         candidate: JSONObject,
@@ -5391,6 +5461,7 @@ class MainActivity :
         pin: CreditsPin? = null,
         pickerJson: String = "",
         switchFrom: VelvetPlaybackController.Session? = null,
+        parts: EpisodeParts? = null,
     ) {
         val fence = switchFrom?.brainPlaybackId?.takeIf { it.isNotBlank() }
         val replacing = playingUnit(context)
@@ -5411,7 +5482,10 @@ class MainActivity :
                 url,
                 title.ifEmpty { context.title },
                 // Ours adds optical compatibility, which the engine's badge leaves out.
-                StreamPayloads.badge(candidate, profile.audioOutput).ifEmpty { badge },
+                listOfNotNull(
+                    parts?.label,
+                    StreamPayloads.badge(candidate, profile.audioOutput).ifEmpty { badge }.takeIf { it.isNotEmpty() },
+                ).joinToString(" · "),
                 context,
                 releaseFilename = StreamPayloads.releaseFilename(candidate, playResponse),
                 protectedBookmarkSecs = protectedBookmarkSecs,
@@ -5422,6 +5496,7 @@ class MainActivity :
                 printVerified = PlaybackInfoPayloads.printVerified(candidate.longOrNull("why")),
                 lease = lease,
                 streamRoute = StreamPayloads.streamRoute(playResponse),
+                parts = parts,
             ).apply {
                 this.protectedSkipOffsetSecs = protectedSkipOffsetSecs
                 mkvResume = StreamPayloads.mkvResume(playResponse)
@@ -5615,6 +5690,7 @@ class MainActivity :
             protectedBookmarkSecs = autoPlayProtectedBookmarkSecs,
             protectedSkipOffsetSecs = autoPlayProtectedSkipOffsetSecs,
             suppressAutoSkip = startSecs > 0.0,
+            parts = autoPlayParts.firstNotNullOfOrNull { it.at(next.str("id")) },
         )
         return true
     }
@@ -5690,7 +5766,9 @@ class MainActivity :
         val ctx = session.context
         if (ctx != null && ctx.season != null && ctx.episode != null) {
             // A resume or mid-stream retry suppresses auto-skip for the resumed segment.
-            setupEpisodicPlaybackQueue(ctx, session.url, suppressAutoSkip = suppressAutoSkip)
+            setupEpisodicPlaybackQueue(
+                ctx, session.url, suppressAutoSkip = suppressAutoSkip, morePartsFollow = session.parts?.next != null,
+            )
             // Chapters promoted from a prefetch skip the probe, so they reach the engine here.
             playbackQueue?.takeIf { it.chaptersSettled }?.let { setPlaybackInfoChapters(it.streamChaptersSnapshot()) }
             loadEpisodeSegments(session.url, playbackQueue, playbackQueueGeneration)
@@ -6114,6 +6192,7 @@ class MainActivity :
         context: PlayContext,
         streamUrl: String? = null,
         suppressAutoSkip: Boolean = false,
+        morePartsFollow: Boolean = false,
     ) {
         val tmdbId = EpisodeProgress.tmdbIdOf(context) ?: 0L
         val existing = playbackQueue
@@ -6123,6 +6202,7 @@ class MainActivity :
             PlaybackSeriesQueue(context, tmdbId, SystemClock::elapsedRealtime)
         }
         queue.suppressAutoSkip = suppressAutoSkip
+        queue.morePartsFollow = morePartsFollow
         playbackQueue = queue
         val gen = ++playbackQueueGeneration
 
@@ -7014,9 +7094,11 @@ class MainActivity :
         durationSecs: Double,
         ended: Boolean,
         firstFrameRendered: Boolean,
+        continuing: Boolean,
     ) {
         if (session === rollbackSession && (ended || !rollback.reverting)) cancelRollback()
         if (!owns(session)) return
+        val nextPart = session.parts?.next?.takeIf { ended && firstFrameRendered }
         clearRecoveryHold()
         activeCandidate = null
         recoveryReauthSessionKey = null
@@ -7037,15 +7119,18 @@ class MainActivity :
         val wasForcedWatched = session === forcedWatchedSession
         forcedWatchedSession = null
         // An audio-only misprobe can reach EOF without ever showing the episode.
-        val completed = ended && (firstFrameRendered || wasForcedWatched)
+        // The end of an earlier part is not the end of the episode.
+        val completed = if (nextPart == null) ended && (firstFrameRendered || wasForcedWatched) else wasForcedWatched && !continuing
         if (session.viewer?.guest == true || firstFrameRendered || wasForcedWatched) {
             reportProgress(
                 session, positionSecs, durationSecs, ended = completed, refreshAfter = true,
-                forceWatched = completed || wasForcedWatched, playbackStopped = true,
+                forceWatched = completed || wasForcedWatched, playbackStopped = true, partEnded = nextPart != null,
             )
         }
         val queue = playbackQueue
-        if (completed && queue != null) {
+        if (continuing && nextPart != null) {
+            playNextPart(FinishedPart(session, durationSecs), nextPart)
+        } else if (completed && queue != null) {
             queue.ended = true
             if (session.viewer?.guest != true) queue.markEpisodeWatchedLocal(queue.currentSeason, queue.currentEpisode)
             playbackOverlayPostEpisode = true
@@ -7055,6 +7140,29 @@ class MainActivity :
             requestQueueOverlayArt(queue)
         } else if (!completed && !replacingEpisodePlayback) {
             clearPlaybackQueueOverlay()
+        }
+    }
+
+    override fun continuesAfterEnd(session: VelvetPlaybackController.Session): Boolean =
+        session.parts?.next != null && session.context != null && resumed && !playPending && owns(session) &&
+            !yielded.isYielded(yieldKey(session))
+
+    /** Runs inside the player's own end-of-item handling, so the play itself is posted. */
+    private fun playNextPart(finished: FinishedPart, next: EpisodeParts) {
+        val context = finished.session.context ?: return
+        // The finished part's backups cannot stand in for this one.
+        cancelPendingPlay()
+        closeEnginePicker()
+        val generation = playGeneration
+        pendingPlay = if (activeManualChoice) PendingPlay.MANUAL else PendingPlay.AUTOMATIC
+        finishedPart = finished
+        main.post {
+            if (isDestroyed || generation != playGeneration) return@post
+            if (resumed) {
+                playCandidate(next.candidate, context, generation, 0.0, switchFrom = finished.session, parts = next)
+            } else {
+                cancelPending()
+            }
         }
     }
 
@@ -7782,6 +7890,7 @@ class MainActivity :
         refreshAfter: Boolean = false,
         forceWatched: Boolean = session === forcedWatchedSession,
         playbackStopped: Boolean = false,
+        partEnded: Boolean = false,
     ) {
         if (!owns(session)) return
         val guest = session.viewer?.guest == true
@@ -7800,8 +7909,10 @@ class MainActivity :
             )
             return
         }
-        val report = ProgressReports.build(context, positionSecs, durationSecs, ended, forceWatched = forceWatched, guest = guest)
+        val report = ProgressReports.build(context, positionSecs, durationSecs, ended, forceWatched = forceWatched, guest = guest,
+            morePartsFollow = session.parts?.next != null)
             ?: return
+        if (!guest) rememberPart(session, context, report, partEnded)
         if (!guest) echoProgressLocally(context, report, localWrite = true)
         if (playbackStopped) report.put("playback_stopped", true)
         session.viewer?.profileId?.let { report.put("viewer_id", it) }
@@ -7835,6 +7946,23 @@ class MainActivity :
                 refreshShownSeries(context)
             }
         }
+    }
+
+    private fun rememberPart(
+        session: VelvetPlaybackController.Session,
+        context: PlayContext,
+        report: JSONObject,
+        finished: Boolean,
+    ) {
+        val key = partBookmarkKey(context)
+        val parts = session.parts?.takeUnless { report.getBoolean("watched") }
+        if (parts == null) {
+            partBookmarks.remove(key)
+            return
+        }
+        val at = report.getDouble("position_secs")
+        val next = parts.next.takeIf { finished }
+        partBookmarks[key] = PartBookmark(at, (next ?: parts).candidateId, if (next != null) 0.0 else at)
     }
 
     /**

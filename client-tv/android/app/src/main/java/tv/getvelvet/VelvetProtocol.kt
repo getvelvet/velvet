@@ -1989,7 +1989,10 @@ data class PlayContext(
         }
 
     /** Saved position to resume from, or 0 for a fresh start. */
-    fun resumeSecs(): Double {
+    fun resumeSecs(): Double = bookmarkSecs().let { if (it > 30) it else 0.0 }
+
+    /** This unit's saved position as stored, however small, or 0 without one. */
+    fun bookmarkSecs(): Double {
         val progress = item?.optJSONObject("progress") ?: return 0.0
         if (progress.optBoolean("watched")) return 0.0
         if (kind != "movie" &&
@@ -1997,8 +2000,7 @@ data class PlayContext(
         ) {
             return 0.0
         }
-        val position = progress.doubleOrNull("position_secs") ?: return 0.0
-        return if (position > 30) position else 0.0
+        return progress.doubleOrNull("position_secs") ?: 0.0
     }
 
     /** Body for `POST /api/v1/streams/resolve` (`velvet_proto::StreamResolveRequest`). */
@@ -2682,6 +2684,12 @@ object ProgressReports {
     private const val WATCHED_PERCENT_TV = 90.0
     private const val WATCHED_PERCENT_ANIME = 88.0
 
+    /** The Brain marks an episode watched by percent alone, so an earlier part stays below that. */
+    private const val EARLIER_PART_MAX_PERCENT = 85.0
+
+    /** An earlier part's bookmark never sits on its very end, where nothing is left to play. */
+    private const val EARLIER_PART_TAIL_SECS = 5.0
+
     /** Monotonic within a process and above any earlier process's values (wall-clock seeded). */
     private val eventSeq = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
 
@@ -2718,15 +2726,19 @@ object ProgressReports {
         now: Instant = Instant.now(),
         forceWatched: Boolean = false,
         guest: Boolean = false,
+        morePartsFollow: Boolean = false,
     ): JSONObject? {
         val duration = durationSecs.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
         if (!guest && (duration == 0.0 || (!ended && !forceWatched && positionSecs < 5))) return null
+        val earlierPart = morePartsFollow && !forceWatched
         val position = when {
             guest -> positionSecs.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            earlierPart -> positionSecs.coerceIn(0.0, (duration - EARLIER_PART_TAIL_SECS).coerceAtLeast(0.0))
             ended -> duration
             else -> positionSecs.coerceIn(0.0, duration)
         }
-        val percent = if (guest) 0.0 else (position / duration * 100).coerceIn(0.0, 100.0)
+        val percent = if (guest) 0.0 else (position / duration * 100)
+            .coerceIn(0.0, if (earlierPart) EARLIER_PART_MAX_PERCENT else 100.0)
         val wireMediaId = context.effectiveWireMediaId
         val wireKind = context.effectiveWireKind
         val wireTitle = context.effectiveWireTitle
@@ -2745,6 +2757,46 @@ object ProgressReports {
             .put("percent", percent)
             .put("watched", !guest && (forceWatched || percent >= threshold))
             .put("last_played", now.truncatedTo(ChronoUnit.MILLIS).toString())
+    }
+}
+
+/**
+ * One household copy of an episode stored as several files
+ * (`StreamResolveResponse.episode_parts`), at the file that plays.
+ */
+class EpisodeParts private constructor(
+    private val total: Int,
+    private val files: List<Pair<Int, JSONObject>>,
+    private val index: Int,
+) {
+    /** The number in the file name, from 1. */
+    val number: Int get() = files[index].first
+    val candidate: JSONObject get() = files[index].second
+    val candidateId: String get() = candidate.getString("id")
+    val label: String get() = "Part $number of $total"
+
+    /** The same copy at its next file, or null when this is the last one. */
+    val next: EpisodeParts? get() = if (index < files.lastIndex) EpisodeParts(total, files, index + 1) else null
+
+    fun at(candidateId: String?): EpisodeParts? =
+        files.indexOfFirst { it.second.str("id") == candidateId }.takeIf { it >= 0 }?.let { EpisodeParts(total, files, it) }
+
+    companion object {
+        /** Every split copy in [response], each at its first file. */
+        fun all(response: JSONObject?): List<EpisodeParts> =
+            response?.optJSONArray("episode_parts")?.objects().orEmpty().mapNotNull { copy ->
+                val files = copy.optJSONArray("parts")?.objects().orEmpty().mapNotNull { part ->
+                    val number = part.intOrNull("part")?.takeIf { it > 0 } ?: return@mapNotNull null
+                    val id = part.str("candidate_id") ?: return@mapNotNull null
+                    StreamPayloads.findCandidate(response, null, id)?.let { number to it }
+                }
+                if (files.size < 2) return@mapNotNull null
+                EpisodeParts(maxOf(copy.optInt("total"), files.last().first), files, 0)
+            }
+
+        /** The copy [candidate] belongs to, at that file. Null for an ordinary source. */
+        fun of(response: JSONObject?, candidate: JSONObject?): EpisodeParts? =
+            candidate?.str("id")?.let { id -> all(response).firstNotNullOfOrNull { it.at(id) } }
     }
 }
 

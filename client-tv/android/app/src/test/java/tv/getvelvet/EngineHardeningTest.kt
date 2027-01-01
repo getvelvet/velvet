@@ -196,6 +196,7 @@ class EngineHardeningTest {
                     durationSecs: Double,
                     ended: Boolean,
                     firstFrameRendered: Boolean,
+                    continuing: Boolean,
                 ) {}
                 override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {}
                 override fun onTrailerFinished() {}

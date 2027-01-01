@@ -57,6 +57,7 @@ class DisplayModeSwitchTest {
                 durationSecs: Double,
                 ended: Boolean,
                 firstFrameRendered: Boolean,
+                continuing: Boolean,
             ) = Unit
             override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) = Unit
             override fun onTrailerFinished() = Unit

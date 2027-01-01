@@ -102,7 +102,15 @@ class PlaybackSeriesQueue(
     var chaptersSettled: Boolean = false
         private set
     private var externalSegments: VelvetBrainClient.EpisodeSegments = VelvetBrainClient.EpisodeSegments.EMPTY
-    val suppressUpNext: Boolean get() = externalSegments.suppressUpNext
+    val suppressUpNext: Boolean get() = externalSegments.suppressUpNext || morePartsFollow
+
+    /** The playing file is an earlier part of a split episode: its end is not the episode's. */
+    var morePartsFollow: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            segVersion++
+        }
 
     /** The Brain's segment lookup for the current episode has answered (or given up). */
     var externalSettled: Boolean = false
@@ -562,7 +570,7 @@ class PlaybackSeriesQueue(
         if (durKey == creditsCacheDur && segVersion == creditsCacheVersion) return
         creditsCacheDur = durKey
         creditsCacheVersion = segVersion
-        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS || externalSegments.suppressUpNext) {
+        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS || suppressUpNext) {
             creditsCacheExact = false
             creditsCacheWindowSecs = 0.0
             return
@@ -607,7 +615,7 @@ class PlaybackSeriesQueue(
         durationSecs: Double,
         todayIso: String = LocalDate.now().toString(),
     ): NextEpisode? {
-        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS) return null
+        if (durationSecs < MIN_DURATION_FOR_WINDOWS_SECS || morePartsFollow) return null
         val leadWindow = maxOf(PRE_RESOLVE_WINDOW_SECS, creditsWindowSecs(durationSecs) + 25.0).coerceAtMost(210.0)
         if ((durationSecs - positionSecs) > leadWindow) return null
         val nxt = nextEpisode(todayIso) ?: return null
@@ -780,9 +788,9 @@ class PlaybackSeriesQueue(
             .put("container_season", containerSeason)
             .put("current_episode", currentEpisode)
             .put("episode_title", episodeTitle)
-            .put("credits_window_secs", if (suppressCredits || externalSegments.suppressUpNext) 0.0 else creditsWindowSecs(durationSecs))
-            .put("credits_exact", !suppressCredits && !externalSegments.suppressUpNext && hasExactCreditsChapter(durationSecs))
-            .put("suppress_up_next", externalSegments.suppressUpNext)
+            .put("credits_window_secs", if (suppressCredits || suppressUpNext) 0.0 else creditsWindowSecs(durationSecs))
+            .put("credits_exact", !suppressCredits && !suppressUpNext && hasExactCreditsChapter(durationSecs))
+            .put("suppress_up_next", suppressUpNext)
             .put("buffering", buffering)
             .put("ended", ended)
             .put("current_still_path", currentStillPath ?: JSONObject.NULL)

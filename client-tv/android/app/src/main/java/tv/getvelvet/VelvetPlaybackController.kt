@@ -121,6 +121,8 @@ class VelvetPlaybackController(
         val lease: PlaybackLease? = null,
         /** Route classification from Brain (`local`, `brain_online`, `direct_online`, or `unknown`). */
         val streamRoute: String = "unknown",
+        /** Set when this file is one part of a split episode. */
+        val parts: EpisodeParts? = null,
     ) {
         /**
          * Cumulative seconds jumped forward via Skip Intro / Skip Recap in this session.
@@ -187,7 +189,16 @@ class VelvetPlaybackController(
             durationSecs: Double,
             ended: Boolean,
             firstFrameRendered: Boolean = true,
+            /** What [continuesAfterEnd] said about this end, asked while [session] still played. */
+            continuing: Boolean = false,
         )
+
+        /**
+         * True when [session], which just played to its end, is followed by another part of the
+         * same episode. After [onMediaClosing] the controller then holds [Mode.MEDIA] as for a
+         * fallback, until the host starts that part or calls [stop].
+         */
+        fun continuesAfterEnd(session: Session): Boolean = false
 
         /**
          * Called before telemetry, lease release, fallback, or close when a feature hits a
@@ -456,7 +467,7 @@ class VelvetPlaybackController(
             }
             if (playbackState == Player.STATE_ENDED) {
                 when (mode) {
-                    Mode.MEDIA -> close(ended = true)
+                    Mode.MEDIA -> endMedia()
                     Mode.TRAILER -> {
                         close(ended = false)
                         listener.onTrailerFinished()
@@ -2910,13 +2921,24 @@ class VelvetPlaybackController(
         listener.onPlaybackError(Mode.MEDIA, errorCodeName, failedSession, code)
     }
 
-    private fun closeCurrentMedia(ended: Boolean = false) {
+    private fun endMedia() {
+        val ending = session
+        if (ending == null || !videoVisible || !listener.continuesAfterEnd(ending)) return close(ended = true)
+        fallbackTitle = ending.title
+        fallbackBadge = ending.badge
+        closeCurrentMedia(ended = true, continuing = true)
+        holdMediaForFallback()
+    }
+
+    private fun closeCurrentMedia(ended: Boolean = false, continuing: Boolean = false) {
         val closing = session ?: return
         val snapshot = snapshot()
         // Stop or Play Next can land between two ticks. Sample before detaching the item.
         watchedForOutcome(SystemClock.elapsedRealtime(), closing)
         session = null
-        listener.onMediaClosing(closing, snapshot.positionSecs, snapshot.durationSecs, ended, snapshot.videoVisible)
+        listener.onMediaClosing(
+            closing, snapshot.positionSecs, snapshot.durationSecs, ended, snapshot.videoVisible, continuing,
+        )
     }
 
     private fun resetStreamState() {

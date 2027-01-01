@@ -318,6 +318,23 @@ class PlaybackSeriesQueueTest {
     }
 
     @Test
+    fun anEarlierPartOfASplitEpisodeOffersNoUpNext() {
+        val queue = PlaybackSeriesQueue(showContext(season = 1, episode = 6), 77001L)
+        queue.mergeSeries(sampleSeries())
+        assertTrue(queue.inCreditsWindow(890.0, 900.0, "2026-11-29"))
+        queue.morePartsFollow = true
+        assertFalse(queue.inCreditsWindow(890.0, 900.0, "2026-11-29"))
+        assertNull(queue.shouldPreResolve(890.0, 900.0, "2026-11-29"))
+        val earlier = JSONObject(queue.toEngineJson(900.0, "2026-11-29"))
+        assertTrue(earlier.getBoolean("suppress_up_next"))
+        assertEquals(0.0, earlier.getDouble("credits_window_secs"), 0.001)
+        assertEquals("the tray still knows it", 7, earlier.getJSONObject("next_episode").getInt("episode"))
+        queue.morePartsFollow = false
+        assertTrue(queue.inCreditsWindow(890.0, 900.0, "2026-11-29"))
+        assertEquals(7, queue.shouldPreResolve(890.0, 900.0, "2026-11-29")?.episode)
+    }
+
+    @Test
     fun bufferingFlagPreservesCreditsWindowForCountdownPause() {
         val queue = PlaybackSeriesQueue(showContext(season = 1, episode = 6), 77001L)
         queue.mergeSeries(sampleSeries())
