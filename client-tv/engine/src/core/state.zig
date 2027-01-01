@@ -5035,6 +5035,7 @@ pub const AppState = struct {
         const shelves = self.libraryShelves();
         if (idx >= folders + shelves.len) return;
         self.stopTrailerIfActive();
+        self.blurLibraryControls();
         self.library_shelf.set(if (idx < folders) "" else shelves[idx - folders].id);
         self.library_shelf_sort = null;
         self.focused_item_idx = 0;
@@ -5208,6 +5209,7 @@ pub const AppState = struct {
         self.clearFeed();
         self.feed_has_more = false;
         self.focused_item_idx = 0;
+        self.library_return = null; // another list of titles starts at its first
         if (self.screen_mode != .browse) {
             self.browse_feed_stale = true;
             return;
@@ -5220,8 +5222,9 @@ pub const AppState = struct {
 
     /// Watching something moves titles between watch states, and with them every page that goes by
     /// those. A smart playlist can too. Which ones do, only the Brain knows, and one can run empty or
-    /// have something for the first time.
+    /// have something for the first time. What a guest watches is not kept, so it moves nothing.
     fn refreshLibraryAfterWatching(self: *AppState) void {
+        if (self.household.guest()) return;
         // The end of playback comes through here as well.
         if (!self.playback.active) self.refreshLibraryShelves();
         const shelf = self.openLibraryShelf() != null;
@@ -5239,6 +5242,8 @@ pub const AppState = struct {
         idx: usize,
         /// The first page that answers, or null while it has not been asked for.
         gen: ?u32 = null,
+        /// The last page to look on, once one has reached `idx`.
+        last_page: ?u32 = null,
     };
 
     /// The reload after watching starts from the first page again, which may end before the title
@@ -5253,10 +5258,11 @@ pub const AppState = struct {
         self.library_return.?.id.set(item.id);
     }
 
-    /// A page of that reload is here: onto the title, or where it was when it is gone. Asks for the
-    /// next page while neither is there yet. Returns whether focus may have moved.
+    /// A page of that reload is here: onto the title, or where it was when it is gone. Titles that
+    /// arrived before it may have pushed it onto the next page, so that one is asked for as well, and
+    /// no more than that. Returns whether focus may have moved.
     fn returnToLibraryPlace(self: *AppState) bool {
-        const kept = self.library_return orelse return false;
+        const kept = if (self.library_return) |*k| k else return false;
         if (kept.gen != self.feed_gen or !library_filter.Scope.eql(kept.scope, self.libraryScope())) return false;
         const count = self.gridCount();
         self.focused_item_idx = @min(kept.idx, count -| 1);
@@ -5266,7 +5272,8 @@ pub const AppState = struct {
             self.library_return = null;
             return true;
         }
-        if (kept.idx >= count and self.feed_has_more) {
+        if (kept.last_page == null and kept.idx < count) kept.last_page = self.feed_page + 1;
+        if (self.feed_has_more and self.feed_page < kept.last_page orelse std.math.maxInt(u32)) {
             if (!self.feedPendingForCurrent()) self.requestFeed(self.feed_page + 1, true);
         } else {
             self.library_return = null;
@@ -5281,7 +5288,7 @@ pub const AppState = struct {
 
     /// Asks which smart playlists have something now. The shell answers only if that changed.
     fn refreshLibraryShelves(self: *AppState) void {
-        if (self.library_enabled) self.pushCommand("{\"cmd\":\"load_discovery\",\"after_watching\":true}");
+        if (self.library_enabled and !self.household.guest()) self.pushCommand("{\"cmd\":\"load_discovery\",\"after_watching\":true}");
     }
 
     pub fn clearLibraryFilters(self: *AppState) void {
@@ -6054,7 +6061,7 @@ pub const AppState = struct {
         post_action: PostEpisodeAction,
     };
 
-    fn captureFocus(self: *const AppState) FocusSnapshot {
+    pub fn captureFocus(self: *const AppState) FocusSnapshot {
         return .{
             .screen_mode = self.screen_mode,
             .section = self.section,
@@ -9535,7 +9542,10 @@ pub const AppState = struct {
         if (!self.browse_feed_stale) return;
         self.browse_feed_stale = false;
         if (self.section.isBrowsable()) self.requestFeed(1, false);
-        if (self.library_return) |*kept| kept.gen = self.feed_gen;
+        if (self.library_return) |*kept| {
+            kept.gen = self.feed_gen;
+            kept.last_page = null;
+        }
     }
 
     // ---------------------------------------------------------------- Folder cards

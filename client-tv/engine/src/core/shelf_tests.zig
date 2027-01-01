@@ -497,10 +497,11 @@ test "a playlist read again after watching is back on the title, however far dow
     at(&app, 2); // movie:4
     try page(&app, 1, &.{ 2, 3, 5, 6, 7, 8, 11, 12 }, true);
     try t.expectEqualStrings("movie:5", app.focusedItem().?.id);
+    try page(&app, 2, &.{ 13, 14, 15, 16 }, false);
+    try t.expectEqualStrings("movie:5", app.focusedItem().?.id);
     try t.expectEqual(@as(?AppState.LibraryReturn, null), app.library_return);
 
     // Whoever moves meanwhile is not taken back.
-    try page(&app, 2, &.{ 13, 14, 15, 16 }, false);
     at(&app, 10);
     try page(&app, 1, &.{ 2, 3, 5, 6, 7, 8, 11, 12 }, true);
     app.onDpad(.left);
@@ -522,4 +523,141 @@ test "a playlist read again after watching is back on the title, however far dow
     try app.answerFeed("{\"feed\":\"library:shelf:new:recent\",\"items\":[{\"id\":\"movie:9\",\"kind\":\"movie\",\"title\":\"Nine\"}," ++
         "{\"id\":\"movie:1\",\"kind\":\"movie\",\"title\":\"One\"},{\"id\":\"movie:2\",\"kind\":\"movie\",\"title\":\"Two\"}]}", false, app.feed_gen);
     try t.expectEqual(@as(usize, 2), app.focused_item_idx);
+}
+
+/// On this title of the open playlist, with its reload after watching asked for.
+fn watchAt(app: *AppState, idx: usize) void {
+    app.focus_zone = .content_grid;
+    app.focused_item_idx = idx;
+    app.setPlaybackState(true, false, 0, 100, "T", "");
+    drain(app);
+    app.setPlaybackState(false, false, 0, 0, "", "");
+    drain(app);
+}
+
+test "a title pushed onto the next page is found there, and one that is gone costs one page more" {
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try openCollections(&app, discovery(SHELVES));
+    try page(&app, 1, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, true);
+
+    // Something new came in before the last one of the page.
+    watchAt(&app, 7);
+    try page(&app, 1, &.{ 9, 1, 2, 3, 4, 5, 6, 7 }, true);
+    try expectSent(&app, "load_feed", &.{"\"page\":2,\"append\":true"});
+    try page(&app, 2, &.{ 8, 11, 12, 13, 14, 15, 16, 17 }, true);
+    try t.expectEqualStrings("movie:8", app.focusedItem().?.id);
+    try t.expectEqual(@as(?AppState.LibraryReturn, null), app.library_return);
+    try expectSent(&app, "load_feed", &.{});
+
+    // Gone altogether, with any number of pages left to look on.
+    watchAt(&app, 8);
+    try page(&app, 1, &.{ 9, 1, 2, 3, 4, 5, 6, 7 }, true);
+    try expectSent(&app, "load_feed", &.{"\"page\":2,\"append\":true"});
+    try page(&app, 2, &.{ 11, 12, 13, 14, 15, 16, 17, 18 }, true);
+    try expectSent(&app, "load_feed", &.{"\"page\":3,\"append\":true"});
+    // Reported again while that page is on its way: the count starts over with the reload.
+    try app.setHistoryActionJson("{\"action\":\"watch_changed\",\"ok\":true,\"media_id\":\"movie:8\"}");
+    drain(&app);
+    for ([_][]const u8{ &.{ 9, 1, 2, 3 }, &.{ 4, 5, 6, 7 }, &.{ 11, 12, 13, 14 } }, 1..) |ids, n| {
+        var want: [32]u8 = undefined;
+        try page(&app, @intCast(n), ids, true);
+        try expectSent(&app, "load_feed", &.{try std.fmt.bufPrint(&want, "\"page\":{d},\"append\":true", .{n + 1})});
+    }
+    try page(&app, 4, &.{ 15, 16, 17, 18 }, true);
+    try expectSent(&app, "load_feed", &.{});
+    try t.expectEqual(@as(?AppState.LibraryReturn, null), app.library_return);
+    try t.expectEqualStrings("movie:11", app.focusedItem().?.id);
+}
+
+test "the wheel ends the way back to a title, a pointer at rest does not" {
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try openCollections(&app, discovery(SHELVES));
+    const first = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const second = [_]u8{ 11, 12, 13, 14, 15, 16, 17, 18 };
+    for ([_]pointer.PointerKind{ .wheel_up, .wheel_down }) |wheel| {
+        try page(&app, 1, &first, true);
+        try page(&app, 2, &second, false);
+        watchAt(&app, 10);
+        try page(&app, 1, &first, true);
+        _ = pointer.handle(&app, wheel, .content_grid, 0);
+        try t.expectEqual(@as(?AppState.LibraryReturn, null), app.library_return);
+        const here = app.focused_item_idx;
+        try page(&app, 2, &second, false);
+        try t.expectEqual(here, app.focused_item_idx);
+    }
+
+    watchAt(&app, 10);
+    try page(&app, 1, &first, true);
+    try t.expect(pointer.handle(&app, .hover, .content_grid, app.focused_item_idx));
+    try t.expect(!pointer.handle(&app, .hover, .content_grid, 99)); // nothing is there
+    try page(&app, 2, &second, false);
+    try t.expectEqualStrings("movie:13", app.focusedItem().?.id);
+
+    watchAt(&app, 10);
+    try page(&app, 1, &first, true);
+    try t.expect(pointer.handle(&app, .hover, .content_grid, 1));
+    try page(&app, 2, &second, false);
+    try t.expectEqual(@as(usize, 1), app.focused_item_idx);
+}
+
+test "Sort and Filter let go of focus when the pointer or another place takes it" {
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try openCollections(&app, discovery(BOTH));
+    try app.setFeedJson(feed("library:collections"), false);
+    for ([_]types.FocusZone{ .category_strip, .content_grid }) |zone| {
+        for (0..2) |control| {
+            try t.expect(pointer.handle(&app, .hover, .top_tabs, app.topTabCount() + control));
+            try t.expect(app.libraryControlFocused());
+            try t.expect(pointer.handle(&app, .hover, zone, 1));
+            try t.expectEqual(zone, app.focus_zone);
+            try t.expect(!app.libraryControlFocused());
+        }
+    }
+    app.focusLibraryFilterPill();
+    app.openLibraryPlace(2);
+    try t.expect(!app.libraryControlFocused());
+}
+
+test "what a guest watches asks for no playlists" {
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson("{\"action\":\"profiles\",\"ok\":true,\"active_id\":\"guest\",\"profiles\":[{\"id\":\"guest\",\"name\":\"Guest\"}]}");
+    try openCollections(&app, discovery(SHELVES));
+    try page(&app, 1, &.{ 1, 2, 3 }, false);
+    app.focus_zone = .content_grid;
+    app.setPlaybackState(true, false, 0, 100, "T", "");
+    drain(&app);
+    app.setPlaybackState(false, false, 0, 0, "", "");
+    while (app.popCommand()) |sent| {
+        defer t.allocator.free(sent);
+        for ([_][]const u8{ "load_discovery", "load_feed", "fetch_library_facets" }) |cmd|
+            try t.expect(std.mem.find(u8, sent, cmd) == null);
+    }
+    app.setPlaybackState(true, false, 0, 100, "T", "");
+    drain(&app);
+    app.onDpad(.home);
+    try expectSent(&app, "load_discovery", &.{});
+}
+
+test "filters that change on the way back from Details start the wall at its first title" {
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try openCollections(&app, discovery(SHELVES));
+    try app.setLibraryFacetsJson("{\"section\":\"shelf:new\",\"genres\":[\"Family\"]}");
+    app.library_filter.picks.getPtr(.genre).set("Family");
+    try page(&app, 1, &.{ 1, 2, 3 }, false);
+    app.focus_zone = .content_grid;
+    app.focused_item_idx = 2;
+    app.onDpad(.long_select);
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":true,\"media_id\":\"movie:3\",\"watched\":true}");
+    try t.expect(app.library_return != null);
+    // The last title of that genre was the one just watched.
+    try app.setLibraryFacetsJson("{\"section\":\"shelf:new\",\"genres\":[\"Crime\"]}");
+    try t.expect(!app.library_filter.active());
+    app.onDpad(.back);
+    try page(&app, 1, &.{ 1, 2, 3 }, false);
+    try t.expectEqual(@as(usize, 0), app.focused_item_idx);
 }

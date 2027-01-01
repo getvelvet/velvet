@@ -279,6 +279,9 @@ class MainActivity :
     /** Re-reads left for this catalog while an addon's manifest is still loading in the Brain. */
     private var addonWarmRetriesLeft = 0
     private val addonWarmRetry = Runnable { loadDiscovery(warmRetry = true) }
+    /** True while a catalog asked for to be applied whole, not only for its smart playlists, is on its way. */
+    private var fullDiscoveryInFlight = false
+    private var libraryShelvesRefreshGeneration = 0
 
     // Stage 4B opt-in Wrestling section. Off: the engine sees the exact Brain catalog and this TV
     // never requests `/api/v1/wrestling/discovery`.
@@ -1836,6 +1839,7 @@ class MainActivity :
 
     private fun interruptPendingDiscovery() {
         discoveryCheckGeneration++
+        fullDiscoveryInFlight = false
         catalogDiscoveryGeneration++
         cancelAddonWarmRetry()
         if (animeDiscoveryPending) {
@@ -1914,12 +1918,17 @@ class MainActivity :
 
     /**
      * Something was watched, so a smart playlist may have run empty or have something for the first
-     * time. Nothing else of the catalog goes by that, and no answer changes nothing.
+     * time. Nothing else of the catalog goes by that, and no answer changes nothing. One read does for
+     * all that wait for the same progress.
      */
     private fun refreshLibraryShelves() {
         val owner = brain.viewer
+        val generation = ++libraryShelvesRefreshGeneration
         progressGate.runAfterAllProgress {
-            if (owner === brain.viewer && !isDestroyed) loadDiscovery(afterWatching = true)
+            if (generation != libraryShelvesRefreshGeneration || owner !== brain.viewer || isDestroyed) return@runAfterAllProgress
+            // A whole catalog on its way may have been put together before. This read takes its place,
+            // so it has to bring all of it too, and like a retry it replaces the one on screen in one step.
+            loadDiscovery(warmRetry = fullDiscoveryInFlight, afterWatching = !fullDiscoveryInFlight)
         }
     }
 
@@ -1938,8 +1947,10 @@ class MainActivity :
             addonWarmRetriesLeft = ADDON_WARM_RETRIES
         }
         val checkGen = ++discoveryCheckGeneration
+        fullDiscoveryInFlight = !afterWatching
         brain.fetchDiscovery { result ->
             if (checkGen != discoveryCheckGeneration) return@fetchDiscovery
+            fullDiscoveryInFlight = false
             result.onSuccess { (raw, catalog) ->
                 if (catalog.optJSONArray("categories") == null) return@onSuccess
                 val library = catalog.optJSONObject("library")

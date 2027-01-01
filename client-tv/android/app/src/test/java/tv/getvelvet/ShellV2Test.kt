@@ -25,6 +25,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /** The v2 engine commands, driven through the real activity against a fake brain. */
@@ -36,6 +37,8 @@ class ShellV2Test {
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
     @Volatile private var discoveryBody = """{"categories":[]}"""
     @Volatile private var animeBody = "{}"
+    /** Holds back the answer to the next catalog read. */
+    @Volatile private var discoveryHold: CountDownLatch? = null
 
     @Before
     fun startBrain() {
@@ -56,7 +59,9 @@ class ShellV2Test {
                         """{"work_id":42,"total_units":1,"units":[],"item":{"id":"al:42","kind":"anime","title":"Show"}}"""
                     "/api/v1/works/42/units?inline_specials=1&owned_only=1&from=1&limit=100" ->
                         """{"units":[{"unit":1}],"total":1}"""
-                    "/api/v1/discovery" -> discoveryBody
+                    "/api/v1/discovery" -> discoveryBody.also {
+                        discoveryHold?.also { discoveryHold = null }?.await(5, TimeUnit.SECONDS)
+                    }
                     "/api/v1/anime/discovery" -> animeBody
                     "/api/v1/series/105248?inline_specials=1" -> SERIES
                     "/api/v1/series/tt0944947?inline_specials=1" -> IMDB_SERIES
@@ -231,6 +236,58 @@ class ShellV2Test {
         await("the merged catalog") { engine.discovery.size == 2 }
         assertTrue("addoncat:lists:movie:top" in engine.discovery[1] && "lens:season" in engine.discovery[1])
         assertFalse(JSONObject(engine.discovery[1]).has("after_watching"))
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun whatWasWatchedNeverTakesAWholeCatalogsPlaceWithLess() {
+        fun body(vararg shelves: String) = """{"categories":[{"id":"trending_movies"}],"library":{"enabled":true,"shelves":[""" +
+            shelves.joinToString(",") { """{"id":"$it","label":"$it","feed":"library:shelf:$it"}""" } + "]}}"
+        discoveryBody = body("new", "noir")
+        animeBody = """{"categories":[{"id":"lens:season","section":"anime"}]}"""
+        val controller = boot()
+        val activity = controller.get()
+        val engine = Recorder().also { activity.engine = it }
+        await("the first merge") { engine.discovery.any { "lens:season" in it } }
+        settle()
+        engine.discovery.clear()
+        fun watched() = activity.onEngineCommand("""{"cmd":"load_discovery","after_watching":true}""")
+
+        // A reconnect asks for all of it, and the film that just ended for the playlists, twice.
+        val hold = CountDownLatch(1)
+        discoveryHold = hold
+        val before = discoveryReads()
+        activity.onBrainVerified()
+        await("the whole catalog is asked for") { discoveryReads() == before + 1 }
+        discoveryBody = body("noir")
+        watched()
+        watched()
+        await("the newest catalog") { engine.discovery.isNotEmpty() }
+        hold.countDown()
+        settle()
+        val now = engine.discovery.single()
+        assertFalse(now, JSONObject(now).has("after_watching"))
+        assertTrue("with the Anime tabs, in one step", "lens:season" in now)
+        assertFalse("the older answer never comes back", "library:shelf:new" in now)
+
+        // It has settled, so the next one is about the playlists alone again.
+        discoveryBody = body("new")
+        watched()
+        await("the playlists") { engine.discovery.size == 2 }
+        assertTrue(JSONObject(engine.discovery[1]).getBoolean("after_watching"))
+
+        // Nor does one that was interrupted count as still on its way.
+        val cut = CountDownLatch(1)
+        discoveryHold = cut
+        val reads = discoveryReads()
+        activity.onBrainVerified()
+        await("another whole catalog is asked for") { discoveryReads() == reads + 1 }
+        MainActivity::class.java.getDeclaredMethod("interruptPendingDiscovery").apply { isAccessible = true }.invoke(activity)
+        discoveryBody = body("noir")
+        watched()
+        await("the playlists after that") { engine.discovery.size == 3 }
+        cut.countDown()
+        assertTrue(JSONObject(engine.discovery[2]).getBoolean("after_watching"))
         controller.pause().stop().destroy()
     }
 

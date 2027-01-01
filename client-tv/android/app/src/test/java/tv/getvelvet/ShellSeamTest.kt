@@ -4602,7 +4602,8 @@ class ShellSeamTest {
         assertTrue("progress POST started", arrived.await(5, TimeUnit.SECONDS))
         engine.feeds.clear()
         requests.clear()
-        command("""{"cmd":"load_discovery","after_watching":true}""")
+        // The end of playback and the Brain's word on it each ask for the playlists.
+        repeat(3) { command("""{"cmd":"load_discovery","after_watching":true}""") }
         command("""{"cmd":"load_feed","feed":"library:shelf:new","page":1,"append":false}""")
         command("""{"cmd":"fetch_library_facets","section":"shelf:new"}""")
         settle()
@@ -4613,6 +4614,8 @@ class ShellSeamTest {
         // In its own order, which only the Brain knows.
         assertTrue(requests.none { "sort" in it.first })
         await("page and lists") { engine.feeds.isNotEmpty() && engine.libraryFacets.isNotEmpty() }
+        settle()
+        assertEquals("one read does for all of them", 1, requests.count { it.first == waiting[0] })
     }
 
     @Test

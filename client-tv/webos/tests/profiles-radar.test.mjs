@@ -4652,7 +4652,9 @@ const withShelves = (...ids) => ({ categories: [shelf("trending_movies")],
 const shelfShell = async () => {
   const tv = shell(sam);
   tv.catalog = withShelves("new", "noir");
-  tv.server.route = req => req.path === "discovery" && response(tv.catalog);
+  tv.route = req => req.path === "discovery" ? response(tv.catalog)
+    : req.path === "anime/discovery" && response({ categories: [{ ...shelf("lens:season"), section: "anime" }] });
+  tv.server.route = tv.route;
   tv.fed = () => tv.feeds.filter(f => f.kind === ABI.FeedKind.discovery).map(f => f.data);
   tv.settle = async () => { for (let i = 0; i < 6; i++) await flush(); };
   tv.watched = async () => { tv.executeCommand({ cmd: "load_discovery", after_watching: true }); await tv.settle(); };
@@ -4670,25 +4672,65 @@ test("watching something asks for the playlists again, and the engine hears of i
   assert.deepEqual(reads(), [base + 1, anime], "the anime catalog does not go by what was watched");
   assert.equal(tv.fed().length, fed, "nothing came or went");
 
-  tv.catalog = { ...withShelves("noir"), categories: [] };
+  tv.catalog = withShelves("noir");
   await tv.watched();
   assert.equal(tv.fed().length, fed + 1);
   const now = tv.fed().at(-1);
   assert.equal(now.after_watching, true);
   assert.deepEqual(now.library.shelves.map(s => s.id), ["noir"]);
-  assert.deepEqual(now.categories.map(c => c.id), ["trending_movies"], "the rest of the catalog stays");
+  assert.deepEqual(now.categories.map(c => c.id), ["trending_movies", "lens:season"], "the rest of the catalog stays");
 
   // No answer changes nothing.
   tv.server.route = req => req.path === "discovery" && response({ error: "down" }, 503);
   await tv.watched();
   assert.equal(tv.fed().length, fed + 1);
-  tv.server.route = req => req.path === "discovery" && response(tv.catalog);
+  tv.server.route = tv.route;
 
   // Read for any other reason, the catalog always reaches the engine, and says nothing of watching.
   tv.executeCommand({ cmd: "load_discovery" });
   await tv.settle();
   assert.equal(tv.fed().length, fed + 2);
   assert.ok(!("after_watching" in tv.fed().at(-1)));
+});
+
+test("a list that came or went with the playlists makes it a new catalog, whole and in one step", async () => {
+  const tv = await shelfShell();
+  const fed = tv.fed().length;
+  const anime = tv.requests("anime/discovery").length;
+  // The playlists are the same, so nothing else would tell.
+  tv.catalog = { ...tv.catalog, categories: [shelf("trending_movies"), shelf("addoncat:lists:movie:top")] };
+  await tv.watched();
+  assert.equal(tv.requests("anime/discovery").length, anime + 1);
+  assert.equal(tv.fed().length, fed + 1);
+  const now = tv.fed().at(-1);
+  assert.deepEqual(now.categories.map(c => c.id), ["trending_movies", "addoncat:lists:movie:top", "lens:season"]);
+  assert.ok(!("after_watching" in now));
+
+  // That is what the next one is compared with.
+  await tv.watched();
+  assert.equal(tv.fed().length, fed + 1);
+  assert.equal(tv.requests("anime/discovery").length, anime + 1);
+});
+
+test("a retry for a cold addon that is asked later than the playlists has the last word on them", async () => {
+  const tv = await shelfShell();
+  tv.document.hidden = false;
+  tv.catalog = { ...withShelves("new", "noir"), addon_catalogs_warming: true };
+  tv.executeCommand({ cmd: "load_discovery" });
+  await tv.settle();
+  const older = Promise.withResolvers();
+  tv.server.route = req => req.path === "discovery" ? older.promise : tv.route(req);
+  await tv.watched();
+  const fed = tv.fed().length;
+  tv.catalog = withShelves("noir");
+  tv.server.route = tv.route;
+  const [id, retry] = [...tv.timers].find(([, timer]) => timer.ms === 2500);
+  tv.timers.delete(id);
+  retry.fn();
+  await tv.settle();
+  older.resolve(response(withShelves("new")));
+  await tv.settle();
+  assert.deepEqual(tv.fed().slice(fed).map(c => c.library.shelves.map(s => s.id)), [["noir"]]);
 });
 
 test("the playlists are read after the progress just reported, and an older catalog never replaces them", async () => {
@@ -4740,6 +4782,29 @@ test("the playlists of the previous viewer never reach the next one", async () =
   held.resolve(response(withShelves("secret")));
   await tv.settle();
   assert.doesNotMatch(JSON.stringify(tv.fed().slice(fed)), /secret/);
+});
+
+test("a row of places that went before it was on screen is not measured on every frame", () => {
+  const { applySnapshots, applyFrameBlock, state, frame, el } = shell();
+  let reads = 0;
+  Object.defineProperty(el("category-strip-wrap"), "clientWidth", { get: () => { reads += 1; return 0; } });
+  const browse = { tabs: [{ id: 0, label: "Collections" }], tab: 0, initial_loaded: true, library_sort: "playlist",
+    library_sort_label: "Playlist", library_filter: { label: "Filter", active: false, focused: false },
+    strip: [{ id: "", label: "Folders" }, { id: "a", label: "a" }], strip_idx: 0 };
+  frame.section = ABI.Section.library;
+  frame.screen_mode = ABI.ScreenMode.detail;
+  applyFrameBlock();
+  applySnapshots({ browse });
+  assert.equal(state._placesNeedFit, true);
+  applySnapshots({ browse: { ...browse, strip: [] } });
+  assert.equal(state._placesNeedFit, false);
+  frame.screen_mode = ABI.ScreenMode.browse;
+  for (const needFit of [false, true]) {
+    state._placesNeedFit = needFit;
+    reads = 0;
+    for (let i = 0; i < 5; i++) applyFrameBlock();
+    assert.equal(reads, 0);
+  }
 });
 
 test("the places in Collections are whole pills around the open one, fitted once Browse is on screen", () => {

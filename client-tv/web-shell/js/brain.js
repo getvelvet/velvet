@@ -1706,8 +1706,9 @@
 
   // The base catalog has every section, so without it, or with one that cannot
   // be read down to its last entry, there is no catalog to show: the failure is
-  // the caller's, who keeps the shelves on screen.
-  BrainClient.prototype.getMergedDiscoveryRaw = function (wrestlingEnabled) {
+  // the caller's, who keeps the shelves on screen. Resolves with that catalog as the Brain sent it,
+  // and with all of them merged.
+  BrainClient.prototype.getMergedDiscovery = function (wrestlingEnabled) {
     var baseP = this.getDiscoveryRaw().then(function (raw) {
       var base = JSON.parse(raw);
       if (!base || !Array.isArray(base.categories) || !base.categories.every(isDiscoveryCategory)) {
@@ -1718,7 +1719,7 @@
     var animeP = this.getAnimeDiscoveryRaw().catch(function () { return null; });
     var wrestP = wrestlingEnabled ? this.getWrestlingDiscoveryRaw().catch(function () { return null; }) : Promise.resolve(null);
     return Promise.all([baseP, animeP, wrestP]).then(function (parts) {
-      return mergeDiscoveryPayloads(parts[0], parts[1], parts[2]);
+      return { base: parts[0], merged: mergeDiscoveryPayloads(parts[0], parts[1], parts[2]) };
     });
   };
 

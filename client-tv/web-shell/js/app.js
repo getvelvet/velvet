@@ -181,6 +181,7 @@
     discoveryBusy: false, // a whole catalog is on its way
     discoveryRaw: "", // the catalog on screen, and what of it a retry compares
     discoveryShown: "",
+    discoveryBase: "", // the same before the anime and wrestling catalogs were merged in
     libraryGen: 0,
     activeWorkId: 0,
     workSpines: Object.create(null),
@@ -1613,7 +1614,7 @@
     cancelPendingOkHold();
     cancelDiscoveryRetry();
     state.discoveryWarming = false;
-    state.discoveryRaw = state.discoveryShown = "";
+    state.discoveryRaw = state.discoveryShown = state.discoveryBase = "";
     if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
     if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = 0; }
     var input = $("search-input");
@@ -3937,7 +3938,10 @@
     if (strip.length > 0 && places) {
       setTransform("category-strip", "translate3d(0px, 0, 0)");
       if (stripMoved) fitPlaces(stripEl, b.strip_idx || 0);
-    } else if (strip.length > 0) scrollCategoryStripTo(b.strip_idx || 0);
+    } else {
+      state._placesNeedFit = false;
+      if (strip.length > 0) scrollCategoryStripTo(b.strip_idx || 0);
+    }
 
     updateWallEmpty();
   }
@@ -5751,7 +5755,8 @@
       fitTabs($("tab-bar"), (snaps.browse.tabs || []).length, snaps.browse.tab);
     }
     if (browseVisible && state._placesNeedFit && snaps.browse) {
-      if (snaps.browse.library_sort) fitPlaces($("category-strip"), snaps.browse.strip_idx || 0);
+      // A row that is not there never has a width, and would be measured on every frame.
+      if (snaps.browse.library_sort && snaps.browse.strip && snaps.browse.strip.length) fitPlaces($("category-strip"), snaps.browse.strip_idx || 0);
       else state._placesNeedFit = false;
     }
     setHidden("view-detail", sm !== SM.detail);
@@ -6585,7 +6590,8 @@
   }
 
   // Something was watched, so a smart playlist may have run empty or have something for the first
-  // time. Nothing else of the catalog goes by that, and no answer changes nothing.
+  // time. Nothing else of the catalog goes by that, and no answer changes nothing. When more did
+  // change, that is a new catalog, and all of it is asked for.
   function refreshLibraryShelves() {
     var brain = state.brain;
     var gen = state.libraryGen += 1;
@@ -6597,8 +6603,11 @@
       return brain.getDiscoveryRaw().then(brain.forViewer(function (raw) {
         // A catalog asked for since then knows better.
         if (gen !== state.libraryGen || catalogGen !== state.discoveryGen) return;
+        var base = JSON.parse(raw);
+        if (!base || !Array.isArray(base.categories)) return;
+        if (JSON.stringify(base.categories) !== JSON.stringify(JSON.parse(state.discoveryBase).categories)) return loadDiscovery();
         var catalog = JSON.parse(state.discoveryRaw);
-        var library = JSON.parse(raw).library;
+        var library = base.library;
         if (JSON.stringify(catalog.library) === JSON.stringify(library)) return;
         catalog.library = library;
         showDiscovery(JSON.stringify(catalog), catalog, true);
@@ -6615,7 +6624,8 @@
   function loadDiscovery(retry) {
     var brain = state.brain;
     var left = retry ? retry.left : DISCOVERY_RETRIES;
-    if (!retry) cancelDiscoveryRetry();
+    if (retry) state.discoveryGen += 1;
+    else cancelDiscoveryRetry();
     var gen = state.discoveryGen;
     state.discoveryBusy = true;
     // `seen`: this load or the one it retries has an answer on screen.
@@ -6626,9 +6636,11 @@
         if (brain.connected) loadDiscovery({ left: left - 1, seen: seen }).catch(function () {});
       }, DISCOVERY_RETRY_MS);
     }
-    return brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (raw) {
+    return brain.getMergedDiscovery(state.wrestlingEnabled).then(brain.forViewer(function (answer) {
       if (gen !== state.discoveryGen) return;
       state.discoveryBusy = false;
+      state.discoveryBase = answer.base;
+      var raw = answer.merged;
       var catalog = JSON.parse(raw);
       state.discoveryWarming = catalog.addon_catalogs_warming === true;
       // A retry that learned nothing new leaves the screen alone.
