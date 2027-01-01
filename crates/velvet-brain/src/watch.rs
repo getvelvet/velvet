@@ -17,7 +17,8 @@
 //! segment alone) is killed, reaped and its scratch removed. A generation directory that
 //! never made it into the session's slot (the request was cancelled mid-spawn) is removed
 //! when its guard drops. A session whose media nobody fetched for [`IDLE_TEARDOWN`]
-//! (playlist polling does not count) loses its child and scratch and is *parked*, all under
+//! (playlist polling does not count; a connected `/stream.mp4` reader whose browser still
+//! reports playback does) loses its child and scratch and is *parked*, all under
 //! the session's slot lock: a bare event-playlist poll then answers the last snapshot and
 //! never respawns `ffmpeg` — it checks the park under that same lock — and only a resume (or
 //! the night mix) at the viewer's position unparks it. Brain shutdown reaps every child,
@@ -892,7 +893,8 @@ pub struct Session {
     slot: tokio::sync::Mutex<GenSlot>,
     last_media: Mutex<Instant>,
     // A browser may already have buffered several minutes of media. Its
-    // accepted playhead updates prove activity without keeping a remux alive.
+    // accepted playhead updates prove activity. Alone they never keep a remux alive: only a
+    // `/stream.mp4` reader that is still connected does (see `reap_once`).
     last_progress: Mutex<Option<Instant>>,
     last_seen: Mutex<Instant>,
     /// The event playlist's media time zero (seconds into the title).
@@ -1175,6 +1177,15 @@ impl Session {
 
     pub(crate) fn report_activity(&self, stopped: bool) {
         *self.last_progress.lock().unwrap() = (!stopped).then(Instant::now);
+    }
+
+    /// The browser reported a moving playhead within [`IDLE_TEARDOWN`] (it reports every ten
+    /// seconds while playing, and once when it pauses).
+    pub(crate) fn reported_playing(&self) -> bool {
+        self.last_progress
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() <= IDLE_TEARDOWN)
     }
 
     pub fn media_idle(&self) -> Duration {
@@ -2888,6 +2899,16 @@ impl WatchService {
                 let mut slot = session.slot.lock().await;
                 // A media fetch that renewed the clock while we waited keeps its generation.
                 if session.media_idle() <= IDLE_TEARDOWN {
+                    continue;
+                }
+                // So does a stream just opened after a long pause, and one whose player is
+                // still playing from what the browser and the socket have buffered: at a low
+                // bitrate that is more than a minute between two chunks.
+                if slot
+                    .stream
+                    .as_ref()
+                    .is_some_and(|p| p.serves_viewer(IDLE_TEARDOWN, session.reported_playing()))
+                {
                     continue;
                 }
                 // Park only what had a generation: a session nobody started yet still
