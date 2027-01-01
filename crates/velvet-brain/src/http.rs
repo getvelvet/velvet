@@ -2411,6 +2411,9 @@ async fn resolve_stream(
                     None,
                 )
                 .await?;
+            let media_id = request.media_id.clone();
+            let season = request.season;
+            let episode = crate::parental::episode_number(request.episode, request.unit);
             match state
                 .resolve_streams_with_priority(
                     request,
@@ -2437,7 +2440,11 @@ async fn resolve_stream(
                     {
                         return Err(brain_no_internet_error());
                     }
-                    Ok(Json(resp).into_response())
+                    let response =
+                        crate::parts::for_viewer(&state, &media_id, season, episode, resp)
+                            .await
+                            .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+                    Ok(Json(response).into_response())
                 }
                 Err(err) if err.is::<crate::preflight::oracle::SpeculativeDebridDenied>() => {
                     Ok(StatusCode::NO_CONTENT.into_response())

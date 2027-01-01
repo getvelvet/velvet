@@ -6182,6 +6182,19 @@ components:
         ok: {const: true}
         received: {type: integer, minimum: 0}
         upserted: {type: integer, minimum: 0}
+    PartBookmark:
+      type: object
+      required: [candidate_id, start_secs]
+      properties:
+        candidate_id: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+        start_secs: {type: number, format: double, minimum: 0, description: Seek within this file in seconds.}
+    ResumePart:
+      allOf:
+        - {$ref: "#/components/schemas/PartBookmark"}
+        - type: object
+          required: [bookmark_secs]
+          properties:
+            bookmark_secs: {type: number, format: double, minimum: 0, description: Episode position accepted with this seek.}
     ProgressReport:
       allOf:
         - {$ref: "#/components/schemas/WatchProgress"}
@@ -6190,6 +6203,11 @@ components:
             playback_id: {type: [string, "null"]}
             event_seq: {type: [integer, "null"], format: int64, description: Rises with every report of this play.}
             viewer_id: {type: [string, "null"], description: Viewer at the start of playback.}
+            part_bookmark:
+              $ref: "#/components/schemas/PartBookmark"
+              description: >-
+                Send the current file and position, or the next file at zero when an earlier part ends.
+                An accepted write that omits this field or marks the episode watched clears the bookmark.
             timer_bookmark_secs:
               type: [number, "null"]
               format: double
@@ -7339,6 +7357,12 @@ components:
           items: {type: integer, minimum: 0}
           description: "If present, only these positions in `candidates` may be retried automatically."
         candidates: {type: array, items: {$ref: "#/components/schemas/StreamCandidate"}}
+        resume_part:
+          $ref: "#/components/schemas/ResumePart"
+          description: Resume only this viewer's exact file in `episode_parts`.
+        resume_from_start:
+          type: boolean
+          description: The saved file is unavailable. Ignore its position for every other source.
         episode_parts:
           type: array
           items: {$ref: "#/components/schemas/EpisodeParts"}

@@ -307,11 +307,7 @@ class MainActivity :
     /** The split copies among the automatic play's sources. */
     private var autoPlayParts: List<EpisodeParts> = emptyList()
 
-    /**
-     * Where a saved position inside a split episode really is. The Brain keeps one position per
-     * episode, not which file it belongs to. Used only while the saved position is still [bookmarkSecs].
-     */
-    private class PartBookmark(val bookmarkSecs: Double, val candidateId: String, val startSecs: Double)
+    /** Also covers reports still in flight and Brains predating resume_part. */
     private val partBookmarks = HashMap<String, PartBookmark>()
 
     /** The part that just played out, while the next one is opening and the player has no session. */
@@ -5119,7 +5115,8 @@ class MainActivity :
     ) {
         val response = resolved.json
         val engineJson = ServiceNotices.pickerJson(resolved.engineJson, streamId)
-        val protectedBookmarkSecs = if (startFromBeginning) context.resumeSecs() else 0.0
+        val saved = partBookmark(context, response)
+        val protectedBookmarkSecs = if (startFromBeginning) protectedStart(context, response, saved) else 0.0
         val primary = if (streamId == null) {
             response.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)
         } else null
@@ -5128,13 +5125,13 @@ class MainActivity :
         // The saved position can be in another file than the one automatic playback starts at: a
         // later part, or one of another copy. No backup can stand in for that one.
         val resumedFile = if (primary != null && initialStart == null) {
-            partBookmark(context)?.candidateId?.takeIf { it != primary.str("id") }
+            saved?.candidateId
                 ?.let { id -> copies.firstNotNullOfOrNull { it.at(id) } }
                 ?.candidate?.takeIf(StreamPayloads::isAutoPlayEligible)
         } else null
         val chosen = if (streamId != null) StreamPayloads.findCandidate(response, null, streamId) else resumedFile ?: primary
         val chosenPart = partOf(chosen)
-        val startSecs = initialStart ?: savedStart(context, chosenPart)
+        val startSecs = initialStart ?: savedStart(context, chosenPart, response, saved)
         autoPlayFallbacks.clear()
         autoPlayRetriedProviders.clear()
         autoPlayContext = null
@@ -5370,18 +5367,21 @@ class MainActivity :
         val startFresh = command.startFromBeginning || initialStart == 0.0
         val parts = EpisodeParts.of(resolved?.response, candidate)
         // A place in one part of a split episode means nothing in another.
-        fun samePart(from: VelvetPlaybackController.Session?) = (from?.parts?.number ?: 1) == (parts?.number ?: 1)
+        fun samePart(from: VelvetPlaybackController.Session?) =
+            if ((from?.parts?.number ?: 1) > 1 || (parts?.number ?: 1) > 1) from?.parts?.candidateId == parts?.candidateId
+            else true
+        val saved = context?.let { partBookmark(it, resolved?.response) }
         val startAt = when {
             startFresh -> 0.0
             initialStart != null -> initialStart
             switching -> if (samePart(activeSession)) playback.snapshot().positionSecs else 0.0
             interrupted != null -> if (samePart(interrupted.session)) interrupted.startSecs else 0.0
-            context != null -> savedStart(context, parts)
+            context != null -> savedStart(context, parts, resolved?.response, saved)
             else -> 0.0
         }
         val replaced = if (switching) activeSession else interrupted?.session
         val protectedBookmarkSecs =
-            if (startFresh) context?.resumeSecs() ?: 0.0 else replaced?.protectedBookmarkSecs ?: 0.0
+            if (startFresh) protectedStart(context, resolved?.response, saved) else replaced?.protectedBookmarkSecs ?: 0.0
         val protectedSkipOffsetSecs = if (startFresh) 0.0 else replaced?.protectedSkipOffsetSecs ?: 0.0
 
         val launch = candidate ?: command.url.takeIf {
@@ -5418,22 +5418,24 @@ class MainActivity :
     private fun partBookmarkKey(context: PlayContext): String =
         "${brain.viewer?.profileId}|${MediaIds.normalize(context.mediaId)}|${context.season}|${context.episode}"
 
-    /** The part [context]'s saved position is in, when this TV saved it and nothing moved it since. */
-    private fun partBookmark(context: PlayContext): PartBookmark? =
-        partBookmarks[partBookmarkKey(context)]?.takeIf { abs(it.bookmarkSecs - context.bookmarkSecs()) < 1.0 }
+    private fun partBookmark(context: PlayContext, response: JSONObject?): PartBookmark? {
+        if (brain.viewer?.guest == true || response?.optBoolean("resume_from_start") == true) return null
+        return partBookmarks[partBookmarkKey(context)]?.takeIf { abs(it.bookmarkSecs - context.bookmarkSecs()) < 1.0 }
+            ?: PartBookmark.from(response)
+    }
 
-    /**
-     * Where a source ([parts] when it is one part of a split copy) starts without an explicit
-     * time. A place in one part means nothing in another part or copy.
-     */
-    private fun savedStart(context: PlayContext, parts: EpisodeParts?): Double {
-        val saved = partBookmark(context)
-        return when {
+    private fun protectedStart(context: PlayContext?, response: JSONObject?, saved: PartBookmark?): Double =
+        if (saved != null || response?.optBoolean("resume_from_start") == true) BOOKMARK_PROTECT_SECS
+        else context?.resumeSecs() ?: 0.0
+
+    // A validated file seek also works before the ordinary 30-second resume threshold.
+    private fun savedStart(context: PlayContext, parts: EpisodeParts?, response: JSONObject?, saved: PartBookmark?): Double =
+        when {
             saved != null -> if (saved.candidateId == parts?.candidateId) saved.startSecs else 0.0
+            response?.optBoolean("resume_from_start") == true || response?.optJSONObject("resume_part") != null -> 0.0
             parts != null && parts.number > 1 -> 0.0
             else -> context.resumeSecs()
         }
-    }
 
     private fun sameUnit(a: PlayContext, b: PlayContext): Boolean =
         MediaIds.normalize(a.mediaId) == MediaIds.normalize(b.mediaId) && a.season == b.season && a.episode == b.episode
@@ -7121,16 +7123,17 @@ class MainActivity :
         // An audio-only misprobe can reach EOF without ever showing the episode.
         // The end of an earlier part is not the end of the episode.
         val completed = if (nextPart == null) ended && (firstFrameRendered || wasForcedWatched) else wasForcedWatched && !continuing
+        val advance = if (continuing && nextPart != null) prepareNextPart(FinishedPart(session, durationSecs), nextPart) else null
         if (session.viewer?.guest == true || firstFrameRendered || wasForcedWatched) {
             reportProgress(
                 session, positionSecs, durationSecs, ended = completed, refreshAfter = true,
                 forceWatched = completed || wasForcedWatched, playbackStopped = true, partEnded = nextPart != null,
+                afterReport = advance ?: {},
             )
         }
         val queue = playbackQueue
-        if (continuing && nextPart != null) {
-            playNextPart(FinishedPart(session, durationSecs), nextPart)
-        } else if (completed && queue != null) {
+        if (advance != null) return
+        if (completed && queue != null) {
             queue.ended = true
             if (session.viewer?.guest != true) queue.markEpisodeWatchedLocal(queue.currentSeason, queue.currentEpisode)
             playbackOverlayPostEpisode = true
@@ -7147,21 +7150,23 @@ class MainActivity :
         session.parts?.next != null && session.context != null && resumed && !playPending && owns(session) &&
             !yielded.isYielded(yieldKey(session))
 
-    /** Runs inside the player's own end-of-item handling, so the play itself is posted. */
-    private fun playNextPart(finished: FinishedPart, next: EpisodeParts) {
-        val context = finished.session.context ?: return
+    /** Keep Stop and handoff live, but let the final report land before replacing its lease. */
+    private fun prepareNextPart(finished: FinishedPart, next: EpisodeParts): (() -> Unit)? {
+        val context = finished.session.context ?: return null
         // The finished part's backups cannot stand in for this one.
         cancelPendingPlay()
         closeEnginePicker()
         val generation = playGeneration
         pendingPlay = if (activeManualChoice) PendingPlay.MANUAL else PendingPlay.AUTOMATIC
         finishedPart = finished
-        main.post {
-            if (isDestroyed || generation != playGeneration) return@post
-            if (resumed) {
-                playCandidate(next.candidate, context, generation, 0.0, switchFrom = finished.session, parts = next)
-            } else {
-                cancelPending()
+        return {
+            main.post {
+                if (isDestroyed || generation != playGeneration) return@post
+                if (resumed && owns(finished.session)) {
+                    playCandidate(next.candidate, context, generation, 0.0, switchFrom = finished.session, parts = next)
+                } else {
+                    cancelPending()
+                }
             }
         }
     }
@@ -7891,13 +7896,14 @@ class MainActivity :
         forceWatched: Boolean = session === forcedWatchedSession,
         playbackStopped: Boolean = false,
         partEnded: Boolean = false,
+        afterReport: () -> Unit = {},
     ) {
-        if (!owns(session)) return
+        if (!owns(session)) return afterReport()
         val guest = session.viewer?.guest == true
-        if (guest && session.lease == null && session.brainPlaybackId.isNullOrBlank()) return
-        val context = session.context ?: return
+        if (guest && session.lease == null && session.brainPlaybackId.isNullOrBlank()) return afterReport()
+        val context = session.context ?: return afterReport()
         // Another screen owns this title now: the TV's position is stale, so nothing is written.
-        if (yielded.isYielded(yieldKey(session))) return
+        if (yielded.isYielded(yieldKey(session))) return afterReport()
         val protectUntil = minOf(
             session.protectedBookmarkSecs,
             BOOKMARK_PROTECT_SECS + session.protectedSkipOffsetSecs,
@@ -7907,11 +7913,11 @@ class MainActivity :
                 TAG,
                 "Preserving prior bookmark (${session.protectedBookmarkSecs.toInt()}s) for ${context.mediaId} at ${positionSecs.toInt()}s (< ${protectUntil.toInt()}s)",
             )
-            return
+            return afterReport()
         }
         val report = ProgressReports.build(context, positionSecs, durationSecs, ended, forceWatched = forceWatched, guest = guest,
             morePartsFollow = session.parts?.next != null)
-            ?: return
+            ?: return afterReport()
         if (!guest) rememberPart(session, context, report, partEnded)
         if (!guest) echoProgressLocally(context, report, localWrite = true)
         if (playbackStopped) report.put("playback_stopped", true)
@@ -7920,7 +7926,7 @@ class MainActivity :
         val fenced = ProgressReports.fence(report, session.brainPlaybackId, ProgressReports.nextEventSeq(), profile.deviceId)
         if (guest) {
             // Renew or release the transient reservation. Never echo a Guest bookmark locally.
-            brain.postProgress(fenced)
+            brain.postProgress(fenced, onFinally = afterReport)
             return
         }
         // Only the outgoing report carries this play's measured time, even when it is zero.
@@ -7932,7 +7938,10 @@ class MainActivity :
         progressGate.onProgressStarted(canonicalKey, report)
         brain.postProgress(
             fenced,
-            onFinally = { progressGate.onProgressFinished(canonicalKey, report) },
+            onFinally = {
+                progressGate.onProgressFinished(canonicalKey, report)
+                afterReport()
+            },
         ) { ack ->
             responses.invalidate(title)
             if (ack.superseded) {
@@ -7960,9 +7969,14 @@ class MainActivity :
             partBookmarks.remove(key)
             return
         }
+        // An earlier file already played. Keep Continue Watching above its 1% cutoff
+        // even when the new file's clock has only advanced a few seconds.
+        if (parts.number > 1) report.put("percent", maxOf(2.0, report.getDouble("percent")))
         val at = report.getDouble("position_secs")
         val next = parts.next.takeIf { finished }
-        partBookmarks[key] = PartBookmark(at, (next ?: parts).candidateId, if (next != null) 0.0 else at)
+        val saved = PartBookmark(at, (next ?: parts).candidateId, if (next != null) 0.0 else at)
+        partBookmarks[key] = saved
+        report.put("part_bookmark", saved.report())
     }
 
     /**

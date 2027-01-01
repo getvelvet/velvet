@@ -1215,6 +1215,12 @@ Resolve sources, start a play and report how it went.
 only those positions in `candidates` may be retried automatically. `X-Velvet-Picker: 1` waits longer for
 season pack details in a manual picker. Accepts [speculative requests](#speculative-requests).
 
+For a split episode, `resume_part` pairs the viewer's episode position (`bookmark_secs`) with a seek
+inside one file (`start_secs`). Resume only that candidate, even when the seek is under 30 seconds.
+If it can't autoplay, start the first part at zero. When the saved file is missing or filtered out,
+`resume_from_start: true` tells the player to ignore the episode position even for a whole-file copy.
+Start Fresh and explicit seeks take precedence.
+
 - **Auth:** Household.
 - **Body:** [`StreamResolveRequest`](#shared-types) plus `cut?`.
 - **Returns:** `200` `StreamResolveResponse`. Ranked sources. An empty list is a normal answer; `204`
@@ -1542,6 +1548,12 @@ A writer that lost the playhead still gets `200`, with `applied: false` and a `r
 `owner_name`), `stale`, `guest`, `profile_changed` or `wrong_owner`. Pause on `superseded`; ignore `stale`.
 Set `playback_stopped` on the last report to release the lease.
 
+For a split episode, send `part_bookmark` with the current file's candidate ID (1–256 characters)
+and the reported position in seconds. When a part ends and another follows, keep the episode
+unwatched, cap its percent at 85 and send the next file's ID with `start_secs: 0`. The Brain
+pairs that seek with this report's `position_secs`. An accepted report that omits the bookmark
+or marks the episode watched clears the saved file. Guest and rejected reports leave it alone.
+
 - **Auth:** Household.
 - **Body:** `ProgressReport`
 
@@ -1551,6 +1563,7 @@ Set `playback_stopped` on the last report to release the lease.
     episode?: number | null, position_secs: number, duration_secs?: number | null, percent: number,
     watched: boolean, last_played: string, playback_id?: string | null, event_seq?: number | null,
     viewer_id?: string | null, timer_bookmark_secs?: number | null, device_id?: string | null,
+    part_bookmark?: {candidate_id: string, start_secs: number},
     playback_stopped?: boolean, watched_secs?: number | null, lease_id?: string | null
   }
   ```
@@ -1565,7 +1578,7 @@ Set `playback_stopped` on the last report to release the lease.
   ```
 
 - **Errors:**
-  - `400` No `media_id`, a bad position or an unknown viewer.
+  - `400` No `media_id`, a bad position, an invalid part bookmark or an unknown viewer.
   - `503` Storage unavailable.
 
 ### `POST /api/v1/progress/batch`
@@ -3793,7 +3806,8 @@ type StreamResolveResponse = {
   audio_mode?: string, preferred_audio_lang?: string, preferred_subtitle_lang?: string,
   season_plan?: SeasonPlan, elapsed_ms: number, auto_play: StreamCandidate | null,
   auto_fallback_indices?: number[], candidates: StreamCandidate[], episode_parts?: EpisodeParts[],
-  original_language?: string
+  resume_part?: {candidate_id: string, start_secs: number, bookmark_secs: number},
+  resume_from_start?: boolean, original_language?: string
 }
 type EpisodeParts = {
   total: number, parts: {candidate_id: string, part: number, title?: string}[]

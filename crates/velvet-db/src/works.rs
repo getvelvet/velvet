@@ -757,7 +757,7 @@ struct KeyEvidence {
 pub(crate) struct LegacyBridge {
     /// Rows written in this transaction, keyed like the legacy PK.
     written: HashMap<(String, Option<u16>, Option<u16>), WatchProgress>,
-    timers: HashSet<super::TimerStop>,
+    timers: HashSet<super::ProgressVersion>,
     /// Write order of `written` keys (first occurrence).
     order: Vec<(String, Option<u16>, Option<u16>)>,
     /// History removals in this transaction: title key, the spellings whose
@@ -781,12 +781,12 @@ impl LegacyBridge {
     }
 
     pub(crate) fn timer_stopped(&self, row: &WatchProgress) -> bool {
-        !self.timers.is_empty() && self.timers.contains(&super::TimerStop::from(row))
+        !self.timers.is_empty() && self.timers.contains(&super::ProgressVersion::from(row))
     }
 
     pub(crate) fn note_progress(&mut self, row: &WatchProgress, timed: bool) {
         if timed {
-            self.timers.insert(super::TimerStop::from(row));
+            self.timers.insert(super::ProgressVersion::from(row));
         }
         self.note_written(row);
     }

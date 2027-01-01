@@ -483,6 +483,99 @@ test("a next part that cannot open leaves playback instead of trying another cop
   assert.equal(state.player.active, false);
 });
 
+test("a new TV resumes the next file at the boundary and ten seconds into it", async () => {
+  const tv = await splitShell();
+  tv.show(10);
+  await tv.end();
+  const boundary = tv.reports.at(-1);
+  assert.equal(boundary.position_secs, 1195);
+  assert.deepEqual(boundary.part_bookmark, { candidate_id: "local:p2", start_secs: 0 });
+  tv.show(10);
+  tv.executeCommand({ cmd: "stop" });
+  await flush();
+  const early = tv.reports.at(-1);
+  assert.equal(early.position_secs, 10);
+  assert.ok(early.percent > 1, "still in Continue Watching");
+  assert.deepEqual(early.part_bookmark, { candidate_id: "local:p2", start_secs: 10 });
+
+  for (const report of [boundary, early]) {
+    const other = await splitShell();
+    other.executeCommand({ cmd: "stop" });
+    const resolve = other.brain.resolveStreamsRaw;
+    other.brain.resolveStreamsRaw = async () => JSON.stringify({
+      ...JSON.parse(await resolve()), resume_part: { ...report.part_bookmark, bookmark_secs: report.position_secs },
+    });
+    other.executeCommand(splitEpisode);
+    await flush();
+    await flush();
+    assert.deepEqual([other.plays.at(-1).stream_id, other.plays.at(-1).start_secs], ["local:p2", report.part_bookmark.start_secs]);
+    assert.equal(other.state.fallbackQueue.length, 0);
+    other.executeCommand({ ...splitEpisode, start_from_beginning: true });
+    await flush();
+    await flush();
+    assert.deepEqual([other.plays.at(-1).stream_id, other.plays.at(-1).start_secs], ["local:p1", 0]);
+    other.show(10);
+    other.executeCommand({ cmd: "stop" });
+    await flush();
+    assert.equal(other.reports.length, 0, "Start Fresh protects the other TV's bookmark");
+  }
+});
+
+test("a missing, vetoed or manually replaced part never transfers its time", async () => {
+  for (const mode of ["missing", "vetoed", "manual", "picker"]) {
+    const s = await splitShell();
+    s.executeCommand({ cmd: "stop" });
+    s.brain.indexProgress({ ...splitEpisode, watched: false, position_secs: 400, percent: 33 });
+    const resolve = s.brain.resolveStreamsRaw;
+    s.brain.resolveStreamsRaw = async () => {
+      const res = JSON.parse(await resolve());
+      if (mode === "missing") {
+        delete res.episode_parts;
+        res.auto_play = res.candidates[1];
+        res.resume_from_start = true;
+      } else {
+        res.resume_part = { candidate_id: "local:p2", start_secs: 400, bookmark_secs: 400 };
+        if (mode === "vetoed") res.candidates[2].veto = 1;
+        if (mode === "picker") res.auto_play = null;
+      }
+      return JSON.stringify(res);
+    };
+    s.executeCommand({ ...splitEpisode, stream_id: mode === "manual" ? "local:whole" : undefined });
+    await flush();
+    if (mode === "picker") s.executeCommand({ cmd: "play_stream", stream_id: "local:whole", resolve_id: s.state.resolvedSources.resolveId });
+    await flush();
+    await flush();
+    assert.deepEqual([s.plays.at(-1).stream_id, s.plays.at(-1).start_secs], [mode === "vetoed" ? "local:p1" : "local:whole", 0], mode);
+  }
+});
+
+test("switching from Part 2 to Part 2 of another copy starts at zero", async () => {
+  const s = await splitShell();
+  s.show(10);
+  await s.end();
+  s.show(400);
+  s.offer("p1", ["p1", "p2", "q1", "q2"], ["p1", "p2"], ["q1", "q2"]);
+  s.executeCommand({ ...splitEpisode, cmd: "fetch_streams", over_video: true });
+  await flush();
+  s.executeCommand({ cmd: "play_stream", stream_id: "local:q2", resolve_id: s.state.resolvedSources.resolveId });
+  await flush();
+  await flush();
+  assert.deepEqual([s.plays.at(-1).stream_id, s.plays.at(-1).start_secs], ["local:q2", 0]);
+});
+
+test("the next file cannot replace the lease before the previous stop lands", async () => {
+  const s = await splitShell();
+  const pending = Promise.withResolvers();
+  s.brain.postProgress = () => pending.promise;
+  s.show(10);
+  await s.end();
+  assert.deepEqual(ids(s.plays), ["local:p1"]);
+  s.executeCommand({ cmd: "stop" });
+  pending.resolve({ applied: true });
+  await flush();
+  assert.deepEqual(ids(s.plays), ["local:p1"]);
+});
+
 test("resuming a split episode returns to the part that was playing", async () => {
   const { plays, video, executeCommand, show, end } = await splitShell();
   show(10);
