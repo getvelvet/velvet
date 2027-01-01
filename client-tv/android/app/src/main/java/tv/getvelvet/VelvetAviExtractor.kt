@@ -72,7 +72,9 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
 
     override fun seek(position: Long, timeUs: Long) {
         indexBody = false
-        audio.forEach { it.seek(position, timeUs) }
+        // Media3 supplies the requested time even when the byte position is an earlier keyframe.
+        val keyframeUs = if (position > 0L) videoOnlyIndex?.getTimeUs(position) ?: C.TIME_UNSET else C.TIME_UNSET
+        audio.forEach { it.seek(position, timeUs, keyframeUs) }
         super.seek(position, timeUs)
     }
 
@@ -194,8 +196,8 @@ internal class VelvetAviExtractor(delegate: AviExtractor) : ForwardingExtractor(
 /** dwSampleSize > 0 counts fixed-size samples. A VBR stream instead counts chunks. */
 private class AviClock(scale: Int, rate: Int, sampleSize: Int) {
     val cbr = sampleSize > 0
-    var anchored = true
-        private set
+    private var baseUs = 0L
+    val anchored get() = baseUs != C.TIME_UNSET
     private val numerator = scale * C.MICROS_PER_SECOND
     private val denominator = rate.toLong() * maxOf(1, sampleSize)
     private val positions = LongList()
@@ -211,8 +213,8 @@ private class AviClock(scale: Int, rate: Int, sampleSize: Int) {
         }
     }
 
-    fun seek(position: Long) {
-        anchored = position == 0L || positions.size() > 0
+    fun seek(position: Long, keyframeUs: Long) {
+        baseUs = if (position == 0L || positions.size() > 0) 0L else keyframeUs
         // A video keyframe can land BETWEEN two audio chunks. Count only chunks strictly before it.
         val previous = Util.binarySearchFloor(positions, position, false, false)
         start = when {
@@ -224,7 +226,7 @@ private class AviClock(scale: Int, rate: Int, sampleSize: Int) {
 
     fun durationUs(units: Long): Long = Util.scaleLargeTimestamp(units, numerator, denominator)
 
-    fun timeUs(units: Long): Long = durationUs(start + units)
+    fun timeUs(units: Long): Long = baseUs + durationUs(start + units)
 }
 
 private class AviAudioOutput(
@@ -242,9 +244,9 @@ private class AviAudioOutput(
         } else super.format(format)
     }
 
-    fun seek(position: Long, timeUs: Long) {
-        clock?.seek(position)
-        frames?.reset(timeUs)
+    fun seek(position: Long, timeUs: Long, keyframeUs: Long) {
+        clock?.seek(position, keyframeUs)
+        frames?.reset(if (keyframeUs != C.TIME_UNSET) keyframeUs else timeUs)
         bytes = 0
     }
 
@@ -262,6 +264,9 @@ private class AviAudioOutput(
     }
 }
 
+// MPEG version, layer and sample rate. Bitrate and padding may vary between frames.
+private const val MPEG_HEADER_MASK = 0xFFFE0C00.toInt()
+
 /** A split header or payload survives any number of chunks. */
 private class MpegFrames(
     private val output: TrackOutput,
@@ -278,6 +283,7 @@ private class MpegFrames(
     private val header = MpegAudioUtil.Header()
     private var count = 0
     private var synced = false
+    private var confirmedHeader = 0
     private var skipped = 0L
     private var seekUs = 0L
     private var samples = 0L
@@ -316,7 +322,8 @@ private class MpegFrames(
         while (count - pos >= 4) {
             buffer.position = pos
             val bits = buffer.readInt()
-            if (!header.setForHeaderData(bits)) {
+            val masked = bits and MPEG_HEADER_MASK
+            if ((confirmedHeader != 0 && masked != confirmedHeader) || !header.setForHeaderData(bits)) {
                 synced = false
                 pos++
                 continue
@@ -334,8 +341,7 @@ private class MpegFrames(
                 if (remaining < size + 4) break
                 buffer.position = pos + size
                 val next = buffer.readInt()
-                // Match MPEG version, layer and sample rate, allowing variable bitrate and padding.
-                if ((bits xor next) and 0xFFFE0C00.toInt() != 0 || MpegAudioUtil.getFrameSize(next) < 0) {
+                if (next and MPEG_HEADER_MASK != masked || MpegAudioUtil.getFrameSize(next) < 0) {
                     // EOF comes on a later read. Retain just the last complete candidate
                     // across trailing padding, unless we find a stronger sync first.
                     pending.reset(size)
@@ -344,6 +350,8 @@ private class MpegFrames(
                     pos++
                     continue
                 }
+                // Keep the stream's own confirmed format across resyncs and seeks.
+                confirmedHeader = masked
             }
             synced = true
             pendingUs = C.TIME_UNSET

@@ -73,7 +73,7 @@ class VelvetAviExtractorTest {
         return list("strl", chunk("strh", header) + chunk("strf", format))
     }
 
-    /** One video keyframe before each audio chunk so seeks exercise the interleaved index. */
+    /** One video frame before each audio chunk so seeks exercise the interleaved index. */
     private fun avi(
         chunks: List<ByteArray>,
         vbr: Boolean = false,
@@ -83,6 +83,7 @@ class VelvetAviExtractorTest {
         sampleRate: Int = 48_000,
         suggestedBufferSize: Int = 0,
         videoOnlyIndex: Boolean = false,
+        keyframeInterval: Int = 1,
     ): ByteArray {
         val bytesPerSecond = if (pcm) sampleRate * 4 else 16_000
         val sampleSize = if (vbr) 0 else if (pcm) 4 else 1
@@ -111,15 +112,16 @@ class VelvetAviExtractorTest {
         val header = list("hdrl", main + video + audio)
         val media = ByteArrayOutputStream()
         val index = ByteArrayOutputStream()
-        fun add(id: String, bytes: ByteArray) {
+        fun add(id: String, bytes: ByteArray, keyframe: Boolean = true) {
             val offset = (if (absolute) 12 + header.size + 12 else 4) + media.size()
             if (!videoOnlyIndex || id == "00dc") {
-                index.write(little(16) { put(id.toByteArray()).putInt(16).putInt(offset).putInt(bytes.size) })
+                val flags = if (keyframe) 16 else 0
+                index.write(little(16) { put(id.toByteArray()).putInt(flags).putInt(offset).putInt(bytes.size) })
             }
             media.write(chunk(id, bytes))
         }
         for ((i, bytes) in chunks.withIndex()) {
-            add("00dc", little(4) { putInt(i) })
+            add("00dc", little(4) { putInt(i) }, keyframe = i % keyframeInterval == 0)
             add("01wb", bytes)
         }
         val idx1 = if (indexed) chunk("idx1", index.toByteArray()) else byteArrayOf()
@@ -325,6 +327,34 @@ class VelvetAviExtractorTest {
             assertFrames(frames, player.readUntil(), first = 3)
             assertEquals(72_000L, player.video.getSampleTimeUs(0))
         }
+    }
+
+    @Test
+    fun offKeyframeSeekWithVideoOnlyIndexStartsMp3AtVideoKeyframe() {
+        val frames = List(21) { frame(it) }
+        val player = Playback(avi(frames, videoOnlyIndex = true, keyframeInterval = 10))
+        player.seek(350_000)
+        assertFrames(frames, player.readUntil(), first = 10)
+        assertEquals(240_000L, player.video.getSampleTimeUs(0))
+    }
+
+    @Test
+    fun offKeyframeSeekWithVideoOnlyIndexCountsPcmBytesFromVideoKeyframe() {
+        // Alternating 12 and 36 ms chunks average 24 ms per video frame.
+        val chunks = List(22) { ByteArray(if (it % 2 == 0) 2304 else 6912) }
+        val player = Playback(avi(chunks, pcm = true, videoOnlyIndex = true, keyframeInterval = 10))
+        player.seek(350_000)
+        assertEquals(listOf(240_000L, 252_000L, 288_000L), player.readUntil(3).sampleTimesUs)
+        assertEquals(240_000L, player.video.getSampleTimeUs(0))
+    }
+
+    @Test
+    fun truncatedFinalFrameRejectsPayloadSyncAtAnotherSampleRate() {
+        val frames = List(4) { frame(it) }
+        val tail = frame(4).copyOf(192)
+        // A complete 144-byte MPEG-1 Layer III candidate at 32 kHz, 32 kbit/s.
+        ByteBuffer.wrap(tail).putInt(48, 0xFFFB1800.toInt())
+        assertFrames(frames, Playback(avi(frames + tail)).readUntil())
     }
 
     @Test
