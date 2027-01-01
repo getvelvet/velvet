@@ -114,23 +114,33 @@ fn title_key(id: &str) -> Option<TitleKey> {
     Some(TitleKey::Imdb(movie, imdb.to_owned()))
 }
 
-/// Fill one episode from the `.nfo` of a local copy. `named` says whether the
-/// provider gave the episode a title at all.
-fn overlay_episode(ep: &mut EpisodeItem, file: &LocalFile, unit: &LocalUnit, wins: bool) {
-    let unnamed = ep.title.trim().is_empty() || ep.title == format!("Episode {}", ep.episode);
-    if let Some(title) = &unit.title
-        && (wins || unnamed)
-    {
-        ep.title.clone_from(title);
+/// The fields shared by provider episodes and work-relative anime units.
+/// Coordinates and progress remain in the caller's numbering scheme.
+pub(crate) struct EpisodeFields<'a> {
+    pub number: u32,
+    pub title: &'a mut String,
+    pub overview: &'a mut String,
+    pub air_date: &'a mut Option<String>,
+    pub runtime_mins: &'a mut Option<u16>,
+    pub still_path: &'a mut Option<String>,
+}
+
+impl EpisodeFields<'_> {
+    pub(crate) fn overlay(self, state: &BrainState, file: &LocalFile, unit: &LocalUnit) {
+        let wins = state.nfo_wins(&file.library_id, unit.locked);
+        let unnamed =
+            self.title.trim().is_empty() || *self.title == format!("Episode {}", self.number);
+        if let Some(title) = &unit.title
+            && (wins || unnamed)
+        {
+            self.title.clone_from(title);
+        }
+        settle_text(self.overview, &unit.overview.clone().map(|v| (v, wins)));
+        settle(self.air_date, &unit.aired.clone().map(|v| (v, wins)));
+        let runtime = unit.runtime_mins.and_then(|m| u16::try_from(m).ok());
+        settle(self.runtime_mins, &runtime.map(|v| (v, wins)));
+        settle(self.still_path, &file.art.still.clone().map(|v| (v, wins)));
     }
-    settle_text(&mut ep.overview, &unit.overview.clone().map(|v| (v, wins)));
-    settle(&mut ep.air_date, &unit.aired.clone().map(|v| (v, wins)));
-    let runtime = unit.runtime_mins.and_then(|m| u16::try_from(m).ok());
-    settle(&mut ep.runtime_mins, &runtime.map(|v| (v, wins)));
-    settle(
-        &mut ep.still_path,
-        &file.art.still.clone().map(|v| (v, wins)),
-    );
 }
 
 /// Merge local copies of one show's episodes into `episodes`. A copy may add
@@ -150,7 +160,6 @@ pub(crate) fn merge_episodes(
         let Ok(episode) = u16::try_from(unit.episode) else {
             continue;
         };
-        let wins = state.nfo_wins(&file.library_id, unit.locked);
         let at = match episodes.iter().position(|ep| ep.episode == episode) {
             Some(at) => at,
             None if adds(unit) => {
@@ -170,7 +179,16 @@ pub(crate) fn merge_episodes(
             }
             None => continue,
         };
-        overlay_episode(&mut episodes[at], file, unit, wins);
+        let ep = &mut episodes[at];
+        EpisodeFields {
+            number: u32::from(episode),
+            title: &mut ep.title,
+            overview: &mut ep.overview,
+            air_date: &mut ep.air_date,
+            runtime_mins: &mut ep.runtime_mins,
+            still_path: &mut ep.still_path,
+        }
+        .overlay(state, file, unit);
     }
     episodes.sort_by_key(|ep| ep.episode);
 }

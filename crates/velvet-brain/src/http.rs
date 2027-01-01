@@ -1547,6 +1547,7 @@ fn is_prefetch_request(headers: &HeaderMap) -> bool {
 }
 
 async fn work_detail(
+    Query(query): Query<SeriesQuery>,
     State(state): State<Arc<BrainState>>,
     headers: HeaderMap,
     AxumPath(work_id): AxumPath<i64>,
@@ -1563,10 +1564,11 @@ async fn work_detail(
     } else {
         None
     };
-    checked_work_detail(&state, work_id, prefetch).await
+    checked_work_detail(&state, work_id, prefetch, query.inline()).await
 }
 
 async fn work_by_media(
+    Query(query): Query<SeriesQuery>,
     State(state): State<Arc<BrainState>>,
     headers: HeaderMap,
     AxumPath(media_id): AxumPath<String>,
@@ -1589,16 +1591,21 @@ async fn work_by_media(
         }
         Err(err) => return Err(api_error(StatusCode::NOT_FOUND, err)),
     };
-    checked_work_detail(&state, work_id, prefetch).await
+    checked_work_detail(&state, work_id, prefetch, query.inline()).await
 }
 
 async fn checked_work_detail(
     state: &Arc<BrainState>,
     work_id: i64,
     prefetch: bool,
+    inline: bool,
 ) -> Result<Response, ApiError> {
     state.check_media(&format!("work:{work_id}")).await?;
-    match Box::pin(crate::anime::fetch_work_detail(state, work_id)).await {
+    match Box::pin(crate::anime::work_detail_with_specials(
+        state, work_id, inline,
+    ))
+    .await
+    {
         Ok(mut body) => {
             state.check_catalog_card(&body.item).await?;
             let p = state.content_profile().await?;
@@ -1636,8 +1643,10 @@ async fn checked_work_detail(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct WorkUnitsQuery {
+    #[serde(flatten)]
+    series: SeriesQuery,
     from: Option<u32>,
     limit: Option<u32>,
 }
@@ -1651,10 +1660,16 @@ async fn work_units(
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
     }
     state.check_media(&format!("work:{work_id}")).await?;
-    crate::anime::fetch_work_units(&state, work_id, q.from.unwrap_or(1), q.limit.unwrap_or(24))
-        .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
+    crate::anime::work_units_with_specials(
+        &state,
+        work_id,
+        q.from.unwrap_or(1),
+        q.limit.unwrap_or(24),
+        q.series.inline(),
+    )
+    .await
+    .map(Json)
+    .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
 }
 
 async fn work_unit_timeline_get(

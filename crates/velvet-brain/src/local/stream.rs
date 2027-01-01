@@ -706,7 +706,9 @@ async fn unmatched(
                 |u| json!({"season": u.season, "episode": u.episode, "abs_episode": u.abs_episode}),
             )
             .collect();
+        let (hint, candidates) = super::tmdb_lookup::unmatched_guidance(&state, file);
         items.push(json!({
+            "hint": hint, "candidates": candidates,
             "media_id": format!("local:{}", file.file_id), "file_id": file.file_id, "uid": file.uid,
             "library_id": file.library_id, "title": file.title, "year": file.year, "kind": file.media_kind,
             "filename": filename(file), "size_bytes": file.revision.size_bytes,

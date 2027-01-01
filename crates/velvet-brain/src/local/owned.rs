@@ -414,3 +414,51 @@ impl OwnedLookup {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_titles_can_start_with_numbers_without_weakening_pin_learning() {
+        for (name, season, start, end) in [
+            ("The Pitt - S01E01 - 7-00 A.M.mkv", 1, 1, 1),
+            ("Mr. Robot - S04E01 - 401 Unauthorized.mkv", 4, 1, 1),
+            ("Halt and Catch Fire - S01E10 - 1984.mkv", 1, 10, 10),
+            ("30 Rock - S05E20-21 - 100.mkv", 5, 20, 21),
+        ] {
+            for episode in start..=end {
+                assert!(
+                    OwnedLookup::matches_episode(name, Some(season), episode, None),
+                    "{name}"
+                );
+            }
+            assert!(!OwnedLookup::matches_episode(
+                name,
+                Some(season),
+                end + 1,
+                None
+            ));
+            assert!(!OwnedLookup::matches_episode(
+                name,
+                Some(season + 1),
+                start,
+                None
+            ));
+            assert!(pins::episode_span(name).is_none(), "{name}");
+        }
+        for name in [
+            "Story.S01E02 [Part - 03].mkv",
+            "Show.S01E02.E04.mkv",
+            "Story - S01E02 - 100 [Part - 03].mkv",
+            "Story - S01E02 - 401 Unauthorized [E03].mkv",
+            "Story - 03 - S01E02 - 100.mkv",
+        ] {
+            assert!(
+                matches!(pins::indexed_episode(name), pins::IndexedEpisode::Invalid),
+                "{name}"
+            );
+            assert!(!OwnedLookup::matches_episode(name, Some(1), 2, None));
+        }
+    }
+}

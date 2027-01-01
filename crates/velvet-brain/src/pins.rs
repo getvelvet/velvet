@@ -1533,7 +1533,7 @@ pub(crate) enum IndexedEpisode {
 }
 
 pub(crate) fn indexed_episode(name: &str) -> IndexedEpisode {
-    if let Some((span, _)) = episode_span(name) {
+    if let Some((span, _)) = checked_episode_span(name, true) {
         return IndexedEpisode::Labeled(span);
     }
     let stem = name
@@ -1578,6 +1578,10 @@ fn season_episode_tokens(stem: &str) -> impl Iterator<Item = (u32, &str)> {
 /// Preserve explicit season labels for the planner. It applies the
 /// canonical crosswalk before admitting any episode to a learned pin.
 pub(crate) fn episode_span(path: &str) -> Option<(UnitSpan, f64)> {
+    checked_episode_span(path, false)
+}
+
+fn checked_episode_span(path: &str, indexed: bool) -> Option<(UnitSpan, f64)> {
     let Placement::Direct(span, confidence) =
         infer_placement(path, NumberingScheme::CourRelative, None)?
     else {
@@ -1597,6 +1601,16 @@ pub(crate) fn episode_span(path: &str) -> Option<(UnitSpan, f64)> {
         .to_ascii_lowercase();
     let stem = episode_stem(&name)?;
     let range = (span.unit_start, span.unit_end);
+    // In indexed files the field immediately following SxxEyy can be
+    // the title ("401 Unauthorized", even "100"). Only exempt that one
+    // separator. Bracketed labels and independent E-numbers still count,
+    // and automatic pin learning must corroborate every absolute field.
+    let title = indexed
+        .then(|| {
+            season_episode_tokens(&stem)
+                .find_map(|(_, tail)| range_with_tail(tail)?.1.strip_prefix(" - "))
+        })
+        .flatten();
     let disagrees = token_offsets(&stem, 'e')
         .filter(|s| s.starts_with(|ch: char| ch.is_ascii_digit()))
         .any(|s| {
@@ -1611,7 +1625,7 @@ pub(crate) fn episode_span(path: &str) -> Option<(UnitSpan, f64)> {
             };
             range_with_tail(s).is_none_or(|(other, _)| other != expected)
         })
-        || anchored_tokens(&stem).any(|s| anchored_range(s) != Some(range));
+        || anchored_tokens(&stem).any(|s| Some(s) != title && anchored_range(s) != Some(range));
     if disagrees {
         return None;
     }

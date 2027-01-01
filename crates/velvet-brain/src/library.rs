@@ -295,6 +295,7 @@ fn merge_into(existing: &mut BrowseEntry, incoming: BrowseEntry) {
         existing.card.certification.clone(),
         incoming.card.certification.clone(),
     );
+    let anime = existing.card.kind == MediaKind::Anime || incoming.card.kind == MediaKind::Anime;
     let incoming_richer = card_richness(&incoming.card) > card_richness(&existing.card);
     if incoming_richer {
         let mut next = incoming.card;
@@ -326,6 +327,9 @@ fn merge_into(existing: &mut BrowseEntry, incoming: BrowseEntry) {
             existing.card.id = incoming.card.id;
         }
         existing.card.certification = cert;
+    }
+    if anime {
+        existing.card.kind = MediaKind::Anime;
     }
 }
 
@@ -367,63 +371,23 @@ pub(crate) async fn discovery_summary(
         return None;
     }
 
-    let mut has_movies = false;
-    let mut has_tv = false;
-    let mut has_anime = false;
-
-    if !enabled_locals.is_empty()
-        && let Ok(rows) = state.db.local_browse_rows().await
-    {
-        for row in rows {
-            if !crate::parental::local_library_allowed(profile, &row.file.library_id) {
-                continue;
-            }
-            match MediaKind::parse(&row.file.media_kind) {
-                Some(MediaKind::Movie) => has_movies = true,
-                Some(MediaKind::Series) => has_tv = true,
-                Some(MediaKind::Anime) => has_anime = true,
-                None => {}
-            }
-            if has_movies && has_tv && has_anime {
-                break;
-            }
-        }
-    }
-
-    if !(has_movies && has_tv && has_anime)
-        && !enabled_adapters.is_empty()
-        && let Ok(rows) = state.db.adapter_browse_rows(&enabled_adapters).await
-    {
-        for (item, _) in rows {
-            if !crate::parental::adapter_library_allowed(
-                profile,
-                &item.adapter_id,
-                &item.library_keys,
-            ) {
-                continue;
-            }
-            match MediaKind::parse(&item.media_kind) {
-                Some(MediaKind::Movie) => has_movies = true,
-                Some(MediaKind::Series) => has_tv = true,
-                Some(MediaKind::Anime) => has_anime = true,
-                None => {}
-            }
-            if has_movies && has_tv && has_anime {
-                break;
-            }
-        }
-    }
-
-    let mut sections = Vec::new();
-    if has_movies {
-        sections.push("movies".into());
-    }
-    if has_tv {
-        sections.push("tv".into());
-    }
-    if has_anime {
-        sections.push("anime".into());
-    }
+    let mut cards: Vec<_> = browse_entries(state, profile)
+        .await
+        .ok()?
+        .into_iter()
+        .map(|entry| entry.card)
+        .collect();
+    crate::wrestling::retain_visible_works(state, &mut cards).await;
+    state.filter_cards(profile, vec![&mut cards]).await.ok()?;
+    let sections = [
+        LibrarySection::Movies,
+        LibrarySection::Tv,
+        LibrarySection::Anime,
+    ]
+    .into_iter()
+    .filter(|section| cards.iter().any(|card| section.matches_kind(card.kind)))
+    .map(|section| section.as_str().to_owned())
+    .collect();
 
     let library_only = !crate::parental::external_sources_allowed(profile)
         || !state.has_external_streaming_source();
@@ -488,30 +452,16 @@ pub(crate) fn legacy_list_categories(
         .collect()
 }
 
-/// Live unified Library feed page. Never written to `brain_kv` or in-memory
-/// feed cache so rescans, syncs, parental changes, and progress reflect immediately.
-pub(crate) async fn fetch_library_feed_page(
-    state: &Arc<BrainState>,
-    feed: &str,
-    page: u32,
-    sort_override: Option<&str>,
-) -> Result<FeedPageResponse> {
-    let Some((section, sort)) = parse_library_feed(feed, sort_override) else {
-        bail!("unknown library feed");
-    };
-    let page = page.max(1);
-    let profile = state
-        .content_profile()
-        .await
-        .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
-
+/// Discovery and feeds must classify the same permitted, deduplicated titles
+/// before filtering by section or slicing a page. Never hydrate over the network here.
+async fn browse_entries(state: &BrainState, profile: &Profile) -> Result<Vec<BrowseEntry>> {
     let mut deduper = EntryDeduper::default();
 
     // 1. Live online local library files (filtered by library allowlist before dedup).
     if state.has_local_libraries() {
         let rows = state.db.local_browse_rows().await?;
         for row in rows {
-            if !crate::parental::local_library_allowed(&profile, &row.file.library_id) {
+            if !crate::parental::local_library_allowed(profile, &row.file.library_id) {
                 continue;
             }
             let added_epoch = local_added_epoch(row.file.revision.mtime_ns, &row.indexed_at);
@@ -526,9 +476,6 @@ pub(crate) async fn fetch_library_feed_page(
             let Some(card) = state.local_file_card(row.file) else {
                 continue;
             };
-            if !section.matches_kind(card.kind) {
-                continue;
-            }
             deduper.insert(BrowseEntry {
                 card,
                 added_epoch,
@@ -543,7 +490,7 @@ pub(crate) async fn fetch_library_feed_page(
         let rows = state.db.adapter_browse_rows(&enabled_adapters).await?;
         for (item, indexed_at) in rows {
             if !crate::parental::adapter_library_allowed(
-                &profile,
+                profile,
                 &item.adapter_id,
                 &item.library_keys,
             ) {
@@ -551,9 +498,6 @@ pub(crate) async fn fetch_library_feed_page(
             }
             let added_epoch = adapter_added_epoch(item.date_added.as_deref(), &indexed_at);
             let card = crate::adapters::media_item_from_adapter(&item, AdaptivePalette::default());
-            if !section.matches_kind(card.kind) {
-                continue;
-            }
             deduper.insert(BrowseEntry {
                 card,
                 added_epoch,
@@ -566,17 +510,45 @@ pub(crate) async fn fetch_library_feed_page(
 
     // 3. Batch-enrich from warm `catalog_items` (zero network calls) so matched titles
     //    immediately pick up local cached posters, backdrops, clearlogos, ratings & palettes.
-    let lookup_ids: Vec<String> = all
+    let mut lookup_ids: Vec<String> = all
         .iter()
         .filter(|e| !e.card.id.starts_with("local:") && !e.card.id.starts_with("adapter:"))
         .map(|e| e.card.id.clone())
         .collect();
+    // A show in a series folder may be catalogued under anime:<tmdb>,
+    // or as kind=anime on series:<tmdb>. Movies have a separate ID space.
+    for entry in &all {
+        if entry.card.id.starts_with("series:")
+            && let Some(id) = entry.card.ids.tmdb
+        {
+            lookup_ids.push(format!("anime:{id}"));
+        }
+    }
     if !lookup_ids.is_empty() {
         let refs: Vec<&str> = lookup_ids.iter().map(String::as_str).collect();
         if let Ok(warm) = state.db.get_catalog_items(&refs).await {
             for entry in &mut all {
-                if let Some(cached) = warm.get(&entry.card.id) {
+                let direct = warm.get(&entry.card.id);
+                let anime = entry
+                    .card
+                    .ids
+                    .tmdb
+                    .filter(|_| entry.card.id.starts_with("series:"))
+                    .and_then(|id| warm.get(&format!("anime:{id}")))
+                    .filter(|card| card.kind == MediaKind::Anime);
+                if let Some(cached) = anime.or(direct) {
                     let mut merged = cached.clone();
+                    if entry.card.kind != MediaKind::Series || merged.kind != MediaKind::Anime {
+                        merged.kind = entry.card.kind;
+                    }
+                    if anime.is_some()
+                        && let Some(original) = direct
+                    {
+                        merged.certification = stricter_certification(
+                            merged.certification,
+                            original.certification.clone(),
+                        );
+                    }
                     if merged.work_id.is_none() {
                         merged.work_id = entry.card.work_id;
                     }
@@ -610,6 +582,56 @@ pub(crate) async fn fetch_library_feed_page(
             }
         }
     }
+
+    // Work-only matches may not have a TMDb catalog card yet.
+    let work_ids: Vec<_> = all
+        .iter()
+        .filter(|e| e.card.kind == MediaKind::Series)
+        .filter_map(|e| e.card.work_id)
+        .collect();
+    if work_ids.is_empty() {
+        return Ok(all);
+    }
+    let anime_works: std::collections::HashSet<_> = state
+        .db
+        .get_works(&work_ids)
+        .await?
+        .into_iter()
+        .filter(|w| w.domain == velvet_proto::WorkDomain::Anime)
+        .map(|w| w.work_id)
+        .collect();
+    for entry in &mut all {
+        if entry.card.kind == MediaKind::Series
+            && entry
+                .card
+                .work_id
+                .is_some_and(|id| anime_works.contains(&id))
+        {
+            entry.card.kind = MediaKind::Anime;
+        }
+    }
+    Ok(all)
+}
+
+/// Live unified Library feed page. Never written to `brain_kv` or in-memory
+/// feed cache so rescans, syncs, parental changes, and progress reflect immediately.
+pub(crate) async fn fetch_library_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+    sort_override: Option<&str>,
+) -> Result<FeedPageResponse> {
+    let Some((section, sort)) = parse_library_feed(feed, sort_override) else {
+        bail!("unknown library feed");
+    };
+    let page = page.max(1);
+    let profile = state
+        .content_profile()
+        .await
+        .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
+
+    let mut all = browse_entries(state, &profile).await?;
+    all.retain(|entry| section.matches_kind(entry.card.kind));
 
     // A local poster must not hide that TMDb was never asked for its own.
     let unposted: std::collections::HashSet<String> = all
@@ -709,6 +731,9 @@ pub(crate) async fn fetch_library_feed_page(
             for (idx, maybe_item) in results {
                 if let Some(mut fresh) = maybe_item {
                     let prev = &items[idx];
+                    if prev.kind == MediaKind::Anime && fresh.kind == MediaKind::Series {
+                        fresh.kind = MediaKind::Anime;
+                    }
                     if fresh.work_id.is_none() {
                         fresh.work_id = prev.work_id;
                     }
@@ -1524,6 +1549,66 @@ mod tests {
             .unwrap();
         assert_eq!(cross.added_epoch, 250);
 
+        assert_eq!(cross.card.kind, MediaKind::Anime);
+
+        // Jellyfin labels the matched show as TV. Its anime work takes
+        // precedence without moving the local movie out of Movies.
+        let mut show = adapter_rows[0].0.clone();
+        show.media_kind = "series".into();
+        show.tmdb_id = Some(42);
+        show.work_id = Some(
+            state
+                .db
+                .create_work(&velvet_proto::WorkRecord::new(
+                    velvet_proto::EntityKind::Cour,
+                    velvet_proto::WorkDomain::Anime,
+                    "Show",
+                ))
+                .await
+                .unwrap(),
+        );
+        state.adapters.replace_configs(
+            &[(
+                "jf-home".into(),
+                velvet_plugins::AdapterSecret {
+                    url: "https://fixture.invalid".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        );
+        state
+            .db
+            .publish_adapter_sync(
+                &scope,
+                &[AdapterItemUpdate {
+                    item: show,
+                    units: vec![],
+                    variants: vec![],
+                }],
+                &seen_items,
+                &seen_variants,
+                true,
+            )
+            .await
+            .unwrap();
+        let mut profile = Profile::everyone();
+        assert_eq!(
+            discovery_summary(&state, &profile).await.unwrap().sections,
+            ["movies", "anime"]
+        );
+        let page = fetch_library_feed_page(&state, "library:anime", 1, None)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].ids.tmdb, Some(42));
+        profile.source_policy.allowed_adapter_libraries = Some(vec![]);
+        assert_eq!(
+            discovery_summary(&state, &profile).await.unwrap().sections,
+            ["movies"]
+        );
+
         // Verify WebDAV RFC2822 HTTP dates parse accurately.
         assert_eq!(
             parse_timestamp_epoch("Wed, 21 Oct 2015 07:28:00 GMT"),
@@ -1714,6 +1799,66 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn matched_anime_in_a_series_library_has_one_section_and_one_feed() {
+        let roots = library_scratch();
+        let cfg = make_local_cfg(roots.path(), "shows", LocalLibraryKind::Series);
+        let lib = online_lib(&cfg);
+        let (_, state, dir) = test_server(vec![cfg], SecretConfig::default()).await;
+        let mut updates = Vec::new();
+        for (id, prefix) in [(30991, "anime"), (555, "series")] {
+            let file = local_file(
+                &format!("show-{id}"),
+                "shows",
+                "series",
+                "Show",
+                None,
+                Some(id),
+                id,
+            );
+            let mut card = crate::http::local_card(file.clone()).unwrap();
+            card.id = format!("{prefix}:{id}");
+            card.kind = MediaKind::Anime;
+            card.poster_path = Some("/api/v1/artwork/poster/show.jpg".into());
+            state.db.upsert_catalog_item(&card).await.unwrap();
+            updates.push(LocalFileUpdate {
+                file,
+                units: vec![LocalUnit {
+                    season: 1,
+                    episode: 1,
+                    ..Default::default()
+                }],
+                sidecars: vec![],
+                facts: None,
+            });
+        }
+        state
+            .db
+            .apply_local_scan(&[lib], &updates, &[])
+            .await
+            .unwrap();
+        let profile = Profile::everyone();
+        assert_eq!(
+            discovery_summary(&state, &profile).await.unwrap().sections,
+            ["anime"]
+        );
+        let anime = fetch_library_feed_page(&state, "library:anime", 1, None)
+            .await
+            .unwrap();
+        assert_eq!(anime.items.len(), 2);
+        assert!(anime.items.iter().all(|card| card.kind == MediaKind::Anime));
+        for feed in ["library:tv", "library:movies"] {
+            assert!(
+                fetch_library_feed_page(&state, feed, 1, None)
+                    .await
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

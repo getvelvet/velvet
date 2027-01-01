@@ -1484,6 +1484,192 @@ fn max_aired_episode(work: &WorkRecord, schedule: Option<&WorkSchedule>) -> Opti
     work.episode_count
 }
 
+fn regular_unit_count(work: &WorkRecord, schedule: Option<&WorkSchedule>) -> u32 {
+    work.episode_count
+        .or_else(|| schedule.and_then(|s| s.next_episode))
+        .unwrap_or(12)
+        .clamp(1, 5000)
+}
+
+/// Provider units keep their work-relative numbers. A special keeps its
+/// canonical S00 number in the separate UnitKind::Special namespace.
+/// Only the page offset counts both kinds.
+#[derive(Default)]
+struct LocalWorkUnits {
+    copies: HashMap<u32, Vec<(velvet_db::local::LocalFile, velvet_db::local::LocalUnit)>>,
+    specials: Vec<(u32, WorkUnitItem)>,
+}
+
+impl LocalWorkUnits {
+    async fn load(
+        state: &Arc<BrainState>,
+        work: &WorkRecord,
+        schedule: Option<&WorkSchedule>,
+        inline: bool,
+    ) -> Result<Self> {
+        use crate::anime_crosswalk::{span_unit, tmdb_spans_for_work};
+        use velvet_db::local::LocalShowKey;
+        let mut local = Self::default();
+        if !state.has_local_libraries() || !is_main_cour(work.entity_kind) {
+            return Ok(local);
+        }
+        let Some((tmdb, mut spans)) = tmdb_spans_for_work(state, work.work_id).await else {
+            return Ok(local);
+        };
+        if spans.iter().any(Option::is_some) {
+            spans.retain(Option::is_some);
+        }
+        let profile = state
+            .content_profile()
+            .await
+            .map_err(|_| anyhow!("content profile unavailable"))?;
+        let rows = crate::series::permitted_local_units(
+            state,
+            &profile,
+            LocalShowKey::Tmdb(i64::try_from(tmdb)?),
+            None,
+        )
+        .await?;
+        let mut extras = Vec::new();
+        for (file, unit) in rows {
+            if unit.abs_episode.is_some() {
+                continue;
+            }
+            let (Ok(season), Ok(episode)) =
+                (u16::try_from(unit.season), u16::try_from(unit.episode))
+            else {
+                continue;
+            };
+            if season == 0 {
+                extras.push((file, unit));
+                continue;
+            }
+            if let Some(number) = spans
+                .iter()
+                .find_map(|span| span_unit(span.as_ref(), season, episode))
+            {
+                local.copies.entry(number).or_default().push((file, unit));
+            }
+        }
+        if extras.is_empty() {
+            return Ok(local);
+        }
+        let mut positions = HashMap::new();
+        for (_, unit) in &extras {
+            if let Some(pos) = unit.placement() {
+                positions.entry(unit.episode).or_insert(pos);
+            }
+        }
+        let progress = crate::series::series_progress(state, tmdb, Some(MediaKind::Anime)).await?;
+        let mut specials = Vec::new();
+        crate::local::overlay::merge_episodes(
+            state,
+            &mut specials,
+            &extras,
+            0,
+            &mut crate::series::build_progress_map(&progress),
+            |u| u.has_nfo() || u.placement().is_some(),
+        );
+        let total = regular_unit_count(work, schedule);
+        // A split season's closing special belongs to its final cour only.
+        let links = state
+            .db
+            .aliases_for_external("tmdb", "tv", &tmdb.to_string())
+            .await?;
+        for ep in specials {
+            let pos = positions.get(&i64::from(ep.episode));
+            // Unplaced DVD extras belong to the opening cour once, never
+            // to every entry in the franchise. Placed ones follow their host.
+            let season = pos.map_or(1, |p| p.season);
+            let before = pos.map_or(Some(1), |p| p.before);
+            let target = match before {
+                Some(n) => spans
+                    .iter()
+                    .find_map(|span| span_unit(span.as_ref(), season, n.max(1))),
+                None => {
+                    let last = links
+                        .iter()
+                        .filter(|a| a.state == AliasState::Confirmed)
+                        .filter_map(|a| a.span)
+                        .filter(|s| s.season.unwrap_or(1) == season)
+                        .map(|s| s.ep_start.unwrap_or(1))
+                        .max()
+                        .unwrap_or(1);
+                    spans.iter().find_map(|span| {
+                        let start = span_unit(span.as_ref(), season, u16::try_from(last).ok()?)?;
+                        let end = span
+                            .and_then(|s| s.ep_end)
+                            .and_then(|n| n.checked_sub(last));
+                        Some(
+                            end.map_or(total, |length| start.saturating_add(length))
+                                .saturating_add(1),
+                        )
+                    })
+                }
+            };
+            let Some(target) = target else { continue };
+            let at = if inline && pos.is_some() {
+                target.min(total + 1)
+            } else {
+                total + 1
+            };
+            local.specials.push((
+                at,
+                WorkUnitItem {
+                    work_id: work.work_id,
+                    unit_kind: UnitKind::Special,
+                    unit: u32::from(ep.episode),
+                    title: ep.title,
+                    overview: ep.overview,
+                    air_date: ep.air_date,
+                    runtime_mins: ep.runtime_mins,
+                    rating: ep.rating,
+                    still_path: ep.still_path,
+                    is_aired: true,
+                    progress: ep.progress,
+                },
+            ));
+        }
+        local.specials.sort_by_key(|(at, ep)| (*at, ep.unit));
+        for (index, (at, _)) in local.specials.iter_mut().enumerate() {
+            *at += index as u32;
+        }
+        Ok(local)
+    }
+
+    fn regular_from(&self, from: u32) -> u32 {
+        let from = from.max(1);
+        from - self.specials.partition_point(|(at, _)| *at < from) as u32
+    }
+
+    fn apply(self, state: &BrainState, units: &mut Vec<WorkUnitItem>, from: u32, limit: u32) {
+        for ep in units.iter_mut() {
+            if let Some(copies) = self.copies.get(&ep.unit) {
+                for (file, unit) in copies {
+                    crate::local::overlay::EpisodeFields {
+                        number: ep.unit,
+                        title: &mut ep.title,
+                        overview: &mut ep.overview,
+                        air_date: &mut ep.air_date,
+                        runtime_mins: &mut ep.runtime_mins,
+                        still_path: &mut ep.still_path,
+                    }
+                    .overlay(state, file, unit);
+                }
+            }
+        }
+        let limit = limit.clamp(1, 100) as usize;
+        for (at, special) in self.specials {
+            if let Some(index) = at.checked_sub(from.max(1))
+                && (index as usize) < limit
+            {
+                units.insert(index as usize, special);
+            }
+        }
+        units.truncate(limit);
+    }
+}
+
 fn build_units_slice(
     work: &WorkRecord,
     schedule: Option<&WorkSchedule>,
@@ -1549,11 +1735,7 @@ fn build_units_slice(
         return (vec![unit], 1);
     }
 
-    let total = work
-        .episode_count
-        .or_else(|| schedule.and_then(|s| s.next_episode))
-        .unwrap_or(12)
-        .clamp(1, 5000);
+    let total = regular_unit_count(work, schedule);
     let aired_cap = max_aired_episode(work, schedule).unwrap_or(total);
     let start = from.max(1);
     if start > total {
@@ -1948,6 +2130,14 @@ pub async fn fetch_work_detail(
     state: &Arc<BrainState>,
     work_id: i64,
 ) -> Result<WorkDetailResponse> {
+    work_detail_with_specials(state, work_id, false).await
+}
+
+pub(crate) async fn work_detail_with_specials(
+    state: &Arc<BrainState>,
+    work_id: i64,
+    inline: bool,
+) -> Result<WorkDetailResponse> {
     let (candidate, matched) = tokio::sync::oneshot::channel();
     let (season_tx, first_season) = tokio::sync::oneshot::channel();
     let (art_tx, art) = tokio::sync::oneshot::channel();
@@ -1967,6 +2157,7 @@ pub async fn fetch_work_detail(
     let mut detail = std::pin::pin!(fetch_work_detail_inner(
         state,
         work_id,
+        inline,
         candidate,
         first_season,
         art
@@ -1980,6 +2171,7 @@ pub async fn fetch_work_detail(
 async fn fetch_work_detail_inner(
     state: &Arc<BrainState>,
     work_id: i64,
+    inline: bool,
     candidate: tokio::sync::oneshot::Sender<u64>,
     first_season: tokio::sync::oneshot::Receiver<crate::anime_enrich::PrefetchedSeason>,
     early_art: tokio::sync::oneshot::Receiver<(u64, Option<crate::anime_enrich::TmdbArt>)>,
@@ -2299,7 +2491,7 @@ async fn fetch_work_detail_inner(
         }
         crate::anime_enrich::tmdb_art(state, tmdb).await
     };
-    let ((), art) = tokio::join!(
+    let ((), art, local) = tokio::join!(
         crate::anime_enrich::enrich_units_with_first_season(
             state,
             &active_work,
@@ -2307,7 +2499,16 @@ async fn fetch_work_detail_inner(
             async { first_season.await.ok() }
         ),
         art,
+        LocalWorkUnits::load(state, &active_work, active_sched, inline),
     );
+    let local = local?;
+    let total_units = total_units + local.specials.len() as u32;
+    if !local.specials.is_empty()
+        && let Some(entry) = spine.iter_mut().find(|s| s.work_id == active_work_id)
+    {
+        entry.episode_count = Some(total_units);
+    }
+    local.apply(state, &mut units, 1, 100);
 
     let active_pin = state
         .db
@@ -2421,6 +2622,16 @@ pub async fn fetch_work_units(
     from: u32,
     limit: u32,
 ) -> Result<WorkUnitsResponse> {
+    work_units_with_specials(state, work_id, from, limit, false).await
+}
+
+pub(crate) async fn work_units_with_specials(
+    state: &Arc<BrainState>,
+    work_id: i64,
+    from: u32,
+    limit: u32,
+    inline: bool,
+) -> Result<WorkUnitsResponse> {
     let work = state
         .db
         .get_work(work_id)
@@ -2449,16 +2660,19 @@ pub async fn fetch_work_units(
         crate::anime_crosswalk::spawn_reverse_link_warm(state, vec![work_id]);
     }
     let overlay = crate::anime_crosswalk::legacy_overlay(state, &[work_id]).await;
+    let local = LocalWorkUnits::load(state, &work, sched.as_ref(), inline).await?;
     let (mut units, total) = build_units_slice(
         &work,
         sched.as_ref(),
         &media_id,
         &receipts,
         overlay.get(&work_id),
-        from,
+        local.regular_from(from),
         limit,
     );
     crate::anime_enrich::enrich_units(state, &work, &mut units).await;
+    let total = total + local.specials.len() as u32;
+    local.apply(state, &mut units, from, limit);
     Ok(WorkUnitsResponse {
         work_id,
         from: from.max(1),
