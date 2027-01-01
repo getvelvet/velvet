@@ -788,6 +788,12 @@ paths:
           in: query
           description: Include permitted local specials in display order while preserving their Season 0 coordinates.
           schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
+        - name: owned_only
+          in: query
+          description: >-
+            List only the episodes this viewer owns, unless they own none of this title. Always on when a library is
+            enabled and the viewer has no external source.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
         - name: tmdb_id
           in: path
           required: true
@@ -832,6 +838,12 @@ paths:
         - name: inline_specials
           in: query
           description: Include permitted local specials in display order while preserving their Season 0 coordinates.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
+        - name: owned_only
+          in: query
+          description: >-
+            List only the episodes this viewer owns, unless they own none of this title. Always on when a library is
+            enabled and the viewer has no external source.
           schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
         - name: tmdb_id
           in: path
@@ -942,6 +954,16 @@ paths:
       security: [{}, {enrolledBearer: []}]
       parameters:
         - {name: media_id, in: path, required: true, schema: {type: string}}
+        - name: inline_specials
+          in: query
+          description: Include permitted local specials in display order while preserving their Season 0 coordinates.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
+        - name: owned_only
+          in: query
+          description: >-
+            List only the episodes this viewer owns, unless they own none of this title. Always on when a library is
+            enabled and the viewer has no external source.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
         - {$ref: "#/components/parameters/Prefetch"}
@@ -971,6 +993,16 @@ paths:
           required: true
           description: Canonical work ID.
           schema: {type: integer, minimum: 0}
+        - name: inline_specials
+          in: query
+          description: Include permitted local specials in display order while preserving their Season 0 coordinates.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
+        - name: owned_only
+          in: query
+          description: >-
+            List only the episodes this viewer owns, unless they own none of this title. Always on when a library is
+            enabled and the viewer has no external source.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
         - {$ref: "#/components/parameters/Prefetch"}
@@ -1000,8 +1032,21 @@ paths:
           required: true
           description: Canonical work ID.
           schema: {type: integer, minimum: 0}
-        - {name: from, in: query, description: "First unit. Default `1`.", schema: {type: integer}}
+        - name: from
+          in: query
+          description: "One-based position after filtering and placing specials. Default `1`."
+          schema: {type: integer}
         - {name: limit, in: query, description: "1 to 100. Default `24`.", schema: {type: integer}}
+        - name: inline_specials
+          in: query
+          description: Include permitted local specials in display order while preserving their Season 0 coordinates.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
+        - name: owned_only
+          in: query
+          description: >-
+            List only the episodes this viewer owns, unless they own none of this title. Always on when a library is
+            enabled and the viewer has no external source.
+          schema: {type: string, enum: ["0", "1", "false", "true"], default: "false"}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
       responses:
@@ -5465,6 +5510,12 @@ components:
         print_ready:
           type: string
           description: "`4K ready` when a verified cached print exists for the requesting TV."
+        owned:
+          type: boolean
+          description: A copy is available to this viewer. Absent when unchecked.
+        ended:
+          type: boolean
+          description: The series or anime franchise has finished or been cancelled. Absent when unknown.
         saved: {type: boolean, default: false, description: On the Saved list.}
         watched:
           type: boolean

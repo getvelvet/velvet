@@ -264,6 +264,14 @@ pub struct AdapterScrobbleTarget {
     pub media_kind: String,
 }
 
+/// The show whose media-server episodes are wanted.
+#[derive(Clone, Copy, Debug)]
+pub enum AdapterShowKey<'a> {
+    Tmdb(i64),
+    Imdb(&'a str),
+    Work(i64),
+}
+
 #[derive(Default)]
 pub struct AdapterLookup<'a> {
     pub media_kind: &'a str,
@@ -938,6 +946,26 @@ impl VelvetDb {
         Ok(out)
     }
 
+    /// Live items that are neither a film nor a numbered episode. No show can
+    /// list them.
+    pub async fn adapter_unnumbered_items(&self) -> Result<HashSet<String>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT i.item_uid FROM adapter_items i
+                 WHERE i.missing_since IS NULL AND i.media_kind != 'movie' AND NOT EXISTS (
+                     SELECT 1 FROM adapter_item_units u WHERE u.item_uid = i.item_uid
+                       AND u.season BETWEEN 0 AND 65535 AND u.episode BETWEEN 1 AND 65535)",
+                (),
+            )
+            .await?;
+        let mut out = HashSet::new();
+        while let Some(r) = rows.next().await? {
+            out.insert(r.get(0)?);
+        }
+        Ok(out)
+    }
+
     pub async fn adapter_feed(
         &self,
         media_kind: Option<&str>,
@@ -1064,11 +1092,11 @@ impl VelvetDb {
         Ok(None)
     }
 
-    /// List live indexed episode units for a show `tmdb_id` across enabled adapters
+    /// List live indexed episode units of one show across the given adapters
     /// (used for TMDb-free series and season detail fallback).
-    pub async fn adapter_series_units_by_tmdb(
+    pub async fn adapter_series_units(
         &self,
-        tmdb_id: i64,
+        show: AdapterShowKey<'_>,
         enabled_adapters: &[String],
         season: Option<u16>,
     ) -> Result<Vec<(AdapterItem, AdapterUnit)>> {
@@ -1076,18 +1104,21 @@ impl VelvetDb {
             return Ok(Vec::new());
         }
         let allowed: HashSet<&str> = enabled_adapters.iter().map(String::as_str).collect();
+        let (column, id) = match show {
+            AdapterShowKey::Tmdb(id) => ("i.tmdb_id", crate::sqlite::Value::Integer(id)),
+            AdapterShowKey::Imdb(id) => ("i.imdb_id", crate::sqlite::Value::Text(id.to_owned())),
+            AdapterShowKey::Work(id) => ("i.work_id", crate::sqlite::Value::Integer(id)),
+        };
         let conn = self.lock_conn().await?;
         let sql = format!(
             "SELECT {ITEM_COLS}, u.season, u.episode, u.abs_episode
              FROM adapter_items i
              JOIN adapter_item_units u ON u.item_uid = i.item_uid
-             WHERE i.tmdb_id = ?1 AND i.missing_since IS NULL
+             WHERE {column} = ?1 AND i.missing_since IS NULL
                AND (?2 IS NULL OR u.season = ?2)
              ORDER BY u.season ASC, u.episode ASC, i.indexed_at DESC, i.item_uid ASC"
         );
-        let mut rows = conn
-            .query(&sql, params![tmdb_id, season.map(i64::from)])
-            .await?;
+        let mut rows = conn.query(&sql, params![id, season.map(i64::from)]).await?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
             let item = parse_item_row(&r, 0)?;
@@ -1823,7 +1854,7 @@ mod tests {
     }
 
     async fn units(db: &VelvetDb, tmdb: i64) -> Vec<(i64, i64)> {
-        db.adapter_series_units_by_tmdb(tmdb, &["jf".into()], None)
+        db.adapter_series_units(AdapterShowKey::Tmdb(tmdb), &["jf".into()], None)
             .await
             .unwrap()
             .into_iter()

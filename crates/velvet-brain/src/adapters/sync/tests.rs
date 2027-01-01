@@ -1521,6 +1521,99 @@ async fn jellyfin_sync_persists_official_rating_view_entries_inheritance_and_dig
     server.abort();
 }
 
+/// `S01E01-E03.mkv` is one Jellyfin item that names its last episode.
+#[tokio::test]
+async fn jellyfin_sync_indexes_every_episode_of_a_combined_file() {
+    use axum::{Json, extract::Query, routing::get};
+    use serde_json::json;
+    use velvet_db::adapters::AdapterShowKey;
+
+    let episode = |n: i64, end: serde_json::Value, played: bool| {
+        json!({
+            "Id": format!("ep{n}"), "Type": "Episode", "SeriesId": "show", "SeriesName": "Story",
+            "ParentIndexNumber": 1, "IndexNumber": n, "IndexNumberEnd": end,
+            "UserData": { "Played": played, "PlaybackPositionTicks": 0 },
+            "MediaSources": [{ "Id": format!("ms{n}"), "Path": format!("/s/{n}.mkv"), "Size": 500 }]
+        })
+    };
+    let items = json!([
+        episode(1, json!(3), true),
+        episode(10, json!(null), false),
+        // Backwards, and too long to be believed.
+        episode(20, json!(19), false),
+        episode(30, json!(50), false),
+        episode(60, json!(79), false),
+    ]);
+    let app = axum::Router::new()
+        .route(
+            "/System/Info",
+            get(|| async { Json(json!({ "Id": "jf" })) }),
+        )
+        .route("/Users/Me", get(|| async { Json(json!({ "Id": "u1" })) }))
+        .route(
+            "/{root}/{uid}/Views",
+            get(|| async { Json(json!({ "Items": [{ "Id": "tv", "Name": "TV" }] })) }),
+        )
+        .route(
+            "/{root}/{uid}/Items",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let items = if q.get("IncludeItemTypes").is_some_and(|t| t == "Series") {
+                    json!([{ "Id": "show", "Type": "Series", "ProviderIds": { "Tmdb": "91" } }])
+                } else {
+                    items.clone()
+                };
+                async move {
+                    let total = items.as_array().unwrap().len();
+                    Json(json!({ "Items": items, "TotalRecordCount": total }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, state) = brain().await;
+    let secret = AdapterSecret {
+        kind: AdapterKind::Jellyfin,
+        url: format!("http://{addr}"),
+        token: Some("tok".into()),
+        allow_private_network: true,
+        import_watch_state: true,
+        enabled: true,
+        ..Default::default()
+    };
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), secret)].into());
+    sync_adapter(&state, ADAPTER).await.unwrap();
+    server.abort();
+    let units: Vec<_> = state
+        .db
+        .adapter_series_units(AdapterShowKey::Tmdb(91), &[ADAPTER.into()], None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(item, unit)| (item.upstream_id, unit.season, unit.episode))
+        .collect();
+    let want: Vec<_> = [("ep1", 1..=3), ("ep10", 10..=10), ("ep20", 20..=20)]
+        .into_iter()
+        .chain([("ep30", 30..=30), ("ep60", 60..=79)])
+        .flat_map(|(id, range)| range.map(move |e| (id.to_owned(), 1, e)))
+        .collect();
+    assert_eq!(units, want);
+    // Finishing the file finished all of it.
+    let mut watched: Vec<_> = state
+        .db
+        .series_watch_progress(91)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.watched)
+        .filter_map(|p| p.episode)
+        .collect();
+    watched.sort_unstable();
+    assert_eq!(watched, [1, 2, 3]);
+}
+
 #[tokio::test]
 async fn plex_sync_persists_json_and_xml_content_rating_section_keys_and_multi_section_dedup() {
     use axum::{Json, http::header, response::IntoResponse, routing::get};

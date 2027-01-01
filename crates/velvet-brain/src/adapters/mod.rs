@@ -1276,6 +1276,8 @@ pub(crate) fn media_item_from_adapter(item: &AdapterItem, palette: AdaptivePalet
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: false,
         watched: false,
     }

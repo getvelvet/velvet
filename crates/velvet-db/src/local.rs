@@ -342,6 +342,8 @@ impl LocalShow {
             connections: vec![],
             run: None,
             print_ready: None,
+            owned: None,
+            ended: None,
             saved: false,
             watched: false,
         }
@@ -421,6 +423,7 @@ pub enum LocalShowKey<'a> {
     Tmdb(i64),
     Local(&'a str),
     Imdb(&'a str),
+    Work(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -876,6 +879,27 @@ impl VelvetDb {
         Ok(out)
     }
 
+    /// Live files that are neither a film nor a numbered episode. No show can
+    /// list them.
+    pub async fn local_unnumbered_files(&self) -> Result<HashSet<String>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                &format!(
+                    "SELECT f.file_id {LIVE} AND f.media_kind != 'movie' AND NOT EXISTS (
+                         SELECT 1 FROM local_file_units u WHERE u.file_id = f.file_id
+                           AND u.season BETWEEN 0 AND 65535 AND u.episode BETWEEN 1 AND 65535)"
+                ),
+                (),
+            )
+            .await?;
+        let mut out = HashSet::new();
+        while let Some(r) = rows.next().await? {
+            out.insert(r.get(0)?);
+        }
+        Ok(out)
+    }
+
     /// Live indexed episode units of one show across online local libraries.
     pub async fn local_series_units(
         &self,
@@ -886,6 +910,7 @@ impl VelvetDb {
         let (column, id) = match show {
             LocalShowKey::Tmdb(id) => ("f.tmdb_id", crate::sqlite::Value::Integer(id)),
             LocalShowKey::Imdb(id) => ("f.imdb_id", crate::sqlite::Value::Text(id.to_owned())),
+            LocalShowKey::Work(id) => ("f.work_id", crate::sqlite::Value::Integer(id)),
             LocalShowKey::Local(id) => {
                 ("f.local_show_id", crate::sqlite::Value::Text(id.to_owned()))
             }

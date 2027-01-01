@@ -398,6 +398,8 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: false,
         watched: false,
     };

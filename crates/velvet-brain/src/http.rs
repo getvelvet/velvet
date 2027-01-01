@@ -1564,7 +1564,7 @@ async fn work_detail(
     } else {
         None
     };
-    checked_work_detail(&state, work_id, prefetch, query.inline()).await
+    checked_work_detail(&state, work_id, prefetch, query).await
 }
 
 async fn work_by_media(
@@ -1591,18 +1591,21 @@ async fn work_by_media(
         }
         Err(err) => return Err(api_error(StatusCode::NOT_FOUND, err)),
     };
-    checked_work_detail(&state, work_id, prefetch, query.inline()).await
+    checked_work_detail(&state, work_id, prefetch, query).await
 }
 
 async fn checked_work_detail(
     state: &Arc<BrainState>,
     work_id: i64,
     prefetch: bool,
-    inline: bool,
+    query: SeriesQuery,
 ) -> Result<Response, ApiError> {
     state.check_media(&format!("work:{work_id}")).await?;
-    match Box::pin(crate::anime::work_detail_with_specials(
-        state, work_id, inline,
+    match Box::pin(crate::anime::work_detail_scoped(
+        state,
+        work_id,
+        query.inline(),
+        query.scope(state).await?,
     ))
     .await
     {
@@ -1660,12 +1663,13 @@ async fn work_units(
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
     }
     state.check_media(&format!("work:{work_id}")).await?;
-    crate::anime::work_units_with_specials(
+    crate::anime::work_units_scoped(
         &state,
         work_id,
         q.from.unwrap_or(1),
         q.limit.unwrap_or(24),
         q.series.inline(),
+        q.series.scope(&state).await?,
     )
     .await
     .map(Json)
@@ -1826,9 +1830,19 @@ fn series_error(show: &crate::series::ShowId, err: anyhow::Error) -> ApiError {
 #[derive(Default, serde::Deserialize)]
 struct SeriesQuery {
     inline_specials: Option<String>,
+    owned_only: Option<String>,
 }
 
 impl SeriesQuery {
+    async fn scope(&self, state: &BrainState) -> Result<crate::library::EpisodeScope, ApiError> {
+        let profile = state.content_profile().await?;
+        Ok(crate::library::EpisodeScope::for_viewer(
+            state,
+            &profile,
+            matches!(self.owned_only.as_deref(), Some("1" | "true")),
+        ))
+    }
+
     fn inline(&self) -> bool {
         matches!(self.inline_specials.as_deref(), Some("1" | "true"))
     }
@@ -1850,7 +1864,15 @@ async fn series_detail(
         None
     };
     let (asked, show) = requested_show(&state, &id).await?;
-    match crate::series::fetch_show_detail(&state, &asked, &show, query.inline()).await {
+    match crate::series::show_detail_scoped(
+        &state,
+        &asked,
+        &show,
+        query.inline(),
+        query.scope(&state).await?,
+    )
+    .await
+    {
         Ok(body) => {
             state.check_catalog_card(&body.item).await?;
             Ok(Json(body).into_response())
@@ -1868,11 +1890,18 @@ async fn season_episodes(
     State(state): State<Arc<BrainState>>,
     AxumPath((id, season)): AxumPath<(String, u16)>,
 ) -> Result<Json<velvet_proto::SeasonEpisodesResponse>, ApiError> {
-    let (_, show) = requested_show(&state, &id).await?;
-    crate::series::fetch_show_season(&state, &show, season, query.inline())
-        .await
-        .map(Json)
-        .map_err(|err| series_error(&show, err))
+    let (asked, show) = requested_show(&state, &id).await?;
+    crate::series::show_season_scoped(
+        &state,
+        &asked,
+        &show,
+        season,
+        query.inline(),
+        query.scope(&state).await?,
+    )
+    .await
+    .map(Json)
+    .map_err(|err| series_error(&show, err))
 }
 
 type EpisodePath = Result<AxumPath<(u64, u16, u16)>, axum::extract::rejection::PathRejection>;
@@ -1990,6 +2019,8 @@ pub(crate) fn local_card(file: velvet_db::local::LocalFile) -> Option<MediaItem>
         connections: vec![],
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: false,
         watched: false,
     })
@@ -7218,6 +7249,8 @@ mod tests {
                 connections: Vec::new(),
                 run: None,
                 print_ready: None,
+                owned: None,
+                ended: None,
                 saved: false,
                 watched: false,
             };
@@ -11103,6 +11136,8 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            owned: None,
+            ended: None,
             saved: false,
             watched: false,
         };

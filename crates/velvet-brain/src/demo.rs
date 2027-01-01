@@ -234,6 +234,8 @@ fn demo_item(seed: &DemoSeed, artwork: &DemoArtworkSet) -> MediaItem {
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: false,
         watched: false,
     }

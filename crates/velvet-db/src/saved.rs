@@ -189,6 +189,8 @@ fn fallback_item_for_saved(entry: &SavedEntry, progress: Option<WatchProgress>) 
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        owned: None,
+        ended: None,
         saved: true,
         watched: false,
     }

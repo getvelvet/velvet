@@ -250,6 +250,12 @@ pub struct MediaItem {
     /// requesting TV. Per-device and never persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub print_ready: Option<String>,
+    /// At least one copy is available to this viewer. Absent when unchecked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned: Option<bool>,
+    /// The series or anime franchise has finished or been cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<bool>,
     /// Whether this title is in the household's Saved ("save for later") list.
     /// Omitted from JSON when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
