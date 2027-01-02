@@ -76,16 +76,12 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
 
     switch (kind) {
         .leave => return true,
-        .wheel_up => {
+        .wheel_up, .wheel_down => {
             s.focus_from_pointer = false;
             s.forgetLibraryPlace();
-            s.dispatchDpad(.up, false);
-            return true;
-        },
-        .wheel_down => {
-            s.focus_from_pointer = false;
-            s.forgetLibraryPlace();
-            s.dispatchDpad(.down, false);
+            // Scrolling is a choice to stay here, even when a single row leaves focus nowhere to go.
+            if (s.screen_mode == .browse and s.screenTakesInput()) s.user_navigated = true;
+            s.dispatchDpad(if (kind == .wheel_up) .up else .down, false);
             return true;
         },
         .hover, .click => {},

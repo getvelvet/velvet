@@ -1253,7 +1253,7 @@ pub const AppState = struct {
     library_filter_focused: bool = false,
     /// Quick Library filters, their facets and their menu. Gone when the viewer changes or leaves Library.
     library_filter: library_filter.LibraryFilter = .{},
-    /// True once initial library-only auto-landing has run for the current viewer session.
+    /// True once the library-only landing is final for this viewer's session. One on a saved Home is not.
     library_landing_applied: bool = false,
     /// True once the viewer has moved or picked anything themselves (prevents late auto-landing from stealing focus).
     user_navigated: bool = false,
@@ -2214,11 +2214,14 @@ pub const AppState = struct {
         const settling = !self.live_home_loaded;
         self.initial_home_loaded = true;
         if (!cached) self.live_home_loaded = true;
-        const section_before = self.section;
-        self.maybeApplyLibraryLanding();
-        if (settling) self.maybeApplyContinueLanding();
-        // Another section's rail can hold the same title. Landing there starts at its first card.
-        if (self.section != section_before) focused_id = "";
+        if (self.maybeApplyLibraryLanding(settling) or (settling and self.maybeApplyContinueLanding())) {
+            // A landing starts at the first card, wherever the one a saved Home had there is now.
+            if (focused_id.len > 0) {
+                const same = if (self.focusedItem()) |item| mediaIdsMatch(item.id, focused_id) else false;
+                if (!same) self.onFocusedCardMoved();
+            }
+            focused_id = "";
+        }
         self.clampSelection();
         var reanchored_shift = false;
         if (focused_id.len > 0 and (self.isContinueWatchingTab() or self.tab == home_tab)) {
@@ -2294,6 +2297,15 @@ pub const AppState = struct {
 
     pub fn failFeed(self: *AppState, gen: u32) void {
         if (gen == self.feed_gen) self.onFeedFailed();
+    }
+
+    /// Whatever the shell still answers is for nobody.
+    fn abandonFeedRequest(self: *AppState) void {
+        self.feed_gen +%= 1;
+        self.feed_loading = false;
+        self.feed_loading_secs = 0.0;
+        self.pending_feed_key_len = 0;
+        self.feed_failed = false;
     }
 
     fn clearFeed(self: *AppState) void {
@@ -2575,7 +2587,7 @@ pub const AppState = struct {
         if (self.section == list_section) self.reanchorList(list_id);
         self.trending_strip_idx = @min(self.trending_strip_idx, self.categoryCount(.trending) -| 1);
         self.popular_strip_idx = @min(self.popular_strip_idx, self.categoryCount(.popular) -| 1);
-        self.maybeApplyLibraryLanding();
+        _ = self.maybeApplyLibraryLanding(false);
         if (self.screen_mode == .browse and self.section.isBrowsable()) self.ensureValidBrowseFocus();
         // When a tab promotion (Anime This Season / Studios, Movies Studios, Series Networks)
         // arrives or leaves asynchronously after mount, or the selected list is gone, refresh the
@@ -3222,12 +3234,8 @@ pub const AppState = struct {
         if (self.home) |*h| h.deinit(self.allocator);
         self.home = null;
         self.clearFeed();
-        self.feed_gen +%= 1; // the previous viewer's answers are nobody's now
-        self.feed_loading = false;
+        self.abandonFeedRequest(); // the previous viewer's answers are nobody's now
         self.feed_page = 0;
-        self.feed_loading_secs = 0;
-        self.pending_feed_key_len = 0;
-        self.feed_failed = false;
         self.feed_has_more = false;
         self.browse_feed_stale = false;
         self.genre_idx = 0;
@@ -4892,21 +4900,38 @@ pub const AppState = struct {
         if (self.user_navigated or self.screen_mode != .browse or self.drawer.open or self.playback.active or
             self.post_episode.active or self.source_picker.open or self.pairing.open or
             self.resume_prompt.open or self.household.open()) return false;
-        return self.tab == .continue_watching and (self.section == .movies or self.section == self.landing_section);
+        return self.tab == .continue_watching and (self.section == .movies or self.section == self.landing_section or
+            (self.library_only and self.section == .library));
     }
 
-    fn maybeApplyLibraryLanding(self: *AppState) void {
-        if (!self.library_only or !self.initial_home_loaded or self.library_landing_applied) return;
+    /// Opens a library-only session in Library, on Continue Watching while there is something in it.
+    /// As with `maybeApplyContinueLanding`, a saved Home picks the tab provisionally and the first live
+    /// one settles it. `settling` says this is such a Home. Returns whether it landed.
+    fn maybeApplyLibraryLanding(self: *AppState, settling: bool) bool {
+        if (!self.library_only or !self.initial_home_loaded or self.library_landing_applied) return false;
+        const again = self.section == .library;
+        if (again and !settling) return false;
+        // The first live Home is the last to move a landing, even when something over it holds it back.
+        if (again) self.library_landing_applied = self.live_home_loaded;
         // Home can beat the first discovery, so this also overrides `maybeApplyContinueLanding`.
-        if (!self.canLand()) return;
-        self.library_landing_applied = true;
-        self.onFocusedCardMoved();
+        if (!self.canLand()) return false;
+        self.library_landing_applied = self.live_home_loaded;
+        const was_cw = self.isContinueWatchingTab();
+        const to_cw = self.library_continue_rail.items.len > 0;
+        // Still nothing to continue: the wall that opened instead stays as it is.
+        if (again and !was_cw and !to_cw) return false;
+        // On the same rail the caller knows whether the card changed.
+        if (!again or was_cw != to_cw) self.onFocusedCardMoved();
         self.landing_section = .movies;
         self.section = .library;
         self.blurLibraryControls();
         self.focused_item_idx = 0;
         self.library_tab_idx = self.defaultLibraryTabIndex();
         if (self.activeLibraryTabKind() == .continue_watching) {
+            if (again and !was_cw) {
+                self.abandonFeedRequest();
+                self.requestLibraryFacets(); // this tab has none, which drops the wall's request
+            }
             self.focus_zone = if (self.gridCount() > 0) .content_grid else .top_tabs;
         } else {
             self.focus_zone = .top_tabs;
@@ -4915,13 +4940,14 @@ pub const AppState = struct {
         self.clampSelection();
         self.syncFocusTargets(false);
         self.snapGridScroll();
+        return true;
     }
 
     /// Opens the session on whichever of Movies, TV Shows and Anime was watched last, and on its first
     /// card if it has one. A saved Home picks it provisionally and the first live one settles it: a
-    /// later Home never moves the viewer.
-    fn maybeApplyContinueLanding(self: *AppState) void {
-        if (self.library_only or !self.canLand()) return;
+    /// later Home never moves the viewer. Returns whether it landed.
+    fn maybeApplyContinueLanding(self: *AppState) bool {
+        if (self.library_only or !self.canLand()) return false;
         var latest: types.Section = .movies;
         var latest_at: ?i64 = null;
         // In tie order: without timestamps, Movies keeps the landing.
@@ -4938,13 +4964,14 @@ pub const AppState = struct {
         if (latest != self.section) {
             self.onFocusedCardMoved();
             self.section = latest;
-            self.focused_item_idx = 0;
         }
+        self.focused_item_idx = 0;
         self.landing_section = latest;
         self.drawer_idx = self.drawerIndexOf(latest);
         self.focus_zone = if (self.gridCount() > 0) .content_grid else .top_tabs;
         self.syncFocusTargets(false);
         self.snapGridScroll();
+        return true;
     }
 
     pub const LibraryTabKind = enum { continue_watching, all, movies, tv, anime, custom, collections };

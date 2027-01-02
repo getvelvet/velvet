@@ -250,6 +250,155 @@ test "landing on another section starts at its first card and ends a trailer fro
     try t.expectEqualStrings("{\"cmd\":\"stop_trailer\"}", cmd);
 }
 
+/// Continue Watching on one section: A, and the same with a newer B before it.
+const ONE = home(null, MID, null);
+const NEWER_FIRST =
+    \\{"rails":[{"id":"continue-tv","section":"tv","title":"Continue Watching","card_style":"landscape","items":[
+    \\{"id":"series:9","kind":"series","title":"B","progress":{"percent":40,"last_played":"2026-12-31T20:00:00Z"}},
+    \\{"id":"series:2","kind":"series","title":"A","progress":{"percent":40,"last_played":"2026-12-20T20:00:00Z"}}]}]}
+;
+
+test "a newer card in the section the saved Home landed on takes the landing" {
+    for ([_]bool{ false, true }) |library_only| {
+        errdefer std.debug.print("library_only: {}\n", .{library_only});
+        var app = App.init(t.allocator);
+        defer app.deinit();
+        if (library_only) try app.setDiscoveryJson(LIBRARY_ONLY);
+        const section: types.Section = if (library_only) .library else .tv_shows;
+        try app.setHomeJsonWithOrigin(ONE, true);
+        try expectAt(&app, section, .content_grid);
+        try t.expectEqualStrings("series:2", app.focusedItem().?.id);
+
+        app.trailer_active = true;
+        try app.setHomeJson(NEWER_FIRST);
+        try expectAt(&app, section, .content_grid);
+        try t.expectEqual(0, app.focused_item_idx);
+        try t.expectEqualStrings("series:9", app.focusedItem().?.id);
+        try t.expect(!app.trailer_active); // it was A's
+
+        // Settled: from here on focus stays with its card.
+        try app.setHomeJson(ONE);
+        try app.setHomeJson(NEWER_FIRST);
+        try t.expectEqualStrings("series:2", app.focusedItem().?.id);
+    }
+}
+
+test "the live Home leaves the trailer of a card that is still first alone" {
+    for ([_]bool{ false, true }) |library_only| {
+        var app = App.init(t.allocator);
+        defer app.deinit();
+        if (library_only) try app.setDiscoveryJson(LIBRARY_ONLY);
+        try app.setHomeJsonWithOrigin(ONE, true);
+        app.trailer_active = true;
+        try app.setHomeJson(ONE);
+        try t.expect(app.trailer_active);
+    }
+}
+
+/// A page of the wall a library-only session opens on with nothing to continue.
+const WALL =
+    \\{"feed":"library:all","section":"library","title":"All","page":1,"has_more":false,"items":[
+    \\{"id":"series:5","kind":"series","title":"Wall"}]}
+;
+
+test "a library-only session moves from the wall to Continue Watching when the live Home fills it" {
+    const Wall = enum { loading, loaded };
+    const First = enum { discovery, home };
+    for (std.enums.values(Wall)) |wall| for (std.enums.values(First)) |first| {
+        errdefer std.debug.print("{t} wall, {t} first\n", .{ wall, first });
+        var app = App.init(t.allocator);
+        defer app.deinit();
+        if (first == .discovery) try app.setDiscoveryJson(LIBRARY_ONLY);
+        try app.setHomeJsonWithOrigin(home(null, null, null), true);
+        if (first == .home) try app.setDiscoveryJson(LIBRARY_ONLY);
+        try expectAt(&app, .library, .top_tabs);
+        try t.expectEqual(.all, app.activeLibraryTabKind());
+        try t.expect(app.feed_loading and !app.library_landing_applied);
+        const gen = app.feed_gen;
+        if (wall == .loaded) {
+            try app.answerFeed(WALL, false, gen);
+            try expectAt(&app, .library, .content_grid);
+        }
+        while (app.popCommand()) |cmd| app.allocator.free(cmd);
+
+        try app.setHomeJson(home(OLD, NEW, null));
+        try expectAt(&app, .library, .content_grid);
+        try t.expectEqual(.continue_watching, app.activeLibraryTabKind());
+        try t.expectEqual(0, app.focused_item_idx);
+        try t.expectEqualStrings("series:2", app.focusedItem().?.id);
+        try t.expect(app.library_landing_applied and !app.user_navigated);
+        try t.expect(app.library_filter.pending == null);
+        try expectNoFeed(&app);
+
+        // The wall's answer, or its failure, is late.
+        try app.answerFeed(WALL, false, gen);
+        app.failFeed(gen);
+        try t.expect(!app.feed_failed);
+        try t.expectEqual(2, app.gridCount());
+
+        // Settled: a later Home without anything to continue opens no wall.
+        try app.setHomeJson(home(null, null, null));
+        try t.expectEqual(.continue_watching, app.activeLibraryTabKind());
+        try expectNoFeed(&app);
+    };
+}
+
+test "a library-only landing the live Home does not change, or may not, stays" {
+    const Case = enum { still_empty, finished, moved, playing };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        var app = App.init(t.allocator);
+        defer app.deinit();
+        try app.setDiscoveryJson(LIBRARY_ONLY);
+        try app.setHomeJsonWithOrigin(if (case == .finished) ONE else home(null, null, null), true);
+        if (case != .finished) try app.answerFeed(WALL, false, app.feed_gen);
+        try expectAt(&app, .library, .content_grid);
+        switch (case) {
+            .still_empty, .finished => {},
+            .moved => app.onDpad(.up),
+            .playing => app.setPlaybackState(true, false, 10, 1600, "Night", "HD"),
+        }
+        const gen = app.feed_gen;
+        const zone = app.focus_zone;
+        try app.setHomeJson(if (case == .still_empty or case == .finished) home(null, null, null) else ONE);
+        try t.expectEqual(.library, app.section);
+        try t.expectEqual(.all, app.activeLibraryTabKind());
+        if (case == .finished) {
+            // Nothing is left to continue, so the wall opens as it does without a saved Home.
+            try expectAt(&app, .library, .top_tabs);
+            try t.expect(app.feedPendingForCurrent());
+        } else {
+            try t.expectEqual(zone, app.focus_zone);
+            try t.expectEqual(gen, app.feed_gen);
+        }
+        if (case == .playing) app.setPlaybackState(false, false, 0, 0, "", "");
+        try app.setHomeJson(ONE);
+        try t.expectEqual(.all, app.activeLibraryTabKind());
+    }
+}
+
+test "the wheel on a single row holds the landing back though focus has nowhere to go" {
+    const Late = enum { discovery, live_home };
+    for ([_]pointer.PointerKind{ .wheel_up, .wheel_down }) |wheel| for (std.enums.values(Late)) |late| {
+        errdefer std.debug.print("{t}, then {t}\n", .{ wheel, late });
+        var app = App.init(t.allocator);
+        defer app.deinit();
+        try app.setHomeJsonWithOrigin(ONE, true);
+        try t.expect(!app.user_navigated);
+        const before = app.captureFocus();
+        try t.expect(pointer.handle(&app, wheel, .content_grid, 0));
+        if (wheel == .wheel_down) try t.expectEqual(before, app.captureFocus());
+        try t.expect(app.user_navigated);
+        const zone = app.focus_zone;
+        switch (late) {
+            .discovery => try app.setDiscoveryJson(LIBRARY_ONLY),
+            .live_home => try app.setHomeJson(home(NEW, MID, null)),
+        }
+        try expectAt(&app, .tv_shows, zone);
+        try t.expectEqualStrings("series:2", app.focusedItem().?.id);
+    };
+}
+
 test "the player open when the live Home arrives keeps the saved landing for good" {
     var app = App.init(t.allocator);
     defer app.deinit();
