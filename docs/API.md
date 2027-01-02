@@ -1341,7 +1341,10 @@ Don't compute a file's season or episode from `unit`. What was watched under suc
 
 ### `GET /api/v1/trailer/{kind}/{tmdb_id}`
 
-**Trailer for a title.**
+**Trailer for a title.** With `[trailer] proxy = true`, `stream_url` points back at the Brain's
+`/api/v1/trailer/{kind}/{tmdb_id}/stream?t=…` capability route, which pipes the video through the Brain
+for players YouTube refuses (e.g. Fire OS 6 ExoPlayer gets `403` on a direct `googlevideo` URL).
+Off by default.
 
 - **Auth:** Household.
 - **Returns:** `200` `TrailerResponse`.
@@ -1357,6 +1360,20 @@ Don't compute a file's season or episode from `unit`. What was watched under suc
   - `400` Unknown `kind`.
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title.
   - `502` No trailer could be resolved.
+
+### `GET /api/v1/trailer/{kind}/{tmdb_id}/stream?t=<capability>`
+
+**Byte-streaming trailer proxy** (only when `[trailer] proxy = true`). The `t` capability is minted in the
+trailer response above and valid for 6 hours; no bearer header is needed because media players cannot attach
+one. The proxy probes the upstream with `Range: bytes=0-0` to learn the total size, then serves the player's
+requested span (including open-ended `bytes=N-`, which googlevideo rejects) as a lazy sequence of bounded
+closed-range upstream requests, one at a time. Nothing is written to disk or cached — the stream ends when
+the player disconnects. An expired upstream URL (`403`/`410`) is re-resolved once before failing.
+
+- **Auth:** `t` capability (exempt from bearer auth).
+- **Returns:** `200`/`206` video bytes with `Content-Type`, `Content-Length`, `Content-Range` (on `206`),
+  `Accept-Ranges` and `Cache-Control: no-store`.
+- **Errors:** `401` missing/invalid capability, `404` proxy off or no trailer, `502` upstream refused.
 
 ### `GET /api/v1/artwork/{variant}/{filename}`
 

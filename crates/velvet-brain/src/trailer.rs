@@ -2,6 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use velvet_proto::{MediaKind, TrailerResponse};
 
 use crate::BrainState;
@@ -25,6 +27,62 @@ const PIPED_INSTANCES: &[&str] = &[
     "https://pipedapi.adminforge.de",
 ];
 const INVIDIOUS_INSTANCES: &[&str] = &["https://yewtu.be", "https://inv.nadeko.net"];
+/// Trailer-proxy stream URLs stay valid this long (the underlying YouTube URL
+/// has its own, shorter expiry; a stale one is re-resolved on the first 403).
+const TRAILER_PROXY_TOKEN_TTL_SECS: i64 = 6 * 3600;
+
+/// `?t=` capability for `/api/v1/trailer/{kind}/{tmdb_id}/stream`: `<expiry>.<sig>`.
+/// Stateless HMAC-style tag keyed by the Brain's own admin secret, so the route
+/// works for players that cannot attach a bearer header (like an ExoPlayer URL)
+/// even when `require_auth = true`.
+pub(crate) fn mint_proxy_token(state: &BrainState, kind: MediaKind, tmdb_id: u64) -> String {
+    let expires = chrono::Utc::now().timestamp() + TRAILER_PROXY_TOKEN_TTL_SECS;
+    format!("{expires}.{}", proxy_token_sig(state, kind, tmdb_id, expires))
+}
+
+pub(crate) fn proxy_token_valid(
+    state: &BrainState,
+    kind: MediaKind,
+    tmdb_id: u64,
+    token: &str,
+) -> bool {
+    let Some((expires, sig)) = token.split_once('.') else {
+        return false;
+    };
+    let Ok(expires) = expires.parse::<i64>() else {
+        return false;
+    };
+    if expires < chrono::Utc::now().timestamp() {
+        return false;
+    }
+    let expected = proxy_token_sig(state, kind, tmdb_id, expires);
+    bool::from(sig.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+fn proxy_token_sig(state: &BrainState, kind: MediaKind, tmdb_id: u64, expires: i64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"velvet-trailer-proxy-v1\0");
+    hasher.update(state.capability_signing_key());
+    hasher.update(b"\0");
+    hasher.update(kind.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(tmdb_id.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(expires.to_le_bytes());
+    hex::encode(&hasher.finalize()[..16])
+}
+
+/// Forget the cached stream URL for one trailer so the next resolve runs
+/// yt-dlp/TMDb again (e.g. after YouTube answers 403 for an expired URL).
+pub async fn invalidate_trailer(state: &Arc<BrainState>, kind: MediaKind, tmdb_id: u64) {
+    let cache_key = format!(
+        "{TRAILER_CACHE_VERSION}:{}:{tmdb_id}",
+        kind.as_str()
+    );
+    if let Err(err) = state.db.delete_cached_trailer(&cache_key).await {
+        tracing::warn!(error = %err, "failed to drop cached trailer");
+    }
+}
 
 pub async fn resolve_trailer(
     state: &Arc<BrainState>,

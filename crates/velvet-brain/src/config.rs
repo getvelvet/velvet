@@ -55,6 +55,9 @@ pub struct BrainConfig {
     pub builtin_scrapers: bool,
     /// Allow online episode timestamp sync and lookups (IntroDB bulk snapshot and AniSkip).
     pub segments_online: bool,
+    /// Stream trailers through the Brain (`[trailer] proxy = true`). Lets TVs play
+    /// trailers when YouTube refuses their direct googlevideo request (e.g. Fire OS 6).
+    pub trailer_proxy: bool,
     /// Check GitHub Releases in the background for newer Velvet versions (zero telemetry).
     /// Opt-out via `[brain] update_check = false`, `VELVET_UPDATE_CHECK=false`, or
     /// `VELVET_NO_UPDATE_CHECK=1`.
@@ -94,6 +97,7 @@ impl Default for BrainConfig {
             enable_mdns: None,
             builtin_scrapers: true,
             segments_online: true,
+            trailer_proxy: false,
             update_check: true,
             tmdb_api_base: None,
             update_api_base: None,
@@ -756,6 +760,12 @@ builtin = true
 # Set false to disable online episode timestamp lookups, including cached results.
 online = true
 
+[trailer]
+# Stream trailers through the Brain instead of handing the TV a direct
+# googlevideo URL. Off by default; turn on for players YouTube refuses
+# (e.g. Fire OS 6 / old ExoPlayer gets 403). Nothing is cached or stored.
+proxy = false
+
 [secrets]
 path = "./secrets.toml"
 "#;
@@ -830,6 +840,8 @@ struct FileConfig {
     #[serde(default)]
     segments: SegmentsSection,
     #[serde(default)]
+    trailer: TrailerSection,
+    #[serde(default)]
     debrid: HashMap<String, DebridProviderConfig>,
     #[serde(default)]
     playback: PlaybackSection,
@@ -869,6 +881,11 @@ struct SegmentsSection {
 #[derive(Debug, Default, Deserialize)]
 struct ScrapersSection {
     builtin: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TrailerSection {
+    proxy: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1025,6 +1042,9 @@ fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
     }
     if let Some(v) = file.scrapers.builtin {
         config.builtin_scrapers = v;
+    }
+    if let Some(v) = file.trailer.proxy {
+        config.trailer_proxy = v;
     }
     if let Some(v) = file.secrets.path {
         config.secrets_path = v;
