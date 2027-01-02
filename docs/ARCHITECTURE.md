@@ -125,7 +125,9 @@ On personal requests send `X-Velvet-Device` with the room ID and
 `X-Velvet-Profile` with the expected viewer ID. Brain uses the room to
 choose the viewer. If the viewer changes, handle `409 profile_changed` by
 refreshing the room before showing or submitting more personal data.
-A phone without a selected room uses `household` (Everyone).
+A browser with no TV online has its own viewer. It sends only
+`X-Velvet-Profile`, plus `X-Velvet-Viewer-Token` for a profile with its own
+PIN. With no headers it uses `household` (Everyone).
 On `profiles_changed`, refresh the roster and discard prepared automatic
 choices if the effective viewer or playback preferences changed. Include
 the original `viewer_id` on `play_media` so a delayed Resume cannot play

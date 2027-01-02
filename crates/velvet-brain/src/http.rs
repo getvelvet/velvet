@@ -190,6 +190,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             header::HeaderName::from_static("x-velvet-parental-token"),
             header::HeaderName::from_static("x-velvet-device"),
             header::HeaderName::from_static("x-velvet-profile"),
+            header::HeaderName::from_static("x-velvet-viewer-token"),
         ]);
     // The phone remote shell is public static content (auth-exempt): served
     // outside CORS, compressed, from an in-memory cache with ETags.
@@ -6791,7 +6792,10 @@ pub async fn serve_until(
     state.watch.spawn_reaper();
     // Tonight's audience decays at 4 AM even when nobody touches the TV: every screen hears.
     let sweeper = state.hub.spawn_audience_sweeper();
+    let audience_writer = crate::profiles::spawn_active_writer(&state);
     let hub = state.hub.clone();
+    let stopping = hub.clone();
+    let rooms = state.clone();
     let watch = state.watch.clone();
     let lan_ignition = state.lan_ignition.clone();
     let (sever, severing) = tokio::sync::watch::channel(false);
@@ -6804,6 +6808,8 @@ pub async fn serve_until(
         let reaping = reaping.clone();
         async move {
             shutdown.await;
+            // First of all: a TV that drops from now on was cut off by the Brain.
+            stopping.begin_shutdown();
             // Relays end now; the listener stops as soon as this returns, so the children
             // are reaped alongside the drain rather than ahead of it.
             watch.cancel_relays();
@@ -6849,6 +6855,9 @@ pub async fn serve_until(
     sever.send_replace(true);
     hub.sever_all();
     sweeper.abort();
+    audience_writer.abort();
+    crate::profiles::store_active(&rooms).await;
+    drop(rooms);
     #[cfg(target_os = "macos")]
     wake_task.abort();
     let reaper = reaping.lock().unwrap_or_else(|e| e.into_inner()).take();

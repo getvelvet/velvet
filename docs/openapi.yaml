@@ -2023,7 +2023,7 @@ paths:
     get:
       operationId: listProfiles
       tags: [Profiles and preferences]
-      summary: Profiles plus the active and default viewer for a TV
+      summary: "Profiles plus the active and default viewer for a TV, or for a browser without one"
       description: >-
         This is the bootstrap read: it ignores a stale `X-Velvet-Profile`. Always includes `household` (Everyone)
         first and `guest` last.
@@ -2034,6 +2034,13 @@ paths:
           in: query
           description: "TV to describe. Defaults to `X-Velvet-Device`."
           schema: {type: string}
+        - name: viewer_id
+          in: query
+          description: >-
+            Without a TV, the viewer the browser last used. Defaults to `X-Velvet-Profile`. `active_id` repeats it, or
+            is `household` if that profile is gone or its PIN is due again.
+          schema: {type: string}
+        - {$ref: "#/components/parameters/ViewerToken"}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
         - {$ref: "#/components/parameters/ParentalToken"}
@@ -2197,22 +2204,25 @@ paths:
     post:
       operationId: selectProfile
       tags: [Profiles and preferences]
-      summary: Switch a TV to a viewer
+      summary: "Switch a TV, or a browser without one, to a viewer"
       description: >-
-        The TV must be online. If something is playing, the switch is refused unless `stop_playback` is true.
-        `expected_profile_id` refuses the switch when the viewer already changed. Body limit 8 KiB.
+        With a `device_id` the TV must be online. If something is playing, the switch is refused unless
+        `stop_playback` is true. `expected_profile_id` refuses the switch when the viewer already changed. Without a
+        `device_id` only this browser changes: `expected_profile_id` is who it was using (`household` if omitted), the
+        same PINs apply, and the client sends its choice as `X-Velvet-Profile` from then on. Body limit 8 KiB.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}, {adminToken: []}, {setupToken: []}]
       parameters:
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
         - {$ref: "#/components/parameters/ParentalToken"}
+        - {$ref: "#/components/parameters/ViewerToken"}
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: "#/components/schemas/ProfileSelectRequest"}}}
       responses:
         "200":
-          description: New state of the room.
+          description: "New state of the room, or of this browser."
           content: {application/json: {schema: {$ref: "#/components/schemas/Profiles"}}}
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthorized"}
@@ -2243,7 +2253,7 @@ paths:
         - {$ref: "#/components/parameters/ParentalToken"}
       requestBody:
         required: true
-        content: {application/json: {schema: {$ref: "#/components/schemas/ProfileSelectRequest"}}}
+        content: {application/json: {schema: {$ref: "#/components/schemas/ProfileDefaultRequest"}}}
       responses:
         "200":
           description: New state of the room.
@@ -2299,7 +2309,7 @@ paths:
       summary: "Set tonight's audience by temporary name"
       description: >-
         For clients without profiles. Use `POST /api/v1/profiles/select` for a saved profile. The choice ends when the
-        TV sleeps or at 4 AM.
+        TV sleeps, at 4 AM or when the Brain restarts.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
@@ -4467,8 +4477,17 @@ components:
       name: X-Velvet-Profile
       in: header
       description: >-
-        Viewer ID the client expects. A mismatch answers `409 profile_changed`. Write a non-ASCII `viewer:` ID as
-        `utf8:` plus its percent-encoded UTF-8 form.
+        Viewer ID the client expects. A mismatch answers `409 profile_changed`. Without `X-Velvet-Device` it is the
+        viewer this browser is using: `household`, `guest` or a saved profile. A profile with its own PIN then also
+        needs `X-Velvet-Viewer-Token`, or the answer is `403 PIN_REQUIRED`. Write a non-ASCII `viewer:` ID as `utf8:`
+        plus its percent-encoded UTF-8 form.
+      schema: {type: string}
+    ViewerToken:
+      name: X-Velvet-Viewer-Token
+      in: header
+      description: >-
+        `viewer_token` from `POST /api/v1/profiles/select`. Goes with `X-Velvet-Profile` on any request without a TV.
+        It identifies the viewer and opens no PIN lock.
       schema: {type: string}
     ParentalToken:
       name: X-Velvet-Parental-Token
@@ -6337,12 +6356,23 @@ components:
           description: "Import a temporary viewer's history into the new profile."
         legacy_name: {type: [string, "null"], description: Temporary viewer to import when its name differs.}
       additionalProperties: false
-    ProfileSelectRequest:
+    ProfileDefaultRequest:
       type: object
       required: [device_id, profile_id]
       properties:
         pin: {type: [string, "null"]}
         device_id: {type: string}
+        profile_id: {type: string}
+        stop_playback: {type: boolean, default: false}
+        expected_profile_id: {type: [string, "null"]}
+    ProfileSelectRequest:
+      type: object
+      required: [profile_id]
+      properties:
+        pin: {type: [string, "null"]}
+        device_id:
+          type: [string, "null"]
+          description: "TV to switch. Omitted, `null` or empty: this browser only."
         profile_id: {type: string}
         stop_playback: {type: boolean, default: false}
         expected_profile_id: {type: [string, "null"]}
@@ -6382,6 +6412,11 @@ components:
         parental_pin_configured: {type: boolean, default: false}
         parental_pin_length: {type: integer, format: uint8, minimum: 0}
         active_restricted: {type: boolean, default: false}
+        viewer_token:
+          type: string
+          description: >-
+            Only after a browser without a TV entered a profile's own PIN. Send it as `X-Velvet-Viewer-Token`. Lasts 12
+            hours, or until that PIN changes or the Brain restarts.
     ProgressBatchRequest:
       oneOf:
         - {type: array, items: {$ref: "#/components/schemas/WatchProgress"}}

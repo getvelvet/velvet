@@ -162,6 +162,19 @@ pub struct RemoteHub {
     /// `(before_rev, before_playback_id)` captured right before dispatching each Play/Throw
     /// plan so `GET /plans/{id}` reconciliation requires a genuinely new playback/revision.
     plan_baselines: Arc<Mutex<HashMap<String, PlanBaseline>>>,
+    /// Fires when a TV's viewer or default may have changed, so the stored copy is brought
+    /// up to date (see [`crate::profiles::store_active`]).
+    audience_changed: Arc<tokio::sync::Notify>,
+    /// Held from reading the rooms to storing them, so an older reading never lands last.
+    pub(crate) audience_store: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Who a TV was explicitly switched to. A TV on its default has none.
+pub(crate) struct ActiveChoice {
+    pub device: String,
+    pub viewer: String,
+    pub default: String,
+    pub set_at: chrono::DateTime<chrono::Local>,
 }
 
 #[derive(Default)]
@@ -171,6 +184,8 @@ struct HubInner {
     /// Highest `room_rev` of any removed device. New rows start here, so a list built before a
     /// removal never outranks the same ID registering again.
     removed_room_rev: u64,
+    /// The Brain is stopping. TVs drop because of that, not because they went to sleep.
+    stopping: bool,
 }
 
 struct ConnectionEntry {
@@ -374,7 +389,17 @@ impl RemoteHub {
         self.sever.0.subscribe()
     }
 
+    /// From here on a TV that disconnects keeps its viewer, for the next start to restore.
+    /// Shares the lock with [`Self::disconnect`], so each drop is clearly one or the other.
+    pub(crate) fn begin_shutdown(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopping = true;
+    }
+
     pub fn sever_all(&self) {
+        self.begin_shutdown();
         self.sever.0.send_replace(true);
     }
 
@@ -405,6 +430,7 @@ impl RemoteHub {
     pub fn disconnect(&self, connection_id: Uuid) {
         let device_id = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let stopping = inner.stopping;
             let device_id = inner
                 .connections
                 .remove(&connection_id)
@@ -418,12 +444,14 @@ impl RemoteHub {
                 if let Some(t) = &mut device.summary.telemetry {
                     t.buffer = None;
                 }
-                device.reset_audience();
+                if !stopping {
+                    device.reset_audience();
+                }
             }
             device_id
         };
         if device_id.is_some() {
-            self.broadcast_device_list();
+            self.rooms_changed();
         }
     }
 
@@ -720,7 +748,7 @@ impl RemoteHub {
             (device.live_summary(), decayed)
         };
         if decayed {
-            self.broadcast_device_list();
+            self.rooms_changed();
         }
         Some(summary)
     }
@@ -754,7 +782,63 @@ impl RemoteHub {
             entry.default_audience = new;
             entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
         }
+        self.rooms_changed();
+    }
+
+    /// Put back who was watching before the Brain restarted. The TV is offline until it
+    /// reconnects, and registering keeps an audience that is already set.
+    pub(crate) fn restore_audience(
+        &self,
+        device: &str,
+        audience: velvet_proto::Audience,
+        set_at: chrono::DateTime<chrono::Local>,
+    ) {
+        {
+            let mut hub = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = hub
+                .devices
+                .get_mut(device)
+                .filter(|entry| entry.connection_id.is_none())
+            else {
+                return;
+            };
+            entry.summary.audience =
+                (audience.kind != velvet_proto::AudienceKind::Everyone).then_some(audience);
+            entry.audience_set = Some(set_at);
+            entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
+        }
         self.broadcast_device_list();
+    }
+
+    /// Every TV with a viewer other than by default, awake or restored.
+    pub(crate) fn active_choices(&self) -> Vec<ActiveChoice> {
+        let viewer = |audience: &Option<velvet_proto::Audience>| {
+            crate::profiles::viewer_for(&audience.clone().unwrap_or_default())
+        };
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .iter()
+            .filter_map(|(device, entry)| {
+                Some(ActiveChoice {
+                    device: device.clone(),
+                    viewer: viewer(&entry.summary.audience),
+                    default: viewer(&entry.default_audience),
+                    set_at: entry.audience_set?,
+                })
+            })
+            .collect()
+    }
+
+    /// A TV's viewer, default or presence changed: tell every screen and store the choice.
+    fn rooms_changed(&self) {
+        self.broadcast_device_list();
+        self.audience_changed.notify_one();
+    }
+
+    pub(crate) async fn audience_change(&self) {
+        self.audience_changed.notified().await;
     }
 
     pub(crate) fn replace_profile(
@@ -783,7 +867,7 @@ impl RemoteHub {
                 }
             }
         }
-        self.broadcast_device_list();
+        self.rooms_changed();
     }
 
     pub(crate) fn muted_by_guest(&self, tv: &str, id: &str) -> bool {
@@ -866,7 +950,7 @@ impl RemoteHub {
                 device.summary.room_rev = device.summary.room_rev.wrapping_add(1).max(1);
             }
         }
-        self.broadcast_device_list();
+        self.rooms_changed();
         true
     }
 
@@ -883,7 +967,7 @@ impl RemoteHub {
                 .count()
         };
         if decayed > 0 {
-            self.broadcast_device_list();
+            self.rooms_changed();
         }
         decayed
     }
@@ -1027,6 +1111,8 @@ impl RemoteHub {
                 device.connection_id.take().is_some()
             })
         };
+        // An offline row can hold a restored viewer, so store even when nobody was connected.
+        self.audience_changed.notify_one();
         if changed {
             self.broadcast_device_list();
         }
@@ -1062,7 +1148,7 @@ impl RemoteHub {
             }
         };
         if removed {
-            self.broadcast_device_list();
+            self.rooms_changed();
         }
         removed
     }
@@ -1111,7 +1197,7 @@ impl RemoteHub {
         };
         if decayed {
             // Every screen hears the decay (the list it builds finds nothing left to decay).
-            self.broadcast_device_list();
+            self.rooms_changed();
         }
         devices.sort_unstable_by(|a, b| {
             a.name
@@ -1231,6 +1317,8 @@ impl RemoteHub {
     /// roster and invalidate any prepared automatic choices for old policies.
     pub(crate) fn profiles_changed(&self) {
         self.broadcast_raw(json!({"type":"profiles_changed"}).to_string());
+        // A new PIN or parental limit can decide whether a choice may outlive a restart.
+        self.audience_changed.notify_one();
     }
 
     /// Invalidate just this viewer's UI. Each screen fetches its own

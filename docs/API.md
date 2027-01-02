@@ -246,13 +246,22 @@ find there:
 
 | Header | Value |
 | --- | --- |
-| `X-Velvet-Device` | Device ID of the TV the request is about. Without it the request acts as Everyone. |
-| `X-Velvet-Profile` | ID of the viewer you believe is active there. |
+| `X-Velvet-Device` | Device ID of the TV the request is about. |
+| `X-Velvet-Profile` | ID of the viewer you believe is active there. Without a TV, the viewer this browser is using. |
+| `X-Velvet-Viewer-Token` | Without a TV, the `viewer_token` you got for a profile that has its own PIN. |
 
 A TV with its own bearer is always its own room and can leave the first header out.
 
 Viewer IDs are `household` (Everyone), `guest` (Guest night, which saves nothing), `profile:<uuid>` for saved
 profiles and `viewer:<name>` for temporary viewers. Use them exactly as returned.
+
+**Without a TV** a browser has its own viewer. Choose one with
+[`POST /api/v1/profiles/select`](#post-apiv1profilesselect) and no `device_id`, keep the ID yourself, and send it as
+`X-Velvet-Profile` with no `X-Velvet-Device`. With neither header a request acts as Everyone. An unknown or deleted
+profile, or a temporary `viewer:` name, answers `409 profile_changed`. A profile with its own PIN also needs the
+`viewer_token` from the select reply. Without a valid one the answer is `403 PIN_REQUIRED` with `pin_target`. The token
+lasts 12 hours and ends early when that PIN changes, the profile is deleted or the Brain restarts. It only
+identifies the viewer: it opens no settings and can't change the PIN. Keep it out of permanent storage.
 
 **If the viewer changed** since you last looked, the Brain refuses the request instead of applying it to the
 wrong person:
@@ -1947,11 +1956,14 @@ Viewers, PINs, tonight's audience and shared settings.
 
 ### `GET /api/v1/profiles`
 
-**Profiles plus the active and default viewer for a TV.** This is the bootstrap read: it ignores a stale
-`X-Velvet-Profile`. Always includes `household` (Everyone) first and `guest` last.
+**Profiles plus the active and default viewer for a TV, or for a browser without one.** This is the bootstrap
+read: it ignores a stale `X-Velvet-Profile`. Always includes `household` (Everyone) first and `guest` last.
 
 - **Auth:** Household.
-- **Query:** `device_id` (string): TV to describe. Defaults to `X-Velvet-Device`.
+- **Query:**
+  - `device_id` (string): TV to describe. Defaults to `X-Velvet-Device`.
+  - `viewer_id` (string): without a TV, the viewer the browser last used. Defaults to `X-Velvet-Profile`. `active_id`
+    repeats it, or is `household` if that profile is gone or its PIN is due again.
 - **Returns:** `200` `Profiles`.
 - **Errors:** `503` profile storage unavailable.
 
@@ -2067,8 +2079,14 @@ defaults to `household`. Body limit 8 KiB.
 
 ### `POST /api/v1/profiles/select`
 
-**Switch a TV to a viewer.** The TV must be online. If something is playing, the switch is refused unless
-`stop_playback` is true. `expected_profile_id` refuses the switch when the viewer already changed.
+**Switch a TV, or a browser without one, to a viewer.** With a `device_id` the TV must be online. If something is
+playing, the switch is refused unless `stop_playback` is true. `expected_profile_id` refuses the switch when the
+viewer already changed.
+
+Leave `device_id` out, or send `null` or an empty string, to choose for this browser only. A TV's own bearer always
+means that TV. No TV changes, and the reply has no `room_rev`. `expected_profile_id` is then who the browser was
+using, `household` if omitted, and the same PINs apply as on a TV. The Brain doesn't remember the choice: see
+[Viewer and room context](#viewer-and-room-context). `viewer_token` is present only after entering a profile's own PIN.
 Body limit 8 KiB.
 
 - **Auth:** Household.
@@ -2076,7 +2094,7 @@ Body limit 8 KiB.
 
   ```ts
   {
-    pin?: string | null, device_id: string, profile_id: string, stop_playback?: boolean,
+    pin?: string | null, device_id?: string | null, profile_id: string, stop_playback?: boolean,
     expected_profile_id?: string | null
   }
   ```
@@ -2094,7 +2112,7 @@ Body limit 8 KiB.
 **Choose who a TV wakes up as.** `guest` can't be a default. Body limit 8 KiB.
 
 - **Auth:** Household.
-- **Body:** `ProfileSelectRequest`
+- **Body:** `ProfileDefaultRequest`
 
   ```ts
   {
@@ -2136,7 +2154,7 @@ Body limit 8 KiB.
 ### `POST /api/v1/devices/{device_id}/audience`
 
 **Set tonight's audience by temporary name.** For clients without profiles. Use `POST /api/v1/profiles/select`
-for a saved profile. The choice ends when the TV sleeps or at 4 AM.
+for a saved profile. The choice ends when the TV sleeps, at 4 AM or when the Brain restarts.
 
 - **Auth:** Household.
 - **Body:** `AudienceSetRequest`
@@ -3954,7 +3972,8 @@ type Profile = {
 }
 type Profiles = {
   profiles: Profile[], active_id: string, default_id: string, room_rev?: number,
-  parental_pin_configured: boolean, parental_pin_length?: number, active_restricted: boolean
+  parental_pin_configured: boolean, parental_pin_length?: number, active_restricted: boolean,
+  viewer_token?: string
 }
 type ScreenCaps = {
   device_class?: "tv" | "browser", form?: "phone" | "tablet" | "desktop" | "unknown", native_hls?: boolean,

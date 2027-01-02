@@ -16,8 +16,20 @@ one TV may still be waiting for a match on another.
    on Brain’s clock. If a title is playing or paused at 4 AM, the TV waits
    until playback ends. Each TV starts with **Everyone**.
 
-**Everyone** keeps the household history. The phone uses Everyone without a
-selected TV. Each named profile keeps its own progress, Saved titles, Radar,
+Restarting or updating Brain keeps the viewer you chose on a TV until 4 AM.
+Guest night, a profile with its own PIN, and anything that took the Guardian
+PIN to loosen the limits of a TV with a Kids default go back to that TV’s
+default instead.
+
+**Without a TV.** When no TV is online, **Who’s watching?** switches only the
+browser you are using: Browse, Search and **Watch Here**. It remembers the
+choice and uses it again whenever no TV is online. Guest night and profiles
+with their own PIN last until you close the tab. Until you choose someone, a
+TV that is asleep still lends the browser its default viewer. The same PINs
+apply, but on an open network they don’t stop someone who can open Brain in
+another browser, which starts as Everyone.
+
+**Everyone** keeps the household history. Each named profile keeps its own progress, Saved titles, Radar,
 preferences and remembered prints across renames and restarts. Deleting it
 removes that data and leaves media intact. **Guest night** leaves history
 unchanged and turns off Saved and Radar.

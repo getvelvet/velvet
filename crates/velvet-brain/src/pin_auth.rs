@@ -16,6 +16,8 @@ use velvet_proto::profiles::{EVERYONE, PinUnlockResponse, Profile};
 
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 310_000;
 pub const UNLOCK_TTL_SECS: u64 = 15 * 60;
+/// How long a browser without a TV may stay on a viewer whose PIN it entered.
+const VIEWER_TTL_SECS: u64 = 12 * 60 * 60;
 const ATTEMPTS: u8 = 5;
 const DELAYS: [u64; 4] = [30, 60, 120, 300];
 
@@ -147,6 +149,12 @@ struct Grant {
     expires: Instant,
 }
 
+/// Staying on a viewer is not permission to change that viewer's PIN, which is what the
+/// plain profile scope grants.
+fn viewer_scope(profile_id: &str) -> String {
+    format!("viewing:{profile_id}")
+}
+
 fn token_digest(token: &str) -> [u8; 32] {
     digest::digest(&digest::SHA256, token.as_bytes())
         .as_ref()
@@ -188,20 +196,32 @@ impl PinAuthManager {
 
     pub fn issue_unlock_token(&self, scope_profile_id: &str) -> Result<PinUnlockResponse> {
         ensure!(!scope_profile_id.is_empty(), "missing unlock scope");
+        Ok(PinUnlockResponse {
+            token: self.grant(scope_profile_id.into(), UNLOCK_TTL_SECS)?,
+            expires_in_secs: UNLOCK_TTL_SECS,
+            scope_profile_id: scope_profile_id.into(),
+        })
+    }
+
+    pub(crate) fn issue_viewer_token(&self, profile_id: &str) -> Result<String> {
+        self.grant(viewer_scope(profile_id), VIEWER_TTL_SECS)
+    }
+
+    pub(crate) fn validate_viewer_token(&self, token: &str, profile_id: &str) -> bool {
+        self.validate_unlock_token(token, &viewer_scope(profile_id))
+    }
+
+    fn grant(&self, scope: String, ttl_secs: u64) -> Result<String> {
         let token = hex::encode(random::<32>()?);
         let mut grants = self.grants.lock().unwrap();
         let now = Instant::now();
         grants.retain(|g| g.expires > now);
         grants.push(Grant {
             digest: token_digest(&token),
-            scope: scope_profile_id.into(),
-            expires: now + Duration::from_secs(UNLOCK_TTL_SECS),
+            scope,
+            expires: now + Duration::from_secs(ttl_secs),
         });
-        Ok(PinUnlockResponse {
-            token,
-            expires_in_secs: UNLOCK_TTL_SECS,
-            scope_profile_id: scope_profile_id.into(),
-        })
+        Ok(token)
     }
 
     pub fn validate_unlock_token(&self, token: &str, required_scope: &str) -> bool {
@@ -231,10 +251,11 @@ impl PinAuthManager {
     }
 
     pub fn revoke_for_profile(&self, profile_id: &str) {
+        let viewing = viewer_scope(profile_id);
         self.grants
             .lock()
             .unwrap()
-            .retain(|g| g.scope != profile_id);
+            .retain(|g| g.scope != profile_id && g.scope != viewing);
     }
 
     pub fn revoke_all(&self) {
