@@ -375,6 +375,7 @@ fn writeChrome(s: *const AppState, w: anytype) !void {
     const clock_str = s.clock.formatNow(&clock_buf);
     try w.writeAll("{\"section_label\":");
     try jstr(w, s.section.label());
+    try w.print(",\"landing_section\":{d}", .{@backingInt(s.landing_section)});
     try w.writeAll(",\"brain_name\":");
     try jstr(w, brainName(s));
     try w.writeAll(",\"clock\":");

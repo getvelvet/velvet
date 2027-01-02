@@ -76,16 +76,12 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
 
     switch (kind) {
         .leave => return true,
-        .wheel_up => {
+        .wheel_up, .wheel_down => {
             s.focus_from_pointer = false;
             s.forgetLibraryPlace();
-            s.dispatchDpad(.up, false);
-            return true;
-        },
-        .wheel_down => {
-            s.focus_from_pointer = false;
-            s.forgetLibraryPlace();
-            s.dispatchDpad(.down, false);
+            // Scrolling is a choice to stay here, even when a single row leaves focus nowhere to go.
+            if (s.screen_mode == .browse and s.screenTakesInput()) s.user_navigated = true;
+            s.dispatchDpad(if (kind == .wheel_up) .up else .down, false);
             return true;
         },
         .hover, .click => {},
@@ -93,10 +89,14 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
 
     if (!zoneAllowedInActiveLayer(s, zone)) return false;
     const before = s.captureFocus();
+    const on_screen = s.screenTakesInput();
     const moved = applyHover(s, zone, index);
     if (!moved) return false;
     // A pointer that only rests where focus already is has gone nowhere.
-    if (kind == .click or !std.meta.eql(before, s.captureFocus())) s.forgetLibraryPlace();
+    if (kind == .click or !std.meta.eql(before, s.captureFocus())) {
+        s.forgetLibraryPlace();
+        if (on_screen) s.user_navigated = true;
+    }
 
     if (kind == .click) {
         s.focus_from_pointer = false;

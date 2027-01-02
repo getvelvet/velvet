@@ -275,7 +275,8 @@ object VelvetNativeBridge {
     /** Dedicated Fast Forward (`+1`) / Rewind (`-1`) seek key with hold-repeat flag. */
     external fun nativeOnSeekInput(direction: Int, repeat: Boolean)
 
-    external fun nativeSetHomeJson(json: String)
+    /** A `HomeSnapshot`. [cached] marks one saved earlier, shown until the Brain answers. */
+    external fun nativeSetHomeJson(json: String, cached: Boolean)
 
     external fun nativeSetStreamsJson(json: String)
 

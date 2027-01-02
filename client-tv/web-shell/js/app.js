@@ -220,6 +220,7 @@
     deferredRevert: null,
     code4RetriedKey: "",
     lastHomeRaw: "",
+    homeLive: false, // the Brain sent `lastHomeRaw` in this session, not the cache
     radarHomeStale: false,
     wrestlingEnabled: false,
     brainSourceManual: false,
@@ -1647,6 +1648,11 @@
     }
   }
 
+  // The engine opens on a section from a saved Home, then settles it on the first live one.
+  function feedHome(raw) {
+    state.core.feed(ABI.FeedKind.home, raw, state.homeLive ? 0 : 1);
+  }
+
   function loadHome(radarOnly) {
     var brain = state.brain;
     state.radarHomeStale = false;
@@ -1658,8 +1664,9 @@
         return;
       }
       state.lastHomeRaw = raw;
+      state.homeLive = true;
       if (Date.now() - state.profileConflictMs >= 10000) state.profileFailures = 0;
-      state.core.feed(ABI.FeedKind.home, raw, 0);
+      feedHome(raw);
       requestFrame();
     }));
   }
@@ -1704,6 +1711,7 @@
     state.brain.ownedOnly = false;
     state.workSpines = Object.create(null);
     state.lastHomeRaw = "";
+    state.homeLive = false;
     state.radarHomeStale = false;
     state.policyRev = null;
     state.playbackPrefs = null;
@@ -2016,7 +2024,7 @@
         if (!q) {
           cancelSearch();
           var cleared = root.VelvetBrain.composeSearchHomeSnapshot(state.lastHomeRaw, "[]", null);
-          core.feed(FK.home, cleared, 0);
+          feedHome(cleared);
           requestFrame();
           return;
         }
@@ -3439,7 +3447,7 @@
         if (seq !== state.searchSeq) return;
         state.searchAbort = null;
         var composed = root.VelvetBrain.composeSearchHomeSnapshot(state.lastHomeRaw, parts[0], parts[1]);
-        state.core.feed(ABI.FeedKind.home, composed, 0);
+        feedHome(composed);
         requestFrame();
       })
       .catch(function () {
@@ -6221,7 +6229,10 @@
     if (!c) return true;
     if (c.u32("overlay_mask") !== 0) return false;
     if (c.u32("screen_mode") !== ABI.ScreenMode.browse) return false;
-    if (c.u32("section") !== ABI.Section.movies) return false;
+    // Movies, or the section the engine opened this viewer's session on.
+    var section = c.u32("section");
+    var chrome = state.snapshots.chrome;
+    if (section !== ABI.Section.movies && !(chrome && chrome.landing_section === section)) return false;
     return c.u32("focus_zone") === ABI.FocusZone.top_tabs;
   }
 
@@ -6544,7 +6555,7 @@
         cancelSearch();
         if (!q) {
           var cleared = root.VelvetBrain.composeSearchHomeSnapshot(state.lastHomeRaw, "[]", null);
-          state.core.feed(ABI.FeedKind.home, cleared, 0);
+          feedHome(cleared);
           requestFrame();
         }
         return;
@@ -6839,7 +6850,8 @@
     var cached = brain.getCachedHome();
     if (cached) {
       state.lastHomeRaw = cached;
-      state.core.feed(FK.home, cached, 0);
+      state.homeLive = false;
+      feedHome(cached);
       requestFrame();
     }
     if (persistentViewer(brain.viewer.id)) {

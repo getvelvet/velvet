@@ -835,8 +835,8 @@ test("Play on graduated Saved arrival resolves the followed episode and resumes 
   assert.equal(host.feed(ABI.FeedKind.home, brain._indexMediaFromRaw(JSON.stringify(home)), 0), 0);
   host.tick(1 / 60);
   host.drainCommands();
-  // Open drawer -> Saved -> TV Shows tab.
-  for (const key of ["left", "down", "down", "down", "select", "right", "right"]) {
+  // Home landed on TV Shows. Open drawer -> Saved -> TV Shows tab.
+  for (const key of ["left", "down", "down", "select", "right", "right"]) {
     host.dpad(ABI.DpadAction[key], false);
     host.tick(1 / 60);
   }
