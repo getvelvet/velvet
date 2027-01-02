@@ -49,8 +49,8 @@ fn enter(app: *App, feed: []const u8, section: types.Section, radar_id: []const 
     var rbuf: [256]u8 = undefined;
     const radar_json = try std.fmt.bufPrint(&rbuf, "{{\"action\":\"radar\",\"ok\":true,\"items\":[{{\"media_id\":\"{s}\",\"mode\":\"copy\",\"newly_ready\":true}}]}}", .{radar_id});
     try app.setHistoryActionJson(radar_json);
-    // Navigate drawer to Saved and pick the matching media tab.
-    press(app, &.{ .left, .down, .down, .down, .select });
+    // Navigate drawer to Saved, from whichever section Home landed on, and pick the matching media tab.
+    press(app, &.{ .left, .up, .up, .up, .down, .down, .down, .select });
     const tab_idx: usize = switch (section) {
         .movies => 1,
         .tv_shows => 2,

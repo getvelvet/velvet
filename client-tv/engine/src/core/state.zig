@@ -1255,6 +1255,8 @@ pub const AppState = struct {
     library_landing_applied: bool = false,
     /// True once the viewer has explicitly navigated sections/tabs (prevents late auto-landing from stealing focus).
     user_navigated: bool = false,
+    /// The section this viewer's session opened on. Like Movies, its top tabs are a root for Back.
+    landing_section: types.Section = .movies,
     /// Combined Continue Watching rail for `Library` on library-only Brains (shallow copies owned by `self.home`).
     library_continue_rail: types.HomeRail = .{
         .id = @constCast("continue-library"),
@@ -2204,6 +2206,7 @@ pub const AppState = struct {
         const first_home = !self.initial_home_loaded;
         self.initial_home_loaded = true;
         self.maybeApplyLibraryLanding();
+        if (first_home) self.maybeApplyContinueLanding();
         if (first_home and self.screen_mode == .browse and !self.drawer.open and
             !self.playback.active and !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open and
             self.section == .movies and self.tab == .continue_watching and
@@ -3202,6 +3205,7 @@ pub const AppState = struct {
         self.resetLibraryFilters();
         self.library_landing_applied = false;
         self.user_navigated = false;
+        self.landing_section = .movies;
         if (self.section == .library) self.section = .movies;
         self.tab = .continue_watching;
         if (self.discovery) |*d| d.deinit(self.allocator);
@@ -4881,8 +4885,10 @@ pub const AppState = struct {
         if (!self.library_only or !self.initial_home_loaded or self.library_landing_applied or self.user_navigated) return;
         if (self.screen_mode != .browse or self.drawer.open or self.playback.active or
             self.source_picker.open or self.pairing.open or self.resume_prompt.open or self.household.open()) return;
-        if (self.section != .movies or self.tab != .continue_watching) return;
+        // Home can beat the first discovery, so this also overrides `maybeApplyContinueLanding`.
+        if ((self.section != .movies and self.section != self.landing_section) or self.tab != .continue_watching) return;
         self.library_landing_applied = true;
+        self.landing_section = .movies;
         self.section = .library;
         self.blurLibraryControls();
         self.focused_item_idx = 0;
@@ -4894,6 +4900,36 @@ pub const AppState = struct {
             self.loadLibraryTab();
         }
         self.clampSelection();
+        self.syncFocusTargets(false);
+        self.snapGridScroll();
+    }
+
+    /// Opens the session on whichever of Movies, TV Shows and Anime was watched last. Only for the
+    /// viewer's first Home: a later one never moves them.
+    fn maybeApplyContinueLanding(self: *AppState) void {
+        if (self.library_only or self.user_navigated) return;
+        if (self.screen_mode != .browse or self.drawer.open or self.playback.active or
+            self.source_picker.open or self.pairing.open or self.resume_prompt.open or self.household.open()) return;
+        if (self.section != .movies or self.tab != .continue_watching) return;
+        var latest: types.Section = .movies;
+        var latest_at: ?i64 = null;
+        // In tie order: without timestamps, Movies keeps the landing.
+        for ([_]types.Section{ .movies, .tv_shows, .anime }) |section| {
+            const rail = self.continueRail(section) orelse continue;
+            for (rail.items) |*item| {
+                const at = if (item.progress) |p| (p.last_played_epoch orelse 0) else 0;
+                if (latest_at == null or at > latest_at.?) {
+                    latest = section;
+                    latest_at = at;
+                }
+            }
+        }
+        if (latest == .movies) return;
+        self.landing_section = latest;
+        self.section = latest;
+        self.focused_item_idx = 0;
+        self.drawer_idx = self.drawerIndexOf(latest);
+        self.focus_zone = .content_grid;
         self.syncFocusTargets(false);
         self.snapGridScroll();
     }
@@ -5820,6 +5856,21 @@ pub const AppState = struct {
         return self.categoryAt(tab, self.categoryIndex(tab));
     }
 
+    /// The Home rail behind `section`'s Continue Watching tab.
+    fn continueRail(self: *const AppState, section: types.Section) ?*const types.HomeRail {
+        const home = &(self.home orelse return null);
+        // Movies / TV Shows / Anime each have their own Continue Watching.
+        for (home.rails) |*r| {
+            if (std.mem.eql(u8, r.section, section.railSectionKey()) and isContinueWatchingRail(r)) return r;
+        }
+        // Legacy single "continue" rail (never pull Movies/generic items into Wrestling).
+        if (section == .wrestling) return null;
+        for (home.rails) |*r| {
+            if (std.mem.eql(u8, r.section, "continue") or std.mem.eql(u8, r.section, "all")) return r;
+        }
+        return null;
+    }
+
     /// Returns the active rail for the current (section, tab) selection.
     pub fn activeRail(self: *const AppState) ?*const types.HomeRail {
         if (self.section == .settings) return null;
@@ -5853,17 +5904,14 @@ pub const AppState = struct {
             if (self.section == .saved or self.tabHasCategoryStrip(self.tab) or self.tab == .history) return null; // awaiting feed; never fall through to warm Trending/Popular on History/Saved
         }
 
-        const home = &(self.home orelse return null);
-        if (home.rails.len == 0) return null;
-        const sec_key = self.section.railSectionKey();
-        const want_landscape = (self.tab == .continue_watching);
+        if (self.tab == .continue_watching) return self.continueRail(self.section);
 
-        // Pass 1: exact section + tab match (Movies / TV Shows / Anime each have their own Continue Watching)
+        const home = &(self.home orelse return null);
+        const sec_key = self.section.railSectionKey();
+
+        // Pass 1: exact section + tab match
         for (home.rails) |*r| {
             if (!std.mem.eql(u8, r.section, sec_key)) continue;
-            if (want_landscape and (r.card_style == .landscape or std.mem.find(u8, r.id, "continue") != null)) {
-                return r;
-            }
             if (self.tab == .trending and r.card_style == .poster and
                 (std.mem.find(u8, r.id, "trending") != null or std.mem.find(u8, r.id, "warm") != null))
             {
@@ -5874,20 +5922,11 @@ pub const AppState = struct {
             }
         }
 
-        // Pass 2: legacy single "continue" rail (never pull Movies/generic items into Wrestling).
-        if (want_landscape) {
-            if (self.section == .wrestling) return null;
-            for (home.rails) |*r| {
-                if (std.mem.eql(u8, r.section, "continue") or std.mem.eql(u8, r.section, "all")) return r;
-            }
-            return null;
-        }
-
-        // Pass 3: any poster rail for this section
+        // Pass 2: any poster rail for this section
         for (home.rails) |*r| {
             if (std.mem.eql(u8, r.section, sec_key) and r.card_style == .poster and !std.mem.startsWith(u8, r.id, "newly_ready_")) return r;
         }
-        // Pass 4: first non-search poster rail
+        // Pass 3: first non-search poster rail
         for (home.rails) |*r| {
             if (r.card_style == .poster and !std.mem.eql(u8, r.id, "search") and !std.mem.startsWith(u8, r.id, "newly_ready_")) return r;
         }
@@ -6721,6 +6760,7 @@ pub const AppState = struct {
                 const sections = self.drawerSections();
                 if (self.household.available() and self.drawer_idx == sections.len) return self.openProfiles();
                 const next = sections[@min(self.drawer_idx, sections.len - 1)];
+                self.user_navigated = true; // picking the section already open is a choice too
                 if (next != self.section) self.changeSection(next);
                 self.closeDrawer();
             },

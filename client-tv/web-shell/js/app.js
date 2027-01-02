@@ -6221,7 +6221,10 @@
     if (!c) return true;
     if (c.u32("overlay_mask") !== 0) return false;
     if (c.u32("screen_mode") !== ABI.ScreenMode.browse) return false;
-    if (c.u32("section") !== ABI.Section.movies) return false;
+    // Movies, or the section the engine opened this viewer's session on.
+    var section = c.u32("section");
+    var chrome = state.snapshots.chrome;
+    if (section !== ABI.Section.movies && !(chrome && chrome.landing_section === section)) return false;
     return c.u32("focus_zone") === ABI.FocusZone.top_tabs;
   }
 
