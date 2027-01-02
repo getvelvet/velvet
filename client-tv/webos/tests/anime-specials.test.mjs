@@ -40,14 +40,14 @@ async function tv(routes) {
   const document = { ...node(), body: node(), createElement: node,
     getElementById(id) { if (!nodes.has(id)) nodes.set(id, node()); return nodes.get(id); } };
   const context = vm.createContext({ VELVET_ABI: ABI, URL, document, window: node(),
-    localStorage: { getItem: () => null }, requestAnimationFrame: () => 1, setTimeout: () => 1, clearTimeout() {} });
+    localStorage: { getItem: () => null }, requestAnimationFrame: () => 1, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {} });
   for (const file of ["../js/platform.js", "../../web-shell/js/brain.js", "../../web-shell/js/player.js",
     "../../web-shell/js/source-rollback.js"]) vm.runInContext(read(file).toString(), context);
   context.module = { exports: {} };
   vm.runInContext(read("../../web-shell/js/app.js").toString().replace("module.exports = {", `
     applyFrameBlock = applySnapshots = function () {};
     module.exports = { state, handleWsEvent, executeCommand, renderSeries, renderPlayback, loadPlaybackQueueForEpisode,
-      playOrReclaim, applyWatchedChangedToPlaybackQueue, clearViewer,
+      playOrReclaim, applyWatchedChangedToPlaybackQueue, clearViewer, playerChanged, playbackEnded, diagnoseAndHandlePlaybackError,
   `), context);
   const { state, executeCommand, ...api } = context.module.exports;
   const brain = state.brain = new context.VelvetBrain.BrainClient();
@@ -99,6 +99,15 @@ async function tv(routes) {
       return commands;
     },
     async specials() { await page.press("left", "down", "down", "select"); },
+    /** The player the shell runs, over a video that only says what it is told to. */
+    realPlayer() {
+      const on = {};
+      const video = Object.assign(node(), { currentTime: 0, duration: 1200, paused: false, load() {}, play() {}, pause() {},
+        addEventListener(name, fn) { (on[name] ||= []).push(fn); }, removeEventListener() {} });
+      state.player = new context.VelvetStarfishPlayer({ video, brain, core: host, onStateChange: api.playerChanged,
+        onPlaybackError: api.diagnoseAndHandlePlaybackError, onEnded: api.playbackEnded });
+      return { video, emit: name => on[name].forEach(fn => fn()) };
+    },
   };
   host.feed(ABI.FeedKind.home, JSON.stringify({ rails: [] }), 0);
   host.tick(1 / 60);
@@ -301,6 +310,45 @@ test("a special left through the tray is read again when the player closes", asy
   page.handleWsEvent({ type: "stop" });
   await settle();
   assert.equal(listed(), after);
+});
+
+test("a special left through the tray is read again when what was picked after it cannot play", async () => {
+  // Code 3 ends in the player itself, code 2 after the shell has asked the Brain about the network.
+  for (const code of [3, 2]) {
+    const list = specials();
+    const page = await tv(routes({ ...playable(), ["works/by-media/al%3A1" + FLAGS]: detail(),
+      ["works/7/units" + SPECIALS]: () => ({ total: 4, units: list }) }));
+    await page.specials();
+    page.brain.baseUrl = "http://192.168.1.50:7420";
+    page.brain.probeHealth = async () => ({ info: { wan: "online" } });
+    const { video, emit } = page.realPlayer();
+    const player = page.state.player;
+    const listed = () => page.requests.filter(path => path === "works/7/units" + SPECIALS).length;
+    const play = async (season, rest) => {
+      page.executeCommand({ cmd: "play_media", media_id: "al:1", season, episode: 1, season_is_spine: true, ...rest });
+      await settle();
+      assert.deepEqual([player.active, player.season], [true, season]);
+    };
+    await play(0, { work_id: 9, display_season: 0 });
+    const before = listed();
+    await play(1);
+    assert.equal(listed(), before, "the list waits behind the player");
+
+    // The failed episode's last report is still on its way when the player closes.
+    const report = Promise.withResolvers();
+    page.brain.progressSettled = () => report.promise;
+    video.error = { code };
+    emit("error");
+    await settle();
+    assert.equal(player.active, false);
+    assert.equal(listed(), before);
+    list[2] = { ...list[2], progress: { media_id: "al:5", season: 0, episode: 1, position_secs: 300, duration_secs: 1200, percent: 25, watched: false } };
+    report.resolve();
+    await settle();
+    assert.equal(listed(), before + 1, "code " + code);
+    assert.deepEqual(page.series().episodes.map(ep => ep.percent), [0, 0, 25, 0]);
+    assert.equal(page.state.staleShown, null);
+  }
 });
 
 test("a special marked on another screen is read again in the list that has it, part of the page or not", async () => {

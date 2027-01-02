@@ -2387,7 +2387,8 @@ class EpisodeProgress {
                 val next = item.optJSONObject("up_next") ?: continue
                 val season = next.intOrNull("season")?.takeIf { it >= 0 } ?: continue
                 val episode = next.intOrNull("episode")?.takeIf { it > 0 } ?: continue
-                val keys = keys(PlayContext.of(id, item, season, episode), recordAlias = true)
+                val unit = arrivalUnit(PlayContext.of(id, item, season, episode), next.longOrNull("work_id"))
+                val keys = keys(unit, recordAlias = true)
                 if (keys.isEmpty() || keys.first().season != season || !item.has("progress")) continue
                 if (keys.any { byEpisode[it]?.progress?.let(writes::isPending) == true }) continue
                 val known = resolve(keys)
@@ -2395,6 +2396,8 @@ class EpisodeProgress {
                 val progress = item.optJSONObject("progress")
                 if (progress != null) {
                     if (progress.intOrNull("season") != season || progress.intOrNull("episode") != episode) continue
+                    // Binding took a place away that is another work's.
+                    if (unit.item?.optJSONObject("progress") == null || !fits(progress, unit)) continue
                     rememberArrivalBookmark(keys, progress, snapshot, known)
                 } else if (item.isNull("progress")) {
                     rememberArrivalClear(keys, snapshot, known)
@@ -2402,6 +2405,15 @@ class EpisodeProgress {
             }
         }
     }
+
+    /** A card can offer the special of another work of its franchise, which has its own S00E01. */
+    private fun arrivalUnit(card: PlayContext, workId: Long?): PlayContext =
+        if (card.season != 0 || workId == null || workId <= 0L || workId == card.effectiveWireWorkId) card
+        else WorkDetailAdapter.bindSpinePart(card, null, specialWorkId = workId)
+
+    /** Whether [progress] can be of the work [context] plays. Only specials share their numbers. */
+    private fun fits(progress: JSONObject, context: PlayContext): Boolean =
+        context.season != 0 || progress.isProgressOf(context.effectiveWireWorkId, context.effectiveWireMediaId)
 
     private fun rememberArrivalBookmark(
         keys: List<Key>,
@@ -2535,6 +2547,7 @@ class EpisodeProgress {
     fun apply(context: PlayContext): PlayContext {
         val known = resolve(keys(context)) ?: return context
         val season = context.season ?: return context
+        if (known.progress?.let { fits(it, context) } == false) return context
         val current = context.item?.optJSONObject("progress")?.takeIf {
             it.intOrNull("season") == season && it.intOrNull("episode") == context.episode
         }

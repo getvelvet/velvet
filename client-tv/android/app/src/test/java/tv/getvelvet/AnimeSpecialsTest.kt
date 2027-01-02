@@ -106,6 +106,44 @@ class AnimeSpecialsTest {
     }
 
     @Test
+    fun anArrivalIsKeptForTheWorkItOffers() {
+        fun place(media: String, secs: Double, at: String) = JSONObject(
+            """{"media_id":"$media","season":0,"episode":1,"position_secs":$secs,"duration_secs":1200.0,"percent":25.0,"watched":false,"last_played":"$at"}""",
+        )
+        fun EpisodeProgress.arrive(at: String, progress: JSONObject?, upNextWork: Long? = 9L) {
+            val next = JSONObject("""{"season":0,"episode":1}""").putOpt("work_id", upNextWork)
+            val card = JSONObject("""{"id":"al:1","kind":"anime","title":"Ippo","work_id":7}""")
+                .put("up_next", next).put("progress", progress ?: JSONObject.NULL)
+            rememberArrivals(
+                listOf(JSONObject().put("id", "newly_ready_anime").put("items", JSONArray().put(card))), at, ProgressRemovalGate(),
+            )
+        }
+        fun EpisodeProgress.at(work: Long) = apply(picked(work)).bookmarkSecs()
+
+        val cache = EpisodeProgress()
+        cache.arrive("2026-11-01T10:05:00Z", place("al:5", 300.0, "2026-11-01T10:00:00Z"))
+        assertEquals(listOf(0.0, 300.0, 0.0), listOf(7L, 9L, 12L).map { cache.at(it) })
+
+        // Work 7's own place is neither replaced nor cleared by what the card says of work 9.
+        cache.remember(picked(7), place("al:1", 120.0, "2026-11-01T10:10:00Z"))
+        cache.arrive("2026-11-01T10:20:00Z", place("al:5", 400.0, "2026-11-01T10:15:00Z"))
+        assertEquals(listOf(120.0, 400.0), listOf(7L, 9L).map { cache.at(it) })
+        cache.arrive("2026-11-01T10:30:00Z", null)
+        assertEquals(listOf(120.0, 0.0), listOf(7L, 9L).map { cache.at(it) })
+
+        // A place that is not the offered work's is nobody's: neither named by the card nor by `up_next`.
+        for ((media, work) in listOf("al:5" to null, "al:5" to 7L, "al:1" to 9L, "work:12" to 9L)) {
+            val other = EpisodeProgress()
+            other.arrive("2026-11-01T10:05:00Z", place(media, 300.0, "2026-11-01T10:00:00Z"), work)
+            assertEquals("$media for $work", listOf(0.0, 0.0, 0.0), listOf(7L, 9L, 12L).map { other.at(it) })
+        }
+        // The card's own special is kept as before.
+        val own = EpisodeProgress()
+        own.arrive("2026-11-01T10:05:00Z", place("al:1", 300.0, "2026-11-01T10:00:00Z"), 7L)
+        assertEquals(listOf(300.0, 0.0), listOf(7L, 9L).map { own.at(it) })
+    }
+
+    @Test
     fun theVerdictOnAMarkNamesTheWorkItWasFor() {
         val mark = EngineCommand.parse(
             """{"cmd":"mark_watched","media_id":"al:1","kind":"anime","title":"Ippo","scope":"episode","watched":true,"season":0,"episode":1,"work_id":9}""",

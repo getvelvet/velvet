@@ -5785,6 +5785,96 @@ class ShellSeamTest {
     }
 
     @Test
+    fun theRemotesNextEpisodeGoesOnToTheSpecialOfAnotherWork() {
+        openSpecials()
+        resolveReply = ::playableResolve
+        command("""{"cmd":"play_media","media_id":"al:1","season":0,"episode":10001,"display_season":0,"work_id":7,"season_is_spine":true}""")
+        await("work 7's second special") { playback.session != null }
+        await("the Specials queue") { engine.playbackQueues.lastOrNull()?.optJSONObject("next_episode")?.optInt("work_id") == 9 }
+        val before = playback.session
+        val resolves = resolveBodies().size
+        activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.NEXT_EPISODE, null))
+        await("work 9's S00E01") { playback.session != null && playback.session !== before }
+
+        val context = playback.session!!.context!!
+        assertEquals(listOf<Any?>("al:5", 9L, 0, 1, 0), context.run {
+            listOf<Any?>(effectiveWireMediaId, effectiveWireWorkId, season, episode, displaySeason)
+        })
+        for (resolve in resolveBodies().drop(resolves)) {
+            assertEquals("al:5", resolve.getString("media_id"))
+            assertEquals(listOf(9, 0, 1), listOf("work_id", "season", "episode").map(resolve::getInt))
+        }
+    }
+
+    @Test
+    fun aHiddenWorksSpecialMarkedDuringAnEpisodeIsReadOnTheWayBack() {
+        openSpecials()
+        resolveReply = ::playableResolve
+        settle()
+        val reads = specialsReads()
+        fun hidden(episode: Int) = remoteWire(
+            """{"type":"watched_changed","media_id":"al:120","work_id":12,"kind":"anime","watched":true,"scope":"episode","season":0,"episode":$episode}""",
+        )
+        fun playEpisode() {
+            command("""{"cmd":"play_media","media_id":"al:1","season":1,"episode":1,"season_is_spine":true,"resume_confirmed":true}""")
+            await("the episode") { playback.session != null }
+            settle()
+        }
+
+        // What is not in the list leaves nothing to read.
+        playEpisode()
+        hidden(9)
+        command("""{"cmd":"stop"}""")
+        settle()
+        assertEquals(reads, specialsReads())
+
+        playEpisode()
+        hidden(4)
+        settle()
+        assertEquals("the list waits behind the player", reads, specialsReads())
+        command("""{"cmd":"stop"}""")
+        await("Specials on the way back") { specialsReads() == reads + 1 }
+        settle()
+        assertEquals(0, JSONObject(engine.series.last()).getInt("season"))
+
+        // Read once, not after every later play.
+        playEpisode()
+        command("""{"cmd":"stop"}""")
+        settle()
+        assertEquals(reads + 1, specialsReads())
+
+        // Another list was opened in the meantime: the mark has nothing to do with it.
+        playEpisode()
+        hidden(4)
+        command("""{"cmd":"load_work_season","media_id":"al:1","season":0}""")
+        await("Specials asked for anew") { specialsReads() == reads + 2 }
+        command("""{"cmd":"stop"}""")
+        settle()
+        assertEquals(reads + 2, specialsReads())
+    }
+
+    @Test
+    fun aShowMarkedDuringAFilmIsReadOnTheWayBackWhateverElseIsMarkedAfterIt() {
+        resolveReply = ::playableResolve
+        command("""{"cmd":"load_series","tmdb_id":7,"media_id":"series:7"}""")
+        await("the show") { engine.series.isNotEmpty() }
+        settle()
+        fun reads() = requests.count { it.first.startsWith("GET /api/v1/series/7") }
+        fun marked(show: Int) = remoteWire(
+            """{"type":"watched_changed","media_id":"series:$show","kind":"series","watched":true,"scope":"episode","season":1,"episode":1}""",
+        )
+        val before = reads()
+        command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+        await("the film") { playback.session != null }
+        marked(7)
+        marked(8)
+        settle()
+        assertEquals(before, reads())
+        command("""{"cmd":"stop"}""")
+        await("the show on the way back") { reads() > before }
+    }
+
+    @Test
     fun onlySpecialsReloadTheSpecialsList() {
         openSpecials()
         settle()

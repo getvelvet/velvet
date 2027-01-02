@@ -624,6 +624,11 @@ class MainActivity :
     )
 
     private var shownSeries: ShownSeries? = null
+
+    /** A mark made elsewhere changed the list behind the player. Loading another list drops it. */
+    private class StaleShown(val seriesGeneration: Int, val seasonGeneration: Int, val refresh: () -> Unit)
+
+    private var staleShown: StaleShown? = null
     private var backPressSeen = false
     private var trailerKeyAt = Long.MIN_VALUE / 2
     /** A `set_trailer_muted` that may arrive while the trailer is still being looked up. */
@@ -2156,6 +2161,7 @@ class MainActivity :
         recentFocusPrefetchAtMs.clear()
         resetHistoryInFlight()
         shownSeries = null
+        staleShown = null
         wallGeneration++
         seriesRefreshGeneration++
         detailNavGeneration++
@@ -3618,7 +3624,15 @@ class MainActivity :
                         val next = queue?.nextEpisode(todayProvider())
                         if (queue != null && next != null) {
                             closeEnginePicker()
-                            advanceToEpisode(queue.seriesId, next.season, next.episode, markCurrentWatched = true, binge = true)
+                            advanceToEpisode(
+                                queue.seriesId,
+                                next.season,
+                                next.episode,
+                                markCurrentWatched = true,
+                                binge = true,
+                                displaySeason = next.displaySeason,
+                                specialWorkId = next.workId,
+                            )
                         }
                     }
                 }
@@ -3802,22 +3816,41 @@ class MainActivity :
                 }
             }
         }
-        if (snapshot.mode == VelvetPlaybackController.Mode.MEDIA) return
+        val refresh = shownRefreshFor(event, kind, tmdbId)
+        if (snapshot.mode == VelvetPlaybackController.Mode.MEDIA) {
+            // What plays need not be in that list, so its end alone would not read it again.
+            if (refresh != null) staleShown = StaleShown(seriesGeneration, seasonGeneration, refresh)
+            return
+        }
         brain.refreshHome()
-        val shown = shownSeries ?: return
+        refresh?.invoke()
+    }
+
+    /** How to read the list on screen again, if the mark shows in it. */
+    private fun shownRefreshFor(event: RemoteCommand.WatchedChanged, kind: String, tmdbId: Long?): (() -> Unit)? {
+        val shown = shownSeries ?: return null
         val shownMediaId = shown.mediaId
         if (shownMediaId != null && MediaIds.isNativeWork(shownMediaId)) {
             val spineContains = event.workId != null &&
                 workSpineByMediaId[shownMediaId]?.values?.contains(event.workId) == true
             if (MediaIds.normalize(shownMediaId) == MediaIds.normalize(event.mediaId) || spineContains) {
                 if (listChangesWith(shown, event.season, event.episode, event.workId)) {
-                    refreshShownWorkSeries(shownMediaId, event.workId)
+                    return { refreshShownWorkSeries(shownMediaId, event.workId) }
                 }
             } else if (event.season == 0 && listsSpecial(shown, event)) {
-                refreshShownWorkSeries(shownMediaId, null)
+                return { refreshShownWorkSeries(shownMediaId, null) }
             }
-        } else {
-            refreshShownSeriesIfMatching(kind, tmdbId, event.mediaId)
+            return null
+        }
+        return shownSeriesRefresh(kind, tmdbId, event.mediaId)
+    }
+
+    /** Back from the player: reads the list again once the Brain has every place that was left. */
+    private fun refreshStaleShown() {
+        val stale = staleShown ?: return
+        staleShown = null
+        progressGate.runAfterAllProgress {
+            if (stale.seriesGeneration == seriesGeneration && stale.seasonGeneration == seasonGeneration) stale.refresh()
         }
     }
 
@@ -4688,13 +4721,17 @@ class MainActivity :
     }
 
     private fun refreshShownSeriesIfMatching(kind: String, tmdbId: Long?, mediaId: String? = null) {
-        val shown = shownSeries ?: return
+        shownSeriesRefresh(kind, tmdbId, mediaId)?.invoke()
+    }
+
+    /** How to read the show on screen again, if it is this one. */
+    private fun shownSeriesRefresh(kind: String, tmdbId: Long?, mediaId: String?): (() -> Unit)? {
+        val shown = shownSeries ?: return null
         if (tmdbId == null && mediaId != null && shown.mediaId == mediaId) {
-            MediaIds.showWithoutTmdb(mediaId)?.let { refreshShown(it, shown) }
-            return
+            return MediaIds.showWithoutTmdb(mediaId)?.let { { refreshShown(it, shown) } }
         }
-        if (kind == "movie" || tmdbId == null || tmdbId != shown.tmdbId) return
-        refreshShown(tmdbId.toString(), shown)
+        if (kind == "movie" || tmdbId == null || tmdbId != shown.tmdbId) return null
+        return { refreshShown(tmdbId.toString(), shown) }
     }
 
     /** [showId] is how the Brain is asked for [shown]: its TMDb id, or else its IMDb id. */
@@ -6823,7 +6860,7 @@ class MainActivity :
             seasonIsSpine = true,
             bingeOrigin = binge,
             displaySeason = displaySeason ?: playbackQueue?.nextEpisode(todayProvider())
-                ?.takeIf { binge && it.season == season && it.episode == episode && (specialWorkId == null || it.workId == specialWorkId) }?.displaySeason,
+                ?.takeIf { binge && it.season == season && it.episode == episode && it.workId == specialWorkId }?.displaySeason,
             specialWorkId = specialWorkId,
         )
     }
@@ -8378,6 +8415,7 @@ class MainActivity :
             radarHomePending = false
             brain.refreshHome()
         }
+        if (!media && !playPending && resumed) refreshStaleShown()
         if (media && snapshot.videoVisible) {
             if (playbackFirstFrameTtffMs == null && playbackStartElapsedMs > 0L) {
                 playbackFirstFrameTtffMs = (now - playbackStartElapsedMs).coerceAtLeast(0L)

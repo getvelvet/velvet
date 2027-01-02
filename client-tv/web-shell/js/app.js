@@ -2795,6 +2795,32 @@
     refreshShownSeason();
   }
 
+  // Every way the player closes comes through here: Stop, an end, and a source that failed with
+  // nothing left to try.
+  function playerChanged(st) {
+    var player = state.player;
+    var video = player && player.video;
+    if (st.error) showToast(st.error);
+    if (st.yielded) {
+      cancelRollback();
+      showToast("Playback moved to another device");
+    }
+    if (st.active !== undefined) {
+      document.body.classList.toggle("playing", !!st.active);
+      Platform.showVideo(video, !!st.active);
+    }
+    // A start also closes what it replaces, and is active again by the time this runs.
+    if (st.active === false) Promise.resolve().then(function () {
+      if (!player.active) refreshPlayedSeason();
+    });
+    if (st.buffering !== undefined) {
+      updatePlaybackQueueFlag({ buffering: !!st.buffering });
+    }
+    Platform.keepScreenOn(!!(player && player.active && !video.paused));
+    pushWsDeviceState();
+    requestFrame();
+  }
+
   // Reads the season on screen again, once the Brain has every place that was left in it.
   function refreshShownSeason() {
     var brain = state.brain;
@@ -7411,23 +7437,7 @@
         brain: brain,
         core: core,
         captions: captions,
-        onStateChange: function (st) {
-          if (st.error) showToast(st.error);
-          if (st.yielded) {
-            cancelRollback();
-            showToast("Playback moved to another device");
-          }
-          if (st.active !== undefined) {
-            document.body.classList.toggle("playing", !!st.active);
-            Platform.showVideo(video, !!st.active);
-          }
-          if (st.buffering !== undefined) {
-            updatePlaybackQueueFlag({ buffering: !!st.buffering });
-          }
-          Platform.keepScreenOn(!!(state.player && state.player.active && !video.paused));
-          pushWsDeviceState();
-          requestFrame();
-        },
+        onStateChange: playerChanged,
         onPlaybackError: function (info) {
           return diagnoseAndHandlePlaybackError(info);
         },
