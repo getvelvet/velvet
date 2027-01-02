@@ -138,9 +138,25 @@ async fn admit_browser(state: &BrainState, id: &str, headers: &HeaderMap) -> Res
         .and_then(|token| token.to_str().ok())
         .is_some_and(|token| state.pin_auth.validate_viewer_token(token, id));
     if proven {
-        Ok(())
-    } else {
-        Err(required(id, *length))
+        return Ok(());
+    }
+    // Not `PIN_REQUIRED`: no PIN sent along with this request would help. The browser has
+    // to choose the profile again.
+    Err(crate::http::coded_error(
+        StatusCode::FORBIDDEN,
+        "VIEWER_TOKEN_REQUIRED",
+        "Choose this profile again and enter its PIN.",
+        None,
+    )
+    .with_fields(serde_json::json!({"pin_target":id,"pin_length":length})))
+}
+
+/// [`admit_browser`] as a yes or no. Failing to read the profiles is neither.
+async fn admitted(state: &BrainState, id: &str, headers: &HeaderMap) -> Result<bool, ApiError> {
+    match admit_browser(state, id, headers).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.status() == StatusCode::SERVICE_UNAVAILABLE => Err(err),
+        Err(_) => Ok(false),
     }
 }
 
@@ -226,9 +242,22 @@ async fn run_scoped(state: &BrainState, req: Request, next: Next) -> Result<Resp
     let id = match device.as_deref() {
         Some(room) => active(state, Some(room)),
         // A browser whose profile was deleted or locked again has to be able to find out,
-        // leave it, and finish what it was playing.
+        // leave it, open the settings with a PIN, and finish what it was playing.
         None => match browser_viewer(state, req.headers()).await {
-            Err(_) if bootstrap || playback || path == "/api/v1/profiles/select" => EVERYONE.into(),
+            Err(err) if bootstrap && err.status() != StatusCode::SERVICE_UNAVAILABLE => {
+                EVERYONE.into()
+            }
+            Err(_)
+                if playback
+                    || matches!(
+                        path,
+                        "/api/v1/profiles/select"
+                            | "/api/v1/profiles/unlock"
+                            | "/api/v1/profiles/lock"
+                    ) =>
+            {
+                EVERYONE.into()
+            }
             viewer => viewer?,
         },
     };
@@ -310,7 +339,7 @@ async fn list(
         room.device_id.or_else(current_device).as_deref(),
     )?;
     let viewer = match room.viewer_id {
-        Some(id) if admit_browser(&state, &id, &headers).await.is_ok() => id,
+        Some(id) if admitted(&state, &id, &headers).await? => id,
         Some(_) => EVERYONE.into(),
         None => viewer::current(),
     };
@@ -930,6 +959,7 @@ async fn set_pin(
     }
     state.pin_auth.revoke_for_profile(&id);
     state.hub.profiles_changed();
+    store_active(&state).await;
     Ok(Json(serde_json::json!({"ok":true})))
 }
 async fn unlock(
@@ -1083,10 +1113,23 @@ fn no_looser(a: &Profile, b: &Profile) -> bool {
         UnratedPolicy::Block => 2,
     };
     let (sources, limit) = (&a.source_policy, &b.source_policy);
+    // Under this policy a library list also lets in the unrated titles of the libraries on
+    // it. No list lets in none, so there adding one loosens.
+    let unrated_by_list = a.unrated_policy == UnratedPolicy::AllowInAllowedLibraries
+        && b.unrated_policy == UnratedPolicy::AllowInAllowedLibraries;
+    let lists_unrated = |a: &Option<_>, b: &Option<_>| a.is_some() && b.is_none();
     (a.is_kids || !b.is_kids)
         && b.max_maturity
             .is_none_or(|limit| a.max_maturity.is_some_and(|max| max <= limit))
         && unrated(a) >= unrated(b)
+        && !(unrated_by_list
+            && (lists_unrated(
+                &sources.allowed_local_libraries,
+                &limit.allowed_local_libraries,
+            ) || lists_unrated(
+                &sources.allowed_adapter_libraries,
+                &limit.allowed_adapter_libraries,
+            )))
         && (limit.allow_external_sources || !sources.allow_external_sources)
         && (limit.allow_catalog_search || !sources.allow_catalog_search)
         && within(
@@ -1099,9 +1142,10 @@ fn no_looser(a: &Profile, b: &Profile) -> bool {
         )
 }
 
-/// Make the stored choices match the rooms. This compares everything instead of following
-/// each event, so no path that ends a choice (sleep, 4 AM, a new default, a deleted profile,
-/// a new PIN, a removed TV) has to remember to clear it.
+/// Make the stored choices match the rooms, and give up on restoring any that no longer may
+/// be. This compares everything instead of following each event, so no path that ends a
+/// choice (sleep, 4 AM, a new default, a deleted profile, a new PIN, a removed TV) has to
+/// work out which to clear.
 async fn sync_active(state: &BrainState) -> anyhow::Result<()> {
     let _store = state.hub.audience_store.lock().await;
     let profiles = restorable(state).await?;
@@ -1115,6 +1159,8 @@ async fn sync_active(state: &BrainState) -> anyhow::Result<()> {
                     set_at: room.set_at.to_utc(),
                 })?,
             );
+        } else {
+            state.hub.forget_restore(&room);
         }
     }
     for (key, stored) in state.db.kv_scan_prefix(ACTIVE_PREFIX).await? {
@@ -1144,8 +1190,32 @@ pub(crate) async fn store_active(state: &BrainState) -> bool {
     }
 }
 
-/// Keep the stored choices current while the Brain runs. Holds no reference to the state
-/// between changes, so it never keeps a stopped Brain's database open.
+/// End every viewer's turn that 4 AM ended, and store that.
+async fn expire_active(state: &BrainState) {
+    if state.hub.expire_audiences() > 0 {
+        store_active(state).await;
+    }
+}
+
+/// Check for a lapsed audience every minute while the Brain runs.
+pub(crate) fn spawn_audience_sweeper(state: &Arc<BrainState>) -> tokio::task::JoinHandle<()> {
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            expire_active(&state).await;
+        }
+    })
+}
+
+/// Keep the stored choices current while the Brain runs. Whatever ends a choice stores that
+/// itself where it can wait for it. This covers the rest and retries failures. Holds no
+/// reference to the state between changes, so it never keeps a stopped Brain's database open.
 pub(crate) fn spawn_active_writer(state: &Arc<BrainState>) -> tokio::task::JoinHandle<()> {
     let hub = state.hub.clone();
     let state = Arc::downgrade(state);
@@ -1406,6 +1476,7 @@ async fn save(
         .insert(p.id.clone(), p.clone());
     state.hub.replace_profile(&p.id, Some(&p));
     state.hub.profiles_changed();
+    store_active(&state).await;
     // Keep already checked arrivals on Home across a rename or avatar edit.
     // Only the preferences used by Radar's matching policy change a judgement.
     if policy_changed {
@@ -1539,6 +1610,10 @@ async fn select_browser(
         .expected_profile_id
         .or(header)
         .unwrap_or_else(|| EVERYONE.into());
+    // A browser was never on anything else, such as a TV's temporary name.
+    if !matches!(before.as_str(), EVERYONE | GUEST) && !before.starts_with("profile:") {
+        return Err(conflict());
+    }
     // A deleted profile has no limits left to leave. Nor does claiming to be on the chosen
     // profile already stand in for its PIN.
     let gone = before.starts_with("profile:")
@@ -1548,7 +1623,7 @@ async fn select_browser(
             .await
             .map_err(unavailable)?
             .is_none();
-    if gone || (before == *to && admit_browser(state, to, headers).await.is_err()) {
+    if gone || (before == *to && !admitted(state, to, headers).await?) {
         before = EVERYONE.into();
     }
     transition(state, &before, to, headers, req.pin).await?;
@@ -3850,7 +3925,9 @@ mod tests {
             phone.token = forged;
             for path in ["home", "saved", "radar"] {
                 let (status, body) = phone.get(path).await;
-                assert_eq!((status, &body["code"]), (403, &json!("PIN_REQUIRED")));
+                let code = json!("VIEWER_TOKEN_REQUIRED");
+                assert_eq!((status, &body["code"]), (403, &code), "{path}");
+                assert_eq!(body["pin_target"], json!(dad));
             }
             assert_eq!(phone.post("saved", saved.clone()).await.0, 403);
             let media = json!({"media":{"media_id":"movie:42"},"screen":{},
@@ -3882,6 +3959,139 @@ mod tests {
             assert_eq!((status, &body["pin_target"]), (403, &json!(EVERYONE)));
         }
         assert_eq!(phone.select(GUEST, Some("8472")).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn a_browser_on_a_locked_profile_can_still_unlock_and_lock_settings() {
+        let h = Household::new().await;
+        let dad = h.ok("profiles", json!({"name":"Dad"})).await;
+        let dad = dad["id"].as_str().unwrap().to_owned();
+        h.ok("profiles/pin", json!({"profile_id":dad,"new_pin":"4829"}))
+            .await;
+        h.set_guardian("8472").await;
+        let change = json!({"profile_id":dad,"new_pin":"5937"});
+
+        // While the browser is on Dad, only the PIN change itself asks for a PIN.
+        let mut phone = Browser::new(&h, EVERYONE);
+        assert_eq!(phone.select(&dad, Some("4829")).await.0, 200);
+        let (status, body) = phone.post("profiles/pin", change.clone()).await;
+        assert_eq!((status, &body["code"]), (403, &json!("PIN_REQUIRED")));
+        assert_eq!(body["pin_target"], json!(dad));
+
+        // Once it is locked out, it is the viewer that is refused, whatever it sends.
+        phone.token = Some("0".repeat(64));
+        for change in [
+            change,
+            json!({"profile_id":dad,"current_pin":"4829","new_pin":"5937"}),
+        ] {
+            let (status, body) = phone.post("profiles/pin", change).await;
+            let code = json!("VIEWER_TOKEN_REQUIRED");
+            assert_eq!((status, &body["code"]), (403, &code), "{body}");
+        }
+        let (status, body) = phone.post("profiles/unlock", json!({"pin":"0000"})).await;
+        assert_eq!((status, &body["code"]), (403, &json!("PIN_INVALID")));
+        let (status, grant) = phone.post("profiles/unlock", json!({"pin":"8472"})).await;
+        assert_eq!(
+            (status, &grant["scope_profile_id"]),
+            (200, &json!(EVERYONE))
+        );
+        let token = grant["token"].as_str().unwrap();
+        let lock = phone
+            .send(reqwest::Method::POST, "profiles/lock")
+            .header(PARENTAL, token);
+        assert_eq!(reply(lock).await.0, 204);
+        assert!(!h.state.pin_auth.validate_unlock_token(token, EVERYONE));
+    }
+
+    #[tokio::test]
+    async fn unreadable_profiles_are_an_error_not_a_reason_to_leave_the_viewer() {
+        let h = Household::new().await;
+        let sam = h.ok("profiles", json!({"name":"Sam"})).await;
+        let sam = sam["id"].as_str().unwrap().to_owned();
+        let phone = Browser::new(&h, &sam);
+        let rename = |from: &str, to: &str| {
+            rusqlite::Connection::open(h.state.config.data_dir.join("velvet.db"))
+                .unwrap()
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap();
+        };
+        let roster = format!("profiles?viewer_id={sam}");
+        let none = HeaderMap::new();
+
+        rename("profile_pins", "unreadable");
+        let refused = admitted(&h.state, &sam, &none)
+            .await
+            .map_err(|e| e.status());
+        assert_eq!(refused, Err(StatusCode::SERVICE_UNAVAILABLE));
+        for path in ["profiles", &roster, "home"] {
+            assert_eq!(phone.get(path).await.0, 503, "{path}");
+        }
+        assert_eq!(
+            phone
+                .post("profiles/select", json!({"profile_id":sam}))
+                .await
+                .0,
+            503
+        );
+
+        rename("unreadable", "profile_pins");
+        for path in ["profiles", &roster] {
+            let (status, body) = phone.get(path).await;
+            assert_eq!((status, &body["active_id"]), (200, &json!(sam)), "{path}");
+        }
+        // A viewer that is really gone is a plain no.
+        let gone = admitted(&h.state, "profile:gone", &none).await;
+        assert_eq!(gone.map_err(|e| e.status()), Ok(false));
+    }
+
+    #[tokio::test]
+    async fn a_browser_cannot_claim_to_leave_a_viewer_it_never_had() {
+        let h = Household::new().await;
+        for before in ["viewer:sam", "nonsense", "", "fire"] {
+            let body = json!({"profile_id":GUEST,"expected_profile_id":before});
+            let request = h
+                .client
+                .post(format!("{}/profiles/select", h.base))
+                .json(&body);
+            let (status, body) = reply(request).await;
+            assert_eq!(
+                (status, &body["error"]),
+                (409, &json!("profile_changed")),
+                "{before:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_library_list_that_lets_in_unrated_titles_is_looser_than_none() {
+        let with = |policy, local: Option<&str>, adapter: Option<&str>| Profile {
+            is_kids: true,
+            max_maturity: Some(MaturityCeiling::Pg),
+            unrated_policy: policy,
+            source_policy: SourcePolicy {
+                allowed_local_libraries: local.map(|id| vec![id.into()]),
+                allowed_adapter_libraries: adapter.map(|id| vec![id.into()]),
+                ..Profile::everyone().source_policy
+            },
+            ..Profile::everyone()
+        };
+        use UnratedPolicy::{AllowInAllowedLibraries as Listed, Block};
+        let none = with(Listed, None, None);
+        for (local, adapter) in [(Some("movies"), None), (None, Some("plex/1"))] {
+            let listed = with(Listed, local, adapter);
+            let unrated = TitleEvidence {
+                local_libraries: &["movies".into()],
+                adapter_libraries: &["plex/1".into()],
+                ..Default::default()
+            };
+            assert!(parental::evaluate_title(&none, &unrated).is_err());
+            assert!(parental::evaluate_title(&listed, &unrated).is_ok());
+            assert!(!no_looser(&listed, &none), "{local:?} {adapter:?}");
+            assert!(no_looser(&listed, &listed));
+            // Hiding unrated titles anyway, the list only narrows.
+            assert!(no_looser(&with(Block, local, adapter), &none));
+        }
+        assert!(no_looser(&none, &none));
     }
 
     #[tokio::test]
@@ -4080,12 +4290,19 @@ mod tests {
         // Stopping cuts off the other two. Neither went to sleep.
         brain.stop().await;
         let brain = Running::start(dir.path()).await;
-        assert!(!brain.state.hub.device("den").unwrap().online);
         for (tv, want) in [("den", &kids), ("bed", &sam)] {
+            let url = format!("http://{}/api/v1/profiles?device_id={tv}", brain.addr);
+            // Until the TV is back, whoever looks at it sees its default.
+            assert!(!brain.state.hub.device(tv).unwrap().online);
+            assert_eq!(brain.watching(tv), EVERYONE);
+            let roster = reply(reqwest::Client::new().get(&url)).await.1;
+            assert_eq!(roster["active_id"], EVERYONE);
+            assert_eq!(roster["active_restricted"], false);
+            assert_eq!(brain.stored(tv).await.as_ref(), Some(want));
+
             let (socket, row) = brain.tv(tv).await;
             assert_eq!(row["audience"]["profile_id"], json!(want), "{row}");
-            let url = format!("http://{}/api/v1/profiles?device_id={tv}", brain.addr);
-            let roster = reply(reqwest::Client::new().get(url)).await.1;
+            let roster = reply(reqwest::Client::new().get(&url)).await.1;
             assert_eq!(roster["active_id"], json!(want));
             assert_eq!(roster["active_restricted"], *want == kids);
             tvs.push(socket);
@@ -4179,7 +4396,7 @@ mod tests {
                 json!({"profile_id":EVERYONE,"new_pin":"8472"}),
             )
             .await;
-        brain.wait_stored("den", None).await;
+        assert_eq!(brain.stored("den").await, None);
         assert_eq!(brain.watching("den"), sam, "tonight's choice itself stands");
 
         // An adult on the Kids TV, a PIN profile, and Guest night, each over a stored choice.
@@ -4205,6 +4422,161 @@ mod tests {
             let (_socket, row) = brain.tv(tv).await;
             assert_eq!(brain.watching(tv), want, "{tv}: {row}");
         }
+        brain.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_viewer_waiting_for_its_tv_is_dropped_when_it_no_longer_may_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut brain = Running::start(dir.path()).await;
+        let kids = brain.profile(json!({"name":"Junior","is_kids":true})).await;
+        let sam = brain.profile(json!({"name":"Sam"})).await;
+        let lee = brain.profile(json!({"name":"Lee"})).await;
+        let max = brain.profile(json!({"name":"Max"})).await;
+        let ash = brain.profile(json!({"name":"Ash"})).await;
+        let was = [
+            ("pin", &sam),
+            ("default", &lee),
+            ("deleted", &max),
+            ("kept", &ash),
+            ("guardian", &ash),
+        ];
+        let mut tvs = Vec::new();
+        for (tv, id) in was {
+            tvs.push(brain.tv(tv).await.0);
+            if tv == "guardian" {
+                brain.default(tv, &kids).await;
+            }
+            brain.select(tv, id, None).await;
+        }
+        brain.stop().await;
+        brain = Running::start(dir.path()).await;
+        for (tv, id) in was {
+            assert_eq!(brain.stored(tv).await.as_ref(), Some(id), "{tv}");
+        }
+
+        // Each of these happens while every TV is still off, and is stored by the time it is
+        // confirmed.
+        let pin = |id: &str| json!({"profile_id":id,"new_pin":"4829"});
+        brain.post("profiles/pin", pin(&sam)).await;
+        assert_eq!(brain.stored("pin").await, None);
+        brain.default("default", &kids).await;
+        assert_eq!(brain.stored("default").await, None);
+        let remove = json!({"profile_id":max,"confirm":true});
+        brain.post("profiles/delete", remove).await;
+        assert_eq!(brain.stored("deleted").await, None);
+        assert_eq!(brain.stored("guardian").await.as_ref(), Some(&ash));
+        brain.post("profiles/pin", pin(EVERYONE)).await;
+        assert_eq!(
+            brain.stored("guardian").await,
+            None,
+            "leaving Kids takes a PIN now"
+        );
+        // A new name is no reason to forget who it was.
+        brain
+            .post("profiles", json!({"id":ash,"name":"Ashley","pin":"4829"}))
+            .await;
+
+        for (tv, want) in [
+            ("pin", EVERYONE),
+            ("default", &kids),
+            ("deleted", EVERYONE),
+            ("guardian", &kids),
+            ("kept", &ash),
+        ] {
+            let (socket, row) = brain.tv(tv).await;
+            tvs.push(socket);
+            assert_eq!(brain.watching(tv), want, "{tv}: {row}");
+            if tv == "kept" {
+                assert_eq!(row["audience"]["name"], "Ashley");
+            }
+        }
+        brain.stop().await;
+    }
+
+    /// Neither the background writer nor the sweeper runs here, so only what ends a viewer's
+    /// turn can have stored that.
+    #[tokio::test]
+    async fn sleep_and_four_am_are_stored_without_the_background_writer() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = crate::http::create_router(state.clone());
+        let served = tokio::spawn(async move {
+            let app = router.into_make_service_with_connect_info::<SocketAddr>();
+            axum::serve(listener, app).await.map_err(Into::into)
+        });
+        let brain = Running {
+            state,
+            addr,
+            stop: tokio::sync::oneshot::channel().0,
+            served,
+        };
+        let sam = brain.profile(json!({"name":"Sam"})).await;
+
+        let (tv, _) = brain.tv("den").await;
+        brain.select("den", &sam, None).await;
+        assert_eq!(brain.stored("den").await.as_ref(), Some(&sam));
+        drop(tv);
+        brain.wait_stored("den", None).await;
+        assert!(!brain.state.hub.device_is_online("den"));
+
+        let (tv, _) = brain.tv("den").await;
+        brain.select("den", &sam, None).await;
+        brain.state.hub.backdate_audience_for_tests("den", 30);
+        expire_active(&brain.state).await;
+        assert_eq!(brain.stored("den").await, None);
+        assert_eq!(brain.watching("den"), EVERYONE);
+
+        // A stopping Brain cuts its TVs off. That stores nothing.
+        brain.select("den", &sam, None).await;
+        brain.state.hub.begin_shutdown();
+        drop(tv);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while brain.state.hub.device_is_online("den") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(store_active(&brain.state).await);
+        assert_eq!(brain.stored("den").await.as_ref(), Some(&sam));
+        brain.served.abort();
+    }
+
+    /// Documented: while the Brain runs, a play that crosses 4 AM keeps its viewer until it
+    /// ends. A restart can't tell that the TV was playing, so it ends the turn.
+    #[tokio::test]
+    async fn a_restart_after_four_ends_a_turn_that_playback_was_holding() {
+        use futures::SinkExt;
+        let dir = tempfile::tempdir().unwrap();
+        let brain = Running::start(dir.path()).await;
+        let (mut tv, _) = brain.tv("den").await;
+        let sam = brain.profile(json!({"name":"Sam"})).await;
+        brain.select("den", &sam, None).await;
+        let playing = json!({"type":"device_state","device_id":"den","device_name":"Den",
+            "screen":"player","now_playing":{"media_id":"movie:42","title":"Film",
+            "position_secs":60.0,"duration_secs":6000.0,"paused":false,"stream_badge":""}});
+        tv.send(tokio_tungstenite::tungstenite::Message::Text(
+            playing.to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let reported = brain
+            .state
+            .hub
+            .wait_for_device("den", Duration::from_secs(5), |d| d.now_playing.is_some());
+        assert!(reported.await);
+
+        brain.state.hub.backdate_audience_for_tests("den", 30);
+        expire_active(&brain.state).await;
+        assert_eq!(brain.watching("den"), sam, "playback holds the viewer");
+        brain.stop().await;
+
+        let brain = Running::start(dir.path()).await;
+        assert_eq!(brain.stored("den").await, None);
+        let (_tv, row) = brain.tv("den").await;
+        assert_eq!(brain.watching("den"), EVERYONE, "{row}");
         brain.stop().await;
     }
 

@@ -259,9 +259,18 @@ profiles and `viewer:<name>` for temporary viewers. Use them exactly as returned
 [`POST /api/v1/profiles/select`](#post-apiv1profilesselect) and no `device_id`, keep the ID yourself, and send it as
 `X-Velvet-Profile` with no `X-Velvet-Device`. With neither header a request acts as Everyone. An unknown or deleted
 profile, or a temporary `viewer:` name, answers `409 profile_changed`. A profile with its own PIN also needs the
-`viewer_token` from the select reply. Without a valid one the answer is `403 PIN_REQUIRED` with `pin_target`. The token
-lasts 12 hours and ends early when that PIN changes, the profile is deleted or the Brain restarts. It only
-identifies the viewer: it opens no settings and can't change the PIN. Keep it out of permanent storage.
+`viewer_token` from the select reply. Without a valid one the answer is `403 VIEWER_TOKEN_REQUIRED` with `pin_target`
+and `pin_length`: select the profile again with its PIN. That differs from `PIN_REQUIRED`, which the request itself can
+answer with a PIN or an unlock token. The token lasts 12 hours and ends early when that PIN changes, the profile is
+deleted or the Brain restarts, so read `GET /api/v1/profiles` again after reconnecting. It only identifies the viewer:
+it opens no settings and can't change the PIN. Keep it out of permanent storage.
+
+**What this protects.** A profile's own PIN is enforced by the Brain: no browser can choose or name that profile
+without it. Once someone switches a TV to it, requests about that TV act as it until the TV's viewer changes. A Kids
+or otherwise restricted profile is not a lock on a browser. The Brain holds a TV's viewer, but without a TV it only
+knows the one the request names. So the Guardian PIN is asked for when a browser says it is leaving a restricted
+profile. On an open network, another browser, a private window or a request without `X-Velvet-Profile` simply starts
+as Everyone. To keep someone out of a profile, give that profile a PIN.
 
 **If the viewer changed** since you last looked, the Brain refuses the request instead of applying it to the
 wrong person:
@@ -1965,7 +1974,7 @@ read: it ignores a stale `X-Velvet-Profile`. Always includes `household` (Everyo
   - `viewer_id` (string): without a TV, the viewer the browser last used. Defaults to `X-Velvet-Profile`. `active_id`
     repeats it, or is `household` if that profile is gone or its PIN is due again.
 - **Returns:** `200` `Profiles`.
-- **Errors:** `503` profile storage unavailable.
+- **Errors:** `503` profile storage unavailable. Keep the current viewer and try again.
 
 ### `POST /api/v1/profiles`
 
@@ -2041,6 +2050,7 @@ token. Body limit 8 KiB.
   - `401` `SETUP_TOKEN_REQUIRED`: no household PIN is set and the caller has no setup credential.
   - `403` `PIN_REQUIRED` (with `pin_target`, `pin_length`) or `PIN_INVALID` (with `attempts_left`,
     `pin_length`).
+    `VIEWER_TOKEN_REQUIRED` is about the browser's own viewer: no `current_pin` answers it.
   - `413` Body over the limit.
   - `429` `PIN_LOCKED`: wait `retry_after` seconds.
   - `503` Profile storage unavailable.
@@ -2048,7 +2058,8 @@ token. Body limit 8 KiB.
 ### `POST /api/v1/profiles/unlock`
 
 **Trade a PIN for a short-lived unlock token.** Send the token as `X-Velvet-Parental-Token`. `profile_id`
-defaults to `household`. Body limit 8 KiB.
+defaults to `household`. This and `lock` work whoever a browser without a TV is using, even if that viewer's own token
+has expired, so leave `X-Velvet-Profile` out. Body limit 8 KiB.
 
 - **Auth:** Household.
 - **Body:** `ProfileUnlockRequest`
@@ -2085,9 +2096,10 @@ viewer already changed.
 
 Leave `device_id` out, or send `null` or an empty string, to choose for this browser only. A TV's own bearer always
 means that TV. No TV changes, and the reply has no `room_rev`. `expected_profile_id` is then who the browser was
-using, `household` if omitted, and the same PINs apply as on a TV. The Brain doesn't remember the choice: see
-[Viewer and room context](#viewer-and-room-context). `viewer_token` is present only after entering a profile's own PIN.
-Body limit 8 KiB.
+using: `household`, `guest` or a saved profile, `household` if omitted. Anything else is `409 profile_changed`.
+Entering a profile with its own PIN always takes that PIN. Leaving a restricted profile takes the Guardian PIN, but only
+if the browser says it was on one: see [what this protects](#viewer-and-room-context). The Brain doesn't remember the
+choice. `viewer_token` is present only after entering a profile's own PIN. Body limit 8 KiB.
 
 - **Auth:** Household.
 - **Body:** `ProfileSelectRequest`
@@ -2109,7 +2121,10 @@ Body limit 8 KiB.
 
 ### `POST /api/v1/profiles/default`
 
-**Choose who a TV wakes up as.** `guest` can't be a default. Body limit 8 KiB.
+**Choose who a TV wakes up as.** `guest` can't be a default. While the Brain runs, a TV keeps the viewer it was
+switched to until it sleeps or 4 AM passes, and a title that is playing or paused then holds it until playback ends. A
+Brain restart restores the viewer when the TV reconnects, but never past 4 AM, not even for a title that was playing. An
+offline TV reports its default. Body limit 8 KiB.
 
 - **Auth:** Household.
 - **Body:** `ProfileDefaultRequest`
@@ -2402,7 +2417,8 @@ Brain picks the source unless `media.stream_id` names one. The playhead isn't ta
 - **Returns:** `200` `WatchSession`, `application/vnd.velvet.watch-stream`.
 - **Errors:**
   - `400` Missing `media_id`, bad coordinates, audience or key.
-  - `403` TV bearer. Or `CONTENT_BLOCKED`: the active profile can't see this title.
+  - `403` TV bearer. Or `CONTENT_BLOCKED`: the active profile can't see this title. Or `VIEWER_TOKEN_REQUIRED`:
+    the profile's PIN is due again.
   - `404` `NO_SOURCE`. No `code` when a reused `idempotency_key` names another viewer's session.
   - `409` `PLAYING_ELSEWHERE` (with `owner_device`, `owner_name`), `IDEMPOTENCY_CONFLICT`, `ADDON_NOT_READY`,
     `ADDON_P2P_REFUSED`, `PROVIDER_CHANGED`, `SOURCE_UNCACHED` or `profile_changed`.

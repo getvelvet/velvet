@@ -111,6 +111,7 @@ The room can use **Everyone**, a named profile with a stable `profile_id`, or **
   active until the TV is idle if playback crosses 4 AM, including a TV paused by Catch.
   A Brain restart keeps a saved profile or Everyone for the TV to come back to, unless it took
   a PIN to get there. TVs that the stopping Brain disconnects don't count as asleep.
+  The kept viewer waits outside the room until its TV reconnects, so an offline TV shows its default.
   The legacy `POST /api/v1/devices/{device_id}/audience`
   still accepts temporary names (`viewer:<name>`). Import one explicitly to keep its progress.
 - **A handoff inherits the audience.** A catch takes the TV's viewer. The phone keeps it for

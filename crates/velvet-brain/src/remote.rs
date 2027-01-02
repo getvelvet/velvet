@@ -202,6 +202,9 @@ struct DeviceEntry {
     reported_at: Option<Instant>,
     /// When Tonight's audience was chosen (it decays at the next 4 AM).
     audience_set: Option<chrono::DateTime<chrono::Local>>,
+    /// Who was watching before the Brain restarted, and since when. Waits for the TV to
+    /// reconnect: until then the room is on its default like any other offline TV.
+    pending_restore: Option<(velvet_proto::Audience, chrono::DateTime<chrono::Local>)>,
     default_audience: Option<velvet_proto::Audience>,
     /// Only the legacy, mid-play Guest switch suppresses an existing lease.
     guest_muted: Option<String>,
@@ -233,7 +236,23 @@ impl DeviceEntry {
             self.summary.room_rev = self.summary.room_rev.wrapping_add(1).max(1);
         }
         self.summary.audience = None;
+        self.pending_restore = None;
         self.guest_muted = None;
+    }
+
+    /// The TV is back: give it the viewer it had before the restart, unless 4 AM passed
+    /// meanwhile. Returns whether the viewer lapsed.
+    fn resume_audience(&mut self, now: chrono::DateTime<chrono::Local>) -> bool {
+        let Some((audience, set_at)) = self.pending_restore.take() else {
+            return false;
+        };
+        if audience_expired(set_at, now) {
+            return true;
+        }
+        self.summary.audience =
+            (audience.kind != velvet_proto::AudienceKind::Everyone).then_some(audience);
+        self.audience_set = Some(set_at);
+        false
     }
 
     /// Allow a little slack around Android's one-second playback tick
@@ -261,10 +280,11 @@ impl DeviceEntry {
         })
     }
 
-    /// The summary as every screen sees it (an audience only counts while it has a time).
+    /// The summary as every screen sees it (an audience only counts while it has a time and
+    /// its TV is connected).
     fn live_summary(&self) -> ConnectedDeviceSummary {
         let mut summary = self.summary.clone();
-        if self.audience_set.is_none() {
+        if self.audience_set.is_none() || self.connection_id.is_none() {
             summary.audience.clone_from(&self.default_audience);
         }
         if let Some(t) = &mut summary.telemetry
@@ -280,6 +300,11 @@ impl DeviceEntry {
     /// room's revision moves, so a plan made under the old audience is stale even when
     /// nobody waited for the sweep. Returns whether it decayed.
     fn decay(&mut self, now: chrono::DateTime<chrono::Local>) -> bool {
+        // Nobody sees a viewer that is still waiting for its TV, so the room itself stays put.
+        let dropped = self
+            .pending_restore
+            .take_if(|(_, set_at)| audience_expired(*set_at, now))
+            .is_some();
         match self.audience_set {
             // Old Tonight names retain their 4 AM behavior. Never force a
             // profile transition during a modern viewer or Guest session.
@@ -293,7 +318,7 @@ impl DeviceEntry {
                 self.reset_audience();
                 true
             }
-            _ => false,
+            _ => dropped,
         }
     }
 }
@@ -427,14 +452,17 @@ impl RemoteHub {
             .cloned()
     }
 
-    pub fn disconnect(&self, connection_id: Uuid) {
-        let device_id = {
+    /// Returns whether this put a TV to sleep, which ends its viewer's turn. The caller then
+    /// stores that before anything else, so a crash can't bring the viewer back.
+    pub fn disconnect(&self, connection_id: Uuid) -> bool {
+        let (device_id, slept) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let stopping = inner.stopping;
             let device_id = inner
                 .connections
                 .remove(&connection_id)
                 .and_then(|entry| entry.device_id);
+            let mut slept = false;
             if let Some(device_id) = &device_id
                 && let Some(device) = inner.devices.get_mut(device_id)
                 && device.connection_id == Some(connection_id)
@@ -446,13 +474,15 @@ impl RemoteHub {
                 }
                 if !stopping {
                     device.reset_audience();
+                    slept = true;
                 }
             }
-            device_id
+            (device_id, slept)
         };
         if device_id.is_some() {
             self.rooms_changed();
         }
+        slept
     }
 
     pub fn handle_event(&self, source: Uuid, event: RemoteEvent) {
@@ -668,7 +698,7 @@ impl RemoteHub {
             profile,
             dolby_vision_override,
         } = profile.into();
-        let (displaced_entry, acknowledged) = {
+        let (displaced_entry, acknowledged, lapsed) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !valid_device_profile(&profile)
                 || !inner.can_claim_device_with_mode(connection_id, &profile.device_id, mode)
@@ -693,12 +723,16 @@ impl RemoteHub {
                 entry.summary.now_playing = None;
                 entry.summary.telemetry = None;
             }
+            let lapsed = entry.resume_audience(chrono::Local::now());
             entry.summary.online = true;
             entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
             entry.connection_id = Some(connection_id);
             let acknowledged = tx.try_send(device_registered_message(&entry.summary));
-            (displaced, acknowledged)
+            (displaced, acknowledged, lapsed)
         };
+        if lapsed {
+            self.audience_changed.notify_one();
+        }
         if let Some(old_entry) = displaced_entry {
             // Signal Replaced BEFORE dropping old_entry.tx so the writer never races
             // with channel closure (WriterGone) and always emits close code 4001.
@@ -779,38 +813,43 @@ impl RemoteHub {
                 entry.summary.audience.clone_from(&entry.default_audience);
                 entry.audience_set = Some(chrono::Local::now());
             }
+            // A viewer from before a restart is no reason to wake up as anyone else.
+            entry.pending_restore = None;
             entry.default_audience = new;
             entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
         }
         self.rooms_changed();
     }
 
-    /// Put back who was watching before the Brain restarted. The TV is offline until it
-    /// reconnects, and registering keeps an audience that is already set.
+    /// Remember who was watching before the Brain restarted, for when the TV reconnects.
     pub(crate) fn restore_audience(
         &self,
         device: &str,
         audience: velvet_proto::Audience,
         set_at: chrono::DateTime<chrono::Local>,
     ) {
+        let mut hub = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = hub
+            .devices
+            .get_mut(device)
+            .filter(|entry| entry.connection_id.is_none())
         {
-            let mut hub = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = hub
-                .devices
-                .get_mut(device)
-                .filter(|entry| entry.connection_id.is_none())
-            else {
-                return;
-            };
-            entry.summary.audience =
-                (audience.kind != velvet_proto::AudienceKind::Everyone).then_some(audience);
-            entry.audience_set = Some(set_at);
-            entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
+            entry.pending_restore = Some((audience, set_at));
         }
-        self.broadcast_device_list();
     }
 
-    /// Every TV with a viewer other than by default, awake or restored.
+    /// `choice` may no longer come back by itself. Does nothing once its TV reconnected:
+    /// tonight's choice itself stands.
+    pub(crate) fn forget_restore(&self, choice: &ActiveChoice) {
+        let mut hub = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = hub.devices.get_mut(&choice.device) {
+            entry.pending_restore.take_if(|(audience, set_at)| {
+                *set_at == choice.set_at && crate::profiles::viewer_for(audience) == choice.viewer
+            });
+        }
+    }
+
+    /// Every TV with a viewer other than by default, awake or waiting to be restored.
     pub(crate) fn active_choices(&self) -> Vec<ActiveChoice> {
         let viewer = |audience: &Option<velvet_proto::Audience>| {
             crate::profiles::viewer_for(&audience.clone().unwrap_or_default())
@@ -821,11 +860,15 @@ impl RemoteHub {
             .devices
             .iter()
             .filter_map(|(device, entry)| {
+                let (chosen, set_at) = match &entry.pending_restore {
+                    Some((audience, set_at)) => (crate::profiles::viewer_for(audience), *set_at),
+                    None => (viewer(&entry.summary.audience), entry.audience_set?),
+                };
                 Some(ActiveChoice {
                     device: device.clone(),
-                    viewer: viewer(&entry.summary.audience),
+                    viewer: chosen,
                     default: viewer(&entry.default_audience),
-                    set_at: entry.audience_set?,
+                    set_at,
                 })
             })
             .collect()
@@ -849,6 +892,14 @@ impl RemoteHub {
         {
             let mut inner = self.inner.lock().unwrap();
             for entry in inner.devices.values_mut() {
+                if let Some((audience, _)) = &mut entry.pending_restore
+                    && crate::profiles::viewer_for(audience) == id
+                {
+                    match profile {
+                        Some(profile) => *audience = profile.audience(),
+                        None => entry.pending_restore = None,
+                    }
+                }
                 let mut changed = false;
                 for value in [&mut entry.summary.audience, &mut entry.default_audience] {
                     if value
@@ -970,19 +1021,6 @@ impl RemoteHub {
             self.rooms_changed();
         }
         decayed
-    }
-
-    /// Check for a lapsed audience every minute while the brain runs.
-    pub fn spawn_audience_sweeper(&self) -> tokio::task::JoinHandle<()> {
-        let hub = self.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                hub.expire_audiences();
-            }
-        })
     }
 
     /// The commit lock for `device_id` (see [`Self::commit_locks`]).
@@ -1538,6 +1576,7 @@ fn upsert_profile(
             connection_id: None,
             reported_at: None,
             audience_set: None,
+            pending_restore: None,
             default_audience: None,
             guest_muted: None,
         });
@@ -1946,6 +1985,40 @@ mod tests {
             let after = hub.device("tv-1").unwrap();
             assert!(after.room_rev > before.room_rev);
             assert_eq!(after.audience, Some(alex.audience()));
+        }
+    }
+
+    #[test]
+    fn a_restored_viewer_waits_for_its_tv_and_lapses_at_four() {
+        let sam = velvet_proto::profiles::Profile {
+            id: "profile:sam".into(),
+            name: "Sam".into(),
+            ..velvet_proto::profiles::Profile::everyone()
+        };
+        let now = chrono::Local::now();
+        for (hours, returns) in [(0, true), (30, false)] {
+            let hub = RemoteHub::default();
+            let tv = DeviceProfile::fire_tv_aftdct31("tv-1");
+            assert!(hub.register_disconnected_device(tv.clone()));
+            let set_at = now - chrono::Duration::hours(hours);
+            hub.restore_audience("tv-1", sam.audience(), set_at);
+            // Straight from the row: reading the device would already drop a lapsed viewer.
+            let waiting = hub.active_choices();
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[0].viewer, sam.id);
+            let offline = hub.inner.lock().unwrap().devices["tv-1"].live_summary();
+            assert_eq!(offline.audience, None, "an offline TV is on its default");
+
+            let (conn, _rx) = hub.connect().unwrap();
+            assert!(hub.register_device(conn, tv));
+            let back = hub.device("tv-1").unwrap();
+            assert!(back.room_rev > offline.room_rev);
+            assert_eq!(back.audience, returns.then(|| sam.audience()), "{hours}h");
+            // Too late to take it back, or to bring it back a second time.
+            hub.forget_restore(&waiting[0]);
+            assert_eq!(hub.device("tv-1").unwrap().audience, back.audience);
+            assert!(hub.disconnect(conn));
+            assert!(hub.active_choices().is_empty());
         }
     }
 

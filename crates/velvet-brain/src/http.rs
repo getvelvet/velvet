@@ -6412,7 +6412,12 @@ async fn remote_socket(
         _ = ws_sever.wait_for(|&cut| cut) => {}
         _ = run => {}
     }
-    state.hub.disconnect(connection_id);
+    // A slow TV was already disconnected when it was evicted, by code that can't wait for storage.
+    let slept =
+        state.hub.disconnect(connection_id) || ctl.end_reason() == Some(crate::remote::WsEnd::Slow);
+    if slept {
+        crate::profiles::store_active(&state).await;
+    }
 }
 
 async fn remote_index(State(state): State<Arc<BrainState>>, headers: HeaderMap) -> Response {
@@ -6791,7 +6796,7 @@ pub async fn serve_until(
     let _keep_advertisement = advertisement;
     state.watch.spawn_reaper();
     // Tonight's audience decays at 4 AM even when nobody touches the TV: every screen hears.
-    let sweeper = state.hub.spawn_audience_sweeper();
+    let sweeper = crate::profiles::spawn_audience_sweeper(&state);
     let audience_writer = crate::profiles::spawn_active_writer(&state);
     let hub = state.hub.clone();
     let stopping = hub.clone();

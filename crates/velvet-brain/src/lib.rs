@@ -2672,7 +2672,10 @@ impl BrainState {
                 *self.pair_code.write().unwrap_or_else(|e| e.into_inner()) = next
             }
             EnrolledRole::Remote => {}
-            EnrolledRole::Tv(id) => self.hub.reserve_device(&id),
+            EnrolledRole::Tv(id) => {
+                self.hub.reserve_device(&id);
+                profiles::store_active(self).await;
+            }
         }
         Ok(token)
     }
