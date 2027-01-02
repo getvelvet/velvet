@@ -2,6 +2,7 @@
 const std = @import("std");
 const t = std.testing;
 const App = @import("state.zig").AppState;
+const pointer = @import("pointer.zig");
 const types = @import("types.zig");
 
 const OLD = "2026-12-01T20:00:00Z";
@@ -129,7 +130,8 @@ test "a viewer who moved, or has the drawer or player open, is left where they a
         const section = app.section;
         const tab = app.tab;
         const zone = app.focus_zone;
-        try app.setHomeJson(home(null, NEW, null));
+        // Movies has a card too, so its own focus into the grid must hold back as well.
+        try app.setHomeJson(home(OLD, NEW, null));
         try t.expectEqual(section, app.section);
         try t.expectEqual(tab, app.tab);
         try t.expectEqual(zone, app.focus_zone);
@@ -177,4 +179,215 @@ test "switching viewers lands on what the new viewer watched last" {
     try app.setHistoryActionJson(profiles("profile:kid"));
     try app.setHomeJson(home(null, null, null));
     try expectAt(&app, .movies, .top_tabs);
+}
+
+const LIBRARY_ONLY =
+    \\{"categories":[{"id":"library:tv","label":"My Library","group":"list","section":"tv"}],
+    \\"library":{"enabled":true,"library_only":true,"sections":["tv"]}}
+;
+
+test "the first live Home settles the landing a saved one picked, and only that one" {
+    const cases = [_]struct { []const u8, types.Section, types.FocusZone, []const u8, types.Section, types.FocusZone }{
+        // Nothing saved in progress, then something.
+        .{ home(null, null, null), .movies, .top_tabs, home(OLD, null, null), .movies, .content_grid },
+        .{ home(null, null, null), .movies, .top_tabs, home(OLD, NEW, null), .tv_shows, .content_grid },
+        .{ "{\"rails\":[]}", .movies, .top_tabs, home(OLD, MID, NEW), .anime, .content_grid },
+        // Something else was watched since.
+        .{ home(MID, null, null), .movies, .content_grid, home(MID, NEW, null), .tv_shows, .content_grid },
+        .{ home(MID, OLD, null), .movies, .content_grid, home(MID, OLD, NEW), .anime, .content_grid },
+        .{ home(OLD, MID, null), .tv_shows, .content_grid, home(OLD, MID, NEW), .anime, .content_grid },
+        .{ home(null, OLD, MID), .anime, .content_grid, home(null, NEW, MID), .tv_shows, .content_grid },
+        .{ home(OLD, MID, null), .tv_shows, .content_grid, home(NEW, MID, null), .movies, .content_grid },
+        // What the saved one landed on was finished.
+        .{ home(OLD, NEW, null), .tv_shows, .content_grid, home(OLD, null, null), .movies, .content_grid },
+        .{ home(null, NEW, null), .tv_shows, .content_grid, home(null, null, null), .movies, .top_tabs },
+        .{ home(null, null, NEW), .anime, .content_grid, home(null, null, null), .movies, .top_tabs },
+        .{ home(NEW, null, null), .movies, .content_grid, home(null, null, null), .movies, .top_tabs },
+        // Nothing new.
+        .{ home(OLD, NEW, null), .tv_shows, .content_grid, home(OLD, NEW, null), .tv_shows, .content_grid },
+    };
+    for (cases) |case| {
+        var app = App.init(t.allocator);
+        defer app.deinit();
+        try app.setHomeJsonWithOrigin(case[0], true);
+        try t.expect(app.initial_home_loaded and !app.live_home_loaded);
+        try expectAt(&app, case[1], case[2]);
+        try t.expectEqual(app.section, app.landing_section);
+
+        try app.setHomeJson(case[3]);
+        try t.expect(app.live_home_loaded and !app.user_navigated);
+        try expectAt(&app, case[4], case[5]);
+        try t.expectEqual(app.section, app.landing_section);
+        try t.expectEqual(app.section, app.drawerSections()[app.drawer_idx]);
+        try t.expectEqual(0, app.focused_item_idx);
+        try t.expectEqual(0, app.grid_scroll_y.target);
+        try expectNoFeed(&app);
+
+        // Settled: no later Home moves the viewer to another section, saved or live.
+        for ([_]bool{ true, false }) |cached| {
+            try app.setHomeJsonWithOrigin(home(NEW, NEW, NEW), cached);
+            try t.expectEqual(case[4], app.section);
+        }
+    }
+}
+
+test "landing on another section starts at its first card and ends a trailer from the last one" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJsonWithOrigin(home(null, MID, null), true);
+    app.trailer_active = true;
+    // The same title, now on the Anime rail behind a newer one.
+    try app.setHomeJson(
+        \\{"rails":[{"id":"continue-anime","section":"anime","title":"Continue Watching","card_style":"landscape","items":[
+        \\{"id":"anime:9","kind":"series","title":"Newest","progress":{"percent":40,"last_played":"2026-12-31T20:00:00Z"}},
+        \\{"id":"series:2","kind":"series","title":"Same","progress":{"percent":40,"last_played":"2026-12-20T20:00:00Z"}}]}]}
+    );
+    try expectAt(&app, .anime, .content_grid);
+    try t.expectEqual(0, app.focused_item_idx);
+    try t.expect(!app.trailer_active);
+    const cmd = app.popCommand().?;
+    defer app.allocator.free(cmd);
+    try t.expectEqualStrings("{\"cmd\":\"stop_trailer\"}", cmd);
+}
+
+test "the player open when the live Home arrives keeps the saved landing for good" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJsonWithOrigin(home(OLD, MID, null), true);
+    app.setPlaybackState(true, false, 10, 1600, "Night", "HD");
+    try app.setHomeJson(home(OLD, MID, NEW));
+    app.setPlaybackState(false, false, 0, 0, "", "");
+    try app.setHomeJson(home(OLD, MID, NEW));
+    try t.expectEqual(.tv_shows, app.section);
+}
+
+/// Two cards in each of Movies and TV Shows, with TV Shows watched last.
+const PAIRS =
+    \\{"rails":[{"id":"continue-movies","section":"movies","title":"Continue Watching","card_style":"landscape","items":[
+    \\{"id":"movie:1","kind":"movie","title":"A","progress":{"percent":40,"last_played":"2026-12-01T20:00:00Z"}},
+    \\{"id":"movie:2","kind":"movie","title":"B","progress":{"percent":40,"last_played":"2026-12-01T20:00:00Z"}}]},
+    \\{"id":"continue-tv","section":"tv","title":"Continue Watching","card_style":"landscape","items":[
+    \\{"id":"series:1","kind":"series","title":"C","progress":{"percent":40,"last_played":"2026-12-20T20:00:00Z"}},
+    \\{"id":"series:2","kind":"series","title":"D","progress":{"percent":40,"last_played":"2026-12-20T20:00:00Z"}}]}]}
+;
+
+test "once the viewer moves, neither late discovery nor the live Home moves them" {
+    const Move = enum { second_card, back_to_tabs, up_to_tabs, drawer_and_back, play, hover_card, click_card, hover_tab, wheel };
+    const Late = enum { discovery, live_home };
+    for (std.enums.values(Move)) |move| for (std.enums.values(Late)) |late| {
+        errdefer std.debug.print("{t}, then {t}\n", .{ move, late });
+        var app = App.init(t.allocator);
+        defer app.deinit();
+        try app.setHomeJsonWithOrigin(PAIRS, true);
+        try expectAt(&app, .tv_shows, .content_grid);
+        try t.expect(!app.user_navigated);
+        switch (move) {
+            .second_card => app.onDpad(.right),
+            .back_to_tabs => app.onDpad(.back),
+            .up_to_tabs => app.onDpad(.up),
+            .drawer_and_back => for ([_]types.DpadAction{ .left, .back }) |key| app.onDpad(key),
+            .play => app.onDpad(.select),
+            .hover_card => try t.expect(pointer.handle(&app, .hover, .content_grid, 1)),
+            .click_card => try t.expect(pointer.handle(&app, .click, .content_grid, 0)),
+            .hover_tab => try t.expect(pointer.handle(&app, .hover, .top_tabs, 0)),
+            .wheel => try t.expect(pointer.handle(&app, .wheel_up, .content_grid, 0)),
+        }
+        try t.expect(app.user_navigated);
+        const zone = app.focus_zone;
+        const idx = app.focused_item_idx;
+        if (move == .second_card or move == .hover_card) try t.expectEqual(1, idx);
+        if (move == .back_to_tabs) try t.expectEqual(.top_tabs, zone);
+        switch (late) {
+            .discovery => try app.setDiscoveryJson(LIBRARY_ONLY),
+            // Anime is newest now. The rail the viewer is on is the same.
+            .live_home => try app.setHomeJson(comptime PAIRS[0 .. PAIRS.len - 2] ++ "," ++ rail("anime", "anime:3", NEW) ++ "]}"),
+        }
+        try t.expectEqual(.tv_shows, app.section);
+        try t.expectEqual(zone, app.focus_zone);
+        try t.expectEqual(idx, app.focused_item_idx);
+    };
+}
+
+test "moving on Movies holds back a late library-only landing too" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(home(NEW, OLD, null));
+    try expectAt(&app, .movies, .content_grid);
+    app.onDpad(.back);
+    try app.setDiscoveryJson(LIBRARY_ONLY);
+    try expectAt(&app, .movies, .top_tabs);
+}
+
+test "keys and hovers that change nothing leave the landing to come" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    for ([_]types.DpadAction{ .down, .up, .select }) |key| app.onDpad(key);
+    _ = pointer.handle(&app, .hover, .top_tabs, 0);
+    _ = pointer.handle(&app, .leave, .top_tabs, 0);
+    try t.expect(!app.user_navigated);
+    try app.setHomeJson(home(OLD, NEW, null));
+    try expectAt(&app, .tv_shows, .content_grid);
+}
+
+test "Home goes back to the section the session opened on" {
+    const From = enum { detail, other_section, other_tab };
+    for ([_]struct { []const u8, types.Section }{
+        .{ home(OLD, NEW, null), .tv_shows },
+        .{ home(OLD, MID, NEW), .anime },
+    }) |landing| for (std.enums.values(From)) |from| {
+        errdefer std.debug.print("{t} from {t}\n", .{ landing[1], from });
+        var app = App.init(t.allocator);
+        defer app.deinit();
+        try app.setHomeJson(landing[0]);
+        switch (from) {
+            .detail => {
+                app.onDpad(.long_select);
+                try t.expect(app.screen_mode != .browse);
+            },
+            .other_section => {
+                for ([_]types.DpadAction{ .left, .up, .up, .up, .select }) |key| app.onDpad(key);
+                try t.expectEqual(.movies, app.section);
+            },
+            .other_tab => {
+                for ([_]types.DpadAction{ .up, .right }) |key| app.onDpad(key);
+                try t.expect(app.tab != .continue_watching);
+            },
+        }
+        app.drawer_idx = 0;
+        app.onDpad(.home);
+        try t.expectEqual(.browse, app.screen_mode);
+        try expectAt(&app, landing[1], .content_grid);
+        try t.expectEqual(landing[1], app.landing_section);
+        try t.expectEqual(landing[1], app.drawerSections()[app.drawer_idx]);
+    };
+}
+
+test "Home pressed before the first Home arrives holds the landing back" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    app.onDpad(.home);
+    try t.expect(app.user_navigated);
+    try app.setHomeJson(home(OLD, NEW, null));
+    try expectAt(&app, .movies, .top_tabs);
+    try t.expectEqual(.movies, app.landing_section);
+}
+
+test "a viewer switch starts over on Movies, and a saved Home may land again" {
+    var app = App.init(t.allocator);
+    defer app.deinit();
+    try app.setHistoryActionJson(profiles("household"));
+    try app.setHomeJson(home(null, null, NEW));
+    try expectAt(&app, .anime, .content_grid);
+    app.onDpad(.home);
+
+    try app.setHistoryActionJson(profiles("profile:kid"));
+    try expectAt(&app, .movies, .top_tabs);
+    try t.expectEqual(.movies, app.landing_section);
+    try t.expectEqual(.movies, app.drawerSections()[app.drawer_idx]);
+    try t.expect(!app.live_home_loaded and !app.user_navigated);
+
+    try app.setHomeJsonWithOrigin(home(OLD, MID, null), true);
+    try expectAt(&app, .tv_shows, .content_grid);
+    try app.setHomeJson(home(NEW, MID, null));
+    try expectAt(&app, .movies, .content_grid);
 }

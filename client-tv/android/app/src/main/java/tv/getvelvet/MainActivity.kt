@@ -246,6 +246,7 @@ class MainActivity :
     }
 
     private var homeText: String? = null
+    private var homeLive = false // the Brain sent `homeText` in this session, not the cache
     private var radarHomePending = false
     private var home: JSONObject? = null
     private var searchResults: Pair<String, JSONArray>? = null
@@ -2142,6 +2143,7 @@ class MainActivity :
         viewerPlaybackPrefs = null
         radarHomePending = false
         homeText = null
+        homeLive = false
         home = null
         searchResults = null
         searchEntities = null
@@ -2183,7 +2185,7 @@ class MainActivity :
         seasonGeneration++
         artwork.reset(brainUrl)
         engine?.setDiscoveryJson(JSONObject().put("categories", JSONArray()).toString())
-        engine?.setHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
+        engine?.setCachedHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
         updateFallback { it.copy(library = null, playback = null) }
         syncPlayback()
     }
@@ -3160,6 +3162,7 @@ class MainActivity :
             Log.i(BOOT_TAG, "first onHome cached=false +${SystemClock.elapsedRealtime() - bootStartMs}ms")
         }
         homeText = json
+        homeLive = !cached
         this.home = home
         val rails = home.optJSONArray("rails")?.objects().orEmpty()
         val items = rails.flatMap { it.optJSONArray("items")?.objects().orEmpty() }
@@ -3225,7 +3228,7 @@ class MainActivity :
         } else {
             homeText
         }
-        json?.let { engine?.setHomeJson(it) }
+        json?.let { if (homeLive) engine?.setHomeJson(it) else engine?.setCachedHomeJson(it) }
     }
 
     override fun onStatus(status: VelvetBrainClient.Status) {

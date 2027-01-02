@@ -65,8 +65,17 @@ class ShellSeamTest {
             dpads += action
         }
 
+        /** Whether each of [homes] came marked as one the Brain had not confirmed. */
+        val homesCached = CopyOnWriteArrayList<Boolean>()
+
         override fun setHomeJson(json: String) {
             homes += JSONObject(json)
+            homesCached += false
+        }
+
+        override fun setCachedHomeJson(json: String) {
+            homes += JSONObject(json)
+            homesCached += true
         }
 
         override fun setStreamsJson(json: String) {
@@ -1737,6 +1746,22 @@ class ShellSeamTest {
     }
 
     // ---- Lost GL context ------------------------------------------------------------------
+
+    @Test
+    fun aSavedHomeStaysMarkedUntilTheBrainAnswers() {
+        // The Brain's own Home from boot is out of the way: this is a viewer with only a saved one.
+        activity.onViewerLeaving()
+        assertEquals("the blank that clears the last viewer is no answer", true, engine.homesCached.last())
+
+        engine.homesCached.clear()
+        activity.onHome(HOME, JSONObject(HOME), cached = true)
+        activity.onEngineRecreated() // publishes the same Home again
+        assertEquals(listOf(true, true), engine.homesCached.toList())
+
+        activity.onHome(HOME, JSONObject(HOME), cached = false)
+        activity.onEngineRecreated()
+        assertEquals(listOf(true, true, false, false), engine.homesCached.toList())
+    }
 
     @Test
     fun searchPaintsLocalRecallFirstThenAppendsTheBrainsSearch() {

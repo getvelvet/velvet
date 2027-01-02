@@ -113,6 +113,9 @@ interface EngineLink {
 
     fun setHomeJson(json: String)
 
+    /** A Home the Brain has not confirmed yet: saved earlier, or only a blank to clear the last one. */
+    fun setCachedHomeJson(json: String) = setHomeJson(json)
+
     fun setStreamsJson(json: String)
 
     /** Answers the `load_feed` that carried [gen]. */
@@ -301,6 +304,7 @@ class VelvetEngineView(
     }
     internal var playbackQueueSetter: (String) -> Unit = VelvetNativeBridge::nativeSetPlaybackQueueJson
     internal var discoverySetter: (String) -> Unit = VelvetNativeBridge::nativeSetDiscoveryJson
+    internal var homeSetter: (String, Boolean) -> Unit = VelvetNativeBridge::nativeSetHomeJson
     internal var frameRunner: (Float) -> Unit = VelvetNativeBridge::nativeFrame
     internal var navSoundPoller: () -> Int = VelvetNativeBridge::nativePollNavSound
     internal var frameStatusPoller: () -> Int = VelvetNativeBridge::frameStatus
@@ -509,11 +513,15 @@ class VelvetEngineView(
         return true
     }
 
-    override fun setHomeJson(json: String) {
+    override fun setHomeJson(json: String) = setHome(json, cached = false)
+
+    override fun setCachedHomeJson(json: String) = setHome(json, cached = true)
+
+    private fun setHome(json: String, cached: Boolean) {
         // Still coalesce Home, but keep its order relative to profile changes. A fast
         // replacement Home must never land just before the engine clears the old one.
         val revision = ++homeRevision
-        ops.add { if (revision == homeRevision) VelvetNativeBridge.nativeSetHomeJson(json) }
+        ops.add { if (revision == homeRevision) homeSetter(json, cached) }
         scheduleRender()
     }
 

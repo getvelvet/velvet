@@ -63,8 +63,8 @@ async function tv(homes) {
   context.VelvetPlatform.exit = () => { exits += 1; };
   context.module = { exports: {} };
   vm.runInContext(read("../../web-shell/js/app.js").toString().replace("module.exports = {",
-    "module.exports = { state, loadHome, bindInput, clearViewer, historyAction,"), context);
-  const { state, loadHome, bindInput, clearViewer, historyAction } = context.module.exports;
+    "module.exports = { state, loadHome, loadViewer, bindInput, clearViewer, historyAction,"), context);
+  const { state, loadHome, loadViewer, bindInput, clearViewer, historyAction } = context.module.exports;
   state.player = { active: false };
   const host = state.core = new coreHost.CoreHost(ABI, { nowUnix: () => 1798760000, utcOffsetSecs: () => 0 });
   await host.loadFromBytes(read(wasm), 0);
@@ -74,7 +74,7 @@ async function tv(homes) {
   brain.setViewer("household");
   const feeds = [];
   brain.requestRaw = async path => {
-    if (path === "/api/v1/home") return JSON.stringify(homes[brain.viewer.id]);
+    if (path === "/api/v1/home") return JSON.stringify(await homes[brain.viewer.id]);
     if (path.startsWith("/api/v1/feed")) feeds.push(path);
     return "{}";
   };
@@ -84,6 +84,13 @@ async function tv(homes) {
   const draw = () => { for (let ms = 16; frames.length && ms < 4000; ms += 16) frames.shift()(ms); };
   const page = { el, host, brain, feeds, exits: () => exits,
     async load() { await loadHome(); draw(); },
+    // A launch with this Home saved from the last one. Resolves to the wait for the live Home.
+    launch(saved) {
+      brain.saveCachedHome(JSON.stringify(saved));
+      const live = loadViewer();
+      draw();
+      return { live: live.then(draw) };
+    },
     async switchTo(id) {
       clearViewer();
       brain.setViewer(id);
@@ -174,4 +181,69 @@ test("Back leaves the app from the section it opened on, and from Movies, but fr
   assert.equal(page.host.u32("section"), ABI.Section.movies);
   page.back();
   assert.equal(page.exits(), 2);
+});
+
+function later() {
+  let arrive, fail;
+  const promise = new Promise((resolve, reject) => { arrive = resolve; fail = reject; });
+  return { promise, arrive, fail };
+}
+
+test("a launch opens from the saved Home, and the live one settles where", async () => {
+  for (const [saved, first, live, settled] of [
+    [home(OLD, null, null), on("Movies", "movies"), home(OLD, NEW, null), on("TV Shows", "tv")],
+    [home(OLD, MID, null), on("TV Shows", "tv"), home(OLD, MID, NEW), on("Anime", "anime")],
+    [home(OLD, MID, null), on("TV Shows", "tv"), home(NEW, MID, null), on("Movies", "movies")],
+    [home(OLD, NEW, null), on("TV Shows", "tv"), home(OLD, null, null), on("Movies", "movies")],
+    [home(null, null, null), null, home(null, OLD, NEW), on("Anime", "anime")],
+  ]) {
+    const answer = later(), homes = { household: answer.promise };
+    const page = await tv(homes);
+    const launch = page.launch(saved);
+    if (first) assert.deepEqual(page.shown(), first);
+    else assert.equal(page.shown().label, "Movies");
+    answer.arrive(live);
+    await launch.live;
+    assert.deepEqual(page.shown(), settled);
+    assert.equal(page.host.u32("focus_zone"), ABI.FocusZone.content_grid);
+
+    homes.household = home(NEW, NEW, NEW);
+    await page.load();
+    assert.equal(page.shown().label, settled.label, "only the first live Home may move the viewer");
+  }
+});
+
+test("when the live Home has nothing left in progress, the launch ends on the Movies tabs", async () => {
+  const answer = later();
+  const page = await tv({ household: answer.promise });
+  const launch = page.launch(home(null, NEW, null));
+  assert.equal(page.shown().label, "TV Shows");
+  answer.arrive(home(null, null, null));
+  await launch.live;
+  assert.equal(page.shown().label, "Movies");
+  assert.deepEqual(page.shown().drawer, ["Movies"]);
+  assert.equal(page.host.u32("focus_zone"), ABI.FocusZone.top_tabs);
+  page.back();
+  assert.equal(page.exits(), 1);
+});
+
+test("offline, the launch stays where the saved Home opened", async () => {
+  const answer = later();
+  const page = await tv({ household: answer.promise });
+  const launch = page.launch(home(OLD, MID, NEW));
+  answer.fail(new Error("offline"));
+  await launch.live;
+  assert.deepEqual(page.shown(), on("Anime", "anime"));
+});
+
+test("a viewer who used the remote on the saved Home is not moved by the live one", async () => {
+  const answer = later();
+  const page = await tv({ household: answer.promise });
+  const launch = page.launch(home(OLD, MID, null));
+  page.back(); // card to tabs
+  assert.equal(page.host.u32("focus_zone"), ABI.FocusZone.top_tabs);
+  answer.arrive(home(OLD, MID, NEW));
+  await launch.live;
+  assert.equal(page.shown().label, "TV Shows");
+  assert.equal(page.host.u32("focus_zone"), ABI.FocusZone.top_tabs);
 });

@@ -244,7 +244,11 @@ pub const VelvetEngine = struct {
     }
 
     pub fn setHomeJson(self: *VelvetEngine, json: []const u8) void {
-        self.mutableState().setHomeJson(json) catch |err| {
+        self.setHomeJsonWithOrigin(json, false);
+    }
+
+    pub fn setHomeJsonWithOrigin(self: *VelvetEngine, json: []const u8, cached: bool) void {
+        self.mutableState().setHomeJsonWithOrigin(json, cached) catch |err| {
             std.log.warn("Velvet setHomeJson failed: {}", .{err});
         };
     }

@@ -1146,6 +1146,8 @@ pub const AppState = struct {
     // Data from Velvet Brain
     home: ?types.HomeSnapshot = null,
     initial_home_loaded: bool = false,
+    /// True once the Brain itself answered with this viewer's Home. A saved one shown before that is provisional.
+    live_home_loaded: bool = false,
     // Keys borrow separately allocated item IDs. Remove them before releasing items.
     feed_ids: std.StringHashMapUnmanaged(void) = .empty,
     feed: ?types.HomeRail = null, // active paginated feed (id = feed key)
@@ -1253,7 +1255,7 @@ pub const AppState = struct {
     library_filter: library_filter.LibraryFilter = .{},
     /// True once initial library-only auto-landing has run for the current viewer session.
     library_landing_applied: bool = false,
-    /// True once the viewer has explicitly navigated sections/tabs (prevents late auto-landing from stealing focus).
+    /// True once the viewer has moved or picked anything themselves (prevents late auto-landing from stealing focus).
     user_navigated: bool = false,
     /// The section this viewer's session opened on. Like Movies, its top tabs are a root for Back.
     landing_section: types.Section = .movies,
@@ -2146,7 +2148,13 @@ pub const AppState = struct {
     // Inbound data
     // =============================================================================
 
+    /// A Home from the Brain.
     pub fn setHomeJson(self: *AppState, json_bytes: []const u8) !void {
+        return self.setHomeJsonWithOrigin(json_bytes, false);
+    }
+
+    /// `cached` says the shell saved this Home earlier: the landing it picks holds only until the live one.
+    pub fn setHomeJsonWithOrigin(self: *AppState, json_bytes: []const u8, cached: bool) !void {
         const next = try json_parse.parseHomeSnapshot(self.allocator, json_bytes);
         var focused_id_buf: [256]u8 = undefined;
         var focused_id: []const u8 = "";
@@ -2203,17 +2211,14 @@ pub const AppState = struct {
                 }
             }
         }
-        const first_home = !self.initial_home_loaded;
+        const settling = !self.live_home_loaded;
         self.initial_home_loaded = true;
+        if (!cached) self.live_home_loaded = true;
+        const section_before = self.section;
         self.maybeApplyLibraryLanding();
-        if (first_home) self.maybeApplyContinueLanding();
-        if (first_home and self.screen_mode == .browse and !self.drawer.open and
-            !self.playback.active and !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open and
-            self.section == .movies and self.tab == .continue_watching and
-            self.focus_zone == .top_tabs and self.gridCount() > 0)
-        {
-            self.focus_zone = .content_grid;
-        }
+        if (settling) self.maybeApplyContinueLanding();
+        // Another section's rail can hold the same title. Landing there starts at its first card.
+        if (self.section != section_before) focused_id = "";
         self.clampSelection();
         var reanchored_shift = false;
         if (focused_id.len > 0 and (self.isContinueWatchingTab() or self.tab == home_tab)) {
@@ -3169,6 +3174,8 @@ pub const AppState = struct {
         self.viewer_epoch +%= 1;
         self.service_status = .{};
         self.household.deinit(self.allocator);
+        self.landing_section = .movies;
+        self.live_home_loaded = false;
         self.goHome();
         // The shell has already ended the previous viewer's session. Discard
         // even teardown commands from goHome: a fast Play can already belong
@@ -3205,7 +3212,6 @@ pub const AppState = struct {
         self.resetLibraryFilters();
         self.library_landing_applied = false;
         self.user_navigated = false;
-        self.landing_section = .movies;
         if (self.section == .library) self.section = .movies;
         self.tab = .continue_watching;
         if (self.discovery) |*d| d.deinit(self.allocator);
@@ -4881,13 +4887,20 @@ pub const AppState = struct {
         self.library_continue_rail.items = list.toOwnedSlice(self.allocator) catch return;
     }
 
+    /// Whether the session is still where it opened, untouched and with nothing over it.
+    fn canLand(self: *const AppState) bool {
+        if (self.user_navigated or self.screen_mode != .browse or self.drawer.open or self.playback.active or
+            self.post_episode.active or self.source_picker.open or self.pairing.open or
+            self.resume_prompt.open or self.household.open()) return false;
+        return self.tab == .continue_watching and (self.section == .movies or self.section == self.landing_section);
+    }
+
     fn maybeApplyLibraryLanding(self: *AppState) void {
-        if (!self.library_only or !self.initial_home_loaded or self.library_landing_applied or self.user_navigated) return;
-        if (self.screen_mode != .browse or self.drawer.open or self.playback.active or
-            self.source_picker.open or self.pairing.open or self.resume_prompt.open or self.household.open()) return;
+        if (!self.library_only or !self.initial_home_loaded or self.library_landing_applied) return;
         // Home can beat the first discovery, so this also overrides `maybeApplyContinueLanding`.
-        if ((self.section != .movies and self.section != self.landing_section) or self.tab != .continue_watching) return;
+        if (!self.canLand()) return;
         self.library_landing_applied = true;
+        self.onFocusedCardMoved();
         self.landing_section = .movies;
         self.section = .library;
         self.blurLibraryControls();
@@ -4904,13 +4917,11 @@ pub const AppState = struct {
         self.snapGridScroll();
     }
 
-    /// Opens the session on whichever of Movies, TV Shows and Anime was watched last. Only for the
-    /// viewer's first Home: a later one never moves them.
+    /// Opens the session on whichever of Movies, TV Shows and Anime was watched last, and on its first
+    /// card if it has one. A saved Home picks it provisionally and the first live one settles it: a
+    /// later Home never moves the viewer.
     fn maybeApplyContinueLanding(self: *AppState) void {
-        if (self.library_only or self.user_navigated) return;
-        if (self.screen_mode != .browse or self.drawer.open or self.playback.active or
-            self.source_picker.open or self.pairing.open or self.resume_prompt.open or self.household.open()) return;
-        if (self.section != .movies or self.tab != .continue_watching) return;
+        if (self.library_only or !self.canLand()) return;
         var latest: types.Section = .movies;
         var latest_at: ?i64 = null;
         // In tie order: without timestamps, Movies keeps the landing.
@@ -4924,12 +4935,14 @@ pub const AppState = struct {
                 }
             }
         }
-        if (latest == .movies) return;
+        if (latest != self.section) {
+            self.onFocusedCardMoved();
+            self.section = latest;
+            self.focused_item_idx = 0;
+        }
         self.landing_section = latest;
-        self.section = latest;
-        self.focused_item_idx = 0;
         self.drawer_idx = self.drawerIndexOf(latest);
-        self.focus_zone = .content_grid;
+        self.focus_zone = if (self.gridCount() > 0) .content_grid else .top_tabs;
         self.syncFocusTargets(false);
         self.snapGridScroll();
     }
@@ -6267,11 +6280,25 @@ pub const AppState = struct {
         self.syncPlaybackOverlayState();
     }
 
+    /// Whether input goes to the screen itself, not to the player or a modal over it.
+    pub fn screenTakesInput(self: *const AppState) bool {
+        return !self.playback.active and !self.household.open() and !self.source_picker.open and
+            !self.pairing.open and !self.resume_prompt.open;
+    }
+
     pub fn dispatchDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
         if (action == .home) {
+            self.user_navigated = true;
             self.goHome();
             return;
         }
+        // A key that changed nothing (Down before Home is here) leaves the landing to come.
+        const before: ?FocusSnapshot = if (!self.user_navigated and self.screenTakesInput()) self.captureFocus() else null;
+        // Playing a card moves no focus until the shell answers.
+        const plays = self.focus_zone == .content_grid and (action == .select or action == .play_pause);
+        defer if (before) |prev| {
+            if (plays or !std.meta.eql(prev, self.captureFocus())) self.user_navigated = true;
+        };
         if (self.household.open()) {
             // A held OK or number key must not repeat into a second choice or digit.
             if (!is_repeat or (action != .select and action.digit() == null)) self.handleHouseholdDpad(action);
@@ -6415,8 +6442,9 @@ pub const AppState = struct {
             self.library_tab_idx = self.defaultLibraryTabIndex();
             self.loadLibraryTab();
         } else {
-            self.section = .movies;
+            self.section = self.landing_section;
         }
+        self.drawer_idx = self.drawerIndexOf(self.section);
         self.focus_zone = .content_grid;
         self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);

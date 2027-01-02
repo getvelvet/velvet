@@ -93,10 +93,14 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
 
     if (!zoneAllowedInActiveLayer(s, zone)) return false;
     const before = s.captureFocus();
+    const on_screen = s.screenTakesInput();
     const moved = applyHover(s, zone, index);
     if (!moved) return false;
     // A pointer that only rests where focus already is has gone nowhere.
-    if (kind == .click or !std.meta.eql(before, s.captureFocus())) s.forgetLibraryPlace();
+    if (kind == .click or !std.meta.eql(before, s.captureFocus())) {
+        s.forgetLibraryPlace();
+        if (on_screen) s.user_navigated = true;
+    }
 
     if (kind == .click) {
         s.focus_from_pointer = false;

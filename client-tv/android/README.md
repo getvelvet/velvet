@@ -216,7 +216,8 @@ There are 32, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `
 | `nativeOnDpad` | `(I)V` |
 | `nativeOnDpadEx`, `nativeOnSeekInput` | `(IZ)V` |
 | `nativeRemoteSkipSegment` (optional; phone-remote Skip Intro/Recap or undo by `playbackId`/`offerId`, `1` handled / `0` rejected) | `(Ljava/lang/String;Ljava/lang/String;)I` |
-| `nativeSetHomeJson`, `nativeSetStreamsJson` | `(Ljava/lang/String;)V` |
+| `nativeSetHomeJson` | `(Ljava/lang/String;Z)V` |
+| `nativeSetStreamsJson` | `(Ljava/lang/String;)V` |
 | `nativeSetDiscoveryJson`, `nativeSetSeriesJson`, `nativeSetPairingJson` | `(Ljava/lang/String;)V` |
 | `nativeSetPlaybackQueueJson`, `nativeSetPlaybackTracksJson`, `nativeSetPlaybackInfoJson` | `(Ljava/lang/String;)V` |
 | `nativeSetResumePromptJson`, `nativeSetHistoryActionJson` | `(Ljava/lang/String;)V` |
@@ -257,7 +258,7 @@ JNI strings are *modified* UTF-8. Emoji and other characters outside the BMP arr
 
 ### Home, search and sources
 
-- `nativeSetHomeJson` gets a raw `HomeSnapshot`.
+- `nativeSetHomeJson` gets a raw `HomeSnapshot`, and whether the shell saved it earlier. The engine picks the section to open on from a saved one, then settles it on the first live one.
 - Search results arrive through the same call, as an extra poster rail with `id` and `section` both `"search"`. It's **first** only when the results are new, so that's your cue to move focus there. On later home refreshes it goes last. Home clears it, and so does `{"cmd":"search","query":""}`.
 - Every `fetch_streams` you don't cancel gets an answer echoing its optional `request_id`. If the lookup fails or finds nothing, it's `{"media_id":…,"unsolicited":false,"elapsed_ms":0,"candidates":[]}` (with optional `title`, `season`, `episode`, `request_id`). Back while it's loading, Home, or a phone-remote play that cancels an open/loading picker sends an idempotent `{"close":true}` payload through `nativeSetStreamsJson` and drops the late answer. If it's cancelled because playback is being stopped, no close payload is sent: close a picker over video yourself when playback stops.
 - While a feature plays, the shell resolves sources for **that** title and episode (or another episode of the playing series when requested from the Episode Tray), and includes the authoritative `media_id`, `title`, `season` and `episode` in the reply.

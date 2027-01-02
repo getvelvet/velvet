@@ -101,13 +101,13 @@ pub const WasmCore = struct {
     }
 
     /// `arg` hands back the `gen` of the command a body answers. For `.feed` that is above bit 0,
-    /// which says the page is an append.
+    /// which says the page is an append. For `.home` bit 0 says the shell saved this one earlier.
     pub fn feed(self: *WasmCore, kind: FeedKind, len: usize, arg: u32) i32 {
         if (len > self.input_buf.items.len) return -1;
         const payload = self.input_buf.items[0..len];
         const viewer_epoch = self.state.viewer_epoch;
         const res: anyerror!void = switch (kind) {
-            .home => self.state.setHomeJson(payload),
+            .home => self.state.setHomeJsonWithOrigin(payload, arg & 1 != 0),
             .feed => self.state.answerFeed(payload, arg & 1 != 0, arg >> 1),
             .discovery => self.state.setDiscoveryJson(payload),
             .library_facets => self.state.setLibraryFacetsJson(payload),

@@ -118,11 +118,13 @@ pub export fn Java_tv_getvelvet_VelvetNativeBridge_nativeSetHomeJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
+    cached: jni.jboolean,
 ) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
-    withJString(env, json, eng, struct {
-        fn call(e: *engine.VelvetEngine, s: []const u8) void {
-            e.setHomeJson(s);
+    const Ctx = struct { e: *engine.VelvetEngine, cached: bool };
+    withJString(env, json, Ctx{ .e = eng, .cached = cached != 0 }, struct {
+        fn call(ctx: Ctx, s: []const u8) void {
+            ctx.e.setHomeJsonWithOrigin(s, ctx.cached);
         }
     }.call);
 }

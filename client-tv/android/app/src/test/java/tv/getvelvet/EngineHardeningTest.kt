@@ -75,6 +75,32 @@ class EngineHardeningTest {
     }
 
     @Test
+    fun theEngineIsToldWhichHomeIsASavedOne() {
+        val view = VelvetEngineView(RuntimeEnvironment.getApplication(), RecordingListener())
+        val calls = mutableListOf<Pair<String, Boolean>>()
+        view.renderRequester = {}
+        view.historyActionSetter = {}
+        view.homeSetter = { json, cached -> calls += json to cached }
+        fun runQueued() { // everything queued ahead of a viewer change runs with it
+            view.setHistoryActionJson("next", viewerChanged = true)
+            view.applyViewerAndPlayback()
+        }
+
+        view.setCachedHomeJson("saved")
+        runQueued()
+        view.setHomeJson("live")
+        runQueued()
+        assertEquals(listOf("saved" to true, "live" to false), calls)
+        calls.clear()
+
+        // Both before the same frame: only the live one reaches the engine.
+        view.setCachedHomeJson("saved")
+        view.setHomeJson("live")
+        runQueued()
+        assertEquals(listOf("live" to false), calls)
+    }
+
+    @Test
     fun aCatalogReadAfterWatchingNeverHidesOneTheEngineHasNotSeen() {
         val view = VelvetEngineView(RuntimeEnvironment.getApplication(), RecordingListener())
         val calls = mutableListOf<String>()
