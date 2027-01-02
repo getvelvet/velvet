@@ -135,7 +135,8 @@ fn upNext(r: *Cursor) Error!?types.UpNextRef {
     defer obj.deinit(r.a);
     var out = types.UpNextRef{ .season = 0, .episode = 0 };
     var parsed_season: ?u16 = null;
-    while (try r.field(enum { season, display_season, episode }, &obj)) |key| switch (key) {
+    while (try r.field(enum { season, display_season, episode, work_id }, &obj)) |key| switch (key) {
+        .work_id => out.work_id = try r.signed(i64),
         .season => parsed_season = try r.strictU16(),
         .display_season => out.display_season = try r.strictU16(),
         .episode => out.episode = (try r.strictU16()) orelse 0,
@@ -626,7 +627,7 @@ fn season(r: *Cursor, out: *types.SeasonSummary) Error!void {
         .name => out.name = try r.string(),
         .overview => out.overview = try r.string(),
         .episode_count => out.episode_count = (try r.uint(u16, 65535)) orelse 0,
-        .watched_count => out.watched_count = (try r.uint(u16, 65535)) orelse 0,
+        .watched_count => out.watched_count = try r.uint(u16, 65535),
         .in_progress_episode => out.in_progress_episode = try r.uint(u16, 65535),
         .rating => if (try r.real()) |score| {
             if (score > 0 and score <= 10) out.rating = @floatCast(score);
@@ -647,9 +648,10 @@ fn episode(r: *Cursor, out: *types.EpisodeItem) Error!void {
     out.* = .{ .title = &.{}, .overview = &.{} };
     var obj = Object{};
     defer obj.deinit(r.a);
-    const Key = enum { season, display_season, episode, title, overview, runtime_mins, rating, progress, air_date, still_path };
+    const Key = enum { season, display_season, work_id, episode, title, overview, runtime_mins, rating, progress, air_date, still_path };
     while (try r.field(Key, &obj)) |key| switch (key) {
         .display_season => out.display_season = try r.strictU16(),
+        .work_id => out.work_id = try r.signed(i64),
         .season => out.season = (try r.uint(u16, 65535)) orelse 1,
         .episode => out.episode = (try r.uint(u16, 65535)) orelse 1,
         .title => out.title = try r.string(),
@@ -675,8 +677,9 @@ fn nextUp(r: *Cursor) Error!?types.NextUpEpisode {
     defer obj.deinit(r.a);
     var out = types.NextUpEpisode{ .title = &.{} };
     errdefer out.deinit(r.a);
-    while (try r.field(enum { season, display_season, episode, title, resume_secs, is_resume }, &obj)) |key| switch (key) {
+    while (try r.field(enum { season, display_season, work_id, episode, title, resume_secs, is_resume }, &obj)) |key| switch (key) {
         .display_season => out.display_season = try r.strictU16(),
+        .work_id => out.work_id = try r.signed(i64),
         .season => out.season = (try r.uint(u16, 65535)) orelse 1,
         .episode => out.episode = (try r.uint(u16, 65535)) orelse 1,
         .title => out.title = try r.string(),

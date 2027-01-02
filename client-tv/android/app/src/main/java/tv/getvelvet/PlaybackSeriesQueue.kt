@@ -27,6 +27,8 @@ class PlaybackSeriesQueue(
         val preResolved: Boolean = false,
         val watched: Boolean = false,
         val displaySeason: Int? = null,
+        /** The work a special of an anime franchise belongs to. */
+        val workId: Long? = null,
     )
 
     data class PreResolvedTarget(
@@ -91,6 +93,8 @@ class PlaybackSeriesQueue(
         private set
     var currentEpisode: Int = initialContext.episode ?: 1
         private set
+    /** The work the playing special belongs to: the Specials list holds those of several. */
+    private var currentSpecialWork: Long? = specialWorkOf(initialContext)
     var episodeTitle: String = ""
         private set
     var currentStillPath: String? = null
@@ -182,6 +186,7 @@ class PlaybackSeriesQueue(
             currentSeason = context.season ?: currentSeason
         }
         currentEpisode = context.episode ?: currentEpisode
+        currentSpecialWork = specialWorkOf(context)
         requestedSeason = null
         inferSpecialHost = context.displaySeason == null
         containerSeason = context.displaySeason ?: currentSeason
@@ -468,13 +473,19 @@ class PlaybackSeriesQueue(
         refreshCurrentEpisodeMetadata()
     }
 
-    private fun JSONObject.matches(bucket: Int, season: Int, episode: Int) =
-        optInt("season", bucket) == season && optInt("episode", -1) == episode
+    private fun specialWorkOf(context: PlayContext): Long? =
+        context.effectiveWireWorkId?.takeIf { isNativeWorkSeries && context.season == 0 }
+
+    private fun JSONObject.isCurrent(bucket: Int) =
+        isUnit(currentSeason, currentEpisode, currentSpecialWork, listSeason = bucket)
 
     fun markEpisodeWatchedLocal(season: Int, episode: Int) {
         for ((bucket, list) in episodesBySeason) for (ep in list) {
-            if (isNativeWorkSeries && season == 0 && bucket != containerSeason) continue
-            if (!ep.matches(bucket, season, episode)) continue
+            // The same special can be in its season's list and in Specials.
+            if (isNativeWorkSeries && season == 0 && bucket != containerSeason &&
+                (currentSpecialWork == null || ep.longOrNull("work_id") == null)
+            ) continue
+            if (!ep.isUnit(season, episode, currentSpecialWork, listSeason = bucket)) continue
             ep.put("progress", JSONObject().put("season", season).put("episode", episode)
                 .put("percent", 100.0).put("watched", true))
         }
@@ -483,16 +494,16 @@ class PlaybackSeriesQueue(
     private fun refreshCurrentEpisodeMetadata() {
         if (inferSpecialHost && currentSeason == 0 && containerSeason == 0) {
             episodesBySeason.keys.filter { bucket ->
-                bucket > 0 && episodesFor(bucket).any { it.matches(bucket, currentSeason, currentEpisode) }
+                bucket > 0 && episodesFor(bucket).any { it.isCurrent(bucket) }
             }.minOrNull()?.let { host ->
                 containerSeason = host
                 if (requestedSeason == null) loadedSeason = host
             }
         }
         val host = containerSeason
-        val ep = episodesFor(host).firstOrNull { it.matches(host, currentSeason, currentEpisode) }
+        val ep = episodesFor(host).firstOrNull { it.isCurrent(host) }
             ?: episodesBySeason.firstNotNullOfOrNull { (bucket, list) ->
-                list.firstOrNull { it.matches(bucket, currentSeason, currentEpisode) }
+                list.firstOrNull { it.isCurrent(bucket) }
             }
         if (ep != null) {
             episodeTitle = ep.str("title").orEmpty()
@@ -503,7 +514,7 @@ class PlaybackSeriesQueue(
     }
 
     private fun currentIndex(list: List<JSONObject>) =
-        list.indexOfFirst { it.matches(containerSeason, currentSeason, currentEpisode) }
+        list.indexOfFirst { it.isCurrent(containerSeason) }
 
     private fun followingSeason(todayIso: String): Int? = if (containerSeason <= 0) null else seasons.asSequence()
         .filter { it.optInt("episode_count", 1) > 0 && isAired(it, todayIso) }
@@ -544,25 +555,26 @@ class PlaybackSeriesQueue(
         val later = laterEpisode(list, index, todayIso)
         val bucket = if (later != null) containerSeason else followingSeason(todayIso) ?: return null
         val ep = later ?: playbackOrder(bucket).firstOrNull {
-            !it.matches(bucket, currentSeason, currentEpisode) && isAired(it, todayIso)
+            !it.isCurrent(bucket) && isAired(it, todayIso)
         } ?: return null
         val s = ep.optInt("season", bucket)
         val e = ep.intOrNull("episode") ?: return null
+        val work = ep.longOrNull("work_id")?.takeIf { isNativeWorkSeries && s == 0 }
         return NextEpisode(
-            season = s, episode = e, displaySeason = bucket.takeIf { s == 0 },
-            title = ep.str("title") ?: "Episode $e",
+            season = s, episode = e, displaySeason = bucket.takeIf { s == 0 }, workId = work,
+            title = ep.str("title") ?: UnitLabels.fallbackTitle(s, e),
             overview = ep.str("overview").orEmpty(),
             stillPath = ep.str("still_path"),
             runtimeMins = ep.intOrNull("runtime_mins"),
-            preResolved = isPreResolved(seriesId, s, e),
+            preResolved = getPreResolved(seriesId, s, e, work) != null,
             watched = isEpisodeWatched(ep),
         )
     }
 
     fun nextEpisodeLabel(todayIso: String = LocalDate.now().toString()): String? {
         val nxt = nextEpisode(todayIso) ?: return null
-        if (nxt.season == 0) return "Special · E${nxt.episode} · ${nxt.title}"
-        return "S${nxt.season} · E${nxt.episode} · ${nxt.title}"
+        if (UnitLabels.titleHasNumber(nxt.season, nxt.episode, nxt.title)) return nxt.title
+        return "${UnitLabels.tag(nxt.season, nxt.episode)} · ${nxt.title}"
     }
 
     private fun refreshCreditsCache(durationSecs: Double) {
@@ -619,7 +631,7 @@ class PlaybackSeriesQueue(
         val leadWindow = maxOf(PRE_RESOLVE_WINDOW_SECS, creditsWindowSecs(durationSecs) + 25.0).coerceAtMost(210.0)
         if ((durationSecs - positionSecs) > leadWindow) return null
         val nxt = nextEpisode(todayIso) ?: return null
-        val key = targetKey(seriesId, nxt.season, nxt.episode)
+        val key = targetKey(seriesId, nxt.season, nxt.episode, nxt.workId)
         if (key == preResolvedKey() || key == preResolveInFlightKey) return null
         return nxt
     }
@@ -633,12 +645,12 @@ class PlaybackSeriesQueue(
         preResolved = null
     }
 
-    fun markPreResolveInFlight(season: Int, episode: Int) {
-        preResolveInFlightKey = targetKey(seriesId, season, episode)
+    fun markPreResolveInFlight(season: Int, episode: Int, workId: Long? = null) {
+        preResolveInFlightKey = targetKey(seriesId, season, episode, workId)
     }
 
-    fun clearPreResolveInFlight(season: Int, episode: Int) {
-        if (preResolveInFlightKey == targetKey(seriesId, season, episode)) {
+    fun clearPreResolveInFlight(season: Int, episode: Int, workId: Long? = null) {
+        if (preResolveInFlightKey == targetKey(seriesId, season, episode, workId)) {
             preResolveInFlightKey = null
         }
     }
@@ -651,12 +663,12 @@ class PlaybackSeriesQueue(
         resolveId: Long = 0L,
         requestedAtMs: Long = elapsedMs(),
     ) {
-        clearPreResolveInFlight(season, episode)
+        clearPreResolveInFlight(season, episode, specialWorkOf(context))
         preResolvedAtMs = requestedAtMs
         preResolved = PreResolvedTarget(seriesId, season, episode, context, resolved, resolveId)
     }
 
-    fun getPreResolved(mediaId: String, season: Int, episode: Int): PreResolvedTarget? {
+    fun getPreResolved(mediaId: String, season: Int, episode: Int, workId: Long? = null): PreResolvedTarget? {
         val target = preResolved ?: return null
         // Keep the key in shouldPreResolve so a long pause never polls the
         // providers. Play Next alone can fetch a new offer after expiry.
@@ -666,7 +678,8 @@ class PlaybackSeriesQueue(
         return target.takeIf {
             MediaIds.normalize(it.mediaId) == MediaIds.normalize(mediaId) &&
                 it.season == season &&
-                it.episode == episode
+                it.episode == episode &&
+                (season != 0 || workId == null || specialWorkOf(it.context) == workId)
         }
     }
 
@@ -675,19 +688,29 @@ class PlaybackSeriesQueue(
             ?.longOrNull("work_id")
             ?.takeIf { it > 0L }
 
+    /** The work to ask for the units of [season]. The Specials have none of their own. */
+    fun listingWorkFor(season: Int): Long? =
+        workIdForSeason(season) ?: workPartFor(season)?.longOrNull("listed_by")?.takeIf { it > 0L }
+
     fun workPartFor(season: Int): JSONObject? =
         seasons.firstOrNull { it.optInt("season_number", -1) == season }
 
-    fun buildContextFor(season: Int, episode: Int, displaySeason: Int? = null): PlayContext {
+    fun contextFor(next: NextEpisode): PlayContext =
+        buildContextFor(next.season, next.episode, next.displaySeason, next.workId).copy(unitTitle = next.title)
+
+    fun buildContextFor(season: Int, episode: Int, displaySeason: Int? = null, specialWorkId: Long? = null): PlayContext {
         val base = PlayContext.of(seriesId, seriesItem, season, episode).withOriginalLanguage(originalLanguage)
         if (!isNativeWorkSeries) return base.copy(displaySeason = displaySeason)
         val part = if (season == 0) displaySeason ?: containerSeason else season
         val seasonObj = seasons.firstOrNull { it.optInt("season_number", -1) == part }
+            ?.takeUnless { part == 0 }
+            ?: specialWorkId?.let { work -> seasons.firstOrNull { it.longOrNull("work_id") == work } }
         return WorkDetailAdapter.bindSpinePart(
             base.copy(displaySeason = displaySeason),
             adaptedDetail = null,
             seasonObjOverride = seasonObj,
             seasonIsSpineIndex = true,
+            specialWorkId = specialWorkId,
         )
     }
 
@@ -703,7 +726,7 @@ class PlaybackSeriesQueue(
         val eps = episodesBySeason[loadedSeason].orEmpty()
         if (eps.isNotEmpty()) {
             val anchorIdx = eps.indexOfFirst {
-                it.matches(loadedSeason, if (anchorEpisode == null) currentSeason else loadedSeason, anchorEpisode ?: currentEpisode)
+                if (anchorEpisode == null) it.isCurrent(loadedSeason) else it.isUnit(loadedSeason, anchorEpisode, null, loadedSeason)
             }.coerceAtLeast(0)
             val from = (anchorIdx - 4).coerceAtLeast(0)
             val to = (anchorIdx + 5).coerceAtMost(eps.lastIndex)
@@ -738,8 +761,9 @@ class PlaybackSeriesQueue(
             val obj = JSONObject()
                 .put("season", ep.optInt("season", loadedSeason))
                 .put("display_season", ep.intOrNull("display_season"))
+                .putOpt("work_id", ep.longOrNull("work_id"))
                 .put("episode", ep.optInt("episode", 1))
-                .put("title", ep.str("title") ?: "Episode ${ep.optInt("episode", 1)}")
+                .put("title", ep.str("title") ?: UnitLabels.fallbackTitle(ep.optInt("season", loadedSeason), ep.optInt("episode", 1)))
                 .put("overview", ep.str("overview").orEmpty())
                 .put("runtime_mins", ep.intOrNull("runtime_mins") ?: JSONObject.NULL)
                 .put("rating", EpisodeRatings.valid(ep) ?: JSONObject.NULL)
@@ -751,6 +775,7 @@ class PlaybackSeriesQueue(
             JSONObject()
                 .put("season", next.season)
                 .put("display_season", next.displaySeason)
+                .putOpt("work_id", next.workId)
                 .put("episode", next.episode)
                 .put("title", next.title)
                 .put("overview", next.overview)
@@ -787,6 +812,7 @@ class PlaybackSeriesQueue(
             .put("current_season", currentSeason)
             .put("container_season", containerSeason)
             .put("current_episode", currentEpisode)
+            .putOpt("current_work_id", currentSpecialWork)
             .put("episode_title", episodeTitle)
             .put("credits_window_secs", if (suppressCredits || suppressUpNext) 0.0 else creditsWindowSecs(durationSecs))
             .put("credits_exact", !suppressCredits && !suppressUpNext && hasExactCreditsChapter(durationSecs))
@@ -809,10 +835,7 @@ class PlaybackSeriesQueue(
     }
 
     private fun preResolvedKey(): String? =
-        preResolved?.let { targetKey(it.mediaId, it.season, it.episode) }
-
-    private fun isPreResolved(mediaId: String, season: Int, episode: Int): Boolean =
-        getPreResolved(mediaId, season, episode) != null
+        preResolved?.let { targetKey(it.mediaId, it.season, it.episode, specialWorkOf(it.context)) }
 
     /**
      * Applies an external `watched_changed` broadcast directly to loaded queue episodes so
@@ -868,7 +891,8 @@ class PlaybackSeriesQueue(
                 sameTmdb ||
                 workSeason != null ||
                 mediaSeason != null ||
-                (isNativeWorkSeries && workId != null && workId == initialWorkId)
+                // The host of a special need not be a part this viewer sees.
+                (isNativeWorkSeries && workId != null && (workId == initialWorkId || season == 0))
             if (!matchesShow) return false
             targetSeason = (if (isNativeWorkSeries && season != 0) (workSeason ?: mediaSeason ?: season) else season) ?: return false
             effectiveScope = scope ?: if (episode != null) "episode" else "season"
@@ -876,12 +900,17 @@ class PlaybackSeriesQueue(
             targetEpisode = episode
         }
 
-        val specialHost = if (isNativeWorkSeries && targetSeason == 0) {
-            workSeason ?: mediaSeason ?: return false
-        } else null
+        // A special is its own work's, in the list of the season that shows it and in Specials.
+        val special = isNativeWorkSeries && targetSeason == 0
+        val specialHost = workSeason ?: mediaSeason
+        val specialWork = workId?.takeIf { it > 0L } ?: specialHost?.let(::workIdForSeason)
+        if (special && specialHost == null && specialWork == null) return false
         var changed = false
         for ((bucket, eps) in episodesBySeason) for (ep in eps) {
-            if (specialHost != null && bucket != specialHost) continue
+            if (special) {
+                val work = ep.longOrNull("work_id")
+                if (if (work != null && specialWork != null) work != specialWork else bucket != specialHost) continue
+            }
             if (ep.optInt("season", bucket) != targetSeason) continue
             if (effectiveScope == "episode" && (targetEpisode == null || ep.optInt("episode", -1) != targetEpisode)) continue
             if (effectiveScope == "season" && watched && !isAired(ep, todayIso)) continue
@@ -936,8 +965,8 @@ class PlaybackSeriesQueue(
             return false
         }
 
-        private fun targetKey(mediaId: String, season: Int, episode: Int): String =
-            "${MediaIds.normalize(mediaId)}:$season:$episode"
+        private fun targetKey(mediaId: String, season: Int, episode: Int, specialWorkId: Long?): String =
+            "${MediaIds.normalize(mediaId)}:$season:$episode" + if (season == 0 && specialWorkId != null) ":$specialWorkId" else ""
 
         internal fun isAired(obj: JSONObject, todayIso: String): Boolean {
             val raw = obj.str("air_date")?.trim().orEmpty()

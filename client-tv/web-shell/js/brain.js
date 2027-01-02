@@ -325,6 +325,10 @@
     if (req.season != null) payload.season = req.season;
     if (req.episode != null) payload.episode = req.episode;
     if (req.season_is_spine) payload.season_is_spine = true;
+    if (req.work_id > 0) {
+      payload.work_id = req.work_id;
+      if (req.episode != null) payload.unit = req.episode;
+    }
     if (deviceId) payload.device_id = deviceId;
     if (req.original_language || meta.original_language) payload.original_language = req.original_language || meta.original_language;
     if (req.preferred_audio_lang) payload.preferred_audio_lang = req.preferred_audio_lang;
@@ -426,18 +430,21 @@
       (entityKind !== "special" || unit.display_season != null));
   }
 
-  function mapWorkUnitsToEpisodes(rawEps, defaultSeason, forceSeason, entityKind) {
+  // `hostWorkId` is the work the units were listed for. An attached special names its own.
+  // In the Specials list (season zero) every unit is one.
+  function mapWorkUnitsToEpisodes(rawEps, defaultSeason, forceSeason, entityKind, hostWorkId) {
     var episodes = [];
     for (var i = 0; i < rawEps.length; i++) {
       var ep = rawEps[i];
       var epNum = ep.unit != null ? ep.unit : (ep.episode != null ? ep.episode : (ep.number != null ? ep.number : (i + 1)));
-      var special = isAttachedSpecial(ep, entityKind);
+      var special = defaultSeason === 0 || isAttachedSpecial(ep, entityKind);
       episodes.push({
         season: special ? 0 : ((!forceSeason && ep.season != null && ep.unit_kind !== "special") ? ep.season : defaultSeason),
         unit_kind: ep.unit_kind,
         display_season: ep.display_season != null ? ep.display_season : (special ? defaultSeason : undefined),
+        work_id: special ? (ep.work_id || hostWorkId || undefined) : undefined,
         episode: epNum,
-        title: ep.title || ("Episode " + epNum),
+        title: ep.title || unitName(special ? 0 : 1, epNum),
         overview: ep.overview || "",
         air_date: ep.is_aired === false ? "2999-12-31" : (ep.air_date || null),
         runtime_mins: ep.runtime_mins != null ? ep.runtime_mins : null,
@@ -448,6 +455,13 @@
       });
     }
     return episodes;
+  }
+
+  // An anime work's second show numbers its specials from 10001, its third from 20001.
+  // From 60000 up are files the Brain could not match. Their titles have the real number.
+  function unitName(season, unit) {
+    if (season === 0) return "Special " + unit % 10000;
+    return unit >= 60000 ? "Episode" : "Episode " + unit;
   }
 
   // Adapt Brain `/api/v1/works/{id}` (`WorkDetailResponse`) into the canonical `SeriesDetail` shape expected by Zig.
@@ -516,7 +530,7 @@
           is_optional: !!entry.is_optional
         });
       }
-    } else {
+    } else if (!(work.total_units === 0 && work.specials_count > 0)) {
       seasonIndexByWorkId[String(activeWorkId)] = 1;
       var fallbackEps = Array.isArray(work.units) ? work.units.length : 0;
       seasons.push({
@@ -532,13 +546,26 @@
         in_progress_episode: null
       });
     }
+    // Older Brains send no count, and keep every special between the episodes. The tab is no part
+    // of the franchise, so it has no work of its own, only the one to ask for the list.
+    if (work.specials_count > 0) {
+      seasons.push({
+        season_number: 0,
+        listed_by: activeWorkId,
+        name: "Specials",
+        overview: "",
+        episode_count: work.specials_count,
+        watched_count: null
+      });
+      if (work.total_units === 0) activeSeason = 0;
+    }
 
     var rawEps = Array.isArray(units) ? units
       : ((units && Array.isArray(units.episodes)) ? units.episodes
       : ((units && Array.isArray(units.units)) ? units.units
       : (Array.isArray(work.units) ? work.units : (Array.isArray(work.episodes) ? work.episodes : []))));
     var activePart = seasons[activeSeason - 1];
-    var episodes = mapWorkUnitsToEpisodes(rawEps, activeSeason, false, activePart && activePart.entity_kind);
+    var episodes = mapWorkUnitsToEpisodes(rawEps, activeSeason, false, activePart && activePart.entity_kind, activeWorkId);
 
     var out = {
       item: item,
@@ -555,12 +582,13 @@
       var nuSeason = seasonIndexByWorkId[String(nuWorkId)] || activeSeason;
       var nuUnit = Math.max(1, nu.unit || 1);
       var nextPart = seasons[nuSeason - 1];
-      var special = isAttachedSpecial(nu, nextPart && nextPart.entity_kind);
+      var special = nuSeason === 0 || isAttachedSpecial(nu, nextPart && nextPart.entity_kind);
       out.next_up = {
         season: special ? 0 : nuSeason,
         display_season: nu.display_season != null ? nu.display_season : (special ? nuSeason : undefined),
+        work_id: special ? nuWorkId : undefined,
         episode: nuUnit,
-        title: nu.title || ("Episode " + nuUnit),
+        title: nu.title || unitName(special ? 0 : 1, nuUnit),
         resume_secs: nu.resume_secs != null ? nu.resume_secs : 0,
         is_resume: !!nu.is_resume
       };
@@ -569,22 +597,27 @@
   }
 
   // Adapt paginated `/api/v1/works/{work_id}/units` rows into the canonical `SeasonEpisodesResponse` shape.
-  function adaptWorkUnitsToSeason(unitsJson, seasonNumber, rootMediaId, partName, entityKind) {
+  // Season zero is the Specials list, whichever works its units belong to.
+  function adaptWorkUnitsToSeason(unitsJson, seasonNumber, rootMediaId, partName, entityKind, workId) {
     var parsed = null;
     try { parsed = typeof unitsJson === "string" ? JSON.parse(unitsJson) : unitsJson; } catch (_) { parsed = null; }
     var rawEps = Array.isArray(parsed) ? parsed
       : ((parsed && Array.isArray(parsed.units)) ? parsed.units
       : ((parsed && Array.isArray(parsed.episodes)) ? parsed.episodes : []));
-    var sn = Number(seasonNumber) > 0 ? Number(seasonNumber) : 1;
+    var sn = workSeasonNumber(seasonNumber);
     return JSON.stringify({
       media_id: rootMediaId || "",
       tmdb_id: 0,
       season: sn,
       season_number: sn,
-      name: partName || ("Part " + sn),
+      name: partName || (sn === 0 ? "Specials" : "Part " + sn),
       overview: "",
-      episodes: mapWorkUnitsToEpisodes(rawEps, sn, true, entityKind)
+      episodes: mapWorkUnitsToEpisodes(rawEps, sn, true, entityKind, workId)
     });
+  }
+
+  function workSeasonNumber(value) {
+    return value === 0 || Number(value) > 0 ? Number(value) : 1;
   }
 
   BrainClient.prototype._cacheGet = function (key) {
@@ -1073,15 +1106,18 @@
           if (!ep) continue;
           // Keep the display season for Zig. History belongs to the selected
           // work at local season 1 (season 0 for specials), even under another hero.
-          var owner = activePart ? activePart.media_id : mediaId;
-          var season = activePart ? (activePart.film ? null : (ep.season === 0 ? 0 : 1)) : ep.season;
-          var episode = activePart && activePart.film ? null : ep.episode;
+          // A special is its own work's, whatever list it is in.
+          var host = ep.season === 0 && ep.work_id > 0
+            ? this._nativeParts["work:" + ep.work_id] || { media_id: "work:" + ep.work_id } : activePart;
+          var owner = host ? host.media_id : mediaId;
+          var season = host ? (host.film ? null : (ep.season === 0 ? 0 : 1)) : ep.season;
+          var episode = host && host.film ? null : ep.episode;
           var progress = this._snapshotProgress(owner, season, episode, ep.progress, read);
           if (progress !== ep.progress) {
             ep.progress = progress;
             changed = true;
           }
-          if (activePart && activePart.film) this._indexMediaItem({ id: owner, progress: progress }, read);
+          if (host && host.film) this._indexMediaItem({ id: owner, progress: progress }, read);
           else this.indexEpisode(owner, season, episode, progress);
         }
       }
@@ -1739,6 +1775,13 @@
     return this.postJson("/api/v1/wrestling/settings", { enabled: !!enabled });
   };
 
+  var SPECIALS_QUERY = "?scope=specials";
+
+  // Specials an `.nfo` places stay between the episodes of a work. All of them are in the Specials list.
+  BrainClient.prototype.workQuery = function () {
+    return "?inline_specials=1&split_specials=1" + (this.ownedOnly ? "&owned_only=1" : "");
+  };
+
   // `showId` is a TMDb id, or the `tt…` of a show no TMDb id is known for.
   BrainClient.prototype.episodeQuery = function () {
     return "?inline_specials=1" + (this.ownedOnly ? "&owned_only=1" : "");
@@ -1803,7 +1846,7 @@
     } else {
       return Promise.reject(new Error("Missing work_id and media_id"));
     }
-    var query = this.episodeQuery();
+    var query = this.workQuery();
     return this.requestRaw(path + query).then(this.forViewer(function (workTxt) {
       var revision = self.savedRevision;
       workTxt = index(workTxt);
@@ -1812,7 +1855,11 @@
       var activeWorkId = parsed && (parsed.active_work_id || parsed.work_id || 0);
       var totalUnits = parsed && typeof parsed.total_units === "number" ? parsed.total_units : 0;
       var inlineCount = parsed && Array.isArray(parsed.units) ? parsed.units.length : 0;
-      var unitsPromise = (activeWorkId > 0 && totalUnits > inlineCount)
+      var specials = parsed && parsed.total_units === 0 ? parsed.specials_count : 0;
+      // With nothing else to list, a failure to read the specials is the page's.
+      var unitsPromise = activeWorkId > 0 && specials > 0
+        ? self._fetchAllWorkUnits(activeWorkId, specials, SPECIALS_QUERY)
+        : (activeWorkId > 0 && totalUnits > inlineCount)
         ? self._fetchAllWorkUnits(activeWorkId, totalUnits, query).catch(function () { return null; })
         : Promise.resolve(null);
       return unitsPromise.then(self.forViewer(function (fullUnits) {
@@ -1828,12 +1875,12 @@
     var index = this._progressRead("detail", workId);
     var wid = Number(workId || 0);
     if (wid <= 0) return Promise.reject(new Error("Invalid work_id"));
-    var sn = Number(seasonNumber) > 0 ? Number(seasonNumber) : 1;
+    var sn = workSeasonNumber(seasonNumber);
     var revision = this.savedRevision;
-    return this._fetchAllWorkUnits(wid, 0, this.episodeQuery()).then(this.forViewer(function (allUnits) {
+    return this._fetchAllWorkUnits(wid, 0, sn === 0 ? SPECIALS_QUERY : this.workQuery()).then(this.forViewer(function (allUnits) {
       if (revision !== self.savedRevision) return self.getWorkSeasonRaw(workId, seasonNumber, rootMediaId, partName);
       var part = self._nativeParts["work:" + wid];
-      var adapted = adaptWorkUnitsToSeason(allUnits, sn, rootMediaId || ("work:" + wid), partName, part && part.entity_kind);
+      var adapted = adaptWorkUnitsToSeason(allUnits, sn, rootMediaId || ("work:" + wid), partName, part && part.entity_kind, wid);
       return index(adapted);
     }));
   };
@@ -2367,6 +2414,7 @@
     composeSearchHomeSnapshot: composeSearchHomeSnapshot,
     adaptWorkDetailToSeries: adaptWorkDetailToSeries,
     adaptWorkUnitsToSeason: adaptWorkUnitsToSeason,
+    unitName: unitName,
     normalizeBaseUrl: normalizeBaseUrl,
     isSafeHttpUrl: isSafeHttpUrl,
     hexToBytes: hexToBytes,

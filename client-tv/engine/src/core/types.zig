@@ -104,14 +104,89 @@ fn cardRemainingMins(runtime_mins: ?u16, progress: ?WatchProgress) ?u16 {
     return @max(1, @as(u16, @intFromFloat(rem + 0.5)));
 }
 
-pub fn episodeTag(buf: []u8, season: u16, episode: u16) []const u8 {
-    return if (season == 0)
-        std.fmt.bufPrint(buf, "Special · E{d}", .{episode}) catch ""
-    else
-        std.fmt.bufPrint(buf, "S{d} · E{d}", .{ season, episode }) catch "";
+/// An anime work's second TMDb show numbers its specials from 10001, its third from 20001.
+pub fn specialNumber(episode: u16) u16 {
+    return episode % 10000;
 }
 
-pub const UpNextRef = struct { season: u16, episode: u16, display_season: ?u16 = null };
+/// Anime files the Brain could not match get unit numbers from here up, when `season * 1000 + episode`
+/// could be another episode's.
+const UNMATCHED_UNIT_BASE: u16 = 60000;
+
+/// `S02E05`, when a title starts with the number its own file has.
+pub fn titleNumber(title: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    for ("SE") |letter| {
+        if (i >= title.len or title[i] != letter) return null;
+        i += 1;
+        const digits = i;
+        while (i < title.len and std.ascii.isDigit(title[i])) i += 1;
+        if (i == digits) return null;
+    }
+    return if (i == title.len or title[i] == ' ') title[0..i] else null;
+}
+
+/// The title says which episode this is. Its unit number is only the Brain's handle on the file.
+pub fn titleHasNumber(season: u16, episode: u16, title: []const u8) bool {
+    return season != 0 and (episode >= UNMATCHED_UNIT_BASE or titleNumber(title) != null);
+}
+
+/// `S1 · E5` for a place that does not show the title next to it.
+pub fn unitTag(buf: []u8, season: u16, episode: u16, title: []const u8) []const u8 {
+    if (season == 0) return std.fmt.bufPrint(buf, "Special · E{d}", .{specialNumber(episode)}) catch "";
+    if (titleNumber(title)) |number| return number;
+    if (episode >= UNMATCHED_UNIT_BASE) return "Episode";
+    return std.fmt.bufPrint(buf, "S{d} · E{d}", .{ season, episode }) catch "";
+}
+
+/// `unitTag` where no title is known.
+pub fn episodeTag(buf: []u8, season: u16, episode: u16) []const u8 {
+    return unitTag(buf, season, episode, "");
+}
+
+/// The short badge of a row or card: `SP1`, or `prefix` and the number. Empty when the title has it.
+pub fn unitBadge(buf: []u8, comptime prefix: []const u8, season: u16, episode: u16, title: []const u8) []const u8 {
+    if (season == 0) return std.fmt.bufPrint(buf, "SP{d}", .{specialNumber(episode)}) catch "";
+    if (titleHasNumber(season, episode, title)) return "";
+    return std.fmt.bufPrint(buf, prefix ++ "{d}", .{episode}) catch "";
+}
+
+/// One unit of a list. S00E01 and S01E01 are two, and so are the S00E01 of two works.
+pub const UnitRef = struct {
+    season: u16,
+    episode: u16,
+    /// The work a Season 0 special belongs to, when known.
+    work_id: ?i64 = null,
+
+    pub fn eql(a: UnitRef, b: UnitRef) bool {
+        if (a.season != b.season or a.episode != b.episode) return false;
+        if (a.season != 0) return true;
+        return (a.work_id orelse return true) == (b.work_id orelse return true);
+    }
+};
+
+/// What the shell needs besides season and episode to tell which title an episode plays as.
+pub const EpisodeHost = struct {
+    /// The list a special was picked in: the season that shows it, or zero for Specials.
+    display_season: ?u16 = null,
+    /// The work an anime special belongs to. The Specials list holds those of several.
+    work_id: ?i64 = null,
+};
+
+pub const UpNextRef = struct {
+    season: u16,
+    episode: u16,
+    display_season: ?u16 = null,
+    work_id: ?i64 = null,
+
+    pub fn unit(self: UpNextRef) UnitRef {
+        return .{ .season = self.season, .episode = self.episode, .work_id = self.work_id };
+    }
+
+    pub fn host(self: UpNextRef) EpisodeHost {
+        return .{ .display_season = self.display_season, .work_id = self.work_id };
+    }
+};
 
 pub const AnimeAiringInfo = struct {
     ended: bool = false,
@@ -594,7 +669,7 @@ pub const StreamResolveResponse = struct {
 };
 
 pub const ResumePromptPayload = struct {
-    display_season: ?u16 = null,
+    host: EpisodeHost = .{},
     close: bool = false,
     media_id: ?[]u8 = null,
     title: ?[]u8 = null,
@@ -1299,6 +1374,8 @@ pub const HistoryActionPayload = struct {
     scope: MarkWatchedScope = .title,
     season: ?u16 = null,
     episode: ?u16 = null,
+    /// `mark_watched` verdicts: the work the command named, which tells equal specials apart.
+    work_id: ?i64 = null,
     household: @import("household.zig").Payload = .{},
 
     pub fn deinit(self: *HistoryActionPayload, allocator: std.mem.Allocator) void {
@@ -1368,7 +1445,8 @@ pub const SeasonSummary = struct {
     overview: []u8,
     episode_count: u16 = 0,
     poster_path: ?[]u8 = null,
-    watched_count: u16 = 0,
+    /// Null when the Brain only says how many episodes there are, as for anime specials.
+    watched_count: ?u16 = 0,
     in_progress_episode: ?u16 = null,
 
     rating: ?f32 = null,
@@ -1394,6 +1472,8 @@ pub fn showSpineRatings(seasons: []const SeasonSummary, work_native: bool) bool 
 
 pub const EpisodeItem = struct {
     display_season: ?u16 = null,
+    /// The work an anime special belongs to.
+    work_id: ?i64 = null,
     season: u16 = 1,
     episode: u16 = 1,
     title: []u8,
@@ -1412,8 +1492,13 @@ pub const EpisodeItem = struct {
     }
 
     /// An explicit pick in Specials carries zero. Home resumes without a list omit the hint.
-    pub fn displaySeason(self: *const EpisodeItem, loaded: u16) ?u16 {
-        return self.display_season orelse if (self.season == 0) loaded else null;
+    pub fn host(self: *const EpisodeItem, loaded: u16) EpisodeHost {
+        if (self.season != 0) return .{ .display_season = self.display_season };
+        return .{ .display_season = self.display_season orelse loaded, .work_id = self.work_id };
+    }
+
+    pub fn unit(self: *const EpisodeItem) UnitRef {
+        return .{ .season = self.season, .episode = self.episode, .work_id = self.work_id };
     }
 
     /// Score worth showing on an episode card (`★ 8.6`): 0.05 < r <= 10, else null.
@@ -1445,11 +1530,16 @@ pub fn freeEpisodes(allocator: std.mem.Allocator, eps: []EpisodeItem) void {
 
 pub const NextUpEpisode = struct {
     display_season: ?u16 = null,
+    work_id: ?i64 = null,
     season: u16 = 1,
     episode: u16 = 1,
     title: []u8,
     resume_secs: f64 = 0.0,
     is_resume: bool = false,
+
+    pub fn unit(self: *const NextUpEpisode) UnitRef {
+        return .{ .season = self.season, .episode = self.episode, .work_id = self.work_id };
+    }
 
     pub fn deinit(self: *NextUpEpisode, allocator: std.mem.Allocator) void {
         allocator.free(self.title);
@@ -2672,6 +2762,7 @@ pub const BrainUpdate = struct {
 
 pub const NextEpisodeInfo = struct {
     display_season: ?u16 = null,
+    work_id: ?i64 = null,
     season: u16 = 1,
     episode: u16 = 1,
     title: []u8,
@@ -2682,6 +2773,14 @@ pub const NextEpisodeInfo = struct {
     /// Watched status carried directly from the shell's queue so switching
     /// Episode Tray seasons or crossing season boundaries never loses it.
     watched: ?bool = null,
+
+    pub fn unit(self: *const NextEpisodeInfo) UnitRef {
+        return .{ .season = self.season, .episode = self.episode, .work_id = self.work_id };
+    }
+
+    pub fn host(self: *const NextEpisodeInfo) EpisodeHost {
+        return .{ .display_season = self.display_season, .work_id = self.work_id };
+    }
 
     pub fn deinit(self: *NextEpisodeInfo, allocator: std.mem.Allocator) void {
         allocator.free(self.title);
@@ -2921,6 +3020,7 @@ pub const PlaybackQueuePayload = struct {
     current_season: u16 = 1,
     container_season: ?u16 = null,
     current_episode: u16 = 1,
+    current_work_id: ?i64 = null,
     episode_title: []u8,
     credits_window_secs: f32 = 0.0,
     credits_exact: bool = false,
@@ -2942,6 +3042,10 @@ pub const PlaybackQueuePayload = struct {
     loaded_season: u16 = 1,
     episodes: []EpisodeItem = &.{},
     next_episode: ?NextEpisodeInfo = null,
+
+    pub fn currentUnit(self: *const PlaybackQueuePayload) UnitRef {
+        return .{ .season = self.current_season, .episode = self.current_episode, .work_id = self.current_work_id };
+    }
 
     pub fn playbackId(self: *const PlaybackQueuePayload) []const u8 {
         return self.playback_id_buf[0..self.playback_id_len];

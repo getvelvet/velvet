@@ -50,6 +50,16 @@ class VelvetBrainClient(
         .apply { if (owned) addQueryParameter("owned_only", "1") }
         .build()
 
+    /** Specials an `.nfo` places stay between the episodes of a work. All of them are in [specials]. */
+    private fun HttpUrl.workUnits(owned: Boolean = ownedOnly): HttpUrl = newBuilder()
+        .addQueryParameter("inline_specials", "1")
+        .addQueryParameter("split_specials", "1")
+        .apply { if (owned) addQueryParameter("owned_only", "1") }
+        .build()
+
+    /** Every owned Season 0 episode of the franchise. */
+    private fun HttpUrl.specials(): HttpUrl = newBuilder().addQueryParameter("scope", "specials").build()
+
     /** Worker-thread-parsed catalog response along with its precomputed artwork plan. */
     data class ParsedPayload(
         val raw: String,
@@ -1332,6 +1342,7 @@ class VelvetBrainClient(
         expectedTotal: Int,
         scope: ViewerScope,
         owned: Boolean,
+        specials: Boolean = false,
     ): JSONArray {
         val all = JSONArray()
         var from = 1
@@ -1342,7 +1353,7 @@ class VelvetBrainClient(
             if (scope !== viewer) throw SupersededSession()
             val base = "${scope.baseUrl}/api/v1/works/$workId/units".toHttpUrlOrNull()
                 ?: throw IOException("Bad brain URL")
-            val url = base.episodes(owned).newBuilder()
+            val url = (if (specials) base.specials() else base.workUnits(owned)).newBuilder()
                 .addQueryParameter("from", from.toString())
                 .addQueryParameter("limit", pageLimit.toString())
                 .build()
@@ -1391,7 +1402,7 @@ class VelvetBrainClient(
             apiUrl("works", workId.toString())
         } else {
             apiUrl("works", "by-media", mediaId)
-        }?.episodes(owned)
+        }?.workUnits(owned)
         if (url == null) {
             onResult(Result.failure(IOException("Bad brain URL")))
             return null
@@ -1406,8 +1417,10 @@ class VelvetBrainClient(
                 val activeWorkId = workJson.longOrNull("active_work_id") ?: workJson.longOrNull("work_id") ?: 0L
                 val totalUnits = workJson.optInt("total_units", 0)
                 val inlineCount = workJson.optJSONArray("units")?.length() ?: 0
-                val fullUnits = if (activeWorkId > 0L && totalUnits > inlineCount) {
-                    fetchAllWorkUnitsSync(activeWorkId, token, totalUnits, scope ?: throw SupersededSession(), owned)
+                val onlySpecials = WorkDetailAdapter.onlySpecials(workJson)
+                val fullUnits = if (activeWorkId > 0L && (onlySpecials || totalUnits > inlineCount)) {
+                    val expected = if (onlySpecials) workJson.optInt("specials_count") else totalUnits
+                    fetchAllWorkUnitsSync(activeWorkId, token, expected, scope ?: throw SupersededSession(), owned, onlySpecials)
                 } else {
                     null
                 }
@@ -1427,7 +1440,10 @@ class VelvetBrainClient(
         )
     }
 
-    /** Work-native cour/part units adapted into `SeasonEpisodesResponse` (paging full cour units). */
+    /**
+     * Work-native cour/part units adapted into `SeasonEpisodesResponse` (paging full cour units).
+     * Season zero is the franchise's Specials list, which any of its works can be asked for.
+     */
     fun fetchWorkSeason(
         workId: Long,
         seasonNumber: Int,
@@ -1437,7 +1453,7 @@ class VelvetBrainClient(
         onResult: (Result<ParsedPayload>) -> Unit,
     ) {
         if (workId <= 0L) return onResult(Result.failure(IOException("Invalid work id")))
-        val base = apiUrl("works", workId.toString(), "units")?.episodes()
+        val base = apiUrl("works", workId.toString(), "units")?.let { if (seasonNumber == 0) it.specials() else it.workUnits() }
             ?: return onResult(Result.failure(IOException("Bad brain URL")))
         val url = base.newBuilder()
             .addQueryParameter("from", "1")
@@ -1494,6 +1510,7 @@ class VelvetBrainClient(
                     rootMediaId = rootMediaId,
                     name = partName,
                     entityKind = entityKind,
+                    workId = workId,
                 )
                 ParsedPayload(
                     raw = adapted.toString(),

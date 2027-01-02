@@ -145,6 +145,8 @@ sealed interface EngineCommand {
         val streamId: String? = null,
         val seasonIsSpine: Boolean = false,
         val displaySeason: Int? = null,
+        /** The work a Season 0 special of an anime franchise belongs to. */
+        val specialWorkId: Long? = null,
     ) : EngineCommand
 
     data class PreparePlay(
@@ -153,6 +155,7 @@ sealed interface EngineCommand {
         val episode: Int?,
         val seasonIsSpine: Boolean = false,
         val displaySeason: Int? = null,
+        val specialWorkId: Long? = null,
     ) : EngineCommand
 
     data object CancelPreparePlay : EngineCommand
@@ -172,6 +175,7 @@ sealed interface EngineCommand {
         val requestId: Int? = null,
         val seasonIsSpine: Boolean = false,
         val displaySeason: Int? = null,
+        val specialWorkId: Long? = null,
     ) : EngineCommand
 
     data class ForgetPrint(val resolveId: Long) : EngineCommand
@@ -320,6 +324,7 @@ sealed interface EngineCommand {
         /** The playback id the binge was pressed on; a stale one never adopts. */
         val playbackId: String? = null,
         val displaySeason: Int? = null,
+        val specialWorkId: Long? = null,
     ) : EngineCommand
     data class PlaybackOverlayState(
         val trayOpen: Boolean,
@@ -521,6 +526,9 @@ sealed interface EngineCommand {
             else -> null
         }
 
+        private fun specialWork(o: JSONObject): Long? =
+            o.longOrNull("work_id")?.takeIf { it > 0L && o.intOrNull("season") == 0 }
+
         fun parse(json: String): EngineCommand? {
             val o = parseObject(json) ?: return null
             val season = o.intOrNull("season")
@@ -536,10 +544,11 @@ sealed interface EngineCommand {
                         o.str("stream_id"),
                         o.optBoolean("season_is_spine", false),
                         o.intOrNull("display_season"),
+                        specialWork(o),
                     )
                 }
                 "prepare_play" -> o.str("media_id")?.let {
-                    PreparePlay(it, season, episode, o.optBoolean("season_is_spine", false), o.intOrNull("display_season"))
+                    PreparePlay(it, season, episode, o.optBoolean("season_is_spine", false), o.intOrNull("display_season"), specialWork(o))
                 }
                 "cancel_prepare_play" -> CancelPreparePlay
                 "prefetch_focus" -> o.str("media_id")?.let {
@@ -552,7 +561,10 @@ sealed interface EngineCommand {
                     )
                 }
                 "fetch_streams" -> o.str("media_id")?.let {
-                    FetchStreams(it, season, episode, o.intOrNull("request_id"), o.optBoolean("season_is_spine", false), o.intOrNull("display_season"))
+                    FetchStreams(
+                        it, season, episode, o.intOrNull("request_id"), o.optBoolean("season_is_spine", false),
+                        o.intOrNull("display_season"), specialWork(o),
+                    )
                 }
                 "forget_print" -> o.pinInteger("resolve_id")?.let { ForgetPrint(it) }
                 "play_stream" -> {
@@ -635,7 +647,7 @@ sealed interface EngineCommand {
                 }
                 "load_work_season" -> {
                     val id = o.str("media_id")
-                    if (id == null || season == null || season <= 0) null else LoadWorkSeason(id, season)
+                    if (id == null || season == null || season < 0) null else LoadWorkSeason(id, season)
                 }
                 "playback_toggle" -> PlaybackToggle
                 "playback_play" -> PlaybackPlay
@@ -711,6 +723,7 @@ sealed interface EngineCommand {
                             o.optBoolean("resume_confirmed", false),
                             binge = o.optBoolean("binge", false),
                             displaySeason = o.intOrNull("display_season"),
+                            specialWorkId = specialWork(o),
                             playbackId = o.str("playback_id")?.takeIf { it.isNotEmpty() },
                         )
                     }
@@ -1364,6 +1377,10 @@ object MediaIds {
         return raw.isNotEmpty() && raw.all { it in '0'..'9' }
     }
 
+    /** The work a `work:<id>` names. An `al:` id does not say. */
+    fun workIdOf(mediaId: String?): Long? =
+        mediaId?.takeIf { it.startsWith("work:") }?.substringAfter(':')?.toLongOrNull()
+
     /**
      * A remote `play_media` for a native work with a season past the first names a Franchise
      * Spine part (the plan's "season 2" of the work), so the season is a spine index. A part's
@@ -1491,6 +1508,7 @@ object EnginePayloads {
                 context.displaySeason?.let { put("display_season", it) }
                 if (context.season != null) put("season", context.season)
                 if (context.episode != null) put("episode", context.episode)
+                if (context.season == 0) context.effectiveWireWorkId?.let { put("work_id", it) }
                 if (streamId != null) put("stream_id", streamId)
                 put("position_secs", posSecs)
                 if (durSecs != null) put("duration_secs", durSecs)
@@ -1579,6 +1597,8 @@ object EnginePayloads {
         .apply {
             command.season?.let { put("season", it) }
             command.episode?.let { put("episode", it) }
+            // Two works of a franchise can each have an S00E01 in flight.
+            command.workId?.let { put("work_id", it) }
         }
         .toString()
 
@@ -2007,6 +2027,55 @@ object StreamPayloads {
     }
 }
 
+/** How an episode is named on screen. Its `episode` always goes to the Brain as it came. */
+object UnitLabels {
+    /** From here up are anime files the Brain could not match, under numbers of its own. */
+    private const val UNMATCHED_UNIT_BASE = 60_000
+    private val TITLE_NUMBER = Regex("""^S\d+E\d+(?= |$)""")
+
+    /** An anime work's second TMDb show numbers its specials from 10001, its third from 20001. */
+    fun specialNumber(episode: Int): Int = episode % 10_000
+
+    private fun titleNumber(title: String?): String? = title?.let(TITLE_NUMBER::find)?.value
+
+    /** The title says which episode this is. Its unit number is only the Brain's handle on the file. */
+    fun titleHasNumber(season: Int, episode: Int, title: String?): Boolean =
+        season != 0 && (episode >= UNMATCHED_UNIT_BASE || titleNumber(title) != null)
+
+    /** `S1 · E5`, for a place that does not show the title next to it. */
+    fun tag(season: Int, episode: Int, title: String? = null): String = when {
+        season == 0 -> "Special · E${specialNumber(episode)}"
+        else -> titleNumber(title) ?: if (episode >= UNMATCHED_UNIT_BASE) "Episode" else "S$season · E$episode"
+    }
+
+    /** What to call an episode the Brain sent no title for. */
+    fun fallbackTitle(season: Int, episode: Int): String = when {
+        season == 0 -> "Special ${specialNumber(episode)}"
+        episode >= UNMATCHED_UNIT_BASE -> "Episode"
+        else -> "Episode $episode"
+    }
+}
+
+/**
+ * Whether this episode row is that unit. S00E01 and S01E01 are two, and so are the S00E01 of two
+ * works of a franchise, where both rows name theirs.
+ */
+internal fun JSONObject.isUnit(season: Int, episode: Int, workId: Long?, listSeason: Int = -1): Boolean =
+    optInt("season", listSeason) == season && optInt("episode", -1) == episode &&
+        (season != 0 || workId == null || (longOrNull("work_id") ?: workId) == workId)
+
+/**
+ * Whether this saved position can be the one of [workId], which plays as [mediaId]. Only a special
+ * asks: the S00E01 of another work of the franchise has the same numbers. An `al:` id and a
+ * `work:` id can be of one work, so such a pair tells nothing.
+ */
+internal fun JSONObject.isProgressOf(workId: Long?, mediaId: String): Boolean {
+    val named = str("media_id")
+    val work = longOrNull("work_id") ?: MediaIds.workIdOf(named)
+    if (work != null && workId != null) return work == workId
+    return named == null || named == mediaId || !(named.startsWith("al:") && mediaId.startsWith("al:"))
+}
+
 /** What is being resolved or played: enough to resolve streams and report progress. */
 data class PlayContext(
     val mediaId: String,
@@ -2024,6 +2093,8 @@ data class PlayContext(
     /** Bound to this resolve, including manual sources and automatic retries. Never a hint for another resolve. */
     val resolvedLanguages: ResolvedLanguages? = null,
     val displaySeason: Int? = null,
+    /** The title its list gives this episode. A file the Brain could not match has its real number there. */
+    val unitTitle: String? = null,
 ) {
     val effectiveWireMediaId: String get() = wireMediaId ?: mediaId
     val effectiveWireKind: String get() = wireKind ?: kind
@@ -2037,6 +2108,23 @@ data class PlayContext(
         } else {
             null
         }
+
+    /** The same unit of the same title. Every work of a franchise can have its own S00E01. */
+    fun isSameUnit(other: PlayContext): Boolean {
+        if (MediaIds.normalize(mediaId) != MediaIds.normalize(other.mediaId)) return false
+        if (season != other.season || episode != other.episode) return false
+        if (season != 0) return true
+        val work = effectiveWireWorkId
+        val otherWork = other.effectiveWireWorkId
+        return if (work != null && otherWork != null) work == otherWork
+        else MediaIds.normalize(effectiveWireMediaId) == MediaIds.normalize(other.effectiveWireMediaId)
+    }
+
+    /** One name for this unit on this TV, with the work a special belongs to. */
+    val unitKey: String
+        get() = "${MediaIds.normalize(mediaId)}|$season|$episode" +
+            if (season == 0) "|${effectiveWireWorkId ?: MediaIds.normalize(effectiveWireMediaId)}" else ""
+
     /** Upgrades [originalLanguage] when Brain hydration supplies a valid language tag. */
     fun withOriginalLanguage(lang: String?): PlayContext {
         val normalized = TrackCatalog.normalizeLanguageTag(lang) ?: return this
@@ -2050,8 +2138,7 @@ data class PlayContext(
     val subtitle: String?
         get() = when {
             season == null || episode == null -> null
-            season == 0 -> "Special · E$episode"
-            else -> "S$season · E$episode"
+            else -> UnitLabels.tag(season, episode, unitTitle)
         }
 
     /** True when the shell resolved a real display title from metadata rather than falling back to [mediaId]. */
@@ -2062,7 +2149,8 @@ data class PlayContext(
     val pickerTitle: String
         get() = when {
             season == null || episode == null -> title
-            season == 0 -> "$title · SP$episode"
+            season == 0 -> "$title · SP${UnitLabels.specialNumber(episode)}"
+            UnitLabels.titleHasNumber(season, episode, unitTitle) -> "$title · ${UnitLabels.tag(season, episode, unitTitle)}"
             else -> "$title · S$season E$episode"
         }
 
@@ -2078,6 +2166,7 @@ data class PlayContext(
         ) {
             return 0.0
         }
+        if (season == 0 && !progress.isProgressOf(effectiveWireWorkId, effectiveWireMediaId)) return 0.0
         return progress.doubleOrNull("position_secs") ?: 0.0
     }
 
@@ -2298,7 +2387,8 @@ class EpisodeProgress {
                 val next = item.optJSONObject("up_next") ?: continue
                 val season = next.intOrNull("season")?.takeIf { it >= 0 } ?: continue
                 val episode = next.intOrNull("episode")?.takeIf { it > 0 } ?: continue
-                val keys = keys(PlayContext.of(id, item, season, episode), recordAlias = true)
+                val unit = arrivalUnit(PlayContext.of(id, item, season, episode), next.longOrNull("work_id"))
+                val keys = keys(unit, recordAlias = true)
                 if (keys.isEmpty() || keys.first().season != season || !item.has("progress")) continue
                 if (keys.any { byEpisode[it]?.progress?.let(writes::isPending) == true }) continue
                 val known = resolve(keys)
@@ -2306,6 +2396,8 @@ class EpisodeProgress {
                 val progress = item.optJSONObject("progress")
                 if (progress != null) {
                     if (progress.intOrNull("season") != season || progress.intOrNull("episode") != episode) continue
+                    // Binding took a place away that is another work's.
+                    if (unit.item?.optJSONObject("progress") == null || !fits(progress, unit)) continue
                     rememberArrivalBookmark(keys, progress, snapshot, known)
                 } else if (item.isNull("progress")) {
                     rememberArrivalClear(keys, snapshot, known)
@@ -2313,6 +2405,15 @@ class EpisodeProgress {
             }
         }
     }
+
+    /** A card can offer the special of another work of its franchise, which has its own S00E01. */
+    private fun arrivalUnit(card: PlayContext, workId: Long?): PlayContext =
+        if (card.season != 0 || workId == null || workId <= 0L || workId == card.effectiveWireWorkId) card
+        else WorkDetailAdapter.bindSpinePart(card, null, specialWorkId = workId)
+
+    /** Whether [progress] can be of the work [context] plays. Only specials share their numbers. */
+    private fun fits(progress: JSONObject, context: PlayContext): Boolean =
+        context.season != 0 || progress.isProgressOf(context.effectiveWireWorkId, context.effectiveWireMediaId)
 
     private fun rememberArrivalBookmark(
         keys: List<Key>,
@@ -2446,6 +2547,7 @@ class EpisodeProgress {
     fun apply(context: PlayContext): PlayContext {
         val known = resolve(keys(context)) ?: return context
         val season = context.season ?: return context
+        if (known.progress?.let { fits(it, context) } == false) return context
         val current = context.item?.optJSONObject("progress")?.takeIf {
             it.intOrNull("season") == season && it.intOrNull("episode") == context.episode
         }
@@ -2460,7 +2562,12 @@ class EpisodeProgress {
             }
         }
         val progress = known.progress?.let {
-            if (context.isNativeWork && season != 1) JSONObject(it.toString()).put("season", season) else it
+            if (context.isNativeWork && season != 1) {
+                JSONObject(it.toString()).put("season", season)
+                    .apply { if (season == 0) putOpt("work_id", context.effectiveWireWorkId) }
+            } else {
+                it
+            }
         }
         val item = context.item?.let { JSONObject(it.toString()) } ?: JSONObject()
         if (progress != null) item.put("progress", progress) else item.remove("progress")
@@ -2538,7 +2645,7 @@ object LocalHistoryCleaner {
     )
 
     private fun workIdOf(mediaId: String?, item: JSONObject?): Long? {
-        val id = if (mediaId?.startsWith("work:") == true) mediaId.substringAfter(':').toLongOrNull()
+        val id = if (mediaId?.startsWith("work:") == true) MediaIds.workIdOf(mediaId)
         else item?.longOrNull("work_id")
         return id?.takeIf { it > 0 }
     }
@@ -3401,7 +3508,7 @@ object WorkDetailAdapter {
                     .put("is_optional", entry.optBoolean("is_optional", false))
                 seasonsArr.put(seasonObj)
             }
-        } else {
+        } else if (!onlySpecials(workDetail)) {
             seasonIndexByWorkId[activeWorkId] = 1
             val epCount = workDetail.intOrNull("total_units")
                 ?: workDetail.optJSONArray("units")?.length()
@@ -3420,9 +3527,24 @@ object WorkDetailAdapter {
                     .put("in_progress_episode", JSONObject.NULL),
             )
         }
+        // Older Brains send no count, and keep every special between the episodes. The tab is no
+        // part of the franchise, so it has no work of its own, only the one to ask for the list.
+        val specials = workDetail.optInt("specials_count", 0)
+        if (specials > 0) {
+            seasonsArr.put(
+                JSONObject()
+                    .put("season_number", 0)
+                    .put("listed_by", activeWorkId)
+                    .put("name", "Specials")
+                    .put("overview", "")
+                    .put("episode_count", specials)
+                    .put("watched_count", JSONObject.NULL),
+            )
+            if (onlySpecials(workDetail)) activeSeason = 0
+        }
 
         fun partKind(number: Int) = seasonsArr.optJSONObject(number - 1)?.str("entity_kind")
-        val episodesArr = adaptUnits(allUnitsOverride ?: workDetail.optJSONArray("units"), activeSeason, partKind(activeSeason))
+        val episodesArr = adaptUnits(allUnitsOverride ?: workDetail.optJSONArray("units"), activeSeason, partKind(activeSeason), activeWorkId)
         val out = JSONObject()
             .put("item", item)
             .put("seasons", seasonsArr)
@@ -3438,14 +3560,15 @@ object WorkDetailAdapter {
             val nuWorkId = nu.longOrNull("work_id") ?: activeWorkId
             val nuSeason = seasonIndexByWorkId[nuWorkId] ?: activeSeason
             val nuUnit = nu.optInt("unit", 1).coerceAtLeast(1)
-            val special = nu.isAttachedSpecial(partKind(nuSeason))
+            val special = nuSeason == 0 || nu.isAttachedSpecial(partKind(nuSeason))
             out.put(
                 "next_up",
                 JSONObject()
                     .put("season", if (special) 0 else nuSeason)
                     .putOpt("display_season", nu.intOrNull("display_season") ?: nuSeason.takeIf { special })
+                    .putOpt("work_id", nuWorkId.takeIf { special && it > 0L })
                     .put("episode", nuUnit)
-                    .put("title", nu.str("title") ?: "Episode $nuUnit")
+                    .put("title", nu.str("title") ?: UnitLabels.fallbackTitle(if (special) 0 else nuSeason, nuUnit))
                     .put("resume_secs", nu.doubleOrNull("resume_secs") ?: 0.0)
                     .put("is_resume", nu.optBoolean("is_resume", false)),
             )
@@ -3453,6 +3576,11 @@ object WorkDetailAdapter {
         return out
     }
 
+    /** Nothing but specials to list: the page opens on them. */
+    fun onlySpecials(workDetail: JSONObject): Boolean =
+        workDetail.optInt("total_units", -1) == 0 && workDetail.optInt("specials_count", 0) > 0
+
+    /** Season zero is the Specials list, whichever works its [units] belong to. */
     fun toSeasonEpisodesJson(
         units: JSONArray?,
         seasonNumber: Int,
@@ -3460,14 +3588,15 @@ object WorkDetailAdapter {
         name: String? = null,
         overview: String = "",
         entityKind: String? = null,
+        workId: Long? = null,
     ): JSONObject {
-        val episodesArr = adaptUnits(units, seasonNumber, entityKind)
+        val episodesArr = adaptUnits(units, seasonNumber, entityKind, workId)
         return JSONObject()
             .put("media_id", rootMediaId)
             .put("tmdb_id", 0)
             .put("season", seasonNumber)
             .put("season_number", seasonNumber)
-            .put("name", name ?: "Part $seasonNumber")
+            .put("name", name ?: if (seasonNumber == 0) "Specials" else "Part $seasonNumber")
             .put("overview", overview)
             .put("episodes", episodesArr)
     }
@@ -3494,16 +3623,24 @@ object WorkDetailAdapter {
      * treated as a 1-based spine index. When false (Continue Watching / Browse / Home card plays,
      * where native cards carry wire `season = 1`), the spine entry is matched by identity
      * (`media_id` or `work_id`) so resuming a sequel cour never rebinds to cour 1.
+     *
+     * A special picked in the Specials list belongs to [specialWorkId], which need not even be a
+     * part this viewer sees.
      */
     fun bindSpinePart(
         base: PlayContext,
         adaptedDetail: JSONObject?,
         seasonObjOverride: JSONObject? = null,
         seasonIsSpineIndex: Boolean = false,
+        specialWorkId: Long? = null,
     ): PlayContext {
         if (!base.isNativeWork) return base
         val seasons = adaptedDetail?.optJSONArray("seasons")?.objects().orEmpty()
         val seasonObj = when {
+            base.season == 0 && specialWorkId != null && (base.displaySeason ?: 0) <= 0 ->
+                seasons.firstOrNull { it.longOrNull("work_id") == specialWorkId }
+                    ?: seasonObjOverride?.takeIf { it.longOrNull("work_id") == specialWorkId }
+                    ?: JSONObject().put("work_id", specialWorkId)
             seasonObjOverride != null -> seasonObjOverride
             seasonIsSpineIndex -> {
                 val targetSeason = (if (base.season == 0) base.displaySeason else base.season)
@@ -3533,26 +3670,41 @@ object WorkDetailAdapter {
             (partWorkId != null && partWorkId != base.item?.longOrNull("work_id"))
         val updatedItem = base.item?.let { JSONObject(it.toString()) } ?: JSONObject()
         if (partWorkId != null) updatedItem.put("work_id", partWorkId)
-        if (switchedEntry) {
-            // Never inherit the root card's TMDb/IMDb IDs when rebinding to a different spine entry.
-            updatedItem.put("ids", JSONObject())
+        // Never inherit the root card's TMDb/IMDb IDs when rebinding to a different spine entry.
+        if (switchedEntry) updatedItem.put("ids", JSONObject())
+        val otherWork = partMediaId != base.mediaId && (partWorkId == null || partWorkId != base.effectiveWireWorkId)
+        if (base.season == 0) {
+            // The card's progress can be of another work's special with the same number.
+            updatedItem.optJSONObject("progress")?.let { saved ->
+                val named = saved.str("media_id")
+                val owner = saved.longOrNull("work_id") ?: MediaIds.workIdOf(named)
+                    ?: seasons.firstOrNull { named != null && it.str("media_id") == named }?.longOrNull("work_id")
+                val ours = when {
+                    owner != null && partWorkId != null -> owner == partWorkId
+                    // A card can resume another work of its franchise, and names it in `up_next`.
+                    otherWork -> named == partMediaId || (named != base.mediaId &&
+                        base.item?.optJSONObject("up_next")?.let { it.longOrNull("work_id") == partWorkId && it.isUnit(0, base.episode ?: -1, partWorkId) } == true)
+                    else -> saved.isProgressOf(partWorkId, base.mediaId)
+                }
+                if (!ours) updatedItem.remove("progress")
+            }
+        } else if (switchedEntry && seasonIsSpineIndex && otherWork) {
             // A sequel card's wire S1E2 is not Part 1's S1E2 on the detail screen.
-            if (seasonIsSpineIndex && partMediaId != base.mediaId &&
-                (partWorkId == null || partWorkId != base.effectiveWireWorkId)
-            ) updatedItem.remove("progress")
+            updatedItem.remove("progress")
         }
         if (base.episode != null) {
             val epProgress = adaptedDetail?.optJSONArray("episodes")
                 ?.objects()
                 ?.firstOrNull {
-                    it.optInt("season", -1) == episodeSeason && it.optInt("episode", -1) == base.episode &&
-                        (episodeSeason != 0 || adaptedDetail.optInt("active_season") == spineSeasonNum)
+                    it.isUnit(episodeSeason, base.episode, partWorkId) &&
+                        (episodeSeason != 0 || it.has("work_id") || adaptedDetail.optInt("active_season") == spineSeasonNum)
                 }
                 ?.optJSONObject("progress")
             if (epProgress != null) {
                 val pCopy = JSONObject(epProgress.toString())
                     .put("season", episodeSeason)
                     .put("episode", base.episode)
+                if (episodeSeason == 0) pCopy.putOpt("work_id", partWorkId)
                 updatedItem.put("progress", pCopy)
             } else if (episodeSeason != 0 && !seasonIsSpineIndex && partKind != "movie") {
                 val existingProgress = updatedItem.optJSONObject("progress")
@@ -3585,11 +3737,11 @@ object WorkDetailAdapter {
         intOrNull("season") == 0 || (str("unit_kind") == "special" &&
             (entityKind != "special" || intOrNull("display_season") != null))
 
-    private fun adaptUnits(units: JSONArray?, seasonNumber: Int, entityKind: String?): JSONArray {
+    private fun adaptUnits(units: JSONArray?, seasonNumber: Int, entityKind: String?, workId: Long?): JSONArray {
         val out = JSONArray()
         for (u in units?.objects().orEmpty()) {
             val epNum = u.optInt("unit", 1).coerceAtLeast(1)
-            val special = u.isAttachedSpecial(entityKind)
+            val special = seasonNumber == 0 || u.isAttachedSpecial(entityKind)
             val season = if (special) 0 else seasonNumber
             val aired = u.optBoolean("is_aired", true)
             val airDate: Any = if (!aired) {
@@ -3606,8 +3758,9 @@ object WorkDetailAdapter {
                 .put("season", season)
                 .putOpt("unit_kind", u.str("unit_kind"))
                 .putOpt("display_season", u.intOrNull("display_season") ?: seasonNumber.takeIf { special })
+                .putOpt("work_id", (u.longOrNull("work_id") ?: workId)?.takeIf { special && it > 0L })
                 .put("episode", epNum)
-                .put("title", u.str("title") ?: "Episode $epNum")
+                .put("title", u.str("title") ?: UnitLabels.fallbackTitle(season, epNum))
                 .put("overview", u.str("overview").orEmpty())
                 .put("air_date", airDate)
                 .put("runtime_mins", u.intOrNull("runtime_mins") ?: JSONObject.NULL)

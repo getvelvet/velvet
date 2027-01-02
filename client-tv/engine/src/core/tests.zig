@@ -8187,7 +8187,7 @@ test "Home resumes an unhinted special while the Specials list explicitly select
     drainCmds(&app);
     app.onDpad(.select);
     try std.testing.expect(app.resume_prompt.open);
-    try std.testing.expect(app.resume_prompt.display_season == null);
+    try std.testing.expect(app.resume_prompt.host.display_season == null);
     drainCmds(&app);
     app.onDpad(.select);
     try expectCmd(&app, "\"season\":0,\"episode\":1,\"resume_confirmed\":true}");
@@ -8233,7 +8233,7 @@ test "tray distinguishes an inline special from the playing regular episode with
     drainCmds(&app);
     app.onDpad(.select);
     try std.testing.expectEqual(@as(?u16, 0), app.resume_prompt.season);
-    try std.testing.expectEqual(@as(?u16, 2), app.resume_prompt.display_season);
+    try std.testing.expectEqual(@as(?u16, 2), app.resume_prompt.host.display_season);
     try std.testing.expect(std.mem.startsWith(u8, app.resume_prompt.subtitle(), "Special · E1"));
     var prepared = false;
     while (app.popCommand()) |cmd| {

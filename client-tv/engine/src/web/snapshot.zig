@@ -684,6 +684,10 @@ fn writeSeries(s: *const AppState, w: anytype) !void {
     try jstr(w, @tagName(s.series_ep_focus));
     try w.writeAll(",\"guest\":");
     try jbool(w, s.household.guest());
+    try w.writeAll(",\"can_mark_season\":");
+    try jbool(w, s.canMarkSeason());
+    try w.writeAll(",\"season_all_watched\":");
+    try jbool(w, s.seasonAllAiredWatched());
     try w.writeAll(",\"blur_unwatched\":");
     try jbool(w, s.blur_unwatched_episodes);
     try w.writeAll(",\"item\":");
@@ -703,7 +707,7 @@ fn writeSeries(s: *const AppState, w: anytype) !void {
         if (i > 0) try w.writeByte(',');
         try w.print("{{\"number\":{d},\"name\":", .{sn.season_number});
         try jstr(w, sn.name);
-        try w.print(",\"episode_count\":{d},\"watched_count\":{d},\"rating\":", .{ sn.episode_count, sn.watched_count });
+        try w.print(",\"episode_count\":{d},\"watched_count\":{d},\"rating\":", .{ sn.episode_count, sn.watched_count orelse 0 });
         if (sn.rating) |r| try w.print("{d:.1}", .{r}) else try w.writeAll("null");
         try w.writeByte('}');
     }
@@ -1246,7 +1250,7 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
                 try w.writeAll(",\"still\":");
                 try jopt(w, ne.still_path);
                 try w.writeAll(",\"watched\":");
-                try jbool(w, ne.watched orelse s.isQueueEpisodeWatched(ne.season, ne.episode));
+                try jbool(w, ne.watched orelse s.isQueueEpisodeWatched(ne.unit()));
                 try w.writeAll(",\"runtime_mins\":");
                 if (ne.runtime_mins) |m| try w.print("{d}", .{m}) else try w.writeAll("null");
                 try w.writeAll(",\"countdown_active\":");
@@ -1287,7 +1291,7 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
                 try w.writeAll(",\"watched\":");
                 try jbool(w, ep.isWatched());
                 try w.writeAll(",\"current\":");
-                try jbool(w, ep.season == q.current_season and ep.episode == q.current_episode);
+                try jbool(w, ep.unit().eql(q.currentUnit()));
                 try w.writeByte('}');
             }
             try w.writeAll("]}");

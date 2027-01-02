@@ -221,7 +221,7 @@ pub fn parseHistoryAction(a: Allocator, bytes: []const u8) !types.HistoryActionP
     var action: ?types.HistoryActionKind = null;
     var obj = Object{};
     defer obj.deinit(a);
-    const Key = enum { action, ok, media_id, removal_id, removed_rows, restored_rows, latest_progress, watched, saved, scope, season, episode, profiles, items, coverage, outcome, active_id, mode, reset, confirm_stop, parental_pin_configured, parental_pin_length, active_restricted, pin_error, retry_after, attempts_left, pin_length };
+    const Key = enum { action, ok, media_id, removal_id, removed_rows, restored_rows, latest_progress, watched, saved, scope, season, episode, work_id, profiles, items, coverage, outcome, active_id, mode, reset, confirm_stop, parental_pin_configured, parental_pin_length, active_restricted, pin_error, retry_after, attempts_left, pin_length };
     while (try r.field(Key, &obj)) |key| switch (key) {
         .action => action = try optTag(&r, types.HistoryActionKind, types.HistoryActionKind.fromStr),
         .profiles => try out.household.readProfiles(&r),
@@ -252,6 +252,7 @@ pub fn parseHistoryAction(a: Allocator, bytes: []const u8) !types.HistoryActionP
         },
         .season => out.season = try castU16(&r),
         .episode => out.episode = try castU16(&r),
+        .work_id => out.work_id = try r.signed(i64),
     };
     try r.finish();
     out.action = action orelse return error.InvalidHistoryAction;
@@ -375,7 +376,7 @@ pub fn parseResumePrompt(a: Allocator, bytes: []const u8) !types.ResumePromptPay
     errdefer out.deinit(a);
     var obj = Object{};
     defer obj.deinit(a);
-    const Key = enum { close, media_id, title, subtitle, season, display_season, episode, stream_id, position_secs, duration_secs, percent };
+    const Key = enum { close, media_id, title, subtitle, season, display_season, work_id, episode, stream_id, position_secs, duration_secs, percent };
     while (try r.field(Key, &obj)) |key| {
         if (out.close) {
             try r.skip();
@@ -386,7 +387,8 @@ pub fn parseResumePrompt(a: Allocator, bytes: []const u8) !types.ResumePromptPay
             .media_id => out.media_id = try r.optString(),
             .title => out.title = try r.optString(),
             .subtitle => out.subtitle = try r.optString(),
-            .display_season => out.display_season = try r.strictU16(),
+            .display_season => out.host.display_season = try r.strictU16(),
+            .work_id => out.host.work_id = try r.signed(i64),
             .season => out.season = try r.uint(u16, 65535),
             .episode => out.episode = try r.uint(u16, 65535),
             .stream_id => out.stream_id = try r.optString(),
@@ -602,6 +604,7 @@ pub fn parsePlaybackQueuePayload(a: Allocator, bytes: []const u8) !types.Playbac
         current_season,
         container_season,
         current_episode,
+        current_work_id,
         episode_title,
         credits_window_secs,
         credits_exact,
@@ -630,6 +633,7 @@ pub fn parsePlaybackQueuePayload(a: Allocator, bytes: []const u8) !types.Playbac
         .container_season => payload.container_season = try r.strictU16(),
         .current_season => current_season = try r.uint(u16, 65535),
         .current_episode => payload.current_episode = (try r.uint(u16, 65535)) orelse 1,
+        .current_work_id => payload.current_work_id = try r.signed(i64),
         .episode_title => payload.episode_title = try r.string(),
         .credits_window_secs => if (try r.real()) |f| {
             const v: f32 = @floatCast(f);
@@ -671,9 +675,10 @@ pub fn parsePlaybackQueuePayload(a: Allocator, bytes: []const u8) !types.Playbac
             const next = &payload.next_episode.?;
             var row = Object{};
             defer row.deinit(a);
-            const Next = enum { season, display_season, episode, title, overview, runtime_mins, pre_resolved, still_path, watched };
+            const Next = enum { season, display_season, work_id, episode, title, overview, runtime_mins, pre_resolved, still_path, watched };
             while (try r.field(Next, &row)) |nk| switch (nk) {
                 .display_season => next.display_season = try r.strictU16(),
+                .work_id => next.work_id = try r.signed(i64),
                 .season => next.season = (try r.uint(u16, 65535)) orelse 1,
                 .episode => next.episode = (try r.uint(u16, 65535)) orelse 1,
                 .title => next.title = try r.string(),

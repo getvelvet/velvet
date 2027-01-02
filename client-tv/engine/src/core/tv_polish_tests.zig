@@ -664,7 +664,7 @@ test "Mark watched: Up from the first episode reaches Mark season watched; it co
     var app = state.AppState.init(t.allocator);
     defer app.deinit();
     try openSeverance(&app);
-    try t.expect(app.seasonHasAired());
+    try t.expect(app.canMarkSeason());
     try t.expect(!app.seasonAllAiredWatched());
 
     app.onDpad(.up); // E2 → E1

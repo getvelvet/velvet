@@ -410,6 +410,33 @@ test "Specials between regular episodes are numbered SP in both row sizes, with 
     }
 }
 
+test "a row shows the number its viewer knows, not the one the Brain made up" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "2005,\"title\":\"S02E05 · Lost\"", "60015,\"title\":\"Episode 15 · Lost\"" }) |unmatched| {
+        var app = core.AppState.init(alloc);
+        defer app.deinit();
+        const cpu = try CpuHarness.init(alloc, &app);
+        defer cpu.deinit();
+        app.openSeries(&.{ .id = @constCast("al:1"), .kind = .anime, .title = @constCast("Fixture"), .overview = @constCast("") }, .browse);
+        while (app.popCommand()) |cmd| alloc.free(cmd);
+        var detail: std.Io.Writer.Allocating = .init(alloc);
+        defer detail.deinit();
+        try detail.writer.print(
+            \\{{"item":{{"id":"al:1","kind":"anime","title":"Fixture"}},"work_native":true,"seasons":[{{"season_number":1,"episode_count":3}}],"active_season":1,"episodes":[
+            \\{{"season":1,"episode":1100,"title":"Powers on a Different Level!","still_path":"/still.jpg"}},
+            \\{{"season":0,"episode":10001,"work_id":7,"display_season":1,"title":"Other show","still_path":"/still.jpg"}},
+            \\{{"season":1,"episode":{s},"still_path":"/still.jpg"}}]}}
+        , .{unmatched});
+        try app.setSeriesJson(detail.written());
+        // Each row is once the expanded one.
+        for (0..3) |_| {
+            try settle(cpu);
+            try expectRowNumbers(cpu, &.{ "1100", "SP1" });
+            app.onDpad(.down);
+        }
+    }
+}
+
 test "a long title makes room for a Specials number in the collapsed row" {
     const alloc = std.testing.allocator;
     var app = core.AppState.init(alloc);
@@ -467,7 +494,7 @@ fn expectRowNumbers(cpu: *CpuHarness, expected: []const []const u8) !void {
             else => continue,
         };
         const digits = if (std.mem.startsWith(u8, label, "SP")) label[2..] else label;
-        if (digits.len != 1 or !std.ascii.isDigit(digits[0])) continue;
+        if (digits.len == 0 or std.mem.findNone(u8, digits, "0123456789") != null) continue;
         try expect(found < expected.len);
         try expectEqualStrings(expected[found], label);
         found += 1;
