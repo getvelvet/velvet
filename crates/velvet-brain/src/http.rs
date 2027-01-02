@@ -269,6 +269,10 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             get(subtitle_sync_status).layer(axum::middleware::map_response(no_store_async)),
         )
         .route("/api/v1/trailer/{kind}/{tmdb_id}", get(trailer))
+        .route(
+            "/api/v1/trailer/{kind}/{tmdb_id}/stream",
+            get(trailer_stream),
+        )
         .route("/api/v1/progress", post(crate::playhead::progress))
         .route("/api/v1/progress/batch", post(progress_batch))
         .route("/api/v1/history/remove", post(history_remove))
@@ -605,6 +609,10 @@ fn auth_exempt(path: &str) -> bool {
         || path.starts_with("/remote/")
         || path.starts_with("/api/v1/artwork/")
         || path.starts_with("/api/v1/subtitles/file/")
+        // Trailer proxy: the stream URL carries its own signed `?t=` capability
+        // (minted only alongside a normal trailer lookup) because players
+        // cannot attach a bearer header to a media URL.
+        || (path.starts_with("/api/v1/trailer/") && path.ends_with("/stream"))
 }
 
 fn bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
@@ -5642,9 +5650,19 @@ pub(crate) async fn test_playback_outcome(
     .0
 }
 
+#[derive(Debug, Deserialize)]
+struct TrailerStreamQuery {
+    #[serde(default)]
+    t: Option<String>,
+}
+
+/// Trailer JSON. With `[trailer] proxy = true`, the returned `stream_url` is a
+/// Brain-local URL (capability-signed) that pipes the video through
+/// [`crate::trailer_proxy::stream`]; otherwise it is YouTube's direct URL.
 async fn trailer(
     State(state): State<Arc<BrainState>>,
     AxumPath((kind, tmdb_id)): AxumPath<(String, u64)>,
+    headers: HeaderMap,
 ) -> Result<Json<TrailerResponse>, ApiError> {
     let media_kind = MediaKind::parse(&kind).ok_or_else(|| {
         api_error(
@@ -5655,10 +5673,72 @@ async fn trailer(
     state
         .check_media(&format!("{}:{tmdb_id}", media_kind.as_str()))
         .await?;
-    crate::trailer::resolve_trailer(&state, media_kind, tmdb_id)
+    let mut response = crate::trailer::resolve_trailer(&state, media_kind, tmdb_id)
         .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+    if state.config.trailer_proxy
+        && response.stream_url.is_some()
+        && let Some(host) = proxy_host(&state, &headers)
+    {
+        let token = crate::trailer::mint_proxy_token(&state, media_kind, tmdb_id);
+        response.stream_url = Some(format!(
+            "http://{host}/api/v1/trailer/{}/{tmdb_id}/stream?t={token}",
+            media_kind.as_str()
+        ));
+    }
+    Ok(Json(response))
+}
+
+/// Host the player reached this Brain at (its `Host` header), so the proxy URL
+/// is reachable from that player; falls back to a configured LAN URL.
+fn proxy_host(state: &BrainState, headers: &HeaderMap) -> Option<String> {
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| !h.trim().is_empty())
+    {
+        return Some(host.trim().to_string());
+    }
+    state
+        .config
+        .lan_url
+        .as_deref()
+        .and_then(|u| u.split_once("://").map(|(_, rest)| rest.to_string()))
+        .filter(|h| !h.is_empty())
+}
+
+async fn trailer_stream(
+    State(state): State<Arc<BrainState>>,
+    AxumPath((kind, tmdb_id)): AxumPath<(String, u64)>,
+    Query(query): Query<TrailerStreamQuery>,
+    headers: HeaderMap,
+    method: Method,
+) -> Response {
+    let Some(media_kind) = MediaKind::parse(&kind) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown media kind {kind}"),
+        )
+        .into_response();
+    };
+    if let Err(err) = state
+        .check_media(&format!("{}:{tmdb_id}", media_kind.as_str()))
+        .await
+    {
+        return err.into_response();
+    }
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+    crate::trailer_proxy::stream(
+        &state,
+        media_kind,
+        tmdb_id,
+        query.t.as_deref(),
+        range,
+        method == Method::HEAD,
+    )
+    .await
 }
 
 /// Largest progress batch accepted in a single HTTP request.
@@ -14078,6 +14158,122 @@ mod tests {
                 )
                 .is_none()
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn trailer_proxy_streams_upstream_ranges() {
+        // Mock googlevideo: honours Range over 2000 deterministic bytes.
+        let payload: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        let upstream_payload = payload.clone();
+        let upstream = Router::new().route(
+            "/v.mp4",
+            get(move |headers: HeaderMap| {
+                let payload = upstream_payload.clone();
+                async move {
+                    let range = headers
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("bytes="))
+                        .and_then(|v| v.split_once('-'))
+                        .and_then(|(a, b)| {
+                            let start: usize = a.parse().ok()?;
+                            let end: usize = b.parse().ok()?;
+                            Some((start, end.min(payload.len().saturating_sub(1))))
+                        });
+                    let (status, body, content_range) = match range {
+                        Some((start, end)) if start < payload.len() && end >= start => {
+                            (
+                                StatusCode::PARTIAL_CONTENT,
+                                payload[start..=end].to_vec(),
+                                Some(format!("bytes {start}-{end}/{}", payload.len())),
+                            )
+                        }
+                        _ => (StatusCode::OK, payload, None),
+                    };
+                    let mut response = Response::new(Body::from(body));
+                    *response.status_mut() = status;
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("video/mp4"),
+                    );
+                    response
+                        .headers_mut()
+                        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                    if let Some(content_range) = content_range {
+                        response.headers_mut().insert(
+                            header::CONTENT_RANGE,
+                            HeaderValue::from_str(&content_range).unwrap(),
+                        );
+                    }
+                    response
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+        let upstream_url = format!("http://{upstream_addr}/v.mp4");
+
+        let (base, state, dir) = test_server_with(|c| c.trailer_proxy = true).await;
+        state
+            .db
+            .cache_trailer(
+                &format!("{}:movie:693134", crate::trailer::TRAILER_CACHE_VERSION),
+                &TrailerResponse {
+                    youtube_key: "dQw4w9WgXcQ".into(),
+                    stream_url: Some(upstream_url),
+                    mime_type: Some("video/mp4".into()),
+                    width: Some(1280),
+                    height: Some(720),
+                    title: Some("Proxy".into()),
+                },
+            )
+            .await
+            .unwrap();
+        let client = reqwest::Client::new();
+        let response: serde_json::Value = client
+            .get(format!("{base}/api/v1/trailer/movie/693134"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let proxy_url = response["stream_url"].as_str().unwrap();
+        assert!(
+            proxy_url.starts_with(&format!("{base}/api/v1/trailer/movie/693134/stream?t=")),
+            "stream_url should point back at the Brain: {proxy_url}"
+        );
+
+        // A closed range is served as 206 with the exact bytes and headers.
+        let ranged = client
+            .get(proxy_url)
+            .header(header::RANGE, "bytes=100-109")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(ranged.headers()[header::CONTENT_RANGE], "bytes 100-109/2000");
+        assert_eq!(ranged.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(ranged.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(ranged.bytes().await.unwrap().as_ref(), &payload[100..=109]);
+
+        // Full fetch relays the whole stream; a bad capability is refused.
+        let full = client.get(proxy_url).send().await.unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.bytes().await.unwrap().as_ref(), payload.as_slice());
+        let denied = client
+            .get(format!(
+                "{base}/api/v1/trailer/movie/693134/stream?t=1.bad"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
 
         let _ = std::fs::remove_dir_all(dir);
     }

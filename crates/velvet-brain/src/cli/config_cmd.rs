@@ -41,6 +41,7 @@ const KEYS: &[Key] = &[
     Key::new("catalog", "adapter_sync_interval_mins", Kind::Minutes),
     Key::new("catalog", "prewarm_artwork", Kind::Boolean),
     Key::new("scrapers", "builtin", Kind::Boolean),
+    Key::new("trailer", "proxy", Kind::Boolean),
     Key::new("secrets", "path", Kind::Path),
 ];
 
@@ -127,6 +128,7 @@ pub(super) fn get(cli: &CliOptions, key: Option<Key>) -> Result<Output> {
             "prewarm_artwork": c.prewarm_artwork,
         },
         "scrapers": { "builtin": c.builtin_scrapers },
+        "trailer": { "proxy": c.trailer_proxy },
         "secrets": { "path": c.secrets_path },
     });
     match key {

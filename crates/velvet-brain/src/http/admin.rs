@@ -174,6 +174,7 @@ async fn index() -> Json<serde_json::Value> {
             "List unmatched playable local files",
         ),
         ("GET", "/api/v1/trailer/{kind}/{tmdb_id}", "Trailer"),
+        ("GET", "/api/v1/trailer/{kind}/{tmdb_id}/stream", "Trailer stream"),
         ("POST", "/api/v1/progress", "Update watch progress"),
         (
             "POST",

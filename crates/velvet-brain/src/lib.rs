@@ -58,6 +58,7 @@ mod tickets;
 pub mod tonight;
 pub mod tools;
 pub mod trailer;
+mod trailer_proxy;
 mod trakt_ratings;
 pub mod update_check;
 pub mod wan;
@@ -1554,6 +1555,12 @@ impl BrainState {
 
     pub(crate) fn admin_token_authorized(&self, token: &[u8]) -> bool {
         bool::from(self.admin_token.as_bytes().ct_eq(token))
+    }
+
+    /// Secret bytes for stateless capabilities the Brain signs for itself
+    /// (e.g. trailer-proxy stream URLs). Never leaves the crate.
+    pub(crate) fn capability_signing_key(&self) -> &[u8] {
+        self.admin_token.as_bytes()
     }
 
     pub async fn persist_setup_completed_if_ready(&self) {

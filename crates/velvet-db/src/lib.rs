@@ -2408,6 +2408,19 @@ impl VelvetDb {
         Ok(())
     }
 
+    /// Drop a cached trailer entry so the next resolve fetches a fresh URL
+    /// (used when a stream URL has expired mid-playback).
+    pub async fn delete_cached_trailer(&self, cache_key: &str) -> Result<()> {
+        let conn = self.lock_write_conn().await?;
+        conn.execute(
+            "DELETE FROM trailer_cache WHERE cache_key = ?1",
+            (cache_key.to_string(),),
+        )
+        .await
+        .context("failed to remove cached trailer")?;
+        Ok(())
+    }
+
     /// Cached trailer plus the time it was fetched, so callers can apply TTLs
     /// (YouTube `expire=` stream URLs, short-lived failure entries).
     pub async fn cached_trailer_entry(
