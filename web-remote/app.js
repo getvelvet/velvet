@@ -22866,10 +22866,21 @@
       expected_profile_id: profiles.id,
       ...(pin ? { pin } : {}),
     };
+    const startRev = device?.roomRev || 0;
+    // A TV that slept and woke again meanwhile is back on its default, though it is the same
+    // TV. A newer room alone doesn't say so: stopping playback and the switch itself also move
+    // the revision. It has to show somebody else, too.
+    const reset = (data) => {
+      const now = device && onlineTv();
+      if (!now) return null;
+      const woke = (now.roomRev || 0) > (data?.room_rev ?? startRev) && viewerIdFor(now.audience) !== id;
+      return woke || (data?.active_id && data.active_id !== id)
+        ? `${now.name} went back to another viewer. Choose again.` : null;
+    };
     return profileWrite("/select", payload, async (data) => {
       // A TV can wake or sleep meanwhile without the viewer changing. This answer is then
       // about another screen than the one in front of us.
-      const stale = moved();
+      const stale = moved() || reset(data);
       if (stale) {
         onDone?.();
         toast(stale);

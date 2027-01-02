@@ -949,6 +949,12 @@ async fn set_pin(
             .await
             .map_err(|_| bad("PIN update unavailable"))?
             .map_err(unavailable)?;
+        drop_restores(&state, |profiles| {
+            if let Some(profile) = profiles.get_mut(&id) {
+                hydrate_pin(profile, &[(id.clone(), stored.pin_len)]);
+            }
+        })
+        .await?;
         state
             .db
             .set_profile_pin(&stored)
@@ -1142,12 +1148,35 @@ fn no_looser(a: &Profile, b: &Profile) -> bool {
         )
 }
 
+/// Give up on restoring whoever may no longer come back once `change` is made to the profiles.
+/// Runs before the change is saved. A TV that reconnects later is on its default, and one that
+/// reconnected earlier was on before the change, like any TV that was on all along. So there is
+/// no moment when a TV can bring back a viewer that the saved profiles refuse.
+async fn drop_restores(
+    state: &BrainState,
+    change: impl FnOnce(&mut HashMap<String, Profile>),
+) -> Result<(), ApiError> {
+    let mut profiles = restorable(state).await.map_err(unavailable)?;
+    change(&mut profiles);
+    let mut dropped = false;
+    for room in state.hub.active_choices() {
+        if !survives_restart(&profiles, &room.default, &room.viewer) {
+            dropped |= state.hub.forget_restore(&room);
+        }
+    }
+    if dropped {
+        state.hub.audience_touched();
+    }
+    Ok(())
+}
+
 /// Make the stored choices match the rooms, and give up on restoring any that no longer may
 /// be. This compares everything instead of following each event, so no path that ends a
 /// choice (sleep, 4 AM, a new default, a deleted profile, a new PIN, a removed TV) has to
 /// work out which to clear.
 async fn sync_active(state: &BrainState) -> anyhow::Result<()> {
     let _store = state.hub.audience_store.lock().await;
+    let rev = state.hub.audience_rev();
     let profiles = restorable(state).await?;
     let mut wanted = HashMap::new();
     for room in state.hub.active_choices() {
@@ -1175,6 +1204,7 @@ async fn sync_active(state: &BrainState) -> anyhow::Result<()> {
     for (key, value) in wanted {
         state.db.kv_set(&key, &value).await?;
     }
+    state.hub.audience_stored(rev);
     Ok(())
 }
 
@@ -1190,11 +1220,30 @@ pub(crate) async fn store_active(state: &BrainState) -> bool {
     }
 }
 
-/// End every viewer's turn that 4 AM ended, and store that.
-async fn expire_active(state: &BrainState) {
-    if state.hub.expire_audiences() > 0 {
+/// Store the rooms if they changed since they last were. Merely reading a room can end a turn
+/// at 4 AM, and sending to a slow TV disconnects it, both in code that can't wait for storage.
+/// So everything that can do either runs this before it answers.
+pub(crate) async fn settle_active(state: &BrainState) {
+    if state.hub.audience_unstored() {
         store_active(state).await;
     }
+}
+
+/// [`settle_active`] for every HTTP request.
+pub(crate) async fn settled(
+    State(state): State<Arc<BrainState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let response = next.run(req).await;
+    settle_active(&state).await;
+    response
+}
+
+/// End every viewer's turn that 4 AM ended, and store that.
+async fn expire_active(state: &BrainState) {
+    state.hub.expire_audiences();
+    settle_active(state).await;
 }
 
 /// Check for a lapsed audience every minute while the Brain runs.
@@ -1437,6 +1486,12 @@ async fn save(
         profile: p.clone(),
         playback: stored.playback,
     };
+    if policy_changed && !creating {
+        drop_restores(&state, |profiles| {
+            profiles.insert(p.id.clone(), p.clone());
+        })
+        .await?;
+    }
     if edit.import_legacy {
         let legacy = Audience::legacy_viewer_id(edit.legacy_name.as_deref().unwrap_or(name))
             .ok_or_else(|| bad("invalid temporary viewer"))?;
@@ -1649,7 +1704,8 @@ async fn set_default(
 ) -> Result<Json<Profiles>, ApiError> {
     let device = req.device_id.unwrap_or_default();
     validate_room(access.as_ref().map(|e| &e.0), Some(&device))?;
-    // Do not race removal or re-registration between the DB write and the hub update.
+    // Do not race removal or re-registration between the DB write and the hub update. A TV
+    // registers under this lock too, so it can't bring back a viewer the new default drops.
     let _update = state.device_updates.lock().await;
     let _guard = state.household_write.lock().await;
     guardian(&state, &headers, req.pin).await?;
@@ -1695,6 +1751,10 @@ async fn delete(
     if viewer_active(&state, &req.profile_id) {
         return Err(api_error(StatusCode::CONFLICT, "playback_active"));
     }
+    drop_restores(&state, |profiles| {
+        profiles.remove(&req.profile_id);
+    })
+    .await?;
     state
         .db
         .delete_viewer_data(&req.profile_id, &state.identity_fingerprint())
@@ -4178,6 +4238,42 @@ mod tests {
                 served,
             }
         }
+        /// A Brain with neither the background writer nor the sweeper, so only what ends a
+        /// viewer's turn can have stored that.
+        async fn bare() -> (tempfile::TempDir, Self) {
+            let (dir, state) = crate::season::radar::tests::brain().await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = crate::http::create_router(state.clone());
+            let served = tokio::spawn(async move {
+                let app = router.into_make_service_with_connect_info::<SocketAddr>();
+                axum::serve(listener, app).await.map_err(Into::into)
+            });
+            let stop = tokio::sync::oneshot::channel().0;
+            (
+                dir,
+                Self {
+                    state,
+                    addr,
+                    stop,
+                    served,
+                },
+            )
+        }
+        /// An offline TV with a default, waiting to get `viewer` back as after a restart.
+        async fn waiting(&self, tv: &str, default: &str, viewer: &str) {
+            let profile = velvet_proto::DeviceProfile::fire_tv_aftdct31(tv);
+            self.state.db.register_device(&profile).await.unwrap();
+            assert!(self.state.hub.register_disconnected_device(profile));
+            self.default(tv, default).await;
+            let Ok(audience) = lookup(&self.state, viewer).await else {
+                panic!("no profile {viewer}");
+            };
+            let now = chrono::Local::now();
+            self.state.hub.restore_audience(tv, audience, now);
+            assert!(store_active(&self.state).await);
+            assert_eq!(self.stored(tv).await.as_deref(), Some(viewer), "{tv}");
+        }
         async fn stop(self) {
             self.stop.send(()).unwrap();
             self.served.await.unwrap().unwrap();
@@ -4494,24 +4590,176 @@ mod tests {
         brain.stop().await;
     }
 
-    /// Neither the background writer nor the sweeper runs here, so only what ends a viewer's
-    /// turn can have stored that.
+    /// A TV that reconnects after a change is saved, but before the stored choices catch up
+    /// with it, must not bring back a viewer the change refuses.
+    #[tokio::test]
+    async fn a_tv_that_reconnects_during_a_change_cannot_bring_back_a_refused_viewer() {
+        for change in ["pin", "guardian", "policy", "viewer", "default"] {
+            let (_dir, brain) = Running::bare().await;
+            let sam = brain.profile(json!({"name":"Sam"})).await;
+            let kids = brain
+                .profile(json!({"name":"Junior","is_kids":true,"max_maturity":"pg"}))
+                .await;
+            let tot = brain
+                .profile(json!({"name":"Tot","is_kids":true,"max_maturity":"g"}))
+                .await;
+            let guardian = json!({"profile_id":EVERYONE,"new_pin":"8472"});
+            let remove = |id: &str| json!({"profile_id":id,"confirm":true});
+            let (default, viewer, path, body) = match change {
+                "pin" => (
+                    EVERYONE,
+                    &sam,
+                    "profiles/pin",
+                    json!({"profile_id":sam,"new_pin":"4829"}),
+                ),
+                "guardian" => (kids.as_str(), &sam, "profiles/pin", guardian),
+                "policy" => {
+                    brain.post("profiles/pin", guardian).await;
+                    let body = json!({"id":tot,"name":"Tot","max_maturity":"r","pin":"8472"});
+                    (kids.as_str(), &tot, "profiles", body)
+                }
+                "viewer" => (kids.as_str(), &sam, "profiles/delete", remove(&sam)),
+                _ => (kids.as_str(), &sam, "profiles/delete", remove(&kids)),
+            };
+            brain.waiting("den", default, viewer).await;
+            let was = restorable(&brain.state).await.unwrap();
+
+            // Nothing can be stored from here on, so the request stops right after its change.
+            let store = brain.state.hub.audience_store.clone().lock_owned().await;
+            let request = brain.post(path, body);
+            let reconnect = async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while restorable(&brain.state).await.unwrap() == was {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .expect("the change was saved");
+                let (conn, rx) = brain.state.hub.connect().unwrap();
+                let tv = velvet_proto::DeviceProfile::fire_tv_aftdct31("den");
+                brain
+                    .state
+                    .register_device(tv, Some(conn), &ClientAccess::OpenLan)
+                    .await
+                    .unwrap();
+                assert!(brain.state.hub.device_is_online("den"));
+                let watching = brain.watching("den");
+                drop(store);
+                (rx, watching)
+            };
+            let (_, (_rx, watching)) = tokio::join!(request, reconnect);
+            assert_ne!(&watching, viewer, "{change}");
+            let want = if change == "default" {
+                EVERYONE
+            } else {
+                default
+            };
+            assert_eq!(brain.watching("den"), want, "{change}");
+            assert_eq!(brain.stored("den").await, None, "{change}");
+            brain.served.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_an_offline_tv_forgets_its_viewer_without_the_background_writer() {
+        let (_dir, brain) = Running::bare().await;
+        let sam = brain.profile(json!({"name":"Sam"})).await;
+        brain.waiting("den", EVERYONE, &sam).await;
+        assert_eq!(
+            brain.state.remove_offline_device("den").await.unwrap(),
+            crate::RemoveDeviceOutcome::Removed
+        );
+        assert_eq!(brain.stored("den").await, None);
+
+        // A reinstalled app's new registration removes the old one.
+        brain.waiting("duckie-11111111", EVERYONE, &sam).await;
+        let (_tv, _) = brain.tv("duckie-22222222").await;
+        assert!(brain.state.hub.device("duckie-11111111").is_none());
+        brain.wait_stored("duckie-11111111", None).await;
+        brain.served.abort();
+    }
+
+    #[tokio::test]
+    async fn reading_a_room_past_four_am_stores_that_without_the_background_writer() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let (_dir, brain) = Running::bare().await;
+        let sam = brain.profile(json!({"name":"Sam"})).await;
+        let (_den, _) = brain.tv("den").await;
+        for path in ["profiles?device_id=den", "devices", "system/status"] {
+            brain.select("den", &sam, None).await;
+            brain.state.hub.backdate_audience_for_tests("den", 30);
+            assert_eq!(brain.stored("den").await.as_ref(), Some(&sam));
+            let setup = brain.state.mint_setup_token().unwrap().token;
+            let (status, body) = reply(
+                reqwest::Client::new()
+                    .get(format!("http://{}/api/v1/{path}", brain.addr))
+                    .header(DEVICE, "den")
+                    .header(SETUP, setup),
+            )
+            .await;
+            assert_eq!(status, 200, "{path}: {body}");
+            assert_eq!(brain.stored("den").await, None, "{path}");
+            assert_eq!(brain.watching("den"), EVERYONE, "{path}");
+        }
+
+        // A phone's socket: the list it gets on connecting, and one it asks for.
+        let connect = || async {
+            tokio_tungstenite::connect_async(format!("ws://{}/ws/remote", brain.addr))
+                .await
+                .unwrap()
+                .0
+        };
+        let mut phone = connect().await;
+        for ask in [true, false] {
+            brain.select("den", &sam, None).await;
+            while let Ok(Some(_)) =
+                tokio::time::timeout(Duration::from_millis(50), phone.next()).await
+            {}
+            brain.state.hub.backdate_audience_for_tests("den", 30);
+            if ask {
+                let list = json!({"type":"device_list","devices":[]}).to_string();
+                phone.send(Message::Text(list.into())).await.unwrap();
+                brain.wait_stored("den", None).await;
+            } else {
+                let mut other = connect().await;
+                other.next().await.unwrap().unwrap();
+                assert_eq!(brain.stored("den").await, None);
+            }
+        }
+        brain.served.abort();
+    }
+
+    /// Any message to a TV that stopped reading can be the one that disconnects it.
+    #[tokio::test]
+    async fn evicting_a_slow_tv_is_stored_without_the_background_writer() {
+        let (_dir, brain) = Running::bare().await;
+        let sam = brain.profile(json!({"name":"Sam"})).await;
+        // No socket task stands behind this TV, so only the request can store its eviction.
+        let (conn, slow) = brain.state.hub.connect().unwrap();
+        let tv = velvet_proto::DeviceProfile::fire_tv_aftdct31("den");
+        brain
+            .state
+            .register_device(tv, Some(conn), &ClientAccess::OpenLan)
+            .await
+            .unwrap();
+        brain.select("den", &sam, None).await;
+        while slow.len() < crate::remote::CONNECTION_QUEUE {
+            brain.state.hub.broadcast_raw("{}".into());
+        }
+        assert!(brain.state.hub.device_is_online("den"));
+        assert_eq!(brain.stored("den").await.as_ref(), Some(&sam));
+        brain
+            .post("household/prefs", json!({"lights_out_mins":30}))
+            .await;
+        assert!(!brain.state.hub.device_is_online("den"));
+        assert_eq!(brain.stored("den").await, None);
+        brain.served.abort();
+    }
+
     #[tokio::test]
     async fn sleep_and_four_am_are_stored_without_the_background_writer() {
-        let (_dir, state) = crate::season::radar::tests::brain().await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let router = crate::http::create_router(state.clone());
-        let served = tokio::spawn(async move {
-            let app = router.into_make_service_with_connect_info::<SocketAddr>();
-            axum::serve(listener, app).await.map_err(Into::into)
-        });
-        let brain = Running {
-            state,
-            addr,
-            stop: tokio::sync::oneshot::channel().0,
-            served,
-        };
+        let (_dir, brain) = Running::bare().await;
         let sam = brain.profile(json!({"name":"Sam"})).await;
 
         let (tv, _) = brain.tv("den").await;

@@ -3599,6 +3599,51 @@ test("A TV that wakes while the browser is switching keeps its own viewer and th
   assert.equal(page.node("audience-list").children[2].children[0].getAttribute("aria-checked"), "true");
 });
 
+test("A TV that sleeps and wakes on the same viewer during a switch keeps the phone playing", async () => {
+  // `seen` is the TV's rows before the answer, as [room_rev, online, audience].
+  const slept = [[6, false, null], [8, true, null]];
+  for (const [name, seen, answer, switched] of [
+    ["an answer from before it slept", slept, { active_id: ALEX.id, room_rev: 5 }, false],
+    ["an answer without a revision", slept, { active_id: ALEX.id }, false],
+    ["an answer from after it woke", slept, { active_id: "household", room_rev: 8 }, false],
+    ["a switch made after it woke", slept, { active_id: ALEX.id, room_rev: 9 }, true],
+    ["no sleep, the TV just moved on as Alex", [[6, true, ALEX_AUDIENCE]], { active_id: ALEX.id, room_rev: 5 }, true],
+  ]) {
+    let select;
+    const { remote, node, sent, roster } = profileFixture(catchRoutes({
+      "POST /api/v1/watch": () => [200, SESSION],
+      "POST /api/v1/profiles/select": () => new Promise((resolve) => { select = resolve; }),
+    }));
+    const row = (room_rev, online, audience) => remote.socket.receive({
+      type: "device_list", devices: [{ ...TV, room_rev, online, audience, now_playing: null }],
+    });
+    await remote.api.connect();
+    row(4, true, null);
+    await settle();
+    await remote.api.watchHereTitle({ mediaId: MATRIX.id, kind: "movie" });
+    assert.ok(remote.api.watchState.session, name);
+    node("room-bar").dispatch("click");
+    await settle();
+    node("audience-list").children[1].children[0].dispatch("click");
+    node("profile-proceed").dispatch("click");
+    await settle();
+    const reads = sent("/profiles").length;
+
+    roster.active_id = remote.api.viewerIdFor(seen.at(-1)[2]);
+    for (const state of seen) row(...state);
+    await settle();
+    select([200, { ...structuredClone(roster), ...answer }]);
+    await settle(32);
+    assert.equal(sent("/release").length, switched ? 1 : 0, name);
+    assert.equal(Boolean(remote.api.watchState.session), !switched, name);
+    assert.equal(node("room-bar-audience").textContent, switched ? "Alex" : "Everyone", name);
+    if (!switched) {
+      assert.equal(sent("/profiles").length, reads + 1, `${name}: the roster is read again`);
+      assert.equal(node("toast-text").textContent, `${TV.name} went back to another viewer. Choose again.`, name);
+    }
+  }
+});
+
 test("With no TV, profiles that failed to load can still be opened and tried again", async () => {
   let down = true;
   const good = { profiles: [EVERYONE, ALEX, GUEST], active_id: "household", default_id: "household" };

@@ -2394,6 +2394,8 @@ impl BrainState {
                 Ok(existed_in_db || existed_in_hub)
             })
             .await?;
+        // Also after a failed earlier try, or a removal that only found a stored row.
+        profiles::store_active(self).await;
         if removed {
             Ok(RemoveDeviceOutcome::Removed)
         } else {

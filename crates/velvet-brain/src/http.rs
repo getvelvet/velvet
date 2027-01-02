@@ -338,6 +338,11 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             state.clone(),
             require_trusted_host,
         ))
+        // Outside every route: any of them can read a room or send to a slow TV.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::profiles::settled,
+        ))
         // Outside every check: a 401, 403 or 404 on a plan or Watch Here path is private too.
         .layer(middleware::from_fn(private_route_headers))
         // Spans record the path only (never query strings or capability tokens).
@@ -6200,6 +6205,8 @@ async fn remote_socket(
         return;
     };
     let mut ws_sever = state.hub.sever_rx();
+    // Building the first device list can find that 4 AM passed.
+    crate::profiles::settle_active(&state).await;
     let run = async {
         // A (re)connecting Phone Remote syncs household Lights out right away;
         // device-bound TVs receive it when they register their device.
@@ -6402,6 +6409,8 @@ async fn remote_socket(
                     }
                     _ => {}
                 }
+                // An event can find that 4 AM passed, or evict a slow TV.
+                crate::profiles::settle_active(&reader_state).await;
             }
         };
 
@@ -6412,12 +6421,10 @@ async fn remote_socket(
         _ = ws_sever.wait_for(|&cut| cut) => {}
         _ = run => {}
     }
-    // A slow TV was already disconnected when it was evicted, by code that can't wait for storage.
-    let slept =
-        state.hub.disconnect(connection_id) || ctl.end_reason() == Some(crate::remote::WsEnd::Slow);
-    if slept {
-        crate::profiles::store_active(&state).await;
-    }
+    // A slow TV was already disconnected when it was evicted, by code that can't wait for
+    // storage. This covers that too, whatever reason its socket ended for.
+    state.hub.disconnect(connection_id);
+    crate::profiles::settle_active(&state).await;
 }
 
 async fn remote_index(State(state): State<Arc<BrainState>>, headers: HeaderMap) -> Response {
