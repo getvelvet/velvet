@@ -3199,6 +3199,516 @@ function profileFixture(extra = {}, options = {}) {
   return { ...harness, roster: list, setRoom, connect, node: remote.elementById };
 }
 
+/** A Brain and one browser for viewers chosen with no TV online. `reload` keeps its storage. */
+function soloFixture({ kept = null, tab = null, extra = {} } = {}) {
+  const KIDS = { ...EVERYONE, id: "profile:kids", name: "Kids", is_kids: true, max_maturity: "pg" };
+  const DAD = { ...EVERYONE, id: "profile:dad", name: "Dad", pin_required: true, pin_length: 4 };
+  const brain = { profiles: [EVERYONE, ALEX, KIDS, DAD, GUEST], guardian: false, token: "t".repeat(64) };
+  const local = new Map(kept ? [["velvet.solo_viewer", JSON.stringify(kept)]] : []);
+  const session = new Map(tab ? [["velvet.solo_viewer", JSON.stringify(tab)]] : []);
+  const store = (map) => ({
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  });
+  const tv = { ...TV, online: false, audience: null };
+  const admitted = (id, headers) => brain.profiles.some((p) => p.id === id)
+    && (id !== DAD.id || headers["X-Velvet-Viewer-Token"] === brain.token);
+  const roster = (active, token) => ({
+    profiles: brain.profiles, active_id: active, default_id: "household",
+    active_restricted: active === KIDS.id,
+    parental_pin_configured: brain.guardian, ...(brain.guardian ? { parental_pin_length: 4 } : {}),
+    ...(token ? { viewer_token: token } : {}),
+  });
+  const routes = {
+    "GET /api/v1/profiles": (_body, calls, init) => {
+      const query = new URLSearchParams(calls.at(-1).path.split("?")[1]);
+      if (query.get("device_id")) return [200, { ...roster(tv.audience?.profile_id || "household"), room_rev: 1 }];
+      const id = query.get("viewer_id") || "household";
+      return [200, roster(admitted(id, init.headers) ? id : "household")];
+    },
+    "POST /api/v1/profiles/select": (body) => {
+      const needs = body.profile_id === DAD.id ? [DAD.id, "4829"]
+        : brain.guardian && body.expected_profile_id === KIDS.id ? ["household", "8472"] : null;
+      if (needs && body.pin !== needs[1]) {
+        return [403, { code: body.pin ? "PIN_INVALID" : "PIN_REQUIRED", error: "PIN", pin_target: needs[0], pin_length: 4, attempts_left: 4 }];
+      }
+      if (body.device_id) tv.audience = { kind: "viewer", name: "Alex", profile_id: body.profile_id };
+      return [200, roster(body.profile_id, body.profile_id === DAD.id ? brain.token : null)];
+    },
+    "GET /api/v1/home": (_body, _calls, init) => {
+      const id = init.headers["X-Velvet-Profile"];
+      if (init.headers["X-Velvet-Device"] || admitted(id, init.headers)) return [200, { rails: [] }];
+      return id === DAD.id ? [403, { code: "VIEWER_TOKEN_REQUIRED", error: "PIN", pin_target: id, pin_length: 4 }]
+        : [409, { error: "profile_changed" }];
+    },
+    "GET /api/v1/radar": () => [200, { items: [] }],
+    ...extra,
+  };
+  const open = () => {
+    const harness = watchRemote(routes, {
+      dom: true, globals: { localStorage: store(local), sessionStorage: store(session) },
+    });
+    const { remote } = harness;
+    const node = remote.elementById;
+    return {
+      ...harness,
+      node,
+      connect: async (devices = []) => {
+        await remote.api.connect();
+        remote.socket.receive({ type: "device_list", devices });
+        await settle();
+      },
+      devices: (devices) => remote.socket.receive({ type: "device_list", devices }),
+      reconnect: async (devices = []) => {
+        remote.socket.listeners.get("close")();
+        await remote.api.connect();
+        remote.socket.listeners.get("open")();
+        remote.socket.receive({ type: "device_list", devices });
+        await settle();
+      },
+      choose: async (name) => {
+        if (!node("audience-sheet").open) node("room-bar").dispatch("click");
+        await settle();
+        const at = brain.profiles.findIndex((p) => p.name === name);
+        const button = node("audience-list").children[at].children[0];
+        assert.equal(button.disabled, false);
+        button.dispatch("click");
+        await settle();
+      },
+      enterPin: async (pin) => {
+        assert.equal(node("pin-sheet").open, true);
+        node("pin-input").value = pin;
+        node("pin-form").dispatch("submit", { preventDefault() {} });
+        await settle();
+      },
+      viewers: (suffix) => harness.sent(suffix).map((c) => [c.headers["X-Velvet-Device"], c.headers["X-Velvet-Profile"]]),
+    };
+  };
+  return { KIDS, DAD, brain, tv, local, session, open };
+}
+
+test("With no TV online a browser switches its own viewer, and a reload starts as that viewer", async () => {
+  for (const tvs of ["none", "asleep"]) {
+    const { KIDS, tv, local, session, open } = soloFixture();
+    const devices = tvs === "none" ? [] : [tv];
+    const page = open();
+    await page.connect(devices);
+    page.remote.api.setMode("browse");
+    await settle();
+    page.node("room-bar").dispatch("click");
+    await settle();
+    assert.match(page.node("audience-note").textContent, tvs === "none"
+      ? /^No TV is connected\. Switching changes Browse, Search and Watch Here on this phone only\.$/
+      : new RegExp(`^${TV.name} is offline\\. Switching changes`));
+    await page.choose("Kids");
+    const [select] = page.sent("/profiles/select");
+    assert.deepEqual(select.body, { profile_id: KIDS.id, expected_profile_id: "household" }, "no TV is named");
+    assert.equal(page.node("audience-sheet").open, false);
+    assert.equal(page.node("room-bar-audience").textContent, "Kids");
+    assert.equal(page.node("room-bar-room").textContent, "This phone");
+    assert.deepEqual(page.viewers("/home").at(-1), [undefined, KIDS.id]);
+    assert.equal(JSON.parse(local.get("velvet.solo_viewer")).id, KIDS.id);
+    assert.equal(session.size, 0);
+
+    // No TV default to set, and no TV default to point at.
+    page.node("room-bar").dispatch("click");
+    await settle();
+    page.node("audience-list").children[1].children[1].dispatch("click");
+    assert.equal(page.node("profile-default").hidden, true);
+
+    // Nothing is ever asked for as Everyone, not even before the TV list arrives.
+    const again = open();
+    again.remote.api.setMode("browse");
+    await settle();
+    await again.connect(devices);
+    const asked = again.calls.filter((c) => c.headers["X-Velvet-Profile"]);
+    assert.ok(again.sent("/home").length > 0);
+    assert.deepEqual([...new Set(asked.map((c) => c.headers["X-Velvet-Profile"]))], [KIDS.id]);
+    assert.ok(asked.every((c) => !c.headers["X-Velvet-Device"]));
+    assert.equal(again.sent("/profiles").at(-1).path, "/api/v1/profiles?viewer_id=profile%3Akids");
+    assert.equal(again.node("room-bar-audience").textContent, "Kids");
+  }
+});
+
+test("A browser's own viewer yields to an online TV and returns untouched when the TV sleeps", async () => {
+  const { KIDS, tv, local, open } = soloFixture();
+  const page = open();
+  await page.connect([tv]);
+  page.remote.api.setMode("browse");
+  await page.choose("Kids");
+
+  page.devices([{ ...tv, online: true, room_rev: 2, audience: null }]);
+  await settle();
+  assert.deepEqual(page.viewers("/home").at(-1), [TV.device_id, "household"]);
+  assert.equal(page.node("room-bar-room").textContent, TV.name);
+  await page.choose("Alex");
+  assert.equal(page.sent("/profiles/select").at(-1).body.device_id, TV.device_id);
+  assert.equal(JSON.parse(local.get("velvet.solo_viewer")).id, KIDS.id, "a TV switch is not this browser's");
+
+  page.devices([{ ...tv, online: false, room_rev: 5, audience: null }]);
+  await settle();
+  assert.deepEqual(page.viewers("/home").at(-1), [undefined, KIDS.id]);
+  // Choosing here must not rewrite what the sleeping TV is known to be on.
+  await page.choose("Everyone");
+  page.devices([{ ...tv, online: true, room_rev: 6, audience: ALEX_AUDIENCE }]);
+  await settle();
+  assert.equal(page.node("room-bar-audience").textContent, "Alex");
+  assert.deepEqual(page.viewers("/home").at(-1), [TV.device_id, ALEX.id]);
+});
+
+test("An offline TV's default viewer still applies until the browser chooses its own", async () => {
+  const { KIDS, brain, tv, open } = soloFixture();
+  brain.guardian = true;
+  const page = open();
+  page.remote.api.setMode("browse");
+  tv.audience = { kind: "viewer", name: "Kids", profile_id: KIDS.id };
+  await page.connect([{ ...tv, room_rev: 1 }]);
+  assert.deepEqual(page.viewers("/home").at(-1), [TV.device_id, KIDS.id]);
+  await page.choose("Alex");
+  assert.equal(page.sent("/profiles/select").length, 0, "leaving Kids asks for the Guardian PIN first");
+  await page.enterPin("8472");
+  assert.deepEqual(page.sent("/profiles/select")[0].body, {
+    profile_id: ALEX.id, expected_profile_id: KIDS.id, pin: "8472",
+  });
+  assert.deepEqual(page.viewers("/home").at(-1), [undefined, ALEX.id]);
+  assert.equal(page.node("room-bar-audience").textContent, "Alex");
+  assert.equal(page.node("pref-profiles-row").hidden, false, "the roster that confirmed the switch is kept");
+});
+
+test("Losing a PIN profile beside a sleeping TV returns to that TV's default, not to the lost profile", async () => {
+  const { brain, tv, open } = soloFixture();
+  const page = open();
+  await page.connect([tv]);
+  page.remote.api.setMode("browse");
+  await page.choose("Dad");
+  await page.enterPin("4829");
+  assert.equal(page.node("room-bar-audience").textContent, "Dad");
+  brain.token = "u".repeat(64);
+  page.remote.socket.receive({ type: "profiles_changed" });
+  await settle();
+  assert.equal(page.node("room-bar-audience").textContent, "Everyone");
+  assert.deepEqual(page.viewers("/home").at(-1), [TV.device_id, "household"]);
+  assert.ok(page.viewers("/home").every(([device, viewer]) => !device || viewer === "household"),
+    "the sleeping TV was never taken to be on Dad");
+});
+
+test("Guest night and a PIN profile last as long as the tab, with the PIN's proof on every request", async () => {
+  const { KIDS, DAD, brain, local, session, open } = soloFixture({ kept: { id: "profile:kids", name: "Kids" } });
+  const page = open();
+  await page.connect();
+  page.remote.api.setMode("browse");
+  await page.choose("Dad");
+  await page.enterPin("0000");
+  assert.equal(page.node("pin-error").textContent, "That PIN didn’t match. 4 tries left.");
+  await page.enterPin("4829");
+  assert.equal(page.node("pin-sheet").open, false);
+  assert.equal(page.node("room-bar-audience").textContent, "Dad");
+  assert.equal(page.sent("/home").at(-1).headers["X-Velvet-Viewer-Token"], brain.token);
+  assert.equal(JSON.parse(session.get("velvet.solo_viewer")).id, DAD.id);
+  assert.ok(![...local.values()].join().includes(brain.token), "the proof never reaches localStorage");
+
+  // The same tab reloads as Dad.
+  const reloaded = open();
+  await reloaded.connect();
+  reloaded.remote.api.setMode("browse");
+  await settle();
+  assert.equal(reloaded.node("room-bar-audience").textContent, "Dad");
+  assert.equal(reloaded.sent("/home").at(-1).headers["X-Velvet-Viewer-Token"], brain.token);
+
+  // The Brain restarted or Dad changed the PIN: back to Kids underneath, not to Everyone.
+  brain.token = "u".repeat(64);
+  reloaded.remote.api.setMode("remote");
+  reloaded.remote.api.openTitle(reloaded.remote.api.titleFromItem(MATRIX));
+  reloaded.remote.socket.receive({ type: "profiles_changed" });
+  await settle();
+  assert.equal(reloaded.node("room-bar-audience").textContent, "Kids");
+  assert.equal(reloaded.node("toast-text").textContent, "Dad needs its PIN again");
+  assert.equal(session.size, 0);
+  assert.equal(reloaded.node("title-sheet").open, false, "Dad's open title is gone");
+
+  await reloaded.choose("Guest night");
+  assert.equal(JSON.parse(session.get("velvet.solo_viewer")).id, "guest");
+  assert.equal(JSON.parse(local.get("velvet.solo_viewer")).id, KIDS.id);
+  session.clear(); // the tab was closed
+  const next = open();
+  await next.connect();
+  assert.equal(next.node("room-bar-audience").textContent, "Kids");
+});
+
+test("A locked or deleted viewer found on reload falls back instead of failing every request", async () => {
+  const dad = { id: "profile:dad", name: "Dad", token: "expired" };
+  for (const [stored, note] of [
+    [{ tab: dad }, "Dad needs its PIN again"],
+    [{ kept: { id: "profile:gone", name: "Robin" } }, "Robin is no longer available"],
+  ]) {
+    const { local, session, open } = soloFixture(stored);
+    const page = open();
+    page.remote.api.setMode("browse");
+    await settle();
+    await page.connect();
+    assert.equal(page.node("room-bar-audience").textContent, "Everyone");
+    assert.deepEqual(page.viewers("/home").at(-1), [undefined, "household"]);
+    assert.equal(page.node("toast-text").textContent, note);
+    assert.equal(local.size + session.size, [...local.keys()].filter((k) => k !== "velvet.solo_viewer").length);
+  }
+  // Nonsense in storage is ignored.
+  const { open } = soloFixture({ kept: { id: "viewer:kim" } });
+  const page = open();
+  await page.connect();
+  assert.equal(page.node("room-bar-audience").textContent, "Everyone");
+});
+
+test("Watch Here starts as the browser's own viewer and is stopped with consent before a switch", async () => {
+  const session = { ...SESSION, from_device: null, from_name: null };
+  const { KIDS, open } = soloFixture({
+    kept: { id: "profile:kids", name: "Kids" },
+    extra: {
+      "POST /api/v1/watch": (body) => [200, { ...session, audience: body.audience }],
+      "GET /api/v1/watch/s1": () => [200, session],
+      "POST /api/v1/watch/s1/release": () => [200, { ok: true, lease: null }],
+      "POST /api/v1/progress": () => [200, { ok: true, applied: true }],
+    },
+  });
+  const page = open();
+  await page.connect();
+  await page.remote.api.watchHereTitle({ mediaId: "movie:603", kind: "movie", title: "The Matrix" });
+  await settle();
+  const [start] = page.sent("/watch");
+  assert.equal(start.headers["X-Velvet-Profile"], KIDS.id);
+  assert.equal(start.headers["X-Velvet-Device"], undefined);
+  assert.equal(start.body.audience.profile_id, KIDS.id);
+  assert.ok(page.remote.api.watchState.session);
+
+  await page.choose("Alex");
+  assert.equal(page.node("profile-confirm").open, true);
+  assert.equal(page.node("profile-confirm-message").textContent,
+    "Playback will stop on this phone. Progress stays with the current viewer.");
+  assert.equal(page.sent("/profiles/select").length, 0);
+  page.node("profile-proceed").dispatch("click");
+  await settle(32);
+  assert.equal(page.sent("/profiles/select").length, 1);
+  assert.equal(page.remote.api.watchState.session, null);
+  assert.equal(page.sent("/watch/s1/release").length, 1);
+  assert.equal(page.node("room-bar-audience").textContent, "Alex");
+});
+
+test("A PIN entered for a TV that then sleeps does not switch the browser instead", async () => {
+  const { tv, local, session, open } = soloFixture();
+  const page = open();
+  await page.connect([{ ...tv, online: true }]);
+  await page.choose("Dad");
+  page.devices([{ ...tv, room_rev: 2 }]);
+  await settle();
+  await page.enterPin("4829");
+  assert.equal(page.node("pin-error").textContent, `${TV.name} is asleep.`);
+  assert.equal(page.sent("/profiles/select").length, 0);
+  assert.equal(local.has("velvet.solo_viewer") || session.has("velvet.solo_viewer"), false);
+});
+
+test("On a PIN profile, changing that PIN asks for it, and a lost viewer never blocks the settings PIN", async () => {
+  const pins = [];
+  const unlocks = [];
+  let brain;
+  const fixture = soloFixture({ extra: {
+    "POST /api/v1/profiles/pin": (body, _calls, init) => {
+      pins.push(init.headers);
+      if (init.headers["X-Velvet-Viewer-Token"] !== brain.token) {
+        return [403, { code: "VIEWER_TOKEN_REQUIRED", error: "PIN", pin_target: "profile:dad", pin_length: 4 }];
+      }
+      return init.headers["X-Velvet-Parental-Token"] === "d".repeat(64) ? [200, { ok: true }]
+        : [403, { code: "PIN_REQUIRED", error: "PIN", pin_target: "profile:dad", pin_length: 4 }];
+    },
+    "POST /api/v1/profiles/unlock": (body, _calls, init) => {
+      unlocks.push({ body, headers: init.headers });
+      return [200, { token: "d".repeat(64), expires_in_secs: 900, scope_profile_id: body.profile_id }];
+    },
+  } });
+  brain = fixture.brain;
+  const { session, open } = fixture;
+  // The unlock from a while ago has lapsed on the Brain, but this tab can't know that.
+  session.set("velvet.parental_token", "e".repeat(64));
+  const page = open();
+  await page.connect();
+  await page.choose("Dad");
+  await page.enterPin("4829");
+  const savePin = async () => {
+    if (!page.node("audience-sheet").open) page.node("room-bar").dispatch("click");
+    await settle();
+    page.node("audience-list").children[3].children[1].dispatch("click");
+    await settle();
+    page.node("profile-pin-toggle").dispatch("click");
+    page.node("profile-pin-new").value = "5937";
+    page.node("profile-pin-confirm").value = "5937";
+    page.node("profile-pin-save").dispatch("click");
+    await settle();
+  };
+  await savePin();
+  assert.equal(page.node("pin-heading").textContent, "Enter PIN for Dad");
+  await page.enterPin("4829");
+  assert.deepEqual(unlocks[0].body, { pin: "4829", profile_id: "profile:dad" });
+  assert.equal(unlocks[0].headers["X-Velvet-Profile"], undefined, "unlocking names no viewer");
+  assert.equal(unlocks[0].headers["X-Velvet-Viewer-Token"], undefined);
+  assert.equal(pins.length, 2);
+  assert.equal(page.node("toast-text").textContent, "Profile PIN saved");
+  assert.equal(page.node("room-bar-audience").textContent, "Dad");
+
+  // Now the Brain no longer accepts this tab as Dad: no PIN prompt can fix that request.
+  page.node("profile-editor").close();
+  brain.token = "u".repeat(64);
+  await savePin();
+  assert.equal(pins.length, 3);
+  assert.equal(page.node("pin-sheet").open, false);
+  assert.equal(page.node("room-bar-audience").textContent, "Everyone");
+  assert.equal(page.node("toast-text").textContent, "Dad needs its PIN again");
+});
+
+test("A TV that wakes while the browser is switching keeps its own viewer and the phone keeps playing", async () => {
+  let answer;
+  const phone = { ...SESSION, from_device: null, from_name: null };
+  const { KIDS, tv, brain, local, open } = soloFixture({ extra: {
+    "POST /api/v1/watch": (body) => [200, { ...phone, audience: body.audience }],
+    "GET /api/v1/watch/s1": () => [200, phone],
+    "POST /api/v1/watch/s1/release": () => [200, { ok: true, lease: null }],
+    "POST /api/v1/progress": () => [200, { ok: true, applied: true }],
+    "POST /api/v1/profiles/select": () => new Promise((resolve) => { answer = resolve; }),
+  } });
+  // The sleeping TV lends its default, Kids, so waking up on it changes neither room nor viewer.
+  tv.audience = { kind: "viewer", name: "Kids", profile_id: KIDS.id };
+  const page = open();
+  await page.connect([{ ...tv, room_rev: 1 }]);
+  await page.remote.api.watchHereTitle({ mediaId: "movie:603", kind: "movie", title: "The Matrix" });
+  await settle();
+  assert.ok(page.remote.api.watchState.session);
+  await page.choose("Alex");
+  page.node("profile-proceed").dispatch("click");
+  await settle();
+  const reads = page.sent("/profiles").length;
+
+  page.devices([{ ...tv, online: true, room_rev: 1 }]);
+  await settle();
+  answer([200, { profiles: brain.profiles, active_id: ALEX.id, default_id: "household", active_restricted: false }]);
+  await settle(32);
+  assert.equal(page.node("room-bar-audience").textContent, "Kids");
+  assert.equal(local.has("velvet.solo_viewer"), false, "nobody chose a viewer for the TV's room");
+  assert.ok(page.remote.api.watchState.session, "what is playing here was not stopped");
+  assert.equal(page.sent("/watch/s1/release").length, 0);
+  assert.equal(page.node("toast-text").textContent, `${TV.name} is selected now. Choose again.`);
+  const roster = page.sent("/profiles").slice(reads);
+  assert.deepEqual(roster.map((c) => c.path), [`/api/v1/profiles?device_id=${TV.device_id}`]);
+  assert.equal(page.node("audience-list").children[2].children[0].getAttribute("aria-checked"), "true");
+});
+
+test("A TV that sleeps and wakes on the same viewer during a switch keeps the phone playing", async () => {
+  // `seen` is the TV's rows before the answer, as [room_rev, online, audience].
+  const slept = [[6, false, null], [8, true, null]];
+  for (const [name, seen, answer, switched] of [
+    ["an answer from before it slept", slept, { active_id: ALEX.id, room_rev: 5 }, false],
+    ["an answer without a revision", slept, { active_id: ALEX.id }, false],
+    ["an answer from after it woke", slept, { active_id: "household", room_rev: 8 }, false],
+    ["a switch made after it woke", slept, { active_id: ALEX.id, room_rev: 9 }, true],
+    ["no sleep, the TV just moved on as Alex", [[6, true, ALEX_AUDIENCE]], { active_id: ALEX.id, room_rev: 5 }, true],
+  ]) {
+    let select;
+    const { remote, node, sent, roster } = profileFixture(catchRoutes({
+      "POST /api/v1/watch": () => [200, SESSION],
+      "POST /api/v1/profiles/select": () => new Promise((resolve) => { select = resolve; }),
+    }));
+    const row = (room_rev, online, audience) => remote.socket.receive({
+      type: "device_list", devices: [{ ...TV, room_rev, online, audience, now_playing: null }],
+    });
+    await remote.api.connect();
+    row(4, true, null);
+    await settle();
+    await remote.api.watchHereTitle({ mediaId: MATRIX.id, kind: "movie" });
+    assert.ok(remote.api.watchState.session, name);
+    node("room-bar").dispatch("click");
+    await settle();
+    node("audience-list").children[1].children[0].dispatch("click");
+    node("profile-proceed").dispatch("click");
+    await settle();
+    const reads = sent("/profiles").length;
+
+    roster.active_id = remote.api.viewerIdFor(seen.at(-1)[2]);
+    for (const state of seen) row(...state);
+    await settle();
+    select([200, { ...structuredClone(roster), ...answer }]);
+    await settle(32);
+    assert.equal(sent("/release").length, switched ? 1 : 0, name);
+    assert.equal(Boolean(remote.api.watchState.session), !switched, name);
+    assert.equal(node("room-bar-audience").textContent, switched ? "Alex" : "Everyone", name);
+    if (!switched) {
+      assert.equal(sent("/profiles").length, reads + 1, `${name}: the roster is read again`);
+      assert.equal(node("toast-text").textContent, `${TV.name} went back to another viewer. Choose again.`, name);
+    }
+  }
+});
+
+test("With no TV, profiles that failed to load can still be opened and tried again", async () => {
+  let down = true;
+  const good = { profiles: [EVERYONE, ALEX, GUEST], active_id: "household", default_id: "household" };
+  const { open } = soloFixture({ extra: {
+    "GET /api/v1/profiles": () => (down ? [503, { error: "profile storage unavailable" }] : [200, good]),
+  } });
+  const page = open();
+  await page.connect();
+  for (const id of ["room-bar", "pref-profiles-row"]) assert.equal(page.node(id).hidden, false, id);
+
+  page.node("room-bar").dispatch("click");
+  assert.equal(page.node("audience-sheet").open, true);
+  assert.equal(page.node("audience-note").textContent, "Loading profiles…");
+  assert.equal(page.node("audience-add").hidden, true);
+  await settle();
+  assert.equal(page.node("audience-note").textContent, "Couldn’t load profiles.");
+  assert.equal(page.node("profile-retry").hidden, false);
+
+  down = false;
+  page.node("profile-retry").dispatch("click");
+  await settle();
+  assert.equal(page.node("profile-retry").hidden, true);
+  assert.equal(page.node("audience-list").children.length, 3);
+  for (const id of ["room-bar", "pref-profiles-row"]) assert.equal(page.node(id).hidden, false, id);
+
+  // Without the sheet, the next connection tries again by itself.
+  down = true;
+  const other = open();
+  await other.connect();
+  down = false;
+  await other.reconnect();
+  assert.equal(other.node("pref-profile-name").textContent, "Playback settings apply to Everyone.");
+
+  // A Brain without profiles still shows neither.
+  const old = soloFixture({ extra: { "GET /api/v1/profiles": () => [404, { error: "not found" }] } }).open();
+  await old.connect();
+  for (const id of ["room-bar", "pref-profiles-row"]) assert.equal(old.node(id).hidden, true, id);
+});
+
+test("After the Brain restarts, a browser's own viewer is checked again as soon as it reconnects", async () => {
+  for (const tvs of ["none", "asleep"]) {
+    const { brain, tv, KIDS, local, session, open } = soloFixture({ kept: { id: "profile:kids", name: "Kids" } });
+    const devices = tvs === "none" ? [] : [tv];
+    const page = open();
+    await page.connect(devices);
+    await page.choose("Dad");
+    await page.enterPin("4829");
+    const before = page.sent("/profiles").length;
+    page.devices(devices);
+    await settle();
+    assert.equal(page.sent("/profiles").length, before, "an ordinary device list asks nothing");
+
+    brain.token = "u".repeat(64); // what Dad's PIN proved is forgotten
+    await page.reconnect(devices);
+    assert.equal(page.node("room-bar-audience").textContent, "Kids");
+    assert.equal(page.node("toast-text").textContent, "Dad needs its PIN again");
+    assert.equal(session.has("velvet.solo_viewer"), false);
+
+    brain.profiles = brain.profiles.filter((p) => p.id !== KIDS.id);
+    await page.reconnect(devices);
+    assert.equal(page.node("room-bar-audience").textContent, "Everyone");
+    assert.equal(local.has("velvet.solo_viewer"), false);
+  }
+});
+
 test("Diagnostics bind the viewer and discard pending responses on a room switch", async () => {
   const requests = [];
   const { connect, remote, node, setRoom } = profileFixture({
@@ -3511,7 +4021,7 @@ test("Profiles import phone names explicitly, never auto-select a newly created 
   await settle();
   node("room-bar").dispatch("click");
   await settle();
-  assert.equal(node("audience-list").children[0].children[0].disabled, true);
+  assert.equal(node("audience-list").children[0].children[0].disabled, false);
   assert.equal(node("profile-imports").hidden, false);
   node("profile-import-list").children[0].dispatch("click");
   assert.equal(node("profile-name").value, "Kim");

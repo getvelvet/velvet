@@ -171,6 +171,9 @@ pub struct Profiles {
     pub parental_pin_length: Option<u8>,
     #[serde(default)]
     pub active_restricted: bool,
+    /// Proof that this browser entered the PIN of the viewer it just chose without a TV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,9 +359,11 @@ mod tests {
             parental_pin_configured: false,
             parental_pin_length: None,
             active_restricted: false,
+            viewer_token: None,
         };
         let roster_json = serde_json::to_value(&roster).unwrap();
         assert_eq!(roster_json["parental_pin_configured"], false);
         assert_eq!(roster_json["active_restricted"], false);
+        assert!(roster_json.get("viewer_token").is_none());
     }
 }

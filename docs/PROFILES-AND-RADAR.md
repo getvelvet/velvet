@@ -16,8 +16,37 @@ one TV may still be waiting for a match on another.
    on Brain’s clock. If a title is playing or paused at 4 AM, the TV waits
    until playback ends. Each TV starts with **Everyone**.
 
-**Everyone** keeps the household history. The phone uses Everyone without a
-selected TV. Each named profile keeps its own progress, Saved titles, Radar,
+Restarting or updating Brain keeps the viewer you chose on a TV until 4 AM.
+The TV gets that viewer back when it reconnects. While it is off, the phone
+shows the TV’s default. After a restart Brain no longer knows that a title was
+playing, so if 4 AM has passed the TV goes back to its default, even in the
+middle of a title. Changing the TV’s default while it is off also ends the
+earlier choice.
+
+Guest night, a profile with its own PIN, and anything that took the Guardian
+PIN to loosen the limits of a TV with a Kids default go back to that TV’s
+default instead.
+
+**Without a TV.** When no TV is online, **Who’s watching?** switches only the
+browser you are using: Browse, Search and **Watch Here**. It remembers the
+choice and uses it again whenever no TV is online. Guest night and profiles
+with their own PIN last until you close the tab. Until you choose someone, a
+TV that is asleep still lends the browser its default viewer.
+
+PINs do less in a browser than on a TV:
+
+- **A profile with its own PIN stays locked.** Brain checks the PIN itself. No
+  browser or app can switch to that profile without it. After a Brain restart
+  you enter it again. While a TV is on that profile, phones following the TV
+  see it too.
+- **A Kids profile is a setting, not a lock.** The phone remote asks for the
+  Guardian PIN before leaving it. But on an open network Brain can’t hold a
+  browser to a Kids profile the way it holds a TV. Another browser or a
+  private window starts as **Everyone**, without a PIN.
+
+To keep someone out of a profile, give that profile a PIN.
+
+**Everyone** keeps the household history. Each named profile keeps its own progress, Saved titles, Radar,
 preferences and remembered prints across renames and restarts. Deleting it
 removes that data and leaves media intact. **Guest night** leaves history
 unchanged and turns off Saved and Radar.

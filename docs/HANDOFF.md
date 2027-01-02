@@ -105,9 +105,13 @@ The room can use **Everyone**, a named profile with a stable `profile_id`, or **
 - `GET /api/v1/profiles?device_id=…` returns the roster, active viewer and TV default.
   `POST /api/v1/profiles/select` checks the expected viewer and requires an idle TV.
   A confirmed switch can request a stop first. A TV credential can select only its own room.
+  Without a `device_id` it chooses for a browser with no TV, which keeps the choice itself.
 - `device_list` carries the room's `audience`. A temporary selection returns to the TV's
   default on disconnect or at the next local 4 AM. A saved profile or Guest night stays
   active until the TV is idle if playback crosses 4 AM, including a TV paused by Catch.
+  A Brain restart keeps a saved profile or Everyone for the TV to come back to, unless it took
+  a PIN to get there. TVs that the stopping Brain disconnects don't count as asleep.
+  The kept viewer waits outside the room until its TV reconnects, so an offline TV shows its default.
   The legacy `POST /api/v1/devices/{device_id}/audience`
   still accepts temporary names (`viewer:<name>`). Import one explicitly to keep its progress.
 - **A handoff inherits the audience.** A catch takes the TV's viewer. The phone keeps it for

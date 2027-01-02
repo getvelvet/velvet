@@ -190,6 +190,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             header::HeaderName::from_static("x-velvet-parental-token"),
             header::HeaderName::from_static("x-velvet-device"),
             header::HeaderName::from_static("x-velvet-profile"),
+            header::HeaderName::from_static("x-velvet-viewer-token"),
         ]);
     // The phone remote shell is public static content (auth-exempt): served
     // outside CORS, compressed, from an in-memory cache with ETags.
@@ -336,6 +337,11 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_trusted_host,
+        ))
+        // Outside every route: any of them can read a room or send to a slow TV.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::profiles::settled,
         ))
         // Outside every check: a 401, 403 or 404 on a plan or Watch Here path is private too.
         .layer(middleware::from_fn(private_route_headers))
@@ -6199,6 +6205,8 @@ async fn remote_socket(
         return;
     };
     let mut ws_sever = state.hub.sever_rx();
+    // Building the first device list can find that 4 AM passed.
+    crate::profiles::settle_active(&state).await;
     let run = async {
         // A (re)connecting Phone Remote syncs household Lights out right away;
         // device-bound TVs receive it when they register their device.
@@ -6401,6 +6409,8 @@ async fn remote_socket(
                     }
                     _ => {}
                 }
+                // An event can find that 4 AM passed, or evict a slow TV.
+                crate::profiles::settle_active(&reader_state).await;
             }
         };
 
@@ -6411,7 +6421,10 @@ async fn remote_socket(
         _ = ws_sever.wait_for(|&cut| cut) => {}
         _ = run => {}
     }
+    // A slow TV was already disconnected when it was evicted, by code that can't wait for
+    // storage. This covers that too, whatever reason its socket ended for.
     state.hub.disconnect(connection_id);
+    crate::profiles::settle_active(&state).await;
 }
 
 async fn remote_index(State(state): State<Arc<BrainState>>, headers: HeaderMap) -> Response {
@@ -6790,8 +6803,11 @@ pub async fn serve_until(
     let _keep_advertisement = advertisement;
     state.watch.spawn_reaper();
     // Tonight's audience decays at 4 AM even when nobody touches the TV: every screen hears.
-    let sweeper = state.hub.spawn_audience_sweeper();
+    let sweeper = crate::profiles::spawn_audience_sweeper(&state);
+    let audience_writer = crate::profiles::spawn_active_writer(&state);
     let hub = state.hub.clone();
+    let stopping = hub.clone();
+    let rooms = state.clone();
     let watch = state.watch.clone();
     let lan_ignition = state.lan_ignition.clone();
     let (sever, severing) = tokio::sync::watch::channel(false);
@@ -6804,6 +6820,8 @@ pub async fn serve_until(
         let reaping = reaping.clone();
         async move {
             shutdown.await;
+            // First of all: a TV that drops from now on was cut off by the Brain.
+            stopping.begin_shutdown();
             // Relays end now; the listener stops as soon as this returns, so the children
             // are reaped alongside the drain rather than ahead of it.
             watch.cancel_relays();
@@ -6849,6 +6867,9 @@ pub async fn serve_until(
     sever.send_replace(true);
     hub.sever_all();
     sweeper.abort();
+    audience_writer.abort();
+    crate::profiles::store_active(&rooms).await;
+    drop(rooms);
     #[cfg(target_os = "macos")]
     wake_task.abort();
     let reaper = reaping.lock().unwrap_or_else(|e| e.into_inner()).take();

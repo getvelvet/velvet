@@ -130,6 +130,7 @@
   const FS_HUD_MS = 3500; // full-screen controls fade this long after the last touch while playing
   const MAX_VIEWERS = 8;
   const GUEST_DETAIL = "Nothing tonight is saved to history. Ends when the TV sleeps.";
+  const SOLO_GUEST_DETAIL = "Nothing you watch here is saved to history. Ends when you close this tab.";
   /** Players that take a stream URL; `platforms: null` runs everywhere. */
   const PLAYERS = [
     { id: "infuse", name: "Infuse", platforms: ["ios", "macos"] },
@@ -141,13 +142,70 @@
   // The audience a catch handed this phone outlives the page, like the session's own.
   watch.audience = readStoredAudience();
   let audienceRendered = ""; // the audience sheet's last render key
+  /**
+   * Who this browser watches as while no TV is online. Nobody until someone chooses: until
+   * then an offline TV's default viewer applies. Guest night and a profile with a PIN last
+   * as long as the tab, then the choice underneath (`kept`) returns.
+   */
+  const SOLO_VIEWER_KEY = "velvet.solo_viewer";
+  const solo = {
+    tab: parseSoloViewer(readSession(SOLO_VIEWER_KEY)),
+    kept: parseSoloViewer(readPreference(SOLO_VIEWER_KEY)),
+  };
   const profiles = {
-    device: "", id: "household", epoch: 0, policyRev: null,
+    // A reload asks for the chosen viewer's titles from the first request on.
+    device: "", id: soloViewer()?.id || "household", epoch: 0, policyRev: null,
     list: null, load: 0, pending: null, supported: null, failed: false,
+    missed: false, // no roster yet because reading it failed, also while trying again
     editing: null, confirm: null, busy: false, dirty: false,
     sources: null, sourcesPending: null, pinMode: null,
   };
   const radar = { items: [], home: [], coverage: "", supported: null, error: false, reading: 0, pending: null, writing: null, dirty: false };
+
+  function parseSoloViewer(raw) {
+    try {
+      const { id, name, token } = JSON.parse(raw || "null") || {};
+      if (typeof id !== "string" || !/^(?:household|guest|profile:.+)$/.test(id)) return null;
+      return {
+        id,
+        name: (typeof name === "string" && name.trim()) || "This profile",
+        ...(typeof token === "string" && token ? { token } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function soloViewer() {
+    return solo.tab || solo.kept;
+  }
+
+  /** `token` proves to the Brain that this tab entered the profile's PIN. */
+  function keepSoloViewer(profile, token) {
+    const choice = { id: profile.id, name: profile.name, ...(token ? { token } : {}) };
+    if (token || profile.id === "guest") {
+      solo.tab = choice;
+      writeSession(SOLO_VIEWER_KEY, JSON.stringify(choice));
+      return;
+    }
+    solo.tab = null;
+    clearSession(SOLO_VIEWER_KEY);
+    solo.kept = choice;
+    writePreference(SOLO_VIEWER_KEY, JSON.stringify(choice));
+  }
+
+  /** The Brain no longer accepts this viewer: fall back to the choice underneath, if any. */
+  function dropSoloViewer(id) {
+    while (soloViewer()?.id === id) {
+      if (solo.tab) {
+        solo.tab = null;
+        clearSession(SOLO_VIEWER_KEY);
+      } else {
+        solo.kept = null;
+        clearPreference(SOLO_VIEWER_KEY);
+      }
+    }
+  }
 
   /* ---------- Small helpers ---------- */
 
@@ -1201,6 +1259,8 @@
   // and an already-issued Watch Here lease must never inherit a new room.
   const PERSONAL_PATH = /^\/api\/v1\/(?:system\/status|diagnostics|home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|library\/(?:facets|collection)|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
   const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|diagnostics|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/(?:audience|profile))?(?:\?|$)/;
+  // Entering a PIN here must work whoever is watching, even a viewer that is itself locked.
+  const PIN_LOCK_PATH = /^\/api\/v1\/profiles\/(?:un)?lock$/;
   const SETUP_PIN_RETRY_PATH = /^\/api\/v1\/(?:setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/profile)?(?:\?|$)/;
 
   function parseRetryAfterSecs(data, headers) {
@@ -1221,6 +1281,12 @@
     else if (id?.startsWith("viewer:") && !/[\x00-\x1f\x7f-\x9f]/.test(id)) {
       headers["X-Velvet-Profile"] = "utf8:" + encodeURIComponent(id);
     }
+    if (!device) addSoloToken(headers, id);
+  }
+
+  function addSoloToken(headers, id) {
+    const viewer = soloViewer();
+    if (viewer?.token && viewer.id === id) headers["X-Velvet-Viewer-Token"] = viewer.token;
   }
 
   async function apiJson(path, { method = "GET", body, signal, timeoutMs = 15000, includeSetupToken = true, picker = false, planViewer, parentalTokenOverride = null, acceptWatchStream = false, _pinRetried = false } = {}) {
@@ -1236,7 +1302,9 @@
     const managing = /^\/api\/v1\/profiles(?:\/|\?|$)/.test(path);
     const plan = /^\/api\/v1\/plans(?:\/[^/]+\/commit)?$/.test(path);
     if (plan) addViewerHeaders(extra, planViewer);
-    if (scoped || (managing && method !== "GET") || path === "/api/v1/watch") addViewerHeaders(extra);
+    if (PIN_LOCK_PATH.test(path)) addViewerHeaders(extra, { device: profiles.device });
+    else if (scoped || (managing && method !== "GET") || path === "/api/v1/watch") addViewerHeaders(extra);
+    else if (managing && !profiles.device) addSoloToken(extra, profiles.id);
     const effectiveParentalToken = parentalTokenOverride || parentalToken;
     if (effectiveParentalToken && PARENTAL_TOKEN_PATH.test(path)) extra["X-Velvet-Parental-Token"] = effectiveParentalToken;
     const acceptHeader = wantsStream ? "application/vnd.velvet.watch-stream, application/json" : "application/json";
@@ -1341,6 +1409,8 @@
       err.attemptsLeft = Number.isInteger(data?.attempts_left) ? data.attempts_left : null;
       err.pinLength = Number.isInteger(data?.pin_length) ? data.pin_length : null;
       err.pinTarget = typeof data?.pin_target === "string" ? data.pin_target : null;
+      // This tab's own viewer is locked again. The roster read moves it off that profile.
+      if (response.status === 403 && err.code === "VIEWER_TOKEN_REQUIRED") refreshProfiles();
       if (response.status === 403 && err.code === "PIN_REQUIRED") {
         if (sentParentalToken && sentParentalToken === parentalToken && (!err.pinTarget || err.pinTarget === "household")) {
           setParentalToken(null);
@@ -1822,6 +1892,10 @@
       if (browse.feed?.startsWith("saved_")) loadFeed(browse.feed, { reconnect: true });
       if (radar.supported || radar.pending || radar.error) onRadarChanged();
     }
+    // The Brain may have restarted, which forgets the PINs this tab entered, or lost a profile.
+    // No device list says so about this browser's own viewer.
+    if (reconnected && epoch === profiles.epoch && !profiles.device && profiles.supported !== false
+        && (soloViewer() || profiles.missed)) refreshProfiles({ force: true });
     if (!profiles.device && !profiles.list && profiles.supported !== false && !profiles.failed) refreshProfiles();
     if (initialRoom === "devices") {
       initialRoom = "profiles";
@@ -7232,7 +7306,7 @@
         tvBtn.tabIndex = dest === "tv" ? 0 : -1;
       }
       if (hereBtn) {
-        setText(hereBtn, here.charAt(0).toUpperCase() + here.slice(1));
+        setText(hereBtn, hereTitle());
         setAttr(hereBtn, "aria-checked", String(dest === "here"));
         hereBtn.tabIndex = dest === "here" ? 0 : -1;
       }
@@ -17133,7 +17207,7 @@
     return { ...DEFAULT_PLAYBACK_PREFS };
   }
 
-  let playbackPrefs = readCachedPlaybackPrefs();
+  let playbackPrefs = profiles.id === "household" ? readCachedPlaybackPrefs() : { ...DEFAULT_PLAYBACK_PREFS };
 
   function sessionPrefs() {
     return watch.session && viewerIdFor(watch.session.audience) !== profiles.id
@@ -17938,6 +18012,11 @@
 
   function hereNoun(form) {
     return form === "computer" ? "this computer" : form === "tablet" ? "this device" : "this phone";
+  }
+
+  function hereTitle() {
+    const here = hereNoun(hereScreen.form);
+    return here.charAt(0).toUpperCase() + here.slice(1);
   }
 
   /** Infuse on iOS and macOS, IINA on macOS, VLC everywhere. */
@@ -20790,7 +20869,7 @@
       if (dialog?.open) dialog.close();
     }
     setMode("remote");
-    watch.opening = { title: titleName, subtitle: epTag, art: art || null, audience: normalizeAudience(continuation ? continuation.audience : activeDevice()?.audience) };
+    watch.opening = { title: titleName, subtitle: epTag, art: art || null, audience: normalizeAudience(continuation ? continuation.audience : currentAudience()) };
     watch.lane = null;
     setHold("Getting it ready…");
     render();
@@ -22095,8 +22174,9 @@
     syncModebar();
   }
 
-  /* Household profiles. The selected TV owns the current profile. A phone
-   * already playing a title keeps its own session, audience and lease. */
+  /* Household profiles. An online TV owns the current profile. With no TV online this
+   * browser has its own (see `solo`). A phone already playing a title keeps its own
+   * session, audience and lease. */
 
   function profileAudience(profile) {
     if (profile.id === "guest") return { kind: "guest" };
@@ -22106,6 +22186,18 @@
 
   function profileById(id) {
     return profiles.list?.profiles.find((p) => p.id === id);
+  }
+
+  /** The TV whose viewer this browser follows, or null while it has its own. */
+  function currentRoom() {
+    const device = activeDevice();
+    return device?.online || !soloViewer() ? device : null;
+  }
+
+  function currentAudience() {
+    const room = currentRoom();
+    const viewer = room ? null : soloViewer();
+    return viewer ? profileAudience(profileById(viewer.id) || viewer) : room?.audience;
   }
 
   function resetPersonalCatalogViews(clearSearchUi) {
@@ -22250,16 +22342,15 @@
   }
 
   function syncViewer(roster = null) {
-    const device = activeDevice();
-    const id = viewerIdFor(device?.audience);
-    const room = device?.id || "";
+    const id = viewerIdFor(currentAudience());
+    const room = currentRoom()?.id || "";
     if (profiles.id === id && profiles.device === room) return false;
     profiles.epoch++;
     profiles.load++;
     profiles.pending = null;
     profiles.failed = false;
     profiles.policyRev = null;
-    if (profiles.device !== room) profiles.list = null;
+    if (profiles.device !== room) profiles.list = roster;
     profiles.device = room;
     profiles.id = id;
     browse.userPickedSection = false;
@@ -22273,15 +22364,27 @@
 
   // The HTTP response may arrive before or after the WS room update.
   // Never replay an old selection over a more recent room event.
-  function acceptProfiles(data) {
+  // `alone` marks an answer about this browser's own viewer. It says nothing about a TV.
+  function acceptProfiles(data, { alone = !profiles.device } = {}) {
     if (!Array.isArray(data?.profiles) || !data.profiles.some((p) => p?.id === "household")) return false;
     const prevPolicyRev = profiles.policyRev;
     profiles.list = data;
     profiles.failed = false;
+    profiles.missed = false;
     profiles.supported = true;
     const device = activeDevice();
     const selected = profileById(data.active_id);
-    if (device && selected && (data.room_rev == null || data.room_rev >= (device.roomRev || 0))) {
+    const refused = alone && soloViewer()?.id !== data.active_id ? soloViewer() : null;
+    if (refused) {
+      // Deleted, or its PIN is due again. Ask again as whoever this browser is now.
+      dropSoloViewer(refused.id);
+      profiles.list = null;
+      if (!syncViewer()) refreshProfiles({ force: true });
+      toast(data.profiles.some((p) => p?.id === refused.id)
+        ? `${refused.name} needs its PIN again` : `${refused.name} is no longer available`);
+      return true;
+    }
+    if (!alone && device && selected && (data.room_rev == null || data.room_rev >= (device.roomRev || 0))) {
       device.audience = profileAudience(selected);
       if (data.room_rev != null) device.roomRev = data.room_rev;
     }
@@ -22302,17 +22405,20 @@
     if (profiles.pending && !force) return profiles.pending;
     profiles.dirty = false;
     const serial = ++profiles.load;
-    const query = profiles.device ? `?device_id=${encodeURIComponent(profiles.device)}` : "";
+    const query = profiles.device ? `?device_id=${encodeURIComponent(profiles.device)}`
+      : soloViewer() ? `?viewer_id=${encodeURIComponent(soloViewer().id)}` : "";
     profiles.failed = false;
     profiles.pending = getJson(`/api/v1/profiles${query}`)
       .then((data) => {
         if (serial !== profiles.load) return;
-        if (!acceptProfiles(data)) profiles.failed = true;
+        if (!acceptProfiles(data)) throw new Error("Invalid profiles");
       })
       .catch((err) => {
         if (serial !== profiles.load) return;
-        if (!profiles.list && isUnsupportedError(err)) profiles.supported = false;
+        const unsupported = !profiles.list && isUnsupportedError(err);
+        if (unsupported) profiles.supported = false;
         else profiles.failed = true;
+        profiles.missed = !unsupported && !profiles.list;
       })
       .finally(() => {
         if (serial === profiles.load) {
@@ -22328,10 +22434,11 @@
   }
 
   function renderProfilePreferences() {
-    $("pref-profiles-row").hidden = !profiles.list;
+    $("pref-profiles-row").hidden = !profiles.list && !profiles.missed;
     const current = profileById(profiles.id);
     setText($("pref-profile-name"), current?.id === "guest" ? "Guest night doesn’t save playback preferences."
-      : current ? `Playback settings apply to ${current.name}.` : "");
+      : current ? `Playback settings apply to ${current.name}.`
+        : profiles.missed ? "Couldn’t load profiles." : "");
   }
 
   function profileAvatar(profile) {
@@ -22543,7 +22650,8 @@
     if (local && !imports.some((name) => name.toLowerCase() === local.toLowerCase())) imports.unshift(local);
     renderParentalLockControls();
     setText($("audience-note"), profiles.failed ? "Couldn’t refresh profiles. Try again before switching."
-      : device ? `${device.name} returns to ${fallback} after sleep or at 4 AM. If a title is playing or paused at 4 AM, the switch waits until playback ends.` : "Select a TV to switch profiles.");
+      : device?.online ? `${device.name} returns to ${fallback} after sleep or at 4 AM. If a title is playing or paused at 4 AM, the switch waits until playback ends.`
+        : `${device ? `${device.name} is offline` : "No TV is connected"}. Switching changes Browse, Search and Watch Here on ${hereNoun(hereScreen.form)} only.`);
     const key = JSON.stringify([
       profiles.device, profiles.id, defaultId, device?.online,
       profiles.list.profiles, imports,
@@ -22562,13 +22670,13 @@
       button.setAttribute("role", "radio");
       button.setAttribute("aria-checked", String(selected));
       button.tabIndex = selected || (local && profile.id === "household") ? 0 : -1;
-      button.disabled = !device?.online;
       const copy = element("span", "audience-option-copy");
       const titleRow = element("span", "audience-option-title-row");
       titleRow.append(element("span", "audience-option-title", profile.name));
       if (profile.is_kids) titleRow.append(element("span", "profile-badge profile-badge-kids", "Kids"));
       copy.append(titleRow);
-      const note = profile.id === "guest" ? GUEST_DETAIL : device && defaultId === profile.id ? "Default on this TV" : "";
+      const note = profile.id === "guest" ? (device?.online ? GUEST_DETAIL : SOLO_GUEST_DETAIL)
+        : profiles.device && defaultId === profile.id ? "Default on this TV" : "";
       if (note) copy.append(element("span", "audience-option-detail", note));
       if (locked) {
         const lockIcon = svgIcon("i-lock", "profile-lock-icon");
@@ -22664,7 +22772,7 @@
     }
   }
 
-  function promptSwitchPin(profile, { stopTv = false, stopPhoneGen = null, err = null } = {}) {
+  function promptSwitchPin(profile, { stopTv = false, stopPhoneGen = null, err = null, room } = {}) {
     const exitingRestricted = err?.pinTarget
       ? err.pinTarget === "household"
       : isActiveProfileRestricted() && Boolean(profiles.list?.parental_pin_configured) && !profile.pin_required;
@@ -22687,6 +22795,7 @@
           stopTv,
           stopPhoneGen,
           pin,
+          room,
           onDone: done,
           onPinError: fail,
         })).then(() => {
@@ -22696,15 +22805,30 @@
     });
   }
 
-  function selectProfile(profile, { stopTv = false, stopPhoneGen = null, pin = null, onDone = null, onPinError = null } = {}) {
-    const device = activeDevice();
-    if (!device?.online || profiles.busy || profiles.failed) {
+  /** `room` is the TV this switch was started for, or "" for this browser alone. */
+  function selectProfile(profile, { stopTv = false, stopPhoneGen = null, pin = null, room = null, onDone = null, onPinError = null } = {}) {
+    // With no TV online the switch is this browser's own, and there is no TV to stop.
+    const onlineTv = () => (activeDevice()?.online ? activeDevice() : null);
+    const device = onlineTv();
+    room ??= device?.id || "";
+    // A PIN or a confirmation given for one screen never switches another.
+    const moved = () => {
+      const now = onlineTv();
+      if (room === (now?.id || "")) return null;
+      return now ? `${now.name} is selected now. Choose again.`
+        : `${devices.get(room)?.name || "That TV"} is asleep.`;
+    };
+    const msg = moved();
+    if (msg) {
+      if (onPinError) onPinError(Object.assign(new Error(msg), { detail: msg }));
+      else toast(msg);
+      return;
+    }
+    if (profiles.busy || profiles.failed) {
       if (onPinError) {
-        const msg = !device?.online
-          ? (device ? `${device.name} is asleep.` : "No TV connected.")
-          : profiles.failed
-            ? "Couldn’t refresh profiles. Try again before switching."
-            : "Another profile change is still in progress. Try again.";
+        const msg = profiles.failed
+          ? "Couldn’t refresh profiles. Try again before switching."
+          : "Another profile change is still in progress. Try again.";
         onPinError(Object.assign(new Error(msg), { detail: msg }));
       }
       return;
@@ -22725,25 +22849,46 @@
       onDone?.();
       return confirmProfileChange(
         `Switch to ${profile.name}?`,
-        `Playback will stop on ${[interruptGen !== null && "this phone", tv && device.name].filter(Boolean).join(" and ")}. Progress stays with the current viewer.`,
-        "Stop and switch", () => selectProfile(profile, { stopTv: tv, stopPhoneGen: interruptGen, pin }),
+        `Playback will stop on ${[interruptGen !== null && hereNoun(hereScreen.form), tv && device?.name].filter(Boolean).join(" and ")}. Progress stays with the current viewer.`,
+        "Stop and switch", () => selectProfile(profile, { stopTv: tv, stopPhoneGen: interruptGen, pin, room }),
       );
     };
-    if ((device.nowPlaying && !stopTv) || (interruptGen !== null && interruptGen !== stopPhoneGen)) return ask(stopTv || Boolean(device.nowPlaying));
+    const tvPlaying = Boolean(device?.nowPlaying);
+    if ((tvPlaying && !stopTv) || (interruptGen !== null && interruptGen !== stopPhoneGen)) return ask(stopTv || tvPlaying);
     if (!pin && profileRequiresPin(profile)) {
       onDone?.();
-      return promptSwitchPin(profile, { stopTv, stopPhoneGen });
+      return promptSwitchPin(profile, { stopTv, stopPhoneGen, room });
     }
     haptic();
     const payload = {
-      device_id: device.id,
+      ...(device ? { device_id: device.id, stop_playback: stopTv } : {}),
       profile_id: id,
       expected_profile_id: profiles.id,
-      stop_playback: stopTv,
       ...(pin ? { pin } : {}),
     };
+    const startRev = device?.roomRev || 0;
+    // A TV that slept and woke again meanwhile is back on its default, though it is the same
+    // TV. A newer room alone doesn't say so: stopping playback and the switch itself also move
+    // the revision. It has to show somebody else, too.
+    const reset = (data) => {
+      const now = device && onlineTv();
+      if (!now) return null;
+      const woke = (now.roomRev || 0) > (data?.room_rev ?? startRev) && viewerIdFor(now.audience) !== id;
+      return woke || (data?.active_id && data.active_id !== id)
+        ? `${now.name} went back to another viewer. Choose again.` : null;
+    };
     return profileWrite("/select", payload, async (data) => {
-      if (!acceptProfiles(data)) throw new Error("Invalid profile selection");
+      // A TV can wake or sleep meanwhile without the viewer changing. This answer is then
+      // about another screen than the one in front of us.
+      const stale = moved() || reset(data);
+      if (stale) {
+        onDone?.();
+        toast(stale);
+        refreshProfiles({ force: true });
+        return;
+      }
+      if (!device && data?.active_id === id) keepSoloViewer(profile, data.viewer_token);
+      if (!acceptProfiles(data, { alone: !device })) throw new Error("Invalid profile selection");
       $("audience-sheet").close();
       if (interruptGen !== null && watch.startGen === interruptGen && watch.session
           && viewerIdFor(watch.session.audience) !== id) await stopWatching();
@@ -22755,11 +22900,12 @@
       if ((err.status === 403 && (err.code === "PIN_REQUIRED" || err.code === "PIN_INVALID"))
           || err.code === "PIN_LOCKED" || err.status === 429 || err.status === 423) {
         if (onPinError) return onPinError(err);
-        return promptSwitchPin(profile, { stopTv, stopPhoneGen, err });
+        return promptSwitchPin(profile, { stopTv, stopPhoneGen, err, room });
       }
       if (onPinError) return onPinError(err);
       if (err.body?.error === "stop_unconfirmed") return toast(`${device.name} hasn’t confirmed the stop. Try again.`);
-      toast(err.body?.error === "profile_changed" ? "The viewer changed. Choose again." : `Couldn’t switch on ${device.name}`);
+      toast(err.body?.error === "profile_changed" ? "The viewer changed. Choose again."
+        : device ? `Couldn’t switch on ${device.name}` : "Couldn’t switch viewers");
     }, {
       onStale: () => onDone?.(),
     });
@@ -23135,7 +23281,7 @@
     };
     previewProfile();
     const device = activeDevice();
-    $("profile-default").hidden = !device || !profile || profiles.list.default_id === profile.id;
+    $("profile-default").hidden = !device?.online || !profile || profiles.list.default_id === profile.id;
     if (device) setText($("profile-default"), `Make default on ${device.name}`);
     $("profile-delete").hidden = !profile || shared;
     setText($("profile-save"), profile ? "Save changes" : legacy ? "Import profile" : "Create profile");
@@ -23224,7 +23370,7 @@
 
   function makeProfileDefault() {
     const id = profiles.editing?.id;
-    if (!profiles.device || !id || id === "guest") return;
+    if (!profiles.device || !activeDevice()?.online || !id || id === "guest") return;
     return profileWrite("/default", { device_id: profiles.device, profile_id: id }, (data) => {
       if (!acceptProfiles(data)) refreshProfiles();
       $("profile-default").hidden = true;
@@ -23275,13 +23421,13 @@
     // Browse follows the selected room, even while Watch Here keeps the
     // original session's viewer on the playback screen.
     const session = app.dataset.mode === "browse" ? null : watch.session;
-    bar.hidden = !device && !session && !profiles.list;
+    bar.hidden = !device && !session && !profiles.list && !profiles.missed;
     if (bar.hidden) return;
     // Watching here, the bar names what this phone saves under: the audience it inherited,
     // which it keeps when the TV sleeps (and decays), so it always agrees with the truth line.
-    const audience = normalizeAudience(session ? session.audience ?? watch.audience : device?.audience);
+    const audience = normalizeAudience(session ? session.audience ?? watch.audience : currentAudience());
     const label = audienceLabel(audience);
-    const room = device?.name || session?.from_name || "This phone";
+    const room = currentRoom()?.name || session?.from_name || hereTitle();
     setText($("room-bar-room"), room);
     setText($("room-bar-audience"), label);
     if (bar.dataset.audience !== audience.kind) bar.dataset.audience = audience.kind;
@@ -23291,18 +23437,25 @@
 
   function renderAudienceSheet() {
     const device = activeDevice();
-    const current = normalizeAudience(device?.audience);
-    setText($("audience-room"), profiles.list && device && profiles.id.startsWith("viewer:")
-      ? `${device.name} · ${current.name}` : device?.name || "This phone");
+    const room = currentRoom();
+    const current = normalizeAudience(currentAudience());
+    setText($("audience-room"), profiles.list && room && profiles.id.startsWith("viewer:")
+      ? `${room.name} · ${current.name}` : room?.name || hereTitle());
     setText($("audience-heading"), profiles.list ? "Who’s watching?" : "Tonight’s audience");
     $("profile-add").hidden = !profiles.list;
-    $("audience-add").hidden = Boolean(profiles.list) || profiles.failed;
+    $("audience-add").hidden = Boolean(profiles.list) || profiles.missed;
     $("profile-retry").hidden = !profiles.failed;
     if (profiles.list) return renderProfileList(device);
     if (profiles.failed) {
       $("audience-list").replaceChildren();
       audienceRendered = "";
       setText($("audience-note"), "Couldn’t load profiles.");
+      return;
+    }
+    if (!device && profiles.missed) {
+      $("audience-list").replaceChildren();
+      audienceRendered = "";
+      setText($("audience-note"), "Loading profiles…");
       return;
     }
     setText($("audience-note"), device ? `${device.name} goes back to Everyone at 4 AM or when it sleeps.` : "");
@@ -23332,7 +23485,7 @@
   }
 
   function openAudienceSheet() {
-    if (!activeDevice() && !profiles.list) return;
+    if (!activeDevice() && !profiles.list && !profiles.missed) return;
     if (profiles.supported !== false) refreshProfiles();
     renderAudienceSheet();
     openSheet($("audience-sheet"));

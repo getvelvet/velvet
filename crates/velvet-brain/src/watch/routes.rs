@@ -1670,7 +1670,7 @@ fn browser_order(
     picked
 }
 
-/// The body can confirm the selected room. It cannot select a persistent
+/// The body can confirm the selected viewer. It cannot select a persistent
 /// profile. Old standalone clients may still send a temporary name or Guest.
 async fn start_audience(
     state: &BrainState,
@@ -1703,9 +1703,13 @@ async fn start_audience(
         }
         selected
     } else {
-        let a = requested.unwrap_or_default();
-        if a.profile_id.is_some()
-            || (has_profile_header && crate::profiles::viewer_for(&a) != active)
+        // Without a room, the request's own context already admitted its viewer.
+        let a = match requested {
+            Some(a) => a,
+            None => crate::profiles::lookup(state, &active).await?,
+        };
+        if (a.profile_id.is_some() || has_profile_header)
+            && crate::profiles::viewer_for(&a) != active
         {
             return Err(conflict());
         }
@@ -4043,6 +4047,17 @@ mod tests {
                 .status(),
             StatusCode::CONFLICT
         );
+        // A browser without a TV starts as the viewer its request was admitted as.
+        viewer::scope(profile.id.clone(), async {
+            for asked in [Some(profile.audience()), None] {
+                let audience = start_audience(&state, asked, true).await;
+                assert_eq!(audience.ok(), Some(profile.audience()));
+            }
+            for other in [Audience::default(), Profile::guest().audience()] {
+                assert!(start_audience(&state, Some(other), true).await.is_err());
+            }
+        })
+        .await;
         assert!(state.hub.set_audience("tv", profile.audience()));
         let new_session = || NewSession {
             source: SourceRecord::new(
