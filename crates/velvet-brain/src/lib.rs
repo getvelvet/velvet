@@ -2327,6 +2327,10 @@ impl BrainState {
             }
             return;
         }
+        // The reply goes out as soon as it is queued, so store what 4 AM ended before building it.
+        if matches!(event, RemoteEvent::DeviceList { .. }) {
+            profiles::expire_active(self).await;
+        }
         // Serialize device state with registration so a route cannot change
         // while its profile is being saved.
         let _update = if matches!(event, RemoteEvent::DeviceState { .. }) {

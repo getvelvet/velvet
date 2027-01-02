@@ -1050,6 +1050,16 @@ impl RemoteHub {
     /// Decay every audience whose 4 AM boundary passed, bumping each room's revision and
     /// telling every screen (so no phone stays on "Guest night"). Returns how many decayed.
     pub fn expire_audiences(&self) -> usize {
+        let decayed = self.decay_audiences();
+        if decayed > 0 {
+            self.broadcast_device_list();
+        }
+        decayed
+    }
+
+    /// [`Self::expire_audiences`] without telling any screen, for a caller that stores the
+    /// change first and then calls [`Self::broadcast_device_list`].
+    pub(crate) fn decay_audiences(&self) -> usize {
         let decayed = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let now = chrono::Local::now();
@@ -1060,7 +1070,7 @@ impl RemoteHub {
                 .count()
         };
         if decayed > 0 {
-            self.rooms_changed();
+            self.audience_touched();
         }
         decayed
     }
@@ -1473,7 +1483,7 @@ impl RemoteHub {
         self.send_to_connection(connection_id, household_prefs_message(prefs));
     }
 
-    fn broadcast_device_list(&self) {
+    pub(crate) fn broadcast_device_list(&self) {
         self.changed.notify_waiters();
         if self.connection_count() != 0 {
             self.broadcast_raw(self.device_list_message());

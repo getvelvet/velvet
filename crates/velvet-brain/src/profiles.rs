@@ -1240,10 +1240,15 @@ pub(crate) async fn settled(
     response
 }
 
-/// End every viewer's turn that 4 AM ended, and store that.
-async fn expire_active(state: &BrainState) {
-    state.hub.expire_audiences();
+/// End every viewer's turn that 4 AM ended, and store that before any screen hears of it.
+pub(crate) async fn expire_active(state: &BrainState) {
+    let decayed = state.hub.decay_audiences();
     settle_active(state).await;
+    if decayed > 0 {
+        state.hub.broadcast_device_list();
+        // Telling a slow TV can disconnect it.
+        settle_active(state).await;
+    }
 }
 
 /// Check for a lapsed audience every minute while the Brain runs.
@@ -1486,13 +1491,8 @@ async fn save(
         profile: p.clone(),
         playback: stored.playback,
     };
-    if policy_changed && !creating {
-        drop_restores(&state, |profiles| {
-            profiles.insert(p.id.clone(), p.clone());
-        })
-        .await?;
-    }
-    if edit.import_legacy {
+    // Everything that can refuse this edit comes before its first effect.
+    let legacy = if edit.import_legacy {
         let legacy = Audience::legacy_viewer_id(edit.legacy_name.as_deref().unwrap_or(name))
             .ok_or_else(|| bad("invalid temporary viewer"))?;
         if !creating || viewer_active(&state, &legacy) {
@@ -1506,6 +1506,19 @@ async fn save(
         {
             return Err(conflict());
         }
+        Some(legacy)
+    } else if edit.legacy_name.is_some() {
+        return Err(bad("choose a viewer to import"));
+    } else {
+        None
+    };
+    if policy_changed && !creating {
+        drop_restores(&state, |profiles| {
+            profiles.insert(p.id.clone(), p.clone());
+        })
+        .await?;
+    }
+    if let Some(legacy) = legacy {
         state
             .db
             .import_viewer_profile(&stored, &legacy)
@@ -1515,9 +1528,6 @@ async fn save(
         state.seasons.forget_exact(&legacy);
         state.hub.replace_profile(&legacy, Some(&p));
     } else {
-        if edit.legacy_name.is_some() {
-            return Err(bad("choose a viewer to import"));
-        }
         state.db.store_profile(&stored).await.map_err(unavailable)?;
     }
     if p.is_kids {
@@ -4661,6 +4671,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_policy_edit_leaves_a_waiting_viewer_alone() {
+        let (_dir, brain) = Running::bare().await;
+        let kids = brain
+            .profile(json!({"name":"Junior","is_kids":true,"max_maturity":"pg"}))
+            .await;
+        let tot = brain
+            .profile(json!({"name":"Tot","is_kids":true,"max_maturity":"g"}))
+            .await;
+        let guardian = json!({"profile_id":EVERYONE,"new_pin":"8472"});
+        brain.post("profiles/pin", guardian).await;
+        brain.waiting("den", &kids, &tot).await;
+
+        // Saved, this looser limit would end the wait.
+        for (import, legacy_name) in [
+            (true, Some("bad\nname")),
+            (true, Some("Grandma")),
+            (true, None),
+            (false, Some("Grandma")),
+        ] {
+            let body = json!({"id":tot,"name":"Tot","max_maturity":"r","pin":"8472",
+                "import_legacy":import,"legacy_name":legacy_name});
+            let request = reqwest::Client::new()
+                .post(format!("http://{}/api/v1/profiles", brain.addr))
+                .json(&body);
+            let (status, reply) = reply(request).await;
+            assert_eq!(status, 400, "{body}: {reply}");
+            assert!(!brain.state.hub.audience_unstored(), "{body}");
+            assert_eq!(brain.stored("den").await.as_ref(), Some(&tot), "{body}");
+        }
+        let (_den, row) = brain.tv("den").await;
+        assert_eq!(brain.watching("den"), tot, "{row}");
+        brain.served.abort();
+    }
+
+    #[tokio::test]
     async fn removing_an_offline_tv_forgets_its_viewer_without_the_background_writer() {
         let (_dir, brain) = Running::bare().await;
         let sam = brain.profile(json!({"name":"Sam"})).await;
@@ -4719,8 +4764,23 @@ mod tests {
             brain.state.hub.backdate_audience_for_tests("den", 30);
             if ask {
                 let list = json!({"type":"device_list","devices":[]}).to_string();
+                // While nothing can be stored, the phone must not hear that the turn ended.
+                let store = brain.state.hub.audience_store.clone().lock_owned().await;
                 phone.send(Message::Text(list.into())).await.unwrap();
-                brain.wait_stored("den", None).await;
+                let early = tokio::time::timeout(Duration::from_millis(300), phone.next()).await;
+                assert!(early.is_err(), "{early:?}");
+                assert_eq!(brain.stored("den").await.as_ref(), Some(&sam));
+                drop(store);
+                let frame = tokio::time::timeout(Duration::from_secs(5), phone.next()).await;
+                assert_eq!(brain.stored("den").await, None);
+                let Message::Text(text) = frame.unwrap().unwrap().unwrap() else {
+                    panic!("expected the device list");
+                };
+                let list: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(list["type"], "device_list");
+                let den = list["devices"].as_array().unwrap();
+                let den = den.iter().find(|d| d["device_id"] == "den").unwrap();
+                assert_ne!(den["audience"]["profile_id"], json!(sam), "{den}");
             } else {
                 let mut other = connect().await;
                 other.next().await.unwrap().unwrap();
