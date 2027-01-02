@@ -47,7 +47,7 @@ async function tv(routes) {
   vm.runInContext(read("../../web-shell/js/app.js").toString().replace("module.exports = {", `
     applyFrameBlock = applySnapshots = function () {};
     module.exports = { state, handleWsEvent, executeCommand, renderSeries, renderPlayback, loadPlaybackQueueForEpisode,
-      applyWatchedChangedToPlaybackQueue, clearViewer,
+      playOrReclaim, applyWatchedChangedToPlaybackQueue, clearViewer,
   `), context);
   const { state, executeCommand, ...api } = context.module.exports;
   const brain = state.brain = new context.VelvetBrain.BrainClient();
@@ -58,6 +58,8 @@ async function tv(routes) {
     const path = url.replace("/api/v1/", "");
     if (opts && opts.body) {
       sent.push([path, JSON.parse(opts.body)]);
+      const reply = routes[path];
+      if (reply) return JSON.stringify(await reply(JSON.parse(opts.body)));
       // No answer, so neither a picker nor the player covers the list.
       return path === "streams/resolve" ? new Promise(() => {}) : "{}";
     }
@@ -66,13 +68,20 @@ async function tv(routes) {
     if (reply === undefined) throw Object.assign(new Error("No route: " + path), { status: 404 });
     return JSON.stringify(await (typeof reply === "function" ? reply() : reply));
   };
-  state.player = { active: false, stop() { this.active = false; } };
+  // As the real one: a start replaces what plays, which reports where it was left.
+  state.player = { active: false, video: {}, pause() {}, position: () => 0, stop() { this.active = false; },
+    setYielded(yielded) { this.yielded = yielded; },
+    start(opts) {
+      if (this.active) this.onReplaced?.();
+      Object.assign(this, { active: true, yielded: false, video: {} }, opts);
+      return Promise.resolve();
+    } };
   const host = state.core = new coreHost.CoreHost(ABI, { nowUnix: () => 1795984920, utcOffsetSecs: () => 0 });
   const wasm = ["../../web-shell/wasm/", "../../engine/zig-out/web/"].map(dir =>
     new URL(dir + "velvet_core.wasm", import.meta.url)).find(file => fs.existsSync(file));
   await host.loadFromBytes(fs.readFileSync(wasm), 0);
 
-  const page = { ...api, state, brain, host, requests, sent, nodes,
+  const page = { ...api, executeCommand, state, brain, host, requests, sent, nodes,
     series: () => host.readSnapshot(1 << ABI.Region.series).series,
     tags: id => nodes.get(id).children.map(row => id === "tray-episodes" ? row.children.at(-1).textContent
       : row.children[1].children[0].textContent),
@@ -174,6 +183,15 @@ test("an anime with specials only opens on them, and can be tried again", async 
   assert.equal(page.series().active_season, 0);
   assert.deepEqual(page.series().episodes.map(ep => [ep.season, ep.episode]), [[0, 1], [0, 10001], [0, 1], [0, 4]]);
 
+  // A Brain that lists owned parts only has none to send. No empty season stands in for them.
+  const bare = await tv(routes({ ["works/7" + FLAGS]: detail({ units: [], total_units: 0, spine: [],
+    next_up: { work_id: 9, unit: 1, title: "Champion Road" } }) }));
+  assert.deepEqual(bare.series().seasons.map(s => [s.number, s.name]), [[0, "Specials"]]);
+  assert.deepEqual([bare.series().active_season, bare.series().episodes.length, bare.series().episode_idx], [0, 4, 2]);
+  await bare.press("select");
+  const asked = bare.sent.find(([path]) => path === "streams/resolve")[1];
+  assert.deepEqual([asked.media_id, asked.work_id, asked.season, asked.episode], ["work:9", 9, 0, 1]);
+
   let fail = true;
   const retried = await tv(routes({ ["works/7" + FLAGS]: none, ["works/7/units" + SPECIALS]: () => {
     if (fail) throw new Error("offline");
@@ -238,6 +256,149 @@ test("a special that was played is read again in the list that has it, and nothi
   page.handleWsEvent({ type: "watched_changed", media_id: "al:1", work_id: 7, kind: "anime", scope: "season", season: 1, watched: true });
   await settle();
   assert.equal(page.requests.slice(reads).filter(path => /^works/.test(path)).length, 1);
+});
+
+// A Brain that finds and plays everything that is asked for.
+function playable() {
+  let plays = 0;
+  const pick = { id: "one", cached: true, score: 900, direct_url: "https://cdn.example/one.mp4" };
+  return { "streams/resolve": () => ({ auto_play: pick, candidates: [pick] }),
+    "streams/play": () => ({ url: pick.direct_url, playback_id: "pb-" + ++plays }) };
+}
+
+test("a special left through the tray is read again when the player closes", async () => {
+  const list = specials();
+  const page = await tv(routes({ ...playable(), ["works/by-media/al%3A1" + FLAGS]: detail(),
+    ["works/7/units" + SPECIALS]: () => ({ total: 4, units: list }) }));
+  await page.specials();
+  const play = async (season, episode, rest) => {
+    page.executeCommand({ cmd: "play_media", media_id: "al:1", season, episode, season_is_spine: true, ...rest });
+    await settle();
+  };
+  const listed = () => page.requests.filter(path => path === "works/7/units" + SPECIALS).length;
+  await play(0, 1, { work_id: 9, display_season: 0 });
+  assert.deepEqual([page.state.player.mediaId, page.state.player.season, page.state.player.workId], ["al:5", 0, 9]);
+
+  // Its last report is still on its way when the player closes on the episode picked after it.
+  const report = Promise.withResolvers();
+  page.state.player.onReplaced = () => { page.brain.progressSettled = () => report.promise; };
+  await play(1, 1);
+  assert.deepEqual([page.state.player.mediaId, page.state.player.season], ["al:1", 1]);
+  const before = listed();
+  page.handleWsEvent({ type: "stop" });
+  await settle();
+  assert.equal(listed(), before);
+  list[2] = { ...list[2], progress: { media_id: "al:5", season: 0, episode: 1, position_secs: 300, duration_secs: 1200, percent: 25, watched: false } };
+  report.resolve();
+  await settle();
+  assert.equal(listed(), before + 1);
+  assert.deepEqual(page.series().episodes.map(ep => ep.percent), [0, 0, 25, 0]);
+
+  // The next play leaves nothing behind: an episode alone is not in this list.
+  page.state.player.onReplaced = null;
+  await play(1, 1);
+  const after = listed();
+  page.handleWsEvent({ type: "stop" });
+  await settle();
+  assert.equal(listed(), after);
+});
+
+test("a special marked on another screen is read again in the list that has it, part of the page or not", async () => {
+  const page = await tv(routes());
+  await page.specials();
+  const start = page.requests.length;
+  const reads = () => page.requests.slice(start).filter(path => path === "works/7/units" + SPECIALS).length;
+  const mark = async rest => {
+    page.handleWsEvent({ type: "watched_changed", kind: "anime", scope: "episode", season: 0, watched: true, ...rest });
+    await settle();
+  };
+  await mark({ media_id: "work:12", work_id: 12, episode: 9 });
+  await mark({ media_id: "al:99", work_id: 99, episode: 4 });
+  await mark({ media_id: "al:5", work_id: 9, season: 1, episode: 1 });
+  assert.equal(reads(), 0);
+  await mark({ media_id: "al:120", work_id: 12, episode: 4 });
+  assert.equal(reads(), 1);
+  await mark({ media_id: "al:5", episode: 1 });
+  assert.equal(reads(), 2);
+
+  // Behind the player it waits for the way back.
+  Object.assign(page.state.player, { active: true, mediaId: "al:1", season: 1, episode: 1 });
+  await mark({ media_id: "work:12", episode: 4 });
+  assert.equal(reads(), 2);
+  page.handleWsEvent({ type: "stop" });
+  await settle();
+  assert.equal(reads(), 3);
+});
+
+test("the answer to a mark repeats the work it was for", async () => {
+  const page = await tv(routes({ watched: () => ({ ok: false }) }));
+  await page.specials();
+  await page.press("down", "down", "right");
+  const replies = [];
+  const feed = page.host.feed;
+  page.host.feed = function (kind, json, gen) {
+    if (kind === ABI.FeedKind.history_action) replies.push(JSON.parse(json));
+    return feed.call(this, kind, json, gen);
+  };
+  await page.press("select");
+  assert.deepEqual(replies.map(r => [r.action, r.ok, r.season, r.episode, r.work_id]), [["mark_watched", false, 0, 1, 9]]);
+  // The core took it for its own mark, and put the badge back.
+  assert.deepEqual(page.series().episodes.map(ep => ep.watched), [false, false, false, false]);
+});
+
+test("the season button follows the aired episodes of the season alone", async () => {
+  const seen = { media_id: "al:1", season: 1, episode: 1, percent: 100, watched: true, position_secs: 0 };
+  const label = async units => {
+    const page = await tv(routes({ ["works/7" + FLAGS]: detail({ units, total_units: units.length }) }));
+    page.renderSeries(page.series());
+    return page.nodes.get("series-mark-season-chip").textContent;
+  };
+  const rest = [special(7, 1, "Trailer"), episode(3, "Three", { is_aired: false })];
+  assert.equal(await label([episode(1, "One", { progress: seen }), ...rest]), "Season watched");
+  assert.equal(await label([episode(1, "One"), ...rest]), "Mark season watched");
+});
+
+test("Play on a special another screen has asks for the special of the same work", async () => {
+  const page = await tv(routes({ ...playable(), ["works/by-media/al%3A1" + FLAGS]: detail() }));
+  const reclaimed = async () => {
+    page.state.player.setYielded(true);
+    page.sent.length = 0;
+    page.playOrReclaim(false);
+    await settle();
+    const resolve = page.sent.find(([path]) => path === "streams/resolve")[1];
+    return [resolve.media_id, resolve.work_id, resolve.season, resolve.episode, resolve.unit];
+  };
+  page.executeCommand({ cmd: "play_media", media_id: "al:1", season: 0, episode: 1, display_season: 0, work_id: 9, season_is_spine: true });
+  await settle();
+  // The tray's queue may be gone, or another play's.
+  page.state.playbackQueueCtx = null;
+  assert.deepEqual(await reclaimed(), ["al:5", 9, 0, 1, 1]);
+  page.state.playbackQueueCtx = { playback_id: "other", current_work_id: 7 };
+  assert.deepEqual(await reclaimed(), ["al:5", 9, 0, 1, 1]);
+
+  // A play that did not name the work, as a phone's: the queue found it.
+  Object.assign(page.state.player, { workId: 0, playbackId: "pb" });
+  page.state.playbackQueueCtx = { playback_id: "pb", current_work_id: 9 };
+  assert.deepEqual(await reclaimed(), ["al:5", 9, 0, 1, 1]);
+
+  Object.assign(page.state.player, { mediaId: "al:1", season: 1, workId: 0 });
+  assert.deepEqual(await reclaimed(), ["al:1", undefined, 1, 1, undefined]);
+});
+
+test("specials without a title are named as specials, and no made-up number is shown", async () => {
+  const shows = { seasons: [{ season_number: 1, episode_count: 1 }, { season_number: 0, episode_count: 2 }], item: { id: "series:5", title: "Show" } };
+  const rows = [{ season: 0, episode: 3 }, { season: 0, episode: 4 }];
+  const page = await tv(routes({ ["works/by-media/al%3A1" + FLAGS]: detail(),
+    "series/5?inline_specials=1": { ...shows, active_season: 0, episodes: rows },
+    "series/6?inline_specials=1": { ...shows, active_season: 1, episodes: [{ season: 1, episode: 1, title: "One" }, { season: 1, episode: 60015 }] } }));
+  page.state.player.active = true;
+  const titles = async (...args) => {
+    page.loadPlaybackQueueForEpisode(...args);
+    await settle();
+    return [page.state.playbackQueueCtx.episode_title, page.state.playbackQueueCtx.next_episode.title];
+  };
+  assert.deepEqual(await titles("series:5", 0, 3, "pb", null, 0), ["Special 3", "Special 4"]);
+  assert.deepEqual(await titles("series:6", 1, 1, "pb", null), ["One", "Episode"]);
 });
 
 test("the Specials queue follows works, and a mark moves only the special of its own", async () => {

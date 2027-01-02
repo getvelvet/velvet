@@ -1030,6 +1030,7 @@ pub const MarkUndo = struct {
     media_id: IdBuf = .{},
     season: u16 = 0,
     episode: u16 = 0,
+    /// The work the command named. Two works of a franchise can each have an S00E01.
     work_id: ?i64 = null,
     /// `.title`: Detail's progress before the mark. `.episode`: that episode's.
     progress: ?types.WatchProgress = null,
@@ -1051,7 +1052,8 @@ pub const MarkUndo = struct {
         return switch (self.scope) {
             .title => true,
             .season => p.season == null or p.season.? == self.season,
-            .episode => (p.season == null or p.season.? == self.season) and (p.episode == null or p.episode.? == self.episode),
+            .episode => (p.season == null or p.season.? == self.season) and (p.episode == null or p.episode.? == self.episode) and
+                (self.season != 0 or p.work_id == self.work_id),
         };
     }
 };
@@ -9370,14 +9372,20 @@ pub const AppState = struct {
         summary.watched_count = count;
     }
 
+    /// The work a mark names, and its verdict repeats. A special is saved under its own, whichever
+    /// one this page is of.
+    fn markWork(self: *const AppState, ep: ?*const types.EpisodeItem) ?i64 {
+        const own = if (ep) |e| (if (e.season == 0) e.work_id else null) else null;
+        const work = own orelse self.series.work_id orelse return null;
+        return if (work > 0) work else null;
+    }
+
     /// `ep` is null for the whole `season`.
     fn emitSeriesMark(self: *AppState, scope: types.MarkWatchedScope, watched: bool, season: u16, ep: ?*const types.EpisodeItem) void {
         const item: ?*const types.MediaItem = if (self.series.item) |*it| it else null;
         const kind: types.MediaKind = if (item) |it| (if (it.kind == .movie) .series else it.kind) else .series;
         const title: []const u8 = if (item) |it| it.title else "";
-        // A special is saved under its own work, whichever one this page is of.
-        const own_work = if (ep) |e| (if (e.season == 0) e.work_id else null) else null;
-        self.emitMarkWatched(self.series.mediaId(), kind, title, scope, watched, season, if (ep) |e| e.episode else null, own_work orelse self.series.work_id);
+        self.emitMarkWatched(self.series.mediaId(), kind, title, scope, watched, season, if (ep) |e| e.episode else null, self.markWork(ep));
         // The shell re-syncs the season once the Brain answers; that refresh keeps this focus.
         self.series_mark_keep_focus = true;
     }
@@ -9397,7 +9405,7 @@ pub const AppState = struct {
             .watched = want,
             .season = ep.season,
             .episode = ep.episode,
-            .work_id = ep.work_id,
+            .work_id = self.markWork(ep),
             .progress = ep.progress,
             .season_watched_count = if (self.activeSeasonSummary()) |sm| sm.watched_count else null,
         };

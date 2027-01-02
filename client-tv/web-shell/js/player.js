@@ -254,6 +254,8 @@
     this.kind = "movie";
     this.season = null;
     this.episode = null;
+    // The work a special belongs to, when the play named it.
+    this.workId = 0;
     this.title = "";
     this.badge = "";
     this.videoFit = "fit";
@@ -591,6 +593,7 @@
     this.kind = String(opts.kind || "movie");
     this.season = opts.season != null ? opts.season : null;
     this.episode = opts.episode != null ? opts.episode : null;
+    this.workId = opts.workId > 0 ? opts.workId : 0;
     this.title = String(opts.title || "");
     this.badge = String(opts.badge || "");
     this.manifest = null;

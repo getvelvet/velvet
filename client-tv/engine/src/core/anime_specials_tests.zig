@@ -106,10 +106,50 @@ test "a failed mark is taken back on the special of its own work only" {
     app.series_ep_focus = .mark_episode;
     app.onDpad(.select);
     try app.setHistoryActionJson(
-        \\{"action":"mark_watched","ok":false,"media_id":"al:1","scope":"episode","season":0,"episode":1,"watched":true}
+        \\{"action":"mark_watched","ok":false,"media_id":"al:1","scope":"episode","season":0,"episode":1,"work_id":9,"watched":true}
     );
     try t.expect(app.series.episodes[0].isWatched());
     try t.expect(!app.series.episodes[2].isWatched());
+}
+
+test "the answer to a mark settles the special of the work it names, and no other" {
+    const older = "{\"action\":\"mark_watched\",\"media_id\":\"al:1\",\"scope\":\"episode\",\"season\":0,\"episode\":1,\"work_id\":7,\"watched\":true,\"ok\":";
+    const newer = "{\"action\":\"mark_watched\",\"media_id\":\"al:1\",\"scope\":\"episode\",\"season\":0,\"episode\":1,\"work_id\":9,\"watched\":true,\"ok\":";
+    // Work 7's S00E01 was marked first. Its late answer, good or bad, is not work 9's.
+    inline for (.{ "true}", "false}" }) |verdict| {
+        var app = AppState.init(t.allocator);
+        defer app.deinit();
+        try open(&app, detail("0",
+            \\[{"season":0,"episode":1,"work_id":7},{"season":0,"episode":1,"work_id":9}]
+        , ""));
+        for (0..2) |row| {
+            app.episode_idx = row;
+            app.series_ep_focus = .mark_episode;
+            app.onDpad(.select);
+        }
+        try app.setHistoryActionJson(older ++ verdict);
+        try t.expect(app.mark_undo.active);
+        try t.expect(app.series.episodes[1].isWatched());
+        try app.setHistoryActionJson(newer ++ "false}");
+        try t.expect(!app.mark_undo.active);
+        try t.expect(app.series.episodes[0].isWatched());
+        try t.expect(!app.series.episodes[1].isWatched());
+    }
+}
+
+test "a season is all watched by its own aired episodes, whatever else is listed" {
+    var app = AppState.init(t.allocator);
+    defer app.deinit();
+    try open(&app, detail("1",
+        \\[{"season":1,"episode":1,"progress":{"percent":100,"watched":true}},
+        \\ {"season":0,"episode":1,"work_id":7,"display_season":1},
+        \\ {"season":1,"episode":2,"air_date":"2999-12-31"}]
+    , ""));
+    try t.expect(app.seasonAllAiredWatched());
+    app.series_ep_focus = .mark_season;
+    app.onDpad(.select);
+    try expectSent(&app, "mark_watched", &.{ "\"scope\":\"season\"", "\"watched\":false", "\"season\":1" });
+    try t.expect(!app.seasonAllAiredWatched());
 }
 
 test "an anime with specials only opens on them" {

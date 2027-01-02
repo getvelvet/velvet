@@ -686,6 +686,8 @@ fn writeSeries(s: *const AppState, w: anytype) !void {
     try jbool(w, s.household.guest());
     try w.writeAll(",\"can_mark_season\":");
     try jbool(w, s.canMarkSeason());
+    try w.writeAll(",\"season_all_watched\":");
+    try jbool(w, s.seasonAllAiredWatched());
     try w.writeAll(",\"blur_unwatched\":");
     try jbool(w, s.blur_unwatched_episodes);
     try w.writeAll(",\"item\":");

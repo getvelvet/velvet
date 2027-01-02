@@ -1377,6 +1377,10 @@ object MediaIds {
         return raw.isNotEmpty() && raw.all { it in '0'..'9' }
     }
 
+    /** The work a `work:<id>` names. An `al:` id does not say. */
+    fun workIdOf(mediaId: String?): Long? =
+        mediaId?.takeIf { it.startsWith("work:") }?.substringAfter(':')?.toLongOrNull()
+
     /**
      * A remote `play_media` for a native work with a season past the first names a Franchise
      * Spine part (the plan's "season 2" of the work), so the season is a spine index. A part's
@@ -1593,6 +1597,8 @@ object EnginePayloads {
         .apply {
             command.season?.let { put("season", it) }
             command.episode?.let { put("episode", it) }
+            // Two works of a franchise can each have an S00E01 in flight.
+            command.workId?.let { put("work_id", it) }
         }
         .toString()
 
@@ -2058,6 +2064,18 @@ internal fun JSONObject.isUnit(season: Int, episode: Int, workId: Long?, listSea
     optInt("season", listSeason) == season && optInt("episode", -1) == episode &&
         (season != 0 || workId == null || (longOrNull("work_id") ?: workId) == workId)
 
+/**
+ * Whether this saved position can be the one of [workId], which plays as [mediaId]. Only a special
+ * asks: the S00E01 of another work of the franchise has the same numbers. An `al:` id and a
+ * `work:` id can be of one work, so such a pair tells nothing.
+ */
+internal fun JSONObject.isProgressOf(workId: Long?, mediaId: String): Boolean {
+    val named = str("media_id")
+    val work = longOrNull("work_id") ?: MediaIds.workIdOf(named)
+    if (work != null && workId != null) return work == workId
+    return named == null || named == mediaId || !(named.startsWith("al:") && mediaId.startsWith("al:"))
+}
+
 /** What is being resolved or played: enough to resolve streams and report progress. */
 data class PlayContext(
     val mediaId: String,
@@ -2090,6 +2108,23 @@ data class PlayContext(
         } else {
             null
         }
+
+    /** The same unit of the same title. Every work of a franchise can have its own S00E01. */
+    fun isSameUnit(other: PlayContext): Boolean {
+        if (MediaIds.normalize(mediaId) != MediaIds.normalize(other.mediaId)) return false
+        if (season != other.season || episode != other.episode) return false
+        if (season != 0) return true
+        val work = effectiveWireWorkId
+        val otherWork = other.effectiveWireWorkId
+        return if (work != null && otherWork != null) work == otherWork
+        else MediaIds.normalize(effectiveWireMediaId) == MediaIds.normalize(other.effectiveWireMediaId)
+    }
+
+    /** One name for this unit on this TV, with the work a special belongs to. */
+    val unitKey: String
+        get() = "${MediaIds.normalize(mediaId)}|$season|$episode" +
+            if (season == 0) "|${effectiveWireWorkId ?: MediaIds.normalize(effectiveWireMediaId)}" else ""
+
     /** Upgrades [originalLanguage] when Brain hydration supplies a valid language tag. */
     fun withOriginalLanguage(lang: String?): PlayContext {
         val normalized = TrackCatalog.normalizeLanguageTag(lang) ?: return this
@@ -2131,6 +2166,7 @@ data class PlayContext(
         ) {
             return 0.0
         }
+        if (season == 0 && !progress.isProgressOf(effectiveWireWorkId, effectiveWireMediaId)) return 0.0
         return progress.doubleOrNull("position_secs") ?: 0.0
     }
 
@@ -2513,7 +2549,12 @@ class EpisodeProgress {
             }
         }
         val progress = known.progress?.let {
-            if (context.isNativeWork && season != 1) JSONObject(it.toString()).put("season", season) else it
+            if (context.isNativeWork && season != 1) {
+                JSONObject(it.toString()).put("season", season)
+                    .apply { if (season == 0) putOpt("work_id", context.effectiveWireWorkId) }
+            } else {
+                it
+            }
         }
         val item = context.item?.let { JSONObject(it.toString()) } ?: JSONObject()
         if (progress != null) item.put("progress", progress) else item.remove("progress")
@@ -2591,7 +2632,7 @@ object LocalHistoryCleaner {
     )
 
     private fun workIdOf(mediaId: String?, item: JSONObject?): Long? {
-        val id = if (mediaId?.startsWith("work:") == true) mediaId.substringAfter(':').toLongOrNull()
+        val id = if (mediaId?.startsWith("work:") == true) MediaIds.workIdOf(mediaId)
         else item?.longOrNull("work_id")
         return id?.takeIf { it > 0 }
     }
@@ -3454,7 +3495,7 @@ object WorkDetailAdapter {
                     .put("is_optional", entry.optBoolean("is_optional", false))
                 seasonsArr.put(seasonObj)
             }
-        } else {
+        } else if (!onlySpecials(workDetail)) {
             seasonIndexByWorkId[activeWorkId] = 1
             val epCount = workDetail.intOrNull("total_units")
                 ?: workDetail.optJSONArray("units")?.length()
@@ -3506,7 +3547,7 @@ object WorkDetailAdapter {
             val nuWorkId = nu.longOrNull("work_id") ?: activeWorkId
             val nuSeason = seasonIndexByWorkId[nuWorkId] ?: activeSeason
             val nuUnit = nu.optInt("unit", 1).coerceAtLeast(1)
-            val special = nu.isAttachedSpecial(partKind(nuSeason))
+            val special = nuSeason == 0 || nu.isAttachedSpecial(partKind(nuSeason))
             out.put(
                 "next_up",
                 JSONObject()
@@ -3616,13 +3657,27 @@ object WorkDetailAdapter {
             (partWorkId != null && partWorkId != base.item?.longOrNull("work_id"))
         val updatedItem = base.item?.let { JSONObject(it.toString()) } ?: JSONObject()
         if (partWorkId != null) updatedItem.put("work_id", partWorkId)
-        if (switchedEntry) {
-            // Never inherit the root card's TMDb/IMDb IDs when rebinding to a different spine entry.
-            updatedItem.put("ids", JSONObject())
+        // Never inherit the root card's TMDb/IMDb IDs when rebinding to a different spine entry.
+        if (switchedEntry) updatedItem.put("ids", JSONObject())
+        val otherWork = partMediaId != base.mediaId && (partWorkId == null || partWorkId != base.effectiveWireWorkId)
+        if (base.season == 0) {
+            // The card's progress can be of another work's special with the same number.
+            updatedItem.optJSONObject("progress")?.let { saved ->
+                val named = saved.str("media_id")
+                val owner = saved.longOrNull("work_id") ?: MediaIds.workIdOf(named)
+                    ?: seasons.firstOrNull { named != null && it.str("media_id") == named }?.longOrNull("work_id")
+                val ours = when {
+                    owner != null && partWorkId != null -> owner == partWorkId
+                    // A card can resume another work of its franchise, and names it in `up_next`.
+                    otherWork -> named == partMediaId || (named != base.mediaId &&
+                        base.item?.optJSONObject("up_next")?.let { it.longOrNull("work_id") == partWorkId && it.isUnit(0, base.episode ?: -1, partWorkId) } == true)
+                    else -> saved.isProgressOf(partWorkId, base.mediaId)
+                }
+                if (!ours) updatedItem.remove("progress")
+            }
+        } else if (switchedEntry && seasonIsSpineIndex && otherWork) {
             // A sequel card's wire S1E2 is not Part 1's S1E2 on the detail screen.
-            if (seasonIsSpineIndex && partMediaId != base.mediaId &&
-                (partWorkId == null || partWorkId != base.effectiveWireWorkId)
-            ) updatedItem.remove("progress")
+            updatedItem.remove("progress")
         }
         if (base.episode != null) {
             val epProgress = adaptedDetail?.optJSONArray("episodes")
@@ -3636,6 +3691,7 @@ object WorkDetailAdapter {
                 val pCopy = JSONObject(epProgress.toString())
                     .put("season", episodeSeason)
                     .put("episode", base.episode)
+                if (episodeSeason == 0) pCopy.putOpt("work_id", partWorkId)
                 updatedItem.put("progress", pCopy)
             } else if (episodeSeason != 0 && !seasonIsSpineIndex && partKind != "movie") {
                 val existingProgress = updatedItem.optJSONObject("progress")

@@ -1374,6 +1374,8 @@ pub const HistoryActionPayload = struct {
     scope: MarkWatchedScope = .title,
     season: ?u16 = null,
     episode: ?u16 = null,
+    /// `mark_watched` verdicts: the work the command named, which tells equal specials apart.
+    work_id: ?i64 = null,
     household: @import("household.zig").Payload = .{},
 
     pub fn deinit(self: *HistoryActionPayload, allocator: std.mem.Allocator) void {

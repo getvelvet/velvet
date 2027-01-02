@@ -530,7 +530,7 @@
           is_optional: !!entry.is_optional
         });
       }
-    } else {
+    } else if (!(work.total_units === 0 && work.specials_count > 0)) {
       seasonIndexByWorkId[String(activeWorkId)] = 1;
       var fallbackEps = Array.isArray(work.units) ? work.units.length : 0;
       seasons.push({
@@ -582,7 +582,7 @@
       var nuSeason = seasonIndexByWorkId[String(nuWorkId)] || activeSeason;
       var nuUnit = Math.max(1, nu.unit || 1);
       var nextPart = seasons[nuSeason - 1];
-      var special = isAttachedSpecial(nu, nextPart && nextPart.entity_kind);
+      var special = nuSeason === 0 || isAttachedSpecial(nu, nextPart && nextPart.entity_kind);
       out.next_up = {
         season: special ? 0 : nuSeason,
         display_season: nu.display_season != null ? nu.display_season : (special ? nuSeason : undefined),

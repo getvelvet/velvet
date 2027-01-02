@@ -5673,19 +5673,20 @@ class ShellSeamTest {
         assertEquals(1, requests.count { route in it.first })
     }
 
-    /** Works 7 and 9 of one franchise each have an S00E01, and work 7 has an S01E01 too. */
+    /** Works 7 and 9 of one franchise each have an S00E01, and work 7 has an S01E01 too. Work 12 is no part of the page. */
     private fun openSpecials() {
         worksReply = { path ->
             when (path) {
                 "/api/v1/works/7" -> json(
                     """{"work_id":7,"active_work_id":7,"item":{"id":"al:1","kind":"anime","title":"Ippo"},
                         "spine":[{"work_id":7,"media_id":"al:1","entity_kind":"cour"},{"work_id":9,"media_id":"al:5","entity_kind":"cour"}],
-                        "units":[{"work_id":7,"unit":1,"title":"One"}],"total_units":1,"specials_count":3}""",
+                        "units":[{"work_id":7,"unit":1,"title":"One"}],"total_units":1,"specials_count":4}""",
                 )
                 "/api/v1/works/7/units?scope=specials&from=1&limit=100" -> json(
-                    """{"total":3,"units":[{"work_id":7,"unit":1,"unit_kind":"special","title":"Trailer"},
+                    """{"total":4,"units":[{"work_id":7,"unit":1,"unit_kind":"special","title":"Trailer"},
                         {"work_id":7,"unit":10001,"unit_kind":"special","title":"Other show"},
-                        {"work_id":9,"unit":1,"unit_kind":"special","title":"Champion Road"}]}""",
+                        {"work_id":9,"unit":1,"unit_kind":"special","title":"Champion Road"},
+                        {"work_id":12,"unit":4,"unit_kind":"special","title":"Elsewhere"}]}""",
                 )
                 else -> MockResponse().setResponseCode(404)
             }
@@ -5720,6 +5721,69 @@ class ShellSeamTest {
         }
     }
 
+    private fun special(work: Int) =
+        """"media_id":"al:1","season":0,"episode":1,"display_season":0,"work_id":$work,"season_is_spine":true"""
+
+    private fun playSpecial(work: Int, rest: String = ""","resume_confirmed":true""") {
+        val before = playback.session
+        command("""{"cmd":"play_media",${special(work)}$rest}""")
+        await("special of $work") { playback.session != null && playback.session !== before }
+    }
+
+    @Test
+    fun theSpecialOfAnotherWorkStartsFromItsOwnPlace() {
+        openSpecials()
+        resolveReply = ::playableResolve
+        playSpecial(9)
+        withProgressClock(atMs = 300_000L, durationMs = 1_200_000L) { command("""{"cmd":"stop"}""") }
+        await("place saved") { saw("POST /api/v1/progress") }
+        val saved = JSONObject(requests.last { it.first == "POST /api/v1/progress" }.second)
+        assertEquals(listOf("al:5", 0, 1), listOf(saved.getString("media_id"), saved.getInt("season"), saved.getInt("episode")))
+        settle()
+
+        // Work 7's was never started: nothing to ask about, and nothing to skip.
+        playSpecial(7, rest = "")
+        assertEquals("al:1", playback.session!!.context!!.effectiveWireMediaId)
+        assertEquals(0.0, playback.snapshot().positionSecs, 0.5)
+        command("""{"cmd":"stop"}""")
+        settle()
+        playSpecial(9)
+        assertEquals(300.0, playback.snapshot().positionSecs, 0.5)
+    }
+
+    @Test
+    fun aSourceForTheSpecialOfAnotherWorkIsNotASwitch() {
+        openSpecials()
+        resolveReply = ::playableResolve
+        playSpecial(9)
+        playback.seekTo(725.0)
+        command("""{"cmd":"fetch_streams",${special(7)},"request_id":3}""")
+        await("sources") { engine.streams.isNotEmpty() }
+        val before = playback.session
+        command("""{"cmd":"play_stream","stream_id":"one","resolve_id":${engine.streams.last().getLong("resolve_id")}}""")
+        await("the picked special") { playback.session !== before && playback.session != null }
+        assertEquals(7L, playback.session!!.context!!.effectiveWireWorkId)
+        assertEquals(0.0, playback.snapshot().positionSecs, 0.5)
+    }
+
+    @Test
+    fun onlyTheSpecialOfTheSameWorkIsTakenByAnotherScreen() {
+        openSpecials()
+        resolveReply = ::playableResolve
+        playSpecial(9)
+        fun taken(media: String) = activity.onRemoteCommand(
+            RemoteCommand.PlayheadMoved(media, 0, 1, 70.0, "iPhone", "phone-1", 2L, "phone"),
+        )
+        fun isYielded() = MainActivity::class.java.getDeclaredField("yielded").run {
+            isAccessible = true
+            (get(activity) as YieldedPlayhead).playbackId != null
+        }
+        taken("al:1")
+        assertFalse(isYielded())
+        taken("al:5")
+        assertTrue(isYielded())
+    }
+
     @Test
     fun onlySpecialsReloadTheSpecialsList() {
         openSpecials()
@@ -5734,6 +5798,19 @@ class ShellSeamTest {
         assertEquals(reads, specialsReads())
         watched(""""scope":"episode","season":0,"episode":1""")
         await("specials again") { specialsReads() == reads + 1 }
+        settle()
+
+        // The work of a listed special need not be a part of the page.
+        fun hidden(episode: Int, work: Int = 12) = remoteWire(
+            """{"type":"watched_changed","media_id":"al:120","work_id":$work,"kind":"anime","watched":true,"scope":"episode","season":0,"episode":$episode}""",
+        )
+        hidden(9)
+        hidden(4, work = 13)
+        settle()
+        assertEquals(reads + 1, specialsReads())
+        hidden(4)
+        await("the hidden work's special") { specialsReads() == reads + 2 }
+        settle()
 
         // No special is placed among the episodes, so a special changes nothing there.
         worksReply = worksReply!!.let { old ->

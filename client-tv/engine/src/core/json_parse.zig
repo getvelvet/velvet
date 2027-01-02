@@ -221,7 +221,7 @@ pub fn parseHistoryAction(a: Allocator, bytes: []const u8) !types.HistoryActionP
     var action: ?types.HistoryActionKind = null;
     var obj = Object{};
     defer obj.deinit(a);
-    const Key = enum { action, ok, media_id, removal_id, removed_rows, restored_rows, latest_progress, watched, saved, scope, season, episode, profiles, items, coverage, outcome, active_id, mode, reset, confirm_stop, parental_pin_configured, parental_pin_length, active_restricted, pin_error, retry_after, attempts_left, pin_length };
+    const Key = enum { action, ok, media_id, removal_id, removed_rows, restored_rows, latest_progress, watched, saved, scope, season, episode, work_id, profiles, items, coverage, outcome, active_id, mode, reset, confirm_stop, parental_pin_configured, parental_pin_length, active_restricted, pin_error, retry_after, attempts_left, pin_length };
     while (try r.field(Key, &obj)) |key| switch (key) {
         .action => action = try optTag(&r, types.HistoryActionKind, types.HistoryActionKind.fromStr),
         .profiles => try out.household.readProfiles(&r),
@@ -252,6 +252,7 @@ pub fn parseHistoryAction(a: Allocator, bytes: []const u8) !types.HistoryActionP
         },
         .season => out.season = try castU16(&r),
         .episode => out.episode = try castU16(&r),
+        .work_id => out.work_id = try r.signed(i64),
     };
     try r.finish();
     out.action = action orelse return error.InvalidHistoryAction;

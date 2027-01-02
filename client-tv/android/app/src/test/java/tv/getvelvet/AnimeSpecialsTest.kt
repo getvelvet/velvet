@@ -1,5 +1,6 @@
 package tv.getvelvet
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,6 +52,66 @@ class AnimeSpecialsTest {
         val opened = WorkDetailAdapter.toSeriesDetailJson(only, "al:1", specials)
         assertEquals(0, opened.getInt("active_season"))
         assertEquals(listOf(0, 0, 0, 0), rows(opened).map { it.getInt("season") })
+
+        // A Brain that lists owned parts only has none to send. No empty season stands in for them.
+        val bare = WorkDetailAdapter.toSeriesDetailJson(
+            work(""","next_up":{"work_id":9,"unit":1}""").put("total_units", 0).put("spine", JSONArray()), "al:1", specials,
+        )
+        assertEquals(listOf(0), bare.getJSONArray("seasons").objects().map { it.getInt("season_number") })
+        assertEquals(0, bare.getInt("active_season"))
+        val next = bare.getJSONObject("next_up")
+        assertEquals(listOf(0, 0, 9), listOf("season", "display_season", "work_id").map(next::getInt))
+        // An anime with nothing at all still has its one season.
+        val empty = work().put("total_units", 0).put("specials_count", 0).put("spine", JSONArray())
+        assertEquals(1, WorkDetailAdapter.toSeriesDetailJson(empty, "al:1").getJSONArray("seasons").length())
+    }
+
+    /** Work [work]'s S00E[episode], picked in the Specials list of a page whose card has [progress]. */
+    private fun picked(work: Long, episode: Int = 1, progress: String? = null, page: JSONObject? = detail()): PlayContext {
+        val card = JSONObject("""{"id":"al:1","kind":"anime","title":"Ippo","work_id":7}""")
+        if (progress != null) card.put("progress", JSONObject(progress))
+        return WorkDetailAdapter.bindSpinePart(
+            PlayContext.of("al:1", card, 0, episode).copy(displaySeason = 0), page, seasonIsSpineIndex = true, specialWorkId = work,
+        )
+    }
+
+    @Test
+    fun equalNumbersOfTwoWorksAreTwoUnits() {
+        assertFalse(picked(7).isSameUnit(picked(9)))
+        assertFalse(picked(9).isSameUnit(picked(12)))
+        assertTrue(picked(9).isSameUnit(picked(9)))
+        assertEquals(3, listOf(7L, 9L, 12L).map { picked(it).unitKey }.toSet().size)
+        assertEquals(picked(9).unitKey, picked(9).unitKey)
+        // Season and episode are enough anywhere else.
+        fun episode(item: String?) = PlayContext.of("series:7", item?.let(::JSONObject), 1, 1)
+        assertTrue(episode(null).isSameUnit(episode("""{"id":"series:7","work_id":3}""")))
+    }
+
+    @Test
+    fun aSpecialNeverResumesAtThePlaceOfAnotherWorks() {
+        fun at(media: String) =
+            """{"media_id":"$media","season":0,"episode":1,"position_secs":300.0,"duration_secs":1200.0,"percent":25.0,"watched":false}"""
+        for ((media, work) in listOf("al:1" to 7L, "work:7" to 7L, "al:5" to 9L, "work:9" to 9L, "work:12" to 12L)) {
+            for (other in listOf(7L, 9L, 12L)) {
+                assertEquals("$media for $other", if (other == work) 300.0 else 0.0, picked(other, progress = at(media)).bookmarkSecs(), 0.0)
+            }
+        }
+        // Before the page is read, the progress itself still says whose it is.
+        val card = JSONObject("""{"id":"al:1","kind":"anime","work_id":7}""").put("progress", JSONObject(at("al:5")))
+        assertEquals(0.0, PlayContext.of("al:1", card, 0, 1).bookmarkSecs(), 0.0)
+        card.put("up_next", JSONObject("""{"season":0,"episode":1,"work_id":9}"""))
+        fun arrival(work: Long) = WorkDetailAdapter.bindSpinePart(PlayContext.of("al:1", card, 0, 1), null, specialWorkId = work)
+        assertEquals(300.0, arrival(9L).bookmarkSecs(), 0.0)
+        assertEquals(0.0, arrival(7L).bookmarkSecs(), 0.0)
+    }
+
+    @Test
+    fun theVerdictOnAMarkNamesTheWorkItWasFor() {
+        val mark = EngineCommand.parse(
+            """{"cmd":"mark_watched","media_id":"al:1","kind":"anime","title":"Ippo","scope":"episode","watched":true,"season":0,"episode":1,"work_id":9}""",
+        ) as EngineCommand.MarkWatched
+        for (ok in listOf(true, false)) assertEquals(9L, JSONObject(EnginePayloads.markWatchedResult(mark, ok)).getLong("work_id"))
+        assertFalse(JSONObject(EnginePayloads.markWatchedResult(mark.copy(workId = null), true)).has("work_id"))
     }
 
     @Test
